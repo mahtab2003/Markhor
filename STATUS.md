@@ -22069,3 +22069,42 @@ touched only in the version string, no rendering/motion path.
 Published to github.com/mahtab2003/Markhor (dev, tag v0.1) from
 the scrubbed public tree. Not installed on any VPS by this round;
 owner playtest remains the acceptance gate; not accepted.
+
+## 0.1.1 — real-server fresh-install fixes (2026-12-17)
+
+Defects reproduced on a real Ubuntu 22.04 server with the shipped
+0.1 .deb, fresh config, compositor off — all missed by seeded
+local proofs. New standing gate scripts/v011-proof.sh: completely
+fresh home, release/.deb binaries, comp auto-off, pixel asserts.
+
+- Black Dock corners: root cause minimal-probe proven on the
+  failing host — Ubuntu 22.04's Xorg 21.1.4 paints a depth-32
+  window's rectangle black outside its bounding shape whatever
+  the client does (correct shape rects verified, GC clip, direct
+  PutImage, no backing store, background None all black); the
+  identical depth-24 window clips correctly. Newer Xorg clips
+  ARGB, which hid it locally. Fix: comp-off surfaces are created
+  depth-24 centrally (create_argb_window_bg checks the published
+  decision; Dock/widgets wait for it), presents GC-clip to the
+  recorded shape, shaped windows drop backing store/background,
+  Dock shapes before first map. Comp-on keeps ARGB.
+- Widgets hidden comp-off: StackMode::BELOW with no sibling put
+  them under the full-screen markhor-desktop window (transparent
+  comp-on, wallpaper-painting comp-off). Now stacked just above
+  the desktop window.
+- Packaging: Depends libgobject-2.0-0 is not installable on
+  Ubuntu 22.04/24.04; now
+  `libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64`
+  (22.04: libglib2.0-0 owns libgobject; 24.04: t64).
+- About chip line: CPU model shortened (Processor/(R)/(TM)/CPU
+  noise dropped) and About card values wrap with the row growing
+  instead of ellipsising.
+
+Gates: cargo test 587/587/0, audits green (hardcoded, wiring,
+text-scale, spacing, card-padding, glyphs, gtk-surfaces,
+broken-spaces on v0.1.1 shots), V011 fresh-home .deb comp-off
+pixels OK (corners wallpaper, widgets light 0.89/0.92, Dock
+depth 24), V151_PROOF_OK dropouts=0 comp-on+off, DAILY_DRIVER_OK,
+shots inspected. .deb markhor_0.1.1_amd64.deb 25,029,046 B sha256
+92d43fcc4d111d862dc341fec3aa88afcccd62d66d9dbc5e21339889efe20fa9.
+v0.1 tag not moved. Owner playtest remains the acceptance gate.

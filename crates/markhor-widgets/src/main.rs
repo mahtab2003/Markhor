@@ -1339,7 +1339,7 @@ impl Widgets {
             let win = make_widget_window(&self.conn, self.screen, self.root, x - mg, y - mg, self.win_w(mg) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
             if self.visible {
                 let _ = self.conn.map_window(win);
-                let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW));
+                stack_on_desktop(&self.conn, self.root, win);
             }
             self.wins.push((kind, win, h));
         }
@@ -1775,7 +1775,7 @@ impl Widgets {
         for (_, win, _) in &self.wins {
             if on {
                 let _ = self.conn.map_window(*win);
-                let _ = self.conn.configure_window(*win, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW));
+                stack_on_desktop(&self.conn, self.root, *win);
             } else {
                 let _ = self.conn.unmap_window(*win);
             }
@@ -1817,6 +1817,30 @@ fn make_widget_window(conn: &Conn, screen: usize, root: Window, x: i32, y: i32, 
     win
 }
 
+/// 0.1.1 (widgets hidden on the real server): stack a
+/// widget just ABOVE the WM's markhor-desktop window, not
+/// at the very bottom. StackMode::BELOW with no sibling put
+/// widgets under the full-screen desktop drop window —
+/// invisible comp-off (the desktop paints the wallpaper),
+/// only visible comp-on where the desktop is transparent,
+/// which is why local proofs missed it.
+fn stack_on_desktop(conn: &Conn, root: Window, win: Window) {
+    let mut desktop = None;
+    for _ in 0..40 {
+        desktop = conn.intern_atom(false, b"_MARKHOR_DESKTOP_WINDOW").ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| markhor_x11::get_cardinals(conn, root, r.atom).first().copied())
+            .filter(|w| *w != 0 && *w != win);
+        if desktop.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let aux = match desktop {
+        Some(d) => ConfigureWindowAux::new().sibling(d).stack_mode(StackMode::ABOVE),
+        None => ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+    };
+    let _ = conn.configure_window(win, &aux);
+}
+
 fn main() {
     // v0.0.19 idle-PSS pass: return startup-transient heap pages
     // (icon/font decoding arenas) to the OS once settled, as
@@ -1830,6 +1854,7 @@ fn main() {
         }
     };
     let root = markhor_x11::root(&conn, screen);
+    markhor_x11::wait_comp_decision(&conn, root); // 0.1.1 depth pick
     conn.flush().unwrap();
 
     let queue: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

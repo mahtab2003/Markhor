@@ -133,7 +133,7 @@ Maintainer: NXTSDEV
 Provides: nxdesk
 Replaces: nxdesk
 Conflicts: nxdesk
-Depends: fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0
+Depends: fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64
 Recommends: xdg-desktop-portal, xfce4-terminal, xfconf, tmux, mousepad, ristretto, libnotify-bin, ffmpeg, mpv, poppler-utils, imagemagick, polkitd, lxpolkit | mate-polkit | polkit-kde-agent-1
 Description: Markhor — macOS-inspired desktop environment for Linux (X11)
  A framing window manager with an integrated compositor, menu-bar

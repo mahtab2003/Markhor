@@ -158,6 +158,44 @@ pub fn rounded_shape_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<Rect
 thread_local! {
     static SHAPED_CACHE: std::cell::RefCell<std::collections::HashMap<Window, (i32, i32, i32, i32, i32)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Bounding-shape rectangles last applied per window, so
+    /// present_region can GC-clip drawing to them (0.1.1).
+    static SHAPE_RECTS: std::cell::RefCell<std::collections::HashMap<Window, Vec<Rectangle>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record a manually-applied bounding shape (Dock XFixes
+/// path) so presents GC-clip to it too. Empty clears.
+pub fn note_shape_rects(win: Window, rects: &[Rectangle]) {
+    SHAPE_RECTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if rects.is_empty() { c.remove(&win); } else { c.insert(win, rects.to_vec()); }
+    });
+}
+
+/// 0.1.1 (real-server black Dock corners, root cause proven
+/// on the failing host 2026-12-17): on Ubuntu 22.04's Xorg
+/// 21.1.4 (Xvfb/xrdp path) a depth-32 shaped window's
+/// DRAWING is not clipped by its bounding shape. The shape
+/// rectangles were verifiably correct (XShapeGetRectangles:
+/// rounded, corners excluded) yet every present repainted
+/// the transparent corners pure black — through remap,
+/// desktop clears, dropping backing store, and direct
+/// PutImage alike. Newer Xorg (21.1.12, the local proof
+/// host) clips correctly, which is exactly why local proofs
+/// never saw it. Defence in depth, correct on every server:
+/// (1) present_region GC-clips drawing to the recorded
+/// shape rectangles, so no present can write outside the
+/// shape whatever the server does; (2) shaped windows get
+/// background None + no backing store here, so the server
+/// never fills exposed corners black either.
+pub fn drop_backing_store(conn: &markhor_x11::Conn, win: Window) {
+    let _ = conn.change_window_attributes(
+        win,
+        &ChangeWindowAttributesAux::new()
+            .backing_store(BackingStore::NOT_USEFUL)
+            .background_pixmap(0u32), // None: never fill corners
+    );
 }
 
 pub fn shape_window_rounded(conn: &markhor_x11::Conn, win: Window, x: i32, y: i32, w: i32, h: i32, radius: f64) {
@@ -172,10 +210,12 @@ pub fn shape_window_rounded(conn: &markhor_x11::Conn, win: Window, x: i32, y: i3
         return;
     }
     SHAPED_CACHE.with(|c| { c.borrow_mut().insert(win, key); });
+    drop_backing_store(conn, win);
     let rects = rounded_shape_rects(x, y, w, h, radius.round() as i32);
     if rects.is_empty() {
         return;
     }
+    note_shape_rects(win, &rects);
     for kind in [SK::BOUNDING, SK::INPUT] {
         let _ = shape::rectangles(conn, SO::SET, kind, ClipOrdering::UNSORTED, win, 0, 0, &rects);
     }
@@ -200,8 +240,10 @@ pub fn shape_window_rounded_bounding(conn: &markhor_x11::Conn, win: Window, x: i
     let unchanged = SHAPED_CACHE.with(|c| c.borrow().get(&win) == Some(&key));
     if unchanged { return; }
     SHAPED_CACHE.with(|c| { c.borrow_mut().insert(win, key); });
+    drop_backing_store(conn, win);
     let rects = rounded_shape_rects(x, y, w, h, radius.round() as i32);
     if rects.is_empty() { return; }
+    note_shape_rects(win, &rects);
     let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects);
 }
 
@@ -209,6 +251,7 @@ pub fn shape_window_rounded_bounding(conn: &markhor_x11::Conn, win: Window, x: i
 pub fn clear_window_shape(conn: &markhor_x11::Conn, win: Window) {
     use x11rb::protocol::shape::{self, SK, SO};
     SHAPED_CACHE.with(|c| { c.borrow_mut().remove(&win); });
+    note_shape_rects(win, &[]);
     for kind in [SK::BOUNDING, SK::INPUT] {
         let _ = shape::mask(conn, SO::SET, kind, win, 0, 0, 0u32);
     }
@@ -703,7 +746,13 @@ pub fn present_region(
     // nobody sees until the compositor's back-buffered paint,
     // so they keep the direct path. Presented area (the perf
     // metric) is unchanged; the copy is server-side.
-    let atomic = is_window && root != 0 && markhor_x11::comp_off(conn, root);
+    let shape_rects = SHAPE_RECTS.with(|c| c.borrow().get(&drawable).cloned());
+    // Shaped: direct present under a GC clip (staging pixmap
+    // coordinates would not match the window-space clip).
+    let atomic = shape_rects.is_none() && is_window && root != 0 && markhor_x11::comp_off(conn, root);
+    if let Some(rects) = &shape_rects {
+        let _ = conn.set_clip_rectangles(ClipOrdering::UNSORTED, gc, 0, 0, rects);
+    }
     let staging: u32 = if atomic {
         match conn.generate_id() {
             Ok(pix) if conn.create_pixmap(depth, pix, drawable, w as u16, h as u16).is_ok() => pix,
@@ -759,6 +808,9 @@ pub fn present_region(
         // The single visible update for this region.
         let _ = conn.copy_area(staging, drawable, gc, 0, 0, dx, dy, w as u16, h as u16);
         let _ = conn.free_pixmap(staging);
+    }
+    if shape_rects.is_some() {
+        let _ = conn.change_gc(gc, &ChangeGCAux::new().clip_mask(0u32));
     }
     let _ = conn.flush();
 }

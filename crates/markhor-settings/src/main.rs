@@ -2687,12 +2687,25 @@ fn fmt_uptime(secs: u64) -> String {
     }
 }
 
+/// 0.1.1: human chip name — drop vendor noise that pushed
+/// the About chip line into an ellipsis on a real server
+/// ("AMD EPYC 7551 32-Core Processor · 1 core · 2 t…").
+/// Full model stays in /proc; the card also wraps now.
+fn short_cpu_model(model: &str) -> String {
+    let mut out = model.to_string();
+    for noise in ["(R)", "(TM)", "(tm)", " Processor", " CPU", " with Radeon Graphics"] {
+        out = out.replace(noise, "");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn about_snapshot() -> AboutInfo {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let os = parse_os_release(&read("/etc/os-release"));
     let kernel = read("/proc/sys/kernel/osrelease").trim().to_string();
     let (cpu_model, logical, physical) =
         parse_cpuinfo(&read("/proc/cpuinfo"));
+    let cpu_model = short_cpu_model(&cpu_model);
     let cores = if physical > 0 { physical } else { logical };
     let chip = if cpu_model.is_empty() {
         format!("{} cores", cores.max(1))
@@ -6380,7 +6393,20 @@ let mut bx = x;
         } else {
             0
         };
-        let card_h = 2 * pad + rows.len() as i32 * row_h + storage_h;
+        let label_w0 = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal,
+            "Operating system").0 as i32 + m.label_control_gap)
+            .clamp(120, (cw / 2).max(120));
+        let value_w = (cw - 2 * pad - label_w0).max(0) as f64;
+        // 0.1.1: long values (server chip lines) wrap and
+        // the row grows — never an ellipsis in About.
+        let row_heights: Vec<i32> = rows.iter().map(|(_, v)| {
+            let (h, lines, _) = markhor_render::wrapped_text_height(
+                ctx, value_w, &m.font_family, m.font_size,
+                markhor_render::Weight::Normal, v, 0);
+            if lines > 1 { (h as i32 + m.spacing_md).max(row_h) } else { row_h }
+        }).collect();
+        let card_h = 2 * pad + row_heights.iter().sum::<i32>() + storage_h;
         markhor_render::fill_rounded(ctx, x as f64, y as f64, cw as f64,
             card_h as f64, m.card_radius,
             t.colors.c(&t.colors.surface));
@@ -6399,13 +6425,28 @@ let mut bx = x;
                 &m.font_family, m.font_size,
                 markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary), label, false);
-            markhor_render::draw_text_box_vcenter(ctx,
-                (x + pad + label_w) as f64, ry as f64,
-                (cw - 2 * pad - label_w).max(0) as f64, row_h as f64,
-                &m.font_family, m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text), value, false);
-            ry += row_h;
+            let rh = row_heights[i];
+            if rh > row_h {
+                let (h, _, _) = markhor_render::wrapped_text_height(
+                    ctx, (cw - 2 * pad - label_w).max(0) as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal, value, 0);
+                markhor_render::draw_text_multiline(ctx,
+                    (x + pad + label_w) as f64,
+                    ry as f64 + (rh as f64 - h) / 2.0,
+                    (cw - 2 * pad - label_w).max(0) as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), value, 0, false);
+            } else {
+                markhor_render::draw_text_box_vcenter(ctx,
+                    (x + pad + label_w) as f64, ry as f64,
+                    (cw - 2 * pad - label_w).max(0) as f64, row_h as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), value, false);
+            }
+            ry += rh;
             if i + 1 < total_rows {
                 markhor_render::set(ctx,
                     t.colors.c(&t.colors.border).with_alpha(0.5));
@@ -17778,6 +17819,12 @@ mod tests {
         assert!(host_snap_page("storage") && host_snap_page("sound"));
         assert!(host_snap_page("network") && host_snap_page("users"));
         assert!(!host_snap_page("focus"));
+    }
+
+    #[test]
+    fn v011_short_cpu() {
+        assert_eq!(short_cpu_model("AMD EPYC 7551 32-Core Processor"), "AMD EPYC 7551 32-Core");
+        assert_eq!(short_cpu_model("Intel(R) Core(TM) i7-8565U CPU"), "Intel Core i7-8565U");
     }
 
     #[test]

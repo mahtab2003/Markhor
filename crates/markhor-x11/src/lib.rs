@@ -222,6 +222,22 @@ pub fn create_argb_window_bg(
     bg_pixel: u32,
 ) -> Result<Window, String> {
     let _ = screen;
+    // 0.1.1 (real-server black Dock corners, minimal-probe
+    // proven 2026-12-17): when the compositor decision is
+    // known OFF, create depth-24, not ARGB. On Ubuntu 22.04's
+    // Xorg 21.1.4 a depth-32 window's rectangle is painted
+    // black outside its bounding shape whatever the client
+    // does (correct shape rects, GC clip, direct PutImage,
+    // no backing store, background None — all black in the
+    // probe); the identical depth-24 window clips correctly.
+    // Newer Xorg clips ARGB too, which hid this from local
+    // proofs. Comp-off surfaces are opaque shaped cards by
+    // design (mg == 0), so depth-24 loses nothing; comp-on
+    // and decision-unknown keep ARGB transparency/shadows.
+    let root = geometry(conn, parent).map(|g| g.root).unwrap_or(parent);
+    if comp_decision(conn, root) == Some(true) {
+        return create_window_bg(conn, parent, x, y, w, h, event_mask, override_redirect, Some(bg_pixel & 0x00ff_ffff));
+    }
     let win = conn.generate_id().map_err(|e| e.to_string())?;
     let aux = CreateWindowAux::new()
         .border_pixel(0) // REQUIRED for foreign-depth visuals; see argb_visual docs
@@ -365,6 +381,25 @@ pub fn get_cardinals(conn: &Conn, win: Window, atom: Atom) -> Vec<u32> {
 /// framebuffer. Shell components use this to paint opaque
 /// wallpaper backdrops (Dock, widgets) and to drop popup
 /// shadow margins (context menus).
+/// The WM's compositor decision if published yet:
+/// Some(true) = comp OFF, Some(false) = comp ON, None = WM
+/// has not published _MARKHOR_COMPOSITOR (startup race).
+pub fn comp_decision(conn: &Conn, root: Window) -> Option<bool> {
+    let atom = conn.intern_atom(false, b"_MARKHOR_COMPOSITOR").ok()?.reply().ok()?.atom;
+    get_cardinals(conn, root, atom).first().map(|v| *v != 1)
+}
+
+/// Wait (bounded) for the WM compositor decision so a shell
+/// surface picks the right window depth at creation (0.1.1:
+/// depth-24 comp-off, ARGB comp-on). Session spawns the WM
+/// first, so this normally returns immediately.
+pub fn wait_comp_decision(conn: &Conn, root: Window) {
+    for _ in 0..100 {
+        if comp_decision(conn, root).is_some() { return; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 pub fn comp_off(conn: &Conn, root: Window) -> bool {
     // v0.0.28: atom + value cached (200 ms TTL). This was TWO
     // round-trips per call and shell loops/draws call it per

@@ -1189,6 +1189,8 @@ impl Dock {
             let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
             if let Some(rects) = &bounding_rects {
                 markhor_render::forget_shaped_cache(self.win);
+                markhor_render::drop_backing_store(&self.conn, self.win);
+                markhor_render::note_shape_rects(self.win, rects);
                 if let Ok(region) = self.conn.generate_id() {
                     let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, rects);
                     let _ = x11rb::protocol::xfixes::set_window_shape_region(
@@ -1328,6 +1330,7 @@ impl Dock {
             // Manual shape: the shaped cache no longer
             // describes the server state (v0.0.211).
             markhor_render::forget_shaped_cache(self.win);
+            markhor_render::note_shape_rects(self.win, &[]); // full present, no GC clip
             let _ = self.conn.flush();
             self.scene.invalidate_present();
         }
@@ -1449,6 +1452,8 @@ impl Dock {
             self.shape_b_key = bkey;
             if let Some(rects) = &bounding_rects {
                 markhor_render::forget_shaped_cache(self.win);
+                markhor_render::drop_backing_store(&self.conn, self.win);
+                markhor_render::note_shape_rects(self.win, rects);
                 if let Ok(region) = self.conn.generate_id() {
                     let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, rects);
                     let _ = x11rb::protocol::xfixes::set_window_shape_region(
@@ -2045,6 +2050,7 @@ fn main() {
         }
     };
     let root = markhor_x11::root(&conn, screen);
+    markhor_x11::wait_comp_decision(&conn, root); // 0.1.1 depth pick
     let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
     let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
     let theme = LiveTheme::new();
@@ -2074,7 +2080,12 @@ fn main() {
     // though the pointer polling fires correctly.
     let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_state, AtomEnum::ATOM, &[atoms.net_wm_state_above]);
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-dock");
-    let _ = conn.map_window(win);
+    // 0.1.1: NOT mapped yet. The window used to map at
+    // 400x80+0+0 unshaped, then configure+shape in the first
+    // draw — on older Xorg the black background fill in the
+    // corners was never undone (real-server black corners).
+    // First draw configures and shapes it unmapped; only
+    // then does it map (below).
     let _ = conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
     conn.flush().unwrap();
 
@@ -2125,6 +2136,10 @@ fn main() {
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
+    dock.draw(); // configure + shape while unmapped (0.1.1)
+    let _ = dock.conn.map_window(dock.win);
+    dock.scene.invalidate_present();
+    let _ = dock.conn.flush();
     dock.draw();
     println!("DOCK_READY items={}", dock.items.len());
     markhor_core::log("markhor-dock", &format!("DOCK_READY items={}", dock.items.len()));
