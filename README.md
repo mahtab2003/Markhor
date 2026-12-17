@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/logo/markhor-circle.svg" width="180" alt="Markhor logo — a leaping markhor in a circle">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/markhor-circle-white.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/markhor-circle.svg">
+    <img src="assets/logo/markhor-circle.svg" width="180" alt="Markhor logo — a leaping markhor in a circle">
+  </picture>
 </p>
 
 <h1 align="center">Markhor</h1>
@@ -16,11 +20,46 @@ compositor, a menu bar, a Dock, and a full set of first-party apps —
 with every size, colour, radius, duration and spacing value living in
 live-reloaded TOML tokens instead of hard-coded numbers.
 
-> **Status: 0.0.x, in active development.** Markhor is usable and
-> heavily proof-tested (hundreds of unit tests plus scripted
-> screenshot/interaction gates in `scripts/`), but it has not had a
-> stable release yet. Expect rough edges, and read `STATUS.md` for the
-> honest, version-by-version record — including the known limits.
+> **Markhor 0.1** (2026-12-17) — the first tagged release.
+> Versioning continues upward from here: **0.1, 0.1.1, 0.2, …**
+> The long 0.0.x series before it is development history,
+> recorded version by version in `STATUS.md`, known limits
+> included. Markhor is usable and heavily proof-tested (hundreds
+> of unit tests plus scripted screenshot/interaction gates in
+> `scripts/`), but 0.1 is a first release, not a stable one.
+> Expect rough edges.
+
+## A note before you install
+
+This project was started as a **hobby**, so **errors and issues
+are expected**. It is being done using **AI-assisted coding**,
+human-directed by **Mahtab (NXTSDEV)** — the design decisions,
+the testing, the screenshots that get sent back with "fix the
+spacing", and the final say are human; a lot of the code is
+written with AI assistance, then built, tested and proof-gated
+before it ships. That is stated plainly here rather than hidden,
+because you should know what you are running.
+
+What that means in practice: the test suite and the scripted
+proofs are real and you can run them yourself, the known limits
+are written down instead of papered over, and there will still be
+bugs the proofs did not catch — especially on hardware and
+distros it has not been tried on. **Issues are welcome**, and so
+are fixes: see [`CONTRIBUTING.md`](CONTRIBUTING.md). If you need
+a desktop that never surprises you, use a mature one and try
+Markhor in a VM or a second session first.
+
+## Screenshots
+
+| Light | Dark (compositor off, as in a remote session) |
+|---|---|
+| ![Markhor desktop, light](docs/screenshots/v0.1/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/v0.1/desktop-dark-comp-off.png) |
+| ![Settings — About, Markhor 0.1](docs/screenshots/v0.1/about-light.png) | ![Lock screen, dark](docs/screenshots/v0.1/lock-dark.png) |
+
+More, including the customisable login screen, in
+`docs/screenshots/`. These are scripted proof screenshots of the
+real session, not mock-ups.
+
 
 ## What's inside
 
@@ -72,7 +111,30 @@ familiar, ours enough to be honest: **Minder** (files), **Moonlight**
 **Hot Edges**, **Places**, **Magic Lamp** minimise, **Sticky Notes**,
 **Voice Notes**.
 
-## Build and install
+## Install (Debian / Ubuntu, .deb)
+
+Download `markhor_0.1_amd64.deb` and `SHA256SUMS` from the
+[0.1 release](https://github.com/mahtab2003/Markhor/releases),
+verify, and install:
+
+```sh
+sha256sum -c SHA256SUMS
+sudo apt install ./markhor_0.1_amd64.deb
+```
+
+`apt install ./…` pulls the dependencies (fonts-inter, libpam,
+cairo/pango, librsvg2-bin, x11-xserver-utils) for you; plain
+`dpkg -i` does not. Then log out and pick **Markhor** in your
+display manager's session menu. Markhor is an **X11** session —
+it does not replace a Wayland compositor, and your existing
+desktop stays installed and selectable. From a TTY, `markhor`
+starts the supervisor. To remove it: `sudo apt remove markhor`
+(your `~/.config/markhor` is left alone).
+
+The .deb is amd64. On another architecture, or if you would
+rather see what you are running, build it:
+
+## Build from source
 
 Debian/Ubuntu, X11. You need a Rust toolchain plus cairo/pango
 development libraries, `librsvg2-bin`, `fonts-inter` and PAM headers
@@ -84,8 +146,6 @@ cargo test
 sh scripts/package.sh        # builds markhor_<version>_<arch>.deb
 ```
 
-Install the .deb, then pick **Markhor** in your display manager's
-session menu. From a TTY, `markhor` starts the supervisor.
 
 Upgrading from the project's pre-rename builds: your configuration
 and data are **copied** across automatically on first start
@@ -100,8 +160,44 @@ overwritten. The Debian package declares `Provides` / `Replaces` /
 Everything visual is a token: `~/.config/markhor/theme.toml` and
 `~/.config/markhor/metrics.toml`, live-reloaded with no restart, plus
 per-component TOML beside them, theme presets, and a Theme Editor in
-Settings. See `docs/CUSTOMISATION.md`, `docs/USER-GUIDE.md` and
-`docs/DEVELOPMENT.md`.
+Settings. See the [customisation guide](docs/CUSTOMISATION.md) (tokens,
+presets, positioning, the login screen, recipes), the
+[user guide](docs/USER-GUIDE.md) and
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
+
+## Known issues in 0.1
+
+Honest list, not exhaustive — `STATUS.md` has the full record.
+
+- **No display-manager greeter of its own.** The customisable
+  login screen is Markhor's PAM lock screen; the screen before
+  you log in still belongs to LightDM/xrdp. Opt-in styling files
+  ship in `/usr/share/markhor/greeter` (never auto-applied, not
+  yet tested against a live LightDM/xrdp).
+- **X11 only.** No Wayland session.
+- **No Secret Service of its own** yet; GTK3 built-in choosers,
+  Qt apps and ScreenCast get theme/portal integration, not a
+  fully Markhor-drawn surface.
+- Wallpaper **Span** and per-display wallpapers are deferred;
+  login wallpaper slideshow and entrance animations too.
+- Some hardware paths (brightness, Bluetooth, battery, printers,
+  polkit correct-password on every setup) are probe-, fixture- or
+  simulation-proved rather than proved on a wide range of real
+  machines. Tiles appear only when the hardware does, and say so
+  when it does not.
+- Tested mainly on Debian/Ubuntu, including compositor-off remote
+  (RDP/Xvfb) sessions. Other distros, HiDPI mixes and multi-GPU
+  setups will find bugs. Please report them.
+- It is a hobby project built with AI-assisted coding (above):
+  expect errors, and keep your previous session installed.
+
+## Contributing
+
+Issues, fixes, themes and docs welcome — branch from `dev`, pull
+request to `dev`. Build/test instructions, the token and spacing
+rules, asset licence rules and the no-Apple-assets rule are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 
 ## Credits and licences
 

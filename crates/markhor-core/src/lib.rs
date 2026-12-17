@@ -9,8 +9,15 @@ pub mod names;
 
 pub type MarkhorResult<T> = Result<T, String>;
 
+/// User-facing version (0.1 release, 2026-12-17). Cargo needs
+/// full semver (0.1.0); Markhor is versioned 0.1, 0.1.1, 0.2 ...
+/// so a trailing ".0" patch is not shown. 0.1.1 stays 0.1.1.
 pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    display_version(env!("CARGO_PKG_VERSION"))
+}
+
+pub fn display_version(v: &str) -> &str {
+    v.strip_suffix(".0").unwrap_or(v)
 }
 
 /// Night Mode display values (Control Hub toggle, v0.0.213;
@@ -2779,5 +2786,16 @@ mod keybind_tests {
         assert!(old.join("dock.toml").exists(), "old copy left untouched");
         assert!(new.join(".migrated-from-legacy").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn display_version_scheme() {
+        assert_eq!(crate::display_version("0.1.0"), "0.1");
+        assert_eq!(crate::display_version("0.1.1"), "0.1.1");
+        assert_eq!(crate::display_version("0.2.0"), "0.2");
+        assert_eq!(crate::version(), "0.1");
     }
 }

@@ -21,7 +21,8 @@ cargo build -p markhorctl 2>/dev/null || cargo build -p markhorctl
 # plainly instead of looking like a packaging miss.
 command -v rsvg-convert >/dev/null || { echo "ICON_GATE_FAIL: rsvg-convert not installed (librsvg2-bin) — install it; SVG icons cannot rasterize without it"; exit 1; }
 ./scripts/package.sh >/tmp/markhor-pkg-$RUN_ID.log 2>&1
-DEB=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/markhor_\1_amd64.deb/')
+VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/'); VER=${VER%.0} # 0.1 scheme: Cargo 0.1.0 -> 0.1
+DEB="markhor_${VER}_amd64.deb"
 [ -f "$DEB" ] || { echo "ICON_GATE_FAIL: no .deb $DEB"; exit 1; }
 ROOT=$(mktemp -d /tmp/markhor-cleanroot.XXXXXX)
 trap 'rm -rf "$ROOT" /tmp/markhor-cleanroot-home-$RUN_ID' EXIT

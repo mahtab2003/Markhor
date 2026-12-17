@@ -10,6 +10,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+# 0.1 scheme: Cargo 0.1.0 -> package 0.1 (0.1.1 unchanged)
+VERSION=${VERSION%.0}
 ARCH=$(dpkg --print-architecture)
 OUT="markhor_${VERSION}_${ARCH}.deb"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/markhor-pkg.XXXXXX")
@@ -119,6 +121,7 @@ install -m 0644 README.md "$STAGE/usr/share/doc/markhor/README.md"
 install -m 0644 THIRD_PARTY.md "$STAGE/usr/share/doc/markhor/THIRD_PARTY.md"
 install -m 0644 docs/USER-GUIDE.md "$STAGE/usr/share/doc/markhor/USER-GUIDE.md"
 install -m 0644 docs/CUSTOMISATION.md "$STAGE/usr/share/doc/markhor/CUSTOMISATION.md"
+install -m 0644 CONTRIBUTING.md "$STAGE/usr/share/doc/markhor/CONTRIBUTING.md"
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: markhor

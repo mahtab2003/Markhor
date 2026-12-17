@@ -22022,3 +22022,50 @@ markhor_0.0.249_amd64.deb 24,961,578 B sha256
 9bc7a76e3c54330176e2972e882ba1ea65e85ef185712fa6ec67712bb0464d42.
 Not installed on any VPS by this slice; owner playtest
 remains the acceptance gate; not accepted.
+
+## 0.1 — first tagged release (2026-12-17)
+
+Owner order 2026-12-17: tag 0.1, continue upward from then on, a
+release on the tag, theme-aware README logo, customisation and
+contribution guides, and an honest note that this project was
+started as a hobby, errors and issues are expected, and it is
+being done using AI-assisted coding.
+
+Versioning from here: **0.1, 0.1.1, 0.2, …** upward. The 0.0.x
+series above (to v0.0.249) is development history. Cargo carries
+full semver internally (0.1.0); the user-facing version drops a
+trailing ".0" in one place (markhor-core::display_version, unit
+tested), and scripts/package.sh + the clean-root gate do the same,
+so About, `markhor --version`, markhorctl and the .deb all say
+exactly 0.1. No behaviour change beyond the version string and
+docs in this round; 0.1 is v0.0.249's desktop, released.
+
+README: GitHub `<picture>` with prefers-color-scheme — white logo
+(assets/logo/markhor-circle-white.svg) on dark, dark logo
+(markhor-circle.svg) on light, dark as the fallback img; hobby /
+errors-expected / AI-assisted-coding / human-directed by Mahtab
+(NXTSDEV) note in the owner's spirit; what Markhor is, features,
+real proof screenshots (docs/screenshots/v0.1), Debian/Ubuntu .deb
+install with checksum verification, known issues (no own greeter,
+X11 only, no own Secret Service, Span/per-display deferred,
+hardware paths partly fixture/simulated-proved), credits/licences,
+Apple disclaimer. New CONTRIBUTING.md (issues, build/test/proofs,
+PRs to dev only, tokens/spacing/no-dead-toggles rules, asset
+licence rules, no Apple trademarks or assets, AI-assisted
+contributions, versioning). docs/CUSTOMISATION.md brought current
+with login.toml and the Login Screen page (it predated v0.0.248/249).
+
+Gates: cargo test 586/586/0 (1 new display-version test), explicit
+build + examples, audits green (hardcoded 146, wiring 112/24,
+text-scale, spacing, card-padding, glyphs 39, icons-per-pack 7,
+gtk-surfaces 15, guide 220), V01_PROOF_OK (desktop light/dark
+comp-off, start menu, About light/dark inspected — "Markhor 0.1 by
+NXTSDEV" and "Markhor 0.1 (GPL-3.0-or-later)", lock dark,
+migration kept, CLI version asserted exactly), DAILY_DRIVER_OK,
+clean-root icons 21/21 from the built .deb. V151 not re-run: code
+touched only in the version string, no rendering/motion path.
+.deb markhor_0.1_amd64.deb, Version: 0.1, 24,971,232 B, sha256
+11e703b4b6ea9f82c02059fc9ab1ccefcc6a9bdc6b187d0779aa8fbfebe291aa.
+Published to github.com/mahtab2003/Markhor (dev, tag v0.1) from
+the scrubbed public tree. Not installed on any VPS by this round;
+owner playtest remains the acceptance gate; not accepted.

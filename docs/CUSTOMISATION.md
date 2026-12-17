@@ -5,7 +5,7 @@ baked into the Rust code. You never need to recompile to change
 styling or positioning. There are three layers, from easiest to
 deepest:
 
-1. **Settings GUI** — 32 pages. Start with **Settings → Theme
+1. **Settings GUI** — every page. Start with **Settings → Theme
    Editor** for colours, geometry sliders, presets and positioning,
    and **Appearance** for mode/accent/font/icon theme.
 2. **TOML files** in `~/.config/markhor/` — edit, save, and the
@@ -83,6 +83,7 @@ Resolution order for metrics: **built-in defaults ← theme.toml
 | `corners.toml` | `top_left`, `top_right`, `bottom_left`, `bottom_right` → `none`, `mission-control`, `launchpad`, `notification-center`, `lock-screen`, `show-desktop` | markhor-wm |
 | `notify.toml` | `dnd`, `disabled_apps` (array) | markhor-notify |
 | `lock.toml` | `lock_idle_minutes`, `saver_idle_minutes`, `require_password` | markhor-session, markhor-saver |
+| `login.toml` | Login / lock screen: `preset`, box position/offsets/style/opacity/radius, `density`, picture, greeting, clock size/weight/font/seconds, date format, wallpaper/gradient/solid, logo, password field style, power buttons, keyboard/session chips, accent (see Login screen below) | markhor-lock, Settings preview |
 | `wm.toml` | `comp_mode` (`auto`/`on`/`off` — applies at next login) | markhor-wm |
 | `display.toml` | `mode` (`"1920x1080"`), `scale` | markhor-session (login), Settings applies live |
 | `keyboard.toml` | `repeat_delay`, `repeat_rate` | markhor-session, Settings |
@@ -453,6 +454,42 @@ floored at 10) unless you pin them explicitly in `metrics.toml`.
 
 ---
 
+## Login / lock screen — `login.toml`
+
+**Settings → Login Screen** is the easy way: a live preview at the
+top, one-click presets (Classic / Centre Card / Left Minimal /
+Minimal — your greeting, picture, wallpaper and accent are kept),
+and a preview modal with Apply/Cancel for every multi-value field.
+Cancel writes nothing. Everything is stored in
+`~/.config/markhor/login.toml` and the lock screen reloads it on
+every draw, so hand edits apply live too.
+
+What you can change: login box position (centre/left/right/top/
+bottom) plus x/y offsets (clamped on screen), box style (card /
+minimal / no box), opacity and corner radius, spacing density
+(compact / balanced / spacious — one measured spacing system, so
+elements never touch or overlap, including at large text sizes),
+user picture (show/hide, size, circle/squircle, ring, custom image
+— otherwise `~/.face`, otherwise your initial), user name,
+greeting text, clock (position, size, weight, font, 12/24-hour,
+seconds), date (full/short/numeric, or hidden), background (your
+wallpaper, an own login wallpaper, gradient, or solid; blur and
+dim), Markhor logo (show/hide, size, position, auto/white/black/
+accent), password field (pill/rounded/underlined), Sleep/Restart/
+Shut Down buttons (real logind actions, off by default, they never
+unlock the session), keyboard-layout and session-name chips, and
+the accent colour. **Lock Now** previews it for real; **Reset
+Defaults** restores the classic screen.
+
+Honest scope: this shapes Markhor's own PAM lock screen. Markhor
+ships no display-manager greeter yet, so the screen *before* you
+log in still belongs to LightDM (or xrdp). Opt-in styling files
+for those ship in `/usr/share/markhor/greeter` — read its README;
+they are never applied automatically. There is deliberately no
+log-out button on the lock screen: that would be an
+unauthenticated session action.
+
+
 ## Positioning
 
 What you can move/resize, and how:
@@ -491,6 +528,7 @@ immediately either way.
 | **Theme Editor** | Presets (apply/save/export/import), revert/reset, every colour (palette + hex + RGB sliders), surface opacity, geometry sliders, positioning mirrors |
 | Wallpaper | Wallpaper choice |
 | Screen Saver / Lock Screen | Idle timeouts, require password |
+| Login Screen | Presets, live preview, box position/style/spacing density, picture, greeting, clock/date, background, logo, password field, power buttons, chips, accent; preview modals with Apply/Cancel |
 | Focus | Do Not Disturb |
 | Motion & Animation | Animation speed, Reduce Motion, performance profile, frame rate |
 | Desktop & Dock | Dock size/magnification/autohide/reserve space (overlay default)/recents/minimise effect/hot corners |
