@@ -21943,3 +21943,82 @@ CUSTOMIZE_PROOF_OK, V151 dropouts=0 (comp-on 1884 + comp-off
 sha256 474ebdf5990c82b8dd3ba50a3d8f40290afa2f07facb85cc7ab8f7ed291c80af.
 Not installed on any VPS (not touched or probed); owner
 playtest remains the acceptance gate; not accepted.
+
+## v0.0.249 — Login restyle, more customisation, Dock-above-lock fix (2026-12-17)
+
+Owner: "restyle login screen, same spacing issues between
+elements, add further customization options in it". Root
+causes named: the v0.0.248 layout was font-independent hand
+row heights (greeting 38 / user 44 / avatar gap 14 / pad 28,
+316x34 pill), the Settings preview used different type from
+the lock (82 px clock vs 4.5x font), clock/message/logo/
+power could overlap. Now ONE spacing system in
+markhor-core::login (pad/avatar/text/field/clock/block
+tokens, density compact/balanced/spacious), font-aware type
+shared by lock and preview, line boxes measured from ink
+(1.42x; 1.22x let serif clock ink touch the box), column
+centred in the area below the clock and above the power
+row, message row always reserved, clock edge-clamped by
+measured width. Measured (LOCK_LAYOUT + screenshot ink,
+centre card): pad 32 top = 32 bottom, avatar gap 16
+(23 to greeting ink), greeting-user ink 12, user-field ink
+20, field inset 42 each side, pill 252x38, clock-to-box 64;
+before: pad 28, avatar 14, rows 38/44 regardless of font,
+pill 316x34 inset 32. Large text (font 20, 640 wide): box
+399x306, pill 306x46, power buttons grow, nothing overlaps.
+
+New real options (Settings -> Login Screen, live preview,
+preview modals Apply/Cancel, all in login.toml, all applied
+by markhor-lock): presets Classic / Centre Card / Left
+Minimal / Minimal (one click, greeting/picture/wallpaper/
+accent kept), spacing density, clock size/weight/font
+(theme/sans/serif/mono)/seconds, date format full/short/
+numeric, picture ring none/accent/white, password field
+pill/rounded/underlined, background wallpaper/gradient/
+solid, logo style auto/white/black/accent, keyboard-layout
+chip (real setxkbmap) and session-name chip. Deferred
+honestly: wallpaper slideshow folder, entrance animations.
+
+Floating Dock above the lock screen FIXED. Root cause: the
+lock had no _NET_WM_STATE_ABOVE and the Dock's 400 ms
+restack slots above the topmost non-ABOVE window. Lock is
+now ABOVE + _MARKHOR_LOCK; the Dock unmaps outright while a
+viewable lock window exists (window itself is the signal,
+kill-safe) and returns after. Proof asserts Dock
+IsUnMapped while locked, lock topmost, typed dots reach the
+field through the grab, Dock IsViewable after.
+
+LightDM/xrdp: opt-in styling files ship in
+/usr/share/markhor/greeter (lightdm-gtk-greeter config with
+Markhor wallpaper/icons/font/clock/logo, xrdp ls_* snippet
++ BMP logo, README with limits). NOT auto-applied, NOT
+tested against live LightDM/xrdp this slice; Markhor still
+ships no greeter of its own — own greeter plan recorded in
+packaging/greeter/README.md as the next slice.
+
+Server install-smoke findings folded in: .deb Depends now
+include libcairo2, libpango-1.0-0, libpangocairo-1.0-0,
+libgobject-2.0-0; Dock black corners comp-off did not
+reproduce locally (proof asserts corner pixels are
+wallpaper, widgets visible) and a compositor flip now
+forgets every Dock shape cache so the startup race cannot
+leave a stale shape — retest on that box still owed;
+Firefox pin hidden when no Firefox binary exists; About
+shows threads beside physical cores and omits a bare
+"Device" GPU row. Widgets-invisible did not reproduce
+locally (20,889 light px in the clock widget comp-off).
+
+Gates: cargo test 585/585/0, explicit build + examples,
+audits green (hardcoded 146, wiring 112/24, text-scale,
+spacing, card-padding, glyphs 39, icons-per-pack 7,
+gtk-surfaces 15, guide 220), V249_PROOF_OK (Settings +
+spacing modal byte-exact cancel + preset click, lock in
+centre-card/left-minimal-compact/right-power dark comp-off/
+gradient-underline/bottom-solid/narrow-640/narrow-large-
+text, shots inspected), clean-root icons 21/21,
+DAILY_DRIVER_OK, CUSTOMIZE_PROOF_OK, V151 dropouts=0
+(comp-on 1374 + comp-off 1458 frames). .deb
+markhor_0.0.249_amd64.deb 24,961,578 B sha256
+9bc7a76e3c54330176e2972e882ba1ea65e85ef185712fa6ec67712bb0464d42.
+Not installed on any VPS by this slice; owner playtest
+remains the acceptance gate; not accepted.

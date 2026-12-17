@@ -378,11 +378,14 @@ fn pin_spec(id: &str) -> Option<DockItem> {
             // (v0.0.161: the VPS had none installed and the pin
             // exec'd a missing binary). Fall back to "firefox"
             // so the failure notification can name it.
+            // v0.0.249 (server smoke): no Firefox installed =
+            // no pin at all, never a dead icon. Installing
+            // it later brings the pin back on the next
+            // items rebuild.
             let bin = ["firefox", "firefox-esr"]
                 .iter()
                 .find(|b| markhor_core::apps::exe_exists(b))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "firefox".into());
+                .map(|s| s.to_string())?;
             Some(item("Firefox", "firefox", Some(vec![bin]), None))
         }
         "settings" => Some(item("Settings", "markhor-settings", Some(vec!["markhor-settings".into()]), None)),
@@ -451,6 +454,9 @@ struct Dock {
     /// v0.0.31: unmapped because Markpad is open (separate
     /// from the auto-hide `hidden` slide-down state).
     launchpad_hidden: bool,
+    /// v0.0.249: unmapped because the lock screen is up.
+    lock_hidden: bool,
+    lock_check_at: std::time::Instant,
     launchpad_atom: Atom,
     /// Last stale-property check while launchpad_hidden (a
     /// crashed launcher must not leave the Dock unmapped).
@@ -1616,6 +1622,46 @@ impl Dock {
         }
     }
 
+    /// v0.0.249 (owner bug: floating Dock above the lock
+    /// screen): while a viewable _MARKHOR_LOCK window
+    /// exists the Dock unmaps outright — no stacking race
+    /// can show it, and a killed lock leaves no stale
+    /// property behind (the window itself is the signal).
+    /// Checked on the same 400 ms cadence as the restack.
+    fn sync_lock(&mut self) {
+        if self.lock_check_at.elapsed().as_millis() < 300 { return; }
+        self.lock_check_at = std::time::Instant::now();
+        let locked = self.conn.query_tree(self.root).ok()
+            .and_then(|c| c.reply().ok())
+            .map(|tree| tree.children.iter().any(|w| {
+                *w != self.win
+                    && !markhor_x11::get_cardinals(&self.conn, *w, self.atoms.markhor_lock).is_empty()
+                    && self.conn.get_window_attributes(*w).ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|a| a.map_state == MapState::VIEWABLE)
+                        .unwrap_or(false)
+            })).unwrap_or(false);
+        if locked && !self.lock_hidden {
+            self.lock_hidden = true;
+            self.hide_label();
+            self.label_pending = None;
+            let _ = self.conn.unmap_window(self.win);
+            let _ = self.conn.flush();
+            println!("DOCK_HIDDEN lock-screen");
+            markhor_core::log("markhor-dock", "DOCK_HIDDEN lock-screen");
+        } else if !locked && self.lock_hidden {
+            self.lock_hidden = false;
+            if !self.launchpad_hidden {
+                let _ = self.conn.map_window(self.win);
+                self.scene.invalidate_present();
+                let _ = self.conn.flush();
+                self.draw();
+            }
+            println!("DOCK_SHOWN lock-gone");
+            markhor_core::log("markhor-dock", "DOCK_SHOWN lock-gone");
+        }
+    }
+
     fn launcher_window_mapped(&self) -> bool {
         let Ok(cookie) = self.conn.query_tree(self.root) else { return true };
         let Ok(tree) = cookie.reply() else { return true };
@@ -2071,6 +2117,8 @@ fn main() {
         backdrop_stale: true,
         hidden: false,
         launchpad_hidden: false,
+        lock_hidden: false,
+        lock_check_at: std::time::Instant::now(),
         launchpad_atom,
         lp_check_at: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),
@@ -2109,6 +2157,7 @@ fn main() {
         // v0.0.31: Markpad open/close (also on PropertyNotify
         // below; the poll makes it robust to a missed event).
         dock.sync_launchpad();
+        dock.sync_lock();
         // v0.0.19 dock label delay: show only after
         // dock_label_delay_ms of continuous hover on the same
         // icon (label_pending is (re)armed on every hover change
@@ -2161,6 +2210,18 @@ fn main() {
             let co = markhor_x11::comp_off(&dock.conn, dock.root);
             if co != last_comp_off {
                 last_comp_off = co;
+                // v0.0.249 (server smoke: black Dock corners
+                // comp-off on a fresh install, clean in
+                // local comp-off proofs): the startup race
+                // can leave a comp-on halo/full shape cached
+                // as "already applied" when the WM publishes
+                // comp-off. A compositor flip now forgets
+                // every shape cache, so the next draw
+                // re-shapes from scratch either way.
+                dock.shape_b_key = (0, 0, 0, 0, false, 0, Vec::new());
+                dock.shape_key = (0, 0, 0, 0, Vec::new());
+                markhor_render::forget_shaped_cache(dock.win);
+                dock.scene.invalidate_present();
                 dock.draw();
             }
         }
@@ -2298,7 +2359,7 @@ fn main() {
         // holds us unmapped. The label, when shown,
         // re-raises above the Dock.
         if last_restack.elapsed().as_millis() >= 400
-            && !dock.hidden && !dock.launchpad_hidden && !dock.menu.is_open()
+            && !dock.hidden && !dock.launchpad_hidden && !dock.lock_hidden && !dock.menu.is_open()
         {
             last_restack = std::time::Instant::now();
             // Only restack when a non-ABOVE window (a
@@ -2396,6 +2457,7 @@ fn main() {
             }
             Event::PropertyNotify(e) => {
                 dock.sync_launchpad();
+        dock.sync_lock();
                 if e.atom == dock.atoms.net_client_list {
                     band_cache = None;
                     fs_cache = None;

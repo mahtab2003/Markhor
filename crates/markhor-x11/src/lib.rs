@@ -147,6 +147,7 @@ atoms! {
     markhor_cmd => b"_MARKHOR_CMD",
     markhor_app_name => b"_MARKHOR_APP_NAME",
     markhor_last_anim_ms => b"_MARKHOR_LAST_ANIM_MS",
+    markhor_lock => b"_MARKHOR_LOCK",
 }
 
 /// Find a depth-32 ARGB visual on the screen, creating a colormap for it.

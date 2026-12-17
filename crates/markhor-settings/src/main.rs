@@ -947,6 +947,53 @@ fn login_choices(key: &str) -> (&'static str, &'static [(&'static str, &'static 
             ("top-left", "Top Left", "The Markhor logo in the top-left corner."),
             ("bottom", "Bottom Centre", "The Markhor logo centred at the bottom."),
         ]),
+        "density" => ("Spacing", &[
+            ("compact", "Compact", "Tighter padding and gaps throughout."),
+            ("balanced", "Balanced", "The standard Markhor spacing."),
+            ("spacious", "Spacious", "More air between every element."),
+        ]),
+        "clock_size" => ("Clock Size", &[
+            ("small", "Small", "A modest clock."),
+            ("medium", "Medium", "The standard lock clock."),
+            ("large", "Large", "A big statement clock."),
+        ]),
+        "clock_weight" => ("Clock Weight", &[
+            ("normal", "Regular", "Light, quiet numerals."),
+            ("semibold", "Semibold", "In between."),
+            ("bold", "Bold", "Strong numerals."),
+        ]),
+        "clock_font" => ("Clock Font", &[
+            ("theme", "Theme Font", "Follow the desktop font."),
+            ("sans", "Sans", "The system sans font."),
+            ("serif", "Serif", "The system serif font."),
+            ("mono", "Monospaced", "Fixed-width numerals."),
+        ]),
+        "date_format" => ("Date Format", &[
+            ("full", "Full", "Thursday, December 17."),
+            ("short", "Short", "Thu 17 Dec."),
+            ("numeric", "Numeric", "2026-12-17."),
+        ]),
+        "avatar_ring" => ("Picture Ring", &[
+            ("none", "None", "No ring around the picture."),
+            ("accent", "Accent", "A ring in the login accent colour."),
+            ("white", "White", "A white ring."),
+        ]),
+        "input_style" => ("Password Field", &[
+            ("pill", "Pill", "The classic rounded pill."),
+            ("rounded", "Rounded", "A softly rounded rectangle."),
+            ("underline", "Underlined", "Just a line, no box."),
+        ]),
+        "logo_variant" => ("Logo Style", &[
+            ("auto", "Automatic", "White on dark, black on light."),
+            ("white", "White", "The white Markhor circle."),
+            ("black", "Black", "The black Markhor circle."),
+            ("accent", "Accent", "The Markhor head in the accent colour."),
+        ]),
+        "background" => ("Login Background", &[
+            ("wallpaper", "Wallpaper", "Your wallpaper, blurred if you like."),
+            ("gradient", "Gradient", "A deep accent gradient."),
+            ("solid", "Solid", "The plain theme background."),
+        ]),
         _ => ("Login Accent", &[
             ("theme", "Theme", "Follow the desktop accent colour."),
             ("blue", "Blue", "Blue password ring."),
@@ -973,7 +1020,7 @@ fn login_value_label(key: &str, value: &str) -> String {
 fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32),
                        c: &markhor_core::login::LoginCfg,
                        m: &markhor_theme::Metrics, t: &Theme) {
-    use markhor_core::login::login_layout;
+    use markhor_core::login::login_layout_font;
     let (dw, dh) = (1280.0f64, 720.0f64);
     let s = (rect.2 as f64 / dw).min(rect.3 as f64 / dh).max(0.01);
     let ox = rect.0 as f64 + (rect.2 as f64 - dw * s) / 2.0;
@@ -990,8 +1037,15 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         spec.change_with_appearance = false;
         spec.dark_file = None;
     }
-    markhor_render::paint_wallpaper(ctx, &spec, t, 0.0, 0.0, dw, dh);
-    if c.wallpaper_blur || c.wallpaper_dim > 0.0 {
+    let accent0 = c.accent_hex().map(|h| t.colors.c(h))
+        .unwrap_or_else(|| t.colors.c(&t.colors.accent));
+    if c.background == "wallpaper" {
+        markhor_render::paint_wallpaper(ctx, &spec, t, 0.0, 0.0, dw, dh);
+    } else {
+        markhor_render::paint_login_ground(ctx, dw, dh, &c.background,
+            accent0, t.colors.c(&t.colors.background));
+    }
+    if c.background == "wallpaper" && (c.wallpaper_blur || c.wallpaper_dim > 0.0) {
         // The real screen frost-blurs; the preview
         // shows the dim plus a light scrim so blur
         // on/off still reads at this size.
@@ -1000,8 +1054,10 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         ctx.rectangle(0.0, 0.0, dw, dh);
         let _ = ctx.fill();
     }
-    let l = login_layout(1280, 720, c);
-    let white = Rgba(1.0, 1.0, 1.0, 0.96);
+    let mut l = login_layout_font(1280, 720, c, m.font_size);
+    let dark_ground = c.background != "solid" || t.mode == "dark";
+    let white = if dark_ground { Rgba(1.0, 1.0, 1.0, 0.97) }
+        else { t.colors.c(&t.colors.text) };
     let ink = if c.style == "card" { t.colors.c(&t.colors.text) } else { white };
     let accent = c.accent_hex().map(|h| t.colors.c(h))
         .unwrap_or_else(|| t.colors.c(&t.colors.accent));
@@ -1011,12 +1067,27 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
             &m.font_family, size, wgt, col, text, true);
     };
     if c.clock_position != "hidden" {
+        // Same measured edge clamp as the real lock.
+        let sample = match (c.clock_format.as_str(), c.clock_seconds) {
+            ("12", true) => "5:45:09 PM", ("12", false) => "5:45 PM",
+            (_, true) => "17:45:09", _ => "17:45" };
+        let (tw, _) = markhor_render::text_size(ctx, c.clock_family(&m.font_family),
+            l.ty.clock, markhor_render::login_weight(&c.clock_weight), sample);
+        let half = tw / 2.0 + 16.0;
+        if half * 2.0 < dw { l.clock_cx = l.clock_cx.clamp(half, dw - half); }
         if c.show_date {
-            centred(l.clock_cx, l.date_y, 26.0,
-                markhor_render::Weight::Semibold, white, "Wednesday, December 17");
+            centred(l.clock_cx, l.date_y, l.ty.date,
+                markhor_render::Weight::Semibold, white,
+                match c.date_format.as_str() {
+                    "short" => "Thu 17 Dec", "numeric" => "2026-12-17",
+                    _ => "Thursday, December 17" });
         }
-        centred(l.clock_cx, l.clock_y, 82.0, markhor_render::Weight::Bold,
-            white, if c.clock_format == "12" { "5:45 PM" } else { "17:45" });
+        markhor_render::draw_text_box(ctx, l.clock_cx - 400.0, l.clock_y, 800.0,
+            c.clock_family(&m.font_family), l.ty.clock,
+            markhor_render::login_weight(&c.clock_weight), white,
+            match (c.clock_format.as_str(), c.clock_seconds) {
+                ("12", true) => "5:45:09 PM", ("12", false) => "5:45 PM",
+                (_, true) => "17:45:09", _ => "17:45" }, true);
     }
     if c.style == "card" {
         markhor_render::fill_rounded(ctx, l.box_x as f64, l.box_y as f64,
@@ -1065,36 +1136,53 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
                 t.colors.c(&t.colors.text), &initial, true);
         }
     }
+    if c.show_avatar && c.avatar_ring != "none" {
+        let size = c.avatar_size as f64;
+        let radius = if c.avatar_shape == "squircle" { size * 0.28 } else { size / 2.0 };
+        markhor_render::stroke_rounded(ctx, l.cx - size / 2.0 - 3.0,
+            l.avatar_y as f64 - 3.0, size + 6.0, size + 6.0, radius + 3.0,
+            if c.avatar_ring == "white" { Rgba(1.0, 1.0, 1.0, 0.95) } else { accent }, 3.0);
+    }
     if !c.greeting.is_empty() {
-        centred(l.cx, l.greeting_y as f64, 24.0,
+        centred(l.cx, l.greeting_y as f64, l.ty.greeting,
             markhor_render::Weight::Normal, ink, &c.greeting);
     }
     if c.show_username {
-        centred(l.cx, l.user_y as f64, 28.0,
+        centred(l.cx, l.user_y as f64, l.ty.user,
             markhor_render::Weight::Semibold, ink, &user);
     }
-    markhor_render::fill_rounded(ctx, l.cx - l.pill_w / 2.0, l.pill_y as f64,
-        l.pill_w, 34.0, 17.0, Rgba(1.0, 1.0, 1.0, 0.92));
-    markhor_render::stroke_rounded(ctx, l.cx - l.pill_w / 2.0, l.pill_y as f64,
-        l.pill_w, 34.0, 17.0, accent, 2.5);
+    markhor_render::paint_login_field(ctx, l.cx - l.pill_w / 2.0,
+        l.pill_y as f64, l.pill_w, l.pill_h as f64, &c.input_style,
+        accent, c.style == "card", ink);
     markhor_render::draw_text_box_vcenter(ctx, l.cx - l.pill_w / 2.0,
-        l.pill_y as f64, l.pill_w, 34.0, &m.font_family, m.font_size + 6.0,
-        markhor_render::Weight::Normal, Rgba(0.42, 0.42, 0.46, 1.0),
+        l.pill_y as f64, l.pill_w, l.pill_h as f64, &m.font_family, l.ty.input,
+        markhor_render::Weight::Normal,
+        if c.input_style == "underline" { ink.with_alpha(0.65) }
+        else { Rgba(0.42, 0.42, 0.46, 1.0) },
         "Enter Password", true);
     if c.show_logo {
-        let _ = markhor_render::draw_logo(ctx, l.logo_x as f64, l.logo_y as f64,
-            c.logo_size as f64, true);
+        markhor_render::paint_login_logo(ctx, l.logo_x as f64, l.logo_y as f64,
+            c.logo_size as f64, &c.logo_variant, dark_ground, accent);
     }
     if c.show_power {
         for (i, label) in ["Sleep", "Restart", "Shut Down"].iter().enumerate() {
-            let x = 1280.0 - 28.0 - (3 - i) as f64 * 114.0 + 10.0;
-            markhor_render::fill_rounded(ctx, x, l.power_y as f64, 104.0, 36.0,
+            let x = 1280.0 - 28.0 - (3 - i) as f64 * (l.power_w as f64 + 10.0) + 10.0;
+            markhor_render::fill_rounded(ctx, x, l.power_y as f64, l.power_w as f64, l.power_h as f64,
                 18.0, Rgba(0.0, 0.0, 0.0, 0.38));
-            markhor_render::stroke_rounded(ctx, x, l.power_y as f64, 104.0, 36.0,
+            markhor_render::stroke_rounded(ctx, x, l.power_y as f64, l.power_w as f64, l.power_h as f64,
                 18.0, Rgba(1.0, 1.0, 1.0, 0.5), 1.5);
             markhor_render::draw_text_box_vcenter(ctx, x, l.power_y as f64,
-                104.0, 36.0, &m.font_family, m.font_size + 6.0,
-                markhor_render::Weight::Semibold, white, label, true);
+                l.power_w as f64, l.power_h as f64, &m.font_family, l.ty.small,
+                markhor_render::Weight::Semibold, Rgba(1.0,1.0,1.0,0.96), label, true);
+        }
+    }
+    {
+        let mut chip_x = l.chips_x as f64;
+        for text in [c.show_keyboard.then_some("US"),
+                     c.show_session.then_some("Markhor")].into_iter().flatten() {
+            chip_x += markhor_render::paint_login_chip(ctx, chip_x,
+                l.chips_y as f64, l.power_h as f64, &m.font_family,
+                l.ty.small, text) + 10.0;
         }
     }
     let _ = ctx.restore();
@@ -2551,9 +2639,13 @@ fn parse_lspci_gpu(text: &str) -> Option<String> {
             let name = name.split(" (rev").next().unwrap_or(&name);
             let name = name.split_whitespace()
                 .collect::<Vec<_>>().join(" ");
-            if !name.is_empty() {
+            // v0.0.249 (server VM): unknown PCI ids parse to
+            // a bare "Device" - omit the row, never show it.
+            if !name.is_empty() && name != "Device"
+                && !name.starts_with("Device ") {
                 return Some(name);
             }
+            return None;
         }
     }
     None
@@ -2605,8 +2697,15 @@ fn about_snapshot() -> AboutInfo {
     let chip = if cpu_model.is_empty() {
         format!("{} cores", cores.max(1))
     } else if cores > 0 {
-        format!("{} · {} core{}", cpu_model, cores,
-            if cores == 1 { "" } else { "s" })
+        // v0.0.249 (server: 2 vCPU read "1 core"): name the
+        // threads too when they differ from physical cores.
+        if logical > cores {
+            format!("{} · {} core{} · {} threads", cpu_model, cores,
+                if cores == 1 { "" } else { "s" }, logical)
+        } else {
+            format!("{} · {} core{}", cpu_model, cores,
+                if cores == 1 { "" } else { "s" })
+        }
     } else {
         cpu_model
     };
@@ -9321,6 +9420,16 @@ let mut bx = x;
                 y += pitch + extra;
             }};
         }
+        // v0.0.249 one-click presets (personal greeting /
+        // picture / wallpaper / accent are kept).
+        self.row_label_w(ctx, x, y, 190.0, m, t, "Presets");
+        self.button(ctx, x + 200, y, 104, "Classic", false, "login-preset:classic", m, t);
+        self.button(ctx, x + 312, y, 104, "Centre Card", false, "login-preset:centre-card", m, t);
+        y += pitch;
+        self.button(ctx, x + 200, y, 104, "Left Minimal", false, "login-preset:left-minimal", m, t);
+        self.button(ctx, x + 312, y, 104, "Minimal", false, "login-preset:minimal", m, t);
+        y += pitch;
+        choice!("Spacing", "density");
         choice!("Login box position", "position");
         stepper!("Horizontal offset", "offset_x", format!("{} px", c.offset_x));
         stepper!("Vertical offset", "offset_y", format!("{} px", c.offset_y));
@@ -9330,6 +9439,7 @@ let mut bx = x;
         switch!("Show user picture", "show_avatar", c.show_avatar);
         stepper!("Picture size", "avatar_size", format!("{} px", c.avatar_size));
         choice!("Picture shape", "avatar_shape");
+        choice!("Picture ring", "avatar_ring");
         self.row_label_w(ctx, x, y, 190.0, m, t, "Custom picture");
         self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-avatar", m, t);
         if !c.avatar_image.is_empty() {
@@ -9342,9 +9452,16 @@ let mut bx = x;
             "Optional greeting text", false, m, t);
         self.button(ctx, x + 398, y, 70, "Save", false, "login-greeting-save", m, t);
         y += pitch;
+        choice!("Password field", "input_style");
         choice!("Clock position", "clock_position");
         choice!("Clock format", "clock_format");
+        choice!("Clock size", "clock_size");
+        choice!("Clock weight", "clock_weight");
+        choice!("Clock font", "clock_font");
+        switch!("Show seconds", "clock_seconds", c.clock_seconds);
         switch!("Show date", "show_date", c.show_date);
+        choice!("Date format", "date_format");
+        choice!("Background", "background");
         self.row_label_w(ctx, x, y, 190.0, m, t, "Own wallpaper");
         self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-wallpaper", m, t);
         if !c.wallpaper_image.is_empty() {
@@ -9356,7 +9473,10 @@ let mut bx = x;
         switch!("Show Markhor logo", "show_logo", c.show_logo);
         stepper!("Logo size", "logo_size", format!("{} px", c.logo_size));
         choice!("Logo position", "logo_position");
+        choice!("Logo style", "logo_variant");
         switch!("Sleep / Restart / Shut Down buttons", "show_power", c.show_power);
+        switch!("Keyboard layout", "show_keyboard", c.show_keyboard);
+        switch!("Session name", "show_session", c.show_session);
         choice!("Accent", "accent");
         self.button(ctx, x, y, 200, "Lock Now to See It", false, "host:lock-now", m, t);
         self.button(ctx, x + 212, y, 180, "Reset Defaults", false, "login-reset", m, t);
@@ -9367,6 +9487,9 @@ let mut bx = x;
             "  greeter shown before you log in is LightDM's —".to_string(),
             "  Markhor does not ship a greeter of its own yet,".to_string(),
             "  so that first screen is not restyled here.".to_string(),
+            "  Optional LightDM and xrdp styling files ship".to_string(),
+            "  in /usr/share/markhor/greeter (see its README);".to_string(),
+            "  they are opt-in, never applied behind your back.".to_string(),
         ];
         let end = self.info_lines(ctx, x, y, &lines, m, t);
         self.content_bottom = self.content_bottom.max(end);
@@ -9395,6 +9518,9 @@ let mut bx = x;
                 "wallpaper_blur" => c.wallpaper_blur,
                 "show_logo" => c.show_logo,
                 "show_power" => c.show_power,
+                "clock_seconds" => c.clock_seconds,
+                "show_keyboard" => c.show_keyboard,
+                "show_session" => c.show_session,
                 _ => return true,
             };
             self.cfg_set("login.toml", key, serde_json::json!(!cur));
@@ -9452,6 +9578,14 @@ let mut bx = x;
             self.status = if text.is_empty() { "Greeting cleared".into() }
                 else { format!("Greeting: {}", text) };
             println!("SETTINGS_LOGIN greeting={:?}", text);
+        } else if let Some(name) = action.strip_prefix("login-preset:") {
+            let mut cfg = c.clone();
+            if cfg.apply_preset(name) {
+                let path = markhor_core::config_file("login.toml");
+                let _ = markhor_core::write_toml_json(&path, &cfg.to_value());
+                self.status = format!("Login preset: {}", name.replace('-', " "));
+                println!("SETTINGS_LOGIN preset {}", name);
+            }
         } else if action == "login-reset" {
             let path = markhor_core::config_file("login.toml");
             let _ = markhor_core::write_toml_json(&path, &serde_json::json!({}));
@@ -15140,9 +15274,13 @@ fn parse_edid_name(edid: &[u8]) -> Option<String> {
                 .map(|b| *b as char)
                 .collect();
             let name = name.trim().to_string();
-            if !name.is_empty() {
+            // v0.0.249 (server VM): unknown PCI ids parse to
+            // a bare "Device" - omit the row, never show it.
+            if !name.is_empty() && name != "Device"
+                && !name.starts_with("Device ") {
                 return Some(name);
             }
+            return None;
         }
     }
     None
@@ -17512,6 +17650,8 @@ mod tests {
             "00:02.0 VGA compatible controller [0300]: Intel \
              Corporation UHD Graphics [8086:9a49] (rev 01)\n").unwrap(),
             "Intel Corporation UHD Graphics");
+        assert!(parse_lspci_gpu(
+            "00:01.0 VGA compatible controller [0300]: Device [1234:1111] (rev 02)\n").is_none());
         assert_eq!(parse_df(
             "Filesystem 1B-blocks Used Available Use% Mounted on\n\
              /dev/sda1 500000000000 310000000000 190000000000 62% /\n"),

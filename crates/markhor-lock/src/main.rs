@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
 
 use markhor_theme::{LiveTheme, Rgba};
 
@@ -200,6 +201,26 @@ struct Lock {
     scene: markhor_render::scene::Scene,
     cfg: markhor_core::login::LoginCfg,
     power_rects: Vec<(i32, i32, i32, i32)>,
+    keyboard_label: String,
+    session_label: String,
+    layout_key: String,
+}
+
+/// Real keyboard layout from setxkbmap (v0.0.249 chip),
+/// read once at start; "Keyboard" alone when XKB is mute.
+fn keyboard_label() -> String {
+    let out = std::process::Command::new("setxkbmap").arg("-query").output();
+    if let Ok(o) = out {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(v) = line.strip_prefix("layout:") {
+                let code = v.trim().split(',').next().unwrap_or("").trim();
+                if !code.is_empty() {
+                    return code.to_uppercase();
+                }
+            }
+        }
+    }
+    "Keyboard".into()
 }
 
 impl Lock {
@@ -246,7 +267,7 @@ impl Lock {
     }
 
     fn draw(&mut self) {
-        use markhor_core::login::login_layout;
+        use markhor_core::login::login_layout_font;
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         // v0.0.248: everything below is the user's login.toml
         // (Settings -> Login Screen). Reloaded on every draw, so
@@ -272,19 +293,36 @@ impl Lock {
             spec.dark_file = None;
         }
         let bg_key = format!(
-            "{}|{}|blur={}",
+            "{}|{}|blur={}|bg={}",
             spec.key(),
             t.colors.wallpaper_fallback,
-            c.wallpaper_blur
+            c.wallpaper_blur,
+            c.background
         );
         if self.bg_for.as_deref() != Some(bg_key.as_str()) {
-            self.build_bg(&spec, c.wallpaper_blur);
+            if c.background == "wallpaper" {
+                self.build_bg(&spec, c.wallpaper_blur);
+            } else {
+                self.bg = None;
+            }
             self.bg_for = Some(bg_key);
         }
-        let l = login_layout(w, h, &c);
+        let mut l = login_layout_font(w, h, &c, m.font_size);
+        // One machine-readable layout line per config, so
+        // proofs assert measured gaps against the tokens.
+        let lkey = format!("{:?}|{}x{}|{}", c, w, h, m.font_size);
+        if self.layout_key != lkey {
+            self.layout_key = lkey;
+            println!("LOCK_LAYOUT box={},{},{},{} avatar_y={} greeting_y={} user_y={} pill={},{},{} clock_bottom={} message_y={} logo={},{} power_y={} pad={} avatar_gap={} text_gap={} field_gap={} block_gap={}",
+                l.box_x, l.box_y, l.box_w, l.box_h, l.avatar_y, l.greeting_y,
+                l.user_y, l.pill_y, l.pill_w as i32, l.pill_h, l.clock_bottom,
+                l.message_y, l.logo_x, l.logo_y, l.power_y, l.spacing.pad_y,
+                l.spacing.avatar_gap, l.spacing.text_gap, l.spacing.field_gap,
+                l.spacing.block_gap);
+        }
         let date_line = if c.show_date {
             std::process::Command::new("date")
-                .arg("+%A, %B %-d")
+                .arg(c.date_strftime())
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_default()
@@ -292,23 +330,32 @@ impl Lock {
             String::new()
         };
         let clock = std::process::Command::new("date")
-            .arg(if c.clock_format == "12" { "+%-I:%M %p" } else { "+%H:%M" })
+            .arg(c.clock_strftime())
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let date_size = m.font_size + 6.0;
-        let clock_size = m.font_size * 4.5;
+        let date_size = l.ty.date;
+        let clock_size = l.ty.clock;
+        let clock_family = c.clock_family(&m.font_family).to_string();
+        let clock_weight = markhor_render::login_weight(&c.clock_weight);
         let initial: String = self.user.chars().next().unwrap_or('?').to_uppercase().collect();
         let dots = "•".repeat(self.entry.chars().count().min(32));
         let shown = if dots.is_empty() { "Enter Password".to_string() } else { dots };
         let scratch = markhor_render::new_surface(4, 4);
         let sctx = cairo::Context::new(&scratch).unwrap();
         let (date_tw, date_th) = markhor_render::text_size(&sctx, &m.font_family, date_size, markhor_render::Weight::Semibold, &date_line);
-        let (clock_tw, clock_th) = markhor_render::text_size(&sctx, &m.font_family, clock_size, markhor_render::Weight::Bold, &clock);
-        let (user_tw, user_th) = markhor_render::text_size(&sctx, &m.font_family, m.font_size + 7.0, markhor_render::Weight::Semibold, &self.user);
-        let (greet_tw, greet_th) = markhor_render::text_size(&sctx, &m.font_family, m.font_size + 3.0, markhor_render::Weight::Normal, &c.greeting);
+        let (clock_tw, clock_th) = markhor_render::text_size(&sctx, &clock_family, clock_size, clock_weight, &clock);
+        let (user_tw, user_th) = markhor_render::text_size(&sctx, &m.font_family, l.ty.user, markhor_render::Weight::Semibold, &self.user);
+        let (greet_tw, greet_th) = markhor_render::text_size(&sctx, &m.font_family, l.ty.greeting, markhor_render::Weight::Normal, &c.greeting);
         let (msg_tw, msg_th) = markhor_render::text_size(&sctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &self.message);
         drop(sctx);
+        // A long clock (seconds + AM, serif) centred on a
+        // left/right box clipped the screen edge in the
+        // first v0.0.249 proof; clamp by measured width.
+        let half = clock_tw.max(date_tw) / 2.0 + 16.0;
+        if half * 2.0 < w as f64 {
+            l.clock_cx = l.clock_cx.clamp(half, w as f64 - half);
+        }
         let pad = 6i32;
         let hug = |cx: f64, tw: f64, th: f64, top: f64| -> Bounds {
             Bounds::new(
@@ -330,10 +377,10 @@ impl Lock {
         // Power buttons (bottom right): real logind actions,
         // hit-tested in the event loop from these same rects.
         let power_labels = ["Sleep", "Restart", "Shut Down"];
-        let pw_w = 104i32;
+        let pw_w = l.power_w;
         self.power_rects = if c.show_power {
             (0..3)
-                .map(|i| (w - 28 - (3 - i) * (pw_w + 10) + 10, l.power_y, pw_w, 36))
+                .map(|i| (w - 28 - (3 - i) * (pw_w + 10) + 10, l.power_y, pw_w, l.power_h))
                 .collect()
         } else {
             Vec::new()
@@ -355,14 +402,16 @@ impl Lock {
                 ver("lock-greeting", &|_v: &mut VersionBuilder| {})),
             NodeSpec::new(5, if c.show_username { hug(l.cx, user_tw, user_th, l.user_y as f64) } else { hidden },
                 ver("lock-user", &|v: &mut VersionBuilder| { v.str(&self.user); })),
-            NodeSpec::new(6, Bounds::new((l.cx - l.pill_w / 2.0) as i32 - pad, l.pill_y - pad, l.pill_w as i32 + 2 * pad, 34 + 2 * pad),
+            NodeSpec::new(6, Bounds::new((l.cx - l.pill_w / 2.0) as i32 - pad, l.pill_y - pad, l.pill_w as i32 + 2 * pad, l.pill_h + 2 * pad),
                 ver("lock-pill", &|v: &mut VersionBuilder| { v.str(&shown).bool(self.entry.is_empty()); })),
-            NodeSpec::new(7, hug(l.cx, msg_tw.max(1.0), msg_th.max(1.0), (l.box_y + l.box_h + 10) as f64),
+            NodeSpec::new(7, hug(l.cx, msg_tw.max(1.0), msg_th.max(1.0), l.message_y as f64),
                 ver("lock-message", &|v: &mut VersionBuilder| { v.str(&self.message); })),
             NodeSpec::new(8, if c.show_logo { Bounds::new(l.logo_x, l.logo_y, c.logo_size, c.logo_size) } else { hidden },
                 ver("lock-logo", &|_v: &mut VersionBuilder| {})),
-            NodeSpec::new(11, if c.show_power { Bounds::new(w - 28 - 3 * (pw_w + 10), l.power_y - pad, 3 * (pw_w + 10), 36 + 2 * pad) } else { hidden },
+            NodeSpec::new(11, if c.show_power { Bounds::new(w - 28 - 3 * (pw_w + 10), l.power_y - pad, 3 * (pw_w + 10), l.power_h + 2 * pad) } else { hidden },
                 ver("lock-power", &|_v: &mut VersionBuilder| {})),
+            NodeSpec::new(12, if c.show_keyboard || c.show_session { Bounds::new(28 - pad, l.chips_y - pad, 340, l.power_h + 2 * pad) } else { hidden },
+                ver("lock-chips", &|v: &mut VersionBuilder| { v.str(&self.keyboard_label).str(&self.session_label); })),
         ];
         let user = self.user.clone();
         let message = self.message.clone();
@@ -372,12 +421,21 @@ impl Lock {
             .accent_hex()
             .map(|hex| t.colors.c(hex))
             .unwrap_or_else(|| t.colors.c(&t.colors.accent));
-        // Card text follows the theme; over the wallpaper it is white.
+        // Card text follows the theme; over a dark ground
+        // it is white; a light solid ground keeps theme ink
+        // (white on light was the obvious trap).
+        let dark_ground = c.background != "solid" || t.mode == "dark";
+        let ground_ink = if dark_ground { Rgba(1.0, 1.0, 1.0, 0.97) }
+            else { t.colors.c(&t.colors.text) };
         let ink = if c.style == "card" {
             t.colors.c(&t.colors.text)
         } else {
-            Rgba(1.0, 1.0, 1.0, 1.0)
+            ground_ink
         };
+        let chips: Vec<String> = [
+            c.show_keyboard.then(|| self.keyboard_label.clone()),
+            c.show_session.then(|| self.session_label.clone()),
+        ].into_iter().flatten().collect();
         let mut scene = std::mem::take(&mut self.scene);
         scene.frame(&self.conn, self.win, w, h, &specs, &mut |id, ctx, nw, nh| {
             let mut fo = cairo::FontOptions::new().unwrap();
@@ -388,10 +446,13 @@ impl Lock {
                     if let Some(bg) = bg {
                         let _ = ctx.set_source_surface(bg, 0.0, 0.0);
                         let _ = ctx.paint();
-                    } else {
+                    } else if c.background == "wallpaper" {
                         let top = t.colors.c(&t.colors.background);
                         let bottom = t.colors.c(&t.colors.accent).with_alpha(0.55);
                         markhor_render::vertical_gradient(ctx, 0.0, 0.0, w as f64, h as f64, top, bottom);
+                    } else {
+                        markhor_render::paint_login_ground(ctx, w as f64, h as f64,
+                            &c.background, accent, t.colors.c(&t.colors.background));
                     }
                     if c.wallpaper_dim > 0.0 {
                         markhor_render::set(ctx, Rgba(0.0, 0.0, 0.0, c.wallpaper_dim));
@@ -417,10 +478,10 @@ impl Lock {
                     }
                 }
                 2 => {
-                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, date_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 0.95), &date_line);
+                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, date_size, markhor_render::Weight::Semibold, ground_ink, &date_line);
                 }
                 3 => {
-                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, clock_size, markhor_render::Weight::Bold, Rgba(1.0, 1.0, 1.0, 0.95), &clock);
+                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &clock_family, clock_size, clock_weight, ground_ink, &clock);
                 }
                 4 => {
                     let size = c.avatar_size as f64;
@@ -450,27 +511,40 @@ impl Lock {
                         let (tw, th) = markhor_render::text_size(ctx, &m.font_family, size * 0.44, markhor_render::Weight::Semibold, &initial);
                         markhor_render::draw_text(ctx, ax + (size - tw) / 2.0, ay + (size - th) / 2.0, &m.font_family, size * 0.44, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &initial);
                     }
+                    if c.avatar_ring != "none" {
+                        let ring = if c.avatar_ring == "white" {
+                            Rgba(1.0, 1.0, 1.0, 0.95) } else { accent };
+                        markhor_render::stroke_rounded(ctx, ax - 3.0, ay - 3.0,
+                            size + 6.0, size + 6.0, radius + 3.0, ring, 3.0);
+                    }
                     let _ = (nw, nh);
                 }
                 10 => {
-                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, m.font_size + 3.0, markhor_render::Weight::Normal, ink.with_alpha(0.92), &c.greeting);
+                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, l.ty.greeting, markhor_render::Weight::Normal, ink.with_alpha(0.92), &c.greeting);
                 }
                 5 => {
-                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, m.font_size + 7.0, markhor_render::Weight::Semibold, ink, &user);
+                    markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, l.ty.user, markhor_render::Weight::Semibold, ink, &user);
                 }
                 6 => {
-                    markhor_render::fill_rounded(ctx, pad as f64, pad as f64, l.pill_w, 34.0, 17.0, Rgba(1.0, 1.0, 1.0, 0.92));
-                    markhor_render::stroke_rounded(ctx, pad as f64, pad as f64, l.pill_w, 34.0, 17.0, accent, 2.0);
-                    let col = if entry_empty {
+                    markhor_render::paint_login_field(ctx, pad as f64, pad as f64,
+                        l.pill_w, l.pill_h as f64, &c.input_style, accent,
+                        c.style == "card", ink);
+                    // Underline has no white fill: ink follows
+                    // the ground/card, filled styles keep dark ink.
+                    let col = if c.input_style == "underline" {
+                        ink.with_alpha(if entry_empty { 0.65 } else { 1.0 })
+                    } else if entry_empty {
                         Rgba(0.42, 0.42, 0.46, 1.0)
                     } else {
                         Rgba(0.08, 0.08, 0.10, 1.0)
                     };
-                    let (_, dth) = markhor_render::text_size(ctx, &m.font_family, m.font_size + 1.0, markhor_render::Weight::Normal, &shown);
-                    markhor_render::draw_text_box(ctx, pad as f64, pad as f64 + (34.0 - dth) / 2.0, l.pill_w, &m.font_family, m.font_size + 1.0, markhor_render::Weight::Normal, col, &shown, true);
+                    markhor_render::draw_text_box_vcenter(ctx, pad as f64, pad as f64,
+                        l.pill_w, l.pill_h as f64, &m.font_family, l.ty.input,
+                        markhor_render::Weight::Normal, col, &shown, true);
                 }
                 8 => {
-                    let _ = markhor_render::draw_logo(ctx, 0.0, 0.0, c.logo_size as f64, true);
+                    markhor_render::paint_login_logo(ctx, 0.0, 0.0,
+                        c.logo_size as f64, &c.logo_variant, dark_ground, accent);
                 }
                 11 => {
                     for (i, (rx, _ry, rw, rh)) in power_rects.iter().enumerate() {
@@ -484,9 +558,17 @@ impl Lock {
                             Rgba(1.0, 1.0, 1.0, 0.96), power_labels[i], true);
                     }
                 }
+                12 => {
+                    let mut cx2 = pad as f64;
+                    for text in &chips {
+                        cx2 += markhor_render::paint_login_chip(ctx, cx2,
+                            pad as f64, l.power_h as f64, &m.font_family,
+                            l.ty.small, text) + 10.0;
+                    }
+                }
                 _ => {
                     if !message.is_empty() {
-                        markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, Rgba(1.0, 1.0, 1.0, 0.95), &message);
+                        markhor_render::draw_text(ctx, pad as f64, pad as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, ground_ink, &message);
                     }
                 }
             }
@@ -569,6 +651,19 @@ fn main() {
     )
     .expect("lock window");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-lock");
+    // v0.0.249 (owner bug: floating Dock above the lock
+    // screen). Root cause: the lock carried no
+    // _NET_WM_STATE_ABOVE, and the Dock's 400 ms restack
+    // slots itself above the topmost NON-ABOVE window —
+    // i.e. above the lock, every time. The lock is now
+    // ABOVE (the Dock restack skips ABOVE windows and the
+    // WM re-raises them), and _MARKHOR_LOCK tells the Dock
+    // to unmap outright while a lock window is viewable.
+    if let Ok(atoms) = markhor_x11::Atoms::load(&conn) {
+        let _ = conn.change_property32(PropMode::REPLACE, win,
+            atoms.net_wm_state, AtomEnum::ATOM, &[atoms.net_wm_state_above]);
+        markhor_x11::set_cardinal(&conn, win, atoms.markhor_lock, &[1]);
+    }
     let _ = conn.map_window(win);
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
@@ -601,6 +696,12 @@ fn main() {
         scene: markhor_render::scene::Scene::new(),
         cfg: markhor_core::login::LoginCfg::load(),
         power_rects: Vec::new(),
+        keyboard_label: keyboard_label(),
+        session_label: std::env::var("XDG_SESSION_DESKTOP")
+            .ok().filter(|v| !v.is_empty())
+            .map(|v| if v.eq_ignore_ascii_case("markhor") { "Markhor".into() } else { v })
+            .unwrap_or_else(|| "Markhor".into()),
+        layout_key: String::new(),
     };
     lock.draw();
     println!("LOCK_READY user={}", lock.user);

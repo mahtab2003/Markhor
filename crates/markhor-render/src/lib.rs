@@ -1125,6 +1125,77 @@ pub fn draw_logo_mono(ctx: &Context, x: f64, y: f64, size: f64, color: Rgba) -> 
     draw_logo_file(ctx, x, y, size, "markhor-mono-512.png", Some(color))
 }
 
+/// v0.0.249 login screen shared paint: lock and the
+/// Settings preview call these, so a style can never
+/// render one way in the preview and another for real.
+pub fn login_weight(name: &str) -> Weight {
+    match name { "normal" => Weight::Normal,
+        "semibold" => Weight::Semibold, _ => Weight::Bold }
+}
+/// Password field: pill | rounded | underline. `on_card`
+/// picks ink that reads on a theme card vs the wallpaper.
+pub fn paint_login_field(ctx: &Context, x: f64, y: f64, w: f64, h: f64,
+                         style: &str, accent: Rgba, on_card: bool,
+                         card_ink: Rgba) {
+    match style {
+        "underline" => {
+            let line = if on_card { card_ink.with_alpha(0.35) }
+                else { Rgba(1.0, 1.0, 1.0, 0.55) };
+            set(ctx, line); ctx.set_line_width(1.0);
+            ctx.move_to(x, y + h - 1.0); ctx.line_to(x + w, y + h - 1.0);
+            let _ = ctx.stroke();
+            set(ctx, accent); ctx.set_line_width(2.0);
+            ctx.move_to(x + w * 0.25, y + h - 1.0);
+            ctx.line_to(x + w * 0.75, y + h - 1.0);
+            let _ = ctx.stroke();
+        }
+        "rounded" => {
+            fill_rounded(ctx, x, y, w, h, 10.0, Rgba(1.0, 1.0, 1.0, 0.94));
+            stroke_rounded(ctx, x, y, w, h, 10.0, accent, 2.0);
+        }
+        _ => {
+            fill_rounded(ctx, x, y, w, h, h / 2.0, Rgba(1.0, 1.0, 1.0, 0.94));
+            stroke_rounded(ctx, x, y, w, h, h / 2.0, accent, 2.0);
+        }
+    }
+}
+/// Logo variant: auto (white on dark ground, black on
+/// light) | white | black | accent (mono head tinted).
+pub fn paint_login_logo(ctx: &Context, x: f64, y: f64, size: f64,
+                        variant: &str, dark_ground: bool, accent: Rgba) {
+    match variant {
+        "white" => { draw_logo(ctx, x, y, size, true); }
+        "black" => { draw_logo(ctx, x, y, size, false); }
+        "accent" => { draw_logo_mono(ctx, x, y, size, accent); }
+        _ => { draw_logo(ctx, x, y, size, dark_ground); }
+    }
+}
+/// Gradient / solid login background (wallpaper is the
+/// caller's image). Gradient runs accent-deep to near
+/// black so white clock ink always reads.
+pub fn paint_login_ground(ctx: &Context, w: f64, h: f64, kind: &str,
+                          accent: Rgba, solid: Rgba) {
+    if kind == "solid" {
+        set(ctx, solid); ctx.rectangle(0.0, 0.0, w, h);
+        let _ = ctx.fill();
+    } else {
+        let top = Rgba(accent.0 * 0.55, accent.1 * 0.55, accent.2 * 0.70, 1.0);
+        vertical_gradient(ctx, 0.0, 0.0, w, h, top, Rgba(0.04, 0.05, 0.09, 1.0));
+    }
+}
+/// Bottom-left information chip (keyboard layout /
+/// session). Returns the width used.
+pub fn paint_login_chip(ctx: &Context, x: f64, y: f64, h: f64,
+                        family: &str, size: f64, text: &str) -> f64 {
+    let (tw, _) = text_size(ctx, family, size, Weight::Semibold, text);
+    let w = tw + 28.0;
+    fill_rounded(ctx, x, y, w, h, h / 2.0, Rgba(0.0, 0.0, 0.0, 0.38));
+    stroke_rounded(ctx, x, y, w, h, h / 2.0, Rgba(1.0, 1.0, 1.0, 0.5), 1.0);
+    draw_text_box_vcenter(ctx, x, y, w, h, family, size,
+        Weight::Semibold, Rgba(1.0, 1.0, 1.0, 0.96), text, true);
+    w
+}
+
 fn draw_logo_file(ctx: &Context, x: f64, y: f64, size: f64, name: &str, tint: Option<Rgba>) -> bool {
     use std::cell::RefCell;
     thread_local! {

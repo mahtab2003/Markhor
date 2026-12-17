@@ -110,6 +110,9 @@ install -m 0644 assets/wallpapers/aurora-light.png "$STAGE/usr/share/markhor/wal
 install -m 0644 assets/wallpapers/aurora-dark.png "$STAGE/usr/share/markhor/wallpapers/"
 mkdir -p "$STAGE/usr/share/markhor/logo"
 cp assets/logo/*.svg assets/logo/*.png "$STAGE/usr/share/markhor/logo/"
+# v0.0.249 opt-in LightDM/xrdp login styling (never auto-applied).
+mkdir -p "$STAGE/usr/share/markhor/greeter"
+cp packaging/greeter/* "$STAGE/usr/share/markhor/greeter/"
 cp -r assets/licences "$STAGE/usr/share/doc/markhor/licences"
 install -m 0644 LICENSE "$STAGE/usr/share/doc/markhor/copyright"
 install -m 0644 README.md "$STAGE/usr/share/doc/markhor/README.md"
@@ -127,7 +130,7 @@ Maintainer: NXTSDEV
 Provides: nxdesk
 Replaces: nxdesk
 Conflicts: nxdesk
-Depends: fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin
+Depends: fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0
 Recommends: xdg-desktop-portal, xfce4-terminal, xfconf, tmux, mousepad, ristretto, libnotify-bin, ffmpeg, mpv, poppler-utils, imagemagick, polkitd, lxpolkit | mate-polkit | polkit-kde-agent-1
 Description: Markhor — macOS-inspired desktop environment for Linux (X11)
  A framing window manager with an integrated compositor, menu-bar

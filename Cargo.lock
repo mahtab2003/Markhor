@@ -623,7 +623,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "markhor-appkit"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-core",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-calculator"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-calendar"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-clock"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-contacts"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-control"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-core"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "serde",
  "serde_json",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-dock"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-files"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-fonts"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-ipc"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "serde_json",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-launcher"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-lock"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-core",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-maps"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-music"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-notes"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-notify"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-panel"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-photos"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-player"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-plugin-hello"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "markhor-ipc",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-podcasts"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-polkit-agent"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-portal"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-preview"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "flate2",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-reminders"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-render"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "image",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-saver"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-core",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-screenshot"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-search"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "serde",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-session"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "markhor-ipc",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-settings"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-stickies"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-store"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-theme"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "markhor-x11",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-voicememos"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-weather"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-widgets"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-core",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-wm"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "cairo-rs",
  "markhor-appkit",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "markhor-x11"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "png",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "markhorctl"
-version = "0.0.248"
+version = "0.0.249"
 dependencies = [
  "markhor-core",
  "markhor-ipc",
