@@ -58,11 +58,12 @@ Markhor in a VM or a second session first.
 
 | Light | Dark (compositor off, as in a remote session) |
 |---|---|
-| ![Markhor desktop, light](docs/screenshots/v0.1/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/v0.1/desktop-dark-comp-off.png) |
-| ![Settings — About, Markhor 0.1](docs/screenshots/v0.1/about-light.png) | ![Lock screen, dark](docs/screenshots/v0.1/lock-dark.png) |
+| ![Markhor desktop, light](docs/screenshots/v0.1.2-website/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/v0.1.2-website/desktop-dark-comp-off.png) |
+| ![Settings — About (0.1.2 development build)](docs/screenshots/v0.1.2-website/about-light.png) | ![Lock screen, dark](docs/screenshots/v0.1.2-website/lock-dark.png) |
 
-More, including the customisable login screen, in
-`docs/screenshots/`. These are scripted proof screenshots of the
+Screenshots above are 0.1.2 development builds (demo user Alex);
+0.1.1 is the current release. More, including the customisable
+login screen, in `docs/screenshots/v0.1.2-website/` (historical sets kept alongside). These are scripted proof screenshots of the
 real session, not mock-ups.
 
 
@@ -239,11 +240,10 @@ One document, five books: **Getting Started Guide, Instruction Manual
 and Guide, Operating Instructions, Reference Manual** (every
 configuration file, all 220 metric tokens, `markhorctl`) and
 **Service and Repair Manual** — plus the licence and the no-liability
-terms. 41 pages, A4, for Markhor 0.1 (login screenshots refreshed):
+terms. 46 pages, A4, for Markhor 0.1.1 (screenshots from 0.1.2 development builds):
 
 **[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
-(2.0 MB, the same clean PDF attached to the v0.1.1 release and
-linked from the website's Downloads and Guides pages).
+(2.6 MB, linked from the website's Downloads and Guides pages).
 Read the notice on page 3 before installing.
 
 ## No warranty and no liability
