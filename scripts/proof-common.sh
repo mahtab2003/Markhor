@@ -41,6 +41,14 @@ else
   echo $$ > "$LOCKDIR/pid"
 fi
 export RUN_ID=$$
+# 0.1.2 privacy gate (owner order): every proof screenshot is
+# the demo identity, never a real person. Root cause of the
+# v0.0.248/249 leak was proof scripts hard-setting a real
+# username; the identity is now forced here, in one place, and
+# scripts/audit-privacy.sh fails any script that sets another.
+export USER=alex
+export HOSTNAME=markhor-demo
+[ "$USER" = "alex" ] || { echo "PROOF_FAIL: USER must be alex"; exit 1; }
 DISP=""
 DISP2=""
 for d in 90 91 92 93 94 95 96 97 98 99; do

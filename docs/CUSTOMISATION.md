@@ -466,7 +466,10 @@ every draw, so hand edits apply live too.
 
 What you can change: login box position (centre/left/right/top/
 bottom) plus x/y offsets (clamped on screen), box style (card /
-minimal / no box), opacity and corner radius, spacing density
+minimal / no box — minimal has no box at all, a soft scrim follows
+the column so type reads on any wallpaper, and box opacity sets the
+scrim strength), column alignment (centred, or left where clock,
+picture, name and field share one edge), opacity and corner radius, spacing density
 (compact / balanced / spacious — one measured spacing system, so
 elements never touch or overlap, including at large text sizes),
 user picture (show/hide, size, circle/squircle, ring, custom image
@@ -475,7 +478,7 @@ greeting text, clock (position, size, weight, font, 12/24-hour,
 seconds), date (full/short/numeric, or hidden), background (your
 wallpaper, an own login wallpaper, gradient, or solid; blur and
 dim), Markhor logo (show/hide, size, position, auto/white/black/
-accent), password field (pill/rounded/underlined), Sleep/Restart/
+accent/quiet mark), password field (pill/rounded/underlined/frosted glass), Sleep/Restart/
 Shut Down buttons (real logind actions, off by default, they never
 unlock the session), keyboard-layout and session-name chips, and
 the accent colour. **Lock Now** previews it for real; **Reset

@@ -41,7 +41,7 @@ First paragraph with enough text to wrap across the editor width so line spacing
 Second paragraph after a blank line. Paragraph spacing should read clearly larger than line spacing.
 
 - [x] Ship the desktop
-- [ ] Playtest with Mahtab
+- [ ] Playtest with the owner
 
 Third paragraph to show the rhythm of the page.
 EOF

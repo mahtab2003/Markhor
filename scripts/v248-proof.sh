@@ -106,7 +106,7 @@ Image.frombytes('RGB',($SW,$SH),d,'raw','BGRX').save('$OUT/$1')" || fail "captur
 
 lock_shot() { # $1 file
     : > "$PROOF_TMP/lock.log"
-    USER=mahtab markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
+    USER=alex markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
     i=0; while [ $i -lt 40 ]; do grep -q LOCK_READY "$PROOF_TMP/lock.log" 2>/dev/null && break; sleep 0.5; i=$((i+1)); done
     sleep 1; shot "$1"; stop_app
 }
@@ -124,7 +124,7 @@ for y in range(720):
         w.paste((int(20+x/8), int(60+y/6), 160), (x,y,x+8,y+1))
 w.save(f"{home}/Pictures/login-wall.png")
 PYEOF
-export USER=mahtab
+export USER=alex
 start_session light off
 cat > "$CFG/login.toml" <<EOF
 position = "center"

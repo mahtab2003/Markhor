@@ -139,7 +139,7 @@ if tool in ("lpstat", "lpoptions", "lp", "cancel", "lpadmin"):
     pr = load("printers.json", {
         "printers": ["Office", "PDF"],
         "default": "Office",
-        "jobs": [{"id": "Office-42", "user": "mahtab", "size": "2048"}],
+        "jobs": [{"id": "Office-42", "user": "alex", "size": "2048"}],
     })
     if tool == "lpstat":
         if args == ["-p"]:
@@ -160,7 +160,7 @@ if tool in ("lpstat", "lpoptions", "lp", "cancel", "lpadmin"):
         save("printers.json", pr)
     elif tool == "lp":
         sys.stdin.read()
-        pr["jobs"].append({"id": "Office-43", "user": "mahtab", "size": "512"})
+        pr["jobs"].append({"id": "Office-43", "user": "alex", "size": "512"})
         save("printers.json", pr)
         print("request id is Office-43 (1 file(s))")
     elif tool == "cancel":

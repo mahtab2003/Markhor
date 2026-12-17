@@ -104,7 +104,7 @@ Image.frombytes('RGB',($SW,$SH),d,'raw','BGRX').save('$OUT/$1')" || fail "captur
 
 lock_shot() { # $1 file
     : > "$PROOF_TMP/lock.log"
-    USER=mahtab markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
+    USER=alex markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
     i=0; while [ $i -lt 40 ]; do grep -q LOCK_READY "$PROOF_TMP/lock.log" 2>/dev/null && break; sleep 0.5; i=$((i+1)); done
     sleep 1; shot "$1"; stop_app
 }
@@ -122,11 +122,11 @@ for y in range(720):
         w.paste((int(20+x/8), int(60+y/6), 160), (x,y,x+8,y+1))
 w.save(f"{home}/Pictures/login-wall.png")
 PYEOF
-export USER=mahtab
+export USER=alex
 LAYOUTS="$PROOF_TMP/layouts.txt"; : > "$LAYOUTS"
 lock_shot() { # $1 file  (redefined: records layout)
     : > "$PROOF_TMP/lock.log"
-    USER=mahtab markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
+    USER=alex markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
     i=0; while [ $i -lt 40 ]; do grep -q LOCK_READY "$PROOF_TMP/lock.log" 2>/dev/null && break; sleep 0.5; i=$((i+1)); done
     grep -q LOCK_READY "$PROOF_TMP/lock.log" || fail "lock $1"
     sleep 1; shot "$1"
@@ -188,7 +188,7 @@ stop_app
 xwininfo -root -tree > "$PROOF_TMP/tree-before.txt"
 grep -q '"markhor-dock"' "$PROOF_TMP/tree-before.txt" || fail "dock not in tree before lock"
 : > "$PROOF_TMP/lock.log"
-USER=mahtab markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
+USER=alex markhor-lock >"$PROOF_TMP/lock.log" 2>&1 & APP_PID=$!
 i=0; while [ $i -lt 40 ]; do grep -q LOCK_READY "$PROOF_TMP/lock.log" 2>/dev/null && break; sleep 0.5; i=$((i+1)); done
 sleep 2
 xwininfo -root -tree > "$PROOF_TMP/tree-locked.txt"
@@ -200,7 +200,9 @@ grep -q '"markhor-lock"' "$PROOF_TMP/tree-locked.txt" || fail "lock not in tree"
 echo "V249_DOCK_UNMAPPED_WHILE_LOCKED"
 shot lock-centre-card-light.png
 echo "lock-centre-card-light.png $(grep -m1 LOCK_LAYOUT "$PROOF_TMP/lock.log")" >> "$LAYOUTS"
+# Typing is proved, never published: the capture stays in tmp.
 xdotool key a b c d e f; sleep 1; shot lock-typed.png
+mv "$OUT/lock-typed.png" "$PROOF_TMP/lock-typed.png"
 stop_app; sleep 2
 xwininfo -root -tree > "$PROOF_TMP/tree-after.txt"
 DOCK_ID=$(grep '"markhor-dock"' "$PROOF_TMP/tree-after.txt" | awk '{print $1}')
@@ -278,7 +280,7 @@ lock_shot lock-narrow-large-text.png
 rm -f "$CFG/metrics.toml"
 kill_pid "$XV2"
 cat "$LAYOUTS"
-V249_DOCK_GEOM="$PROOF_TMP/dock-geom-keep.txt" python3 - "$LAYOUTS" <<'PYIN' || fail "measured spacing / shot check"
+V249_TYPED="$PROOF_TMP/lock-typed.png" V249_DOCK_GEOM="$PROOF_TMP/dock-geom-keep.txt" python3 - "$LAYOUTS" <<'PYIN' || fail "measured spacing / shot check"
 from PIL import Image
 import os, re, sys
 layouts={}
@@ -305,7 +307,7 @@ g=dark_rows(bx+60,bx+bw-60,gr,us); u=dark_rows(bx+60,bx+bw-60,us,py)
 assert g and u, ("ink rows",g[:3],u[:3])
 print(f"V249_INK greeting={g[0]}..{g[-1]} user={u[0]}..{u[-1]} ink_gap_greeting_user={u[0]-g[-1]-1} ink_gap_user_field={py-u[-1]-1} avatar_to_greeting_ink={g[0]-(av+84)}")
 assert u[0]-g[-1]>=4 and py-u[-1]>=10
-b=Image.open("docs/screenshots/v0.0.249/lock-typed.png").convert("RGB")
+b=Image.open(os.environ["V249_TYPED"]).convert("RGB")
 cx=bx+bw//2
 diff=sum(1 for y in range(py,py+ph) for x in range(cx-pw//2,cx+pw//2) if im.getpixel((x,y))!=b.getpixel((x,y)))
 print("V249_TYPED_DIFF_PX",diff); assert diff>200

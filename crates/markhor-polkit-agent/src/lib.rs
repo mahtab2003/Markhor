@@ -448,10 +448,10 @@ mod tests {
 root:x:0:0:root:/root:/bin/bash
 ubuntu:x:1001:1001:Ubuntu:/home/ubuntu:/bin/bash
 markhor:x:1002:1002::/home/markhor:/bin/bash
-mahtab:x:1003:1003:Mahtab Hassan,Room 1:/home/mahtab:/bin/bash
+alex:x:1003:1003:Alex Rivers,Room 1:/home/alex:/bin/bash
 ";
     const GROUP: &str = "\
-sudo:x:27:ubuntu,mahtab
+sudo:x:27:ubuntu,alex
 adm:x:4:ubuntu
 empty:x:999:
 ";
@@ -477,15 +477,15 @@ empty:x:999:
             &[("unix-group".into(), 27)],
             &passwd,
             &groups,
-            "mahtab",
+            "alex",
         );
         assert_eq!(
             ids.iter().map(|i| i.username.as_str()).collect::<Vec<_>>(),
-            vec!["mahtab", "ubuntu"]
+            vec!["alex", "ubuntu"]
         );
-        assert_eq!(ids[0].full_name, "Mahtab Hassan");
-        assert_eq!(ids[0].caption(), Some("mahtab"));
-        assert_eq!(ids[0].initial(), "M");
+        assert_eq!(ids[0].full_name, "Alex Rivers");
+        assert_eq!(ids[0].caption(), Some("alex"));
+        assert_eq!(ids[0].initial(), "A");
         // Duplicates collapse; unknown ids drop.
         let ids = expand_identities(
             &[

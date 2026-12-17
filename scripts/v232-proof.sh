@@ -46,15 +46,15 @@ Image.new('RGB',(96,96),(64,128,255)).save('$HOME/Pictures/avatar.png')"
 mkdir -p "$TMPDIR/lightdm" "$TMPDIR/power/BAT0"
 cat > "$TMPDIR/passwd" <<EOF
 root:x:0:0:root:/root:/bin/bash
-mahtab:x:1000:1000:Mahtab Hassan:$HOME:/bin/bash
+alex:x:1000:1000:Alex Rivers:$HOME:/bin/bash
 bob:x:1001:1001:Bob Example:/home/bob:/bin/bash
 EOF
 cat > "$TMPDIR/group" <<EOF
-sudo:x:27:mahtab
-mahtab:x:1000:
+sudo:x:27:alex
+alex:x:1000:
 bob:x:1001:
 EOF
-export USER=mahtab
+export USER=alex
 export MARKHOR_PASSWD_FILE="$TMPDIR/passwd"
 export MARKHOR_GROUP_FILE="$TMPDIR/group"
 export MARKHOR_LIGHTDM_DIR="$TMPDIR/lightdm"
@@ -348,7 +348,7 @@ grep -q "pkexec usermod -aG sudo bob" "$NX232_LOG" || fail "usermod admin argv"
 echo "V232_USER_TYPE ok"
 # Autologin + guest toggles write the LightDM drop-in.
 click_action "host:autologin-toggle"; wait_action "host:autologin-toggle"
-grep -q "autologin-user=mahtab" \
+grep -q "autologin-user=alex" \
   "$TMPDIR/lightdm/lightdm.conf.d/50-markhor-autologin.conf" \
   || fail "autologin drop-in"
 click_action "host:guest-toggle"; wait_action "host:guest-toggle"

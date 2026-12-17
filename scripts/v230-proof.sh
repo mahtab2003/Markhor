@@ -308,7 +308,7 @@ stop_session
 
 # ===== light default comp-off: cancel button =====
 start_session light
-start_sim --simulate-identities "mahtab:Mahtab Hassan"
+start_sim --simulate-identities "alex:Alex Rivers"
 shot light-sheet.png
 click_geom 'cancel_xy=(\d+),(\d+)'
 wait_agent_exit 3 "cancel button"
@@ -319,7 +319,7 @@ stop_session
 # ===== dark font17 comp-off: identity picker =====
 printf 'font_size = 17.0\n' > "$CFG/metrics.toml"
 start_session dark
-start_sim --simulate-identities "ubuntu:Ubuntu,mahtab:Mahtab Hassan,markhor:markhor"
+start_sim --simulate-identities "ubuntu:Ubuntu,alex:Alex Rivers,markhor:markhor"
 shot dark-font17-picker.png
 # Click the second identity row (geometry from the log).
 win_geo "Authentication Required"
@@ -341,7 +341,7 @@ shot dark-font17-picker-selected.png
 xdotool type "fixture-pass"; sleep 0.5
 click_geom 'auth_xy=(\d+),(\d+)'
 wait_agent_exit 0 "picker authenticate click"
-grep -q "user=mahtab cookie=simulate-cookie" "$FAKE_HELPER_LOG" \
+grep -q "user=alex cookie=simulate-cookie" "$FAKE_HELPER_LOG" \
   || fail "helper did not receive selected identity"
 echo "V230_IDENTITY_PICKER ok"
 stop_session

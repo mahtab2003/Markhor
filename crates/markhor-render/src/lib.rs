@@ -1190,15 +1190,31 @@ pub fn paint_login_field(ctx: &Context, x: f64, y: f64, w: f64, h: f64,
                          style: &str, accent: Rgba, on_card: bool,
                          card_ink: Rgba) {
     match style {
+        // 0.1.2: frosted glass, the minimal presets' field.
+        // A translucent fill the wallpaper shows through, one
+        // thin accent focus hairline — the old solid white pill
+        // with a 2 px saturated ring was the loudest thing on
+        // a screen that claimed to be minimal.
+        "glass" => {
+            let fill = if on_card { card_ink.with_alpha(0.07) }
+                else { Rgba(1.0, 1.0, 1.0, 0.16) };
+            fill_rounded(ctx, x, y, w, h, h / 2.0, fill);
+            stroke_rounded(ctx, x, y, w, h, h / 2.0,
+                Rgba(1.0, 1.0, 1.0, if on_card { 0.0 } else { 0.34 }), 1.0);
+            stroke_rounded(ctx, x + 0.75, y + 0.75, w - 1.5, h - 1.5,
+                h / 2.0, accent.with_alpha(0.45), 1.5);
+        }
         "underline" => {
-            let line = if on_card { card_ink.with_alpha(0.35) }
-                else { Rgba(1.0, 1.0, 1.0, 0.55) };
+            // One full hairline. The old centred accent segment
+            // read as a progress bar, and 1 px at 0.55 vanished.
+            let line = if on_card { card_ink.with_alpha(0.30) }
+                else { Rgba(1.0, 1.0, 1.0, 0.38) };
             set(ctx, line); ctx.set_line_width(1.0);
             ctx.move_to(x, y + h - 1.0); ctx.line_to(x + w, y + h - 1.0);
             let _ = ctx.stroke();
-            set(ctx, accent); ctx.set_line_width(2.0);
-            ctx.move_to(x + w * 0.25, y + h - 1.0);
-            ctx.line_to(x + w * 0.75, y + h - 1.0);
+            set(ctx, accent.with_alpha(0.9)); ctx.set_line_width(2.0);
+            ctx.move_to(x, y + h - 1.0);
+            ctx.line_to(x + w, y + h - 1.0);
             let _ = ctx.stroke();
         }
         "rounded" => {
@@ -1219,6 +1235,11 @@ pub fn paint_login_logo(ctx: &Context, x: f64, y: f64, size: f64,
         "white" => { draw_logo(ctx, x, y, size, true); }
         "black" => { draw_logo(ctx, x, y, size, false); }
         "accent" => { draw_logo_mono(ctx, x, y, size, accent); }
+        // 0.1.2: just the mark, in the ground's own ink, quiet.
+        // The white circle badge was a sticker on the wallpaper.
+        "mono" => { draw_logo_mono(ctx, x, y, size,
+            if dark_ground { Rgba(1.0, 1.0, 1.0, 0.85) }
+            else { Rgba(0.08, 0.08, 0.10, 0.75) }); }
         _ => { draw_logo(ctx, x, y, size, dark_ground); }
     }
 }
@@ -1241,11 +1262,75 @@ pub fn paint_login_chip(ctx: &Context, x: f64, y: f64, h: f64,
                         family: &str, size: f64, text: &str) -> f64 {
     let (tw, _) = text_size(ctx, family, size, Weight::Semibold, text);
     let w = tw + 28.0;
-    fill_rounded(ctx, x, y, w, h, h / 2.0, Rgba(0.0, 0.0, 0.0, 0.38));
-    stroke_rounded(ctx, x, y, w, h, h / 2.0, Rgba(1.0, 1.0, 1.0, 0.5), 1.0);
+    fill_rounded(ctx, x, y, w, h, h / 2.0, Rgba(0.0, 0.0, 0.0, 0.22));
+    stroke_rounded(ctx, x, y, w, h, h / 2.0, Rgba(1.0, 1.0, 1.0, 0.24), 1.0);
     draw_text_box_vcenter(ctx, x, y, w, h, family, size,
-        Weight::Semibold, Rgba(1.0, 1.0, 1.0, 0.96), text, true);
+        Weight::Semibold, Rgba(1.0, 1.0, 1.0, 0.92), text, true);
     w
+}
+
+/// 0.1.2 minimal style: no box, a soft scrim instead. The
+/// darkening follows the composition — a page gradient behind
+/// a left/right column, a gentle vignette behind a centred
+/// one — so white type reads on any wallpaper without a slab
+/// with edges. `strength` is the user's box_opacity, so that
+/// stepper still does real work in this style. Light grounds
+/// (solid light theme, dark ink) get nothing.
+pub fn paint_login_scrim(ctx: &Context, w: f64, h: f64, position: &str,
+                         dark_ground: bool, strength: f64) {
+    if !dark_ground { return; }
+    let k = (strength / 0.72).clamp(0.2, 1.4);
+    let ink = |a: f64| (0.03, 0.04, 0.08, (a * k).min(0.85));
+    match position {
+        "left" | "right" => {
+            let (x0, x1) = if position == "left" { (0.0, w) } else { (w, 0.0) };
+            let g = cairo::LinearGradient::new(x0, 0.0, x1, 0.0);
+            for (t, a) in [(0.0, 0.55), (0.36, 0.36), (0.66, 0.10), (1.0, 0.0)] {
+                let c = ink(a); g.add_color_stop_rgba(t, c.0, c.1, c.2, c.3);
+            }
+            ctx.rectangle(0.0, 0.0, w, h);
+            let _ = ctx.set_source(&g);
+            let _ = ctx.fill();
+        }
+        _ => {
+            let r = w.max(h) * 0.68;
+            let g = cairo::RadialGradient::new(w / 2.0, h * 0.47, 0.0,
+                                               w / 2.0, h * 0.47, r);
+            for (t, a) in [(0.0, 0.44), (0.5, 0.28), (0.82, 0.10), (1.0, 0.0)] {
+                let c = ink(a); g.add_color_stop_rgba(t, c.0, c.1, c.2, c.3);
+            }
+            ctx.rectangle(0.0, 0.0, w, h);
+            let _ = ctx.set_source(&g);
+            let _ = ctx.fill();
+        }
+    }
+    // A whisper at the very bottom so power/chips sit on
+    // something, whatever the wallpaper does down there.
+    let g = cairo::LinearGradient::new(0.0, h * 0.82, 0.0, h);
+    let c = ink(0.0); g.add_color_stop_rgba(0.0, c.0, c.1, c.2, 0.0);
+    let c = ink(0.22); g.add_color_stop_rgba(1.0, c.0, c.1, c.2, c.3);
+    ctx.rectangle(0.0, h * 0.82, w, h * 0.18);
+    let _ = ctx.set_source(&g);
+    let _ = ctx.fill();
+}
+
+/// 0.1.2 initial avatar, shared by lock and preview: frosted
+/// glass disc with a hairline and the initial in ground ink
+/// (was a flat theme-surface disc — light grey on a dark
+/// wallpaper, near-black in dark mode). On a card it keeps a
+/// quiet tinted fill in the card's ink.
+pub fn paint_login_initial(ctx: &Context, x: f64, y: f64, size: f64,
+                           radius: f64, initial: &str, family: &str,
+                           ink: Rgba, on_card: bool) {
+    let (fill, line) = if on_card {
+        (ink.with_alpha(0.09), ink.with_alpha(0.16))
+    } else {
+        (Rgba(0.0, 0.0, 0.0, 0.22), Rgba(1.0, 1.0, 1.0, 0.45))
+    };
+    fill_rounded(ctx, x, y, size, size, radius, fill);
+    stroke_rounded(ctx, x, y, size, size, radius, line, 1.0);
+    draw_text_box_vcenter(ctx, x, y, size, size, family, size * 0.40,
+        Weight::Semibold, ink, initial, true);
 }
 
 fn draw_logo_file(ctx: &Context, x: f64, y: f64, size: f64, name: &str, tint: Option<Rgba>) -> bool {

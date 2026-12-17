@@ -22108,3 +22108,61 @@ depth 24), V151_PROOF_OK dropouts=0 comp-on+off, DAILY_DRIVER_OK,
 shots inspected. .deb markhor_0.1.1_amd64.deb 25,029,046 B sha256
 92d43fcc4d111d862dc341fec3aa88afcccd62d66d9dbc5e21339889efe20fa9.
 v0.1 tag not moved. Owner playtest remains the acceptance gate.
+
+## 0.1.2 — minimal login redesign + demo-identity gate (2026-12-17)
+
+Owner: "minimal login screen design sucks, fix these", and his
+name must not appear in preview screenshots. Diagnosis from the
+v0.0.248/249 shots: Left Minimal was a heavy dark slab with a hard
+outline, a clock centred over it but wider than it (serif seconds
+ran off the left edge), contents centred inside a left box so
+nothing shared an edge, a tiny accent logo floating unrelated,
+compact spacing, two thirds of the screen dead. Minimal was a
+flat dark gradient, a huge clock stranded at the top, a near-black
+avatar disc, a vanishing 1 px underline field with a centred
+accent segment, an empty bottom half — and no true Minimal
+screenshot had ever been captured.
+
+Both presets are now one intentional column on the user's own
+blurred wallpaper (dim 18%): no box, a soft scrim that follows the
+composition (page gradient behind a left/right column, vignette
+behind a centred one; box opacity sets scrim strength), clock
+travelling with the column (large, regular weight, date at 85%
+ink), smoked-glass initial avatar with hairline, human display
+name (GECOS, else raised username), frosted-glass password field
+with one thin accent hairline, quiet mono mark, power buttons as
+faint glass. Left Minimal is editorial: date, clock, picture,
+name, field, logo and chips share one left edge at a real page
+margin (98 px at 1280, 120 at 1920, 49 at 640). New real settings,
+so nothing is a dead toggle: Column Alignment (centred/left),
+Frosted Glass field, Quiet Mark logo; underline is one full
+hairline. Invisible boxes (none/minimal) carry no padding — pad
+belongs to a visible card. Real bug caught by the new shot: a
+login preset click dirtied only the clicked Settings strip, so
+the preview and rows kept showing the old preset; login actions
+now repaint the page (preview repaint diff 104,930 px asserted).
+
+Privacy: root cause was proof scripts hard-setting a real
+username. proof-common.sh now forces USER=alex /
+HOSTNAME=markhor-demo, v248/v249/v230/v232 and Rust fixtures use
+alex / Alex Rivers / markhor-demo, typed-password captures stay
+in tmp (never published), and scripts/audit-privacy.sh fails any
+non-demo USER or real-identity fixture. All v0.1.2 shots show
+"Alex" only. The v0.0.247/248/249 screenshot dirs are dropped
+from the public tree in this commit and the website/manual copies
+are refreshed with the demo shots; the old images remain in
+earlier git history (no history rewrite).
+
+Measured (1280x720, LOCK_LAYOUT + ink): minimal column
+clock-to-column 32, avatar gap 22, field gap 26, field 252x38,
+mark below; left content_x=98, clock ink 104, name ink 99, logo
+98,36. Gates: cargo test 588/588/0, audits green (hardcoded 146,
+wiring 112/24, text-scale, spacing, card-padding, glyphs 39,
+icons-per-pack 7, gtk-surfaces 15, guide 220, privacy,
+broken-spaces 8), V012_PROOF_OK (true preset clicks for all four
+presets, real lock light/dark comp-off, narrow 640 large text,
+shots inspected), DAILY_DRIVER_OK, V151 dropouts=0 (comp-on 1826
++ comp-off 2113 frames). .deb markhor_0.1.2_amd64.deb 25,012,146 B
+sha256 5b8997a6d3bd8e8a5cd22ff4bd014352b3a68ecb3ffeb06bc3b5064c586692d0.
+Not a GitHub Release yet — 0.1.1 remains the published download.
+Owner playtest remains the acceptance gate.

@@ -927,11 +927,15 @@ fn login_choices(key: &str) -> (&'static str, &'static [(&'static str, &'static 
         "style" => ("Login Box Style", &[
             ("none", "No Box", "Picture and password float on the wallpaper, the classic look."),
             ("card", "Card", "A frosted theme card behind the login controls."),
-            ("minimal", "Minimal", "A thin outline and a light scrim, nothing more."),
+            ("minimal", "Minimal", "No box at all: a soft scrim follows the column so type reads on any wallpaper. Box opacity sets the scrim strength."),
         ]),
         "avatar_shape" => ("User Picture Shape", &[
             ("circle", "Circle", "A round user picture."),
             ("squircle", "Squircle", "A rounded-square user picture."),
+        ]),
+        "alignment" => ("Column Alignment", &[
+            ("center", "Centred", "Clock, picture, name and field share a centre line."),
+            ("left", "Left", "Everything shares one left edge, like a page."),
         ]),
         "clock_position" => ("Clock Position", &[
             ("top", "Top Centre", "Date and clock at the top of the screen."),
@@ -982,12 +986,14 @@ fn login_choices(key: &str) -> (&'static str, &'static [(&'static str, &'static 
             ("pill", "Pill", "The classic rounded pill."),
             ("rounded", "Rounded", "A softly rounded rectangle."),
             ("underline", "Underlined", "Just a line, no box."),
+            ("glass", "Frosted Glass", "Translucent, the wallpaper shows through, one thin accent hairline."),
         ]),
         "logo_variant" => ("Logo Style", &[
             ("auto", "Automatic", "White on dark, black on light."),
             ("white", "White", "The white Markhor circle."),
             ("black", "Black", "The black Markhor circle."),
             ("accent", "Accent", "The Markhor head in the accent colour."),
+            ("mono", "Quiet Mark", "Just the Markhor head, no circle, in the ground ink."),
         ]),
         "background" => ("Login Background", &[
             ("wallpaper", "Wallpaper", "Your wallpaper, blurred if you like."),
@@ -1061,10 +1067,22 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
     let ink = if c.style == "card" { t.colors.c(&t.colors.text) } else { white };
     let accent = c.accent_hex().map(|h| t.colors.c(h))
         .unwrap_or_else(|| t.colors.c(&t.colors.accent));
+    // 0.1.2: same column edge and scrim as the real lock.
+    let left_al = c.alignment == "left";
+    let col_x = l.content_x as f64;
+    if c.style == "minimal" {
+        markhor_render::paint_login_scrim(ctx, dw, dh, &c.position,
+            dark_ground, c.box_opacity);
+    }
     let centred = |cx: f64, y: f64, size: f64, wgt: markhor_render::Weight,
                    col: Rgba, text: &str| {
-        markhor_render::draw_text_box(ctx, cx - 400.0, y, 800.0,
-            &m.font_family, size, wgt, col, text, true);
+        if left_al {
+            markhor_render::draw_text(ctx, col_x, y, &m.font_family,
+                size, wgt, col, text);
+        } else {
+            markhor_render::draw_text_box(ctx, cx - 400.0, y, 800.0,
+                &m.font_family, size, wgt, col, text, true);
+        }
     };
     if c.clock_position != "hidden" {
         // Same measured edge clamp as the real lock.
@@ -1077,17 +1095,25 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         if half * 2.0 < dw { l.clock_cx = l.clock_cx.clamp(half, dw - half); }
         if c.show_date {
             centred(l.clock_cx, l.date_y, l.ty.date,
-                markhor_render::Weight::Semibold, white,
+                markhor_render::Weight::Semibold, white.with_alpha(0.85),
                 match c.date_format.as_str() {
                     "short" => "Thu 17 Dec", "numeric" => "2026-12-17",
                     _ => "Thursday, December 17" });
         }
-        markhor_render::draw_text_box(ctx, l.clock_cx - 400.0, l.clock_y, 800.0,
-            c.clock_family(&m.font_family), l.ty.clock,
-            markhor_render::login_weight(&c.clock_weight), white,
-            match (c.clock_format.as_str(), c.clock_seconds) {
-                ("12", true) => "5:45:09 PM", ("12", false) => "5:45 PM",
-                (_, true) => "17:45:09", _ => "17:45" }, true);
+        let clock_text = match (c.clock_format.as_str(), c.clock_seconds) {
+            ("12", true) => "5:45:09 PM", ("12", false) => "5:45 PM",
+            (_, true) => "17:45:09", _ => "17:45" };
+        if left_al {
+            markhor_render::draw_text(ctx, col_x, l.clock_y,
+                c.clock_family(&m.font_family), l.ty.clock,
+                markhor_render::login_weight(&c.clock_weight), white,
+                clock_text);
+        } else {
+            markhor_render::draw_text_box(ctx, l.clock_cx - 400.0, l.clock_y, 800.0,
+                c.clock_family(&m.font_family), l.ty.clock,
+                markhor_render::login_weight(&c.clock_weight), white,
+                clock_text, true);
+        }
     }
     if c.style == "card" {
         markhor_render::fill_rounded(ctx, l.box_x as f64, l.box_y as f64,
@@ -1096,18 +1122,15 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         markhor_render::stroke_rounded(ctx, l.box_x as f64, l.box_y as f64,
             l.box_w as f64, l.box_h as f64, c.box_radius,
             t.colors.c(&t.colors.border).with_alpha(0.7), 1.5);
-    } else if c.style == "minimal" {
-        markhor_render::fill_rounded(ctx, l.box_x as f64, l.box_y as f64,
-            l.box_w as f64, l.box_h as f64, c.box_radius,
-            Rgba(0.0, 0.0, 0.0, c.box_opacity * 0.35));
-        markhor_render::stroke_rounded(ctx, l.box_x as f64, l.box_y as f64,
-            l.box_w as f64, l.box_h as f64, c.box_radius,
-            Rgba(1.0, 1.0, 1.0, 0.55), 1.5);
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    } // minimal painted its scrim above, before the type
+    let user = markhor_core::login::display_name(
+        &std::env::var("USER").unwrap_or_else(|_| "user".into()));
+    let avatar_x = if left_al { col_x }
+        else { l.cx - c.avatar_size as f64 / 2.0 };
+    let field_x = if left_al { col_x } else { l.cx - l.pill_w / 2.0 };
     if c.show_avatar {
         let size = c.avatar_size as f64;
-        let (ax, ay) = (l.cx - size / 2.0, l.avatar_y as f64);
+        let (ax, ay) = (avatar_x, l.avatar_y as f64);
         let radius = if c.avatar_shape == "squircle" { size * 0.28 } else { size / 2.0 };
         let pic = if !c.avatar_image.is_empty() {
             Some(std::path::PathBuf::from(&c.avatar_image))
@@ -1127,39 +1150,38 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
             let _ = ctx.paint();
             let _ = ctx.restore();
         } else {
-            markhor_render::fill_rounded(ctx, ax, ay, size, size, radius,
-                t.colors.c(&t.colors.surface).with_alpha(0.92));
             let initial: String = user.chars().next().unwrap_or('?')
                 .to_uppercase().collect();
-            markhor_render::draw_text_box_vcenter(ctx, ax, ay, size, size,
-                &m.font_family, size * 0.44, markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text), &initial, true);
+            markhor_render::paint_login_initial(ctx, ax, ay, size, radius,
+                &initial, &m.font_family, ink, c.style == "card");
         }
     }
     if c.show_avatar && c.avatar_ring != "none" {
         let size = c.avatar_size as f64;
         let radius = if c.avatar_shape == "squircle" { size * 0.28 } else { size / 2.0 };
-        markhor_render::stroke_rounded(ctx, l.cx - size / 2.0 - 3.0,
-            l.avatar_y as f64 - 3.0, size + 6.0, size + 6.0, radius + 3.0,
-            if c.avatar_ring == "white" { Rgba(1.0, 1.0, 1.0, 0.95) } else { accent }, 3.0);
+        markhor_render::stroke_rounded(ctx, avatar_x - 2.0,
+            l.avatar_y as f64 - 2.0, size + 4.0, size + 4.0, radius + 2.0,
+            if c.avatar_ring == "white" { Rgba(1.0, 1.0, 1.0, 0.95) } else { accent }, 1.5);
     }
     if !c.greeting.is_empty() {
         centred(l.cx, l.greeting_y as f64, l.ty.greeting,
-            markhor_render::Weight::Normal, ink, &c.greeting);
+            markhor_render::Weight::Normal, ink.with_alpha(0.78), &c.greeting);
     }
     if c.show_username {
         centred(l.cx, l.user_y as f64, l.ty.user,
             markhor_render::Weight::Semibold, ink, &user);
     }
-    markhor_render::paint_login_field(ctx, l.cx - l.pill_w / 2.0,
+    markhor_render::paint_login_field(ctx, field_x,
         l.pill_y as f64, l.pill_w, l.pill_h as f64, &c.input_style,
         accent, c.style == "card", ink);
-    markhor_render::draw_text_box_vcenter(ctx, l.cx - l.pill_w / 2.0,
-        l.pill_y as f64, l.pill_w, l.pill_h as f64, &m.font_family, l.ty.input,
-        markhor_render::Weight::Normal,
-        if c.input_style == "underline" { ink.with_alpha(0.65) }
+    let inset = if left_al { 20.0 } else { 0.0 };
+    markhor_render::draw_text_box_vcenter(ctx, field_x + inset,
+        l.pill_y as f64, l.pill_w - 2.0 * inset, l.pill_h as f64,
+        &m.font_family, l.ty.input, markhor_render::Weight::Normal,
+        if c.input_style == "underline" || c.input_style == "glass" {
+            ink.with_alpha(0.72) }
         else { Rgba(0.42, 0.42, 0.46, 1.0) },
-        "Enter Password", true);
+        "Enter Password", !left_al);
     if c.show_logo {
         markhor_render::paint_login_logo(ctx, l.logo_x as f64, l.logo_y as f64,
             c.logo_size as f64, &c.logo_variant, dark_ground, accent);
@@ -1168,9 +1190,9 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         for (i, label) in ["Sleep", "Restart", "Shut Down"].iter().enumerate() {
             let x = 1280.0 - 28.0 - (3 - i) as f64 * (l.power_w as f64 + 10.0) + 10.0;
             markhor_render::fill_rounded(ctx, x, l.power_y as f64, l.power_w as f64, l.power_h as f64,
-                18.0, Rgba(0.0, 0.0, 0.0, 0.38));
+                18.0, Rgba(0.0, 0.0, 0.0, 0.22));
             markhor_render::stroke_rounded(ctx, x, l.power_y as f64, l.power_w as f64, l.power_h as f64,
-                18.0, Rgba(1.0, 1.0, 1.0, 0.5), 1.5);
+                18.0, Rgba(1.0, 1.0, 1.0, 0.24), 1.0);
             markhor_render::draw_text_box_vcenter(ctx, x, l.power_y as f64,
                 l.power_w as f64, l.power_h as f64, &m.font_family, l.ty.small,
                 markhor_render::Weight::Semibold, Rgba(1.0,1.0,1.0,0.96), label, true);
@@ -9475,6 +9497,7 @@ let mut bx = x;
         stepper!("Horizontal offset", "offset_x", format!("{} px", c.offset_x));
         stepper!("Vertical offset", "offset_y", format!("{} px", c.offset_y));
         choice!("Box style", "style");
+        choice!("Column alignment", "alignment");
         stepper!("Box opacity", "box_opacity", format!("{}%", (c.box_opacity * 100.0).round() as i32));
         stepper!("Box corner radius", "box_radius", format!("{} px", c.box_radius as i32));
         switch!("Show user picture", "show_avatar", c.show_avatar);
@@ -14329,7 +14352,11 @@ let mut bx = x;
             // Navigation/search actions repaint via the snapshot
             // diff (or not at all); no content strip is dirty.
             None
-        } else if action == "keybind-reset" {
+        } else if action == "keybind-reset" || action.starts_with("login-") {
+            // 0.1.2: a login action repaints the preview AND
+            // every row under it (a preset changes most values);
+            // dirtying only the clicked strip left the page
+            // showing the old preset — caught in the v0.1.2 shot.
             Some((0, self.h))
         } else {
             self.hits
@@ -17556,12 +17583,12 @@ mod tests {
 
     #[test]
     fn host_passwd_parser() {
-        let text = "root:x:0:0:root:/root:/bin/bash\nmahtab:x:1000:1000:Mahtab Hassan,,,:/home/mahtab:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nbad line\n";
+        let text = "root:x:0:0:root:/root:/bin/bash\nalex:x:1000:1000:Alex Rivers,,,:/home/alex:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nbad line\n";
         let users = parse_passwd(text);
         assert_eq!(users.len(), 3);
-        assert_eq!(users[1].name, "mahtab");
+        assert_eq!(users[1].name, "alex");
         assert_eq!(users[1].uid, 1000);
-        assert_eq!(users[1].gecos, "Mahtab Hassan");
+        assert_eq!(users[1].gecos, "Alex Rivers");
         let regular: Vec<_> = users.iter()
             .filter(|u| u.uid >= 1000 && u.uid < 60000).collect();
         assert_eq!(regular.len(), 1);
@@ -17658,8 +17685,8 @@ mod tests {
                    "HP LaserJet Pro");
         // Users: full name + role primary.
         let admins = parse_admin_users(
-            "sudo:x:27:ubuntu,mahtab\nusers:x:100:\n");
-        assert_eq!(admins, vec!["ubuntu", "mahtab"]);
+            "sudo:x:27:ubuntu,alex\nusers:x:100:\n");
+        assert_eq!(admins, vec!["ubuntu", "alex"]);
         let u = UserRow { name: "ubuntu".into(), uid: 1000,
             gecos: "Ubuntu User".into(), home: "/home/ubuntu".into(),
             shell: "/bin/bash".into() };
@@ -17844,7 +17871,7 @@ mod tests {
             Some(("192.168.1.1".into(), "eth0".into())));
         assert_eq!(parse_resolv_conf("# c\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n"),
             vec!["1.1.1.1", "8.8.8.8"]);
-        let jobs = parse_lpstat_jobs("Office-42 mahtab 2048 Wed 17 Dec 2026\nPDF-7 root 512 Wed 17 Dec 2026\n");
+        let jobs = parse_lpstat_jobs("Office-42 alex 2048 Wed 17 Dec 2026\nPDF-7 root 512 Wed 17 Dec 2026\n");
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].printer, "Office");
         assert_eq!(parse_scanimage("device `genesys:libusb:001:002' is a Canon LiDE flatbed scanner\n"),
@@ -17853,15 +17880,15 @@ mod tests {
         assert_eq!(nat, Some(true));
         assert_eq!(tap, Some(false));
         assert_eq!(spd, Some(0.25));
-        let (user, guest) = parse_lightdm("[Seat:*]\nautologin-user=old\nallow-guest=true\nautologin-user=mahtab\nallow-guest=false\n");
-        assert_eq!(user, "mahtab");
+        let (user, guest) = parse_lightdm("[Seat:*]\nautologin-user=old\nallow-guest=true\nautologin-user=alex\nallow-guest=false\n");
+        assert_eq!(user, "alex");
         assert_eq!(guest, Some(false));
         assert_eq!(weekday_mon0(2026, 12, 17), 3);
         assert_eq!(weekday_mon0(1970, 1, 1), 3);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
         assert_eq!(dt_arg(2026, 12, 17, 9, 5), "2026-12-17 09:05:00");
-        assert!(valid_full_name("Mahtab Hassan"));
+        assert!(valid_full_name("Alex Rivers"));
         assert!(!valid_full_name("Bad:Name"));
         assert!(!valid_full_name(""));
         assert!(valid_queue_name("Office-1"));

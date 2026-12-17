@@ -59,7 +59,7 @@ def bluetoothctl(args):
     log("bluetoothctl", args)
     if args == ["show"]:
         print("Controller 00:11:22:33:44:55 (public)")
-        print("\tAlias: mahtab-pc")
+        print("\tAlias: markhor-demo")
         print("\tPowered: %s" % ("yes" if st["powered"] else "no"))
         print("\tDiscoverable: %s" % ("yes" if st["discoverable"] else "no"))
         print("\tPairable: %s" % ("yes" if st["pairable"] else "no"))

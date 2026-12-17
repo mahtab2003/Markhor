@@ -68,6 +68,9 @@ pub struct LoginCfg {
     pub background: String,
     pub show_keyboard: bool,
     pub show_session: bool,
+    // 0.1.2 minimal redesign: the column's own alignment,
+    // independent of where the box sits. center | left
+    pub alignment: String,
 }
 
 impl Default for LoginCfg {
@@ -108,6 +111,7 @@ impl Default for LoginCfg {
             background: "wallpaper".into(),
             show_keyboard: false,
             show_session: false,
+            alignment: "center".into(),
         }
     }
 }
@@ -157,11 +161,12 @@ impl LoginCfg {
             clock_seconds: b("clock_seconds", false),
             date_format: pick(s("date_format", &d.date_format), &["full", "short", "numeric"], "full"),
             avatar_ring: pick(s("avatar_ring", &d.avatar_ring), &["none", "accent", "white"], "none"),
-            input_style: pick(s("input_style", &d.input_style), &["pill", "rounded", "underline"], "pill"),
-            logo_variant: pick(s("logo_variant", &d.logo_variant), &["auto", "white", "black", "accent"], "auto"),
+            input_style: pick(s("input_style", &d.input_style), &["pill", "rounded", "underline", "glass"], "pill"),
+            logo_variant: pick(s("logo_variant", &d.logo_variant), &["auto", "white", "black", "accent", "mono"], "auto"),
             background: pick(s("background", &d.background), &["wallpaper", "gradient", "solid"], "wallpaper"),
             show_keyboard: b("show_keyboard", false),
             show_session: b("show_session", false),
+            alignment: pick(s("alignment", &d.alignment), &["center", "left"], "center"),
         }
     }
 
@@ -197,6 +202,7 @@ impl LoginCfg {
             "input_style" => &mut self.input_style,
             "logo_variant" => &mut self.logo_variant,
             "background" => &mut self.background,
+            "alignment" => &mut self.alignment,
             _ => return false,
         };
         *slot = value.to_string();
@@ -221,6 +227,7 @@ impl LoginCfg {
             "input_style" => &self.input_style,
             "logo_variant" => &self.logo_variant,
             "background" => &self.background,
+            "alignment" => &self.alignment,
             _ => "",
         }
     }
@@ -261,16 +268,50 @@ impl LoginCfg {
                 c.style = "card".into(); c.avatar_ring = "accent".into();
                 c.show_power = true; c.show_keyboard = true;
             }
+            // 0.1.2 (owner: "minimal login screen design
+            // sucks"). What was wrong, from the v0.0.248/249
+            // shots: Left Minimal was not minimal at all — a
+            // heavy dark slab with a hard outline, a clock
+            // centred over it but wider than it (serif seconds
+            // ran off the left edge), contents centred inside a
+            // left box so nothing shared an edge, a tiny accent
+            // logo floating unrelated in the corner, compact
+            // spacing and two thirds of the screen dead. Minimal
+            // was a flat dark gradient, a huge clock stranded at
+            // the top, a near-black avatar disc, a vanishing
+            // 1 px underline field and an empty bottom half.
+            // Both are now one intentional column on the user's
+            // own blurred wallpaper: no box, a soft scrim for
+            // contrast, quiet type, a frosted glass field, the
+            // mono mark, power buttons as faint glass. Every
+            // piece is an ordinary config value, so each stays
+            // customisable afterwards.
             "left-minimal" => {
+                // Editorial left column: date, clock, picture,
+                // name, field and logo all share one left edge.
                 c.position = "left".into(); c.style = "minimal".into();
-                c.clock_position = "above".into(); c.logo_position = "top-left".into();
-                c.input_style = "rounded".into(); c.density = "compact".into();
+                c.alignment = "left".into();
+                c.clock_position = "above".into(); c.clock_size = "large".into();
+                c.clock_weight = "normal".into();
+                c.avatar_size = 64; c.input_style = "glass".into();
+                c.logo_position = "top-left".into();
+                c.logo_variant = "mono".into(); c.logo_size = 48;
+                c.density = "spacious".into(); c.wallpaper_dim = 0.18;
+                c.show_power = true;
             }
             "minimal" => {
-                c.style = "none".into(); c.clock_weight = "normal".into();
-                c.clock_size = "large".into(); c.input_style = "underline".into();
-                c.show_logo = false; c.density = "spacious".into();
-                c.background = "gradient".into();
+                // Centred column, clock travelling with it so
+                // the screen reads as one composition, mark
+                // small underneath.
+                c.style = "minimal".into(); c.alignment = "center".into();
+                c.clock_position = "above".into();
+                c.clock_weight = "normal".into();
+                c.clock_size = "large".into(); c.input_style = "glass".into();
+                c.avatar_size = 76;
+                c.logo_position = "below".into();
+                c.logo_variant = "mono".into(); c.logo_size = 52;
+                c.density = "spacious".into(); c.wallpaper_dim = 0.18;
+                c.show_power = true;
             }
             _ => return false,
         }
@@ -299,6 +340,7 @@ impl LoginCfg {
             "input_style": self.input_style, "logo_variant": self.logo_variant,
             "background": self.background, "show_keyboard": self.show_keyboard,
             "show_session": self.show_session,
+            "alignment": self.alignment,
         })
     }
 }
@@ -387,6 +429,9 @@ pub struct LoginLayout {
     pub power_w: i32,
     pub chips_y: i32,
     pub chips_x: i32,
+    /// Left edge of a left-aligned column (0.1.2): the box
+    /// edge itself when there is no card, card inset on one.
+    pub content_x: i32,
     pub spacing: LoginSpacing,
     pub ty: LoginType,
 }
@@ -396,7 +441,12 @@ pub fn login_layout(w: i32, h: i32, c: &LoginCfg) -> LoginLayout {
 }
 
 pub fn login_layout_font(w: i32, h: i32, c: &LoginCfg, font: f64) -> LoginLayout {
-    let sp = login_spacing(c);
+    let mut sp = login_spacing(c);
+    // 0.1.2: padding belongs to a visible card. An invisible
+    // box (none / minimal) carrying 32-40 px of pad pushed the
+    // picture far from the clock and inflated every gap the
+    // tokens claimed to control.
+    if c.style != "card" { sp.pad_y = 0; }
     let ty = login_type(font, c);
     let f = font.clamp(9.0, 22.0);
     let box_w = ((336.0 + (f - 11.0) * 7.0) as i32).clamp(320, 420)
@@ -439,9 +489,12 @@ pub fn login_layout_font(w: i32, h: i32, c: &LoginCfg, font: f64) -> LoginLayout
     let col_h = above_h + box_h + below_h;
     let area_h = (h - reserve_bottom - area_top).max(col_h.min(h));
     let centred_y = area_top + ((area_h - col_h) / 2).max(0) + above_h;
+    let side_margin = (w / 13).clamp(48, 120).min((w - box_w - 16).max(16));
     let (mut bx, mut by) = match c.position.as_str() {
-        "left" => (sp.margin + 32, centred_y),
-        "right" => (w - sp.margin - 32 - box_w, centred_y),
+        // 0.1.2: a real page margin (98 px at 1280, 120 at
+        // 1920, 49 at 640), not a box hugging the bezel.
+        "left" => (side_margin, centred_y),
+        "right" => (w - side_margin - box_w, centred_y),
         "top" => ((w - box_w) / 2, area_top + above_h),
         "bottom" => ((w - box_w) / 2, h - reserve_bottom - below_h - box_h),
         _ => ((w - box_w) / 2, centred_y),
@@ -466,11 +519,14 @@ pub fn login_layout_font(w: i32, h: i32, c: &LoginCfg, font: f64) -> LoginLayout
     } else {
         (w as f64 / 2.0, clock_top_y as f64)
     };
+    let content_x = if c.style == "card" { bx + 32 } else { bx };
+    let left_aligned = c.alignment == "left";
     let power_y = h - 28 - power_h;
     let (mut logo_x, mut logo_y) = match c.logo_position.as_str() {
-        "top-left" => (28, 28),
+        "top-left" => (if left_aligned { content_x } else { 28 }, 36),
         "bottom" => ((w - c.logo_size) / 2, h - 28 - c.logo_size),
-        _ => ((cx - c.logo_size as f64 / 2.0) as i32,
+        _ => (if left_aligned { content_x }
+              else { (cx - c.logo_size as f64 / 2.0) as i32 },
               by + box_h + 8 + msg_h + sp.block_gap - 8),
     };
     // Bottom logo never sits under the power buttons.
@@ -491,8 +547,33 @@ pub fn login_layout_font(w: i32, h: i32, c: &LoginCfg, font: f64) -> LoginLayout
         clock_bottom: date_y as i32 + clock_h,
         message_y: by + box_h + 8,
         logo_x, logo_y,
-        power_y, power_h, power_w, chips_y: power_y, chips_x: 28,
+        power_y, power_h, power_w, chips_y: power_y,
+        chips_x: if left_aligned { content_x } else { 28 },
+        content_x,
         spacing: sp, ty,
+    }
+}
+
+/// Human name for the lock screen (0.1.2): the account's
+/// real name from /etc/passwd GECOS when it has one, else
+/// the username with its first letter raised. A lock screen
+/// greeting you by a lowercase unix login reads unfinished.
+pub fn display_name(user: &str) -> String {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    display_name_from(&passwd, user)
+}
+pub fn display_name_from(passwd: &str, user: &str) -> String {
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 5 && f[0] == user {
+            let name = f[4].split(',').next().unwrap_or("").trim();
+            if !name.is_empty() { return name.to_string(); }
+        }
+    }
+    let mut ch = user.chars();
+    match ch.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+        None => user.to_string(),
     }
 }
 
@@ -528,10 +609,10 @@ mod tests {
         let l = login_layout(1280, 720, &c);
         assert_eq!(l.cx, 640.0);
         c.position = "left".into();
-        assert_eq!(login_layout(1280, 720, &c).box_x, 64);
+        assert_eq!(login_layout(1280, 720, &c).box_x, 98);
         c.position = "right".into();
         let r = login_layout(1280, 720, &c);
-        assert_eq!(r.box_x + r.box_w, 1280 - 64);
+        assert_eq!(r.box_x + r.box_w, 1280 - 98);
         c.position = "bottom".into();
         let b = login_layout(1280, 720, &c);
         assert!(b.box_y + b.box_h <= 720 - 8);
@@ -617,7 +698,7 @@ mod tests {
         assert_eq!(c.position, "left"); assert_eq!(c.greeting, "Hi");
         assert_eq!(c.accent, "pink");
         assert!(c.apply_preset("minimal"));
-        assert_eq!(c.input_style, "underline"); assert!(!c.show_logo);
+        assert_eq!(c.input_style, "glass"); assert!(c.show_logo);
         assert!(!c.apply_preset("nope"));
         assert_eq!(LoginCfg::from_value(&c.to_value()), c);
         c.clock_seconds = true; c.clock_format = "12".into();
@@ -629,5 +710,59 @@ mod tests {
         assert_eq!(bad.density, "balanced");
         assert_eq!(bad.input_style, "pill");
         assert_eq!(bad.background, "wallpaper");
+    }
+    #[test]
+    fn minimal_presets_are_one_column() {
+        // 0.1.2 owner redesign: no slab, no invisible padding,
+        // clock travels with the column, left preset shares one
+        // left edge, and every piece is a plain config value.
+        let mut c = LoginCfg::default();
+        assert!(c.apply_preset("left-minimal"));
+        assert_eq!(c.alignment, "left");
+        assert_eq!(c.style, "minimal");
+        assert_eq!(c.input_style, "glass");
+        assert_eq!(c.clock_position, "above");
+        assert_eq!(c.background, "wallpaper");
+        let l = login_layout_font(1280, 720, &c, 11.0);
+        assert_eq!(l.spacing.pad_y, 0, "invisible box carries no pad");
+        assert_eq!(l.content_x, 98);
+        assert_eq!(l.logo_x, l.content_x, "mark on the column edge");
+        assert_eq!(l.chips_x, l.content_x);
+        assert_eq!(l.box_y - l.clock_bottom, l.spacing.block_gap);
+        assert_eq!(LoginCfg::from_value(&c.to_value()), c);
+        assert!(c.apply_preset("minimal"));
+        assert_eq!(c.alignment, "center");
+        let m = login_layout_font(1280, 720, &c, 11.0);
+        assert_eq!(m.cx, 640.0);
+        assert_eq!(m.clock_cx, 640.0);
+        assert_eq!(m.box_y - m.clock_bottom, m.spacing.block_gap);
+        // The whole column fits clear of the power row at the
+        // sizes people actually run, large text included.
+        for (w, h, f) in [(1280, 720, 11.0), (1920, 1080, 11.0),
+                          (1280, 720, 20.0), (800, 600, 11.0)] {
+            for preset in ["minimal", "left-minimal"] {
+                let mut c = LoginCfg::default();
+                c.apply_preset(preset);
+                let l = login_layout_font(w, h, &c, f);
+                assert!(l.date_y >= 8.0, "{preset} {w}x{h} f{f} date off top");
+                assert!(l.box_y + l.box_h <= l.power_y,
+                    "{preset} {w}x{h} f{f} into power row");
+                assert!(l.content_x + l.pill_w as i32 <= w - 16);
+            }
+        }
+        // Card keeps its padding; bad new values fall back.
+        let mut card = LoginCfg::default();
+        card.apply_preset("centre-card");
+        assert!(login_layout(1280, 720, &card).spacing.pad_y > 0);
+        let bad = LoginCfg::from_value(&serde_json::json!({
+            "alignment": "diagonal", "input_style": "blob",
+            "logo_variant": "neon"}));
+        assert_eq!(bad.alignment, "center");
+        assert_eq!(bad.input_style, "pill");
+        assert_eq!(bad.logo_variant, "auto");
+        assert_eq!(display_name_from(
+            "alex:x:1000:1000:Alex Rivers,,,:/home/alex:/bin/bash\n", "alex"),
+            "Alex Rivers");
+        assert_eq!(display_name_from("", "alex"), "Alex");
     }
 }

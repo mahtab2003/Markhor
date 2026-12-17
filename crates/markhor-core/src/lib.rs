@@ -2135,9 +2135,9 @@ mod tests {
             "Device AA:BB\n\tBattery Percentage: 0x50 (80)\n"), Some(80));
         assert_eq!(hw::parse_bt_battery("Device AA:BB\n"), None);
         let (p, d, pa, alias) = hw::parse_bt_adapter(
-            "Controller AA:BB (public)\n\tAlias: mahtab-pc\n\tPowered: yes\n\tDiscoverable: no\n\tPairable: yes\n");
+            "Controller AA:BB (public)\n\tAlias: markhor-demo\n\tPowered: yes\n\tDiscoverable: no\n\tPairable: yes\n");
         assert_eq!((p, d, pa), (Some(true), Some(false), Some(true)));
-        assert_eq!(alias, "mahtab-pc");
+        assert_eq!(alias, "markhor-demo");
         // pactl devices: ports, channels, mute, default.
         let sinks = hw::parse_pactl_devices(
             "Sink #1\n\tName: alsa_output.pci.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n\tMute: no\n\tVolume: front-left: 32768 /  50% / -18.06 dB,   front-right: 16384 /  25% / -36.12 dB\n\tPorts:\n\t\tanalog-output-speaker: Speakers (priority: 10000, available)\n\t\tanalog-output-headphones: Headphones (priority: 9000, not available)\n\tActive Port: analog-output-speaker\n",
@@ -2796,6 +2796,6 @@ mod version_tests {
         assert_eq!(crate::display_version("0.1.0"), "0.1");
         assert_eq!(crate::display_version("0.1.1"), "0.1.1");
         assert_eq!(crate::display_version("0.2.0"), "0.2");
-        assert_eq!(crate::version(), "0.1.1");
+        assert_eq!(crate::version(), "0.1.2");
     }
 }
