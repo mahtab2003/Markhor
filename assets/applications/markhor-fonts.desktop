@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Fonts
+Comment=Browse system fonts
+Exec=markhor-fonts
+Icon=markhor-fonts
+Terminal=false
+Categories=Utility;Settings;

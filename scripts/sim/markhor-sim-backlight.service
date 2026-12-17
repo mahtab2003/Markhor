@@ -1,0 +1,9 @@
+[Unit]
+Description=Markhor simulated backlight (fixture bind over /sys/class/backlight)
+After=local-fs.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/markhor-sim-backlight.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

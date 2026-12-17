@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! v0.0.233 (owner round 2 slice 10, audit E2.1#3/#4/#6):
+//! shared mac-style sheets — alert, colour panel and the
+//! CUPS print sheet. Before this, Markhor apps each hand-rolled
+//! confirm dialogs, Theme Editor had the only colour
+//! controls, and markhor-preview printed blind (`lp` to the
+//! default queue, no dialog at all) while GTK apps showed
+//! GtkPrintDialog/GtkColorChooser/GtkMessageDialog in
+//! Adwaita. These are overlay cards in the open-panel
+//! mould: host forwards press/key, acts on the outcome,
+//! Cancel writes nothing. markhor-portal hosts the same sheets
+//! in its own window for the NM/BlueZ agents and the
+//! portal Print interface.
+
+use std::path::PathBuf;
+
+use crate::{button, button_width, edit_line, text_field, Hits, Key, Metrics, Theme};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SheetOutcome<T> {
+    Pending,
+    Done(T),
+    Cancelled,
+}
+
+fn card(win_w: i32, win_h: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    card_in((0, 0, win_w, win_h), w, h)
+}
+
+fn card_in(r: (i32, i32, i32, i32), w: i32, h: i32)
+    -> (i32, i32, i32, i32) {
+    let w = w.min((r.2 - 32).max(200));
+    let h = h.min((r.3 - 32).max(160));
+    (r.0 + (r.2 - w) / 2, r.1 + (r.3 - h) / 2, w, h)
+}
+
+fn scrim_card(ctx: &cairo::Context, win_w: i32, win_h: i32,
+              c: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
+    scrim_card_in(ctx, (0, 0, win_w, win_h), c, m, t)
+}
+
+fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
+                 c: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
+    markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
+    ctx.rectangle(r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
+    let _ = ctx.fill();
+    markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
+        c.3 as f64, m.card_radius, t.colors.c(&t.colors.surface));
+    markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
+        c.3 as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+}
+
+/// Button with a visible border when inactive (sheet
+/// cards are surface-coloured, so a plain surface button
+/// would be invisible — print-sheet proof find).
+#[allow(clippy::too_many_arguments)]
+fn bordered_button(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32,
+                   w: i32, label: &str, active: bool, action: &str,
+                   m: &Metrics, t: &Theme) {
+    button(ctx, hits, x, y, w, label, active, action, m, t);
+    if !active {
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64,
+            m.button_height as f64, m.control_radius,
+            t.colors.c(&t.colors.border), 1.0);
+    }
+}
+
+fn label_col(m: &Metrics) -> i32 {
+    ((118.0 * m.font_size / 11.0) as i32).clamp(118, 156)
+}
+
+fn title_text(ctx: &cairo::Context, x: i32, y: i32, w: i32,
+              m: &Metrics, t: &Theme, title: &str, body: &str) -> i32 {
+    let mut cy = y;
+    markhor_render::draw_text_box(ctx, x as f64, cy as f64, w as f64,
+        &m.font_family, m.heading_font_size, markhor_render::Weight::Bold,
+        t.colors.c(&t.colors.text), title, false);
+    cy += markhor_render::line_height(m, m.heading_font_size) as i32 + m.spacing_xs;
+    if !body.is_empty() {
+        let h = markhor_render::draw_text_multiline(ctx, x as f64, cy as f64,
+            w as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text_secondary), body, 6, false);
+        cy += h as i32 + m.spacing_sm;
+    }
+    cy
+}
+
+// ---- Alert sheet -----------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AlertButton {
+    pub label: String,
+    pub destructive: bool,
+}
+
+pub struct AlertSheet {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<AlertButton>,
+    /// Index Enter activates; Esc activates `cancel`.
+    pub default: usize,
+    pub cancel: usize,
+    hits: Hits,
+}
+
+impl AlertSheet {
+    pub fn new(title: &str, body: &str, buttons: Vec<AlertButton>,
+               default: usize, cancel: usize) -> AlertSheet {
+        AlertSheet {
+            title: title.into(), body: body.into(), buttons,
+            default, cancel, hits: Hits::default(),
+        }
+    }
+    /// Two-button confirm: Cancel / confirm (mac order:
+    /// cancel left, default right).
+    pub fn confirm(title: &str, body: &str, confirm: &str,
+                   destructive: bool) -> AlertSheet {
+        AlertSheet::new(title, body, vec![
+            AlertButton { label: "Cancel".into(), destructive: false },
+            AlertButton { label: confirm.into(), destructive },
+        ], 1, 0)
+    }
+    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
+                 m: &Metrics, t: &Theme) {
+        let w = m.auth_sheet_width.max(320);
+        // Measure body wrap for card height.
+        let body_h = if self.body.is_empty() { 0 } else {
+            markhor_render::wrapped_text_height(ctx, (w - 2 * m.card_padding) as f64,
+                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+                &self.body, 6).0 as i32
+        };
+        let h = m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + m.spacing_xs + body_h + m.spacing_md
+            + m.button_height + m.spacing_sm;
+        let c = card(win_w, win_h, w, h);
+        scrim_card(ctx, win_w, win_h, c, m, t);
+        let x = c.0 + m.card_padding;
+        let cw = c.2 - 2 * m.card_padding;
+        title_text(ctx, x, c.1 + m.card_padding, cw, m, t,
+            &self.title.clone(), &self.body.clone());
+        // Buttons right-aligned, measured widths, token gap.
+        self.hits = Hits::default();
+        let widths: Vec<i32> = self.buttons.iter()
+            .map(|b| button_width(ctx, &b.label, m).max(84)).collect();
+        let total: i32 = widths.iter().sum::<i32>()
+            + m.spacing_sm * (widths.len() as i32 - 1).max(0);
+        let mut bx = c.0 + c.2 - m.card_padding - total;
+        let by = c.1 + c.3 - m.card_padding - m.button_height;
+        for (i, b) in self.buttons.clone().iter().enumerate() {
+            if b.destructive {
+                markhor_render::fill_rounded(ctx, bx as f64, by as f64,
+                    widths[i] as f64, m.button_height as f64,
+                    m.control_radius, markhor_theme::Rgba::rgb("#ff3b30"));
+                markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64,
+                    widths[i] as f64, m.button_height as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Semibold,
+                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0), &b.label, true);
+                self.hits.push(bx, by, widths[i], m.button_height,
+                    &format!("alert:{}", i));
+            } else {
+                bordered_button(ctx, &mut self.hits, bx, by, widths[i],
+                    &b.label, i == self.default,
+                    &format!("alert:{}", i), m, t);
+            }
+            bx += widths[i] + m.spacing_sm;
+        }
+    }
+    pub fn press(&mut self, x: i32, y: i32) -> SheetOutcome<usize> {
+        match self.hits.at(x, y) {
+            Some(a) => match a.strip_prefix("alert:")
+                .and_then(|n| n.parse::<usize>().ok()) {
+                Some(i) if i == self.cancel => SheetOutcome::Cancelled,
+                Some(i) => SheetOutcome::Done(i),
+                None => SheetOutcome::Pending,
+            },
+            None => SheetOutcome::Pending,
+        }
+    }
+    pub fn key(&mut self, key: &Key) -> SheetOutcome<usize> {
+        match key {
+            Key::Enter => SheetOutcome::Done(self.default),
+            Key::Escape => SheetOutcome::Cancelled,
+            _ => SheetOutcome::Pending,
+        }
+    }
+    pub fn log_line(&self) -> String {
+        format!("ALERT_SHEET title={:?} buttons={}",
+            self.title, self.buttons.len())
+    }
+}
+
+// ---- Colour panel ----------------------------------------------------------
+
+pub const COLOUR_SWATCHES: &[&str] = &[
+    "#0071e3", "#0a84ff", "#64d2ff", "#30d158", "#ffd60a", "#ff9f0a",
+    "#ff375f", "#bf5af2", "#8e8e93", "#1d1d1f", "#f5f5f7", "#ff3b30",
+];
+
+pub struct ColourPanel {
+    pub title: String,
+    pub rgb: (u8, u8, u8),
+    hex: String,
+    hex_c: usize,
+    hits: Hits,
+    slider_rects: [(i32, i32, i32, i32); 3],
+}
+
+impl ColourPanel {
+    pub fn new(title: &str, initial_hex: &str) -> ColourPanel {
+        let c = markhor_theme::Rgba::rgb(initial_hex);
+        let rgb = ((c.0 * 255.0) as u8, (c.1 * 255.0) as u8,
+                   (c.2 * 255.0) as u8);
+        ColourPanel {
+            title: title.into(), rgb,
+            hex: format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2),
+            hex_c: 7, hits: Hits::default(),
+            slider_rects: [(0, 0, 0, 0); 3],
+        }
+    }
+    pub fn hex(&self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.rgb.0, self.rgb.1, self.rgb.2)
+    }
+    fn sync_hex(&mut self) {
+        self.hex = self.hex();
+        self.hex_c = self.hex.len();
+    }
+    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
+                 m: &Metrics, t: &Theme) {
+        self.paint_in(ctx, (0, 0, win_w, win_h), m, t)
+    }
+
+    /// Paint centred in `r` (Preview's canvas area, so
+    /// the retained-scene node clip cannot cut the card).
+    pub fn paint_in(&mut self, ctx: &cairo::Context,
+                    r: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
+        let mut pitch = m.form_row_height;
+        let h = m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + m.spacing_md + 44 + m.spacing_md
+            + 3 * pitch + pitch + m.button_height + m.spacing_sm;
+        let c = card_in(r, m.auth_sheet_width.max(360), h);
+        scrim_card_in(ctx, r, c, m, t);
+        let x = c.0 + m.card_padding;
+        let cw = c.2 - 2 * m.card_padding;
+        let mut y = title_text(ctx, x, c.1 + m.card_padding, cw, m, t,
+            &self.title.clone(), "");
+        y += m.spacing_sm;
+        // Preview swatch + hex field.
+        markhor_render::fill_rounded(ctx, x as f64, y as f64, 64.0, 36.0,
+            m.radius_md, markhor_theme::Rgba::rgb(&self.hex()));
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, 64.0, 36.0,
+            m.radius_md, t.colors.c(&t.colors.border), 1.0);
+        self.hits = Hits::default();
+        text_field(ctx, &mut self.hits, x + 76, y + 4, 110,
+            &self.hex.clone(), self.hex_c, true, "#rrggbb",
+            "colour:hex", m, t);
+        let preview_h = 36;
+        y += preview_h + m.spacing_sm + m.spacing_md;
+        // RGB sliders (press/drag sets the channel).
+        let labels = ["Red", "Green", "Blue"];
+        let vals = [self.rgb.0, self.rgb.1, self.rgb.2];
+        for i in 0..3 {
+            markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
+                48.0, m.button_height as f64, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), labels[i], false);
+            let sx = x + 56;
+            let sw = cw - 56 - 44;
+            crate::volume_slider_w(ctx, &mut self.hits, sx, y,
+                (vals[i] as i32 * 100 + 127) / 255, sw, m, t);
+            // Retag the slider hit for this channel.
+            self.slider_rects[i] = (sx, y, sw, m.button_height);
+            markhor_render::draw_text_box_vcenter(ctx, (sx + sw + 8) as f64,
+                y as f64, 36.0, m.button_height as f64, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                &vals[i].to_string(), false);
+            y += pitch;
+        }
+        // Swatch grid.
+        let mut sx = x;
+        for (i, s) in COLOUR_SWATCHES.iter().enumerate() {
+            let col = markhor_theme::Rgba::rgb(s);
+            ctx.arc(sx as f64 + 11.0, y as f64 + 11.0, 11.0,
+                0.0, std::f64::consts::TAU);
+            markhor_render::set(ctx, col);
+            let _ = ctx.fill();
+            if self.hex().eq_ignore_ascii_case(s) {
+                markhor_render::stroke_rounded(ctx, sx as f64, y as f64,
+                    22.0, 22.0, 11.0, t.colors.c(&t.colors.text), 2.0);
+            }
+            self.hits.push(sx, y, 22, 22, &format!("colour:swatch:{}", i));
+            let swatch_d = 22;
+            sx += swatch_d + m.spacing_sm + 2;
+        }
+        y += pitch;
+        let by = c.1 + c.3 - m.card_padding - m.button_height;
+        let _ = y;
+        bordered_button(ctx, &mut self.hits,
+            c.0 + c.2 - m.card_padding - 196, by, 92, "Cancel", false,
+            "colour:cancel", m, t);
+        bordered_button(ctx, &mut self.hits,
+            c.0 + c.2 - m.card_padding - 92, by, 92, "Choose", true,
+            "colour:choose", m, t);
+    }
+    pub fn press(&mut self, x: i32, y: i32) -> SheetOutcome<String> {
+        // Sliders first (their hits say "volume").
+        for i in 0..3 {
+            let r = self.slider_rects[i];
+            if x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3 {
+                let v = crate::volume_at_x(x, r.0, r.2);
+                let byte = ((v * 255 + 50) / 100).clamp(0, 255) as u8;
+                match i {
+                    0 => self.rgb.0 = byte,
+                    1 => self.rgb.1 = byte,
+                    _ => self.rgb.2 = byte,
+                }
+                self.sync_hex();
+                return SheetOutcome::Pending;
+            }
+        }
+        match self.hits.at(x, y).as_deref() {
+            Some("colour:cancel") => SheetOutcome::Cancelled,
+            Some("colour:choose") => SheetOutcome::Done(self.hex()),
+            Some(a) => {
+                if let Some(n) = a.strip_prefix("colour:swatch:")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    if let Some(s) = COLOUR_SWATCHES.get(n) {
+                        *self = ColourPanel::new(&self.title.clone(), s);
+                    }
+                }
+                SheetOutcome::Pending
+            }
+            None => SheetOutcome::Pending,
+        }
+    }
+    pub fn key(&mut self, key: &Key) -> SheetOutcome<String> {
+        match key {
+            Key::Enter => SheetOutcome::Done(self.hex()),
+            Key::Escape => SheetOutcome::Cancelled,
+            _ => {
+                if edit_line(&mut self.hex, &mut self.hex_c, key) {
+                    let h = self.hex.trim().to_string();
+                    if h.len() == 7 && h.starts_with('#')
+                        && h[1..].chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        let c = markhor_theme::Rgba::rgb(&h);
+                        self.rgb = ((c.0 * 255.0) as u8,
+                            (c.1 * 255.0) as u8, (c.2 * 255.0) as u8);
+                    }
+                }
+                SheetOutcome::Pending
+            }
+        }
+    }
+    pub fn log_line(&self) -> String {
+        format!("COLOUR_PANEL hex={}", self.hex())
+    }
+}
+
+// ---- Print sheet -----------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct Printer {
+    pub name: String,
+    pub is_default: bool,
+    /// lpoptions -l rows: (key, choices, default choice).
+    pub options: Vec<(String, Vec<String>, String)>,
+}
+
+impl Printer {
+    pub fn option_choices(&self, keys: &[&str]) -> Option<&(String, Vec<String>, String)> {
+        self.options.iter().find(|(k, _, _)| keys.contains(&k.as_str()))
+    }
+}
+
+/// Parse `lpstat -p` ("printer NAME is idle. ...") and
+/// `lpstat -d` ("system default destination: NAME").
+pub fn parse_lpstat(p_out: &str, d_out: &str) -> Vec<Printer> {
+    let default = d_out.lines().find_map(|l| {
+        l.split("destination:").nth(1).map(|s| s.trim().to_string())
+    });
+    let mut out = Vec::new();
+    for line in p_out.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("printer") {
+            if let Some(name) = parts.next() {
+                out.push(Printer {
+                    is_default: default.as_deref() == Some(name),
+                    name: name.to_string(),
+                    options: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse `lpoptions -p NAME -l` lines:
+/// "ColorModel/Color Model: *Gray RGB" (default starred).
+pub fn parse_lpoptions(out: &str) -> Vec<(String, Vec<String>, String)> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let Some((head, rest)) = line.split_once(':') else { continue };
+        let key = head.split('/').next().unwrap_or("").trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let mut choices = Vec::new();
+        let mut default = String::new();
+        for tok in rest.split_whitespace() {
+            if let Some(d) = tok.strip_prefix('*') {
+                default = d.to_string();
+                choices.push(d.to_string());
+            } else {
+                choices.push(tok.to_string());
+            }
+        }
+        if default.is_empty() {
+            default = choices.first().cloned().unwrap_or_default();
+        }
+        rows.push((key, choices, default));
+    }
+    rows
+}
+
+pub struct PrintSheet {
+    pub file: PathBuf,
+    pub printers: Vec<Printer>,
+    pub selected: usize,
+    pub copies: u32,
+    /// "" or "all" = all pages; else an lp page range.
+    pub pages: String,
+    pages_c: usize,
+    /// Chosen values keyed by CUPS option key.
+    pub chosen: std::collections::HashMap<String, String>,
+    pub status: String,
+    hits: Hits,
+    thumb: Option<cairo::ImageSurface>,
+}
+
+impl PrintSheet {
+    /// Collect printers + options from CUPS (lpstat /
+    /// lpoptions on PATH — proof fixtures substitute
+    /// them, disclosed). No CUPS = empty list, sheet
+    /// says so honestly and Print stays disabled.
+    pub fn collect(file: PathBuf) -> PrintSheet {
+        let run = |args: &[&str]| -> String {
+            std::process::Command::new(args[0]).args(&args[1..])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default()
+        };
+        let mut printers = parse_lpstat(&run(&["lpstat", "-p"]),
+            &run(&["lpstat", "-d"]));
+        for p in &mut printers {
+            p.options = parse_lpoptions(
+                &run(&["lpoptions", "-p", &p.name, "-l"]));
+        }
+        PrintSheet::with_printers(file, printers)
+    }
+    pub fn with_printers(file: PathBuf, printers: Vec<Printer>) -> PrintSheet {
+        let selected = printers.iter().position(|p| p.is_default)
+            .unwrap_or(0);
+        let thumb = crate::load_image_cached(&file, 160);
+        PrintSheet {
+            file, printers, selected, copies: 1,
+            pages: String::new(), pages_c: 0,
+            chosen: Default::default(), status: String::new(),
+            hits: Hits::default(), thumb,
+        }
+    }
+    pub fn printer(&self) -> Option<&Printer> {
+        self.printers.get(self.selected)
+    }
+    fn chosen_or_default(&self, keys: &[&str]) -> Option<(String, String)> {
+        let p = self.printer()?;
+        let (k, _, d) = p.option_choices(keys)?;
+        Some((k.clone(),
+            self.chosen.get(k).cloned().unwrap_or_else(|| d.clone())))
+    }
+    /// The exact lp argv Print runs. Pure — unit-tested
+    /// and logged before execution, never a blind lp.
+    pub fn lp_argv(&self) -> Option<Vec<String>> {
+        let p = self.printer()?;
+        let mut argv = vec!["lp".to_string(), "-d".into(), p.name.clone()];
+        if self.copies > 1 {
+            argv.push("-n".into());
+            argv.push(self.copies.to_string());
+        }
+        let pages = self.pages.trim();
+        if !pages.is_empty() && !pages.eq_ignore_ascii_case("all") {
+            argv.push("-P".into());
+            argv.push(pages.to_string());
+        }
+        for keys in [
+            &["ColorModel", "PrintoutMode", "Color"][..],
+            &["Duplex", "sides"][..],
+            &["orientation-requested", "Orientation"][..],
+            &["PageSize", "media"][..],
+        ] {
+            if let Some((k, v)) = self.chosen_or_default(keys) {
+                // Only pass options the owner changed from
+                // the printer default, plus colour/duplex
+                // always (they are the visible choices).
+                let is_default = self.printer()
+                    .and_then(|p| p.option_choices(keys))
+                    .map(|(_, _, d)| *d == v).unwrap_or(true);
+                if !is_default || keys[0] == "ColorModel"
+                    || keys[0] == "Duplex"
+                {
+                    argv.push("-o".into());
+                    argv.push(format!("{}={}", k, v));
+                }
+            }
+        }
+        argv.push(self.file.to_string_lossy().to_string());
+        Some(argv)
+    }
+    /// Run lp with lp_argv; returns a status line.
+    pub fn print(&mut self) -> Result<String, String> {
+        let argv = self.lp_argv()
+            .ok_or_else(|| "no printer available".to_string())?;
+        println!("PRINT_SHEET_LP {:?}", argv);
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..]).output()
+            .map_err(|e| format!("lp failed to start: {}", e))?;
+        if out.status.success() {
+            Ok(format!("Sent to {}",
+                self.printer().map(|p| p.name.as_str()).unwrap_or("printer")))
+        } else {
+            Err(format!("Print failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()))
+        }
+    }
+    fn option_row(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                  cw: i32, label: &str, keys: &[&str], pitch: i32,
+                  m: &Metrics, t: &Theme) -> i32 {
+        let Some((key, choices, _)) = self.printer()
+            .and_then(|p| p.option_choices(keys)).cloned()
+        else {
+            return y;
+        };
+        let cur = self.chosen.get(&key).cloned()
+            .unwrap_or_else(|| self.printer()
+                .and_then(|p| p.option_choices(keys))
+                .map(|(_, _, d)| d.clone()).unwrap_or_default());
+        markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
+            (label_col(m) - 8) as f64, m.button_height as f64,
+            &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+            label, false);
+        let mut bx = x + label_col(m);
+        for choice in &choices {
+            let bw = button_width(ctx, choice, m).max(56);
+            if bx + bw > x + cw {
+                break;
+            }
+            bordered_button(ctx, &mut self.hits, bx, y, bw, choice,
+                *choice == cur,
+                &format!("print:opt:{}:{}", key, choice), m, t);
+            bx += bw + m.spacing_sm;
+        }
+        y + pitch
+    }
+    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
+                 m: &Metrics, t: &Theme) {
+        self.paint_in(ctx, (0, 0, win_w, win_h), m, t)
+    }
+
+    /// Paint centred in `r` (Preview's canvas area, so
+    /// the retained-scene node clip cannot cut the card).
+    pub fn paint_in(&mut self, ctx: &cairo::Context,
+                    r: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
+        let mut pitch = m.form_row_height;
+        let opt_rows = ["ColorModel", "Duplex", "orientation-requested",
+            "PageSize"].iter()
+            .filter(|k| self.printer()
+                .map(|p| p.option_choices(&[k]).is_some())
+                .unwrap_or(false)).count() as i32;
+        let h = m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + markhor_render::line_height(m, m.font_size) as i32
+            + m.spacing_md + m.spacing_xs
+            + (self.printers.len().max(1) as i32) * m.sidebar_row_height
+            + m.spacing_sm + pitch * (2 + opt_rows)
+            + m.button_height + m.spacing_sm;
+        // Shrink row pitch before clipping content.
+        if h > r.3 - 32 && opt_rows + 2 > 0 {
+            let over = h - (r.3 - 32);
+            pitch = (pitch - over / (opt_rows + 2) - 1).max(36);
+        }
+        let h = m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + markhor_render::line_height(m, m.font_size) as i32
+            + m.spacing_md + m.spacing_xs
+            + (self.printers.len().max(1) as i32) * m.sidebar_row_height
+            + m.spacing_sm + pitch * (2 + opt_rows)
+            + m.button_height + m.spacing_sm;
+        let c = card_in(r, (m.auth_sheet_width + 140).max(520), h);
+        scrim_card_in(ctx, r, c, m, t);
+        let x = c.0 + m.card_padding;
+        let cw = c.2 - 2 * m.card_padding;
+        let name = self.file.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.file.to_string_lossy().to_string());
+        let mut y = title_text(ctx, x, c.1 + m.card_padding, cw, m, t,
+            "Print", &name);
+        y += m.spacing_xs;
+        self.hits = Hits::default();
+        // Preview thumbnail at the right of the printer list.
+        if let Some(thumb) = &self.thumb {
+            let tw = thumb.width().min(120);
+            let th = thumb.height().min(90);
+            let _ = ctx.save();
+            markhor_render::rounded_rect(ctx, (x + cw - tw) as f64, y as f64,
+                tw as f64, th as f64, m.radius_md);
+            ctx.clip();
+            let _ = ctx.set_source_surface(thumb,
+                (x + cw - tw) as f64, y as f64);
+            let _ = ctx.paint();
+            let _ = ctx.restore();
+            markhor_render::stroke_rounded(ctx, (x + cw - tw) as f64, y as f64,
+                tw as f64, th as f64, m.radius_md,
+                t.colors.c(&t.colors.border), 1.0);
+        }
+        if self.printers.is_empty() {
+            markhor_render::draw_text_box(ctx, x as f64, y as f64,
+                (cw - 140) as f64, &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "No printers found. Add one in Settings > Printers & Scanners.",
+                false);
+            y += m.sidebar_row_height;
+        }
+        for (i, p) in self.printers.clone().iter().enumerate() {
+            let label = if p.is_default {
+                format!("{} (default)", p.name)
+            } else {
+                p.name.clone()
+            };
+            if i == self.selected {
+                markhor_render::fill_rounded(ctx, (x - m.spacing_xs) as f64,
+                    y as f64, (cw - 140) as f64,
+                    (m.sidebar_row_height - 2) as f64,
+                    m.selection_radius,
+                    t.colors.c(&t.colors.selection).with_alpha(0.35));
+            }
+            markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
+                (cw - 148) as f64, m.sidebar_row_height as f64,
+                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), &label, false);
+            self.hits.push(x - m.spacing_xs, y, cw - 140,
+                m.sidebar_row_height, &format!("print:printer:{}", i));
+            y += m.sidebar_row_height;
+        }
+        y += m.spacing_sm;
+        // Copies stepper + pages field.
+        markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64, 110.0,
+            m.button_height as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+            "Copies", false);
+        bordered_button(ctx, &mut self.hits, x + label_col(m), y, 30, "−",
+            false, "print:copies:-", m, t);
+        markhor_render::draw_text_box_vcenter(ctx, (x + label_col(m) + 34) as f64, y as f64,
+            36.0, m.button_height as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+            &self.copies.to_string(), true);
+        bordered_button(ctx, &mut self.hits, x + label_col(m) + 74, y, 30, "+",
+            false, "print:copies:+", m, t);
+        y += pitch;
+        markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64, 110.0,
+            m.button_height as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+            "Pages", false);
+        text_field(ctx, &mut self.hits, x + label_col(m), y, 160,
+            &self.pages.clone(), self.pages_c, true,
+            "All (or 1-3,5)", "print:pages", m, t);
+        y += pitch;
+        y = self.option_row(ctx, x, y, cw, "Colour",
+            &["ColorModel", "PrintoutMode", "Color"], pitch, m, t);
+        y = self.option_row(ctx, x, y, cw, "Two-sided",
+            &["Duplex", "sides"], pitch, m, t);
+        y = self.option_row(ctx, x, y, cw, "Orientation",
+            &["orientation-requested", "Orientation"], pitch, m, t);
+        y = self.option_row(ctx, x, y, cw, "Paper",
+            &["PageSize", "media"], pitch, m, t);
+        let _ = y;
+        if !self.status.is_empty() {
+            markhor_render::draw_text_box(ctx, x as f64,
+                (c.1 + c.3 - m.card_padding - m.button_height
+                    - m.spacing_md - 18) as f64, cw as f64,
+                &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                &self.status.clone(), false);
+        }
+        let by = c.1 + c.3 - m.card_padding - m.button_height;
+        bordered_button(ctx, &mut self.hits,
+            c.0 + c.2 - m.card_padding - 196, by, 92, "Cancel", false,
+            "print:cancel", m, t);
+        if self.printers.is_empty() {
+            crate::button_state(ctx, &mut self.hits,
+                c.0 + c.2 - m.card_padding - 92, by, 92, "Print", true,
+                "print:go", crate::ControlState { disabled: true,
+                    ..Default::default() }, m, t);
+        } else {
+            bordered_button(ctx, &mut self.hits,
+                c.0 + c.2 - m.card_padding - 92, by, 92, "Print", true,
+                "print:go", m, t);
+        }
+    }
+    pub fn press(&mut self, x: i32, y: i32) -> SheetOutcome<()> {
+        match self.hits.at(x, y).as_deref() {
+            Some("print:cancel") => SheetOutcome::Cancelled,
+            Some("print:go") => SheetOutcome::Done(()),
+            Some("print:copies:-") => {
+                self.copies = self.copies.saturating_sub(1).max(1);
+                SheetOutcome::Pending
+            }
+            Some("print:copies:+") => {
+                self.copies = (self.copies + 1).min(99);
+                SheetOutcome::Pending
+            }
+            Some(a) => {
+                if let Some(n) = a.strip_prefix("print:printer:")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    if n < self.printers.len() {
+                        self.selected = n;
+                    }
+                } else if let Some(rest) = a.strip_prefix("print:opt:") {
+                    if let Some((k, v)) = rest.split_once(':') {
+                        self.chosen.insert(k.to_string(), v.to_string());
+                    }
+                }
+                SheetOutcome::Pending
+            }
+            None => SheetOutcome::Pending,
+        }
+    }
+    pub fn key(&mut self, key: &Key) -> SheetOutcome<()> {
+        match key {
+            Key::Escape => SheetOutcome::Cancelled,
+            Key::Enter => {
+                if self.printers.is_empty() {
+                    SheetOutcome::Pending
+                } else {
+                    SheetOutcome::Done(())
+                }
+            }
+            _ => {
+                edit_line(&mut self.pages, &mut self.pages_c, key);
+                SheetOutcome::Pending
+            }
+        }
+    }
+    pub fn log_line(&self) -> String {
+        format!("PRINT_SHEET file={} printers={} selected={} copies={}",
+            self.file.display(), self.printers.len(),
+            self.printer().map(|p| p.name.as_str()).unwrap_or("none"),
+            self.copies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_printers() -> Vec<Printer> {
+        let mut ps = parse_lpstat(
+            "printer Office is idle.  enabled since today\n\
+             printer PDF is idle.  enabled since today\n",
+            "system default destination: Office\n");
+        ps[0].options = parse_lpoptions(
+            "ColorModel/Color Model: *RGB Gray\n\
+             Duplex/Two-Sided: *None DuplexNoTumble DuplexTumble\n\
+             PageSize/Media Size: *A4 Letter\n");
+        ps
+    }
+
+    #[test]
+    fn lpstat_and_lpoptions_parse() {
+        let ps = fixture_printers();
+        assert_eq!(ps.len(), 2);
+        assert!(ps[0].is_default && !ps[1].is_default);
+        let (k, choices, d) = &ps[0].options[0];
+        assert_eq!(k, "ColorModel");
+        assert_eq!(choices, &["RGB", "Gray"]);
+        assert_eq!(d, "RGB");
+    }
+
+    #[test]
+    fn lp_argv_carries_choices() {
+        let mut sheet = PrintSheet::with_printers(
+            PathBuf::from("/tmp/doc.pdf"), fixture_printers());
+        sheet.copies = 3;
+        sheet.pages = "1-3".into();
+        sheet.chosen.insert("ColorModel".into(), "Gray".into());
+        sheet.chosen.insert("Duplex".into(), "DuplexNoTumble".into());
+        let argv = sheet.lp_argv().unwrap();
+        assert_eq!(argv, vec!["lp", "-d", "Office", "-n", "3",
+            "-P", "1-3", "-o", "ColorModel=Gray",
+            "-o", "Duplex=DuplexNoTumble", "/tmp/doc.pdf"]);
+    }
+
+    #[test]
+    fn no_printer_no_argv() {
+        let sheet = PrintSheet::with_printers(
+            PathBuf::from("/tmp/doc.pdf"), Vec::new());
+        assert!(sheet.lp_argv().is_none());
+    }
+
+    #[test]
+    fn alert_and_colour_keys() {
+        let mut a = AlertSheet::confirm("Delete?", "Sure?", "Delete", true);
+        assert_eq!(a.key(&Key::Escape), SheetOutcome::Cancelled);
+        assert_eq!(a.key(&Key::Enter), SheetOutcome::Done(1));
+        let mut c = ColourPanel::new("Colour", "#0071e3");
+        assert_eq!(c.hex(), "#0071e3");
+        assert_eq!(c.key(&Key::Enter),
+            SheetOutcome::Done("#0071e3".to_string()));
+    }
+}

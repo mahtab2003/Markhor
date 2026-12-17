@@ -1,0 +1,4 @@
+#%PAM-1.0
+# markhor-lock screen lock authentication (pam_unix only, like swaylock).
+auth required pam_unix.so
+account required pam_unix.so

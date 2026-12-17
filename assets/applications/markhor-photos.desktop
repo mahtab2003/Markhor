@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+Comment=Browse your picture library
+Exec=markhor-photos
+Icon=markhor-photos
+Terminal=false
+Categories=Graphics;Viewer;

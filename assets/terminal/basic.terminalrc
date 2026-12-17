@@ -1,0 +1,14 @@
+# Markhor macOS Terminal profile "Basic" (v0.0.10) — white
+# background, dark text. Placeholders as in pro.terminalrc
+# (see that file for the xfconf/terminalrc note, v0.0.54).
+[Configuration]
+ColorForeground=#1d1d1f
+ColorBackground=#ffffff
+ColorCursor=#1d1d1f
+Font=%FONT%
+BackgroundMode=TERMINAL_BACKGROUND_SOLID
+MiscCursorBlinks=%BLINK%
+CursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
+ScrollingLines=10000
+MiscMenubarDefault=%MENUBAR%
+MiscToolbarDefault=FALSE

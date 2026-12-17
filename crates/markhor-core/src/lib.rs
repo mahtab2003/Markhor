@@ -1,0 +1,2782 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-core: shared paths, logging, errors and hardware probes for Markhor.
+
+use std::path::PathBuf;
+
+pub mod calc;
+pub mod names;
+
+pub type MarkhorResult<T> = Result<T, String>;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Night Mode display values (Control Hub toggle, v0.0.213;
+/// session login re-apply, v0.0.217). Shared here — the one crate
+/// both markhor-control and markhor-session already depend on — so the
+/// toggle and the login re-apply can never diverge: warm gamma
+/// + slightly lowered brightness when on, neutral when off.
+pub const NIGHT_MODE_GAMMA: &str = "1.0:0.85:0.68";
+pub const NIGHT_MODE_BRIGHTNESS: &str = "0.95";
+pub const NEUTRAL_GAMMA: &str = "1.0:1.0:1.0";
+pub const NEUTRAL_BRIGHTNESS: &str = "1.0";
+
+/// ~/.config/markhor (honours $XDG_CONFIG_HOME).
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let mut h = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
+            h.push(".config");
+            h
+        });
+    let old = base.join(LEGACY_NAME);
+    let mut d = base;
+    d.push("markhor");
+    let _ = std::fs::create_dir_all(&d);
+    migrate_legacy_dir(&old, &d, true);
+    d
+}
+
+pub fn config_file(name: &str) -> PathBuf {
+    let mut p = config_dir();
+    p.push(name);
+    p
+}
+
+/// Directory for IPC sockets: $XDG_RUNTIME_DIR/markhor or /tmp/markhor-$USER.
+pub fn runtime_dir() -> PathBuf {
+    let mut d = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "/tmp/markhor-{}",
+                std::env::var("USER").unwrap_or_else(|_| "user".into())
+            ))
+        });
+    d.push("markhor");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn data_dir() -> PathBuf {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
+    let old = home.join(".local/share").join(LEGACY_NAME);
+    let mut h = home;
+    h.push(".local/share/markhor");
+    let _ = std::fs::create_dir_all(&h);
+    migrate_legacy_dir(&old, &h, false);
+    h
+}
+
+/// The pre-rename project directory name (v0.0.247). This is the
+/// ONE place the old name lives in code, so an existing install's
+/// config and data are found and copied across.
+pub const LEGACY_NAME: &str = "nxdesk";
+
+/// One-time COPY migration from the pre-rename directory
+/// (v0.0.247, owner order): every file that does not already
+/// exist under the new name is copied across (never moved, never
+/// deleted, never overwriting anything the user already has in
+/// the new directory), then a marker stops it running again.
+/// File names carrying the old brand are renamed on the copy
+/// (e.g. a notes `.nx-meta.json` becomes `.markhor-meta.json`).
+/// With `rewrite_config` (the config directory only) TOML/JSON
+/// text has old binary/package names rewritten so dock pins,
+/// session components, plugin commands and paths keep working;
+/// user data (notes, photos metadata, ...) is copied verbatim.
+pub fn migrate_legacy_dir(old: &std::path::Path, new: &std::path::Path, rewrite_config: bool) {
+    let marker = new.join(".migrated-from-legacy");
+    if marker.exists() || !old.is_dir() {
+        return;
+    }
+    fn renamed(name: &str) -> String {
+        let n = name.replace("nxdesk", "markhor").replace("nxctl", "markhorctl");
+        if let Some(r) = n.strip_prefix("nx-") {
+            format!("markhor-{r}")
+        } else if let Some(r) = n.strip_prefix(".nx-") {
+            format!(".markhor-{r}")
+        } else {
+            n
+        }
+    }
+    fn walk(old: &std::path::Path, new: &std::path::Path, rewrite: bool, renamed: &dyn Fn(&str) -> String) {
+        let Ok(entries) = std::fs::read_dir(old) else { return };
+        for e in entries.flatten() {
+            let src = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let dst = new.join(renamed(&name));
+            if src.is_dir() {
+                let _ = std::fs::create_dir_all(&dst);
+                walk(&src, &dst, rewrite, renamed);
+            } else if src.is_file() && !dst.exists() {
+                let is_config = name.ends_with(".toml") || name.ends_with(".json") || name.ends_with(".conf");
+                if rewrite && is_config {
+                    if let Ok(text) = std::fs::read_to_string(&src) {
+                        let text = text
+                            .replace("nxDesk", "Markhor")
+                            .replace("nxdesk", "markhor")
+                            .replace("nxctl", "markhorctl")
+                            .replace("\"nx-", "\"markhor-")
+                            .replace("'nx-", "'markhor-")
+                            .replace("/nx-", "/markhor-")
+                            .replace(" nx-", " markhor-")
+                            .replace("=nx-", "=markhor-")
+                            .replace("[nx-", "[markhor-");
+                        let _ = std::fs::write(&dst, text);
+                        continue;
+                    }
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    walk(old, new, rewrite_config, &renamed);
+    let _ = std::fs::write(&marker, "copied from the pre-rename directory; the old copy was left untouched\n");
+}
+
+pub fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+pub fn log(component: &str, msg: &str) {
+    eprintln!("[{}] {}", component, msg);
+}
+
+/// A shipped asset group directory ("terminal", "shell", ...):
+/// the installed package data first, then the repo assets next to
+/// the running executable / cwd (development), mirroring the
+/// icon/glyph resolution order.
+pub fn asset_dir(group: &str) -> Option<PathBuf> {
+    let installed = PathBuf::from(format!("/usr/share/markhor/{}", group));
+    if installed.is_dir() {
+        return Some(installed);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let cand = dir.join("assets").join(group);
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    let cwd = PathBuf::from("assets").join(group);
+    if cwd.is_dir() {
+        return Some(cwd);
+    }
+    None
+}
+
+/// One xfconf property for the xfce4-terminal channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XfconfProp {
+    pub name: &'static str,
+    pub ty: &'static str, // "string" | "bool" | "int" | "double"
+    pub value: String,
+}
+
+/// Map a rendered terminalrc template to xfconf properties
+/// (v0.0.54). xfce4-terminal >= 1.1 reads preferences from the
+/// xfconf channel "xfce4-terminal" (kebab-case property names,
+/// enum values as ints) and ignores terminalrc entirely — proven
+/// against 1.1.3: the shipped profile (colours, font, hidden
+/// menubar) never applied, and new tabs ran a plain shell. The
+/// template stays the single source; unknown keys are skipped.
+pub fn terminal_xfconf_props(rendered: &str, tab_command: &str) -> Vec<XfconfProp> {
+    let mut props = Vec::new();
+    let mut push = |name: &'static str, ty: &'static str, value: String| {
+        props.push(XfconfProp { name, ty, value });
+    };
+    for line in rendered.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "ColorForeground" => push("color-foreground", "string", value.into()),
+            "ColorBackground" => push("color-background", "string", value.into()),
+            "ColorCursor" => push("color-cursor", "string", value.into()),
+            "Font" => push("font-name", "string", value.into()),
+            "BackgroundMode" => push(
+                "background-mode",
+                "int",
+                if value.contains("TRANSPARENT") { "2".into() } else { "0".into() },
+            ),
+            "BackgroundDarkness" => push("background-darkness", "double", value.into()),
+            "MiscCursorBlinks" => push(
+                "misc-cursor-blinks",
+                "bool",
+                if value.eq_ignore_ascii_case("true") { "true".into() } else { "false".into() },
+            ),
+            "CursorShape" => push(
+                "misc-cursor-shape",
+                "int",
+                if value.contains("IBEAM") {
+                    "1".into()
+                } else if value.contains("UNDERLINE") {
+                    "2".into()
+                } else {
+                    "0".into()
+                },
+            ),
+            "ScrollingLines" => push("scrolling-lines", "int", value.into()),
+            "MiscMenubarDefault" => push(
+                "misc-menubar-default",
+                "bool",
+                if value.eq_ignore_ascii_case("true") { "true".into() } else { "false".into() },
+            ),
+            "MiscToolbarDefault" => push(
+                "misc-toolbar-default",
+                "bool",
+                if value.eq_ignore_ascii_case("true") { "true".into() } else { "false".into() },
+            ),
+            _ => {}
+        }
+    }
+    // New tabs (Ctrl+Shift+T) run the same split-capable shell as
+    // the first tab (v0.0.54): xfce4-terminal's custom command is
+    // what a new tab executes; --tab-shell honours the --plain /
+    // MARKHOR_TERMINAL_NO_TMUX opt-out via the window's environment.
+    push("run-custom-command", "bool", "true".into());
+    push("custom-command", "string", tab_command.into());
+    props
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Merge `props` into an xfconf per-channel XML document,
+/// preserving properties we do not own (the user's other
+/// xfce4-terminal preferences survive a profile apply).
+pub fn merge_xfconf_xml(existing: &str, props: &[XfconfProp]) -> String {
+    let owned: Vec<&str> = props.iter().map(|p| p.name).collect();
+    let mut kept: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let t = line.trim();
+        if t.starts_with("<property name=\"") {
+            let name = t
+                .strip_prefix("<property name=\"")
+                .and_then(|r| r.split('"').next())
+                .unwrap_or("");
+            if !owned.contains(&name) {
+                kept.push(format!("  {}", t));
+            }
+        }
+    }
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<channel name=\"xfce4-terminal\" version=\"1.0\">\n",
+    );
+    for line in kept {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for p in props {
+        out.push_str(&format!(
+            "  <property name=\"{}\" type=\"{}\" value=\"{}\"/>\n",
+            p.name,
+            p.ty,
+            xml_escape(&p.value)
+        ));
+    }
+    out.push_str("</channel>\n");
+    out
+}
+
+/// Apply the mac-style terminal profile (v0.0.10, H2): render the
+/// shipped xfce4-terminal template for `profile` ("pro" | "basic")
+/// into ~/.config/xfce4/terminal/terminalrc (older
+/// xfce4-terminal) AND the xfconf channel xfce4-terminal
+/// (>= 1.1, v0.0.54 — per-channel XML merged with the user's
+/// other properties, plus live xfconf-query sets when a session
+/// bus is present so a running xfconfd/terminal picks it up),
+/// and maintain the Markhor-marked padding block in
+/// ~/.config/gtk-3.0/gtk.css. `show_menubar` is the
+/// terminal.toml token (default false: macOS Terminal has no
+/// in-window menubar). Called by markhor-session at login and by
+/// Settings when the profile changes — i.e. only ever inside
+/// the Markhor session's account scope; no other application
+/// config is touched. Returns the profile applied, or "" when
+/// the template is missing.
+pub fn apply_terminal_profile(
+    profile: &str,
+    font_family: &str,
+    font_size: f64,
+    darkness: f64,
+    cursor_blink: bool,
+    pad_px: i32,
+    show_menubar: bool,
+) -> String {
+    let Some(dir) = asset_dir("terminal") else { return String::new() };
+    let tmpl_path = dir.join(format!("{}.terminalrc", profile));
+    let Ok(tmpl) = std::fs::read_to_string(&tmpl_path) else { return String::new() };
+    let rendered = tmpl
+        .replace("%FONT%", &format!("{} {}", font_family, font_size as i32))
+        .replace("%DARKNESS%", &format!("{:.3}", darkness.clamp(0.30, 1.0)))
+        .replace("%BLINK%", if cursor_blink { "TRUE" } else { "FALSE" })
+        .replace("%MENUBAR%", if show_menubar { "TRUE" } else { "FALSE" });
+    let cfg_dir = home_dir().join(".config/xfce4/terminal");
+    let _ = std::fs::create_dir_all(&cfg_dir);
+    if std::fs::write(cfg_dir.join("terminalrc"), &rendered).is_err() {
+        return String::new();
+    }
+    // xfconf channel (xfce4-terminal >= 1.1). The tab command
+    // points at the installed launcher, or the dev-tree one.
+    let installed = PathBuf::from("/usr/bin/markhor-terminal");
+    let launcher = if installed.is_file() {
+        installed
+    } else {
+        let cand = dir.join("markhor-terminal");
+        if cand.is_absolute() {
+            cand
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&cand))
+                .unwrap_or(cand)
+        }
+    };
+    let tab_command = format!("{} --tab-shell", launcher.display());
+    let props = terminal_xfconf_props(&rendered, &tab_command);
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"));
+    let xml_dir = xdg_config.join("xfce4/xfconf/xfce-perchannel-xml");
+    let _ = std::fs::create_dir_all(&xml_dir);
+    let xml_path = xml_dir.join("xfce4-terminal.xml");
+    let existing = std::fs::read_to_string(&xml_path).unwrap_or_default();
+    let _ = std::fs::write(&xml_path, merge_xfconf_xml(&existing, &props));
+    // Live-apply through xfconf-query when a session bus exists
+    // (it dbus-activates xfconfd; without a bus it would only
+    // fail, and the XML above covers the next xfconfd start).
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        for p in &props {
+            let _ = std::process::Command::new("xfconf-query")
+                .args([
+                    "-c",
+                    "xfce4-terminal",
+                    "-p",
+                    &format!("/{}", p.name),
+                    "-n",
+                    "-t",
+                    p.ty,
+                    "-s",
+                    &p.value,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    // Padding: a marked block inside the user's gtk.css (created
+    // when absent; only the marked block is ever rewritten).
+    let gtk_dir = home_dir().join(".config/gtk-3.0");
+    let _ = std::fs::create_dir_all(&gtk_dir);
+    let css_path = gtk_dir.join("gtk.css");
+    let block = format!(
+        "/* markhor-terminal begin */\nvte-terminal, .terminal-screen {{ padding: {}px; }}\n/* markhor-terminal end */\n",
+        pad_px.max(0)
+    );
+    let existing = std::fs::read_to_string(&css_path).unwrap_or_default();
+    let next = if let (Some(a), Some(b)) = (existing.find("/* markhor-terminal begin */"), existing.find("/* markhor-terminal end */")) {
+        let end = b + "/* markhor-terminal end */".len();
+        format!("{}{}{}", &existing[..a], block.trim_end(), &existing[end..])
+    } else if existing.is_empty() {
+        block.clone()
+    } else {
+        format!("{}\n{}", existing.trim_end(), block)
+    };
+    let _ = std::fs::write(&css_path, next);
+    profile.to_string()
+}
+
+/// The terminal font family: JetBrains Mono when fontconfig has
+/// it, else DejaVu Sans Mono (H2's font stack).
+pub fn terminal_font_family() -> String {
+    let has_jb = std::process::Command::new("fc-list")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("JetBrains Mono"))
+        .unwrap_or(false);
+    if has_jb {
+        "JetBrains Mono".to_string()
+    } else {
+        "DejaVu Sans Mono".to_string()
+    }
+}
+
+/// Read a TOML file into a serde_json::Value (empty object when missing/bad).
+pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .parse::<toml::Table>()
+            .map(|t| serde_json::to_value(t).unwrap_or(serde_json::Value::Null))
+            .unwrap_or_else(|_| serde_json::json!({})),
+        Err(_) => serde_json::json!({}),
+    }
+}
+
+/// Write a JSON value as TOML (best effort; used for component config files
+/// whose schema is flat tables of scalars / string arrays).
+pub fn write_toml_json(path: &std::path::Path, value: &serde_json::Value) -> std::io::Result<()> {
+    // TOML has no null: a single null-valued key (an unset Option,
+    // e.g. the Dock's icon_size) used to fail the whole table
+    // conversion, and unwrap_or_default silently wrote an EMPTY
+    // file — wiping the component's config on disk (found by the
+    // v0.0.14 P7 pin proof: save_cfg emptied dock.toml, so the P3
+    // autohide edit then silently no-opped). Drop nulls instead.
+    let mut value = value.clone();
+    if let Some(obj) = value.as_object_mut() {
+        obj.retain(|_, v| !v.is_null());
+    }
+    let table: toml::Table = serde_json::from_value(value).unwrap_or_default();
+    let text = toml::to_string_pretty(&table).unwrap_or_default();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, text)
+}
+
+/// Hardware probes: honest Available / Unavailable answers, never faked.
+pub mod probe {
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    #[derive(Debug, Clone)]
+    pub enum Probe {
+        Available(Value),
+        Unavailable(String),
+    }
+
+    impl Probe {
+        pub fn available(&self) -> bool {
+            matches!(self, Probe::Available(_))
+        }
+        pub fn to_json(&self, name: &str) -> Value {
+            match self {
+                Probe::Available(v) => json!({"name": name, "state": "available", "detail": v}),
+                Probe::Unavailable(r) => {
+                    json!({"name": name, "state": "unavailable", "reason": r})
+                }
+            }
+        }
+    }
+
+    fn read_trim(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap_or_default().trim().to_string()
+    }
+
+    fn cmd_exists(name: &str) -> bool {
+        std::process::Command::new("which")
+            .arg(name)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn system_bus_present() -> bool {
+        Path::new("/run/dbus/system_bus_socket").exists()
+    }
+
+    // ---- Battery ------------------------------------------------------------
+    // Item J1: /sys/class/power_supply/* (type/capacity/status),
+    // readable inside a proot when /sys is bound. The detail
+    // names the exact device + source so labels stay truthful.
+
+    pub fn battery() -> Probe {
+        battery_at(Path::new("/sys/class/power_supply"))
+    }
+
+    pub fn battery_at(dir: &Path) -> Probe {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if read_trim(&p.join("type")) == "Battery" {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    return Probe::Available(json!({
+                        "percent": read_trim(&p.join("capacity")).parse::<i64>().unwrap_or(-1),
+                        "status": read_trim(&p.join("status")),
+                        "device": name,
+                        "source": format!("/sys/class/power_supply/{}", name),
+                    }));
+                }
+            }
+        }
+        Probe::Unavailable("no battery device in /sys/class/power_supply".into())
+    }
+
+    // ---- Backlight ----------------------------------------------------------
+    // Item J1: real current % always; the slider may only act
+    // when the brightness file is writable by THIS user —
+    // otherwise the label says "controlled by host" (proot:
+    // /sys is bound read-only for brightness).
+
+    pub fn backlight() -> Probe {
+        backlight_at(Path::new("/sys/class/backlight"))
+    }
+
+    pub fn backlight_at(dir: &Path) -> Probe {
+        if let Ok(mut entries) = std::fs::read_dir(dir) {
+            if let Some(e) = entries.next().and_then(|e| e.ok()) {
+                let p = e.path();
+                let cur: i64 = read_trim(&p.join("brightness")).parse().unwrap_or(-1);
+                let max: i64 = read_trim(&p.join("max_brightness")).parse().unwrap_or(-1);
+                let percent = if cur >= 0 && max > 0 { cur * 100 / max } else { -1 };
+                // Writability probe: opening O_WRONLY changes
+                // nothing; it only proves the access check the
+                // kernel would apply to a real write.
+                let writable = std::fs::OpenOptions::new().write(true).open(p.join("brightness")).is_ok();
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                return Probe::Available(json!({
+                    "device": name,
+                    "brightness": cur,
+                    "max": max,
+                    "percent": percent,
+                    "writable": writable,
+                    "note": if writable { "" } else { "controlled by host" },
+                    "source": format!("/sys/class/backlight/{}", name),
+                }));
+            }
+        }
+        Probe::Unavailable("no backlight device in /sys/class/backlight".into())
+    }
+
+    // ---- Wi-Fi --------------------------------------------------------------
+    // Item J1: probe ALL realistic sources before declaring
+    // absence — NetworkManager (only when a system bus exists),
+    // /proc/net/wireless, /sys/class/net/*/wireless + operstate,
+    // and `iw` for the SSID. Without a manager the interface is
+    // reported as host-managed; control is never claimed.
+
+    /// Parse /proc/net/wireless: (interface, link quality) rows.
+    pub fn parse_wireless(text: &str) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        for line in text.lines().skip(2) {
+            let Some((iface, rest)) = line.split_once(':') else { continue };
+            let iface = iface.trim().to_string();
+            if iface.is_empty() {
+                continue;
+            }
+            let link: f64 = rest.split_whitespace().nth(1).and_then(|s| s.trim_end_matches('.').parse().ok()).unwrap_or(0.0);
+            out.push((iface, link));
+        }
+        out
+    }
+
+    pub fn wifi() -> Probe {
+        wifi_at(Path::new("/sys/class/net"), Path::new("/proc/net/wireless"))
+    }
+
+    pub fn wifi_at(sys_net: &Path, proc_wireless: &Path) -> Probe {
+        let mut ifaces: Vec<String> = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(proc_wireless) {
+            for (name, _) in parse_wireless(&text) {
+                if !ifaces.contains(&name) {
+                    ifaces.push(name);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(sys_net) {
+            for e in entries.flatten() {
+                if e.path().join("wireless").exists() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if !ifaces.contains(&n) {
+                        ifaces.push(n);
+                    }
+                }
+            }
+        }
+        let Some(iface) = ifaces.into_iter().next() else {
+            return Probe::Unavailable("no wireless interface in /proc/net/wireless or /sys/class/net".into());
+        };
+        let operstate = read_trim(&sys_net.join(&iface).join("operstate"));
+        // NetworkManager state, only when talking to it is
+        // possible at all (system bus + nmcli).
+        let mut managed = "host".to_string();
+        if system_bus_present() && cmd_exists("nmcli") {
+            if let Ok(out) = std::process::Command::new("nmcli").args(["-t", "-f", "DEVICE,STATE", "device", "status"]).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.lines().any(|l| l.starts_with(&format!("{}:", iface))) {
+                    managed = "NetworkManager".to_string();
+                }
+            }
+        }
+        // SSID via iw when present (read-only query).
+        let mut ssid = String::new();
+        if cmd_exists("iw") {
+            if let Ok(out) = std::process::Command::new("iw").args(["dev", &iface, "info"]).output() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(s) = line.trim().strip_prefix("ssid ") {
+                        ssid = s.trim().to_string();
+                    }
+                }
+            }
+        }
+        Probe::Available(json!({
+            "interface": iface,
+            "state": if operstate.is_empty() { "unknown".to_string() } else { operstate },
+            "manager": managed,
+            "ssid": ssid,
+            "source": "/proc/net/wireless + /sys/class/net",
+        }))
+    }
+
+    // ---- Bluetooth ----------------------------------------------------------
+    // Item J1: /sys/class/bluetooth controllers first; powered
+    // state from bluetoothctl only when a system bus exists;
+    // otherwise the controller is host-managed.
+
+    pub fn bluetooth() -> Probe {
+        bluetooth_at(Path::new("/sys/class/bluetooth"))
+    }
+
+    pub fn bluetooth_at(sys_bt: &Path) -> Probe {
+        let mut controllers: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(sys_bt) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("hci") {
+                    controllers.push(n);
+                }
+            }
+        }
+        controllers.sort();
+        if let Some(first) = controllers.into_iter().next() {
+            let mut powered: Option<bool> = None;
+            if system_bus_present() && cmd_exists("bluetoothctl") {
+                if let Ok(out) = std::process::Command::new("bluetoothctl").arg("show").output() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if text.contains("Powered: yes") {
+                        powered = Some(true);
+                    } else if text.contains("Powered: no") {
+                        powered = Some(false);
+                    }
+                }
+            }
+            return Probe::Available(json!({
+                "controller": first,
+                "powered": powered,
+                "manager": if powered.is_some() { "bluetoothd" } else { "host" },
+                "source": "/sys/class/bluetooth",
+            }));
+        }
+        if cmd_exists("bluetoothctl") || cmd_exists("hciconfig") {
+            Probe::Unavailable("no Bluetooth controller in /sys/class/bluetooth (Bluetooth tools are installed)".into())
+        } else {
+            Probe::Unavailable("no Bluetooth controller present".into())
+        }
+    }
+
+    // ---- Sound --------------------------------------------------------------
+    // Item J1: PulseAudio/PipeWire via pactl (or the runtime
+    // socket when pactl is absent), then ALSA cards + amixer,
+    // else the honest shared-with-session answer.
+
+    /// First `[NN%]` percentage in `amixer get` output.
+    pub fn parse_amixer(text: &str) -> Option<i64> {
+        for token in text.split(|c: char| c == '[' || c == ']') {
+            if let Some(p) = token.strip_suffix('%') {
+                if let Ok(v) = p.trim().parse::<i64>() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// Card short names from /proc/asound/cards content.
+    pub fn parse_asound_cards(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if let Some((_, rest)) = line.split_once("]:") {
+                let name = rest.trim().split_whitespace().next().unwrap_or("").to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn sound() -> Probe {
+        sound_at(Path::new("/proc/asound/cards"))
+    }
+
+    pub fn sound_at(asound_cards: &Path) -> Probe {
+        if cmd_exists("pactl") {
+            if let Ok(out) = std::process::Command::new("pactl")
+                .args(["get-sink-volume", "@DEFAULT_SINK@"])
+                .output()
+            {
+                if out.status.success() {
+                    return Probe::Available(json!({
+                        "backend": "PulseAudio/PipeWire",
+                        "volume_raw": String::from_utf8_lossy(&out.stdout).trim(),
+                        "source": "pactl",
+                    }));
+                }
+            }
+            return Probe::Unavailable("pactl present but audio server not responding".into());
+        }
+        // Pulse socket shared into the session (the proot case)
+        // but no pactl to control it with.
+        let pulse_socket = std::env::var("PULSE_SERVER").is_ok()
+            || std::env::var("XDG_RUNTIME_DIR").map(|d| Path::new(&d).join("pulse/native").exists()).unwrap_or(false);
+        if pulse_socket {
+            return Probe::Available(json!({
+                "backend": "PulseAudio/PipeWire (socket shared with this session; pactl not installed)",
+                "volume_raw": "",
+                "source": "pulse runtime socket",
+            }));
+        }
+        if let Ok(text) = std::fs::read_to_string(asound_cards) {
+            let cards = parse_asound_cards(&text);
+            if !cards.is_empty() {
+                let vol = if cmd_exists("amixer") {
+                    std::process::Command::new("amixer")
+                        .args(["get", "Master"])
+                        .output()
+                        .ok()
+                        .and_then(|o| parse_amixer(&String::from_utf8_lossy(&o.stdout)))
+                } else {
+                    None
+                };
+                return Probe::Available(json!({
+                    "backend": "ALSA",
+                    "cards": cards,
+                    "volume_percent": vol,
+                    "volume_raw": vol.map(|v| format!("{}%", v)).unwrap_or_default(),
+                    "source": "/proc/asound/cards",
+                }));
+            }
+        }
+        Probe::Unavailable("No audio device shared with this session".into())
+    }
+
+    pub fn all() -> Value {
+        json!({
+            "battery": battery().to_json("battery"),
+            "backlight": backlight().to_json("backlight"),
+            "wifi": wifi().to_json("wifi"),
+            "bluetooth": bluetooth().to_json("bluetooth"),
+            "sound": sound().to_json("sound"),
+        })
+    }
+
+    /// Item J2: one diagnosable line per hardware feature for
+    /// the session log — what was found, via which source, or
+    /// why not.
+    pub fn summary_lines() -> Vec<String> {
+        let fmt = |name: &str, p: Probe| -> String {
+            match p {
+                Probe::Available(v) => {
+                    let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("probe");
+                    let extra = match name {
+                        "battery" => format!(" {}% ({})", v.get("percent").and_then(|x| x.as_i64()).unwrap_or(-1), v.get("status").and_then(|x| x.as_str()).unwrap_or("?")),
+                        "backlight" => format!(" {}%{}", v.get("percent").and_then(|x| x.as_i64()).unwrap_or(-1), if v.get("writable").and_then(|x| x.as_bool()).unwrap_or(false) { "" } else { " (controlled by host)" }),
+                        "wifi" => format!(" {} state={} managed={}", v.get("interface").and_then(|x| x.as_str()).unwrap_or("?"), v.get("state").and_then(|x| x.as_str()).unwrap_or("?"), v.get("manager").and_then(|x| x.as_str()).unwrap_or("?")),
+                        "bluetooth" => format!(" {} managed={}", v.get("controller").and_then(|x| x.as_str()).unwrap_or("?"), v.get("manager").and_then(|x| x.as_str()).unwrap_or("?")),
+                        "sound" => format!(" backend={}", v.get("backend").and_then(|x| x.as_str()).unwrap_or("?")),
+                        _ => String::new(),
+                    };
+                    format!("HW {}: available via {}{}", name, src, extra)
+                }
+                Probe::Unavailable(r) => format!("HW {}: unavailable — {}", name, r),
+            }
+        };
+        vec![
+            fmt("battery", battery()),
+            fmt("backlight", backlight()),
+            fmt("wifi", wifi()),
+            fmt("bluetooth", bluetooth()),
+            fmt("sound", sound()),
+        ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn fixture_dir(tag: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("nxprobe-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn wireless_parser_reads_interfaces() {
+            let text = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n wlan0: 0000   70.  -39.  -256        0      0      0      0      0        0\n";
+            let rows = parse_wireless(text);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, "wlan0");
+            assert_eq!(rows[0].1, 70.0);
+        }
+
+        #[test]
+        fn amixer_parser_reads_percent() {
+            let text = "Simple mixer control 'Master',0\n  Front Left: Playback 65536 [100%] [on]\n";
+            assert_eq!(parse_amixer(text), Some(100));
+            assert_eq!(parse_amixer("no levels here"), None);
+        }
+
+        #[test]
+        fn asound_cards_parser_reads_names() {
+            let text = " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xf000\n";
+            assert_eq!(parse_asound_cards(text), vec!["HDA-Intel".to_string()]);
+        }
+
+        #[test]
+        fn battery_fixture_reports_percent_and_status() {
+            let root = fixture_dir("battery");
+            let bat = root.join("BAT0");
+            std::fs::create_dir_all(&bat).unwrap();
+            std::fs::write(bat.join("type"), "Battery\n").unwrap();
+            std::fs::write(bat.join("capacity"), "54\n").unwrap();
+            std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+            match battery_at(&root) {
+                Probe::Available(v) => {
+                    assert_eq!(v.get("percent").and_then(|x| x.as_i64()), Some(54));
+                    assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("Discharging"));
+                    assert_eq!(v.get("device").and_then(|x| x.as_str()), Some("BAT0"));
+                }
+                other => panic!("expected Available, got {:?}", other),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn backlight_fixture_reports_percent() {
+            let root = fixture_dir("backlight");
+            let dev = root.join("intel_backlight");
+            std::fs::create_dir_all(&dev).unwrap();
+            std::fs::write(dev.join("brightness"), "400\n").unwrap();
+            std::fs::write(dev.join("max_brightness"), "1000\n").unwrap();
+            match backlight_at(&root) {
+                Probe::Available(v) => {
+                    assert_eq!(v.get("percent").and_then(|x| x.as_i64()), Some(40));
+                    assert_eq!(v.get("brightness").and_then(|x| x.as_i64()), Some(400));
+                }
+                other => panic!("expected Available, got {:?}", other),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn wifi_fixture_reports_host_managed_interface() {
+            // No system bus in the test environment: the
+            // interface must come back host-managed, never
+            // "no Wi-Fi".
+            let root = fixture_dir("wifi");
+            let net = root.join("net");
+            let wlan = net.join("wlan0");
+            std::fs::create_dir_all(wlan.join("wireless")).unwrap();
+            std::fs::write(wlan.join("operstate"), "up\n").unwrap();
+            let procw = root.join("wireless");
+            std::fs::write(&procw, "Inter-| sta-|   Quality\n face | tus | link\n wlan0: 0000   70.  -39.  -256 0 0 0 0 0 0\n").unwrap();
+            match wifi_at(&net, &procw) {
+                Probe::Available(v) => {
+                    assert_eq!(v.get("interface").and_then(|x| x.as_str()), Some("wlan0"));
+                    assert_eq!(v.get("state").and_then(|x| x.as_str()), Some("up"));
+                }
+                other => panic!("expected Available, got {:?}", other),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
+/// v0.0.213 hardware control backends (owner: top-bar/CC
+/// were read-only). Real commands only: nmcli, bluetoothctl,
+/// pactl/amixer, backlight sysfs / sim fixture helper.
+/// Every failure returns the backend's own error text.
+pub mod hw {
+    #[derive(Debug, Clone)]
+    pub struct WifiNetwork { pub ssid: String, pub signal: i32, pub security: String, pub active: bool }
+    #[derive(Debug, Clone)]
+    pub struct BtDevice {
+        /// Friendly primary name ("Unknown device" when
+        /// BlueZ only knows the MAC — v0.0.228 audit C §3).
+        pub name: String,
+        pub mac: String,
+        pub connected: bool,
+        pub paired: bool,
+        /// Friendly kind from the BlueZ Icon class
+        /// ("Headphones"…), empty when unknown.
+        pub kind: String,
+        /// v0.0.231: BlueZ Trusted flag (auto-connect
+        /// without asking) from `bluetoothctl info`.
+        pub trusted: bool,
+        /// v0.0.231: battery % when the device reports
+        /// one ("Battery Percentage: 0x50 (80)"), else
+        /// None — never invented.
+        pub battery: Option<i32>,
+    }
+
+    fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+        match std::process::Command::new(cmd).args(args).output() {
+            Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            Ok(o) => Err(format!("{} {} failed: {}", cmd, args.join(" "),
+                String::from_utf8_lossy(&o.stderr).trim().chars().take(160).collect::<String>())),
+            Err(e) => Err(format!("{} not available: {}", cmd, e)),
+        }
+    }
+    fn exists(cmd: &str) -> bool {
+        std::process::Command::new("which").arg(cmd).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    pub fn wifi_list() -> Vec<WifiNetwork> {
+        if exists("nmcli") {
+            if let Ok(out) = run("nmcli", &["-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "device", "wifi", "list"]) {
+                let mut v: Vec<WifiNetwork> = out.lines().filter_map(|l| {
+                    let f: Vec<&str> = l.splitn(4, ':').collect();
+                    if f.len() < 4 || f[1].is_empty() { return None; }
+                    Some(WifiNetwork { active: f[0] == "yes", ssid: f[1].to_string(),
+                        signal: f[2].parse().unwrap_or(0), security: f[3].to_string() })
+                }).collect();
+                v.sort_by(|a, b| b.signal.cmp(&a.signal));
+                v.dedup_by(|a, b| a.ssid == b.ssid);
+                if !v.is_empty() { return v; }
+            }
+        }
+        // iw scan fallback (simulated hwsim AP has no NM).
+        if exists("iw") {
+            if let Ok(devs) = run("iw", &["dev"]) {
+                for line in devs.lines() {
+                    if let Some(iface) = line.trim().strip_prefix("Interface ") {
+                        if let Ok(scan) = run("iw", &["dev", iface.trim(), "scan"]) {
+                            return parse_iw_scan(&scan);
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn parse_iw_scan(text: &str) -> Vec<WifiNetwork> {
+        let mut out = Vec::new();
+        let mut ssid = String::new(); let mut signal = 0i32; let mut sec = String::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("BSS ") {
+                if !ssid.is_empty() { out.push(WifiNetwork { ssid: std::mem::take(&mut ssid), signal, security: std::mem::take(&mut sec), active: false }); }
+                signal = 0;
+            } else if let Some(s) = t.strip_prefix("SSID: ") { ssid = s.to_string(); }
+            else if let Some(s) = t.strip_prefix("signal: ") {
+                let dbm: f64 = s.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(-90.0);
+                signal = ((dbm + 90.0) * 100.0 / 60.0).clamp(0.0, 100.0) as i32;
+            } else if t.contains("RSN:") || t.contains("WPA:") { sec = "WPA".into(); }
+        }
+        if !ssid.is_empty() { out.push(WifiNetwork { ssid, signal, security: sec, active: false }); }
+        out.sort_by(|a, b| b.signal.cmp(&a.signal));
+        out.dedup_by(|a, b| a.ssid == b.ssid);
+        out
+    }
+
+    pub fn wifi_set_enabled(on: bool) -> Result<String, String> {
+        if exists("nmcli") { return run("nmcli", &["radio", "wifi", if on { "on" } else { "off" }]); }
+        if exists("rfkill") { return run("rfkill", &[if on { "unblock" } else { "block" }, "wifi"]); }
+        Err("no NetworkManager/rfkill to control Wi-Fi".into())
+    }
+    pub fn wifi_connect(ssid: &str, password: Option<&str>) -> Result<String, String> {
+        if exists("nmcli") {
+            let mut args = vec!["device", "wifi", "connect", ssid];
+            if let Some(p) = password { args.push("password"); args.push(p); }
+            return run("nmcli", &args);
+        }
+        Err("no NetworkManager to join Wi-Fi (host-managed interface)".into())
+    }
+    pub fn wifi_disconnect() -> Result<String, String> {
+        if exists("nmcli") {
+            let devs = run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])?;
+            for l in devs.lines() {
+                let f: Vec<&str> = l.split(':').collect();
+                if f.len() >= 3 && f[1] == "wifi" && f[2].starts_with("connected") {
+                    return run("nmcli", &["device", "disconnect", f[0]]);
+                }
+            }
+            return Err("no connected Wi-Fi device".into());
+        }
+        Err("no NetworkManager to disconnect Wi-Fi".into())
+    }
+
+    pub fn bt_set_power(on: bool) -> Result<String, String> {
+        run("bluetoothctl", &["power", if on { "on" } else { "off" }])
+    }
+    pub fn bt_devices() -> Vec<BtDevice> {
+        let mut out = Vec::new();
+        if let Ok(list) = run("bluetoothctl", &["devices"]) {
+            for l in list.lines() {
+                let parts: Vec<&str> = l.splitn(3, ' ').collect();
+                if parts.len() < 3 || parts[0] != "Device" { continue; }
+                let mac = parts[1].to_string();
+                let info = run("bluetoothctl", &["info", &mac]).unwrap_or_default();
+                // v0.0.228: unnamed devices arrive with the
+                // MAC as their "name" — never show that as
+                // the primary label; kind from Icon class.
+                let raw_name = parts[2].trim().to_string();
+                let name = if raw_name.is_empty()
+                    || raw_name.eq_ignore_ascii_case(&mac)
+                    || raw_name.replace('-', ":").eq_ignore_ascii_case(&mac)
+                {
+                    "Unknown device".to_string()
+                } else {
+                    raw_name
+                };
+                let kind = info.lines()
+                    .find_map(|l| l.trim().strip_prefix("Icon: "))
+                    .map(|i| crate::names::bt_kind_friendly(i))
+                    .unwrap_or_default();
+                out.push(BtDevice { name, mac,
+                    connected: info.contains("Connected: yes"),
+                    paired: info.contains("Paired: yes"), kind,
+                    trusted: info.contains("Trusted: yes"),
+                    battery: parse_bt_battery(&info) });
+            }
+        }
+        out
+    }
+    pub fn bt_connect(mac: &str) -> Result<String, String> { run("bluetoothctl", &["connect", mac]) }
+    pub fn bt_disconnect(mac: &str) -> Result<String, String> { run("bluetoothctl", &["disconnect", mac]) }
+    pub fn bt_pair(mac: &str) -> Result<String, String> { run("bluetoothctl", &["pair", mac]) }
+    /// v0.0.231 Bluetooth depth (audit C §1b): trust,
+    /// forget, discoverable/pairable, timed scan.
+    pub fn bt_set_trusted(mac: &str, on: bool) -> Result<String, String> {
+        run("bluetoothctl", &[if on { "trust" } else { "untrust" }, mac])
+    }
+    pub fn bt_forget(mac: &str) -> Result<String, String> {
+        run("bluetoothctl", &["remove", mac])
+    }
+    pub fn bt_set_discoverable(on: bool) -> Result<String, String> {
+        run("bluetoothctl", &["discoverable", if on { "on" } else { "off" }])
+    }
+    pub fn bt_set_pairable(on: bool) -> Result<String, String> {
+        run("bluetoothctl", &["pairable", if on { "on" } else { "off" }])
+    }
+    /// Timed discovery: blocks for `secs` (callers run
+    /// this on a worker thread — Settings async dispatch).
+    pub fn bt_scan(secs: u32) -> Result<String, String> {
+        run("bluetoothctl", &["--timeout", &secs.to_string(), "scan", "on"])
+    }
+    /// "Battery Percentage: 0x50 (80)" -> 80. Pure.
+    pub fn parse_bt_battery(info: &str) -> Option<i32> {
+        for line in info.lines() {
+            if let Some(rest) = line.trim().strip_prefix("Battery Percentage:") {
+                if let Some(open) = rest.rfind('(') {
+                    let num: String = rest[open + 1..].chars()
+                        .take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = num.parse::<i32>() {
+                        return Some(n.clamp(0, 100));
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// Adapter flags from `bluetoothctl show`:
+    /// (powered, discoverable, pairable, alias). Pure.
+    pub fn parse_bt_adapter(show: &str)
+        -> (Option<bool>, Option<bool>, Option<bool>, String)
+    {
+        let flag = |key: &str| -> Option<bool> {
+            show.lines().find_map(|l| {
+                l.trim().strip_prefix(key).map(|v| v.trim() == "yes")
+            })
+        };
+        let alias = show.lines()
+            .find_map(|l| l.trim().strip_prefix("Alias:"))
+            .map(|v| v.trim().to_string()).unwrap_or_default();
+        (flag("Powered:"), flag("Discoverable:"),
+         flag("Pairable:"), alias)
+    }
+
+    pub fn sound_volume() -> Option<i32> {
+        if exists("pactl") {
+            let out = run("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]).ok()?;
+            return parse_percent(&out);
+        }
+        if exists("amixer") {
+            let out = run("amixer", &["get", "Master"]).ok()?;
+            return parse_percent(&out);
+        }
+        None
+    }
+    pub fn parse_percent(text: &str) -> Option<i32> {
+        for tok in text.split(|c: char| !c.is_ascii_digit() && c != '%') {
+            if let Some(v) = tok.strip_suffix('%') {
+                if let Ok(n) = v.parse::<i32>() { return Some(n.clamp(0, 150)); }
+            }
+        }
+        None
+    }
+    pub fn sound_set_volume(pct: i32) -> Result<String, String> {
+        let pct = pct.clamp(0, 100);
+        if exists("pactl") { return run("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", pct)]); }
+        if exists("amixer") { return run("amixer", &["set", "Master", &format!("{}%", pct)]); }
+        Err("no pactl/amixer to set volume".into())
+    }
+    pub fn sound_muted() -> bool {
+        run("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]).map(|s| s.contains("yes")).unwrap_or(false)
+    }
+    pub fn sound_set_mute(on: bool) -> Result<String, String> {
+        if exists("pactl") { return run("pactl", &["set-sink-mute", "@DEFAULT_SINK@", if on { "1" } else { "0" }]); }
+        if exists("amixer") { return run("amixer", &["set", "Master", if on { "mute" } else { "unmute" }]); }
+        Err("no pactl/amixer to mute".into())
+    }
+    /// (sink name, friendly description, is-default).
+    /// v0.0.228: description from `pactl list sinks`
+    /// (Description + active Port, e.g. "Built-in Audio
+    /// Analog Stereo · Headphones") instead of the raw
+    /// alsa_output.… name; short-list fallback prettifies.
+    pub fn sound_sinks() -> Vec<(String, String, bool)> {
+        let default = run("pactl", &["get-default-sink"]).unwrap_or_default();
+        if let Ok(long) = run("pactl", &["list", "sinks"]) {
+            let parsed = crate::names::parse_pactl_sinks(&long);
+            if !parsed.is_empty() {
+                return parsed.into_iter().map(|(name, desc, port)| {
+                    let label = if port.is_empty() {
+                        desc
+                    } else {
+                        format!("{} · {}", desc, port)
+                    };
+                    let is_default = name == default;
+                    (name, label, is_default)
+                }).collect();
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(list) = run("pactl", &["list", "short", "sinks"]) {
+            for l in list.lines() {
+                let f: Vec<&str> = l.split('\t').collect();
+                if f.len() >= 2 {
+                    out.push((f[1].to_string(),
+                        crate::names::sink_friendly_name(f[1]),
+                        f[1] == default));
+                }
+            }
+        }
+        out
+    }
+    pub fn sound_set_sink(name: &str) -> Result<String, String> {
+        run("pactl", &["set-default-sink", name])
+    }
+
+    /// v0.0.231 Sound depth (audit C §1b): input
+    /// devices, ports, balance, per-app volume.
+    /// One pactl device (sink or source) with ports.
+    #[derive(Debug, Clone)]
+    pub struct SoundDevice {
+        pub name: String,
+        pub desc: String,
+        pub is_default: bool,
+        /// (port id, friendly description, available)
+        pub ports: Vec<(String, String, bool)>,
+        pub active_port: String,
+        /// Channel volumes % (front-left, front-right…)
+        pub channels: Vec<i32>,
+        pub muted: bool,
+    }
+    /// Parse `pactl list sinks|sources`. Pure. Monitor
+    /// sources are kept (caller filters .monitor).
+    pub fn parse_pactl_devices(text: &str, default_name: &str)
+        -> Vec<SoundDevice>
+    {
+        let mut out: Vec<SoundDevice> = Vec::new();
+        let mut cur: Option<SoundDevice> = None;
+        let mut in_ports = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("Sink #") || t.starts_with("Source #") {
+                if let Some(d) = cur.take() {
+                    if !d.name.is_empty() { out.push(d); }
+                }
+                cur = Some(SoundDevice {
+                    name: String::new(), desc: String::new(),
+                    is_default: false, ports: Vec::new(),
+                    active_port: String::new(), channels: Vec::new(),
+                    muted: false,
+                });
+                in_ports = false;
+                continue;
+            }
+            let Some(d) = cur.as_mut() else { continue };
+            if let Some(v) = t.strip_prefix("Name: ") {
+                d.name = v.trim().to_string();
+                d.is_default = d.name == default_name;
+                in_ports = false;
+            } else if let Some(v) = t.strip_prefix("Description: ") {
+                d.desc = v.trim().to_string();
+                in_ports = false;
+            } else if let Some(v) = t.strip_prefix("Mute: ") {
+                d.muted = v.trim() == "yes";
+                in_ports = false;
+            } else if t.starts_with("Volume:") && !t.contains("Base Volume") {
+                d.channels = t.split('/')
+                    .filter_map(|seg| seg.trim().strip_suffix('%')
+                        .and_then(|n| n.trim().parse::<i32>().ok()))
+                    .collect();
+                in_ports = false;
+            } else if t == "Ports:" {
+                in_ports = true;
+            } else if let Some(v) = t.strip_prefix("Active Port: ") {
+                d.active_port = v.trim().to_string();
+                in_ports = false;
+            } else if in_ports {
+                // "analog-output-speaker: Speakers
+                //  (priority: 10000, available)" /
+                // "(priority: 9000, not available)"
+                if let Some((port, rest)) = t.split_once(": ") {
+                    let desc = rest.split(" (priority").next()
+                        .unwrap_or(rest).trim().to_string();
+                    let avail = !rest.contains("not available");
+                    d.ports.push((port.trim().to_string(), desc, avail));
+                }
+            }
+        }
+        if let Some(d) = cur.take() {
+            if !d.name.is_empty() { out.push(d); }
+        }
+        for d in &mut out {
+            if d.desc.is_empty() {
+                d.desc = crate::names::sink_friendly_name(&d.name);
+            }
+        }
+        out
+    }
+    pub fn sound_devices(sources: bool) -> Vec<SoundDevice> {
+        let (list, def) = if sources {
+            ("sources", "get-default-source")
+        } else {
+            ("sinks", "get-default-sink")
+        };
+        let default = run("pactl", &[def]).unwrap_or_default();
+        let long = run("pactl", &["list", list]).unwrap_or_default();
+        let mut devs = parse_pactl_devices(&long, &default);
+        if sources {
+            devs.retain(|d| !d.name.ends_with(".monitor"));
+        }
+        devs
+    }
+    pub fn sound_set_source(name: &str) -> Result<String, String> {
+        run("pactl", &["set-default-source", name])
+    }
+    pub fn sound_set_port(sink: bool, device: &str, port: &str)
+        -> Result<String, String>
+    {
+        run("pactl", &[if sink { "set-sink-port" } else { "set-source-port" },
+                       device, port])
+    }
+    pub fn sound_input_volume() -> Option<i32> {
+        let out = run("pactl", &["get-source-volume", "@DEFAULT_SOURCE@"]).ok()?;
+        parse_percent(&out)
+    }
+    pub fn sound_set_input_volume(pct: i32) -> Result<String, String> {
+        run("pactl", &["set-source-volume", "@DEFAULT_SOURCE@",
+                       &format!("{}%", pct.clamp(0, 100))])
+    }
+    pub fn sound_input_muted() -> bool {
+        run("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"])
+            .map(|s| s.contains("yes")).unwrap_or(false)
+    }
+    pub fn sound_set_input_mute(on: bool) -> Result<String, String> {
+        run("pactl", &["set-source-mute", "@DEFAULT_SOURCE@",
+                       if on { "1" } else { "0" }])
+    }
+    /// Balance -100 (full left) .. 100 (full right)
+    /// from the default sink's channel volumes. Pure
+    /// given channels; None when <2 channels.
+    pub fn balance_from_channels(ch: &[i32]) -> Option<i32> {
+        if ch.len() < 2 { return None; }
+        let (l, r) = (ch[0].max(0), ch[1].max(0));
+        if l == 0 && r == 0 { return Some(0); }
+        let max = l.max(r) as f64;
+        Some((((r as f64 - l as f64) / max) * 100.0).round() as i32)
+    }
+    /// Set balance keeping the louder channel at the
+    /// current volume. Pure argv builder.
+    pub fn balance_volumes(volume: i32, balance: i32) -> (i32, i32) {
+        let b = balance.clamp(-100, 100);
+        let v = volume.clamp(0, 100);
+        if b >= 0 {
+            ((v as f64 * (100 - b) as f64 / 100.0).round() as i32, v)
+        } else {
+            (v, (v as f64 * (100 + b) as f64 / 100.0).round() as i32)
+        }
+    }
+    pub fn sound_set_balance(balance: i32) -> Result<String, String> {
+        let vol = sound_volume().unwrap_or(50);
+        let (l, r) = balance_volumes(vol, balance);
+        run("pactl", &["set-sink-volume", "@DEFAULT_SINK@",
+                       &format!("{}%", l), &format!("{}%", r)])
+    }
+    /// One playing app stream (`pactl list sink-inputs`).
+    #[derive(Debug, Clone)]
+    pub struct SoundApp {
+        pub id: String,
+        pub app: String,
+        pub volume: i32,
+        pub muted: bool,
+    }
+    /// Parse `pactl list sink-inputs`. Pure.
+    pub fn parse_sink_inputs(text: &str) -> Vec<SoundApp> {
+        let mut out = Vec::new();
+        let mut cur: Option<SoundApp> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("Sink Input #") {
+                if let Some(a) = cur.take() { out.push(a); }
+                cur = Some(SoundApp {
+                    id: rest.trim().to_string(),
+                    app: String::new(), volume: 100, muted: false,
+                });
+                continue;
+            }
+            let Some(a) = cur.as_mut() else { continue };
+            if let Some(v) = t.strip_prefix("Mute: ") {
+                a.muted = v.trim() == "yes";
+            } else if t.starts_with("Volume:") {
+                if let Some(p) = parse_percent(t) { a.volume = p; }
+            } else if let Some(v) = t.strip_prefix("application.name = ") {
+                a.app = v.trim().trim_matches('"').to_string();
+            } else if a.app.is_empty() {
+                if let Some(v) = t.strip_prefix("media.name = ") {
+                    a.app = v.trim().trim_matches('"').to_string();
+                }
+            }
+        }
+        if let Some(a) = cur.take() { out.push(a); }
+        for a in &mut out {
+            if a.app.is_empty() { a.app = "Playing app".into(); }
+        }
+        out
+    }
+    pub fn sound_apps() -> Vec<SoundApp> {
+        let long = run("pactl", &["list", "sink-inputs"]).unwrap_or_default();
+        parse_sink_inputs(&long)
+    }
+    pub fn sound_set_app_volume(id: &str, pct: i32) -> Result<String, String> {
+        run("pactl", &["set-sink-input-volume", id,
+                       &format!("{}%", pct.clamp(0, 100))])
+    }
+    pub fn sound_set_app_mute(id: &str, on: bool) -> Result<String, String> {
+        run("pactl", &["set-sink-input-mute", id, if on { "1" } else { "0" }])
+    }
+
+    pub fn brightness_pct() -> Option<i32> {
+        if let Ok(v) = run("markhor-sim-brightness", &["get"]) {
+            if let Some(p) = parse_percent(&v) { return Some(p); }
+            if let Ok(n) = v.trim().parse::<i32>() { return Some(n.clamp(0, 100)); }
+        }
+        let dir = std::path::Path::new("/sys/class/backlight");
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let cur: i64 = std::fs::read_to_string(e.path().join("brightness")).unwrap_or_default().trim().parse().unwrap_or(-1);
+            let max: i64 = std::fs::read_to_string(e.path().join("max_brightness")).unwrap_or_default().trim().parse().unwrap_or(-1);
+            if cur >= 0 && max > 0 { return Some((cur * 100 / max) as i32); }
+        }
+        None
+    }
+    pub fn brightness_set(pct: i32) -> Result<String, String> {
+        let pct = pct.clamp(1, 100);
+        if exists("markhor-sim-brightness") {
+            return run("markhor-sim-brightness", &["set", &pct.to_string()]);
+        }
+        let dir = std::path::Path::new("/sys/class/backlight");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let max: i64 = std::fs::read_to_string(e.path().join("max_brightness")).unwrap_or_default().trim().parse().unwrap_or(0);
+                if max > 0 {
+                    let val = (max * pct as i64 / 100).max(1);
+                    return std::fs::write(e.path().join("brightness"), val.to_string())
+                        .map(|_| format!("brightness {}%", pct))
+                        .map_err(|err| format!("backlight not writable ({}); needs admin/backlight group", err));
+                }
+            }
+        }
+        Err("no backlight device".into())
+    }
+}
+pub use hw::{balance_from_channels, balance_volumes, bt_connect, bt_devices, bt_disconnect,
+    bt_forget, bt_pair, bt_scan, bt_set_discoverable, bt_set_pairable,
+    bt_set_power, bt_set_trusted, brightness_pct, brightness_set,
+    parse_bt_adapter, sound_apps, sound_devices, sound_input_muted,
+    sound_input_volume, sound_muted, sound_set_app_mute, sound_set_app_volume,
+    sound_set_balance, sound_set_input_mute, sound_set_input_volume,
+    sound_set_mute, sound_set_port, sound_set_sink, sound_set_source,
+    sound_set_volume, sound_sinks, sound_volume, wifi_connect, wifi_disconnect,
+    wifi_list, wifi_set_enabled, BtDevice, SoundApp, SoundDevice, WifiNetwork};
+
+/// .desktop application entries, shared by the dock, launcher and files.
+pub mod apps {
+    #[derive(Debug, Clone)]
+    pub struct AppEntry {
+        pub id: String, // desktop file stem, e.g. "firefox"
+        pub name: String,
+        pub comment: String,
+        pub exec: Vec<String>,
+        pub icon: String,
+        pub categories: String,
+        /// Terminal=true: the program is a TUI and must be
+        /// launched inside a terminal emulator (v0.0.12 item N3 —
+        /// htop is the canonical case; ignoring this flag made
+        /// such apps "not open" from the Dock/Markpad).
+        pub terminal: bool,
+        /// TryExec=: the binary that must exist for the entry to
+        /// be launchable at all.
+        pub try_exec: Option<String>,
+        /// Path=: working directory for the launch.
+        pub workdir: Option<String>,
+        /// Absolute path of the .desktop file (the %k code).
+        pub desktop_file: String,
+        /// StartupWMClass=: the WM_CLASS this app's windows
+        /// carry when it differs from the desktop id / Exec
+        /// basename (markhor-terminal's windows are xfce4-terminal's;
+        /// v0.0.54 — without honouring this the menu bar named
+        /// the window after the system Xfce Terminal entry).
+        pub startup_wm_class: Option<String>,
+        /// MimeType= list (v0.0.155 Default Apps picker
+        /// candidates; Files Open With already read these
+        /// from the raw file).
+        pub mime_types: Vec<String>,
+    }
+
+    impl AppEntry {
+        /// Minimal entry for call sites that only carry an argv
+        /// (Dock special pins, recents reconstruction fills the
+        /// rest from the fields it stored).
+        pub fn simple(id: &str, name: &str, exec: Vec<String>, icon: &str, categories: &str) -> AppEntry {
+            AppEntry {
+                id: id.to_string(),
+                name: name.to_string(),
+                comment: String::new(),
+                exec,
+                icon: icon.to_string(),
+                categories: categories.to_string(),
+                terminal: false,
+                try_exec: None,
+                workdir: None,
+                desktop_file: String::new(),
+                startup_wm_class: None,
+                mime_types: Vec::new(),
+            }
+        }
+    }
+
+    /// Tokenise an Exec= line per the Desktop Entry spec:
+    /// arguments are split on unquoted whitespace, double quotes
+    /// group, and a backslash escapes the next character (the
+    /// g_shell_parse_argv behaviour real desktops follow).
+    pub fn tokenise_exec(raw: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut has = false;
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    has = true;
+                }
+                '\\' => match chars.next() {
+                    Some(n) => {
+                        cur.push(n);
+                        has = true;
+                    }
+                    None => {}
+                },
+                c if c.is_whitespace() && !in_quotes => {
+                    if has {
+                        out.push(std::mem::take(&mut cur));
+                        has = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    has = true;
+                }
+            }
+        }
+        if has {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// Expand the field codes in an entry's Exec per the spec:
+    /// %f/%F files, %u/%U urls, %i → "--icon <Icon>", %c → the
+    /// app name, %k → the .desktop path, %% → a literal %.
+    /// Deprecated codes (%d %D %n %N %v %m) are dropped. When
+    /// files are supplied but the Exec has no file code, they
+    /// are appended (the behaviour every launcher user expects).
+    pub fn expand_exec(entry: &AppEntry, files: &[String], urls: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut saw_file_code = false;
+        for tok in &entry.exec {
+            match tok.as_str() {
+                "%f" => {
+                    saw_file_code = true;
+                    if let Some(f) = files.first() {
+                        out.push(f.clone());
+                    }
+                }
+                "%F" => {
+                    saw_file_code = true;
+                    out.extend(files.iter().cloned());
+                }
+                "%u" => {
+                    saw_file_code = true;
+                    if let Some(u) = urls.first().or(files.first()) {
+                        out.push(u.clone());
+                    }
+                }
+                "%U" => {
+                    saw_file_code = true;
+                    out.extend(urls.iter().cloned());
+                    if urls.is_empty() {
+                        out.extend(files.iter().cloned());
+                    }
+                }
+                "%i" => {
+                    if !entry.icon.is_empty() {
+                        out.push("--icon".into());
+                        out.push(entry.icon.clone());
+                    }
+                }
+                "%c" => out.push(entry.name.clone()),
+                "%k" => {
+                    if !entry.desktop_file.is_empty() {
+                        out.push(entry.desktop_file.clone());
+                    }
+                }
+                "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+                _ => {
+                    // In-token substitution for the codes the spec
+                    // allows inside an argument (%c, %k, %%).
+                    if tok.contains('%') {
+                        let s = tok
+                            .replace("%%", "\u{1}")
+                            .replace("%c", &entry.name)
+                            .replace("%k", &entry.desktop_file)
+                            .replace('\u{1}', "%");
+                        out.push(s);
+                    } else {
+                        out.push(tok.clone());
+                    }
+                }
+            }
+        }
+        if !saw_file_code && !files.is_empty() {
+            out.extend(files.iter().cloned());
+        }
+        out
+    }
+
+    /// True when `cmd` resolves on PATH (or is an existing path).
+    pub fn exe_exists(cmd: &str) -> bool {
+        if cmd.contains('/') {
+            return std::path::Path::new(cmd).exists();
+        }
+        std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|p| {
+                    let cand = p.join(cmd);
+                    cand.is_file()
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Wrap an argv in the session's terminal emulator for a
+    /// Terminal=true entry: the first available of
+    /// xfce4-terminal / kgx / xterm with `-e`, gnome-terminal
+    /// with `--`. The terminal's own profile (applied by
+    /// markhor-session / Settings) styles the window either way.
+    pub fn terminal_wrap(argv: &[String]) -> Option<Vec<String>> {
+        if argv.is_empty() {
+            return None;
+        }
+        for (term, flag) in [("xfce4-terminal", "-e"), ("kgx", "-e"), ("xterm", "-e"), ("gnome-terminal", "--")] {
+            if exe_exists(term) {
+                let mut out = vec![term.to_string(), flag.to_string()];
+                out.extend(argv.iter().cloned());
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Surface a launch failure where the user can see it: the
+    /// session log (via the caller's component name) plus a real
+    /// desktop notification through notify-send (markhor-notify
+    /// records it in history). Silent failure is the defect
+    /// item N3 exists to kill.
+    fn report_launch_failure(component: &str, name: &str, err: &str) {
+        crate::log(component, &format!("LAUNCH_FAIL app={} error={}", name, err));
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Markhor", &format!("Could not open {}", name), err])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    /// Launch a .desktop entry the way the spec intends
+    /// (v0.0.12 item N3): TryExec honoured, field codes
+    /// expanded, Terminal=true wrapped in a terminal, Path=
+    /// honoured. Every failure is reported (log + notification)
+    /// and returned; success logs LAUNCH_OK with the pid.
+    pub fn launch_entry(
+        entry: &AppEntry,
+        files: &[String],
+        urls: &[String],
+        component: &str,
+    ) -> Result<u32, String> {
+        let attempt = (|| -> Result<u32, String> {
+            if let Some(t) = &entry.try_exec {
+                if !exe_exists(t) {
+                    return Err(format!("TryExec {} is not installed", t));
+                }
+            }
+            let argv = expand_exec(entry, files, urls);
+            if argv.is_empty() {
+                return Err("empty Exec line".into());
+            }
+            if !exe_exists(&argv[0]) {
+                return Err(format!("{}: No such file or directory (os error 2)", argv[0]));
+            }
+            let argv = if entry.terminal {
+                terminal_wrap(&argv)
+                    .ok_or_else(|| "no terminal emulator available for a Terminal=true app".to_string())?
+            } else {
+                argv
+            };
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(wd) = &entry.workdir {
+                if !wd.is_empty() {
+                    cmd.current_dir(wd);
+                }
+            }
+            cmd.spawn()
+                .map(|c| c.id())
+                .map_err(|e| format!("{}: {}", argv[0], e))
+        })();
+        match attempt {
+            Ok(pid) => {
+                crate::log(component, &format!("LAUNCH_OK app={} pid={}", entry.name, pid));
+                Ok(pid)
+            }
+            Err(e) => {
+                report_launch_failure(component, &entry.name, &e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Public handle for other components (markhor-files' Open With
+    /// submenu needs to parse .desktop files it found by their
+    /// MimeType= lines).
+    pub fn parse_desktop_pub(path: &std::path::Path) -> Option<AppEntry> {
+        parse_desktop(path)
+    }
+
+    fn parse_desktop(path: &std::path::Path) -> Option<AppEntry> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let (mut name, mut exec, mut icon, mut cats) = (None, None, None, String::new());
+        let (mut comment, mut terminal, mut try_exec, mut workdir) =
+            (String::new(), false, None, None);
+        let mut startup_wm_class = None;
+        let mut mime_types: Vec<String> = Vec::new();
+        let mut in_entry = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_entry {
+                continue;
+            }
+            if let Some(v) = line.strip_prefix("Name=") {
+                if name.is_none() {
+                    name = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("Exec=") {
+                if exec.is_none() {
+                    exec = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("Icon=") {
+                if icon.is_none() {
+                    icon = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("Categories=") {
+                cats = v.to_string();
+            } else if let Some(v) = line.strip_prefix("Comment=") {
+                if comment.is_empty() {
+                    comment = v.to_string();
+                }
+            } else if line == "Terminal=true" {
+                terminal = true;
+            } else if let Some(v) = line.strip_prefix("TryExec=") {
+                if try_exec.is_none() {
+                    try_exec = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("Path=") {
+                if workdir.is_none() {
+                    workdir = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
+                if startup_wm_class.is_none() {
+                    startup_wm_class = Some(v.to_string());
+                }
+            } else if let Some(v) = line.strip_prefix("MimeType=") {
+                mime_types = v.split(';').map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty()).collect();
+            } else if line == "Hidden=true" || line == "NoDisplay=true" {
+                return None;
+            } else if line.starts_with("Type=") && line != "Type=Application" {
+                return None;
+            }
+        }
+        // v0.0.12 item N3: the Exec line is tokenised per spec
+        // (quotes honoured) and field codes are KEPT — they are
+        // expanded at launch time by expand_exec, with the
+        // entry's files/urls. (The old parser deleted every
+        // %-token and ignored Terminal=/TryExec=/Path=.)
+        let exec_clean = tokenise_exec(&exec?);
+        if exec_clean.is_empty() {
+            return None;
+        }
+        Some(AppEntry {
+            id: path.file_stem()?.to_string_lossy().to_string(),
+            name: name?,
+            comment,
+            exec: exec_clean,
+            icon: icon.unwrap_or_default(),
+            categories: cats,
+            terminal,
+            try_exec,
+            workdir,
+            desktop_file: path.to_string_lossy().to_string(),
+            startup_wm_class,
+            mime_types,
+        })
+    }
+
+    /// ~/.config/mimeapps.list path for a home dir.
+    pub fn mimeapps_path_in(home: &std::path::Path) -> std::path::PathBuf {
+        home.join(".config/mimeapps.list")
+    }
+
+    /// Default app desktop-id for a mime type from
+    /// mimeapps.list [Default Applications] (v0.0.155;
+    /// same file/format markhor-files Open With reads).
+    pub fn default_app_id_in(path: &std::path::Path, mime: &str) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut in_section = false;
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with('[') {
+                in_section = l == "[Default Applications]";
+            } else if in_section {
+                if let Some((k, v)) = l.split_once('=') {
+                    if k.trim() == mime {
+                        return v.trim().trim_end_matches(';')
+                            .split(';').next().map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Persist default app for several mime types at once,
+    /// preserving other sections/keys (v0.0.155 Default
+    /// Apps picker writes a whole category, e.g. browser =
+    /// http+https+text/html).
+    pub fn set_default_apps_in(
+        path: &std::path::Path, mimes: &[&str], desktop_id: &str,
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        let mut in_section = false;
+        let mut saw_section = false;
+        let mut pending: Vec<&str> = mimes.to_vec();
+        for line in existing.lines() {
+            let l = line.trim();
+            if l.starts_with('[') {
+                if in_section {
+                    for mime in pending.drain(..) {
+                        out.push(format!("{}={};", mime, desktop_id));
+                    }
+                }
+                in_section = l == "[Default Applications]";
+                if in_section { saw_section = true; }
+                out.push(line.to_string());
+            } else if in_section
+                && pending.iter().any(|mime| l.split('=').next().map(|k| k.trim()) == Some(mime))
+            {
+                let mime = l.split('=').next().unwrap().trim();
+                out.push(format!("{}={};", mime, desktop_id));
+                pending.retain(|m| *m != mime);
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        if !saw_section {
+            out.push("[Default Applications]".into());
+        }
+        for mime in pending {
+            out.push(format!("{}={};", mime, desktop_id));
+        }
+        std::fs::write(path, out.join("\n") + "\n")
+    }
+
+    /// Recently launched apps, most recent first (for the Dock's
+    /// recents section, v0.0.9). Stored as JSON in the data dir;
+    /// written by record_recent on every launch from the launcher
+    /// or the Dock.
+    pub fn recents() -> Vec<AppEntry> {
+        let path = crate::data_dir().join("recent-apps.json");
+        let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+        let Some(arr) = v.as_array() else { return Vec::new() };
+        arr.iter()
+            .filter_map(|o| {
+                let mut e = AppEntry::simple(
+                    o.get("id")?.as_str()?,
+                    o.get("name")?.as_str()?,
+                    o.get("exec")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    o.get("icon").and_then(|i| i.as_str()).unwrap_or(""),
+                    o.get("categories").and_then(|i| i.as_str()).unwrap_or(""),
+                );
+                e.terminal = o.get("terminal").and_then(|t| t.as_bool()).unwrap_or(false);
+                Some(e)
+            })
+            .collect()
+    }
+
+    /// Record a launch at the head of the recents list (deduped by
+    /// id, capped at 10).
+    pub fn record_recent(app: &AppEntry) {
+        let mut list = recents();
+        list.retain(|a| a.id != app.id);
+        list.insert(0, app.clone());
+        list.truncate(10);
+        let arr: Vec<serde_json::Value> = list
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "exec": a.exec,
+                    "icon": a.icon,
+                    "categories": a.categories,
+                    "terminal": a.terminal,
+                })
+            })
+            .collect();
+        let path = crate::data_dir().join("recent-apps.json");
+        let _ = std::fs::write(path, serde_json::Value::Array(arr).to_string());
+    }
+
+    /// Directories `scan` reads, user dir first.
+    fn scan_dirs() -> Vec<std::path::PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(format!(
+                "{}/.local/share/applications",
+                home
+            )));
+        }
+        dirs.push(std::path::PathBuf::from("/usr/share/applications"));
+        dirs.push(std::path::PathBuf::from("/usr/local/share/applications"));
+        dirs
+    }
+
+    /// Cheap fingerprint of everything `scan` would read: each
+    /// .desktop file's path, length and mtime. Lets a long-lived
+    /// caller (Markpad/Moonlight) notice an install, removal or
+    /// edit immediately instead of serving a TTL-stale app list —
+    /// a newly installed app must appear the next time Markpad
+    /// opens, not up to a minute later (v0.0.56).
+    pub fn scan_stamp() -> u64 {
+        scan_stamp_in(&scan_dirs())
+    }
+
+    pub(crate) fn scan_stamp_in(dirs: &[std::path::PathBuf]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut entries: Vec<(std::path::PathBuf, u64, i64, u32)> = Vec::new();
+        for dir in dirs {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().map(|x| x == "desktop").unwrap_or(false) {
+                        if let Ok(md) = e.metadata() {
+                            let (secs, nanos) = md
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                                .unwrap_or((0, 0));
+                            entries.push((p, md.len(), secs, nanos));
+                        }
+                    }
+                }
+            }
+        }
+        entries.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        entries.hash(&mut h);
+        h.finish()
+    }
+
+    /// All launchable applications, user dir first, de-duplicated by id.
+    pub fn scan() -> Vec<AppEntry> {
+        let dirs = scan_dirs();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for dir in dirs {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if p.extension().map(|e| e == "desktop").unwrap_or(false) {
+                        if let Some(app) = parse_desktop(&p) {
+                            if seen.insert(app.id.clone()) {
+                                out.push(app);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+
+    /// Normalise an identifier for fuzzy equality: lowercase,
+    /// alphanumerics only ("Xfce4-terminal", "org.xfce.terminal" and
+    /// "xfce4_terminal" all collapse to comparable forms).
+    fn norm_id(s: &str) -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+
+    /// Resolve a window's WM_CLASS (instance, class) to the display
+    /// Name= of its .desktop entry — what the menu bar should show
+    /// (v0.0.7: the panel used to print the raw class, e.g.
+    /// "Xfce4-terminal"). Matching, strongest first:
+    ///   0. StartupWMClass == class or instance (the freedesktop
+    ///      declaration; markhor-terminal declares xfce4-terminal, so
+    ///      its windows are "Terminal", not the system entry's
+    ///      "Xfce Terminal" — v0.0.54);
+    ///   1. desktop id == class or instance (normalised);
+    ///   2. desktop id's last dotted segment == class/instance
+    ///      (org.xfce.terminal vs class "terminal");
+    ///   3. Exec basename == class/instance (xfce4-terminal);
+    ///   4. Exec basename or id with a release suffix stripped
+    ///      (firefox-esr vs class "Firefox").
+    /// Returns None when nothing matches; callers fall back to a
+    /// prettified class name.
+    pub fn display_name_for_class(apps: &[AppEntry], instance: &str, class: &str) -> Option<String> {
+        let keys: Vec<String> = [class, instance]
+            .iter()
+            .map(|k| norm_id(k))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let has = |cand: &str| -> bool {
+            let n = norm_id(cand);
+            !n.is_empty() && keys.iter().any(|k| *k == n)
+        };
+        for a in apps {
+            if let Some(wm) = &a.startup_wm_class {
+                if has(wm) {
+                    return Some(a.name.clone());
+                }
+            }
+        }
+        for a in apps {
+            if has(&a.id) {
+                return Some(a.name.clone());
+            }
+        }
+        for a in apps {
+            if let Some(seg) = a.id.rsplit('.').next() {
+                if has(seg) {
+                    return Some(a.name.clone());
+                }
+            }
+        }
+        for a in apps {
+            if let Some(exe) = a.exec.first() {
+                let base = exe.rsplit('/').next().unwrap_or(exe);
+                if has(base) {
+                    return Some(a.name.clone());
+                }
+            }
+        }
+        for a in apps {
+            let mut cands: Vec<String> = Vec::new();
+            if let Some(exe) = a.exec.first() {
+                cands.push(exe.rsplit('/').next().unwrap_or(exe).to_string());
+            }
+            cands.push(a.id.clone());
+            for cand in cands {
+                let stem = cand
+                    .split(['-', '_'])
+                    .next()
+                    .unwrap_or(&cand)
+                    .to_string();
+                if has(&stem) {
+                    return Some(a.name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Last-resort display name from a raw WM_CLASS string: separators
+    /// become spaces and each word is capitalised
+    /// ("xfce4-terminal" -> "Xfce4 Terminal", "markhor-settings" ->
+    /// "Markhor Settings"). Used only when no .desktop entry matches.
+    pub fn prettify_class(class: &str) -> String {
+        let words: Vec<String> = class
+            .split(['-', '_', ' '])
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => {
+                        first.to_uppercase().collect::<String>() + chars.as_str()
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect();
+        if words.is_empty() {
+            "App".into()
+        } else {
+            words.join(" ")
+        }
+    }
+
+    /// Spawn an application's Exec line (detached).
+    pub fn launch(exec: &[String]) -> bool {
+        if exec.is_empty() {
+            return false;
+        }
+        std::process::Command::new(&exec[0])
+            .args(&exec[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dir_ends_with_markhor() {
+        assert!(config_dir().ends_with("markhor"));
+    }
+
+    #[test]
+    fn toml_roundtrip() {
+        let dir = std::env::temp_dir().join("nxcore-test.toml");
+        write_toml_json(&dir, &serde_json::json!({"a": 1, "b": "x"})).unwrap();
+        let v = read_toml_json(&dir);
+        assert_eq!(v["a"], 1);
+        assert_eq!(v["b"], "x");
+        let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn probes_never_panic() {
+        let _ = probe::all();
+    }
+
+    #[test]
+    fn v231_bt_and_sound_parsers() {
+        // Bluetooth battery + adapter flags.
+        assert_eq!(hw::parse_bt_battery(
+            "Device AA:BB\n\tBattery Percentage: 0x50 (80)\n"), Some(80));
+        assert_eq!(hw::parse_bt_battery("Device AA:BB\n"), None);
+        let (p, d, pa, alias) = hw::parse_bt_adapter(
+            "Controller AA:BB (public)\n\tAlias: mahtab-pc\n\tPowered: yes\n\tDiscoverable: no\n\tPairable: yes\n");
+        assert_eq!((p, d, pa), (Some(true), Some(false), Some(true)));
+        assert_eq!(alias, "mahtab-pc");
+        // pactl devices: ports, channels, mute, default.
+        let sinks = hw::parse_pactl_devices(
+            "Sink #1\n\tName: alsa_output.pci.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n\tMute: no\n\tVolume: front-left: 32768 /  50% / -18.06 dB,   front-right: 16384 /  25% / -36.12 dB\n\tPorts:\n\t\tanalog-output-speaker: Speakers (priority: 10000, available)\n\t\tanalog-output-headphones: Headphones (priority: 9000, not available)\n\tActive Port: analog-output-speaker\n",
+            "alsa_output.pci.analog-stereo");
+        assert_eq!(sinks.len(), 1);
+        assert!(sinks[0].is_default);
+        assert_eq!(sinks[0].channels, vec![50, 25]);
+        assert_eq!(sinks[0].ports.len(), 2);
+        assert!(sinks[0].ports[0].2 && !sinks[0].ports[1].2);
+        assert_eq!(hw::balance_from_channels(&[50, 25]), Some(-50));
+        assert_eq!(hw::balance_from_channels(&[50]), None);
+        assert_eq!(hw::balance_volumes(50, -50), (50, 25));
+        assert_eq!(hw::balance_volumes(50, 100), (0, 50));
+        // Per-app streams.
+        let apps = hw::parse_sink_inputs(
+            "Sink Input #42\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"Firefox\"\nSink Input #43\n\tMute: yes\n\tVolume: front-left: 32768 /  50% / -18.06 dB\n");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].app, "Firefox");
+        assert_eq!(apps[0].volume, 100);
+        assert!(apps[1].muted);
+        assert_eq!(apps[1].app, "Playing app");
+    }
+
+    #[test]
+    fn scan_stamp_tracks_install_edit_and_removal() {
+        let dir = std::env::temp_dir().join(format!("nxcore-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        let empty = apps::scan_stamp_in(&dirs);
+        assert_eq!(empty, apps::scan_stamp_in(&dirs), "stable when unchanged");
+        let f = dir.join("newapp.desktop");
+        std::fs::write(&f, "[Desktop Entry]\nName=New\n").unwrap();
+        let installed = apps::scan_stamp_in(&dirs);
+        assert_ne!(installed, empty, "install must change the stamp");
+        std::fs::write(&f, "[Desktop Entry]\nName=Renamed Longer\n").unwrap();
+        assert_ne!(apps::scan_stamp_in(&dirs), installed, "edit must change the stamp");
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(apps::scan_stamp_in(&dirs), empty, "removal restores the stamp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(id: &str, name: &str, exec: &str) -> apps::AppEntry {
+        apps::AppEntry::simple(id, name, vec![exec.into()], "", "")
+    }
+
+    #[test]
+    fn display_name_resolves_desktop_names() {
+        let apps = vec![
+            entry("org.xfce.terminal", "Xfce Terminal", "xfce4-terminal"),
+            entry("firefox-esr", "Firefox Web Browser", "firefox-esr"),
+            entry("org.xfce.mousepad", "Mousepad", "mousepad"),
+            entry("markhor-settings", "System Settings", "markhor-settings"),
+        ];
+        // Exec-basename match (the panel's original bug: raw class shown).
+        assert_eq!(
+            apps::display_name_for_class(&apps, "xfce4-terminal", "Xfce4-terminal"),
+            Some("Xfce Terminal".into())
+        );
+        // Suffix-stripped match (firefox-esr vs class Firefox).
+        assert_eq!(
+            apps::display_name_for_class(&apps, "firefox", "Firefox"),
+            Some("Firefox Web Browser".into())
+        );
+        // Dotted-id last segment match.
+        assert_eq!(
+            apps::display_name_for_class(&apps, "mousepad", "Mousepad"),
+            Some("Mousepad".into())
+        );
+        // Direct id match.
+        assert_eq!(
+            apps::display_name_for_class(&apps, "markhor-settings", "Settings"),
+            Some("System Settings".into())
+        );
+        // No match -> None (caller prettifies).
+        assert_eq!(apps::display_name_for_class(&apps, "unknown", "Unknown"), None);
+        assert_eq!(apps::display_name_for_class(&apps, "", ""), None);
+        // StartupWMClass beats the system entry's Exec match
+        // (v0.0.54: markhor-terminal windows are "Terminal").
+        let mut markhor_term = entry("markhor-terminal", "Terminal", "markhor-terminal");
+        markhor_term.startup_wm_class = Some("xfce4-terminal".into());
+        let apps2 = vec![
+            entry("org.xfce.terminal", "Xfce Terminal", "xfce4-terminal"),
+            markhor_term,
+        ];
+        assert_eq!(
+            apps::display_name_for_class(&apps2, "xfce4-terminal", "Xfce4-terminal"),
+            Some("Terminal".into())
+        );
+    }
+
+    #[test]
+    fn terminal_xfconf_props_map_template() {
+        let rendered = "[Configuration]\nColorForeground=#f5f5f7\nColorBackground=#000000\n\
+            Font=DejaVu Sans Mono 12\nBackgroundMode=TERMINAL_BACKGROUND_TRANSPARENT\n\
+            BackgroundDarkness=0.720\nMiscCursorBlinks=TRUE\n\
+            CursorShape=TERMINAL_CURSOR_SHAPE_IBEAM\nScrollingLines=10000\n\
+            MiscMenubarDefault=FALSE\nMiscToolbarDefault=FALSE\nUnknownKey=x\n";
+        let props = terminal_xfconf_props(rendered, "/usr/bin/markhor-terminal --tab-shell");
+        let get = |n: &str| props.iter().find(|p| p.name == n).map(|p| (p.ty, p.value.as_str()));
+        assert_eq!(get("color-foreground"), Some(("string", "#f5f5f7")));
+        assert_eq!(get("font-name"), Some(("string", "DejaVu Sans Mono 12")));
+        assert_eq!(get("background-mode"), Some(("int", "2")));
+        assert_eq!(get("background-darkness"), Some(("double", "0.720")));
+        assert_eq!(get("misc-cursor-blinks"), Some(("bool", "true")));
+        assert_eq!(get("misc-cursor-shape"), Some(("int", "1")));
+        assert_eq!(get("scrolling-lines"), Some(("int", "10000")));
+        assert_eq!(get("misc-menubar-default"), Some(("bool", "false")));
+        assert_eq!(get("run-custom-command"), Some(("bool", "true")));
+        assert_eq!(
+            get("custom-command"),
+            Some(("string", "/usr/bin/markhor-terminal --tab-shell"))
+        );
+        assert_eq!(props.len(), 12);
+    }
+
+    #[test]
+    fn merge_xfconf_xml_preserves_unknown_props() {
+        let existing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n\
+            <channel name=\"xfce4-terminal\" version=\"1.0\">\n  \
+            <property name=\"misc-menubar-default\" type=\"bool\" value=\"true\"/>\n  \
+            <property name=\"color-palette\" type=\"string\" value=\"#000;#fff\"/>\n</channel>\n";
+        let props = vec![XfconfProp {
+            name: "misc-menubar-default",
+            ty: "bool",
+            value: "false".into(),
+        }];
+        let merged = merge_xfconf_xml(existing, &props);
+        assert!(merged.contains("color-palette"), "unknown prop kept: {merged}");
+        assert!(merged.contains(
+            "<property name=\"misc-menubar-default\" type=\"bool\" value=\"false\"/>"
+        ));
+        assert!(!merged.contains("value=\"true\""), "stale value replaced: {merged}");
+        // Empty existing file still yields a valid channel doc.
+        let fresh = merge_xfconf_xml("", &props);
+        assert!(fresh.contains("<channel name=\"xfce4-terminal\""));
+    }
+
+    #[test]
+    fn tokenise_exec_honours_quotes() {
+        assert_eq!(
+            apps::tokenise_exec("foo --opt \"two words\" 'single' bar\\ baz"),
+            vec!["foo", "--opt", "two words", "'single'", "bar baz"]
+        );
+        assert_eq!(apps::tokenise_exec("  htop  "), vec!["htop"]);
+        assert_eq!(apps::tokenise_exec(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn expand_exec_field_codes() {
+        let mut e = entry("vim", "Vim", "vim");
+        e.exec = vec!["vim".into(), "%F".into()];
+        e.terminal = true;
+        assert_eq!(
+            apps::expand_exec(&e, &["a.txt".into(), "b.txt".into()], &[]),
+            vec!["vim", "a.txt", "b.txt"]
+        );
+        // %i expands to --icon <Icon>; %c to the name; %% literal.
+        let mut g = entry("gvim", "GVim", "gvim");
+        g.exec = vec!["gvim".into(), "%i".into(), "--title=%c".into(), "100%%".into()];
+        g.icon = "gvim".into();
+        assert_eq!(
+            apps::expand_exec(&g, &[], &[]),
+            vec!["gvim", "--icon", "gvim", "--title=GVim", "100%"]
+        );
+        // No file code + files supplied -> appended.
+        let h = entry("mousepad", "Mousepad", "mousepad");
+        assert_eq!(
+            apps::expand_exec(&h, &["x.md".into()], &[]),
+            vec!["mousepad", "x.md"]
+        );
+        // Deprecated codes vanish.
+        let mut d = entry("old", "Old", "old");
+        d.exec = vec!["old".into(), "%d".into(), "%v".into()];
+        assert_eq!(apps::expand_exec(&d, &[], &[]), vec!["old"]);
+    }
+
+    #[test]
+    fn parse_desktop_reads_terminal_tryexec() {
+        let dir = std::env::temp_dir().join("nxcore-parse-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("htop.desktop");
+        std::fs::write(
+            &p,
+            "[Desktop Entry]\nName=Htop\nComment=System monitor\nExec=htop %u\nIcon=htop\nTerminal=true\nTryExec=htop\nCategories=System;\n",
+        )
+        .unwrap();
+        let e = apps::parse_desktop_pub(&p).expect("entry parses");
+        assert!(e.terminal);
+        assert_eq!(e.try_exec.as_deref(), Some("htop"));
+        assert_eq!(e.comment, "System monitor");
+        assert_eq!(e.exec, vec!["htop", "%u"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prettify_class_names() {
+        assert_eq!(apps::prettify_class("xfce4-terminal"), "Xfce4 Terminal");
+        assert_eq!(apps::prettify_class("markhor-settings"), "Markhor Settings");
+        assert_eq!(apps::prettify_class("firefox"), "Firefox");
+        assert_eq!(apps::prettify_class(""), "App");
+    }
+}
+
+/// Global keyboard shortcuts (v0.0.12 item N8). Bindings live in
+/// `~/.config/markhor/keybindings.toml` as `action = "ctrl+alt+t"`
+/// lines, are edited from Settings -> Keyboard -> Shortcuts, and
+/// are grabbed globally by markhor-wm, which re-reads the file when it
+/// changes. The macOS mapping is documented in
+/// docs/FEATURE-MATRIX.md: Cmd maps to Ctrl for app-style
+/// shortcuts (Moonlight Cmd+Space -> Ctrl+Space) and to Super
+/// where the gesture is a system one (Markpad); the rest follow
+/// macOS where X11 allows (Mission Deck Ctrl+Up, Places
+/// Ctrl+1..4, screenshots Cmd+Shift+3/4 -> Ctrl+Shift+3/4).
+pub mod keybinds {
+    /// (action id, Settings label, default binding).
+    pub const ACTIONS: &[(&str, &str, &str)] = &[
+        ("launchpad", "Markpad", "super+space"),
+        ("spotlight", "Moonlight", "ctrl+space"),
+        ("mission-control", "Mission Deck", "ctrl+up"),
+        ("lock", "Lock Screen", "ctrl+alt+l"),
+        ("screenshot-full", "Screenshot (full screen)", "ctrl+shift+3"),
+        ("screenshot-region", "Screenshot (region)", "ctrl+shift+4"),
+        ("terminal", "Open Terminal", "ctrl+alt+t"),
+        ("files", "Open Files", "super+e"),
+        ("tile-left", "Tile Window Left", "ctrl+alt+left"),
+        ("tile-right", "Tile Window Right", "ctrl+alt+right"),
+        ("maximise", "Zoom Window", "ctrl+alt+return"),
+        ("space-1", "Switch to Space 1", "ctrl+1"),
+        ("space-2", "Switch to Space 2", "ctrl+2"),
+        ("space-3", "Switch to Space 3", "ctrl+3"),
+        ("space-4", "Switch to Space 4", "ctrl+4"),
+        ("close-window", "Close Window", "alt+f4"),
+    ];
+
+    pub const MOD_SHIFT: u16 = 1;
+    pub const MOD_CTRL: u16 = 4;
+    pub const MOD_ALT: u16 = 8;
+    pub const MOD_SUPER: u16 = 64;
+    /// Masks that count when matching (NumLock/CapsLock ignored:
+    /// grabs are registered with those variants folded in).
+    pub const MOD_RELEVANT: u16 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER;
+
+    fn named_keysym(name: &str) -> Option<u32> {
+        Some(match name {
+            "space" => 0x20,
+            "return" | "enter" => 0xff0d,
+            "escape" | "esc" => 0xff1b,
+            "tab" => 0xff09,
+            "left" => 0xff51,
+            "up" => 0xff52,
+            "right" => 0xff53,
+            "down" => 0xff54,
+            "minus" => 0x2d,
+            "equal" => 0x3d,
+            "comma" => 0x2c,
+            "period" => 0x2e,
+            "slash" => 0x2f,
+            "backslash" => 0x5c,
+            "semicolon" => 0x3b,
+            "apostrophe" => 0x27,
+            "bracketleft" => 0x5b,
+            "bracketright" => 0x5d,
+            "grave" => 0x60,
+            _ => {
+                if let Some(rest) = name.strip_prefix('f') {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        if (1..=12).contains(&n) {
+                            return Some(0xffbd + n);
+                        }
+                    }
+                }
+                if name.len() == 1 {
+                    let c = name.chars().next().unwrap();
+                    if c.is_ascii_alphanumeric() {
+                        return Some(c as u32);
+                    }
+                }
+                return None;
+            }
+        })
+    }
+
+    fn keysym_name(ks: u32) -> Option<String> {
+        Some(match ks {
+            0x20 => "space".into(),
+            0xff0d => "return".into(),
+            0xff1b => "escape".into(),
+            0xff09 => "tab".into(),
+            0xff51 => "left".into(),
+            0xff52 => "up".into(),
+            0xff53 => "right".into(),
+            0xff54 => "down".into(),
+            0x2d => "minus".into(),
+            0x3d => "equal".into(),
+            0x2c => "comma".into(),
+            0x2e => "period".into(),
+            0x2f => "slash".into(),
+            0x5c => "backslash".into(),
+            0x3b => "semicolon".into(),
+            0x27 => "apostrophe".into(),
+            0x5b => "bracketleft".into(),
+            0x5d => "bracketright".into(),
+            0x60 => "grave".into(),
+            0xffbe..=0xffc9 => format!("f{}", ks - 0xffbd),
+            0x21..=0x7e => ((ks as u8) as char).to_string(),
+            _ => return None,
+        })
+    }
+
+    /// Parse "ctrl+alt+t" -> (modifier mask, keysym).
+    pub fn parse_binding(s: &str) -> Option<(u16, u32)> {
+        let mut mods: u16 = 0;
+        let mut key: Option<u32> = None;
+        for part in s.split('+') {
+            let p = part.trim().to_ascii_lowercase();
+            match p.as_str() {
+                "ctrl" | "control" => mods |= MOD_CTRL,
+                "alt" | "opt" | "option" => mods |= MOD_ALT,
+                "shift" => mods |= MOD_SHIFT,
+                "super" | "cmd" | "command" | "meta" | "win" => mods |= MOD_SUPER,
+                "" => return None,
+                _ => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(named_keysym(&p)?);
+                }
+            }
+        }
+        key.map(|k| (mods, k))
+    }
+
+    /// Inverse of parse_binding, for display and for writing the
+    /// file from a captured key event in Settings.
+    pub fn format_binding(mods: u16, keysym: u32) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if mods & MOD_CTRL != 0 {
+            parts.push("ctrl");
+        }
+        if mods & MOD_ALT != 0 {
+            parts.push("alt");
+        }
+        if mods & MOD_SHIFT != 0 {
+            parts.push("shift");
+        }
+        if mods & MOD_SUPER != 0 {
+            parts.push("super");
+        }
+        let name = keysym_name(keysym)?;
+        parts.push(Box::leak(name.into_boxed_str()) as &str);
+        Some(parts.join("+"))
+    }
+
+    pub fn default_for(action: &str) -> Option<&'static str> {
+        ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2)
+    }
+
+    /// Effective bindings: defaults overlaid with the user's file.
+    pub fn load() -> std::collections::BTreeMap<String, String> {
+        let mut out: std::collections::BTreeMap<String, String> = ACTIONS
+            .iter()
+            .map(|a| (a.0.to_string(), a.2.to_string()))
+            .collect();
+        if let Ok(text) = std::fs::read_to_string(crate::config_file("keybindings.toml")) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim().to_string();
+                    let val = v.trim().trim_matches('"').to_string();
+                    if out.contains_key(&key) && parse_binding(&val).is_some() {
+                        out.insert(key, val);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Persist one binding (Settings capture path).
+    pub fn set(action: &str, binding: &str) -> Result<(), String> {
+        if parse_binding(binding).is_none() {
+            return Err(format!("invalid binding: {}", binding));
+        }
+        let mut all = load();
+        all.insert(action.to_string(), binding.to_string());
+        write_all(&all)
+    }
+
+    pub fn reset_all() -> Result<(), String> {
+        let all: std::collections::BTreeMap<String, String> = ACTIONS
+            .iter()
+            .map(|a| (a.0.to_string(), a.2.to_string()))
+            .collect();
+        write_all(&all)
+    }
+
+    fn write_all(all: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        let mut text = String::from("# Markhor global shortcuts — edited by Settings -> Keyboard -> Shortcuts.\n");
+        for (k, v) in all {
+            text.push_str(&format!("{} = \"{}\"\n", k, v));
+        }
+        std::fs::write(crate::config_file("keybindings.toml"), text)
+            .map_err(|e| format!("writing keybindings.toml: {}", e))
+    }
+
+    /// File mtime for change polling (markhor-wm live reload).
+    pub fn mtime() -> Option<std::time::SystemTime> {
+        std::fs::metadata(crate::config_file("keybindings.toml"))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+}
+
+
+// ---- v0.0.232 Settings depth wave 2 shared helpers ----
+// Pure decision/argv builders shared by markhor-settings (live
+// apply), markhor-session (login re-apply / low-power watcher)
+// and markhor-notify (Focus schedule), so the three can never
+// drift on token names or property spellings.
+
+/// Focus schedule active at `minutes` past local midnight?
+/// Start inclusive, end exclusive; start > end wraps past
+/// midnight (22:00-07:00); start == end = never (a zero
+/// window, not all day). Pure.
+pub fn focus_schedule_active(enabled: bool, start_min: i64,
+                             end_min: i64, minutes: i64) -> bool {
+    if !enabled { return false; }
+    let (s, e, m) = (start_min.rem_euclid(1440),
+                     end_min.rem_euclid(1440),
+                     minutes.rem_euclid(1440));
+    if s == e { false }
+    else if s < e { m >= s && m < e }
+    else { m >= s || m < e }
+}
+
+/// Local minutes past midnight via `date +%H%M` (no chrono
+/// in the tree; called on notification / page paint paths,
+/// never per frame).
+pub fn local_minutes() -> Option<i64> {
+    let out = std::process::Command::new("date").arg("+%H%M")
+        .output().ok()?;
+    let t = String::from_utf8_lossy(&out.stdout);
+    let t = t.trim();
+    if t.len() != 4 { return None; }
+    let h: i64 = t[..2].parse().ok()?;
+    let m: i64 = t[2..].parse().ok()?;
+    Some(h * 60 + m)
+}
+
+/// Caps Lock keycode from `xmodmap -pke` output
+/// ("keycode  66 = Caps_Lock NoSymbol Caps_Lock"). Pure.
+pub fn caps_keycode(pke: &str) -> Option<u32> {
+    for line in pke.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("keycode") {
+            if let Some(code) = it.next().and_then(|c| c.parse::<u32>().ok()) {
+                if line.split('=').nth(1)
+                    .map(|r| r.split_whitespace().any(|k| k == "Caps_Lock"))
+                    .unwrap_or(false)
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// xmodmap -e expressions for a Caps Lock remap choice.
+/// Always restores Caps_Lock first so switching choices
+/// (or back to "none") never stacks. Unknown = None.
+/// Pure given the keycode.
+pub fn caps_remap_exprs(choice: &str, keycode: u32) -> Option<Vec<String>> {
+    let restore = vec![
+        format!("keycode {} = Caps_Lock", keycode),
+        "clear Lock".to_string(),
+        "add Lock = Caps_Lock".to_string(),
+    ];
+    let mut out = restore;
+    match choice {
+        "none" => {}
+        "control" => {
+            out.push("clear Lock".into());
+            out.push(format!("keycode {} = Control_L", keycode));
+            out.push("add Control = Control_L Control_R".into());
+        }
+        "escape" => {
+            out.push("clear Lock".into());
+            out.push(format!("keycode {} = Escape", keycode));
+        }
+        "super" => {
+            out.push("clear Lock".into());
+            out.push(format!("keycode {} = Super_L", keycode));
+            out.push("add Mod4 = Super_L Super_R".into());
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Friendly label for a Caps remap choice. Pure.
+pub fn caps_remap_friendly(choice: &str) -> &'static str {
+    match choice {
+        "control" => "Control",
+        "escape" => "Escape",
+        "super" => "Super (Command)",
+        _ => "Caps Lock",
+    }
+}
+
+/// Low-power automation decision: switch to power-saver
+/// once when discharging at/below threshold; re-arm when
+/// charging or recovered above threshold+5. Pure:
+/// (should_switch_now, new_latched).
+pub fn low_power_decision(enabled: bool, percent: i64,
+                          discharging: bool, threshold: i64,
+                          latched: bool) -> (bool, bool) {
+    if !enabled { return (false, false); }
+    if !discharging || percent > threshold + 5 {
+        return (false, false);
+    }
+    if discharging && percent <= threshold && !latched {
+        return (true, true);
+    }
+    (false, latched)
+}
+
+#[cfg(test)]
+mod v232_tests {
+    use super::*;
+
+    #[test]
+    fn focus_schedule_windows() {
+        assert!(focus_schedule_active(true, 22*60, 7*60, 23*60));
+        assert!(focus_schedule_active(true, 22*60, 7*60, 6*60));
+        assert!(!focus_schedule_active(true, 22*60, 7*60, 12*60));
+        assert!(focus_schedule_active(true, 9*60, 17*60, 9*60));
+        assert!(!focus_schedule_active(true, 9*60, 17*60, 17*60));
+        assert!(!focus_schedule_active(true, 9*60, 9*60, 9*60));
+        assert!(!focus_schedule_active(false, 0, 1439, 600));
+    }
+
+    #[test]
+    fn caps_remap_exprs_restore_first() {
+        let pke = "keycode  66 = Caps_Lock NoSymbol Caps_Lock\n\
+                   keycode  37 = Control_L NoSymbol Control_L\n";
+        assert_eq!(caps_keycode(pke), Some(66));
+        assert_eq!(caps_keycode("keycode 37 = Control_L"), None);
+        let e = caps_remap_exprs("control", 66).unwrap();
+        assert_eq!(e[0], "keycode 66 = Caps_Lock");
+        assert!(e.iter().any(|x| x == "keycode 66 = Control_L"));
+        assert_eq!(caps_remap_exprs("none", 66).unwrap().len(), 3);
+        assert!(caps_remap_exprs("banana", 66).is_none());
+    }
+
+    #[test]
+    fn low_power_latches_and_rearms() {
+        assert_eq!(low_power_decision(true, 18, true, 20, false), (true, true));
+        assert_eq!(low_power_decision(true, 18, true, 20, true), (false, true));
+        assert_eq!(low_power_decision(true, 18, false, 20, true), (false, false));
+        assert_eq!(low_power_decision(true, 30, true, 20, true), (false, false));
+        assert_eq!(low_power_decision(false, 5, true, 20, false), (false, false));
+    }
+}
+
+#[cfg(test)]
+mod keybind_tests {
+    use super::keybinds::*;
+
+    #[test]
+    fn parse_and_format_round_trip() {
+        for (_, _, dflt) in ACTIONS {
+            let (mods, ks) = parse_binding(dflt).unwrap_or_else(|| panic!("default parses: {}", dflt));
+            let back = format_binding(mods, ks).expect("formats back");
+            assert_eq!(&back, dflt, "round trip for {}", dflt);
+        }
+        assert_eq!(parse_binding("ctrl+alt+t"), Some((12, 't' as u32)));
+        assert_eq!(parse_binding("super+space"), Some((64, 0x20)));
+        assert_eq!(parse_binding("alt+f4"), Some((8, 0xffc1)));
+        assert_eq!(parse_binding("ctrl+shift+3"), Some((5, '3' as u32)));
+        assert_eq!(parse_binding("ctrl+banana"), None);
+        assert_eq!(parse_binding("ctrl+"), None);
+        assert_eq!(parse_binding("a+b"), None);
+    }
+
+    #[test]
+    fn defaults_cover_every_action() {
+        let all = load_defaults_only();
+        assert_eq!(all.len(), ACTIONS.len());
+    }
+
+    fn load_defaults_only() -> std::collections::BTreeMap<String, String> {
+        ACTIONS.iter().map(|a| (a.0.to_string(), a.2.to_string())).collect()
+    }
+
+    #[test]
+    fn mimeapps_default_roundtrip_preserves_other_keys() {
+        // v0.0.155 Default Apps picker backend.
+        let dir = std::env::temp_dir().join(format!("markhor-mimeapps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = crate::apps::mimeapps_path_in(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[Added Associations]\ntext/plain=old.desktop;\n").unwrap();
+        crate::apps::set_default_apps_in(&path,
+            &["x-scheme-handler/http", "x-scheme-handler/https", "text/html"],
+            "firefox.desktop").unwrap();
+        assert_eq!(crate::apps::default_app_id_in(&path, "x-scheme-handler/http").as_deref(),
+            Some("firefox.desktop"));
+        assert_eq!(crate::apps::default_app_id_in(&path, "text/html").as_deref(),
+            Some("firefox.desktop"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[Added Associations]"), "other section preserved: {text}");
+        assert!(text.contains("text/plain=old.desktop;"));
+        // Re-pick replaces, does not duplicate.
+        crate::apps::set_default_apps_in(&path, &["text/html"], "markhor-preview.desktop").unwrap();
+        assert_eq!(crate::apps::default_app_id_in(&path, "text/html").as_deref(),
+            Some("markhor-preview.desktop"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap()
+            .matches("text/html=").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_copies_rewrites_and_never_overwrites() {
+        let root = std::env::temp_dir().join(format!("markhor-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("nxdesk");
+        let new = root.join("markhor");
+        std::fs::create_dir_all(old.join("sub")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("dock.toml"), "pinned = [\"nx-files\", \"nxdesk\"]\nicon_size = 56\n").unwrap();
+        std::fs::write(old.join("theme.toml"), "mode = \"dark\"\n").unwrap();
+        std::fs::write(old.join("sub/.nx-meta.json"), "{}").unwrap();
+        std::fs::write(new.join("theme.toml"), "mode = \"light\"\n").unwrap();
+        crate::migrate_legacy_dir(&old, &new, true);
+        let dock = std::fs::read_to_string(new.join("dock.toml")).unwrap();
+        assert!(dock.contains("markhor-files") && dock.contains("icon_size = 56"), "{dock}");
+        assert!(!dock.contains("nx-") && !dock.contains("nxdesk"), "{dock}");
+        assert!(std::fs::read_to_string(new.join("theme.toml")).unwrap().contains("light"),
+            "existing new config must never be overwritten");
+        assert!(new.join("sub/.markhor-meta.json").exists());
+        assert!(old.join("dock.toml").exists(), "old copy left untouched");
+        assert!(new.join(".migrated-from-legacy").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

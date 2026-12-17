@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Markhor Store
+Comment=Browse, install and remove software
+Exec=markhor-store
+Icon=markhor-store
+Terminal=false
+Categories=System;PackageManager;

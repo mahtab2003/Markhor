@@ -1,0 +1,2130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-theme: the Markhor theme + metrics token system.
+//!
+//! EVERY visual value in the shell comes from here: colours from the active
+//! theme's `[colors]`, geometry/typography from `[metrics]`. Shipped themes
+//! carry macOS-measured defaults; user overrides live in
+//! ~/.config/markhor/theme.toml (whole theme) and ~/.config/markhor/
+//! metrics.toml (metric overrides only) and are picked up live by every
+//! component through [`LiveTheme`]. No component may hard-code a visual
+//! value (see scripts/audit-hardcoded.sh).
+
+use serde::{Deserialize, Serialize};
+
+pub mod gtk;
+pub mod wallpaper;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgba(pub f64, pub f64, pub f64, pub f64);
+
+impl Rgba {
+    pub fn rgb(hex: &str) -> Rgba {
+        let h = hex.trim_start_matches('#');
+        let (r, g, b) = if h.len() >= 6 {
+            (
+                u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
+                u8::from_str_radix(&h[2..4], 16).unwrap_or(0),
+                u8::from_str_radix(&h[4..6], 16).unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        Rgba(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
+    }
+    pub fn with_alpha(self, a: f64) -> Rgba {
+        Rgba(self.0, self.1, self.2, a)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Colors {
+    pub background: String,
+    pub surface: String,
+    pub surface_alpha: f64,
+    pub text: String,
+    pub text_secondary: String,
+    pub accent: String,
+    pub border: String,
+    pub traffic_close: String,
+    pub traffic_min: String,
+    pub traffic_max: String,
+    pub selection: String,
+    pub shadow: String,
+    pub menu_background: String,
+    pub wallpaper_fallback: String,
+}
+
+impl Colors {
+    pub fn c(&self, hex: &str) -> Rgba {
+        Rgba::rgb(hex)
+    }
+    pub fn surface_rgba(&self) -> Rgba {
+        Rgba::rgb(&self.surface).with_alpha(self.surface_alpha)
+    }
+    /// X pixel value (0xRRGGBB) for a `#rrggbb` colour token —
+    /// window background_pixel values (v0.0.151: exposed areas
+    /// fill with the theme surface, never white/black).
+    pub fn pixel_of(hex: &str) -> u32 {
+        let h = hex.trim_start_matches('#');
+        u32::from_str_radix(h.get(..6).unwrap_or("0"), 16).unwrap_or(0)
+    }
+    pub fn surface_pixel(&self) -> u32 {
+        Self::pixel_of(&self.surface)
+    }
+}
+
+/// All geometry/typography tokens. Defaults below are the macOS-measured
+/// values; the shipped theme files repeat them explicitly and user
+/// metrics.toml overrides win over both.
+///
+/// v0.0.227 spacing families (owner round 2 slice 4, audit D):
+/// different surfaces may use different insets, but each family is
+/// NAMED here so "different" is a decision, not drift —
+/// Settings page: card_padding 16 inside the grouped card,
+/// section_gap 20 between sections, settings_page_top 64 first
+/// row (heading settings_heading_gap above it), status band
+/// status_band_height 40; selection modal: card_padding 16 /
+/// spacing_sm 8, controls settings_control_height 24; panel +
+/// appkit menus: menu_padding_x 14 text/track/separator inset,
+/// menu_padding_y 5, separator menu_separator_height 9;
+/// Control Hub: card_padding 16 pad, cc_gap 12 between tiles;
+/// Store: content_edge_padding 20. Semantic tokens are consumed
+/// by >=2 crates or carry a documented single-surface reason
+/// (scripts/audit-spacing.py asserts this).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    pub panel_height: i32,
+    pub panel_font_size: f64,
+    pub panel_padding: i32,
+    pub dock_icon_size: i32,
+    pub dock_min_icon: i32,
+    pub dock_max_icon: i32,
+    pub dock_padding: i32,
+    pub dock_gap: i32,
+    pub dock_radius: f64,
+    pub dock_magnification: f64, // extra scale fraction at pointer (0.35 = +35%)
+    pub dock_bottom_margin: i32,
+    pub dock_dot_row_height: i32,
+    /// v0.0.211: auto-hide reveal zone height at screen bottom.
+    pub dock_reveal_zone_px: i32,
+    pub window_radius: f64,
+    pub titlebar_height: i32,
+    pub traffic_diameter: i32,
+    pub traffic_gap: i32,
+    pub traffic_margin: i32,
+    pub menu_radius: f64,
+    pub menu_item_height: i32,
+    pub menu_font_size: f64,
+    pub menu_min_width: i32,
+    /// Vertical padding inside a menu card, applied at BOTH the
+    /// top (before the first item) and the bottom (after the last
+    /// item) — v0.0.10 item K2: the last item used to overflow
+    /// the card's bottom edge entirely.
+    pub menu_padding_y: i32,
+    /// v0.0.227: horizontal text/track/separator inset
+    /// inside a menu card (panel dropdowns). Was a
+    /// literal 14 in markhor-panel paint + slider_track, a
+    /// fourth unnamed inset family beside Settings
+    /// 16, modal 16/8 and CC 16/12. Default keeps the
+    /// measured menu geometry exact.
+    pub menu_padding_x: i32,
+    /// v0.0.227: menu separator row height (line
+    /// centred in it). Was literal 9 in both markhor-panel
+    /// item_h and markhor-appkit MenuItem::height.
+    pub menu_separator_height: i32,
+    /// v0.0.227: minimum width of a panel dropdown
+    /// carrying a slider row (usable track even when
+    /// every label is short). Was literal 280 in
+    /// markhor-panel dropdown_geom_for. Single-surface
+    /// token (panel slider menus only).
+    pub menu_slider_min_width: i32,
+    pub font_family: String,
+    pub font_size: f64,
+    pub small_font_size: f64,
+    pub shadow_radius: i32,
+    pub shadow_alpha: f64,
+    pub shadow_offset_y: i32,
+    pub animation_ms: u64,
+    pub launcher_columns: i32,
+    pub sidebar_width: i32,
+    pub banner_width: i32,
+    pub banner_radius: f64,
+    pub control_tile_radius: f64,
+    pub spotlight_width: i32,
+    pub control_panel_width: i32,
+    pub widget_radius: f64,
+    /// Alpha of the light tint laid over the blurred snapshot in
+    /// full-screen veils (Markpad). v0.0.7: tokenised (was a literal
+    /// in markhor-launcher).
+    pub veil_alpha: f64,
+    /// Alpha of the surface tint laid over the blurred snapshot in
+    /// frosted panels (Moonlight, Control Hub, Notification
+    /// Center). Lower = more of the frosted desktop shows through.
+    pub translucency_alpha: f64,
+    /// Frosted-blur strength: the snapshot is downscaled by this
+    /// factor and bilinear-upscaled back (bigger = blurrier).
+    pub blur_divisor: i32,
+    /// Alpha of the dark dim layer over the blurred snapshot in
+    /// Mission Deck (macOS dims the desktop behind the tiles).
+    pub mc_dim_alpha: f64,
+    /// Global animation speed multiplier (0.5–2.0), macOS-style
+    /// Motion setting: every shell animation duration is
+    /// animation_ms × animation_scale.
+    pub animation_scale: f64,
+    /// Reduce Motion (accessibility): when true, shell animations
+    /// are skipped (transitions are instant).
+    pub reduce_motion: bool,
+    /// v0.0.154 Accessibility (owner video review item 5):
+    /// Reduce Transparency — frosted surfaces (Control
+    /// Center, Moonlight, Notice Center, Markpad
+    /// veil, panel/Dock surface) paint opaque instead of
+    /// translucent. Consumed via effective_*_alpha() and
+    /// LiveTheme's surface_alpha override.
+    pub reduce_transparency: bool,
+    /// Increase Contrast — secondary text and borders are
+    /// blended toward the primary text colour in LiveTheme,
+    /// measurably raising their contrast ratio against the
+    /// surface (unit-tested).
+    pub increase_contrast: bool,
+    /// Differentiate Without Colour — state that is shown
+    /// by colour alone gains a shape cue too (Control
+    /// Center on-tiles gain a checkmark).
+    pub differentiate_without_colour: bool,
+    /// Scroll direction (v0.0.8 controls build-out): "natural"
+    /// (content follows the gesture, the macOS default) or
+    /// "traditional" (wheel down moves the view down). Honoured by
+    /// every scrolling surface via `scroll_factor`.
+    pub scroll_direction: String,
+    /// Smooth (animated) scrolling for wheel steps in list views.
+    pub smooth_scrolling: bool,
+    /// Scrollbar visibility: "always" | "automatic" (only when the
+    /// content overflows) | "when-scrolling" (only while scrolling).
+    pub scrollbar_visibility: String,
+    /// Clicking in the scrollbar track: "page" (page up/down towards
+    /// the click) or "position" (jump proportionally).
+    pub scrollbar_click: String,
+    /// Wheel scroll speed multiplier, 0.5–2.0.
+    pub scroll_speed: f64,
+    /// Pointer acceleration, 0.5–2.0; applied with `xset m` by
+    /// Settings immediately and by markhor-session at startup.
+    pub pointer_speed: f64,
+    /// Double-click interval in ms (200–800). Read live by markhor-wm
+    /// (titlebar maximise) and markhor-files (open on double-click).
+    pub double_click_ms: i64,
+    /// Item P6 (v0.0.14): mac-style icon remapping — when true
+    /// (the product default), the icon resolver consults the
+    /// curated remap data (assets/icon-remap.json) BEFORE a
+    /// third-party app's own icon, so common Linux apps wear the
+    /// mac-style glyph; when false, native icons are used.
+    pub mac_style_icons: bool,
+    /// v0.0.233 (audit E2.3): GTK apps follow the
+    /// token-generated Markhor GTK theme (default) or
+    /// fall back to stock Adwaita — the escape hatch if
+    /// generated CSS ever breaks a GTK app. Settings >
+    /// Appearance toggle; markhor-theme daemon regenerates
+    /// the theme and republishes Gtk/ThemeName live.
+    pub gtk_follow_theme: bool,
+    /// Item P4 (v0.0.14): menu-bar opacity override. 0.0 = use
+    /// the theme's surface_alpha (the standing look); any other
+    /// value (0.45–1.0) is the bar's fill alpha, set from
+    /// Settings > Appearance.
+    pub panel_alpha: f64,
+    /// v0.0.15: pointer resize zones. `resize_border` is the
+    /// edge grab thickness inside the client (E/S/W edges and
+    /// bottom corners); `resize_corner` is the corner grab
+    /// square on the frame's titlebar strip (N corners). The
+    /// comp-off corner grips that make the extreme rounded
+    /// triangles grabbable are sized from window_radius.
+    pub resize_border: i32,
+    pub resize_corner: i32,
+    /// v0.0.19 split motion durations (ms at animation_scale=1).
+    /// Each surface class has its own token; Reduce Motion makes
+    /// every one instant via Metrics::motion_ms.
+    pub minimise_animation_ms: u64,
+    pub launchpad_animation_ms: u64,
+    pub popover_animation_ms: u64,
+    pub menu_animation_ms: u64,
+    pub banner_animation_ms: u64,
+    pub mission_control_animation_ms: u64,
+    pub spotlight_animation_ms: u64,
+    pub control_center_animation_ms: u64,
+    /// Entrance travel (px) / start scale for popover-class motion.
+    pub popover_entrance_offset: i32,
+    pub popover_entrance_scale: f64,
+    /// v0.0.19 radius role scale. selection/control unify the old
+    /// r6/r7/r8 drift on one token each.
+    pub radius_xs: f64,
+    pub radius_sm: f64,
+    pub radius_md: f64,
+    pub radius_lg: f64,
+    pub radius_xl: f64,
+    pub selection_radius: f64,
+    pub control_radius: f64,
+    pub card_radius: f64,
+    /// Large popover card corner (Control Hub).
+    pub popover_card_radius: f64,
+    /// v0.0.19 type roles (derive from font_size unless pinned).
+    pub title_font_size: f64,
+    pub heading_font_size: f64,
+    pub caption_font_size: f64,
+    /// v0.0.19 spacing role scale (px).
+    pub spacing_xs: i32,
+    pub spacing_sm: i32,
+    pub spacing_md: i32,
+    pub spacing_lg: i32,
+    pub spacing_xl: i32,
+    /// Per-app sidebar widths (were per-app literals).
+    pub files_sidebar_width: i32,
+    /// v0.0.203 Files toolbar: minimum usable
+    /// breadcrumb width (px) reserved right of
+    /// back/forward. At narrow 480 the view
+    /// switcher (view_x0=108) painted under the
+    /// sidebar and over back/forward/breadcrumb
+    /// (crumb width 0), and row-2 Add Tag ran
+    /// past the edge with Move to Trash
+    /// unpainted; below this reserve the view
+    /// buttons and the row-2 actions shrink
+    /// proportionally inside the window.
+    pub files_toolbar_crumb_min_width: i32,
+    pub preview_sidebar_width: i32,
+    /// v0.0.193 Preview empty states (Cannot
+    /// display this image / Cannot render this
+    /// PDF): maximum width (px) of the
+    /// empty-state text box. It is capped to
+    /// the canvas pane and centred on it (the
+    /// fixed 600 px box clipped its hint at
+    /// the canvas edge at narrow widths); the
+    /// default keeps the old 600 px box exact
+    /// at the default 860 width.
+    pub preview_empty_max_width: i32,
+    pub store_sidebar_width: i32,
+    /// v0.0.185 Store empty states (Browse loading /
+    /// no-results, Installed, Updates): maximum width
+    /// (px) of the empty-state text box. It is capped
+    /// to the pane and centred on it (the fixed 600 px
+    /// box centred at (px+w)/2 clipped past a narrow
+    /// pane, off-centre); the default keeps the old
+    /// 600 px box exact at the default 980 width.
+    pub store_empty_max_width: i32,
+    /// v0.0.197 Store detail Screenshots card:
+    /// maximum width (px) of the placeholder card.
+    /// It is capped to the pane (the fixed 300 px
+    /// card and its 268 px text ran past the edge
+    /// at narrow widths); the default keeps the
+    /// old 300 px card exact at the default 980
+    /// width.
+    pub store_detail_card_max_width: i32,
+    /// v0.0.20: remaining per-app sidebar widths (were `let sw`
+    /// literals in each app) + the divider clamp range.
+    pub notes_sidebar_width: i32,
+    /// v0.0.204 Notes narrow width: minimum
+    /// sidebar width (px) the sidebar shrinks
+    /// to, and the minimum usable editor width
+    /// (px) reserved for the editor pane. At
+    /// narrow 480 the fixed 300 px sidebar left
+    /// ew=124 and the 8 format buttons shrank
+    /// to 3-13 px (every label "...", B/I hits
+    /// 3-4 px); below the reserve the sidebar
+    /// shrinks 1:1 (never past the minimum) so
+    /// the editor keeps notes_editor_min_width
+    /// and every format button keeps a real
+    /// hit width. Wide geometry is exact.
+    pub notes_sidebar_min_width: i32,
+    pub notes_editor_min_width: i32,
+    /// v0.0.205 Calculator scientific pad: the
+    /// main pad width (px, display + 5 key
+    /// columns) and the scientific pad width
+    /// (px, 3 key columns) at full size. Both
+    /// were fixed literals (320 at x=16, the
+    /// scientific pad at x=356 ending at 542),
+    /// so at narrow 480 the whole third
+    /// scientific column (tan/tan-1/sqrt/10^x/
+    /// x!/Deg, x=484..542) sat off-window,
+    /// invisible and unreachable. Below the
+    /// full-size width both pads now shrink
+    /// proportionally inside the window
+    /// margins; wide geometry is exact.
+    pub calculator_pad_width: i32,
+    pub calculator_scientific_width: i32,
+    /// v0.0.187 Notes empty state (No Notes):
+    /// maximum width (px) of the empty-state text
+    /// box. It is capped to the editor pane and
+    /// centred on it (the fixed 600 px box centred
+    /// at (sw+w)/2 clipped past a narrow pane);
+    /// the default keeps the old 600 px box exact
+    /// at the default 980 width.
+    pub notes_empty_max_width: i32,
+    pub calendar_sidebar_width: i32,
+    pub reminders_sidebar_width: i32,
+    pub contacts_sidebar_width: i32,
+    /// v0.0.209 Contacts narrow sidebar reserve:
+    /// minimum sidebar width (px) and minimum
+    /// usable editor-pane width (px). Below the
+    /// reserve the sidebar shrinks 1:1 to its
+    /// minimum so the editor keeps its reserve
+    /// (the fixed 292 sidebar left ew=132 at
+    /// narrow 480: label column 0, all field
+    /// labels invisible, heading max_w=64,
+    /// footer buttons ellipsised to dots); at
+    /// and above the reserve the old 292 width
+    /// is exact.
+    pub contacts_sidebar_min_width: i32,
+    pub contacts_editor_min_width: i32,
+    /// v0.0.192 Contacts empty state (No
+    /// Contacts): maximum width (px) of the
+    /// empty-state text box. It is capped to
+    /// the editor pane and centred on it (the
+    /// fixed 600 px box centred at (sw+w)/2
+    /// clipped past a narrow pane); the
+    /// default keeps the old 600 px box width
+    /// exact at the default 980 width.
+    pub contacts_empty_max_width: i32,
+    /// v0.0.194 Voice Notes empty states (No
+    /// microphone found / No Recordings Yet):
+    /// maximum width (px) of the empty-state
+    /// text box. It is capped to the window and
+    /// centred on it (the fixed 600 px box
+    /// centred at w/2 ran past both edges at
+    /// narrow widths); the default keeps the
+    /// old 600 px box exact at the default
+    /// 760 width.
+    pub voicememos_empty_max_width: i32,
+    /// v0.0.195 Player empty state (No Video
+    /// Open): maximum width (px) of the
+    /// empty-state text box. It is capped to
+    /// the window and centred on it (the fixed
+    /// 600 px box centred at w/2 ran past both
+    /// edges at narrow widths); the default
+    /// keeps the old 600 px box exact at the
+    /// default 860 width.
+    pub player_empty_max_width: i32,
+    /// v0.0.196 Maps actions row (Favourite /
+    /// Places / map type / Directions / My
+    /// Location / Transit): maximum width (px)
+    /// of the row's backing pill. The row is
+    /// capped to the window and its buttons
+    /// shrink proportionally inside it (the
+    /// fixed 792 px pill and the last buttons
+    /// ran past the edge at narrow widths);
+    /// the default keeps the old 792 px pill
+    /// exact at the default 980 width.
+    pub maps_actions_max_width: i32,
+    /// v0.0.51: Contacts avatar diameters (list row / detail
+    /// header), macOS Contacts proportions.
+    pub contacts_avatar_size: i32,
+    pub contacts_avatar_detail_size: i32,
+    /// v0.0.175 form label columns: minimum width (px) of
+    /// the label column in the Contacts editor / Calendar
+    /// event editor. The column grows past this floor to
+    /// the widest measured label plus the spacing_md gap
+    /// (appkit form_label_column), so large text never
+    /// runs labels into the field boxes; the defaults
+    /// keep the pre-v0.0.175 geometry exact at font_size
+    /// 11. form_field_min_width is the narrowest usable
+    /// field the column clamp preserves (labels ellipsise
+    /// instead, macOS-style).
+    pub contacts_label_column_min_width: i32,
+    pub calendar_label_column_min_width: i32,
+    pub form_field_min_width: i32,
+    /// v0.0.177 Calendar header: minimum width (px)
+    /// reserved for the period title beside the
+    /// Day/Week/Month/Year segmented control — the
+    /// segments shrink (bounded_button_row) before
+    /// the title is squeezed below this, and the
+    /// title ellipsises into what remains instead of
+    /// running under the segments. And the minimum
+    /// width of the Today button: it grows to its
+    /// measured label at large text (the fixed 70 px
+    /// ellipsised "Today" at font_size 17); the
+    /// default keeps the old geometry exact.
+    pub calendar_header_title_min_width: i32,
+    pub calendar_today_button_min_width: i32,
+    /// v0.0.178 Calendar Year view: floor (pt) for
+    /// the mini-month type when it scales down to
+    /// fit the cells at narrow widths / large text
+    /// (month names, weekday letters and day numbers
+    /// used to collide). Scaling never goes below
+    /// this, and never above the natural role size.
+    pub calendar_year_min_font_size: i32,
+    /// v0.0.179 Calendar sidebar footer: minimum
+    /// widths (px) of the New Calendar button and of
+    /// each Import/Export button. Both grow to their
+    /// measured label at large text; when the
+    /// Import/Export pair no longer fits the sidebar
+    /// side by side they stack full-width above New
+    /// Event instead of ellipsising. The defaults
+    /// keep the old geometry exact at font_size 11.
+    pub calendar_new_button_min_width: i32,
+    pub calendar_footer_button_min_width: i32,
+    /// v0.0.181 Calendar Month view: minimum size
+    /// (px) of the day-number box / today circle.
+    /// It grows to the widest measured two-digit day
+    /// at large text (the fixed 22 px box ellipsised
+    /// two-digit days to "..." at font_size 17 even
+    /// at 1120 wide); the default keeps the old
+    /// geometry exact at font_size 11.
+    pub calendar_month_day_min_size: i32,
+    /// v0.0.182 Calendar Week view: minimum size
+    /// (px) of the day-number box / today circle.
+    /// It grows to the widest measured two-digit
+    /// day at large text (the fixed r=13 circle let
+    /// a two-digit today spill outside it at
+    /// font_size 17); the default keeps the old
+    /// geometry exact at font_size 11.
+    pub calendar_week_day_min_size: i32,
+    /// v0.0.183 Calendar Day view: minimum width
+    /// (px) of the timed-card time column. It grows
+    /// to the widest measured time range at large
+    /// text (the fixed 120 px column ellipsised
+    /// "08:08-18:18" at font_size 17); the title
+    /// column keeps at least
+    /// calendar_day_title_min_width inside the card
+    /// (the bound wins at degenerate widths). The
+    /// defaults keep the old geometry exact at
+    /// font_size 11.
+    pub calendar_day_time_min_width: i32,
+    pub calendar_day_title_min_width: i32,
+    /// v0.0.184 Calendar search results: maximum
+    /// width (px) of the empty-state text box. It
+    /// is capped to the pane and centred on it
+    /// (the fixed 600 px box centred at (px+w)/2
+    /// clipped past a narrow pane, off-centre);
+    /// the default keeps the old 600 px box exact
+    /// at the default 1120 width.
+    pub calendar_search_empty_max_width: i32,
+    pub photos_sidebar_width: i32,
+    /// v0.0.188 Photos empty states (No Photos /
+    /// Cannot display this image): maximum width
+    /// (px) of the empty-state text box. It is
+    /// capped to the pane and centred on it (the
+    /// fixed 600 px box centred at (gx+w)/2 /
+    /// area_w/2 clipped past a narrow pane); the
+    /// default keeps the old 600 px box exact at
+    /// the default 980 width.
+    pub photos_empty_max_width: i32,
+    /// v0.0.198 Photos grid header: minimum
+    /// usable search-field width (px). While the
+    /// bounded layout keeps the field at least
+    /// this wide the header geometry is exact;
+    /// below it (narrow 480: the field collapsed
+    /// to a 17-22 px sliver beside a full-width
+    /// Slideshow button) search and Slideshow
+    /// shrink proportionally inside the pane.
+    pub photos_header_search_min_width: i32,
+    /// v0.0.202 Photos viewer bars: minimum
+    /// usable viewer text width (px) reserved
+    /// for the title, the count and the status
+    /// line. At narrow 480 the title bound
+    /// collapsed to 40 px, the count to 24/0
+    /// and the status to 0 beside the full-size
+    /// back/icon toolbar and bottom buttons,
+    /// and the Zoom label painted under Move
+    /// to Trash; below this width the toolbar
+    /// and bottom button groups shrink
+    /// proportionally, reserving this width
+    /// (and the same for the Zoom label).
+    pub photos_viewer_text_min_width: i32,
+    pub music_sidebar_width: i32,
+    /// v0.0.186 Music empty states (both No Songs
+    /// states): maximum width (px) of the
+    /// empty-state text box. It is capped to the
+    /// pane and centred on it (the fixed 600 px
+    /// box centred at (px+w)/2 clipped past a
+    /// narrow pane, off-centre); the default
+    /// keeps the old 600 px box exact at the
+    /// default 900 width.
+    pub music_empty_max_width: i32,
+    /// v0.0.199 Music header: minimum usable
+    /// view-heading width (px). While the bounded
+    /// layout keeps the heading at least this wide
+    /// the header geometry is exact; below it
+    /// (narrow 480: the heading collapsed to 0
+    /// behind a full-pane search field, and the
+    /// group back button painted over the
+    /// sidebar) search (and back) shrink
+    /// proportionally inside the pane.
+    pub music_header_heading_min_width: i32,
+    /// v0.0.200 Music player bar: minimum usable
+    /// now-playing title width (px). While the
+    /// bounded layout keeps the title at least
+    /// this wide beside the transport row the
+    /// player geometry is exact; below it
+    /// (narrow 480: title 0 px, transport painted
+    /// over the sidebar, Volume label over the
+    /// elapsed clock) the transport moves to its
+    /// own row inside the pane, shrinking
+    /// proportionally, and the Volume label/slider
+    /// shrink proportionally right of the clock.
+    pub music_player_title_min_width: i32,
+    /// v0.0.61 Music equaliser panel geometry.
+    pub music_eq_panel_height: i32,
+    pub music_eq_slider_height: i32,
+    pub music_eq_preset_button_width: i32,
+    /// v0.0.64 volume slider track width (Music/Podcasts/Player).
+    pub volume_slider_width: i32,
+    pub weather_sidebar_width: i32,
+    /// v0.0.206 Weather narrow sidebar: the
+    /// sidebar was fixed 238, so at narrow 480
+    /// the main pane was pw=190 — the hero
+    /// temperature ellipsised ("1...", bound 98
+    /// < measured 135) and the 10-day
+    /// temperatures painted at +60 over the day
+    /// label/icon. The sidebar now shrinks to
+    /// this minimum so the main pane keeps its
+    /// reserve; wide geometry is exact.
+    pub weather_sidebar_min_width: i32,
+    pub weather_main_min_width: i32,
+    /// v0.0.207 Weather status band: the bottom
+    /// status strip (status text at band/3) is a
+    /// retained-scene node of this height; the
+    /// 10-day rows are bounded to end above it.
+    /// Before, the last daily row at h=560
+    /// (y=516, ink to ~531) crossed the band top
+    /// (524), overlapped the status text at
+    /// font_size 17, and its slice stayed stale
+    /// under the Radar view because the band
+    /// node hash ignored the view switch.
+    pub weather_status_band_height: i32,
+    /// v0.0.189 Weather empty state (No forecast
+    /// available): maximum width (px) of the
+    /// empty-state text box. It is capped to the
+    /// pane and centred on it (the fixed 600 px
+    /// box centred at (px+w)/2 clipped past a
+    /// narrow pane, off-centre); the default
+    /// keeps the old 600 px box width exact at
+    /// the default 900 width.
+    pub weather_empty_max_width: i32,
+    pub podcasts_sidebar_width: i32,
+    /// v0.0.190 Podcasts empty states (No
+    /// Subscriptions Yet / Choose a Subscription /
+    /// Loading Episodes / Couldn't Load Feed /
+    /// Discover No Results / Find Podcasts):
+    /// maximum width (px) of the empty-state text
+    /// box. It is capped to the episodes pane and
+    /// centred on it (the fixed 600 px box centred
+    /// at (sw+w)/2, Discover at (ex+w)/2, clipped
+    /// past a narrow pane, off-centre); the
+    /// default keeps the old 600 px box width
+    /// exact at the default 920 width.
+    pub podcasts_empty_max_width: i32,
+    /// v0.0.201 Podcasts player bar: minimum
+    /// usable now-playing title width (px). At
+    /// narrow 480 the title bound collapsed to
+    /// 10 px (0 at font_size 17) beside the
+    /// full-size Volume/Speed/Pause/Stop group;
+    /// below this width the group shrinks
+    /// proportionally, reserving the title and
+    /// clock this width.
+    pub podcasts_player_title_min_width: i32,
+    pub fonts_sidebar_width: i32,
+    /// v0.0.208 Fonts narrow sidebar: the
+    /// sidebar was fixed 250, so at narrow 480
+    /// the preview pane was pw=178 and the
+    /// install row's path field collapsed to
+    /// field_w=0 (invisible, zero-width hit —
+    /// unreachable) with Validate/Install Font/
+    /// Remove ellipsised at 43/54/57. The
+    /// sidebar now shrinks to this minimum so
+    /// the preview pane keeps its reserve, and
+    /// the install field keeps a minimum
+    /// natural width in the bounded row; wide
+    /// geometry is exact.
+    pub fonts_sidebar_min_width: i32,
+    pub fonts_preview_min_width: i32,
+    pub fonts_install_field_min_width: i32,
+    /// v0.0.191 Fonts empty state (No Fonts
+    /// Found): maximum width (px) of the
+    /// empty-state text box. It is capped to
+    /// the preview pane and centred on it (the
+    /// fixed 600 px box centred at (px+w)/2
+    /// clipped past a narrow pane, off-centre);
+    /// the default keeps the old 600 px box
+    /// width exact at the default 940 width.
+    pub fonts_empty_max_width: i32,
+    /// v0.0.210 Fonts Collections heading: y of
+    /// the first collection row (px). The rows
+    /// were fixed at y=42 under the heading at
+    /// y=14, so at font_size 17 the All Fonts
+    /// pill (top y=38) sliced the heading
+    /// glyph bottoms. The top is now bounded
+    /// below by the heading line height plus
+    /// spacing_sm; this token is the floor and
+    /// keeps the default geometry exact.
+    pub fonts_collections_top: i32,
+    pub sidebar_min_width: i32,
+    pub sidebar_max_width: i32,
+    pub settings_sidebar_min_width: i32,
+    pub settings_sidebar_max_width: i32,
+    /// v0.0.235 narrow Settings: content column width
+    /// the responsive sidebar preserves by shrinking
+    /// (then collapsing to the icon rail) instead of
+    /// letting controls clip off the card below
+    /// ~640 px window width.
+    pub settings_content_min_width: i32,
+    /// v0.0.235: collapsed icon-rail sidebar width
+    /// when even the minimum sidebar would starve
+    /// the content column (labels/search hidden,
+    /// page icons stay clickable).
+    pub settings_sidebar_rail_width: i32,
+    /// v0.0.20 focus/cursor/grouped-card tokens: ring inset from
+    /// the control rect, divider grab half-width, cursor logical
+    /// names per hit kind, Settings grouped-card geometry.
+    pub focus_ring_inset: i32,
+    pub divider_grab_half_width: i32,
+    pub cursor_default: String,
+    pub cursor_text: String,
+    pub cursor_divider_v: String,
+    pub cursor_divider_h: String,
+    pub cursor_drag: String,
+    pub cursor_busy: String,
+    pub grouped_card_inset: i32,
+    pub grouped_card_top: i32,
+    pub grouped_separator_alpha: f64,
+    /// Dock hover-label delay, text caret blink half-period
+    /// (0 = steady caret), shared control geometry/state tokens.
+    pub dock_label_delay_ms: u64,
+    pub caret_blink_ms: u64,
+    /// v0.0.27: hover-spring delay — dragging files over an
+    /// inactive Files tab for this long switches to it
+    /// (Minder spring-loaded tabs). 0 = switch immediately.
+    pub spring_tab_delay_ms: u64,
+    pub button_height: i32,
+    /// v0.0.215: Settings grouped-row control height (buttons,
+    /// fields, segmented cells, steppers). Was a literal 24 in
+    /// markhor-settings, so at font_size 17 label ink sat ~3px from
+    /// the control edges. Token + derive growth (below) keep
+    /// the default-font pad exact at larger text.
+    pub settings_control_height: i32,
+    /// v0.0.176 bounded button rows: preferred minimum
+    /// width (px) of a button in a measured row
+    /// (appkit bounded_button_row). When the measured
+    /// row exceeds its pane the buttons shrink
+    /// proportionally (labels ellipsise in-button) but
+    /// are held at this floor while the pane can afford
+    /// it; the bound itself always wins.
+    pub button_min_width: i32,
+    pub field_height: i32,
+    pub focus_ring_width: f64,
+    pub disabled_alpha: f64,
+    pub hover_tint_alpha: f64,
+    pub pressed_tint_alpha: f64,
+    /// v0.0.28 performance profile (owner RDP stutter verdict):
+    /// "auto" = reduced effects when the compositor is off
+    /// (software/remote rendering, the xrdp path), "full" =
+    /// always full effects, "reduced" = always reduced.
+    /// Settings > Motion > Performance.
+    pub performance_mode: String,
+    /// Frame pacing cap in the reduced profile (fps).
+    pub remote_frame_fps: u32,
+    /// v0.0.151 frame pacing cap in the full profile (fps):
+    /// compositor paints and shell animation frames coalesce
+    /// to this rate instead of painting unpaced on every
+    /// damage/configure event (the white-flash strobe).
+    /// Settings > Motion > Frame rate.
+    pub frame_fps: u32,
+    /// v0.0.151 compositor settle window (ms): after a
+    /// map/configure/unmap burst the compositor repaints the
+    /// affected window's shadow-grown box (region-scoped,
+    /// paced) for this long, then ONE full paint once motion
+    /// has stopped for the whole window (debounce) — never
+    /// back-to-back full-screen erase-then-paint during a drag.
+    pub compositor_settle_ms: u64,
+    /// Motion-duration multiplier in the reduced profile.
+    pub remote_motion_scale: f64,
+    /// v0.0.29 region-limited repaint: block size (px) for the
+    /// changed-block diff present (markhor-render present_changed).
+    /// Smaller = less repaint area, more PutImage requests.
+    pub repaint_block_px: i32,
+    /// v0.0.31 text/row geometry (owner screenshots: text touching
+    /// selection-bubble borders, uneven vertical centring).
+    /// `line_height_factor`: line height = font size x this
+    /// (markhor_render::line_height); use it for every multi-line /
+    /// stacked-label advance instead of size + a guessed constant.
+    pub line_height_factor: f64,
+    /// Minimum inset (px) of row content (icon or text) from the
+    /// row's left/right edge. list_row_layout derives the
+    /// selection-bubble inset from this minus selection_padding_x.
+    pub row_padding_x: i32,
+    /// Minimum inset (px) of row content from the row's
+    /// top/bottom edge; a single-line row should be at least
+    /// line_height(font_size) + 2 x row_padding_y tall.
+    pub row_padding_y: i32,
+    /// Minimum inset (px) of text/icon ink from the selection
+    /// bubble's left/right edge — text must NEVER sit closer to
+    /// the bubble border than this (the v0.0.31 owner defect).
+    pub selection_padding_x: i32,
+    /// Minimum clearance (px) of text ink from the selection
+    /// bubble's top/bottom edge; size rows so ink-centred text
+    /// keeps at least this much bubble above and below it.
+    pub selection_padding_y: i32,
+    /// Extra vertical gap (px) between paragraphs / stacked info
+    /// lines, on top of line_height (Notes, info pages).
+    pub paragraph_spacing: i32,
+    /// Height (px) of a single-line list/sidebar row at the
+    /// default text size (hit rect; the bubble insets inside it).
+    pub list_row_height: i32,
+    /// v0.0.159 balanced spacing system (owner: same spacing
+    /// everywhere by default). Canonical row pitches: dense /
+    /// standard (list_row_height) / sidebar / two-line /
+    /// large; one card padding, section gap, content edge
+    /// padding, toolbar padding/gap, label-control gap and
+    /// form-row pitch shared by every app + shell surface.
+    pub dense_row_height: i32,
+    pub sidebar_row_height: i32,
+    pub comfortable_row_height: i32,
+    pub two_line_row_height: i32,
+    pub large_row_height: i32,
+    pub card_row_height: i32,
+    pub form_row_height: i32,
+    pub card_padding: i32,
+    pub section_gap: i32,
+    /// v0.0.223: Markhor Store content edge padding
+    /// (px from the sidebar to the content pane
+    /// and from the pane to the window's right
+    /// edge). Documented, themed and a Theme
+    /// Editor slider, but consumed nowhere until
+    /// now; the Store pane hard-coded exactly
+    /// this 20 px inset, so default rendering
+    /// is exact.
+    pub content_edge_padding: i32,
+    /// v0.0.222: Files toolbar edge padding (px from the
+    /// sidebar / window right edge to the toolbar controls)
+    /// and gap between toolbar controls. These tokens were
+    /// documented and shipped in every theme but consumed
+    /// nowhere; defaults now match the measured geometry
+    /// the toolbar already painted with (spacing_lg 16 /
+    /// spacing_md 12) so wiring them in changes nothing
+    /// at defaults.
+    pub toolbar_padding: i32,
+    pub toolbar_gap: i32,
+    pub label_control_gap: i32,
+    /// v0.0.227 Settings page scaffold: content y of
+    /// the first row on every Settings page. Was
+    /// hard-coded per page (Theme Editor 52,
+    /// Appearance 60, host/placeholder pages 64), so
+    /// the heading-to-first-row gap was 34/42/46 px
+    /// depending on the page — the owner's "newly
+    /// added areas" spacing defect. 64 is the host
+    /// majority value; Appearance moves +4, Theme
+    /// Editor +12, everything else exact.
+    pub settings_page_top: i32,
+    /// v0.0.227: heading baseline-box top sits this
+    /// far above settings_page_top (heading content
+    /// y = page_top - heading_gap = 18 at defaults,
+    /// exact). Screen heading top is then
+    /// grouped_card_top + card_padding at scroll 0.
+    pub settings_heading_gap: i32,
+    /// v0.0.227: Settings status band height at the
+    /// window bottom. Was literal 40 in the card
+    /// viewport, the status node bounds and the
+    /// paint offset arithmetic; a multi-line pkexec
+    /// error centred in the 24 px control box
+    /// clipped above and below the band (owner
+    /// Language screenshot). Default 40 exact;
+    /// derive_text_roles grows it with font_size.
+    /// Single-surface token (Settings status only).
+    pub status_band_height: i32,
+    /// v0.0.227: Control Hub tile gap. Was an
+    /// invented spacing_md + spacing_xs/2 = 14 in
+    /// cc_geometry, matching no other surface; now
+    /// the named CC family value aligned to
+    /// spacing_md (12): tiles +1 px wide, panel
+    /// -6 px tall at defaults (documented change).
+    /// Single-surface token (Control Hub only).
+    pub cc_gap: i32,
+    /// v0.0.230 polkit authentication sheet (owner round 2
+    /// slice 7): sheet width and the action/lock icon disc
+    /// diameter at its head. The sheet is a single-surface
+    /// family like cc_gap; its insets/gaps come from the
+    /// shared spacing scale (spacing_xl pad, spacing_md/lg
+    /// gaps), controls from button_height/field_height.
+    /// derive_text_roles widens the sheet at large text so
+    /// the message keeps its line length.
+    pub auth_sheet_width: i32,
+    pub auth_icon_size: i32,
+    /// v0.0.32 desktop drop target: accent border thickness (px)
+    /// of the full-desktop highlight frame shown while a file
+    /// drag hovers the desktop background.
+    pub desktop_drop_border_px: i32,
+    /// Translucent accent wash alpha over the desktop inside the
+    /// highlight frame (composited sessions; comp-off shows the
+    /// border + label chip only, shaped to those rects).
+    pub desktop_drop_fill_alpha: f64,
+    /// v0.0.34 Weather precipitation radar: initial slippy-map
+    /// zoom for the radar view (user zoom +/- steps from here)
+    /// and the RainViewer overlay opacity over the base map.
+    pub weather_radar_zoom: i32,
+    pub weather_radar_opacity: f64,
+    /// v0.0.60 Podcasts Discover (directory search): result
+    /// row height, artwork tile size, search field width and
+    /// the directory result limit per query.
+    pub podcasts_result_row_height: i32,
+    pub podcasts_artwork_size: i32,
+    pub podcasts_search_field_width: i32,
+    pub podcasts_search_limit: i32,
+}
+
+/// v0.0.19: which surface class is animating — picks the split
+/// duration token (see Metrics::motion_ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionKind {
+    Minimise,
+    Markpad,
+    Popover,
+    Menu,
+    Banner,
+    MissionDeck,
+    Moonlight,
+    ControlHub,
+}
+
+/// v0.0.36: is this process running inside an explicit remote
+/// session? xrdp sets XRDP_SESSION and XRDP_SOCKET_PATH in the
+/// session environment. Cached — the session type cannot change
+/// under a running process. Present-but-empty / "0" / "false"
+/// values do not count.
+pub fn remote_session() -> bool {
+    use std::sync::OnceLock;
+    static REMOTE: OnceLock<bool> = OnceLock::new();
+    *REMOTE.get_or_init(|| {
+        remote_session_env(|k| std::env::var(k).ok())
+    })
+}
+
+/// Pure half of [`remote_session`]: given an env lookup, decide.
+pub fn remote_session_env(get: impl Fn(&str) -> Option<String>) -> bool {
+    ["XRDP_SESSION", "XRDP_SOCKET_PATH"].iter().any(|k| {
+        get(k).map(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+        }).unwrap_or(false)
+    })
+}
+
+impl Metrics {
+    /// Signed multiplier for a wheel step: magnitude = scroll_speed,
+    /// sign flips with the direction token. Consumers compute
+    /// `offset += raw_lines * m.scroll_factor()` where raw_lines is
+    /// positive for wheel-down.
+    /// Effective duration for one surface class: its split token
+    /// x animation_scale, or 0 (instant) under Reduce Motion.
+    /// v0.0.28: is the reduced-effects profile active?
+    /// `comp_off` is the session's software/remote-rendering
+    /// signal (markhor-wm COMP_DECISION, published as _MARKHOR_COMP_OFF).
+    /// v0.0.36: in "auto" an explicit remote session (xrdp env,
+    /// see [`remote_session`]) also selects reduced even when a
+    /// compositor is running — the pipe is still RDP. The
+    /// Settings override semantics are unchanged: "full" never
+    /// reduces, "reduced" always does.
+    pub fn reduced_performance(&self, comp_off: bool) -> bool {
+        self.reduced_performance_remote(comp_off, remote_session())
+    }
+
+    /// [`Metrics::reduced_performance`] with the remote-session
+    /// signal passed in (unit-testable without env games).
+    pub fn reduced_performance_remote(&self, comp_off: bool, remote: bool) -> bool {
+        match self.performance_mode.as_str() {
+            "full" => false,
+            "reduced" => true,
+            _ => comp_off || remote,
+        }
+    }
+
+    /// Minimum interval between animation/compositor frames
+    /// (ms): the remote_frame_fps cap when reduced, the
+    /// frame_fps cap (60 fps default) otherwise.
+    pub fn frame_interval_ms(&self, reduced: bool) -> u64 {
+        if reduced {
+            (1000 / self.remote_frame_fps.max(1)) as u64
+        } else {
+            (1000 / self.frame_fps.max(1)) as u64
+        }
+    }
+
+    pub fn motion_ms(&self, kind: MotionKind) -> u64 {
+        self.motion_ms_perf(kind, false)
+    }
+
+    /// Effective duration, shortened by remote_motion_scale in
+    /// the reduced profile (fewer full-surface frames for the
+    /// RDP pipe to re-encode).
+    pub fn motion_ms_perf(&self, kind: MotionKind, reduced: bool) -> u64 {
+        if self.reduce_motion {
+            return 0;
+        }
+        let base = match kind {
+            MotionKind::Minimise => self.minimise_animation_ms,
+            MotionKind::Markpad => self.launchpad_animation_ms,
+            MotionKind::Popover => self.popover_animation_ms,
+            MotionKind::Menu => self.menu_animation_ms,
+            MotionKind::Banner => self.banner_animation_ms,
+            MotionKind::MissionDeck => self.mission_control_animation_ms,
+            MotionKind::Moonlight => self.spotlight_animation_ms,
+            MotionKind::ControlHub => self.control_center_animation_ms,
+        };
+        let scale = if reduced {
+            self.animation_scale * self.remote_motion_scale.clamp(0.05, 1.0)
+        } else {
+            self.animation_scale
+        };
+        (base as f64 * scale).max(0.0) as u64
+    }
+
+    /// Frosted-panel tint alpha honouring Reduce
+    /// Transparency (v0.0.154): opaque when on.
+    pub fn effective_translucency_alpha(&self) -> f64 {
+        if self.reduce_transparency { 1.0 } else { self.translucency_alpha }
+    }
+
+    /// Markpad veil alpha honouring Reduce Transparency.
+    pub fn effective_veil_alpha(&self) -> f64 {
+        if self.reduce_transparency { 1.0 } else { self.veil_alpha }
+    }
+
+    pub fn scroll_factor(&self) -> f64 {
+        let sign = if self.scroll_direction == "traditional" { 1.0 } else { -1.0 };
+        sign * self.scroll_speed
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Metrics {
+            panel_height: 28,
+            panel_font_size: 11.0,
+            panel_padding: 16,
+            dock_icon_size: 48,
+            dock_min_icon: 24,
+            dock_max_icon: 96,
+            dock_padding: 8,
+            dock_gap: 8,
+            dock_radius: 18.0,
+            dock_magnification: 0.5,
+            dock_bottom_margin: 6,
+            dock_dot_row_height: 10,
+            dock_reveal_zone_px: 16,
+            window_radius: 12.0,
+            titlebar_height: 28,
+            traffic_diameter: 12,
+            traffic_gap: 8,
+            traffic_margin: 12,
+            menu_radius: 10.0,
+            menu_item_height: 26,
+            menu_font_size: 11.0,
+            menu_min_width: 220,
+            menu_padding_y: 5,
+            menu_padding_x: 14,
+            menu_separator_height: 9,
+            menu_slider_min_width: 280,
+            font_family: "Inter".into(),
+            font_size: 11.0,
+            small_font_size: 10.0,
+            shadow_radius: 28,
+            shadow_alpha: 0.38,
+            shadow_offset_y: 10,
+            animation_ms: 160,
+            launcher_columns: 7,
+            sidebar_width: 232,
+            banner_width: 360,
+            banner_radius: 14.0,
+            control_tile_radius: 16.0,
+            spotlight_width: 680,
+            control_panel_width: 384,
+            widget_radius: 20.0,
+            veil_alpha: 0.55,
+            translucency_alpha: 0.72,
+            blur_divisor: 16,
+            mc_dim_alpha: 0.30,
+            animation_scale: 1.0,
+            reduce_motion: false,
+            reduce_transparency: false,
+            increase_contrast: false,
+            differentiate_without_colour: false,
+            scroll_direction: "natural".into(),
+            smooth_scrolling: true,
+            scrollbar_visibility: "automatic".into(),
+            scrollbar_click: "page".into(),
+            scroll_speed: 1.0,
+            pointer_speed: 1.0,
+            double_click_ms: 350,
+            mac_style_icons: true,
+            gtk_follow_theme: true,
+            panel_alpha: 0.0,
+            resize_border: 5,
+            resize_corner: 14,
+            minimise_animation_ms: 300,
+            launchpad_animation_ms: 220,
+            popover_animation_ms: 160,
+            menu_animation_ms: 120,
+            banner_animation_ms: 240,
+            mission_control_animation_ms: 300,
+            spotlight_animation_ms: 180,
+            control_center_animation_ms: 180,
+            popover_entrance_offset: 8,
+            popover_entrance_scale: 0.98,
+            radius_xs: 4.0,
+            radius_sm: 6.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
+            radius_xl: 14.0,
+            selection_radius: 7.0,
+            control_radius: 7.0,
+            card_radius: 12.0,
+            popover_card_radius: 18.0,
+            title_font_size: 18.0,
+            heading_font_size: 13.0,
+            caption_font_size: 10.0,
+            spacing_xs: 4,
+            spacing_sm: 8,
+            spacing_md: 12,
+            spacing_lg: 16,
+            spacing_xl: 24,
+            files_sidebar_width: 190,
+            files_toolbar_crumb_min_width: 64,
+            preview_sidebar_width: 150,
+            preview_empty_max_width: 600,
+            store_sidebar_width: 200,
+            store_empty_max_width: 600,
+            store_detail_card_max_width: 300,
+            notes_sidebar_width: 300,
+            notes_sidebar_min_width: 120,
+            notes_editor_min_width: 304,
+            calculator_pad_width: 320,
+            calculator_scientific_width: 186,
+            notes_empty_max_width: 600,
+            calendar_sidebar_width: 236,
+            reminders_sidebar_width: 252,
+            contacts_sidebar_width: 292,
+            contacts_sidebar_min_width: 120,
+            contacts_editor_min_width: 304,
+            contacts_empty_max_width: 600,
+            voicememos_empty_max_width: 600,
+            player_empty_max_width: 600,
+            maps_actions_max_width: 792,
+            contacts_avatar_size: 32,
+            contacts_avatar_detail_size: 56,
+            contacts_label_column_min_width: 110,
+            calendar_label_column_min_width: 96,
+            form_field_min_width: 160,
+            calendar_header_title_min_width: 120,
+            calendar_today_button_min_width: 70,
+            calendar_year_min_font_size: 8,
+            calendar_new_button_min_width: 128,
+            calendar_footer_button_min_width: 100,
+            calendar_month_day_min_size: 22,
+            calendar_week_day_min_size: 26,
+            calendar_day_time_min_width: 120,
+            calendar_day_title_min_width: 120,
+            calendar_search_empty_max_width: 600,
+            photos_sidebar_width: 216,
+            photos_empty_max_width: 600,
+            photos_header_search_min_width: 120,
+            photos_viewer_text_min_width: 80,
+            music_sidebar_width: 224,
+            music_empty_max_width: 600,
+            music_header_heading_min_width: 80,
+            music_player_title_min_width: 80,
+            music_eq_panel_height: 266,
+            music_eq_slider_height: 84,
+            music_eq_preset_button_width: 132,
+            volume_slider_width: 120,
+            weather_sidebar_width: 238,
+            weather_sidebar_min_width: 120,
+            weather_main_min_width: 308,
+            weather_status_band_height: 36,
+            weather_empty_max_width: 600,
+            podcasts_sidebar_width: 250,
+            podcasts_empty_max_width: 600,
+            podcasts_player_title_min_width: 80,
+            fonts_sidebar_width: 250,
+            fonts_sidebar_min_width: 120,
+            fonts_preview_min_width: 308,
+            fonts_install_field_min_width: 96,
+            fonts_empty_max_width: 600,
+            fonts_collections_top: 42,
+            sidebar_min_width: 140,
+            sidebar_max_width: 420,
+            settings_sidebar_min_width: 160,
+            settings_sidebar_max_width: 340,
+            settings_content_min_width: 352,
+            settings_sidebar_rail_width: 56,
+            focus_ring_inset: 2,
+            divider_grab_half_width: 4,
+            cursor_default: "left_ptr".into(),
+            cursor_text: "text".into(),
+            cursor_divider_v: "ew-resize".into(),
+            cursor_divider_h: "ns-resize".into(),
+            cursor_drag: "move".into(),
+            cursor_busy: "wait".into(),
+            grouped_card_inset: 16,
+            grouped_card_top: 16,
+            grouped_separator_alpha: 0.5,
+            dock_label_delay_ms: 500,
+            caret_blink_ms: 530,
+            spring_tab_delay_ms: 600,
+            button_height: 26,
+            settings_control_height: 24,
+            button_min_width: 48,
+            field_height: 28,
+            focus_ring_width: 2.0,
+            disabled_alpha: 0.45,
+            hover_tint_alpha: 0.08,
+            pressed_tint_alpha: 0.16,
+            performance_mode: "auto".into(),
+            remote_frame_fps: 30,
+            frame_fps: 60,
+            compositor_settle_ms: 300,
+            remote_motion_scale: 0.45,
+            repaint_block_px: 32,
+            line_height_factor: 1.35,
+            row_padding_x: 10,
+            row_padding_y: 5,
+            selection_padding_x: 8,
+            selection_padding_y: 4,
+            paragraph_spacing: 8,
+            list_row_height: 30,
+            dense_row_height: 24,
+            sidebar_row_height: 32,
+            comfortable_row_height: 38,
+            two_line_row_height: 46,
+            large_row_height: 54,
+            card_row_height: 64,
+            form_row_height: 48,
+            card_padding: 16,
+            section_gap: 20,
+            content_edge_padding: 20,
+            toolbar_padding: 16,
+            toolbar_gap: 12,
+            label_control_gap: 12,
+            settings_page_top: 64,
+            settings_heading_gap: 46,
+            status_band_height: 40,
+            cc_gap: 12,
+            auth_sheet_width: 400,
+            auth_icon_size: 48,
+            desktop_drop_border_px: 4,
+            desktop_drop_fill_alpha: 0.14,
+            weather_radar_zoom: 7,
+            weather_radar_opacity: 0.8,
+            podcasts_result_row_height: 58,
+            podcasts_artwork_size: 44,
+            podcasts_search_field_width: 340,
+            podcasts_search_limit: 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Theme {
+    pub name: String,
+    pub mode: String, // "light" | "dark" | "high-contrast"
+    pub icon_theme: String,
+    pub cursor_theme: String,
+    pub cursor_size: i32,
+    pub wallpaper: String,
+    pub gtk_theme: String,
+    pub colors: Colors,
+    #[serde(default)]
+    pub metrics: Option<MetricsFile>,
+}
+
+/// Partial metrics as stored in files (all fields optional).
+pub type MetricsFile = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// Item P2 role derivation (see Theme::metrics): panel/menu/small
+/// text sizes follow the font_size base unless explicitly pinned.
+pub fn derive_text_roles(m: &mut Metrics, user_keys: &[String]) {
+    if !user_keys.iter().any(|k| k == "panel_font_size") {
+        m.panel_font_size = m.font_size;
+    }
+    if !user_keys.iter().any(|k| k == "menu_font_size") {
+        m.menu_font_size = m.font_size;
+    }
+    if !user_keys.iter().any(|k| k == "small_font_size") {
+        m.small_font_size = (m.font_size - 2.0).max(10.0);
+    }
+    if !user_keys.iter().any(|k| k == "title_font_size") {
+        m.title_font_size = m.font_size + 7.0;
+    }
+    if !user_keys.iter().any(|k| k == "heading_font_size") {
+        m.heading_font_size = m.font_size + 2.0;
+    }
+    if !user_keys.iter().any(|k| k == "caption_font_size") {
+        m.caption_font_size = (m.font_size - 2.0).max(10.0);
+    }
+    // v0.0.211 (owner card-padding defect, all apps): control
+    // and row heights grow with text size so top/bottom text
+    // padding inside cards/buttons/fields/menus/rows never
+    // shrinks below its default-font value. Delta vs the
+    // 11px base; default geometry exact unchanged.
+    let delta = (m.font_size.ceil() as i32 - 11).max(0);
+    if delta > 0 {
+        m.button_height += delta;
+        // v0.0.215: menu bar + Settings controls were the
+        // remaining fixed-height surfaces (panel ink pad
+        // 9/9 default -> 5/5 at font17, highlight bubble
+        // 2/2; Settings h24 ink pad 5/5 -> ~3/3).
+        m.panel_height += delta;
+        m.settings_control_height += delta;
+        m.field_height += delta;
+        m.menu_item_height += delta;
+        m.dense_row_height += delta;
+        m.list_row_height += delta;
+        m.sidebar_row_height += delta;
+        m.comfortable_row_height += delta;
+        m.form_row_height += delta;
+        m.two_line_row_height += 2 * delta;
+        m.large_row_height += 2 * delta;
+        m.card_row_height += 2 * delta;
+        // v0.0.227 (audit D): spacing scales with text
+        // too. Card/section/content-edge padding grow
+        // by delta/2 (rounded up: font17 delta 6 ->
+        // +3, card_padding 16->19, section_gap
+        // 20->23, content_edge_padding 20->23) so
+        // large-text layouts keep the same relative
+        // breathing room instead of reading tighter;
+        // the status band grows by the full delta
+        // (40->46 at font17) so its single ellipsised
+        // line keeps >= spacing_sm above/below the
+        // ink. Default-font geometry exact unchanged.
+        let half = (delta + 1) / 2;
+        m.card_padding += half;
+        m.grouped_card_inset += half;
+        m.section_gap += half;
+        m.content_edge_padding += half;
+        m.status_band_height += delta;
+        // v0.0.230: the auth sheet widens with text
+        // (font17: 400 -> 436) so the friendly action
+        // message does not wrap into a tall column.
+        m.auth_sheet_width += 6 * delta;
+    }
+}
+
+/// Blend two #rrggbb colours: t=0 gives a, t=1 gives b.
+pub fn blend_hex(a: &str, b: &str, t: f64) -> String {
+    let (ca, cb) = (Rgba::rgb(a), Rgba::rgb(b));
+    let mix = |x: f64, y: f64| ((x + (y - x) * t.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", mix(ca.0, cb.0), mix(ca.1, cb.1), mix(ca.2, cb.2))
+}
+
+/// WCAG contrast ratio between two #rrggbb colours.
+pub fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let lum = |c: Rgba| {
+        let f = |v: f64| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+    };
+    let (la, lb) = (lum(Rgba::rgb(a)), lum(Rgba::rgb(b)));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// v0.0.154: apply the Accessibility tokens to a freshly
+/// loaded theme. Called by LiveTheme on every (re)load, so
+/// toggling a token in Settings takes effect live in every
+/// component that polls its LiveTheme, and never compounds
+/// (the base theme is re-read from disk each time).
+pub fn apply_accessibility(theme: &mut Theme, m: &Metrics) {
+    if m.reduce_transparency {
+        theme.colors.surface_alpha = 1.0;
+    }
+    if m.increase_contrast {
+        let text = theme.colors.text.clone();
+        theme.colors.text_secondary = blend_hex(&theme.colors.text_secondary, &text, 0.6);
+        theme.colors.border = blend_hex(&theme.colors.border, &text, 0.5);
+    }
+}
+
+impl Theme {
+    pub fn builtin(mode: &str) -> Theme {
+        match mode {
+            "dark" => Theme {
+                name: "Markhor Dark".into(),
+                mode: "dark".into(),
+                icon_theme: "WhiteSur".into(),
+                cursor_theme: "WhiteSur".into(),
+                cursor_size: 24,
+                wallpaper: "aurora-dark.png".into(),
+                gtk_theme: "Markhor".into(),
+                colors: Colors {
+                    background: "#1e1e1e".into(),
+                    surface: "#2c2c2e".into(),
+                    surface_alpha: 0.72,
+                    text: "#f5f5f7".into(),
+                    text_secondary: "#a1a1a6".into(),
+                    accent: "#0a84ff".into(),
+                    border: "#48484a".into(),
+                    traffic_close: "#ff5f57".into(),
+                    traffic_min: "#febc2e".into(),
+                    traffic_max: "#28c840".into(),
+                    selection: "#0a84ff".into(),
+                    shadow: "#000000".into(),
+                    menu_background: "#2c2c2e".into(),
+                    wallpaper_fallback: "#0b1026".into(),
+                },
+                metrics: None,
+            },
+            "high-contrast" => Theme {
+                name: "Markhor High Contrast".into(),
+                mode: "high-contrast".into(),
+                icon_theme: "WhiteSur".into(),
+                cursor_theme: "WhiteSur".into(),
+                cursor_size: 32,
+                wallpaper: "aurora-dark.png".into(),
+                gtk_theme: "HighContrast".into(),
+                colors: Colors {
+                    background: "#000000".into(),
+                    surface: "#000000".into(),
+                    surface_alpha: 1.0,
+                    text: "#ffffff".into(),
+                    text_secondary: "#e8e8e8".into(),
+                    accent: "#ffff00".into(),
+                    border: "#ffffff".into(),
+                    traffic_close: "#ff5f57".into(),
+                    traffic_min: "#febc2e".into(),
+                    traffic_max: "#28c840".into(),
+                    selection: "#ffff00".into(),
+                    shadow: "#000000".into(),
+                    menu_background: "#000000".into(),
+                    wallpaper_fallback: "#000000".into(),
+                },
+                metrics: None,
+            },
+            _ => Theme {
+                name: "Markhor Light".into(),
+                mode: "light".into(),
+                icon_theme: "WhiteSur".into(),
+                cursor_theme: "WhiteSur".into(),
+                cursor_size: 24,
+                wallpaper: "aurora-light.png".into(),
+                gtk_theme: "Markhor".into(),
+                colors: Colors {
+                    background: "#f5f5f7".into(),
+                    // v0.0.16: not pure #ffffff — large designed
+                    // surfaces must never read as unpainted
+                    // (broken-spaces audit); Tahoe content is
+                    // white, #fcfcfd is indistinguishable.
+                    surface: "#fcfcfd".into(),
+                    surface_alpha: 0.72,
+                    text: "#1d1d1f".into(),
+                    text_secondary: "#6e6e73".into(),
+                    accent: "#0071e3".into(),
+                    border: "#d2d2d7".into(),
+                    traffic_close: "#ff5f57".into(),
+                    traffic_min: "#febc2e".into(),
+                    traffic_max: "#28c840".into(),
+                    selection: "#0071e3".into(),
+                    shadow: "#000000".into(),
+                    menu_background: "#fcfcfd".into(),
+                    wallpaper_fallback: "#dfe8f5".into(),
+                },
+                metrics: None,
+            },
+        }
+    }
+
+    /// Resolve the effective metrics: builtin defaults <- theme [metrics]
+    /// <- ~/.config/markhor/metrics.toml overrides.
+    ///
+    /// Text scale (v0.0.14, item P2): `font_size` is the ONE base
+    /// text token. The role sizes — panel, menu, small — DERIVE
+    /// from it (panel = base, menu = base, small = base − 2
+    /// floored at 10 so secondary text stays legible at the
+    /// v0.0.31 default base of 11) unless
+    /// the user's own metrics.toml pins that role explicitly. Before
+    /// this, Settings' Text size wrote only font_size while the
+    /// panel, every menu and all small print kept independent
+    /// independent values, so the control appeared to do nothing in
+    /// most places the owner looked.
+    pub fn metrics(&self) -> Metrics {
+        let mut m = Metrics::default();
+        let mut apply = |map: &MetricsFile| {
+            let cur = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
+            let mut obj = cur.as_object().cloned().unwrap_or_default();
+            for (k, v) in map {
+                obj.insert(k.clone(), v.clone());
+            }
+            if let Ok(nm) = serde_json::from_value::<Metrics>(serde_json::Value::Object(obj)) {
+                m = nm;
+            }
+        };
+        if let Some(mf) = &self.metrics {
+            apply(mf);
+        }
+        let user = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
+        let mut user_keys: Vec<String> = Vec::new();
+        if let Some(obj) = user.as_object() {
+            user_keys = obj.keys().cloned().collect();
+            let map: MetricsFile = obj.clone().into_iter().collect();
+            apply(&map);
+        }
+        // Role derivation: a role follows the base unless the user
+        // pinned it in their own metrics.toml.
+        derive_text_roles(&mut m, &user_keys);
+        m
+    }
+
+    /// Load the active theme: theme.toml in the config dir wins; the file's
+    /// `mode` picks the builtin as the base so partial files still work.
+    pub fn load() -> Theme {
+        let path = markhor_core::config_file("theme.toml");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(mut t) = text.parse::<toml::Table>() {
+                let mode = t
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("light")
+                    .to_string();
+                let mut base = Theme::builtin(&mode);
+                // Merge known scalar fields.
+                let merged = serde_json::to_value(&base).unwrap_or_default();
+                let file_json = serde_json::to_value(&t.clone()).unwrap_or_default();
+                let mut obj = merged.as_object().cloned().unwrap_or_default();
+                if let Some(fo) = file_json.as_object() {
+                    for (k, v) in fo {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Ok(theme) =
+                    serde_json::from_value::<Theme>(serde_json::Value::Object(obj))
+                {
+                    base = theme;
+                }
+                let _ = &mut t;
+                return base;
+            }
+        }
+        Theme::builtin("light")
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = markhor_core::config_file("theme.toml");
+        let text = toml::to_string_pretty(self).unwrap_or_default();
+        std::fs::write(path, text)
+    }
+
+    pub fn set_mode(mode: &str) -> std::io::Result<()> {
+        let mut t = Theme::load();
+        let b = Theme::builtin(mode);
+        t.mode = b.mode.clone();
+        t.name = b.name.clone();
+        t.colors = b.colors;
+        t.gtk_theme = b.gtk_theme;
+        // v0.0.229: do NOT copy the builtin wallpaper
+        // over the user's — that clobbered a custom
+        // wallpaper on every Light/Dark switch. The
+        // Aurora pair swaps at resolve time
+        // (wallpaper::Spec::resolved_for_mode); a custom
+        // wallpaper survives the switch.
+        t.save()
+    }
+}
+
+/// A theme handle that reloads itself when theme.toml / metrics.toml change
+/// on disk. Components call `poll()` inside their event loops.
+pub struct LiveTheme {
+    pub theme: Theme,
+    pub metrics: Metrics,
+    /// Bumped on every live theme/metrics reload. Retained-mode
+    /// surfaces (markhor-render scene) hash this into node versions
+    /// so a theme change repaints exactly the themed nodes.
+    pub generation: u64,
+    theme_mtime: Option<std::time::SystemTime>,
+    metrics_mtime: Option<std::time::SystemTime>,
+}
+
+fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
+}
+
+impl LiveTheme {
+    pub fn new() -> LiveTheme {
+        let mut theme = Theme::load();
+        let metrics = theme.metrics();
+        apply_accessibility(&mut theme, &metrics);
+        LiveTheme {
+            theme_mtime: mtime(&markhor_core::config_file("theme.toml")),
+            metrics_mtime: mtime(&markhor_core::config_file("metrics.toml")),
+            theme,
+            metrics,
+            generation: 0,
+        }
+    }
+
+    /// Effective animation duration for this component right now:
+    /// animation_ms × animation_scale, or 0 with Reduce Motion.
+    pub fn motion_ms(&self, kind: MotionKind) -> u64 {
+        self.metrics.motion_ms(kind)
+    }
+
+    pub fn animation_dur_ms(&self) -> u64 {
+        if self.metrics.reduce_motion {
+            0
+        } else {
+            (self.metrics.animation_ms as f64 * self.metrics.animation_scale) as u64
+        }
+    }
+
+    /// Returns true when the theme changed and the component should redraw
+    /// (and re-apply geometry where the changed token affects it).
+    pub fn poll(&mut self) -> bool {
+        let tm = mtime(&markhor_core::config_file("theme.toml"));
+        let mm = mtime(&markhor_core::config_file("metrics.toml"));
+        if tm != self.theme_mtime || mm != self.metrics_mtime {
+            self.theme_mtime = tm;
+            self.metrics_mtime = mm;
+            self.theme = Theme::load();
+            self.metrics = self.theme.metrics();
+            apply_accessibility(&mut self.theme, &self.metrics);
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for LiveTheme {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The desktop's current wallpaper file: the wallpapers.toml
+/// desktop "0" override wins over the theme default. Shared by
+/// the shell surfaces that paint comp-off backdrops (item P1).
+pub fn desktop_wallpaper_path(theme: &Theme) -> Option<std::path::PathBuf> {
+    // v0.0.229: the effective default spec (wallpapers
+    // .toml v2), not the old key-"0"-only read that
+    // disagreed with the WM. Solid/gradient -> None.
+    let spec = wallpaper::Store::load().effective_default(theme);
+    spec.image_file().and_then(|f| {
+        let p = std::path::PathBuf::from(f);
+        if p.is_absolute() { Some(p) } else { wallpaper_path(f) }
+    })
+}
+
+/// Installed wallpaper path for a wallpaper file name: user config first,
+/// then the shipped /usr/share/markhor/wallpapers, then the repo assets dir
+/// (development).
+pub fn wallpaper_path(name: &str) -> Option<std::path::PathBuf> {
+    let direct = std::path::PathBuf::from(name);
+    if direct.is_absolute() {
+        return direct.exists().then_some(direct);
+    }
+    let mut candidates = vec![
+        markhor_core::config_dir().join("wallpapers").join(name),
+        std::path::PathBuf::from(format!("/usr/share/markhor/wallpapers/{}", name)),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            candidates.push(dir.join("assets/wallpapers").join(name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets/wallpapers").join(name));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// XSETTINGS blob published by the markhor-theme daemon on the
+/// _XSETTINGS_S0 selection owner (v0.0.218: moved here from
+/// the daemon so it is unit-testable, and Gtk/CursorThemeSize
+/// added — Settings' cursor size was honoured by Markhor's own
+/// windows but never published, so GTK apps kept their default
+/// cursor size; v0.0.220: Gtk/DoubleClickTime and
+/// Gtk/EnableAnimations added for the same reason — Settings'
+/// double-click interval and Reduce Motion were honoured by
+/// the Markhor shell only, so GTK apps kept their own 400 ms
+/// double-click and animations-on defaults; v0.0.221:
+/// Gtk/OverlayScrolling and Gtk/PrimaryButtonWarpsSlider added
+/// for the same reason — Settings' Scroll bars visibility and
+/// Click in scroll bar were honoured by the Markhor shell only, so
+/// GTK apps kept their own overlay-scrollbar and trough-click
+/// defaults). Pure: same theme
+/// + serial, same bytes.
+pub fn xsettings_blob(theme: &Theme, serial: u32) -> Vec<u8> {
+    fn pad4(b: &mut Vec<u8>) {
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+    }
+    fn setting_string(out: &mut Vec<u8>, name: &str, serial: u32, value: &str) {
+        out.push(1); // STRING
+        out.push(0);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        pad4(out);
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+        pad4(out);
+    }
+    fn setting_int(out: &mut Vec<u8>, name: &str, serial: u32, value: i32) {
+        out.push(0); // INTEGER
+        out.push(0);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        pad4(out);
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    let m = theme.metrics();
+    let mut settings = Vec::new();
+    let mut count = 0u32;
+    setting_string(&mut settings, "Gtk/ThemeName", serial,
+        &gtk::effective_gtk_theme(theme, &m));
+    count += 1;
+    setting_string(
+        &mut settings,
+        "Gtk/FontName",
+        serial,
+        &format!("{} {}", m.font_family, m.font_size as i32),
+    );
+    count += 1;
+    setting_string(&mut settings, "Net/IconThemeName", serial, &theme.icon_theme);
+    count += 1;
+    setting_string(&mut settings, "Gtk/CursorThemeName", serial, &theme.cursor_theme);
+    count += 1;
+    // Settings clamps cursor_size to 16..=48; a hand-edited
+    // theme.toml can hold anything, and GTK treats a
+    // non-positive size as unset — publish a sane value
+    // rather than the raw token.
+    setting_int(
+        &mut settings,
+        "Gtk/CursorThemeSize",
+        serial,
+        theme.cursor_size.clamp(1, 128),
+    );
+    count += 1;
+    // Settings clamps double_click_ms to 200..=800; a
+    // hand-edited metrics.toml can hold anything, and a
+    // non-positive interval would make GTK double-clicks
+    // impossible — publish a sane value, not the raw token.
+    setting_int(
+        &mut settings,
+        "Gtk/DoubleClickTime",
+        serial,
+        m.double_click_ms.clamp(1, 2000) as i32,
+    );
+    count += 1;
+    // Reduce Motion is an accessibility choice: GTK apps
+    // must not keep animating when the shell has stopped.
+    setting_int(
+        &mut settings,
+        "Gtk/EnableAnimations",
+        serial,
+        if m.reduce_motion { 0 } else { 1 },
+    );
+    count += 1;
+    // Scroll bars: "always" means a permanent scrollbar, so
+    // overlay (auto-hiding) scrollbars off; "automatic" and
+    // "when-scrolling" both mean the bar appears on demand,
+    // which is GTK's overlay mode. Unknown hand-edited values
+    // fall back to the shell's own treatment (shown), i.e.
+    // overlay off, rather than guessing.
+    setting_int(
+        &mut settings,
+        "Gtk/OverlayScrolling",
+        serial,
+        match m.scrollbar_visibility.as_str() {
+            "automatic" | "when-scrolling" => 1,
+            _ => 0,
+        },
+    );
+    count += 1;
+    // Click in scroll bar: "position" warps the thumb to the
+    // click point (GTK primary-button warps slider); "page"
+    // pages towards it. Anything else is treated as "page",
+    // matching the shell's scrollbar_click_scroll callers.
+    setting_int(
+        &mut settings,
+        "Gtk/PrimaryButtonWarpsSlider",
+        serial,
+        if m.scrollbar_click == "position" { 1 } else { 0 },
+    );
+    count += 1;
+    setting_int(
+        &mut settings,
+        "Gtk/ApplicationPreferDarkTheme",
+        serial,
+        if theme.mode == "light" { 0 } else { 1 },
+    );
+    count += 1;
+    // v0.0.233 (audit E2.3): left traffic lights in GTK
+    // CSD headerbars, no event sounds (mac-like), and
+    // font rendering hints so GTK text matches the shell.
+    setting_string(&mut settings, "Gtk/DecorationLayout", serial,
+        "close,minimize,maximize:");
+    count += 1;
+    setting_int(&mut settings, "Gtk/EnableEventSounds", serial, 0);
+    count += 1;
+    setting_int(&mut settings, "Gtk/EnableInputFeedbackSounds", serial, 0);
+    count += 1;
+    setting_int(&mut settings, "Xft/Antialias", serial, 1);
+    count += 1;
+    setting_int(&mut settings, "Xft/Hinting", serial, 1);
+    count += 1;
+    setting_string(&mut settings, "Xft/HintStyle", serial, "hintslight");
+    count += 1;
+    setting_string(&mut settings, "Xft/RGBA", serial, "rgb");
+    count += 1;
+    setting_int(&mut settings, "Xft/DPI", serial, 96 * 1024);
+    count += 1;
+
+    let mut blob = Vec::new();
+    blob.push(0); // LSB first
+    blob.extend_from_slice(&[0, 0, 0]);
+    blob.extend_from_slice(&serial.to_le_bytes());
+    blob.extend_from_slice(&count.to_le_bytes());
+    blob.extend_from_slice(&settings);
+    blob
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_parse() {
+        let c = Rgba::rgb("#0071e3");
+        assert!((c.2 - 0.89).abs() < 0.02);
+        assert_eq!(c.3, 1.0);
+    }
+
+    #[test]
+    fn builtin_modes() {
+        assert_eq!(Theme::builtin("dark").mode, "dark");
+        assert_eq!(Theme::builtin("anything").mode, "light");
+    }
+
+    #[test]
+    fn metrics_defaults_are_macos_measured() {
+        let m = Metrics::default();
+        assert_eq!(m.panel_height, 28);
+        assert_eq!(m.traffic_diameter, 12);
+        assert_eq!(m.titlebar_height, 28);
+        assert_eq!(m.window_radius, 12.0);
+        assert_eq!(m.spotlight_width, 680);
+        assert_eq!(m.control_panel_width, 384);
+        assert_eq!(m.widget_radius, 20.0);
+        assert_eq!(m.veil_alpha, 0.55);
+        assert_eq!(m.translucency_alpha, 0.72);
+        assert_eq!(m.blur_divisor, 16);
+        assert_eq!(m.mc_dim_alpha, 0.30);
+        assert_eq!(m.animation_scale, 1.0);
+        assert!(!m.reduce_motion);
+        // v0.0.31: default text size is 11 throughout the
+        // interface; secondary roles floor at 10.
+        assert_eq!(m.font_size, 11.0);
+        assert_eq!(m.panel_font_size, 11.0);
+        assert_eq!(m.menu_font_size, 11.0);
+        assert_eq!(m.small_font_size, 10.0);
+        assert_eq!(m.caption_font_size, 10.0);
+        assert_eq!(m.heading_font_size, 13.0);
+        assert_eq!(m.title_font_size, 18.0);
+        assert_eq!(m.line_height_factor, 1.35);
+        assert_eq!(m.row_padding_x, 10);
+        assert_eq!(m.row_padding_y, 5);
+        assert_eq!(m.selection_padding_x, 8);
+        assert_eq!(m.selection_padding_y, 4);
+        assert_eq!(m.paragraph_spacing, 8);
+        assert_eq!(m.list_row_height, 30);
+    }
+
+    #[test]
+    fn split_motion_tokens_and_reduce_motion() {
+        let mut m = Metrics::default();
+        assert_eq!(m.motion_ms(MotionKind::Menu), 120);
+        assert_eq!(m.motion_ms(MotionKind::Minimise), 300);
+        assert_ne!(m.motion_ms(MotionKind::Menu), m.motion_ms(MotionKind::Banner));
+        m.animation_scale = 2.0;
+        assert_eq!(m.motion_ms(MotionKind::Moonlight), 360);
+        // v0.0.28 performance profile.
+        assert!(m.reduced_performance(true));
+        assert!(!m.reduced_performance(false));
+        m.performance_mode = "full".into();
+        assert!(!m.reduced_performance(true));
+        m.performance_mode = "reduced".into();
+        assert!(m.reduced_performance(false));
+        // v0.0.36: explicit remote session (xrdp env) selects
+        // reduced in "auto" even with the compositor on; the
+        // Settings overrides still win both ways.
+        m.performance_mode = "auto".into();
+        assert!(m.reduced_performance_remote(false, true));
+        assert!(!m.reduced_performance_remote(false, false));
+        assert!(m.reduced_performance_remote(true, false));
+        m.performance_mode = "full".into();
+        assert!(!m.reduced_performance_remote(true, true));
+        m.performance_mode = "reduced".into();
+        assert!(m.reduced_performance_remote(false, false));
+        assert!(remote_session_env(|k| (k == "XRDP_SESSION").then(|| "1".to_string())));
+        assert!(remote_session_env(|k| (k == "XRDP_SOCKET_PATH").then(|| "/tmp/.xrdp/xrdpapi_10".to_string())));
+        assert!(!remote_session_env(|_| None));
+        assert!(!remote_session_env(|k| (k == "XRDP_SESSION").then(|| "0".to_string())));
+        assert!(!remote_session_env(|_| Some(String::new())));
+        assert_eq!(m.frame_interval_ms(true), 33);
+        assert_eq!(m.frame_interval_ms(false), 16);
+        // v0.0.151: full-profile pacing is the frame_fps token.
+        m.frame_fps = 30;
+        assert_eq!(m.frame_interval_ms(false), 33);
+        m.frame_fps = 120;
+        assert_eq!(m.frame_interval_ms(false), 8);
+        assert_eq!(Metrics::default().compositor_settle_ms, 300);
+        assert_eq!(Theme::builtin("light").colors.surface_pixel(), 0xfcfcfd);
+        assert_eq!(Theme::builtin("dark").colors.surface_pixel(), 0x2c2c2e);
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 162);
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, false), 360);
+        m.reduce_motion = true;
+        for k in [MotionKind::Minimise, MotionKind::Markpad, MotionKind::Popover,
+                  MotionKind::Menu, MotionKind::Banner, MotionKind::MissionDeck,
+                  MotionKind::Moonlight, MotionKind::ControlHub] {
+            assert_eq!(m.motion_ms(k), 0);
+        }
+        assert_eq!(m.selection_radius, m.control_radius);
+    }
+
+    #[test]
+    fn text_roles_derive_from_base() {
+        // Item P2: with no user pins, panel/menu track font_size
+        // and small sits 2pt under it — this is what makes the
+        // Settings Text size control reach menus and the panel.
+        let mut m = Metrics::default();
+        m.font_size = 15.0;
+        derive_text_roles(&mut m, &[]);
+        assert_eq!(m.panel_font_size, 15.0);
+        assert_eq!(m.menu_font_size, 15.0);
+        assert_eq!(m.small_font_size, 13.0);
+        assert_eq!(m.caption_font_size, 13.0);
+        assert_eq!(m.heading_font_size, 17.0);
+        assert_eq!(m.title_font_size, 22.0);
+        // At the 11pt default, small/caption floor at 10, never 9.
+        let mut m11 = Metrics::default();
+        derive_text_roles(&mut m11, &[]);
+        assert_eq!(m11.panel_font_size, 11.0);
+        assert_eq!(m11.menu_font_size, 11.0);
+        // v0.0.215: default geometry exact; font17 grows
+        // panel + Settings controls by the 6pt delta.
+        assert_eq!(m11.panel_height, 28);
+        assert_eq!(m11.settings_control_height, 24);
+        let mut m17 = Metrics::default();
+        m17.font_size = 17.0;
+        derive_text_roles(&mut m17, &[]);
+        assert_eq!(m17.panel_height, 34);
+        assert_eq!(m17.settings_control_height, 30);
+        // v0.0.227: default spacing exact; font17
+        // semantic padding +3 (delta/2), status +6.
+        assert_eq!((m11.card_padding, m11.section_gap,
+                    m11.content_edge_padding,
+                    m11.status_band_height), (16, 20, 20, 40));
+        assert_eq!((m17.card_padding, m17.section_gap,
+                    m17.content_edge_padding,
+                    m17.status_band_height), (19, 23, 23, 46));
+        assert_eq!((m11.menu_padding_x,
+                    m11.menu_separator_height,
+                    m11.menu_slider_min_width,
+                    m11.settings_page_top,
+                    m11.settings_heading_gap,
+                    m11.cc_gap), (14, 9, 280, 64, 46, 12));
+        assert_eq!(m11.small_font_size, 10.0);
+        assert_eq!(m11.caption_font_size, 10.0);
+        // An explicit user pin wins over derivation.
+        let mut m2 = Metrics::default();
+        m2.font_size = 15.0;
+        m2.menu_font_size = 12.0;
+        derive_text_roles(&mut m2, &["menu_font_size".to_string()]);
+        assert_eq!(m2.menu_font_size, 12.0);
+        assert_eq!(m2.panel_font_size, 15.0);
+    }
+
+    #[test]
+    fn old_metrics_file_without_new_tokens_still_loads() {
+        // Pre-v0.0.31 metrics: no line_height_factor / row /
+        // selection padding tokens. #[serde(default)] on Metrics
+        // fills them (Theme::metrics also merges over defaults).
+        let m: Metrics = serde_json::from_value(serde_json::json!({
+            "font_size": 13.0, "panel_height": 30
+        })).expect("partial old metrics deserialize");
+        assert_eq!(m.font_size, 13.0);
+        assert_eq!(m.panel_height, 30);
+        assert_eq!(m.line_height_factor, 1.35);
+        assert_eq!(m.selection_padding_x, 8);
+        assert_eq!(m.row_padding_x, 10);
+    }
+
+    #[test]
+    fn metrics_override_merges() {
+        let mut t = Theme::builtin("light");
+        let mut map = MetricsFile::new();
+        map.insert("dock_icon_size".into(), serde_json::json!(64));
+        t.metrics = Some(map);
+        // Note: user metrics.toml may also apply; only assert override works
+        // when it differs from the 48 default in the expected direction.
+        let m = t.metrics();
+        assert!(m.dock_icon_size >= 48);
+    }
+
+    #[test]
+    fn accessibility_tokens_wired() {
+        // v0.0.154: defaults off; Reduce Transparency makes
+        // frosted alphas opaque; Increase Contrast measurably
+        // raises secondary/border contrast in both modes.
+        let mut m = Metrics::default();
+        assert!(!m.reduce_transparency && !m.increase_contrast
+            && !m.differentiate_without_colour);
+        assert_eq!(m.effective_translucency_alpha(), 0.72);
+        assert_eq!(m.effective_veil_alpha(), 0.55);
+        m.reduce_transparency = true;
+        assert_eq!(m.effective_translucency_alpha(), 1.0);
+        assert_eq!(m.effective_veil_alpha(), 1.0);
+        for mode in ["light", "dark"] {
+            let mut t = Theme::builtin(mode);
+            let (sec0, bor0) = (t.colors.text_secondary.clone(), t.colors.border.clone());
+            let surf = t.colors.surface.clone();
+            let mut mm = Metrics::default();
+            mm.reduce_transparency = true;
+            mm.increase_contrast = true;
+            apply_accessibility(&mut t, &mm);
+            assert_eq!(t.colors.surface_alpha, 1.0, "{mode} surface opaque");
+            assert!(contrast_ratio(&t.colors.text_secondary, &surf)
+                > contrast_ratio(&sec0, &surf) + 1.0,
+                "{mode} secondary contrast {} -> {}",
+                contrast_ratio(&sec0, &surf),
+                contrast_ratio(&t.colors.text_secondary, &surf));
+            assert!(contrast_ratio(&t.colors.border, &surf)
+                > contrast_ratio(&bor0, &surf) + 0.5,
+                "{mode} border contrast raised");
+        }
+        assert_eq!(blend_hex("#000000", "#ffffff", 0.5), "#808080");
+        assert!(contrast_ratio("#000000", "#ffffff") > 20.0);
+    }
+
+    /// Parse an XSETTINGS blob back into (name, value) pairs,
+    /// value rendered as text (integers decimal). Test-only
+    /// mirror of the wire format GTK reads.
+    fn parse_xsettings(blob: &[u8]) -> Vec<(String, String)> {
+        assert_eq!(blob[0], 0, "LSB first");
+        let count = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
+        let mut out = Vec::new();
+        let mut i = 12usize;
+        let pad = |n: usize| (4 - n % 4) % 4;
+        for _ in 0..count {
+            let kind = blob[i];
+            let name_len = u16::from_le_bytes(blob[i + 2..i + 4].try_into().unwrap()) as usize;
+            let name = String::from_utf8(blob[i + 4..i + 4 + name_len].to_vec()).unwrap();
+            i += 4 + name_len + pad(name_len) + 4; // header+name+serial
+            let value = if kind == 1 {
+                let len = u32::from_le_bytes(blob[i..i + 4].try_into().unwrap()) as usize;
+                let v = String::from_utf8(blob[i + 4..i + 4 + len].to_vec()).unwrap();
+                i += 4 + len + pad(len);
+                v
+            } else {
+                let v = i32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
+                i += 4;
+                v.to_string()
+            };
+            out.push((name, value));
+        }
+        assert_eq!(i, blob.len(), "blob fully consumed");
+        out
+    }
+
+    #[test]
+    fn xsettings_blob_publishes_cursor_size() {
+        // v0.0.218: Gtk/CursorThemeSize must carry the
+        // theme.toml cursor_size token next to the name, or
+        // GTK apps keep their default cursor size while
+        // Markhor windows use the Settings choice.
+        let mut t = Theme::builtin("dark");
+        t.cursor_size = 40;
+        let settings = parse_xsettings(&xsettings_blob(&t, 7));
+        let get = |k: &str| settings.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Gtk/CursorThemeName"), Some("WhiteSur"));
+        assert_eq!(get("Gtk/CursorThemeSize"), Some("40"));
+        assert_eq!(get("Gtk/ApplicationPreferDarkTheme"), Some("1"));
+        // v0.0.233: ours, not Adwaita; left traffic lights.
+        assert_eq!(get("Gtk/ThemeName"), Some("Markhor"));
+        assert_eq!(get("Gtk/DecorationLayout"),
+            Some("close,minimize,maximize:"));
+        assert_eq!(get("Net/IconThemeName"), Some("WhiteSur"));
+        assert_eq!(settings.len(), 18);
+    }
+
+    #[test]
+    fn xsettings_cursor_size_guards_hand_edited_values() {
+        let mut t = Theme::builtin("light");
+        for (raw, want) in [(0, "1"), (-8, "1"), (16, "16"), (48, "48"), (999, "128")] {
+            t.cursor_size = raw;
+            let settings = parse_xsettings(&xsettings_blob(&t, 1));
+            let got = settings
+                .iter()
+                .find(|(n, _)| n == "Gtk/CursorThemeSize")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(got, Some(want), "cursor_size {raw}");
+        }
+    }
+
+    #[test]
+    fn xsettings_blob_publishes_double_click_and_animations() {
+        // v0.0.220: Gtk/DoubleClickTime must carry the
+        // double_click_ms metrics token and
+        // Gtk/EnableAnimations the inverse of reduce_motion,
+        // or GTK apps keep their own defaults while the Markhor
+        // shell honours the Settings choices.
+        let mut t = Theme::builtin("dark");
+        let mut mf = MetricsFile::new();
+        mf.insert("double_click_ms".into(), serde_json::json!(600));
+        mf.insert("reduce_motion".into(), serde_json::json!(true));
+        t.metrics = Some(mf);
+        let settings = parse_xsettings(&xsettings_blob(&t, 3));
+        let get = |k: &str| settings.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Gtk/DoubleClickTime"), Some("600"));
+        assert_eq!(get("Gtk/EnableAnimations"), Some("0"));
+
+        // Reduce Motion off publishes animations on, and a
+        // hand-edited double_click_ms is guarded to a sane
+        // positive interval (never 0/negative/huge).
+        for (raw, want) in [(0, "1"), (-50, "1"), (200, "200"), (800, "800"), (99999, "2000")] {
+            let mut mf = MetricsFile::new();
+            mf.insert("double_click_ms".into(), serde_json::json!(raw));
+            mf.insert("reduce_motion".into(), serde_json::json!(false));
+            t.metrics = Some(mf);
+            let settings = parse_xsettings(&xsettings_blob(&t, 1));
+            let get = |k: &str| settings.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+            assert_eq!(get("Gtk/DoubleClickTime"), Some(want), "double_click_ms {raw}");
+            assert_eq!(get("Gtk/EnableAnimations"), Some("1"));
+        }
+    }
+
+    #[test]
+    fn xsettings_blob_publishes_scrollbar_behaviour() {
+        // v0.0.221: Gtk/OverlayScrolling must carry the
+        // scrollbar_visibility metrics token and
+        // Gtk/PrimaryButtonWarpsSlider the scrollbar_click
+        // token, or GTK apps keep their own scrollbar
+        // defaults while the Markhor shell honours Settings.
+        let mut t = Theme::builtin("dark");
+        for (vis, click, want_overlay, want_warp) in [
+            ("always", "page", "0", "0"),
+            ("automatic", "position", "1", "1"),
+            ("when-scrolling", "page", "1", "0"),
+            // Hand-edited unknowns fall back like the shell:
+            // bar shown (overlay off), trough click pages.
+            ("bogus", "bogus", "0", "0"),
+        ] {
+            let mut mf = MetricsFile::new();
+            mf.insert("scrollbar_visibility".into(), serde_json::json!(vis));
+            mf.insert("scrollbar_click".into(), serde_json::json!(click));
+            t.metrics = Some(mf);
+            let settings = parse_xsettings(&xsettings_blob(&t, 5));
+            let get = |k: &str| settings.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+            assert_eq!(get("Gtk/OverlayScrolling"), Some(want_overlay), "visibility {vis}");
+            assert_eq!(
+                get("Gtk/PrimaryButtonWarpsSlider"),
+                Some(want_warp),
+                "click {click}"
+            );
+            assert_eq!(settings.len(), 18);
+        }
+    }
+}

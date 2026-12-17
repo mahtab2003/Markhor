@@ -1,0 +1,8 @@
+#!/bin/sh
+# markhor-sim-brightness [0-100] — get/set the simulated backlight level.
+D=/sys/class/backlight/sim_backlight
+if [ -n "$1" ]; then
+  printf "%s" "$1" > "$D/brightness" && printf "%s" "$1" > "$D/actual_brightness"
+fi
+cur=$(cat "$D/brightness"); max=$(cat "$D/max_brightness")
+echo "sim_backlight: $cur/$max"

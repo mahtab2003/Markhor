@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! v0.0.19 shared interaction layer: entrance-motion helper,
+//! HoverTracker (hover/pressed state, activation on RELEASE,
+//! cursor selection), Tab focus traversal, caret blink.
+//!
+//! Every duration/geometry value comes from markhor-theme metrics
+//! tokens; Reduce Motion collapses every duration to 0, which
+//! makes Entrance report progress 1.0 immediately (instant).
+
+use crate::{Conn, Hits};
+use markhor_theme::{Metrics, MotionKind};
+use std::time::Instant;
+
+/// What a hit region is, for cursor + focus purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitKind {
+    Button,
+    TextField,
+    /// Vertical divider (ew-resize), horizontal (ns-resize).
+    DividerV,
+    DividerH,
+    Drag,
+    Busy,
+    Plain,
+}
+
+impl HitKind {
+    pub fn cursor_name(&self) -> &'static str {
+        match self {
+            HitKind::TextField => "text", // I-beam
+            HitKind::DividerV => "ew-resize",
+            HitKind::DividerH => "ns-resize",
+            HitKind::Drag => "move",
+            HitKind::Busy => "wait",
+            _ => "left_ptr",
+        }
+    }
+    /// v0.0.20: cursor logical name from theme tokens
+    /// (cursor_* metrics), so cursor choice is config, not code.
+    pub fn cursor_token<'a>(&self, m: &'a Metrics) -> &'a str {
+        match self {
+            HitKind::TextField => &m.cursor_text,
+            HitKind::DividerV => &m.cursor_divider_v,
+            HitKind::DividerH => &m.cursor_divider_h,
+            HitKind::Drag => &m.cursor_drag,
+            HitKind::Busy => &m.cursor_busy,
+            _ => &m.cursor_default,
+        }
+    }
+    pub fn focusable(&self) -> bool {
+        matches!(self, HitKind::Button | HitKind::TextField)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ControlState {
+    pub hovered: bool,
+    pub pressed: bool,
+    pub disabled: bool,
+    pub focused: bool,
+}
+
+/// Entrance animation for a popover/overlay surface. Construct
+/// with the surface's MotionKind; poll `progress()` each frame
+/// and redraw while `!done()`. Duration 0 (Reduce Motion) is
+/// done at construction — the surface appears instantly.
+#[derive(Clone)]
+pub struct Entrance {
+    start: Instant,
+    dur_ms: u64,
+}
+
+impl Entrance {
+    pub fn new(m: &Metrics, kind: MotionKind) -> Entrance {
+        Entrance { start: Instant::now(), dur_ms: m.motion_ms(kind) }
+    }
+    /// v0.0.28: entrance honouring the performance profile —
+    /// shortened by remote_motion_scale when reduced.
+    pub fn new_perf(m: &Metrics, kind: MotionKind, reduced: bool) -> Entrance {
+        // Full-screen surfaces (Markpad, Mission Deck) are
+        // instant in the reduced profile: every entrance frame
+        // is a 1920x1080 repaint for the RDP pipe. Popovers keep
+        // the shortened fade.
+        let dur_ms = if reduced && matches!(kind, MotionKind::Markpad | MotionKind::MissionDeck) {
+            0
+        } else {
+            m.motion_ms_perf(kind, reduced)
+        };
+        Entrance { start: Instant::now(), dur_ms }
+    }
+    pub fn with_duration(dur_ms: u64) -> Entrance {
+        Entrance { start: Instant::now(), dur_ms }
+    }
+    pub fn duration_ms(&self) -> u64 {
+        self.dur_ms
+    }
+    /// Raw 0..1 progress.
+    pub fn raw(&self) -> f64 {
+        if self.dur_ms == 0 {
+            return 1.0;
+        }
+        (self.start.elapsed().as_millis() as f64 / self.dur_ms as f64).min(1.0)
+    }
+    /// Ease-out cubic progress — fast start, gentle settle,
+    /// the macOS popover curve shape.
+    pub fn progress(&self) -> f64 {
+        let t = self.raw();
+        1.0 - (1.0 - t).powi(3)
+    }
+    pub fn done(&self) -> bool {
+        self.raw() >= 1.0
+    }
+    /// Alpha multiplier for a fade-in entrance.
+    pub fn alpha(&self) -> f64 {
+        self.progress()
+    }
+    /// Remaining slide offset (px) for a slide+fade entrance:
+    /// starts `popover_entrance_offset` px away, settles to 0.
+    pub fn offset(&self, m: &Metrics) -> f64 {
+        (1.0 - self.progress()) * m.popover_entrance_offset as f64
+    }
+    /// Current scale for a scale+fade entrance.
+    pub fn scale(&self, m: &Metrics) -> f64 {
+        m.popover_entrance_scale + (1.0 - m.popover_entrance_scale) * self.progress()
+    }
+}
+
+/// Pointer state for one window's hit regions. Feed it motion /
+/// press / release with the window's current Hits; it reports
+/// hover/pressed state per action, activates ONLY on release
+/// over the same enabled region that was pressed (macOS rule),
+/// and names the cursor the pointer should wear.
+#[derive(Default)]
+pub struct HoverTracker {
+    pub pointer: Option<(i32, i32)>,
+    pressed: Option<String>,
+    /// Action currently keyboard-focused (Tab traversal).
+    pub focused: Option<String>,
+    /// v0.0.20: busy/loading override — while true the cursor
+    /// is the busy token everywhere in the window.
+    pub busy: bool,
+    cursors: Option<markhor_x11::CursorTheme>,
+    applied_cursor: String,
+}
+
+impl HoverTracker {
+    pub fn new() -> HoverTracker {
+        HoverTracker::default()
+    }
+
+    /// Pointer moved. Returns true when hover state changed
+    /// (caller should redraw).
+    pub fn on_motion(&mut self, hits: &Hits, x: i32, y: i32) -> bool {
+        let before = self.hovered(hits);
+        self.pointer = Some((x, y));
+        before != self.hovered(hits) || self.pressed.is_some()
+    }
+    pub fn on_leave(&mut self) -> bool {
+        let had = self.pointer.take().is_some();
+        had
+    }
+    pub fn hovered(&self, hits: &Hits) -> Option<String> {
+        self.pointer.and_then(|(x, y)| hits.at(x, y))
+    }
+    /// Press: record only — NO activation (macOS activates on
+    /// release). Returns true if a region took the press.
+    pub fn on_press(&mut self, hits: &Hits, x: i32, y: i32) -> bool {
+        self.pointer = Some((x, y));
+        self.pressed = hits.at(x, y).filter(|a| !hits.is_disabled(a));
+        self.pressed.is_some()
+    }
+    /// Release: activate iff released over the same enabled
+    /// region that was pressed. Dragging off cancels.
+    pub fn on_release(&mut self, hits: &Hits, x: i32, y: i32) -> Option<String> {
+        self.pointer = Some((x, y));
+        let pressed = self.pressed.take()?;
+        match hits.at(x, y) {
+            Some(a) if a == pressed && !hits.is_disabled(&a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn is_pressed(&self, action: &str) -> bool {
+        self.pressed.as_deref() == Some(action)
+    }
+    pub fn state(&self, hits: &Hits, action: &str) -> ControlState {
+        ControlState {
+            hovered: self.hovered(hits).as_deref() == Some(action),
+            pressed: self.is_pressed(action)
+                && self.hovered(hits).as_deref() == Some(action),
+            disabled: hits.is_disabled(action),
+            focused: self.focused.as_deref() == Some(action),
+        }
+    }
+    /// Cursor logical name for the pointer's current region
+    /// (I-beam over text fields, resize over dividers, ...).
+    pub fn cursor_name(&self, hits: &Hits) -> &'static str {
+        if self.busy {
+            return "wait";
+        }
+        match self.pointer {
+            Some((x, y)) => hits.kind_at(x, y).cursor_name(),
+            None => "left_ptr",
+        }
+    }
+    /// Apply the cursor for the current region to `win` (records
+    /// `_MARKHOR_CURSOR`, which proofs assert). No-op when unchanged.
+    /// Name comes from the cursor_* theme tokens (live metrics).
+    pub fn apply_cursor(&mut self, conn: &Conn, win: u32, hits: &Hits, theme: &markhor_theme::Theme) {
+        let m = theme.metrics();
+        let name = if self.busy {
+            m.cursor_busy.clone()
+        } else {
+            match self.pointer {
+                Some((x, y)) => hits.kind_at(x, y).cursor_token(&m).to_string(),
+                None => m.cursor_default.clone(),
+            }
+        };
+        apply_cursor_name(conn, win, &name, theme, &mut self.cursors, &mut self.applied_cursor);
+    }
+    /// v0.0.20 Tab traversal + activation as one key step.
+    /// detail 23 = Tab (Shift = backwards); Enter/Space activate
+    /// the focused non-field control. Returns None when the key
+    /// is not a focus key (caller keeps its existing handling,
+    /// incl. Escape and text editing in a focused field).
+    pub fn focus_key(&mut self, hits: &Hits, detail: u8, state: u16) -> Option<FocusKey> {
+        if detail == 23 && state & (4 | 64) == 0 {
+            let action = self.tab(hits, state & 1 != 0)?;
+            let kind = hits.kind_of(&action);
+            return Some(FocusKey::Moved(action, kind));
+        }
+        if (detail == 36 || detail == 65) && state & (4 | 64) == 0 {
+            if let Some(action) = self.focused.clone() {
+                if hits.kind_of(&action) != HitKind::TextField && !hits.is_disabled(&action) {
+                    return Some(FocusKey::Activate(action));
+                }
+            }
+        }
+        None
+    }
+    /// Tab traversal over the focusable, enabled regions in hit
+    /// order. Returns the newly focused action.
+    pub fn tab(&mut self, hits: &Hits, backwards: bool) -> Option<String> {
+        let order = hits.focus_order();
+        if order.is_empty() {
+            self.focused = None;
+            return None;
+        }
+        let cur = self
+            .focused
+            .as_ref()
+            .and_then(|f| order.iter().position(|a| a == f));
+        let next = match cur {
+            None => {
+                if backwards { order.len() - 1 } else { 0 }
+            }
+            Some(i) => {
+                if backwards {
+                    (i + order.len() - 1) % order.len()
+                } else {
+                    (i + 1) % order.len()
+                }
+            }
+        };
+        self.focused = Some(order[next].clone());
+        self.focused.clone()
+    }
+}
+
+/// Outcome of HoverTracker::focus_key (v0.0.20).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FocusKey {
+    /// Tab moved focus; caller focuses the field (kind TextField,
+    /// via its act("field:…")) or blurs text editing, then redraws.
+    Moved(String, HitKind),
+    /// Enter/Space on the focused control; caller dispatches it.
+    Activate(String),
+}
+
+/// Apply a named cursor to `win`, caching the theme and the last
+/// applied name (records `_MARKHOR_CURSOR` via CursorTheme::apply).
+/// Shared by HoverTracker and the own-Hit apps (Settings/Files).
+pub fn apply_cursor_name(
+    conn: &Conn,
+    win: u32,
+    name: &str,
+    theme: &markhor_theme::Theme,
+    cache: &mut Option<markhor_x11::CursorTheme>,
+    applied: &mut String,
+) {
+    if std::env::var_os("MARKHOR_CURSOR_DEBUG").is_some() {
+        eprintln!("CURSOR_APPLY win={win} name={name} applied={applied}");
+    }
+    if name == applied {
+        return;
+    }
+    *applied = name.to_string();
+    let cursors = cache.get_or_insert_with(|| markhor_x11::CursorTheme::load(&theme.cursor_theme));
+    if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
+        cursors.apply(conn, win, name, theme.cursor_size.max(1) as u32, &atoms);
+    }
+}
+
+/// Caret visibility for a focused text field: blinks with the
+/// caret_blink_ms half-period token; 0 = steady. `now_ms` is a
+/// monotonic millisecond clock (proofs pass synthetic values).
+pub fn caret_visible(m: &Metrics, now_ms: u64) -> bool {
+    if m.caret_blink_ms == 0 {
+        return true;
+    }
+    (now_ms / m.caret_blink_ms) % 2 == 0
+}
+
+pub fn monotonic_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hits() -> Hits {
+        let mut h = Hits::default();
+        h.push(0, 0, 80, 26, "ok");
+        h.push_kind(100, 0, 160, 28, "name", HitKind::TextField);
+        h.push_disabled(0, 40, 80, 26, "greyed");
+        h
+    }
+
+    #[test]
+    fn activation_on_release_not_press() {
+        let h = hits();
+        let mut tr = HoverTracker::new();
+        assert!(tr.on_press(&h, 10, 10));
+        assert!(tr.is_pressed("ok"));
+        // Drag off and release: cancelled, no activation.
+        assert_eq!(tr.on_release(&h, 400, 400), None);
+        // Press + release on the same region: activates.
+        assert!(tr.on_press(&h, 10, 10));
+        assert_eq!(tr.on_release(&h, 20, 10).as_deref(), Some("ok"));
+        // Disabled region never presses or activates.
+        assert!(!tr.on_press(&h, 10, 50));
+        assert_eq!(tr.on_release(&h, 10, 50), None);
+        assert!(tr.state(&h, "greyed").disabled);
+    }
+
+    #[test]
+    fn hover_and_cursor_kinds() {
+        let h = hits();
+        let mut tr = HoverTracker::new();
+        tr.on_motion(&h, 10, 10);
+        assert!(tr.state(&h, "ok").hovered);
+        assert_eq!(tr.cursor_name(&h), "left_ptr");
+        tr.on_motion(&h, 120, 10);
+        assert_eq!(tr.cursor_name(&h), "text"); // I-beam
+        assert!(!tr.state(&h, "ok").hovered);
+    }
+
+    #[test]
+    fn tab_traversal_skips_disabled() {
+        let h = hits();
+        let mut tr = HoverTracker::new();
+        assert_eq!(tr.tab(&h, false).as_deref(), Some("ok"));
+        assert_eq!(tr.tab(&h, false).as_deref(), Some("name"));
+        assert_eq!(tr.tab(&h, false).as_deref(), Some("ok")); // wraps, skips greyed
+        assert_eq!(tr.tab(&h, true).as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn focus_key_tab_and_activate() {
+        let h = hits();
+        let mut tr = HoverTracker::new();
+        // Enter with nothing focused is not a focus key.
+        assert_eq!(tr.focus_key(&h, 36, 0), None);
+        assert_eq!(
+            tr.focus_key(&h, 23, 0),
+            Some(FocusKey::Moved("ok".into(), HitKind::Button))
+        );
+        assert_eq!(tr.focus_key(&h, 36, 0), Some(FocusKey::Activate("ok".into())));
+        assert_eq!(tr.focus_key(&h, 65, 0), Some(FocusKey::Activate("ok".into())));
+        // Tab to the field: Enter/Space belong to text editing.
+        assert_eq!(
+            tr.focus_key(&h, 23, 0),
+            Some(FocusKey::Moved("name".into(), HitKind::TextField))
+        );
+        assert_eq!(tr.focus_key(&h, 36, 0), None);
+        assert_eq!(tr.focus_key(&h, 65, 0), None);
+        // Shift+Tab goes backwards; Ctrl+Tab is not traversal.
+        assert_eq!(
+            tr.focus_key(&h, 23, 1),
+            Some(FocusKey::Moved("ok".into(), HitKind::Button))
+        );
+        assert_eq!(tr.focus_key(&h, 23, 4), None);
+        // Busy override wins the cursor everywhere.
+        tr.busy = true;
+        tr.on_motion(&h, 120, 10);
+        assert_eq!(tr.cursor_name(&h), "wait");
+        let m = Metrics::default();
+        assert_eq!(HitKind::DividerV.cursor_token(&m), "ew-resize");
+        assert_eq!(HitKind::Drag.cursor_token(&m), "move");
+        assert_eq!(HitKind::Busy.cursor_token(&m), "wait");
+    }
+
+    #[test]
+    fn entrance_reduce_motion_is_instant() {
+        let mut m = Metrics::default();
+        let e = Entrance::new(&m, MotionKind::Menu);
+        assert_eq!(e.duration_ms(), 120);
+        assert!(!e.done() || e.progress() >= 0.0);
+        m.reduce_motion = true;
+        let e = Entrance::new(&m, MotionKind::Moonlight);
+        assert_eq!(e.duration_ms(), 0);
+        assert!(e.done());
+        assert_eq!(e.progress(), 1.0);
+        assert_eq!(e.offset(&m), 0.0);
+    }
+
+    #[test]
+    fn caret_blink_token() {
+        let m = Metrics::default();
+        assert!(caret_visible(&m, 0));
+        assert!(!caret_visible(&m, m.caret_blink_ms));
+        assert!(caret_visible(&m, m.caret_blink_ms * 2));
+        let mut steady = Metrics::default();
+        steady.caret_blink_ms = 0;
+        assert!(caret_visible(&steady, 999_999));
+    }
+}

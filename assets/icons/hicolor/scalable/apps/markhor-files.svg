@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Markhor Files icon: original artwork drawn for Markhor
+       (GPL-3.0-or-later, same licence as the project). A two-tone
+       blue rounded square split down the middle with a simple
+       smiling face. Not derived from any vendor asset. -->
+  <defs>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7fd4f7"/>
+      <stop offset="1" stop-color="#3fa9e0"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f9be8"/>
+      <stop offset="1" stop-color="#1668c4"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="6" y="6" width="500" height="500" rx="112"/>
+    </clipPath>
+  </defs>
+  <!-- 2026-12-11 style round: artwork unchanged, inset to the shared
+       420px-on-512 squircle template so its optical size matches the
+       other first-party tiles and the WhiteSur neighbours. -->
+  <ellipse cx="256" cy="468" rx="168" ry="20" fill="#000000" fill-opacity="0.28" filter="url(#soft)"/>
+  <g transform="translate(46 46) scale(0.8203125)">
+  <g clip-path="url(#tile)">
+    <rect x="6" y="6" width="250" height="500" fill="url(#left)"/>
+    <rect x="256" y="6" width="250" height="500" fill="url(#right)"/>
+    <!-- soft top sheen -->
+    <ellipse cx="256" cy="40" rx="300" ry="120" fill="#ffffff" fill-opacity="0.10"/>
+  </g>
+  <!-- eyes -->
+  <rect x="158" y="168" width="34" height="92" rx="17" fill="#0b2a4a"/>
+  <rect x="320" y="168" width="34" height="92" rx="17" fill="#0b2a4a"/>
+  <!-- nose: short vertical stroke just right of the split -->
+  <path d="M282 252 v64" stroke="#0b2a4a" stroke-width="22" stroke-linecap="round" fill="none"/>
+  <!-- smile -->
+  <path d="M150 348 Q256 438 362 348" stroke="#0b2a4a" stroke-width="26" stroke-linecap="round" fill="none"/>
+  </g>
+</svg>

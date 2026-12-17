@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Markhor Authentication Agent
+Comment=macOS-style polkit authentication sheet for Markhor
+Exec=markhor-polkit-agent
+Icon=dialog-password
+OnlyShowIn=Markhor;
+NoDisplay=true
+X-GNOME-Autostart-Phase=Initialization

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Notes
+Comment=Record and play voice memos
+Exec=markhor-voicememos
+Icon=markhor-voicememos
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;

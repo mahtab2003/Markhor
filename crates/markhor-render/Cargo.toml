@@ -1,0 +1,17 @@
+[package]
+name = "markhor-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-x11 = { path = "../markhor-x11" }
+markhor-theme = { path = "../markhor-theme" }
+x11rb.workspace = true
+serde_json.workspace = true
+cairo = { version = "0.20", package = "cairo-rs" }
+pango.workspace = true
+pangocairo.workspace = true
+png.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }

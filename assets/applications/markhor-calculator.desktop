@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Arithmetic and expressions
+Exec=markhor-calculator
+Icon=markhor-calculator
+Terminal=false
+Categories=Utility;Calculator;

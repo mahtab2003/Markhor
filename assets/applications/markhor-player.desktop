@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Player
+Comment=Video player (ffplay)
+Exec=markhor-player %f
+Icon=markhor-player
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;

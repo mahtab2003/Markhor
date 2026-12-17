@@ -1,0 +1,5559 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-wm — Phase 1: framing window manager.
+//!
+//! Frames every manageable top-level window with a macOS-style titlebar
+//! (traffic-light buttons, centred title), click-to-focus with pointer
+//! replay, move/resize by direct manipulation with per-zone cursors,
+//! maximise/minimise, EWMH client lists / active window / workarea, and a
+//! small IPC surface (tile / minimise / zoom / close / activate) used by
+//! the panel, dock and markhorctl. Compositor, Places and Mission Deck are
+//! Phase 2. All geometry comes from markhor-theme metrics tokens.
+
+use std::collections::{HashMap, HashSet};
+use x11rb::connection::Connection;
+use x11rb::protocol::render;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
+
+use markhor_theme::{LiveTheme, MotionKind, Rgba};
+
+mod comp;
+
+type Conn = markhor_x11::Conn;
+
+#[derive(Clone, Debug)]
+struct Client {
+    win: Window,
+    frame: Window,
+    x: i32,
+    y: i32, // client position (frame is at y - titlebar)
+    w: u32,
+    h: u32,
+    saved: Option<(i32, i32, u32, u32)>,
+    maximised: bool,
+    fullscreen: bool,
+    minimised: bool,
+    title: String,
+    desktop: u32,
+    min_w: u32,
+    min_h: u32,
+    max_w: u32,
+    max_h: u32,
+    /// v0.0.15 comp-off corner grips [NW, NE, SW, SE]: invisible
+    /// override-redirect windows shaped to the rounded corner
+    /// triangles OUTSIDE the frame's bounding shape. A press in
+    /// an extreme corner triangle can never reach the frame or
+    /// the client (X delivers only inside the bounding shape —
+    /// the frame's full-rect INPUT shape does not extend past
+    /// it, proven with a shape probe), so the v0.0.14 residual
+    /// was that those triangles rendered correctly but were not
+    /// resize-grabbable. The grips carry background_pixmap=None
+    /// and are never painted: the server retains whatever is
+    /// beneath them, so they are visually absent. Because that
+    /// retained content goes stale when what is beneath changes,
+    /// sync_grips unmaps+remaps them on every layout/focus/stack
+    /// change, which re-retains the fresh pixels beneath.
+    grips: [Window; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zone {
+    Titlebar,
+    N,
+    S,
+    E,
+    W,
+    NE,
+    NW,
+    SE,
+    SW,
+    Client,
+}
+
+enum Drag {
+    None,
+    Move {
+        win: Window,
+        dx: i32,
+        dy: i32,
+        was_max: bool,
+        start_x: i32,
+    },
+    Resize {
+        win: Window,
+        zone: Zone,
+        sx: i32,
+        sy: i32,
+        geo: (i32, i32, u32, u32),
+    },
+}
+
+/// v0.0.36 drag/resize pacing for the reduced (remote)
+/// profile: `handle_motion` applies at most once per
+/// remote-frame interval, coalescing to the latest position.
+/// The pending position is never lost — the event loop wakes
+/// every 8 ms and applies it when due, and button release
+/// always applies the final position. Full profile: every
+/// motion applies immediately, exactly as before.
+#[derive(Default)]
+struct MotionPacer {
+    last_applied: Option<std::time::Instant>,
+    pending: Option<(i32, i32)>,
+    interval_ms: u64,
+}
+
+impl MotionPacer {
+    /// Offer a (coalesced) motion position. Returns the
+    /// position to apply now, or None if it was parked as
+    /// pending until the interval elapses.
+    fn offer(
+        &mut self,
+        pos: (i32, i32),
+        now: std::time::Instant,
+        reduced: bool,
+        interval_ms: u64,
+    ) -> Option<(i32, i32)> {
+        if !reduced {
+            self.pending = None;
+            self.last_applied = Some(now);
+            return Some(pos);
+        }
+        self.interval_ms = interval_ms.max(1);
+        match self.last_applied {
+            Some(t)
+                if now.saturating_duration_since(t)
+                    < std::time::Duration::from_millis(self.interval_ms) =>
+            {
+                self.pending = Some(pos);
+                None
+            }
+            _ => {
+                self.pending = None;
+                self.last_applied = Some(now);
+                Some(pos)
+            }
+        }
+    }
+
+    /// The pending position, once the interval has elapsed
+    /// since the last applied motion.
+    fn take_due(&mut self, now: std::time::Instant) -> Option<(i32, i32)> {
+        let pos = self.pending?;
+        let due = match self.last_applied {
+            Some(t) => {
+                now.saturating_duration_since(t)
+                    >= std::time::Duration::from_millis(self.interval_ms.max(1))
+            }
+            None => true,
+        };
+        if due {
+            self.pending = None;
+            self.last_applied = Some(now);
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
+    /// Button release: if a position is pending, the release
+    /// position is the final one and must be applied. Resets
+    /// pacing so the next drag's first motion is immediate.
+    fn take_final(&mut self, release_pos: (i32, i32)) -> Option<(i32, i32)> {
+        let had_pending = self.pending.take().is_some();
+        self.last_applied = None;
+        if had_pending {
+            Some(release_pos)
+        } else {
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.last_applied = None;
+    }
+}
+
+struct Wm {
+    conn: Conn,
+    screen: usize,
+    root: Window,
+    atoms: markhor_x11::Atoms,
+    /// ARGB visual/colormap for frame windows (item L: frames
+    /// must be depth-32 or their rounded corners have no alpha
+    /// channel and render BLACK).
+    visual: Visualid,
+    colormap: Colormap,
+    clients: HashMap<Window, Client>,
+    /// v0.0.41: retained scene per framed client (titlebar
+    /// background / traffic cluster / title / perimeter
+    /// strips), keyed by client window.
+    frame_scenes: HashMap<Window, markhor_render::scene::Scene>,
+    /// When each frame last got a forced present (v0.0.41):
+    /// ConfigureNotify forces only inside the map/resize burst
+    /// window; a later stacking-only configure (focus raise)
+    /// must not re-present the whole frame.
+    frame_forced_at: HashMap<Window, std::time::Instant>,
+    /// Last frame size presented per client (v0.0.58): a
+    /// forced present only needs the visible strips plus any
+    /// newly exposed area (growth) — the retained interior
+    /// already holds transparent pixels from the first
+    /// whole-frame present. See draw_frame_inner.
+    frame_last_size: HashMap<Window, (i32, i32)>,
+    /// v0.0.131: frame title geometries already logged
+    /// (FRAME_TITLE, once per distinct geometry).
+    frame_title_log: HashSet<String>,
+    frame_of: HashMap<Window, Window>,
+    /// Corner grip window -> (client window, corner zone).
+    grip_of: HashMap<Window, (Window, Zone)>,
+    stacking: Vec<Window>, // client windows, bottom..top
+    active: Option<Window>,
+    drag: Drag,
+    theme: LiveTheme,
+    cursors: markhor_x11::CursorTheme,
+    /// Item P4: the cursor theme the cache was built from —
+    /// reloaded live when Settings changes it.
+    cursor_theme_name: String,
+    last_click: (u64, i32, i32),
+    ignore_unmap: HashSet<Window>,
+    /// Last (window, cursor name) applied for hover zones, so motion
+    /// events only touch the server when the zone actually changes.
+    hover_cursor: Option<(Window, &'static str)>,
+    /// v0.0.19: client window whose traffic-light cluster the
+    /// pointer is over (any of close/min/max) — draw_frame shows
+    /// the × / − / + glyphs on all three while set, plain dots
+    /// otherwise (macOS behaviour).
+    traffic_hover: Option<Window>,
+    /// One event peeked while deciding whether to paint (see the
+    /// paint block): painting is deferred while events are queued.
+    pending_event: Option<Event>,
+    /// Last screen size the layout was reconciled against; the loop
+    /// watches the LIVE size (RANDR resizes — xrandr, xorgxrdp
+    /// client resizes) and re-lays-out when it changes (v0.0.9).
+    last_size: (u16, u16),
+    comp: Option<comp::Compositor>,
+    desktops: u32,
+    current_desktop: u32,
+    mc: Option<McState>,
+    icons: markhor_render::IconCache,
+    wallpaper_pixmap: Option<Pixmap>,
+    wallpaper_picture: Option<render::Picture>,
+    wallpaper_key: Option<String>,
+    wallpaper_size: (u16, u16),
+    anim: Option<Anim>,
+    /// Settle window (compositor_settle_ms token): on Xvfb a
+    /// window's backing pixmap is only finalised some time
+    /// after the map/draw burst, and a picture named before
+    /// that composites stale content (this hid Mission
+    /// Control and, earlier, frame titlebars). v0.0.151: while
+    /// the window is open the settle repaints only the
+    /// affected windows' shadow-grown boxes (settle_windows),
+    /// paced; ONE full paint runs when it expires — motion
+    /// stopped for the whole window (debounce). The old form
+    /// forced FULL repaints every loop iteration and every
+    /// ConfigureNotify re-armed it, so a drag was back-to-back
+    /// full-screen erase-then-paint: the movement strobe.
+    settle_until: Option<std::time::Instant>,
+    settle_windows: Vec<Window>,
+    /// v0.0.151 compositor paint pacing: last paint instant.
+    /// Paints coalesce to the frame-interval token (frame_fps
+    /// full profile, remote_frame_fps reduced); damage that
+    /// arrives inside the interval stays dirty and paints on
+    /// the next due wake, never dropped.
+    last_comp_paint: Option<std::time::Instant>,
+    /// Hot corners (v0.0.9): which corner zone the pointer is
+    /// currently inside (edge-trigger state) + poll cadence, and
+    /// the windows minimised by a show-desktop trigger.
+    corner_armed: Option<usize>,
+    corner_poll: std::time::Instant,
+    show_desktop_set: Vec<Window>,
+    /// Item I1: the shared context menu, used for the desktop
+    /// (root window) right-click menu.
+    menu: markhor_appkit::ContextMenu,
+    /// Global shortcuts (item N8): resolved (action, mods,
+    /// keysym, keycode) grabs from keybindings.toml, the raw
+    /// (keycode, mods) pairs currently grabbed (for ungrabbing
+    /// on reload), the server keymap used to resolve keysyms,
+    /// and the bindings file's mtime for live-reload polling.
+    kb_grabs: Vec<(String, u16, u32, u8)>,
+    kb_grabbed: Vec<(u8, u16)>,
+    kb_keymap: std::collections::HashMap<u8, Vec<u32>>,
+    kb_mtime: Option<std::time::SystemTime>,
+    kb_poll: std::time::Instant,
+    /// True while Settings is capturing a rebind: all shortcut
+    /// grabs are dropped so the chord reaches the Settings
+    /// window (a passive root grab would swallow it first).
+    kb_suspended: bool,
+    /// v0.0.28 perf: animation/MC frame pacing + idle poll
+    /// throttles (theme stat + screen-size check were per-loop).
+    last_anim_tick: std::time::Instant,
+    /// v0.0.36 reduced-profile drag/resize motion pacing.
+    drag_pacer: MotionPacer,
+    last_mc_draw: std::time::Instant,
+    theme_poll_at: std::time::Instant,
+    size_poll_at: std::time::Instant,
+    dock_cfg_fingerprint: DockCfgFingerprint,
+    /// v0.0.32 desktop drop target: XDND atoms (the root
+    /// window advertises XdndAware), the live hover/pending
+    /// drop state, and the highlight window shown while a
+    /// file drag hovers the desktop background.
+    xdnd: markhor_appkit::xdnd::Atoms,
+    desktop_hover: Option<DesktopHover>,
+    desktop_pending: Option<DesktopPending>,
+    desktop_highlight: Option<Window>,
+    desktop_highlight_action: Option<markhor_appkit::xdnd::Action>,
+    /// The desktop drop window itself (0 until created after
+    /// the compositor decision). A real WM-owned window is
+    /// required: XDND ClientMessages are sent with
+    /// NoEventMask, which X delivers to the window's CREATOR
+    /// — for the root window that is the server, so a
+    /// root-window target never receives Enter/Position/Drop
+    /// (proven in the v0.0.32 proof's first run).
+    desktop_win: Window,
+}
+
+/// An XDND drag hovering the desktop background (v0.0.32).
+struct DesktopHover {
+    source: Window,
+    version: u32,
+    types: Vec<Atom>,
+    action: markhor_appkit::xdnd::Action,
+    accept: bool,
+}
+
+/// A desktop drop whose XdndSelection conversion is in flight.
+struct DesktopPending {
+    source: Window,
+    version: u32,
+    action: markhor_appkit::xdnd::Action,
+    chosen: Atom,
+    deadline: std::time::Instant,
+    /// v0.0.35 INCR receiver for large payloads.
+    incr: Option<markhor_appkit::xdnd::IncrReceiver>,
+    prop: Atom,
+}
+
+/// A running minimise/restore geometry animation (v0.0.7; v0.0.19
+/// split Motion tokens: duration = MotionKind::Minimise via
+/// Metrics::motion_ms, instant under Reduce Motion). Driven from
+/// the event loop by tick_anim().
+struct Anim {
+    win: Window,
+    from: (i32, i32, u32, u32), // frame rect
+    to: (i32, i32, u32, u32),   // frame rect
+    start: std::time::Instant,
+    dur_ms: u64,
+    minimise: bool,
+    /// Magic Lamp approximation (v0.0.10): per-component easing — the
+    /// width funnels on a smoothstep while the height squash is
+    /// delayed, bottom-anchored, so the window reads as pouring
+    /// into the Dock. A true genie bend is non-affine and cannot
+    /// be done with real window geometry (this WM animates real
+    /// frames, not textures); this is the closest rect model.
+    genie: bool,
+}
+
+struct McState {
+    win: Window,
+    tiles: Vec<(i32, i32, i32, i32, Window)>,
+    pills: Vec<(i32, i32, i32, i32, u32)>, // x, y, w, h, desktop
+    /// Blurred snapshot of the desktop taken just before MC opened
+    /// (v0.0.7): the frosted backdrop, dimmed by mc_dim_alpha.
+    bg: Option<cairo::ImageSurface>,
+    /// Live window thumbnails cropped from the SAME unblurred
+    /// snapshot (frame rectangles), keyed by client window.
+    thumbs: std::collections::HashMap<Window, cairo::ImageSurface>,
+    /// Item N6 completion: the tile / Space pill currently
+    /// hovered (drives the × badges), the "+" add-Space pill
+    /// rect, a pending tile press (click vs drag disambiguation:
+    /// window, start x/y, grab offset x/y), an active thumbnail
+    /// drag (window, grab offset x/y, current x/y), and the
+    /// windows closed from inside MC (optimistically dismissed
+    /// from the grid before their DestroyNotify lands).
+    hover_tile: Option<Window>,
+    hover_pill: Option<u32>,
+    add_pill: Option<(i32, i32, i32, i32)>,
+    press: Option<(Window, i32, i32, i32, i32)>,
+    drag: Option<(Window, i32, i32, i32, i32)>,
+    closed: std::collections::HashSet<Window>,
+    /// v0.0.19 entrance (MissionDeck duration token).
+    entrance: markhor_appkit::Entrance,
+    /// v0.0.41: retained MC scene (backdrop / per-tile /
+    /// per-pill / hover-badge / drag nodes). Entrance frames
+    /// present via changed-block diff; settled hover/drag
+    /// repaints only the affected nodes (v0.0.29's block-diff
+    /// present is subsumed by the scene entrance path).
+    scene: markhor_render::scene::Scene,
+    prev_alpha: f64,
+    exposes: u32,
+}
+
+/// Rectangles approximating a rounded rect, for X Shape
+/// bounding regions (item L). `top`/`bottom` select which corner
+/// pairs are rounded; rows with equal insets are merged.
+fn rounded_rects(w: i32, h: i32, r: i32, top: bool, bottom: bool) -> Vec<Rectangle> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let r = r.max(0).min(w / 2).min(h / 2);
+    if r == 0 {
+        return vec![Rectangle { x: 0, y: 0, width: w as u16, height: h as u16 }];
+    }
+    let inset = |dy: i32| -> i32 {
+        // dy = distance from the corner's edge row (0..r).
+        let d = (r - dy) as f64;
+        let v = r as f64 - (r as f64 * r as f64 - d * d).max(0.0).sqrt();
+        v.ceil() as i32
+    };
+    let mut out: Vec<Rectangle> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let mut l = 0;
+        let mut rr = 0;
+        if top && y < r {
+            l = l.max(inset(y));
+            rr = rr.max(inset(y));
+        }
+        if bottom && y >= h - r {
+            let dy = y - (h - r);
+            l = l.max(inset(r - 1 - dy));
+            rr = rr.max(inset(r - 1 - dy));
+        }
+        // Merge following rows with identical insets.
+        let mut y2 = y + 1;
+        while y2 < h {
+            let (mut l2, mut r2) = (0, 0);
+            if top && y2 < r {
+                l2 = l2.max(inset(y2));
+                r2 = r2.max(inset(y2));
+            }
+            if bottom && y2 >= h - r {
+                let dy = y2 - (h - r);
+                l2 = l2.max(inset(r - 1 - dy));
+                r2 = r2.max(inset(r - 1 - dy));
+            }
+            if (l2, r2) != (l, rr) {
+                break;
+            }
+            y2 += 1;
+        }
+        out.push(Rectangle {
+            x: l as i16,
+            y: y as i16,
+            width: (w - l - rr).max(1) as u16,
+            height: (y2 - y) as u16,
+        });
+        y = y2;
+    }
+    out
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// v0.0.131 frame title bound. Audit: the title node
+/// was centred and clamped only to the frame width,
+/// with no inset for the traffic-light cluster, so a
+/// long title ellipsised across the full titlebar and
+/// its ink ran under the traffic lights (visible in
+/// the v0.0.130 About screenshots, taken at
+/// font_size 17: the 44-char title measures
+/// text_w=505 in the 480-wide frame, so it inked
+/// from x=0, under the cluster whose lights end at
+/// traffic_margin + 3*traffic_diameter +
+/// 2*traffic_gap = 64; even at the default text
+/// size it measures 332, wider than the 328 between
+/// the insets). Now the
+/// node is clamped to the width between symmetric
+/// cluster insets (cluster_w = lights + spacing_md
+/// gap = 76 by default), so an over-long title
+/// ellipsises inside [cluster_w, w - cluster_w] and
+/// stays centred; a title that fits between the
+/// insets inks exactly where it did before (centred
+/// in the frame either way). Returns (title_x,
+/// title_w).
+fn frame_title_geometry(
+    w: i32,
+    text_w: i32,
+    cluster_w: i32,
+    spacing_md: i32,
+) -> (i32, i32) {
+    let avail = (w - 2 * cluster_w.max(0)).max(1);
+    let title_w = (text_w + 2 * spacing_md).clamp(1, avail);
+    ((w - title_w) / 2, title_w)
+}
+
+/// Dock-band reserve for the work area. v0.0.246 (owner
+/// Mahtab, 2026-12-17: "the issue with dock not acting as
+/// overlaying area if auto hide is off instead of taking
+/// full area"): the DEFAULT is now a floating OVERLAY —
+/// the Dock reserves NOTHING in either auto-hide mode, so
+/// _NET_WORKAREA, maximise, tiling and placement all use
+/// the full area below the menu bar and the Dock card
+/// floats above the windows (supersedes the v0.0.153/
+/// v0.0.211/v0.0.225 reserved-band default). Only an
+/// explicit dock.toml `reserve_space = true` (Settings
+/// Desktop & Dock -> "Reserve space for Dock", default
+/// off; existing configs without the key get overlay)
+/// brings back the v0.0.153 band: dock height (icon +
+/// 2*dock_padding + dot row, mirroring markhor-dock) +
+/// dock_bottom_margin + spacing_md breathing room, the
+/// user's icon_size override clamped to the dock min/max
+/// tokens. An explicit reserve wins over auto-hide too:
+/// the user asked for the band, so the toggle always has
+/// a visible effect instead of silently no-opping.
+fn dock_band_reserve(m: &markhor_theme::Metrics, cfg: &serde_json::Value) -> i32 {
+    if !cfg.get("reserve_space").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return 0;
+    }
+    let icon = cfg
+        .get("icon_size")
+        .and_then(|i| i.as_i64())
+        .map(|i| i as i32)
+        .unwrap_or(m.dock_icon_size)
+        .clamp(m.dock_min_icon, m.dock_max_icon);
+    let base = icon + 2 * m.dock_padding + m.dock_dot_row_height
+        + m.dock_bottom_margin + m.spacing_md;
+    // v0.0.225 (owner: Dock taking area, magnification on):
+    // a magnified icon grows UP from its resting bottom and
+    // protrudes above the card by ceil(icon*mag) - resting_top
+    // (resting_top = dock_padding + 1 + dot_row/5 bias, the
+    // markhor-dock dock_icon_top comp-off geometry; icon 54, mag
+    // 0.5: 27 - 11 = 16 px). The spacing_md gap alone (12)
+    // left the protruding icon overlapping a maximised
+    // window's bottom by ~4-6 px and eating its clicks.
+    // Bound it: reserve the excess so the maximised bottom
+    // sits at or above the magnified icon top — zero overlap.
+    // Overlay default reserves 0 above (v0.0.246).
+    if cfg.get("magnification").and_then(|b| b.as_bool()).unwrap_or(false) {
+        let resting_top = m.dock_padding + 1 + (m.dock_dot_row_height.max(0) / 5).min(4);
+        let protrusion = ((icon as f64 * m.dock_magnification).ceil() as i32 - resting_top).max(0);
+        base + (protrusion - m.spacing_md).max(0)
+    } else {
+        base
+    }
+}
+
+/// v0.0.225: dock.toml change fingerprint (mtime, len,
+/// content hash). The old poll compared mtime only behind
+/// an is_some() guard, so the toggle that CREATED dock.toml
+/// (None -> Some) never relayout maximised windows, and two
+/// writes inside one filesystem timestamp tick were
+/// invisible. None = file absent; any transition counts.
+type DockCfgFingerprint = Option<(std::time::SystemTime, u64, u64)>;
+fn dock_cfg_fingerprint(path: &std::path::Path) -> DockCfgFingerprint {
+    use std::hash::{Hash, Hasher};
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?;
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some((mtime, md.len(), h.finish()))
+}
+
+impl Wm {
+    fn titlebar(&self) -> i32 {
+        self.theme.metrics.titlebar_height
+    }
+
+    fn workarea(&self) -> (i32, i32, u32, u32) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let top = self.theme.metrics.panel_height;
+        // v0.0.246: full area below the menu bar by
+        // default (Dock = floating overlay, owner order);
+        // a band is subtracted only when the user turned
+        // on "Reserve space for Dock" (dock_band_reserve).
+        let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+        let reserve = dock_band_reserve(&self.theme.metrics, &cfg);
+        (0, top, sw as u32, (sh as i32 - top - reserve).max(1) as u32)
+    }
+
+    /// v0.0.229: the wallpaper spec for the current
+    /// Space from wallpapers.toml v2 (per-Place override
+    /// -> default -> theme preset fallback), resolved
+    /// for the appearance mode. One model, shared with
+    /// Settings/Photos/lock/saver — the old split-brain
+    /// (Settings wrote theme.toml, desktop read
+    /// wallpapers.toml, Photos wrote key "0") is gone.
+    fn wallpaper_spec(&self) -> markhor_theme::wallpaper::Spec {
+        markhor_theme::wallpaper::Store::load()
+            .effective(self.current_desktop as usize, &self.theme.theme)
+    }
+
+    /// Cache identity: spec + image file stamp + the
+    /// fallback token + appearance, so a mode/bg/file
+    /// change re-renders even when the file name does
+    /// not change.
+    fn wallpaper_cache_key(&self, spec: &markhor_theme::wallpaper::Spec) -> String {
+        let stamp = spec
+            .image_file()
+            .and_then(markhor_theme::wallpaper_path)
+            .and_then(|p| std::fs::metadata(&p).ok())
+            .map(|md| {
+                format!(
+                    "{}:{}",
+                    md.len(),
+                    md.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "{}|{}|{}|{}",
+            spec.key(),
+            stamp,
+            self.theme.theme.colors.wallpaper_fallback,
+            self.theme.theme.mode
+        )
+    }
+
+    fn render_wallpaper(
+        &self,
+        spec: &markhor_theme::wallpaper::Spec,
+    ) -> Option<(Pixmap, render::Picture, bool)> {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let mut target = markhor_render::new_surface(sw as i32, sh as i32);
+        let decoded = {
+            let ctx = cairo::Context::new(&target).ok()?;
+            markhor_render::paint_wallpaper(
+                &ctx,
+                spec,
+                &self.theme.theme,
+                0.0,
+                0.0,
+                sw as f64,
+                sh as f64,
+            )
+        };
+        let pix = self.conn.generate_id().ok()?;
+        self.conn.create_pixmap(24, pix, self.root, sw, sh).ok()?;
+        markhor_render::present(&self.conn, pix, &mut target, 0, 0);
+        let format = markhor_x11::find_pict_format(&self.conn, 24, false)?;
+        let pic = self.conn.generate_id().ok()?;
+        render::create_picture(
+            &self.conn,
+            pic,
+            pix,
+            format,
+            &render::CreatePictureAux::new(),
+        )
+        .ok()?;
+        Some((pix, pic, decoded))
+    }
+
+    /// Rebuild the screen-sized wallpaper when the spec
+    /// or screen size changes, publish it as the root
+    /// pixmap, and hand its picture to the compositor.
+    fn refresh_wallpaper(&mut self, force: bool) {
+        let spec = self.wallpaper_spec();
+        let key = self.wallpaper_cache_key(&spec);
+        let size = markhor_x11::screen_size(&self.conn, self.screen);
+        if !force
+            && self.wallpaper_pixmap.is_some()
+            && self.wallpaper_key.as_deref() == Some(key.as_str())
+            && self.wallpaper_size == size
+        {
+            return;
+        }
+        if let Some(c) = &mut self.comp {
+            c.set_background_picture(None);
+        }
+        if let Some(pic) = self.wallpaper_picture.take() {
+            let _ = render::free_picture(&self.conn, pic);
+        }
+        if let Some(pix) = self.wallpaper_pixmap.take() {
+            let _ = self.conn.free_pixmap(pix);
+        }
+        self.wallpaper_key = Some(key);
+        self.wallpaper_size = size;
+        if let Some((pix, pic, decoded)) = self.render_wallpaper(&spec) {
+            self.wallpaper_pixmap = Some(pix);
+            self.wallpaper_picture = Some(pic);
+            if let Some(c) = &mut self.comp {
+                c.set_background_picture(Some(pic));
+            }
+            if decoded {
+                markhor_core::log(
+                    "markhor-wm",
+                    &format!("WALLPAPER_OK {} {}x{}", spec.key(), size.0, size.1),
+                );
+            } else {
+                markhor_core::log(
+                    "markhor-wm",
+                    &format!("WALLPAPER_FALLBACK {}", spec.key()),
+                );
+            }
+        } else {
+            markhor_core::log("markhor-wm", &format!("WALLPAPER_FALLBACK {}", spec.key()));
+        }
+        self.apply_root_background();
+        // The decoded source + screen target surfaces are
+        // dropped by now; return their arena pages (v0.0.15).
+        markhor_render::trim_heap();
+    }
+
+    /// Create the desktop drop window (v0.0.32): full-screen,
+    /// override-redirect, _NET_WM_WINDOW_TYPE_DESKTOP, stacked
+    /// at the bottom. It must have a full BOUNDING shape to
+    /// be the window under the pointer (an empty bounding
+    /// shape drops it from the query_pointer chain even with
+    /// a full input shape — proven in the v0.0.32 proof), so
+    /// invisibility comes from painting: transparent ARGB
+    /// when composited, the wallpaper pixmap as its
+    /// background when comp-off (apply_root_background keeps
+    /// it in sync). Panel/Dock/widgets/clients stack above
+    /// it and keep their own pointer areas.
+    fn create_desktop_window(&mut self) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let win = if self.comp.is_some() {
+            markhor_x11::create_argb_window(
+                &self.conn,
+                self.screen,
+                self.root,
+                0,
+                0,
+                sw,
+                sh,
+                self.visual,
+                self.colormap,
+                EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::PROPERTY_CHANGE,
+                true,
+            )
+            .ok()
+        } else {
+            markhor_x11::create_window(
+                &self.conn,
+                self.root,
+                0,
+                0,
+                sw,
+                sh,
+                EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::PROPERTY_CHANGE,
+                true,
+            )
+            .ok()
+        };
+        let Some(win) = win else {
+            self.desktop_log("DESKTOP_DROP_UNAVAILABLE window-create-failed".to_string());
+            return;
+        };
+        markhor_x11::set_str_property(
+            &self.conn,
+            win,
+            AtomEnum::WM_NAME.into(),
+            AtomEnum::STRING.into(),
+            "markhor-desktop",
+        );
+        markhor_x11::set_str_property(
+            &self.conn,
+            win,
+            AtomEnum::WM_CLASS.into(),
+            AtomEnum::STRING.into(),
+            "markhor-desktop\0Markhor-desktop\0",
+        );
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms.net_wm_window_type,
+            AtomEnum::ATOM,
+            &[self.atoms.net_wm_window_type_desktop],
+        );
+        // Comp-off the window is depth-24: give it the
+        // wallpaper as background so it is indistinguishable
+        // from the root it covers. Comp-on it stays
+        // transparent ARGB (background_pixel 0 from
+        // create_argb_window) over the composited wallpaper.
+        if self.comp.is_none() {
+            if let Some(pix) = self.wallpaper_pixmap {
+                let _ = self.conn.change_window_attributes(
+                    win,
+                    &ChangeWindowAttributesAux::new().background_pixmap(pix),
+                );
+            }
+        }
+        markhor_appkit::xdnd::set_aware(&self.conn, win, &self.xdnd);
+        let _ = self.conn.map_window(win);
+        // Bottom of the stack: below the lowest viewable sibling.
+        if let Ok(cookie) = self.conn.query_tree(self.root) {
+            if let Ok(tree) = cookie.reply() {
+                if let Some(sib) = tree.children.iter().copied().find(|&c| {
+                    c != win
+                        && self
+                            .conn
+                            .get_window_attributes(c)
+                            .ok()
+                            .and_then(|a| a.reply().ok())
+                            .map(|a| a.map_state == MapState::VIEWABLE)
+                            .unwrap_or(false)
+                }) {
+                    let _ = self.conn.configure_window(
+                        win,
+                        &ConfigureWindowAux::new().sibling(sib).stack_mode(StackMode::BELOW),
+                    );
+                }
+            }
+        }
+        // Publish for proofs/tools that need the target id.
+        if let Ok(cookie) = self.conn.intern_atom(false, b"_MARKHOR_DESKTOP_WINDOW") {
+            if let Ok(rep) = cookie.reply() {
+                markhor_x11::set_cardinal(&self.conn, self.root, rep.atom, &[win]);
+            }
+        }
+        let _ = self.conn.flush();
+        self.desktop_win = win;
+        self.desktop_log(format!(
+            "DESKTOP_DROP_READY win={:#x} dest={}",
+            win,
+            Self::desktop_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default()
+        ));
+    }
+
+    /// ~/Desktop, the desktop drop destination (v0.0.32).
+    fn desktop_dir() -> Option<std::path::PathBuf> {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join("Desktop"))
+    }
+
+    fn desktop_log(&self, msg: String) {
+        println!("{}", msg);
+        markhor_core::log("markhor-wm", &msg);
+    }
+
+    /// Label chip geometry for the desktop highlight: centred
+    /// below the panel. Pure from tokens + measured text.
+    fn desktop_chip_rect(&self, label: &str) -> (i32, i32, i32, i32) {
+        let m = &self.theme.metrics;
+        let (sw, _sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let surf = markhor_render::new_surface(4, 4);
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let text_w = markhor_render::text_size(
+            &ctx,
+            &m.font_family,
+            m.font_size,
+            markhor_render::Weight::Semibold,
+            label,
+        )
+        .0 as i32;
+        let w = text_w + m.spacing_lg * 2;
+        let h = m.button_height + m.spacing_sm;
+        ((sw as i32 - w) / 2, m.panel_height + m.spacing_md, w, h)
+    }
+
+    /// Show (or repaint on action change) the desktop drop
+    /// highlight: accent border frame inset from the screen
+    /// edge + a "Drop to move/copy into Desktop" chip, with a
+    /// translucent accent wash inside when composited. The
+    /// window is override-redirect, has an empty INPUT shape
+    /// (never the window under the pointer, so target
+    /// discovery and clicks pass through), and is stacked
+    /// BELOW the lowest viewable window so app windows, panel
+    /// and Dock occlude it — it highlights the desktop, not
+    /// the whole screen. Comp-off, its BOUNDING shape is only
+    /// the border strips + chip (a depth-24 full-screen wash
+    /// would paint opaque over the wallpaper).
+    fn desktop_highlight_show(&mut self, action: markhor_appkit::xdnd::Action) {
+        if self.desktop_highlight.is_some() && self.desktop_highlight_action == Some(action) {
+            return;
+        }
+        self.desktop_highlight_hide();
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = (sw as i32, sh as i32);
+        let comp_on = self.comp.is_some();
+        let win = if comp_on {
+            markhor_x11::create_argb_window(
+                &self.conn,
+                self.screen,
+                self.root,
+                0,
+                0,
+                sw as u16,
+                sh as u16,
+                self.visual,
+                self.colormap,
+                EventMask::EXPOSURE,
+                true,
+            )
+            .ok()
+        } else {
+            markhor_x11::create_window(
+                &self.conn,
+                self.root,
+                0,
+                0,
+                sw as u16,
+                sh as u16,
+                EventMask::EXPOSURE,
+                true,
+            )
+            .ok()
+        };
+        let Some(win) = win else { return };
+        markhor_x11::set_str_property(
+            &self.conn,
+            win,
+            AtomEnum::WM_NAME.into(),
+            AtomEnum::STRING.into(),
+            "markhor-wm desktop drop highlight",
+        );
+        let label = format!("Drop to {} into Desktop", action.name());
+        let chip = self.desktop_chip_rect(&label);
+        let inset = m.spacing_md;
+        let border = m.desktop_drop_border_px.max(1);
+        {
+            use x11rb::protocol::shape::{self, SK, SO};
+            let none: [Rectangle; 0] = [];
+            let _ = shape::rectangles(
+                &self.conn,
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                win,
+                0,
+                0,
+                &none,
+            );
+            if !comp_on {
+                let rects = [
+                    Rectangle { x: inset as i16, y: inset as i16, width: (sw - inset * 2) as u16, height: border as u16 },
+                    Rectangle { x: inset as i16, y: (sh - inset - border) as i16, width: (sw - inset * 2) as u16, height: border as u16 },
+                    Rectangle { x: inset as i16, y: inset as i16, width: border as u16, height: (sh - inset * 2) as u16 },
+                    Rectangle { x: (sw - inset - border) as i16, y: inset as i16, width: border as u16, height: (sh - inset * 2) as u16 },
+                    Rectangle { x: chip.0 as i16, y: chip.1 as i16, width: chip.2 as u16, height: chip.3 as u16 },
+                ];
+                let _ = shape::rectangles(
+                    &self.conn,
+                    SO::SET,
+                    SK::BOUNDING,
+                    ClipOrdering::UNSORTED,
+                    win,
+                    0,
+                    0,
+                    &rects,
+                );
+            }
+        }
+        let _ = self.conn.map_window(win);
+        // Stack below the lowest viewable sibling (above the
+        // wallpaper, below everything else).
+        if let Ok(cookie) = self.conn.query_tree(self.root) {
+            if let Ok(tree) = cookie.reply() {
+                let sibling = tree.children.iter().copied().find(|&c| {
+                    c != win
+                        && c != self.desktop_win
+                        && self
+                            .conn
+                            .get_window_attributes(c)
+                            .ok()
+                            .and_then(|a| a.reply().ok())
+                            .map(|a| a.map_state == MapState::VIEWABLE)
+                            .unwrap_or(false)
+                });
+                match sibling {
+                    Some(sib) => {
+                        let _ = self.conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .sibling(sib)
+                                .stack_mode(StackMode::BELOW),
+                        );
+                    }
+                    None if self.desktop_win != 0 => {
+                        let _ = self.conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .sibling(self.desktop_win)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        // Paint.
+        let mut surface = markhor_render::new_surface(sw, sh);
+        {
+            let ctx = cairo::Context::new(&surface).unwrap();
+            let accent = t.colors.c(&t.colors.accent);
+            if comp_on {
+                markhor_render::set(&ctx, accent.with_alpha(m.desktop_drop_fill_alpha));
+                ctx.rectangle(
+                    inset as f64,
+                    inset as f64,
+                    (sw - inset * 2) as f64,
+                    (sh - inset * 2) as f64,
+                );
+                let _ = ctx.fill();
+            }
+            markhor_render::stroke_rounded(
+                &ctx,
+                inset as f64 + border as f64 / 2.0,
+                inset as f64 + border as f64 / 2.0,
+                (sw - inset * 2 - border) as f64,
+                (sh - inset * 2 - border) as f64,
+                m.radius_lg,
+                accent.with_alpha(1.0),
+                border as f64,
+            );
+            markhor_render::fill_rounded(
+                &ctx,
+                chip.0 as f64,
+                chip.1 as f64,
+                chip.2 as f64,
+                chip.3 as f64,
+                m.radius_lg,
+                accent.with_alpha(1.0),
+            );
+            markhor_render::draw_text_box_vcenter(
+                &ctx,
+                chip.0 as f64,
+                chip.1 as f64,
+                chip.2 as f64,
+                chip.3 as f64,
+                &m.font_family,
+                m.font_size,
+                markhor_render::Weight::Semibold,
+                Rgba(1.0, 1.0, 1.0, 1.0),
+                &label,
+                true,
+            );
+        }
+        markhor_render::present(&self.conn, win, &mut surface, 0, 0);
+        let _ = self.conn.flush();
+        self.desktop_highlight = Some(win);
+        self.desktop_highlight_action = Some(action);
+        if let Some(c) = &mut self.comp {
+            c.dirty = true;
+            c.request_full();
+        }
+        self.desktop_log(format!(
+            "DESKTOP_DROP_HIGHLIGHT action={} comp={}",
+            action.name(),
+            if comp_on { "on" } else { "off" }
+        ));
+    }
+
+    fn desktop_highlight_hide(&mut self) {
+        if let Some(win) = self.desktop_highlight.take() {
+            let _ = self.conn.destroy_window(win);
+            let _ = self.conn.flush();
+            if let Some(c) = &mut self.comp {
+                c.dirty = true;
+                c.request_full();
+            }
+        }
+        self.desktop_highlight_action = None;
+    }
+
+    /// XDND target events on the root window (desktop
+    /// background). Returns true when consumed. Internal
+    /// Files drags and external X11 sources speak the same
+    /// protocol here; the proposed action is honoured
+    /// (Files proposes move plain / copy with Alt over the
+    /// desktop; external sources propose their own).
+    fn handle_desktop_xdnd(&mut self, e: &ClientMessageEvent) -> bool {
+        use markhor_appkit::xdnd::{self, Action};
+        let atoms = self.xdnd;
+        let data = e.data.as_data32();
+        if e.type_ == atoms.enter {
+            let source = data[0];
+            let version = match data[1] >> 24 {
+                0 => 1,
+                v => v.min(xdnd::XDND_VERSION),
+            };
+            let types = xdnd::enter_types(&self.conn, &atoms, source, &data);
+            let supported = atoms.choose_type(&types).is_some();
+            self.desktop_log(format!(
+                "DESKTOP_XDND_ENTER source={:#x} version={} types={} supported={}",
+                source,
+                version,
+                types.iter().map(|t| atoms.type_name(*t)).collect::<Vec<_>>().join(","),
+                supported
+            ));
+            self.desktop_hover = Some(DesktopHover {
+                source,
+                version,
+                types,
+                action: Action::Copy,
+                accept: false,
+            });
+            true
+        } else if e.type_ == atoms.position {
+            let source = data[0];
+            let proposed = atoms.action_of(data[4]);
+            let action = xdnd::negotiate(proposed);
+            let Some(hover) = self.desktop_hover.as_ref().filter(|h| h.source == source) else {
+                xdnd::send_status(&self.conn, &atoms, self.desktop_win, source, false, Action::Copy);
+                return true;
+            };
+            let accept = atoms.choose_type(&hover.types).is_some()
+                && Self::desktop_dir().is_some()
+                && self.mc.is_none();
+            let changed = hover.accept != accept || hover.action != action;
+            if let Some(h) = &mut self.desktop_hover {
+                h.accept = accept;
+                h.action = action;
+            }
+            xdnd::send_status(&self.conn, &atoms, self.desktop_win, source, accept, action);
+            if changed {
+                self.desktop_log(format!(
+                    "DESKTOP_XDND_POSITION accept={} action={} dest={}",
+                    accept,
+                    action.name(),
+                    Self::desktop_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default()
+                ));
+            }
+            if accept {
+                self.desktop_highlight_show(action);
+            } else {
+                self.desktop_highlight_hide();
+            }
+            true
+        } else if e.type_ == atoms.leave {
+            let source = data[0];
+            if self.desktop_hover.as_ref().map(|h| h.source == source).unwrap_or(false) {
+                self.desktop_hover = None;
+                self.desktop_highlight_hide();
+                self.desktop_log(format!("DESKTOP_XDND_LEAVE source={:#x}", source));
+            }
+            true
+        } else if e.type_ == atoms.drop {
+            let (source, time) = (data[0], data[2]);
+            let hover = if self.desktop_hover.as_ref().map(|h| h.source == source).unwrap_or(false) {
+                self.desktop_hover.take()
+            } else {
+                None
+            };
+            self.desktop_highlight_hide();
+            match hover {
+                Some(h) if h.accept && atoms.choose_type(&h.types).is_some() => {
+                    let chosen = atoms.choose_type(&h.types).unwrap();
+                    self.desktop_log(format!(
+                        "DESKTOP_XDND_DROP source={:#x} action={} type={}",
+                        source,
+                        h.action.name(),
+                        atoms.type_name(chosen)
+                    ));
+                    self.desktop_pending = Some(DesktopPending {
+                        source,
+                        version: h.version,
+                        action: h.action,
+                        chosen,
+                        deadline: std::time::Instant::now()
+                            + std::time::Duration::from_secs(15),
+                        incr: None,
+                        prop: 0,
+                    });
+                    let _ = self.conn.convert_selection(
+                        self.desktop_win,
+                        atoms.selection,
+                        chosen,
+                        atoms.selection,
+                        time,
+                    );
+                    let _ = self.conn.flush();
+                }
+                other => {
+                    let version = other.map(|h| h.version).unwrap_or(xdnd::XDND_VERSION);
+                    xdnd::send_finished(&self.conn, &atoms, self.desktop_win, source, version, false, Action::Copy);
+                    self.desktop_log(format!(
+                        "DESKTOP_XDND_FINISHED success=false action=copy items=0 rejected=1 source={:#x}",
+                        source
+                    ));
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The XdndSelection payload for a desktop drop arrived:
+    /// transfer into ~/Desktop and answer XdndFinished with
+    /// the action actually performed (move only when every
+    /// item landed and none was already there).
+    fn handle_desktop_selection(&mut self, e: &SelectionNotifyEvent) {
+        use markhor_appkit::xdnd::{self, Action};
+        let atoms = self.xdnd;
+        if self.desktop_pending.is_none() { return }
+        let dest = Self::desktop_dir().unwrap_or_default();
+        if e.property == 0 {
+            let p = self.desktop_pending.take().unwrap();
+            xdnd::send_finished(&self.conn, &atoms, self.desktop_win, p.source, p.version, false, Action::Copy);
+            self.desktop_log(format!("DESKTOP_XDND_FINISHED success=false action=copy items=0 reason=refused dest={}", dest.to_string_lossy()));
+            return;
+        }
+        let reply = self.conn
+            .get_property(false, self.desktop_win, e.property, AtomEnum::ANY, 0, 4_000_000)
+            .ok().and_then(|c| c.reply().ok());
+        let Some(reply) = reply else {
+            let _ = self.conn.delete_property(self.desktop_win, e.property);
+            let _ = self.conn.flush();
+            let p = self.desktop_pending.take().unwrap();
+            xdnd::send_finished(&self.conn, &atoms, self.desktop_win, p.source, p.version, false, Action::Copy);
+            self.desktop_log(format!("DESKTOP_XDND_FINISHED success=false action=copy items=0 reason=unreadable dest={}", dest.to_string_lossy()));
+            return;
+        };
+        if reply.type_ == atoms.incr {
+            // v0.0.35 INCR: delete signals readiness, chunks then
+            // arrive as PropertyNotify on the desktop window.
+            let lower = reply.value32().and_then(|mut v| v.next()).unwrap_or(0);
+            if let Some(p) = &mut self.desktop_pending {
+                p.incr = Some(xdnd::IncrReceiver::new());
+                p.prop = e.property;
+                p.deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            }
+            self.desktop_log(format!("DESKTOP_XDND_INCR_BEGIN lower={} dest={}", lower, dest.to_string_lossy()));
+            let _ = self.conn.delete_property(self.desktop_win, e.property);
+            let _ = self.conn.flush();
+            return;
+        }
+        let _ = self.conn.delete_property(self.desktop_win, e.property);
+        let _ = self.conn.flush();
+        let p = self.desktop_pending.take().unwrap();
+        self.finish_desktop_drop(p, &reply.value);
+    }
+
+    /// An INCR chunk landed on the desktop window (v0.0.35).
+    fn handle_desktop_incr_chunk(&mut self, atom: Atom) {
+        use markhor_appkit::xdnd::{self, Action};
+        let atoms = self.xdnd;
+        let reply = self.conn
+            .get_property(true, self.desktop_win, atom, AtomEnum::ANY, 0, 4_000_000)
+            .ok().and_then(|c| c.reply().ok());
+        let _ = self.conn.flush();
+        let chunk = reply.map(|r| r.value).unwrap_or_default();
+        let result = match &mut self.desktop_pending {
+            Some(p) => {
+                p.deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                p.incr.as_mut().map(|r| r.push(&chunk))
+            }
+            None => None,
+        };
+        match result {
+            Some(Ok(Some(bytes))) => {
+                let p = self.desktop_pending.take().unwrap();
+                let chunks = p.incr.as_ref().map(|r| r.chunks).unwrap_or(0);
+                self.desktop_log(format!("DESKTOP_XDND_INCR_DONE bytes={} chunks={}", bytes.len(), chunks));
+                self.finish_desktop_drop(p, &bytes);
+            }
+            Some(Ok(None)) => {}
+            Some(Err(err)) => {
+                let p = self.desktop_pending.take().unwrap();
+                xdnd::send_finished(&self.conn, &atoms, self.desktop_win, p.source, p.version, false, Action::Copy);
+                self.desktop_log(format!("DESKTOP_XDND_FINISHED success=false action=copy items=0 incr=1 error={}", err));
+            }
+            None => {}
+        }
+    }
+
+    fn finish_desktop_drop(&mut self, p: DesktopPending, bytes: &[u8]) {
+        use markhor_appkit::xdnd::{self, Action};
+        let atoms = self.xdnd;
+        let dest = Self::desktop_dir().unwrap_or_default();
+        let text = String::from_utf8_lossy(bytes).to_string();
+        let paths = if p.chosen == atoms.gnome_copied_files {
+            xdnd::parse_gnome(&text).map(|(_, ps)| ps).unwrap_or_default()
+        } else {
+            xdnd::parse_uri_list(&text)
+        };
+        if std::fs::create_dir_all(&dest).is_err() {
+            xdnd::send_finished(&self.conn, &atoms, self.desktop_win, p.source, p.version, false, Action::Copy);
+            self.desktop_log(format!("DESKTOP_XDND_FINISHED success=false action=copy items=0 reason=no-desktop-dir dest={}", dest.to_string_lossy()));
+            return;
+        }
+        let (success, performed, items) = xdnd::transfer_to_dir(paths, &dest, p.action);
+        xdnd::send_finished(&self.conn, &atoms, self.desktop_win, p.source, p.version, success, performed);
+        self.desktop_log(format!(
+            "DESKTOP_XDND_FINISHED success={} action={} items={} dest={}",
+            success, performed.name(), items, dest.to_string_lossy()
+        ));
+        let source_is_files = self.conn
+            .get_property(false, p.source, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, 64)
+            .ok().and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).contains("markhor-files"))
+            .unwrap_or(false);
+        if !source_is_files {
+            let (title, body) = if success {
+                (format!("{} {} item{} to Desktop", if performed == Action::Move { "Moved" } else { "Copied" }, items, if items == 1 { "" } else { "s" }),
+                 dest.to_string_lossy().to_string())
+            } else {
+                ("Desktop drop failed".to_string(), "Nothing was transferred".to_string())
+            };
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Markhor", &title, &body])
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+
+    /// Bounded wait for a desktop drop conversion.
+    fn desktop_xdnd_tick(&mut self) {
+        if self
+            .desktop_pending
+            .as_ref()
+            .map(|p| std::time::Instant::now() >= p.deadline)
+            .unwrap_or(false)
+        {
+            let p = self.desktop_pending.take().unwrap();
+            markhor_appkit::xdnd::send_finished(
+                &self.conn,
+                &self.xdnd,
+                self.desktop_win,
+                p.source,
+                p.version,
+                false,
+                markhor_appkit::xdnd::Action::Copy,
+            );
+            self.desktop_log("DESKTOP_XDND_FINISHED success=false action=copy items=0 timeout=1".to_string());
+        }
+    }
+
+    /// Item I1: the desktop right-click menu. Items are the
+    /// ones that genuinely act here: Change Wallpaper…
+    /// opens Settings -> Wallpaper (v0.0.229; it used to
+    /// blind-cycle this Place's wallpaper with no preview
+    /// — the exact defect the preview page fixes). (Sort
+    /// By / Use Stacks are omitted — Markhor has no
+    /// desktop-icon layer to sort.)
+    fn open_desktop_menu(&mut self, x: i32, y: i32) {
+        use markhor_appkit::MenuItem;
+        let items = vec![
+            MenuItem::new("New File", "new-file"),
+            MenuItem::new("Create Launcher…", "create-launcher"),
+            MenuItem::separator(),
+            MenuItem::new("Change Wallpaper…", "wallpaper"),
+            MenuItem::new("Display Settings…", "displays"),
+            MenuItem::separator(),
+            MenuItem::new("System Settings…", "settings"),
+        ];
+        self.menu.open(&self.conn, x, y, items);
+        markhor_core::log("markhor-wm", "DESKTOP_MENU_OPEN");
+    }
+
+    fn desktop_menu_action(&mut self, action: &str) {
+        match action {
+            // Item P5c: New File lands in ~/Desktop (visible in
+            // Files; Markhor has no desktop-icon layer by design).
+            "new-file" => {
+                if let Ok(home) = std::env::var("HOME") {
+                    let dir = std::path::PathBuf::from(home).join("Desktop");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let mut name = "Untitled".to_string();
+                    let mut n = 1;
+                    while dir.join(&name).exists() {
+                        n += 1;
+                        name = format!("Untitled {}", n);
+                    }
+                    let target = dir.join(&name);
+                    if std::fs::File::create(&target).is_ok() {
+                        markhor_core::log("markhor-wm", &format!("DESKTOP_NEW_FILE {}", target.display()));
+                        println!("DESKTOP_NEW_FILE {}", target.display());
+                    }
+                }
+            }
+            "create-launcher" => {
+                markhor_core::apps::launch(&["markhor-launcher".into(), "create".into()]);
+            }
+            "wallpaper" => {
+                markhor_core::apps::launch(&["markhor-settings".into(), "--page".into(), "wallpaper".into()]);
+            }
+            "displays" => {
+                markhor_core::apps::launch(&["markhor-settings".into(), "--page".into(), "displays".into()]);
+            }
+            "settings" => {
+                markhor_core::apps::launch(&["markhor-settings".into()]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Publish the rendered wallpaper as _XROOTPMAP_ID.  When no
+    /// wallpaper can be loaded, publish the wallpaper_fallback
+    /// token colour — never the server's default black root.
+    fn apply_root_background(&self) {
+        if let Some(pix) = self.wallpaper_pixmap {
+            let _ = self.conn.change_window_attributes(
+                self.root,
+                &ChangeWindowAttributesAux::new().background_pixmap(pix),
+            );
+            markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.xrootpmap_id, &[pix]);
+            let _ = self.conn.clear_area(false, self.root, 0, 0, 0, 0);
+            // Keep the desktop drop window's background in
+            // sync (comp-off it covers the root; comp-on it is
+            // transparent ARGB and must NOT get the pixmap).
+            if self.desktop_win != 0 && self.comp.is_none() {
+                let _ = self.conn.change_window_attributes(
+                    self.desktop_win,
+                    &ChangeWindowAttributesAux::new().background_pixmap(pix),
+                );
+                let _ = self.conn.clear_area(false, self.desktop_win, 0, 0, 0, 0);
+            }
+            let _ = self.conn.flush();
+            return;
+        }
+        let hex = self.theme.theme.colors.wallpaper_fallback.trim_start_matches('#');
+        let px = u32::from_str_radix(hex, 16).unwrap_or(0xf5f5f7);
+        let _ = self.conn.change_window_attributes(
+            self.root,
+            &ChangeWindowAttributesAux::new().background_pixel(px),
+        );
+        let _ = self.conn.clear_area(false, self.root, 0, 0, 0, 0);
+        if self.desktop_win != 0 && self.comp.is_none() {
+            let _ = self.conn.change_window_attributes(
+                self.desktop_win,
+                &ChangeWindowAttributesAux::new().background_pixel(px),
+            );
+            let _ = self.conn.clear_area(false, self.desktop_win, 0, 0, 0, 0);
+        }
+        // Publish a 1x1 pixmap of the colour as _XROOTPMAP_ID so tools
+        // that read the root pixmap see the desktop colour.
+        if let Ok(pix) = self.conn.generate_id() {
+            if self.conn.create_pixmap(24, pix, self.root, 1, 1).is_ok() {
+                if let Ok(gc) = self.conn.generate_id() {
+                    let _ = self.conn.create_gc(gc, pix, &CreateGCAux::new().foreground(px));
+                    let _ = self.conn.poly_fill_rectangle(pix, gc, &[Rectangle { x: 0, y: 0, width: 1, height: 1 }]);
+                    let _ = self.conn.free_gc(gc);
+                }
+                markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.xrootpmap_id, &[pix]);
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn publish_workarea(&self) {
+        let (x, y, w, h) = self.workarea();
+        println!("WORKAREA x={} y={} w={} h={}", x, y, w, h);
+        markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_workarea, &[x as u32, y as u32, w, h]);
+    }
+
+    /// v0.0.211 (owner maximised-under-Dock defect):
+    /// maximise geometry was snapshotted at maximise
+    /// time, so toggling Dock auto-hide / icon size
+    /// while maximised left the window full-height
+    /// under the Dock. Re-apply the live work area to
+    /// every maximised (not fullscreen) window.
+    fn relayout_maximised(&mut self) {
+        self.publish_workarea();
+        self.enforce_maximised_fullscreen(true);
+    }
+
+    /// v0.0.225 (owner: maximised window under the Dock):
+    /// a maximised/fullscreen client's geometry is OWNED by
+    /// the WM. ConfigureRequest / _NET_MOVERESIZE used to
+    /// apply client-requested geometry over the flag, so an
+    /// app restoring saved geometry (or asking for screen
+    /// size) while flagged maximised slid under the Dock
+    /// and nothing repaired it. Enforce the live work area
+    /// (maximised) / screen (fullscreen, which wins over
+    /// maximised) on every flagged window; change-gated, so
+    /// the 500 ms poll can run it as a cheap repair sweep.
+    /// Returns how many windows were repaired.
+    fn enforce_maximised_fullscreen(&mut self, relayout_log: bool) -> usize {
+        let (x, y, w, h) = self.workarea();
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let tb = self.titlebar();
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        let mut repaired = 0;
+        for win in wins {
+            let target = match self.clients.get(&win) {
+                Some(cl) if cl.fullscreen => Some((
+                    0, tb, sw.max(1) as u32, (sh as i32 - tb).max(1) as u32, true)),
+                Some(cl) if cl.maximised => Some((
+                    x, y + tb, w, h.saturating_sub(tb as u32), false)),
+                _ => None,
+            };
+            let Some((tx, ty, tw, th, fs)) = target else { continue };
+            let changed = match self.clients.get_mut(&win) {
+                Some(cl) if cl.x != tx || cl.y != ty || cl.w != tw || cl.h != th => {
+                    cl.x = tx; cl.y = ty; cl.w = tw; cl.h = th;
+                    true
+                }
+                _ => false,
+            };
+            if changed {
+                repaired += 1;
+                if relayout_log && !fs {
+                    println!("MAXIMISED_RELAYOUT win={} x={} y={} w={} h={}", win, x, y, w, h);
+                }
+                println!(
+                    "{}_GEOMETRY_REPAIRED win={} x={} y={} w={} h={} bottom={}",
+                    if fs { "FULLSCREEN" } else { "MAXIMISED" },
+                    win, tx, ty, tw, th, ty + th as i32);
+                markhor_core::log("markhor-wm", &format!(
+                    "{}_GEOMETRY_REPAIRED win={} bottom={}",
+                    if fs { "FULLSCREEN" } else { "MAXIMISED" }, win, ty + th as i32));
+                self.layout(win);
+            }
+        }
+        repaired
+    }
+
+    fn publish_clients(&self) {
+        let list: Vec<u32> = self.clients.keys().copied().collect();
+        markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_client_list, &list);
+        markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_client_list_stacking, &self.stacking);
+        let active = self.active.unwrap_or(0);
+        markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[active]);
+    }
+
+    fn set_wm_state(&self, c: &Client) {
+        let mut states: Vec<Atom> = Vec::new();
+        if c.maximised || c.fullscreen {
+            states.push(self.atoms.net_wm_state_maximized_horz);
+            states.push(self.atoms.net_wm_state_maximized_vert);
+        }
+        if c.minimised {
+            states.push(self.atoms.net_wm_state_hidden);
+        }
+        if c.fullscreen {
+            states.push(self.atoms.net_wm_state_fullscreen);
+        }
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            c.win,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            32,
+            states.len() as u32,
+            &states.iter().flat_map(|a| a.to_ne_bytes()).collect::<Vec<u8>>(),
+        );
+        let wm_state: u32 = if c.minimised { 3 } else { 1 }; // IconicState / NormalState
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            c.win,
+            self.atoms.wm_state,
+            self.atoms.wm_state,
+            &[wm_state, 0],
+        );
+    }
+
+    fn frame_client(&mut self, win: Window) {
+        let dbg = std::env::var("MARKHOR_WM_DEBUG").is_ok();
+        if self.clients.contains_key(&win) {
+            return;
+        }
+        if dbg {
+            markhor_core::log("markhor-wm", &format!("FRAME_TRY win={:#x}", win));
+        }
+        if self.mc.as_ref().map(|m| m.win) == Some(win) {
+            let _ = self.conn.map_window(win);
+            let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            return;
+        }
+        let Some(geo) = markhor_x11::geometry(&self.conn, win) else {
+            if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} no-geometry", win)); }
+            return;
+        };
+        let attrs = self.conn.get_window_attributes(win).ok().and_then(|c| c.reply().ok());
+        if let Some(a) = attrs {
+            if a.override_redirect {
+                if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} override-redirect", win)); }
+                return;
+            }
+        }
+        // Skip dock/desktop/notification windows by type.
+        let types = markhor_x11::get_cardinals(&self.conn, win, self.atoms.net_wm_window_type);
+        let skip_types = [
+            self.atoms.net_wm_window_type_dock,
+            self.atoms.net_wm_window_type_desktop,
+            self.atoms.net_wm_window_type_notification,
+        ];
+        if types.iter().any(|t| skip_types.contains(t)) {
+            if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} skip-type types={:?}", win, types)); }
+            return;
+        }
+        if dbg {
+            markhor_core::log("markhor-wm", &format!("FRAME_OK win={:#x} geo={}x{}+{}+{}", win, geo.width, geo.height, geo.x, geo.y));
+        }
+        let tb = self.titlebar();
+        let (mut x, mut y, mut w, mut h) = (
+            geo.x as i32,
+            geo.y as i32,
+            geo.width as u32,
+            geo.height as u32,
+        );
+        if x == 0 && y == 0 {
+            // Cascade new windows a little so they don't land under the panel.
+            let n = self.clients.len() as i32;
+            x = 60 + (n % 6) * 28;
+            y = self.theme.metrics.panel_height + 36 + (n % 6) * 28;
+        }
+        // Clamp the whole frame inside the workarea.  The cascade
+        // walks down-right without bound, so a large window
+        // (Firefox 1152x720 as the 4th window) landed with its SE
+        // corner off-screen (frame 1152x748 at 144,120 on 1280x800)
+        // and edge/corner resize became unreachable from the pointer
+        // (daily-driver step 4: SE drag 1152 -> 1152).  macOS never
+        // places a window partly off-screen.
+        let (wax, way, waw, wah) = self.workarea();
+        w = w.min(waw);
+        h = h.min(wah.saturating_sub(tb as u32).max(1));
+        x = x.clamp(wax, (wax + waw as i32 - w as i32).max(wax));
+        y = y.clamp(way + tb, (way + wah as i32 - h as i32).max(way + tb));
+        // Item L: the frame MUST be a depth-32 ARGB window
+        // (border_pixel/background_pixel 0 come with the helper).
+        // It used to be a depth-24 CopyFromParent window: the
+        // titlebar surface's transparent corners were presented
+        // with the alpha dropped, so every framed window showed
+        // opaque BLACK corners on the owner's display.
+        // v0.0.151: opaque surface background pixel. The client
+        // covers the frame interior and the titlebar draw
+        // covers the strip, so transparency there bought
+        // nothing — except a full-window black rect between a
+        // client's death and the frame's destruction on the
+        // comp-off path (measured 57% black frame on app
+        // close), and black expose before the first titlebar
+        // present. Corners stay correct: compositor mask
+        // comp-on, bounding shape comp-off.
+        let frame = match markhor_x11::create_argb_window_bg(
+            &self.conn,
+            self.screen,
+            self.root,
+            x as i16,
+            (y - tb) as i16,
+            w as u16,
+            (h as i32 + tb) as u16,
+            self.visual,
+            self.colormap,
+            EventMask::SUBSTRUCTURE_REDIRECT
+                | EventMask::SUBSTRUCTURE_NOTIFY
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::EXPOSURE
+                | EventMask::ENTER_WINDOW
+                | EventMask::LEAVE_WINDOW,
+            false,
+            0xff00_0000 | self.theme.theme.colors.surface_pixel(),
+        ) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        // Size hints (ICCCM).
+        let (mut min_w, mut min_h, mut max_w, mut max_h) = (1u32, 1u32, u32::MAX, u32::MAX);
+        if let Ok(cookie) = self.conn.get_property(false, win, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, 0, 18) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(vals) = reply.value32() {
+                    let v: Vec<u32> = vals.collect();
+                    if v.len() >= 17 {
+                        let flags = v[0];
+                        if flags & 16 != 0 {
+                            // PMinSize
+                            min_w = v[5].max(1);
+                            min_h = v[6].max(1);
+                        }
+                        if flags & 32 != 0 {
+                            // PMaxSize
+                            max_w = if v[7] == 0 { u32::MAX } else { v[7] };
+                            max_h = if v[8] == 0 { u32::MAX } else { v[8] };
+                        }
+                    }
+                }
+            }
+        }
+        // v0.0.15: corner grips (see Client::grips). Created
+        // unmapped; sync_grips positions/shapes/maps them when
+        // the comp-off rounded frame is visible.
+        let mut grips = [0u32; 4];
+        for (i, zone) in [Zone::NW, Zone::NE, Zone::SW, Zone::SE].iter().enumerate() {
+            if let Ok(g) = self.conn.generate_id() {
+                let aux = CreateWindowAux::new()
+                    .background_pixmap(0u32) // None: retain pixels beneath, never cleared
+                    .border_pixel(0)
+                    .override_redirect(1)
+                    .event_mask(
+                        EventMask::BUTTON_PRESS
+                            | EventMask::BUTTON_RELEASE
+                            | EventMask::POINTER_MOTION
+                            | EventMask::ENTER_WINDOW,
+                    );
+                if self
+                    .conn
+                    .create_window(0, g, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_OUTPUT, 0, &aux)
+                    .is_ok()
+                {
+                    grips[i] = g;
+                    self.grip_of.insert(g, (win, *zone));
+                    let name = self.zone_cursor(*zone);
+                    let size = self.theme.theme.cursor_size;
+                    self.cursors.apply(&self.conn, g, name, size as u32, &self.atoms);
+                }
+            }
+        }
+        let title = markhor_x11::window_title(&self.conn, win, &self.atoms);
+        // Click-to-focus WITHOUT a passive grab: the WM additionally
+        // selects ButtonPress on the client window. X delivers the
+        // event to every selecting client, so the app keeps its own
+        // copy and the WM gets one for focus/raise. (The dwm-style
+        // SYNC grab + ReplayPointer was proven broken under this
+        // Xvfb's Composite overlay: the replayed press never reached
+        // the app — see STATUS.md. The isolated probe in
+        // crates/markhor-x11/examples/grabprobe.rs reproduces both the
+        // working no-compositor case and the broken overlay case.)
+        let _ = self.conn.change_window_attributes(
+            win,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::STRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION,
+            ),
+        );
+        // v0.0.41: the request above can fail wholesale with
+        // BadAccess (ButtonPress is exclusive and the app owns
+        // it — see below), which silently dropped the
+        // PropertyChange selection too: client title changes
+        // never reached the WM and the titlebar kept the stale
+        // title. Select PropertyChange on its own (it is not
+        // exclusive) so WM_NAME/_NET_WM_NAME updates repaint
+        // the title node.
+        let _ = self.conn.change_window_attributes(
+            win,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        );
+        // ButtonPress selection alone does NOT give the WM a copy of
+        // client presses: ButtonPress is an exclusive event — the app
+        // selects it on its own window, so the WM's selection is
+        // refused (BadAccess) and presses never reach the WM (found
+        // by scripts/drag-proof.sh: frame/titlebar presses arrived,
+        // client edge presses did not; click-to-focus between apps
+        // had silently never worked through this path).  The working
+        // mechanism is a passive AnyButton grab with SYNC pointer
+        // mode: the press is frozen and delivered to the WM first;
+        // the WM then either REPLAYS it to the app (ordinary interior
+        // press — the app receives the full gesture as if ungrabbed)
+        // or keeps it (edge/corner press — a WM resize drag, pointer
+        // released to ASYNC so motion flows to the WM).  Both ASYNC
+        // variants were measured broken here: with owner_events true
+        // or false the app received NO ButtonPress at all (xev log),
+        // so app-internal drags (Settings/Files dividers) silently
+        // died — found by scripts/drag-proof.sh.
+        // The grab's event mask decides what the WM receives while
+        // the grab is active: without POINTER_MOTION the WM saw the
+        // press (and set the resize cursor) but never the drag
+        // motion, so client-edge resizes silently did nothing.
+        let _ = self.conn.grab_button(
+            false,
+            win,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+            GrabMode::SYNC,
+            GrabMode::ASYNC,
+            0u32,
+            0u32,
+            x11rb::protocol::xproto::ButtonIndex::ANY,
+            ModMask::ANY,
+        );
+        // v0.0.151: theme-surface background pixel on depth-24
+        // clients — exposed areas (map before first draw,
+        // resize growth, uncover) fill with the surface colour
+        // instead of undefined white/black on the comp-off/RDP
+        // path. Depth-32 clients keep their alpha semantics.
+        if geo.depth == 24 {
+            markhor_x11::set_background_pixel(&self.conn, win, self.theme.theme.colors.surface_pixel());
+        }
+        let _ = self.conn.reparent_window(win, frame, 0, tb as i16);
+        // v0.0.164: apply the work-area-clamped size to the
+        // client itself. The clamp above shrank only the
+        // frame record: on a 1280x720 screen Reminders kept
+        // its 620 px client height inside a 572 px frame
+        // interior, so its bottom (and the Add button) slid
+        // under the Dock. layout() configures the client on
+        // move/resize; manage time must do the same.
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new().x(0).y(tb).width(w).height(h),
+        );
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms.net_frame_extents,
+            AtomEnum::CARDINAL,
+            &[0, 0, tb as u32, 0],
+        );
+        let preset_desktop = markhor_x11::get_cardinals(&self.conn, win, self.atoms.net_wm_desktop)
+            .first()
+            .copied()
+            .filter(|d| *d < self.desktops)
+            .unwrap_or(self.current_desktop);
+        markhor_x11::set_cardinal(&self.conn, win, self.atoms.net_wm_desktop, &[preset_desktop]);
+        let client = Client {
+            win,
+            frame,
+            x,
+            y,
+            w,
+            h,
+            saved: None,
+            maximised: false,
+            fullscreen: false,
+            minimised: false,
+            title,
+            desktop: preset_desktop,
+            min_w,
+            min_h,
+            max_w,
+            max_h,
+            grips,
+        };
+        self.set_wm_state(&client);
+        self.frame_of.insert(frame, win);
+        let on_current = preset_desktop == self.current_desktop;
+        self.clients.insert(win, client.clone());
+        // Item L follow-up (v0.0.14): the corner shapes were only
+        // applied from layout() — i.e. after the first move/resize —
+        // so a freshly mapped window showed black corner triangles
+        // on the non-composited path until it was first dragged.
+        // Apply them at manage time too.
+        self.apply_corner_shapes(&client);
+        if !on_current {
+            self.ignore_unmap.insert(win);
+            let _ = self.conn.unmap_window(frame);
+        }
+        self.stacking.retain(|w| *w != win);
+        self.stacking.push(win);
+        let _ = self.conn.map_window(frame);
+        let _ = self.conn.map_window(win);
+        self.focus(win);
+        self.sync_grips(win);
+        self.draw_frame(win);
+        self.publish_clients();
+        // Raising a frame must not bury always-on-top overlays
+        // (Markpad/Moonlight): re-raise any window carrying
+        // _NET_WM_STATE_ABOVE so the veil stays above normal windows.
+        self.raise_above_windows();
+        let _ = self.conn.flush();
+    }
+
+    /// Re-raise every root child advertising _NET_WM_STATE_ABOVE
+    /// (Markpad, Moonlight). Called after any frame raise.
+    fn raise_above_windows(&self) {
+        let Some(tree) = self.conn.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else {
+            return;
+        };
+        for w in tree.children {
+            let Some(prop) = self
+                .conn
+                .get_property(false, w, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 8)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            let above = prop
+                .value32()
+                .map(|mut vals| vals.any(|v| v == self.atoms.net_wm_state_above))
+                .unwrap_or(false);
+            if above {
+                let _ = self.conn.configure_window(
+                    w,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
+            }
+        }
+    }
+
+    fn unframe(&mut self, win: Window) {
+        self.frame_scenes.remove(&win);
+        self.frame_forced_at.remove(&win);
+        self.frame_last_size.remove(&win);
+        if self.traffic_hover == Some(win) {
+            self.traffic_hover = None;
+        }
+        if let Some(c) = self.clients.remove(&win) {
+            self.frame_of.remove(&c.frame);
+            for g in c.grips {
+                if g != 0 {
+                    self.grip_of.remove(&g);
+                    let _ = self.conn.destroy_window(g);
+                }
+            }
+            self.stacking.retain(|w| *w != win);
+            let _ = self.conn.destroy_window(c.frame);
+            if self.active == Some(win) {
+                self.active = self.stacking.last().copied();
+                if let Some(a) = self.active {
+                    self.focus(a);
+                } else {
+                    markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[0]);
+                }
+            }
+            self.publish_clients();
+        }
+    }
+
+    fn focus(&mut self, win: Window) {
+        let Some(c) = self.clients.get(&win).cloned() else { return };
+        if c.minimised {
+            self.set_minimised(win, false);
+        }
+        self.active = Some(win);
+        self.stacking.retain(|w| *w != win);
+        self.stacking.push(win);
+        let _ = self.conn.configure_window(
+            c.frame,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        // Redraw old + new frames for the active/inactive traffic lights.
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            self.draw_frame(w);
+        }
+        self.publish_clients();
+        // Raising a frame must not bury always-on-top overlays
+        // (Markpad/Moonlight): re-raise any window carrying
+        // _NET_WM_STATE_ABOVE so the veil stays above normal windows.
+        self.raise_above_windows();
+        // Restack/refresh every grip: the raised frame changed
+        // what lies beneath other windows' corner triangles.
+        self.sync_all_grips();
+        let _ = self.conn.flush();
+    }
+
+    fn draw_frame(&mut self, win: Window) {
+        self.draw_frame_inner(win, false);
+    }
+
+    /// Re-present the visible frame strips even when no node
+    /// changed (Map/Configure/Expose/layout: the server may
+    /// have replaced the frame's backing pixmap, so cached
+    /// pixels must land in the final one — the pre-scene code
+    /// redrew unconditionally on those paths for exactly this
+    /// reason). Rasters stay cached; only the present repeats.
+    fn draw_frame_forced(&mut self, win: Window) {
+        self.frame_forced_at.insert(win, std::time::Instant::now());
+        self.draw_frame_inner(win, true);
+    }
+
+    /// v0.0.41 retained-scene titlebar. Nodes: 1 titlebar
+    /// background + hairline + top perimeter, 2 traffic-light
+    /// cluster, 3 centred title (bounds hug the measured text,
+    /// centred, so a title/focus change damages only the text
+    /// strip), 4/5 side perimeter columns, 6 bottom perimeter
+    /// strip. Focus change repaints 2+3 on the old and new
+    /// frames and presents 0 on every other frame (focus()
+    /// still calls draw_frame for all); traffic hover repaints
+    /// node 2 only; a title change node 3 only; unchanged
+    /// frames paint/present 0. Present is clipped to the
+    /// visible regions (titlebar strip, bottom strip, side
+    /// columns — the v0.0.28 strip present) via
+    /// Scene::frame_clipped, comp-off AND comp-on (v0.0.58:
+    /// comp-on used to present the whole frame on every
+    /// forced present because "alpha must clear everywhere" —
+    /// but the interior is covered by the client composite,
+    /// and its transparent pixels only need clearing where
+    /// they are NEW: the first present at a size larger than
+    /// any before. A resize drag forced a whole-frame
+    /// present per ConfigureNotify burst step, ~0.8 Mpx a
+    /// step, the largest single share of the comp-on resize
+    /// presented-Mpx variance). Named delta: title text grayscale
+    /// AA on its transparent retained raster (as Settings
+    /// v0.0.40). All geometry from theme tokens.
+    fn draw_frame_inner(&mut self, win: Window, force_present: bool) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let Some(c) = self.clients.get(&win).cloned() else { return };
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let gen = self.theme.generation;
+        let tb = m.titlebar_height;
+        let w = c.w as i32;
+        let fh = c.h as i32 + tb;
+        if w <= 0 || tb <= 0 || fh <= tb {
+            return;
+        }
+        let active = self.active == Some(win);
+        let glyphs = self.traffic_hover == Some(win);
+        let square = c.maximised || c.fullscreen;
+        let r = (m.window_radius.ceil() as i32).max(1);
+        // Title node bounds: measured text width + spacing_md
+        // padding each side, centred, clamped between the
+        // symmetric traffic-light cluster insets (v0.0.131:
+        // was clamped only to the frame width, so a long
+        // title's ink ran under the traffic lights).
+        let cluster_w = (m.traffic_margin + 3 * m.traffic_diameter + 2 * m.traffic_gap
+            + m.spacing_md)
+            .clamp(1, w);
+        let text_w = {
+            let surf = markhor_render::new_surface(4, 4);
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let (tw, _) = markhor_render::text_size(
+                &ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, &c.title,
+            );
+            tw.ceil() as i32
+        };
+        let (title_x, title_w) =
+            frame_title_geometry(w, text_w, cluster_w, m.spacing_md);
+        {
+            let log = format!(
+                "text_w={} title_x={} title_w={} cluster_w={} w={} title_chars={}",
+                text_w,
+                title_x,
+                title_w,
+                cluster_w,
+                w,
+                c.title.chars().count()
+            );
+            if self.frame_title_log.insert(log.clone()) {
+                println!("FRAME_TITLE {}", log);
+            }
+        }
+        let ver = |tag: &str, extra: &dyn Fn(&mut VersionBuilder)| -> u64 {
+            let mut v = VersionBuilder::new();
+            v.str(tag).u64(gen).str(&t.mode).bool(square);
+            extra(&mut v);
+            v.finish()
+        };
+        let specs = vec![
+            NodeSpec::new(1, Bounds::new(0, 0, w, tb + 1), ver("frame-bg", &|_| {})),
+            NodeSpec::new(
+                2,
+                Bounds::new(0, 0, cluster_w, tb),
+                ver("frame-traffic", &|v: &mut VersionBuilder| {
+                    v.bool(active).bool(glyphs);
+                }),
+            ),
+            NodeSpec::new(
+                3,
+                Bounds::new(title_x, 0, title_w, tb),
+                ver("frame-title", &|v: &mut VersionBuilder| {
+                    v.bool(active).str(&c.title);
+                }),
+            ),
+            NodeSpec::new(4, Bounds::new(0, tb + 1, 1, (fh - tb - 1).max(1)), ver("frame-perim", &|_| {})),
+            NodeSpec::new(5, Bounds::new(w - 1, tb + 1, 1, (fh - tb - 1).max(1)), ver("frame-perim", &|_| {})),
+            NodeSpec::new(
+                6,
+                Bounds::new(1, fh - r - 1, (w - 2).max(1), r + 1),
+                ver("frame-perim", &|_| {}),
+            ),
+        ];
+        let title = c.title.clone();
+        let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| {
+            // Item L: nodes start transparent; only the titlebar
+            // and the 1 px rounded perimeter are painted, so the
+            // frame's corners carry alpha 0 — the compositor
+            // (and, with the bounding shapes, the bare server)
+            // shows the desktop through them instead of black.
+            match id {
+                1 => {
+                    let base = t.colors.c(&t.colors.surface);
+                    if square {
+                        markhor_render::set(ctx, base.with_alpha(1.0));
+                        ctx.rectangle(0.0, 0.0, w as f64, tb as f64);
+                        let _ = ctx.fill();
+                    } else {
+                        ctx.save().unwrap();
+                        markhor_render::rounded_rect(ctx, 0.0, 0.0, w as f64, tb as f64 + m.window_radius, m.window_radius);
+                        let _ = ctx.clip();
+                        markhor_render::vertical_gradient(ctx, 0.0, 0.0, w as f64, tb as f64, base.with_alpha(0.92), base.with_alpha(0.82));
+                        ctx.restore().unwrap();
+                        // Top perimeter (sides/bottom are nodes
+                        // 4-6; the stroke is drawn whole and the
+                        // node raster clips it, so no segment is
+                        // ever double-painted).
+                        markhor_render::stroke_rounded(ctx, 0.5, 0.5, w as f64 - 1.0, fh as f64 - 1.0, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+                    }
+                    // Bottom hairline.
+                    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
+                    ctx.rectangle(0.0, tb as f64 - 1.0, w as f64, 1.0);
+                    let _ = ctx.fill();
+                }
+                2 => {
+                    let d = m.traffic_diameter as f64;
+                    let cy = tb as f64 / 2.0;
+                    let cols = [
+                        t.colors.c(&t.colors.traffic_close),
+                        t.colors.c(&t.colors.traffic_min),
+                        t.colors.c(&t.colors.traffic_max),
+                    ];
+                    // v0.0.19: hovering ANY traffic light shows
+                    // the glyphs on ALL three (drawn vectorially
+                    // — no Apple assets); inactive windows keep
+                    // grey dots.
+                    for i in 0..3 {
+                        let cx = m.traffic_margin as f64 + d / 2.0
+                            + i as f64 * (d + m.traffic_gap as f64);
+                        let col = if active {
+                            cols[i]
+                        } else {
+                            t.colors.c(&t.colors.text_secondary).with_alpha(0.45)
+                        };
+                        ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
+                        markhor_render::set(ctx, col);
+                        let _ = ctx.fill();
+                        if glyphs {
+                            let gr = d * 0.22;
+                            let ink = if active {
+                                Rgba(0.0, 0.0, 0.0, 0.55)
+                            } else {
+                                t.colors.c(&t.colors.text_secondary).with_alpha(0.8)
+                            };
+                            markhor_render::set(ctx, ink);
+                            ctx.set_line_width((d * 0.11).max(1.0));
+                            ctx.set_line_cap(cairo::LineCap::Round);
+                            match i {
+                                0 => {
+                                    ctx.move_to(cx - gr, cy - gr);
+                                    ctx.line_to(cx + gr, cy + gr);
+                                    ctx.move_to(cx + gr, cy - gr);
+                                    ctx.line_to(cx - gr, cy + gr);
+                                }
+                                1 => {
+                                    ctx.move_to(cx - gr, cy);
+                                    ctx.line_to(cx + gr, cy);
+                                }
+                                _ => {
+                                    ctx.move_to(cx - gr, cy);
+                                    ctx.line_to(cx + gr, cy);
+                                    ctx.move_to(cx, cy - gr);
+                                    ctx.line_to(cx, cy + gr);
+                                }
+                            }
+                            let _ = ctx.stroke();
+                        }
+                    }
+                }
+                3 => {
+                    let mut fo = cairo::FontOptions::new().unwrap();
+                    fo.set_antialias(cairo::Antialias::Gray);
+                    ctx.set_font_options(&fo);
+                    let text_col = if active {
+                        t.colors.c(&t.colors.text)
+                    } else {
+                        t.colors.c(&t.colors.text_secondary)
+                    };
+                    markhor_render::draw_text_box_vcenter(
+                        ctx, 0.0, 0.0, title_w as f64, tb as f64,
+                        &m.font_family, m.font_size, markhor_render::Weight::Semibold,
+                        text_col, &title, true,
+                    );
+                }
+                4 | 5 | 6 => {
+                    if !square {
+                        // Node-local: shift so the whole-frame
+                        // stroke lands at frame coordinates; the
+                        // raster clips to this strip/column.
+                        let (ox, oy) = match id {
+                            4 => (0, tb + 1),
+                            5 => (w - 1, tb + 1),
+                            _ => (1, fh - r - 1),
+                        };
+                        ctx.translate(-ox as f64, -oy as f64);
+                        markhor_render::stroke_rounded(ctx, 0.5, 0.5, w as f64 - 1.0, fh as f64 - 1.0, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+                    }
+                }
+                _ => {}
+            }
+        };
+        // v0.0.28 bare-server visible regions, and since
+        // v0.0.58 the composited ones too: titlebar strip
+        // (+1 hairline row), side columns between the strips,
+        // bottom corner strip. Disjoint. Comp-on, the client
+        // composites over the frame interior, so the only
+        // interior pixels that can ever show are transparent
+        // ones under a translucent client — those are cleared
+        // by the first whole-frame present and by the exposed
+        // strips when the frame grows past its previous size
+        // (new backing area is undefined; retained area keeps
+        // the cleared alpha). Shrink/same-size forced presents
+        // (the resize-drag ConfigureNotify burst) present
+        // strips only.
+        let side_h = (fh - r - 1 - (tb + 1)).max(0);
+        let mut regions: Vec<Bounds> = vec![
+            Bounds::new(0, 0, w, tb + 1),
+            Bounds::new(0, tb + 1, 1, side_h),
+            Bounds::new(w - 1, tb + 1, 1, side_h),
+            Bounds::new(1, fh - r - 1, (w - 2).max(1), r + 1),
+        ];
+        if self.comp.is_some() {
+            match self.frame_last_size.get(&win).copied() {
+                None => regions = vec![Bounds::new(0, 0, w, fh)],
+                Some((ow, oh)) => {
+                    if w > ow {
+                        // Newly exposed right strip (below the
+                        // titlebar strip, above the bottom one;
+                        // disjoint from the side columns only
+                        // when ow >= 2 — overlap would double-
+                        // present a column, harmless but counted,
+                        // so start after the old right column).
+                        let x0 = ow.max(1);
+                        if w - 1 > x0 {
+                            regions.push(Bounds::new(x0, tb + 1, w - 1 - x0, side_h));
+                        }
+                    }
+                    if fh > oh {
+                        let y0 = oh.max(tb + 1);
+                        let y1 = fh - r - 1;
+                        if y1 > y0 {
+                            regions.push(Bounds::new(1, y0, (w - 2).max(1), y1 - y0));
+                        }
+                    }
+                }
+            }
+        }
+        self.frame_last_size.insert(win, (w, fh));
+        let conn = &self.conn;
+        let scene = self.frame_scenes.entry(win).or_insert_with(markhor_render::scene::Scene::new);
+        if force_present {
+            scene.invalidate_present();
+        }
+        scene.frame_clipped(conn, c.frame, w, fh, &specs, painter, &regions);
+    }
+
+    fn layout(&mut self, win: Window) {
+        if let Some(c) = self.clients.get(&win).cloned() {
+            let tb = self.titlebar();
+            let _ = self.conn.configure_window(
+                c.frame,
+                &ConfigureWindowAux::new()
+                    .x(c.x)
+                    .y(c.y - tb)
+                    .width(c.w)
+                    .height(c.h + tb as u32),
+            );
+            let _ = self.conn.configure_window(
+                c.win,
+                &ConfigureWindowAux::new().x(0).y(tb).width(c.w).height(c.h),
+            );
+            self.apply_corner_shapes(&c);
+            // Geometry may have replaced the frame's backing
+            // pixmap: re-present the visible strips (comp-off)
+            // / whole frame (comp-on), as the pre-scene layout
+            // did on every call. Node rasters stay cached.
+            self.draw_frame_forced(win);
+            self.sync_grips(win);
+            // v0.0.180 (owner: Dock unresponsive on
+            // full-screen apps): layout is the
+            // maximise/fullscreen/tile path and it
+            // never re-raised _NET_WM_STATE_ABOVE
+            // shell windows, so the fullscreen frame
+            // buried the Dock. Same guarantee as
+            // focus(): shell stays above clients.
+            self.raise_above_windows();
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// v0.0.28 drag fast path: configure geometry ONLY. The full
+    /// layout() redraws the frame surface, reapplies corner
+    /// shapes and resyncs grips — on EVERY motion event that was
+    /// ~1.6 Mpx of PutImage per step of a window drag, which is
+    /// exactly the stutter the owner reported over RDP. The
+    /// titlebar content does not change while moving; corner
+    /// shapes/grips are refreshed once on release (full layout).
+    fn layout_drag(&self, win: Window) {
+        if let Some(c) = self.clients.get(&win).cloned() {
+            let tb = self.titlebar();
+            let _ = self.conn.configure_window(
+                c.frame,
+                &ConfigureWindowAux::new()
+                    .x(c.x)
+                    .y(c.y - tb)
+                    .width(c.w)
+                    .height(c.h + tb as u32),
+            );
+            let _ = self.conn.configure_window(
+                c.win,
+                &ConfigureWindowAux::new().x(0).y(tb).width(c.w).height(c.h),
+            );
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// v0.0.15: position/shape/map (or hide) a client's corner
+    /// grips. Visible only when the rounded frame silhouette is
+    /// the bare-server one: compositor OFF (with the compositor
+    /// on it masks corners itself and the client grab reaches
+    /// the corner zone), not maximised/fullscreen (square
+    /// corners need no grip), not minimised, on the current
+    /// Space, and not mid minimise/restore animation.
+    /// Every call unmaps first: a background-None grip retains
+    /// the pixels beneath it at map time, so remapping is how
+    /// its (invisible) content stays equal to what is beneath
+    /// after moves, resizes, restacks and wallpaper changes.
+    fn sync_grips(&self, win: Window) {
+        use x11rb::protocol::shape::{self, SK, SO};
+        let Some(c) = self.clients.get(&win).cloned() else { return };
+        // During a move/resize drag of this window the pressed
+        // grip holds the implicit pointer grab: unmapping it
+        // would kill the grab and every later motion event.
+        // Reposition only; the release handler syncs again with
+        // the unmap/remap refresh at the final geometry.
+        let dragging = match &self.drag {
+            Drag::Move { win: w, .. } => *w == win,
+            Drag::Resize { win: w, .. } => *w == win,
+            Drag::None => false,
+        };
+        if !dragging {
+            for g in c.grips {
+                if g != 0 {
+                    let _ = self.conn.unmap_window(g);
+                }
+            }
+        }
+        let r = self.theme.metrics.window_radius.ceil() as i32;
+        let animating = self.anim.as_ref().map(|a| a.win) == Some(win);
+        let visible = self.comp.is_none()
+            && !c.maximised
+            && !c.fullscreen
+            && !c.minimised
+            && c.desktop == self.current_desktop
+            && !animating
+            && r >= 2
+            && c.w as i32 > 2 * r
+            && c.h as i32 + self.titlebar() > 2 * r;
+        if !visible {
+            let _ = self.conn.flush();
+            return;
+        }
+        let tb = self.titlebar();
+        let (fx, fy, fw, fh) = (c.x, c.y - tb, c.w as i32, c.h as i32 + tb);
+        // Triangle rows: complement of rounded_rects' inset for
+        // this corner, so grip + frame bounding tile the corner
+        // square with no gap and no overlap.
+        let inset = |dy: i32| -> i32 {
+            let d = (r - dy) as f64;
+            let v = r as f64 - (r as f64 * r as f64 - d * d).max(0.0).sqrt();
+            v.ceil() as i32
+        };
+        for (i, zone) in [Zone::NW, Zone::NE, Zone::SW, Zone::SE].iter().enumerate() {
+            let g = c.grips[i];
+            if g == 0 {
+                continue;
+            }
+            let (gx, gy) = match zone {
+                Zone::NW => (fx, fy),
+                Zone::NE => (fx + fw - r, fy),
+                Zone::SW => (fx, fy + fh - r),
+                _ => (fx + fw - r, fy + fh - r),
+            };
+            let mut rects: Vec<Rectangle> = Vec::new();
+            for dy in 0..r {
+                let width = match zone {
+                    Zone::NW | Zone::NE => inset(dy),
+                    _ => inset(r - 1 - dy),
+                };
+                if width <= 0 {
+                    continue;
+                }
+                let x = match zone {
+                    Zone::NE | Zone::SE => r - width,
+                    _ => 0,
+                };
+                if let Some(last) = rects.last_mut() {
+                    let last: &mut Rectangle = last;
+                    if last.x == x as i16
+                        && last.width == width as u16
+                        && last.y as i32 + last.height as i32 == dy
+                    {
+                        last.height += 1;
+                        continue;
+                    }
+                }
+                rects.push(Rectangle {
+                    x: x as i16,
+                    y: dy as i16,
+                    width: width as u16,
+                    height: 1,
+                });
+            }
+            let _ = self.conn.configure_window(
+                g,
+                &ConfigureWindowAux::new()
+                    .x(gx)
+                    .y(gy)
+                    .width(r as u32)
+                    .height(r as u32)
+                    .sibling(c.frame)
+                    .stack_mode(StackMode::ABOVE),
+            );
+            let _ = shape::rectangles(&self.conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, g, 0, 0, &rects);
+            let _ = shape::rectangles(&self.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, g, 0, 0, &rects);
+            if !dragging {
+                let _ = self.conn.map_window(g);
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn sync_all_grips(&self) {
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            self.sync_grips(w);
+        }
+    }
+
+    /// Item L, non-composited path: an X Shape bounding region
+    /// on the FRAME so the bare X server clips the whole framed
+    /// window (the client is clipped by its parent's shape) to
+    /// the same rounded silhouette the compositor masks to.
+    /// Maximised/fullscreen windows are square: shapes reset.
+    fn apply_corner_shapes(&self, c: &Client) {
+        use x11rb::protocol::shape::{self, SK, SO};
+        let tb = self.titlebar();
+        // Shapes exist ONLY for the bare-server path. With the
+        // compositor running, it masks the corners itself, and a
+        // bounding shape would do active harm: a point outside
+        // the parent's bounding shape can never be delivered to
+        // the client inside it, so the 5 px corner resize zone
+        // (which lives in the rounded cut) became unreachable
+        // and corner drags silently did nothing (v0.0.14
+        // daily-driver, Firefox + Calculator alike).
+        if self.comp.is_some() {
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, 0u32);
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.win, 0, 0, 0u32);
+            return;
+        }
+        // Only the FRAME is shaped. The frame's INPUT shape is
+        // reset to the full rectangle so its corner zones
+        // (titlebar buttons, resize grips) keep receiving
+        // presses the rounded silhouette would otherwise cut.
+        // The CLIENT is deliberately left unshaped: its passive
+        // SYNC grab (the resize mechanism for the E/S edges and
+        // bottom corners, which live inside the client) stops
+        // activating for presses in the corner triangles once
+        // the client carries a rounded bounding shape — the
+        // 5 px resize zone and the corner cut are the same
+        // pixels (v0.0.14 daily-driver: corner resize died).
+        // The client's square bottom corners are still clipped
+        // visually, because a child window is clipped by its
+        // parent's bounding shape.
+        let frame_input = [Rectangle { x: 0, y: 0, width: c.w as u16, height: (c.h as i32 + tb) as u16 }];
+        let _ = shape::rectangles(&self.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, c.frame, 0, 0, &frame_input);
+        if c.maximised || c.fullscreen {
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, 0u32);
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.win, 0, 0, 0u32);
+            return;
+        }
+        let r = self.theme.metrics.window_radius.round() as i32;
+        let frame_rects = rounded_rects(c.w as i32, c.h as i32 + tb, r, true, true);
+        let _ = shape::rectangles(&self.conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, c.frame, 0, 0, &frame_rects);
+        // Un-shape the client in case an earlier layout in this
+        // session shaped it (pre-fix builds did).
+        let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.win, 0, 0, 0u32);
+    }
+
+    fn set_maximised(&mut self, win: Window, on: bool) {
+        let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        if on && !c.maximised {
+            c.saved = Some((c.x, c.y, c.w, c.h));
+            let (x, y, w, h) = self.workarea();
+            c.x = x;
+            c.y = y + self.titlebar();
+            c.w = w;
+            c.h = h.saturating_sub(self.titlebar() as u32);
+            c.maximised = true;
+        } else if !on && c.maximised {
+            if let Some((x, y, w, h)) = c.saved.take() {
+                c.x = x;
+                c.y = y;
+                c.w = w;
+                c.h = h;
+            }
+            c.maximised = false;
+        } else {
+            return;
+        }
+        self.set_wm_state(&c);
+        self.clients.insert(win, c);
+        self.layout(win);
+    }
+
+    fn set_fullscreen(&mut self, win: Window, on: bool) {
+        let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        if on && !c.fullscreen {
+            c.saved = Some((c.x, c.y, c.w, c.h));
+            let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+            c.x = 0;
+            c.y = self.titlebar();
+            c.w = sw as u32;
+            c.h = (sh as i32 - self.titlebar()).max(1) as u32;
+            c.fullscreen = true;
+        } else if !on && c.fullscreen {
+            if let Some((x, y, w, h)) = c.saved.take() {
+                c.x = x;
+                c.y = y;
+                c.w = w;
+                c.h = h;
+            }
+            c.fullscreen = false;
+        } else {
+            return;
+        }
+        self.set_wm_state(&c);
+        self.clients.insert(win, c);
+        self.layout(win);
+    }
+
+    /// Effective minimise/restore duration: the v0.0.19 split
+    /// MotionKind::Minimise token (× animation_scale), or 0
+    /// (instant) under Reduce Motion — Metrics::motion_ms owns
+    /// both rules.
+    /// v0.0.28: reduced-effects profile active? (Settings >
+    /// Motion > Performance; auto = compositor off = the
+    /// software/remote RDP path.)
+    fn reduced(&self) -> bool {
+        self.theme.metrics.reduced_performance(self.comp.is_none())
+    }
+
+    fn anim_duration_ms(&self) -> u64 {
+        self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced())
+    }
+
+    /// v0.0.19 genie/scale target: the centre of this app's Dock
+    /// icon, as published by markhor-dock in the root property
+    /// _MARKHOR_DOCK_ICON_CENTERS (lines "key\tx\ty", keyed by
+    /// WM_CLASS/instance plus pinned id/label/exec aliases, at
+    /// resting — unmagnified — geometry). There was no prior
+    /// Dock→WM position IPC (_NET_WM_ICON is the app's icon
+    /// image, not a position), so the Dock publishes and the WM
+    /// reads it fresh at minimise/restore start. Returns
+    /// (centre, class) or None when the Dock has no icon for the
+    /// app (show_running off + unpinned, Dock not running yet).
+    fn dock_icon_centre(&self, win: Window) -> Option<((i32, i32), String)> {
+        let (instance, class) = markhor_x11::window_class(&self.conn, win);
+        let key = if !class.is_empty() { class } else { instance.clone() };
+        if key.is_empty() {
+            return None;
+        }
+        let atom = self.conn.intern_atom(false, b"_MARKHOR_DOCK_ICON_CENTERS").ok()?.reply().ok()?.atom;
+        let reply = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::ANY, 0, 16384)
+            .ok()?
+            .reply()
+            .ok()?;
+        let text = String::from_utf8_lossy(&reply.value);
+        for want in [key.as_str(), instance.as_str()] {
+            if want.is_empty() {
+                continue;
+            }
+            for line in text.lines() {
+                let mut parts = line.split('\t');
+                let (Some(k), Some(xs), Some(ys)) = (parts.next(), parts.next(), parts.next()) else {
+                    continue;
+                };
+                if k.eq_ignore_ascii_case(want) {
+                    if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                        return Some(((x, y), key.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn set_minimised(&mut self, win: Window, on: bool) {
+        let Some(c) = self.clients.get(&win).cloned() else { return };
+        if c.minimised == on {
+            return;
+        }
+        let dur = self.anim_duration_ms();
+        if dur == 0 {
+            // Instant path: publish a 0 measured duration so proofs
+            // can tell Reduce Motion / zero scale from an animation.
+            markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.markhor_last_anim_ms, &[0]);
+            self.set_minimised_now(win, on);
+            return;
+        }
+        if self.anim.is_some() {
+            // One animation at a time; a second request applies now.
+            self.set_minimised_now(win, on);
+            return;
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let tb = self.titlebar();
+        // Minimise effect (dock.toml, Settings → Desktop & Dock):
+        // "scale" shrinks the frame toward a small rect at the Dock
+        // (the default); "slide" keeps the window's x/width and
+        // sinks it into the bottom edge.
+        let effect = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+            .get("minimise_effect")
+            .and_then(|v| v.as_str())
+            .unwrap_or("scale")
+            .to_string();
+        // v0.0.19: genie AND scale target the app's own Dock icon
+        // centre (shared dock_rect code); slide keeps the window's
+        // x/width by definition and sinks to the icon's y. Unknown
+        // icon (no Dock entry) falls back to bottom-centre.
+        let icon = self.dock_icon_centre(win);
+        let (target_cx, target_cy, source) = match &icon {
+            Some(((x, y), _)) => (*x, *y, "dock"),
+            None => (sw as i32 / 2, sh as i32 - 3, "fallback"),
+        };
+        let class = icon
+            .as_ref()
+            .map(|(_, k)| k.clone())
+            .unwrap_or_else(|| {
+                let (instance, class) = markhor_x11::window_class(&self.conn, win);
+                if !class.is_empty() { class } else { instance }
+            });
+        let dock_rect = if effect == "slide" {
+            (c.x, target_cy - 3, c.w, 6u32)
+        } else if effect == "genie" {
+            (target_cx - 24, target_cy - 3, 48u32, 6u32)
+        } else {
+            (target_cx - 40, target_cy - 3, 80u32, 6u32)
+        };
+        println!(
+            "GENIE_TARGET class={} x={} y={} source={}",
+            class,
+            dock_rect.0 + dock_rect.2 as i32 / 2,
+            dock_rect.1 + dock_rect.3 as i32 / 2,
+            source
+        );
+        markhor_core::log(
+            "markhor-wm",
+            &format!(
+                "GENIE_TARGET class={} x={} y={} source={}",
+                class,
+                dock_rect.0 + dock_rect.2 as i32 / 2,
+                dock_rect.1 + dock_rect.3 as i32 / 2,
+                source
+            ),
+        );
+        // v0.0.28: genie -> plain scale in the reduced profile
+        // (per-frame geometry churn is what RDP chokes on).
+        let genie = effect == "genie" && !self.reduced();
+        let frame_rect = (c.x, c.y - tb, c.w, c.h + tb as u32);
+        if on {
+            self.anim = Some(Anim {
+                win,
+                from: frame_rect,
+                to: dock_rect,
+                start: std::time::Instant::now(),
+                dur_ms: dur,
+                minimise: true,
+                genie,
+            });
+        } else {
+            // Restore: apply the state change + map at full geometry
+            // first (same flush cycle), then shrink to the Dock rect
+            // and animate back out — no full-size flash is painted
+            // because the paint block runs after this event.
+            self.set_minimised_now(win, false);
+            self.apply_frame_rect(&c, dock_rect);
+            self.anim = Some(Anim {
+                win,
+                from: dock_rect,
+                to: frame_rect,
+                start: std::time::Instant::now(),
+                dur_ms: dur,
+                minimise: false,
+                genie,
+            });
+        }
+        if let Some(comp) = &mut self.comp {
+            comp.dirty = true;
+        }
+        self.sync_grips(win);
+        let _ = self.conn.flush();
+    }
+
+    /// Configure a client's frame + client window to an explicit
+    /// frame rect (animation steps; layout() remains the authority
+    /// for the stored geometry).
+    fn apply_frame_rect(&self, c: &Client, r: (i32, i32, u32, u32)) {
+        let tb = self.titlebar();
+        let _ = self.conn.configure_window(
+            c.frame,
+            &ConfigureWindowAux::new().x(r.0).y(r.1).width(r.2).height(r.3),
+        );
+        let ch = r.3.saturating_sub(tb as u32).max(1);
+        let _ = self.conn.configure_window(
+            c.win,
+            &ConfigureWindowAux::new().x(0).y(tb).width(r.2).height(ch),
+        );
+    }
+
+    /// Arm/extend the settle window for a window whose backing
+    /// pixmap may still be finalising (map/configure/unmap/
+    /// fresh frame). Region-scoped during motion; the full
+    /// paint is debounced to settle expiry in
+    /// paint_compositor (v0.0.151).
+    fn arm_settle(&mut self, win: Option<Window>) {
+        self.settle_until = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(self.theme.metrics.compositor_settle_ms),
+        );
+        if let Some(w) = win {
+            if !self.settle_windows.contains(&w) {
+                self.settle_windows.push(w);
+            }
+        }
+    }
+
+    /// Compositor paint, paced + settle-aware (v0.0.151).
+    /// Called after every event and on idle wakes so a paced
+    /// (deferred) paint or a settle expiry never waits for
+    /// unrelated input. Damage coalesces while pacing defers.
+    fn paint_compositor(&mut self) {
+        // Settle: region repaints while open, one full paint
+        // on expiry (motion stopped for the whole window).
+        if let Some(until) = self.settle_until {
+            if std::time::Instant::now() < until {
+                let wins = self.settle_windows.clone();
+                if let Some(c) = &mut self.comp {
+                    for w in wins {
+                        c.note_window(w);
+                    }
+                    c.dirty = true;
+                }
+            } else {
+                self.settle_until = None;
+                self.settle_windows.clear();
+                if let Some(c) = &mut self.comp {
+                    c.request_full();
+                }
+            }
+        }
+        let dirty = self.comp.as_ref().map(|c| c.dirty).unwrap_or(false);
+        if !dirty {
+            return;
+        }
+        // Pace to the frame-interval token: full profile
+        // frame_fps (60 default), reduced keeps
+        // remote_frame_fps. The first paint is immediate.
+        let interval = self.theme.metrics.frame_interval_ms(self.reduced());
+        if let Some(last) = self.last_comp_paint {
+            if last.elapsed() < std::time::Duration::from_millis(interval) {
+                return; // coalesce; idle wake paints when due
+            }
+        }
+        let fresh: Vec<Window> = match &mut self.comp {
+            Some(c) if c.dirty => {
+                // Window drop shadows (v0.0.9): every framed,
+                // non-maximised window casts the token shadow.
+                c.shadow_for = self
+                    .clients
+                    .values()
+                    .filter(|cl| !cl.maximised && !cl.fullscreen)
+                    .map(|cl| cl.frame)
+                    .collect();
+                c.shadow_radius = self.theme.metrics.shadow_radius;
+                c.shadow_alpha = self.theme.metrics.shadow_alpha;
+                c.shadow_offset_y = self.theme.metrics.shadow_offset_y;
+                c.shadow_corner = self.theme.metrics.window_radius;
+                // Item L: rounded-corner masks for framed windows
+                // (maximised/fullscreen stay square, like macOS).
+                c.corner_radius = self.theme.metrics.window_radius.round() as i32;
+                c.round_full = self
+                    .clients
+                    .values()
+                    .filter(|cl| !cl.maximised && !cl.fullscreen)
+                    .map(|cl| cl.frame)
+                    .collect();
+                c.round_bottom = self
+                    .clients
+                    .values()
+                    .filter(|cl| !cl.maximised && !cl.fullscreen)
+                    .map(|cl| cl.win)
+                    .collect();
+                let (sw2, sh2) = markhor_x11::screen_size(&self.conn, self.screen);
+                let px = markhor_theme::Colors::pixel_of(&self.theme.theme.colors.background);
+                let (fresh, area) = c.paint(&self.conn, self.root, sw2, sh2, px);
+                if area > 0 {
+                    markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.markhor_last_paint_area, &[area.min(u32::MAX as u64) as u32]);
+                }
+                fresh
+            }
+            _ => Vec::new(),
+        };
+        self.last_comp_paint = Some(std::time::Instant::now());
+        // Frames whose backing pixmap was named for the first
+        // time in that paint get their decorations redrawn
+        // (see comp::paint).
+        if !fresh.is_empty() {
+            let mut redrawn: Vec<Window> = Vec::new();
+            for w in &fresh {
+                if let Some(&client) = self.frame_of.get(w) {
+                    self.draw_frame_forced(client);
+                    redrawn.push(*w);
+                }
+            }
+            // Arm the settle window ONLY when a frame was
+            // redrawn (client windows re-name on every damage
+            // paint; arming there would settle after every
+            // keystroke). Map/Configure/Unmap arm their own.
+            if !redrawn.is_empty() && self.settle_until.is_none() {
+                for w in redrawn {
+                    self.arm_settle(Some(w));
+                }
+            }
+            if let Some(c) = &mut self.comp {
+                if self.settle_until.is_some() {
+                    c.dirty = true;
+                }
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Advance the running animation (called every loop iteration).
+    fn tick_anim(&mut self) {
+        if self.anim.is_none() {
+            return;
+        }
+        // v0.0.28 frame pacing: cap animation frames at the
+        // profile rate (30 fps reduced) instead of every 8 ms
+        // loop pass (~125 fps of full-window geometry churn).
+        let interval = self.theme.metrics.frame_interval_ms(self.reduced());
+        if self.last_anim_tick.elapsed() < std::time::Duration::from_millis(interval) {
+            return;
+        }
+        self.last_anim_tick = std::time::Instant::now();
+        let Some(a) = &self.anim else { return };
+        let (win, minimise) = (a.win, a.minimise);
+        let elapsed = a.start.elapsed().as_millis() as u64;
+        let t = if a.dur_ms == 0 {
+            1.0
+        } else {
+            (elapsed as f64 / a.dur_ms as f64).min(1.0)
+        };
+        // Ease-out cubic.
+        let e = 1.0 - (1.0 - t).powi(3);
+        let li = |f: i32, t2: i32| f + ((t2 - f) as f64 * e) as i32;
+        let lu = |f: u32, t2: u32| (f as f64 + (t2 as f64 - f as f64) * e).max(1.0) as u32;
+        let rect = if a.genie {
+            // Per-component easing (see Anim::genie): width and x
+            // funnel on a smoothstep; height squash is delayed to
+            // the last 65% and the rect stays bottom-anchored, so
+            // the window pours downward into the Dock.
+            let ss = |u: f64| u * u * (3.0 - 2.0 * u);
+            let ew = ss(t);
+            let eh = ss(((t - 0.35) / 0.65).clamp(0.0, 1.0));
+            let w = (a.from.2 as f64 + (a.to.2 as f64 - a.from.2 as f64) * ew).max(1.0) as u32;
+            let h = (a.from.3 as f64 + (a.to.3 as f64 - a.from.3 as f64) * eh).max(1.0) as u32;
+            let x = a.from.0 + ((a.to.0 - a.from.0) as f64 * ew) as i32;
+            let bottom_from = a.from.1 + a.from.3 as i32;
+            let bottom_to = a.to.1 + a.to.3 as i32;
+            let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh) as i32;
+            (x, bottom - h as i32, w, h)
+        } else {
+            (
+                li(a.from.0, a.to.0),
+                li(a.from.1, a.to.1),
+                lu(a.from.2, a.to.2),
+                lu(a.from.3, a.to.3),
+            )
+        };
+        if let Some(c) = self.clients.get(&win).cloned() {
+            self.apply_frame_rect(&c, rect);
+        }
+        if let Some(comp) = &mut self.comp {
+            // Animations need FULL repaints: region painting only
+            // repaints the window's CURRENT box, so the area the
+            // window vacated kept its stale full-size pixels (the
+            // genie mid-flight capture showed a frameless ghost of
+            // the un-minimised window). Animations are short; the
+            // full-screen paint per tick is the right trade.
+            comp.request_full();
+            comp.dirty = true;
+        }
+        if t >= 1.0 {
+            let measured = self.anim.take().map(|a| a.start.elapsed().as_millis() as u32).unwrap_or(0);
+            markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.markhor_last_anim_ms, &[measured]);
+            if minimise {
+                self.set_minimised_now(win, true);
+            } else {
+                self.layout(win); // snap to the exact stored geometry
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn set_minimised_now(&mut self, win: Window, on: bool) {
+        let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        if c.minimised == on {
+            return;
+        }
+        c.minimised = on;
+        if on && self.traffic_hover == Some(win) {
+            self.traffic_hover = None;
+        }
+        self.ignore_unmap.insert(win);
+        if on {
+            let _ = self.conn.unmap_window(c.frame);
+        } else {
+            let _ = self.conn.map_window(c.frame);
+            let _ = self.conn.map_window(c.win);
+        }
+        self.set_wm_state(&c);
+        self.clients.insert(win, c);
+        if on && self.active == Some(win) {
+            self.active = self
+                .stacking
+                .iter()
+                .rev()
+                .find(|w| **w != win && !self.clients.get(w).map(|c| c.minimised).unwrap_or(true))
+                .copied();
+            if let Some(a) = self.active {
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, a, Time::CURRENT_TIME);
+            }
+        }
+        self.publish_clients();
+        self.sync_grips(win);
+        let _ = self.conn.flush();
+    }
+
+    fn close_client(&self, win: Window) {
+        // Prefer WM_DELETE_WINDOW; fall back to killing the client.
+        let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
+        if protocols.contains(&self.atoms.wm_delete_window) {
+            let ev = ClientMessageEvent::new(
+                32,
+                win,
+                self.atoms.wm_protocols,
+                [self.atoms.wm_delete_window, 0, 0, 0, 0],
+            );
+            let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, ev);
+        } else {
+            let _ = self.conn.kill_client(win);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn zone_at(&self, c: &Client, fx: i32, fy: i32) -> Zone {
+        let tb = self.titlebar();
+        let border = self.theme.metrics.resize_border.max(1);
+        let corner = self.theme.metrics.resize_corner.max(1);
+        let fw = c.w as i32;
+        let fh = c.h as i32 + tb;
+        if fy < tb {
+            // The top few pixels are the north resize edge (with the
+            // corners taking priority); the rest of the strip is the
+            // draggable titlebar.
+            if fy <= 3 {
+                if fx < corner {
+                    return Zone::NW;
+                }
+                if fx > fw - corner {
+                    return Zone::NE;
+                }
+                return Zone::N;
+            }
+            if fx < corner && fy < corner {
+                return Zone::NW;
+            }
+            if fx > fw - corner && fy < corner {
+                return Zone::NE;
+            }
+            return Zone::Titlebar;
+        }
+        let west = fx <= border;
+        let east = fx >= fw - border;
+        let south = fy >= fh - border;
+        match (west, east, south) {
+            (true, _, true) => Zone::SW,
+            (_, true, true) => Zone::SE,
+            (true, _, _) => Zone::W,
+            (_, true, _) => Zone::E,
+            (_, _, true) => Zone::S,
+            _ => Zone::Client,
+        }
+    }
+
+    /// Resize zone for a press/motion INSIDE the client window.  The
+    /// frame is exactly client-sized (plus the titlebar strip), so
+    /// the E/S/W edges and the bottom corners are covered by the
+    /// client itself: a press there arrives as a client event, and
+    /// without this mapping edge resize would be focus-only (found
+    /// by scripts/drag-proof.sh — no earlier proof ever dragged a
+    /// real edge).  The north edge lives on the frame's titlebar
+    /// strip (see zone_at).
+    fn client_zone(&self, c: &Client, ex: i32, ey: i32) -> Zone {
+        let border = self.theme.metrics.resize_border.max(1);
+        let west = ex <= border;
+        let east = ex >= c.w as i32 - border;
+        let south = ey >= c.h as i32 - border;
+        match (west, east, south) {
+            (true, _, true) => Zone::SW,
+            (_, true, true) => Zone::SE,
+            (true, _, _) => Zone::W,
+            (_, true, _) => Zone::E,
+            (_, _, true) => Zone::S,
+            _ => Zone::Client,
+        }
+    }
+
+    fn zone_cursor(&self, zone: Zone) -> &'static str {
+        match zone {
+            Zone::N | Zone::S => "ns-resize",
+            Zone::E | Zone::W => "ew-resize",
+            Zone::NE | Zone::SW => "nesw-resize",
+            Zone::NW | Zone::SE => "nwse-resize",
+            _ => "left_ptr",
+        }
+    }
+
+    fn traffic_hit(&self, c: &Client, fx: i32, fy: i32) -> Option<usize> {
+        let m = &self.theme.metrics;
+        if fy < 0 || fy >= m.titlebar_height {
+            return None;
+        }
+        let d = m.traffic_diameter;
+        for i in 0..3 {
+            let cx = m.traffic_margin + d / 2 + i as i32 * (d + m.traffic_gap);
+            if (fx - cx).abs() <= d / 2 + 2 && (fy - m.titlebar_height / 2).abs() <= d / 2 + 2 {
+                return Some(i as usize);
+            }
+        }
+        None
+    }
+
+    fn handle_button_press(&mut self, frame: Window, root_x: i32, root_y: i32, event_x: i32, event_y: i32) {
+        let Some(&win) = self.frame_of.get(&frame) else { return };
+        let c = match self.clients.get(&win) {
+            Some(c) => c.clone(),
+            None => return,
+        };
+        self.focus(win);
+        if let Some(hit) = self.traffic_hit(&c, event_x, event_y) {
+            match hit {
+                0 => self.close_client(win),
+                1 => self.set_minimised(win, true),
+                _ => {
+                    let on = !c.maximised;
+                    self.set_maximised(win, on);
+                }
+            }
+            return;
+        }
+        let zone = self.zone_at(&c, event_x, event_y);
+        // Double-click on the titlebar toggles maximise. The
+        // interval is the double_click_ms metrics token (v0.0.8),
+        // set in Settings → Mouse & Trackpad and read live.
+        let now = now_ms();
+        if zone == Zone::Titlebar {
+            let (lt, lx, ly) = self.last_click;
+            if now - lt < self.theme.metrics.double_click_ms as u64 && (root_x - lx).abs() < 6 && (root_y - ly).abs() < 6 {
+                let on = !c.maximised;
+                self.set_maximised(win, on);
+                self.last_click = (0, 0, 0);
+                return;
+            }
+        }
+        self.last_click = (now, root_x, root_y);
+        match zone {
+            Zone::Titlebar => {
+                self.drag = Drag::Move {
+                    win,
+                    dx: root_x - c.x,
+                    dy: root_y - c.y,
+                    was_max: c.maximised,
+                    start_x: root_x,
+                };
+            }
+            Zone::Client => {}
+            z => {
+                self.drag = Drag::Resize {
+                    win,
+                    zone: z,
+                    sx: root_x,
+                    sy: root_y,
+                    geo: (c.x, c.y, c.w, c.h),
+                };
+                let name = self.zone_cursor(z);
+                let size = self.theme.theme.cursor_size;
+                let frame_id = c.frame;
+                self.cursors.apply(&self.conn, frame_id, name, size as u32, &self.atoms);
+            }
+        }
+    }
+
+    fn handle_motion(&mut self, root_x: i32, root_y: i32) {
+        match &self.drag {
+            Drag::Move { win, dx, dy, was_max, start_x } => {
+                let (win, dx, dy, was_max, start_x) = (*win, *dx, *dy, *was_max, *start_x);
+                if let Some(mut c) = self.clients.get(&win).cloned() {
+                    if was_max && (root_x - start_x).abs() > 8 {
+                        // Dragging a maximised window un-maximises it,
+                        // keeping the pointer's relative titlebar position.
+                        let rel = (root_x - c.x) as f64 / c.w.max(1) as f64;
+                        self.set_maximised(win, false);
+                        if let Some(nc) = self.clients.get(&win).cloned() {
+                            c = nc;
+                            let new_dx = (c.w as f64 * rel) as i32;
+                            self.drag = Drag::Move {
+                                win,
+                                dx: new_dx,
+                                dy,
+                                was_max: false,
+                                start_x: root_x,
+                            };
+                            c.x = root_x - new_dx;
+                            c.y = root_y - dy + self.titlebar();
+                            // dy was measured from client y; keep simple:
+                            c.y = root_y - (self.titlebar() / 2);
+                            self.clients.insert(win, c);
+                            self.layout(win);
+                            return;
+                        }
+                    }
+                    if !c.maximised {
+                        c.x = root_x - dx;
+                        c.y = root_y - dy;
+                        self.clients.insert(win, c);
+                        self.layout_drag(win);
+                    }
+                }
+            }
+            Drag::Resize { win, zone, sx, sy, geo } => {
+                let (win, zone, sx, sy, geo) = (*win, *zone, *sx, *sy, *geo);
+                if let Some(mut c) = self.clients.get(&win).cloned() {
+                    let (gx, gy, gw, gh) = geo;
+                    let dxr = root_x - sx;
+                    let dyr = root_y - sy;
+                    let (mut nx, mut ny, mut nw, mut nh) = (gx, gy, gw as i32, gh as i32);
+                    match zone {
+                        Zone::E => nw = gw as i32 + dxr,
+                        Zone::W => {
+                            nw = gw as i32 - dxr;
+                            nx = gx + dxr;
+                        }
+                        Zone::S => nh = gh as i32 + dyr,
+                        Zone::N => {
+                            nh = gh as i32 - dyr;
+                            ny = gy + dyr;
+                        }
+                        Zone::SE => {
+                            nw = gw as i32 + dxr;
+                            nh = gh as i32 + dyr;
+                        }
+                        Zone::SW => {
+                            nw = gw as i32 - dxr;
+                            nx = gx + dxr;
+                            nh = gh as i32 + dyr;
+                        }
+                        Zone::NE => {
+                            nw = gw as i32 + dxr;
+                            nh = gh as i32 - dyr;
+                            ny = gy + dyr;
+                        }
+                        Zone::NW => {
+                            nw = gw as i32 - dxr;
+                            nx = gx + dxr;
+                            nh = gh as i32 - dyr;
+                            ny = gy + dyr;
+                        }
+                        _ => {}
+                    }
+                    // Clamp to ICCCM hints; keep position anchored when the
+                    // west/north edge is clamped.
+                    let clamped_w = (nw as u32).clamp(c.min_w.max(40), c.max_w);
+                    let clamped_h = (nh as u32).clamp(c.min_h.max(40), c.max_h);
+                    if matches!(zone, Zone::W | Zone::NW | Zone::SW) {
+                        nx = gx + (gw as i32 - clamped_w as i32);
+                    }
+                    if matches!(zone, Zone::N | Zone::NW | Zone::NE) {
+                        ny = gy + (gh as i32 - clamped_h as i32);
+                    }
+                    c.x = nx;
+                    c.y = ny;
+                    c.w = clamped_w;
+                    c.h = clamped_h;
+                    c.maximised = false;
+                    self.clients.insert(win, c);
+                    self.layout_drag(win);
+                }
+            }
+            Drag::None => {}
+        }
+    }
+
+    fn switch_desktop(&mut self, n: u32) {
+        if let Some(c) = &mut self.comp {
+            c.request_full();
+        }
+        if n >= self.desktops || n == self.current_desktop {
+            return;
+        }
+        self.current_desktop = n;
+        markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_current_desktop, &[n]);
+        self.refresh_wallpaper(false);
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            let c = match self.clients.get(&w) {
+                Some(c) => c.clone(),
+                None => continue,
+            };
+            self.ignore_unmap.insert(w);
+            if c.desktop == n {
+                if !c.minimised {
+                    let _ = self.conn.map_window(c.frame);
+                    let _ = self.conn.map_window(c.win);
+                }
+            } else {
+                let _ = self.conn.unmap_window(c.frame);
+            }
+        }
+        // Focus the topmost window of the new desktop.
+        let target = self
+            .stacking
+            .iter()
+            .rev()
+            .find(|w| {
+                self.clients
+                    .get(w)
+                    .map(|c| c.desktop == n && !c.minimised)
+                    .unwrap_or(false)
+            })
+            .copied();
+        self.sync_all_grips();
+        if let Some(t) = target {
+            self.focus(t);
+        } else {
+            self.active = None;
+            markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[0]);
+            self.publish_clients();
+        }
+        if let Some(c) = &mut self.comp {
+            c.dirty = true;
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Item N6: Mission Deck "+" — grow the Space count
+    /// (cap 16, the macOS practical limit) and republish
+    /// _NET_NUMBER_OF_DESKTOPS.
+    fn add_desktop(&mut self) {
+        if self.desktops >= 16 {
+            return;
+        }
+        self.desktops += 1;
+        markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_number_of_desktops, &[self.desktops]);
+        println!("MC_SPACE_ADDED count={}", self.desktops);
+        markhor_core::log("markhor-wm", &format!("MC_SPACE_ADDED count={}", self.desktops));
+        let _ = self.conn.flush();
+    }
+
+    /// Item N6: remove an EMPTY, non-current Place from Mission
+    /// Control. Windows on later Places shift down one index
+    /// (their _NET_WM_DESKTOP is republished); the current
+    /// desktop index shifts too when it sat after the removed
+    /// one. Refuses quietly when the Space is occupied, is the
+    /// current one, or is the last Space.
+    fn remove_desktop(&mut self, d: u32) {
+        if self.desktops <= 1 || d >= self.desktops || d == self.current_desktop {
+            return;
+        }
+        if self.clients.values().any(|c| c.desktop == d) {
+            return;
+        }
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            if let Some(mut c) = self.clients.get(&w).cloned() {
+                if c.desktop > d {
+                    c.desktop -= 1;
+                    markhor_x11::set_cardinal(&self.conn, w, self.atoms.net_wm_desktop, &[c.desktop]);
+                    self.clients.insert(w, c);
+                }
+            }
+        }
+        if self.current_desktop > d {
+            self.current_desktop -= 1;
+            markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_current_desktop, &[self.current_desktop]);
+        }
+        self.desktops -= 1;
+        markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_number_of_desktops, &[self.desktops]);
+        // v0.0.229: per-Place wallpaper overrides shift
+        // with their windows (they used to stay behind
+        // and silently rebind to the wrong Space).
+        let mut store = markhor_theme::wallpaper::Store::load();
+        if store.remove_space(d as usize) {
+            let _ = store.save();
+        }
+        self.refresh_wallpaper(false);
+        self.publish_clients();
+        println!("MC_SPACE_REMOVED index={} count={}", d, self.desktops);
+        markhor_core::log("markhor-wm", &format!("MC_SPACE_REMOVED index={} count={}", d, self.desktops));
+        let _ = self.conn.flush();
+    }
+
+    fn move_to_desktop(&mut self, win: Window, n: u32) {
+        if n >= self.desktops {
+            return;
+        }
+        let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        c.desktop = n;
+        markhor_x11::set_cardinal(&self.conn, win, self.atoms.net_wm_desktop, &[n]);
+        self.clients.insert(win, c.clone());
+        if n != self.current_desktop {
+            self.ignore_unmap.insert(win);
+            let _ = self.conn.unmap_window(c.frame);
+        }
+        self.sync_grips(win);
+    }
+
+    /// Hot-corner actions from corners.toml (Settings → Desktop &
+    /// Dock): [top-left, top-right, bottom-left, bottom-right],
+    /// each "none" | "mission-control" | "launchpad" |
+    /// "notification-center" | "lock-screen" | "show-desktop".
+    /// Read on every poll so Settings changes apply live.
+    fn corner_actions() -> [String; 4] {
+        let v = markhor_core::read_toml_json(&markhor_core::config_file("corners.toml"));
+        let get = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("none")
+                .to_string()
+        };
+        [
+            get("top_left"),
+            get("top_right"),
+            get("bottom_left"),
+            get("bottom_right"),
+        ]
+    }
+
+    fn fire_hot_corner(&mut self, idx: usize, action: &str) {
+        println!("HOT_CORNER {} {}", idx, action);
+        markhor_core::log("markhor-wm", &format!("HOT_CORNER {} {}", idx, action));
+        match action {
+            "mission-control" => self.toggle_mission_control(),
+            "launchpad" => {
+                let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "launchpad"}));
+            }
+            "notification-center" => {
+                let _ = markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"}));
+            }
+            "lock-screen" => {
+                let _ = std::process::Command::new("markhor-lock")
+                    .stdin(std::process::Stdio::null())
+                    .spawn();
+            }
+            "show-desktop" => self.toggle_show_desktop(),
+            _ => {}
+        }
+    }
+
+    /// Show Desktop (hot corner / future menu entry): minimise
+    /// every visible window on this desktop; triggering again
+    /// restores exactly the set it minimised.
+    fn toggle_show_desktop(&mut self) {
+        if !self.show_desktop_set.is_empty() {
+            let set = std::mem::take(&mut self.show_desktop_set);
+            for w in set {
+                self.set_minimised(w, false);
+            }
+            return;
+        }
+        let wins: Vec<Window> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| !c.minimised && c.desktop == self.current_desktop)
+            .map(|(w, _)| *w)
+            .collect();
+        for w in &wins {
+            self.set_minimised(*w, true);
+        }
+        self.show_desktop_set = wins;
+    }
+
+    fn toggle_mission_control(&mut self) {
+        if self.mc.is_some() {
+            self.close_mission_control();
+        } else {
+            self.open_mission_control();
+        }
+    }
+
+    fn open_mission_control(&mut self) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // v0.0.7: snapshot the composited desktop BEFORE the MC window
+        // exists — the blurred copy becomes the frosted backdrop and
+        // the sharp copy provides the live window thumbnails (the old
+        // post-present XRender composite raced the server's backing
+        // pixmap replacement and markhor-* windows showed placeholder
+        // icons instead of their content).
+        let snap = markhor_render::snapshot_overlay(
+            &self.conn,
+            self.screen,
+            markhor_render::overlay_window(&self.conn, self.root, &self.atoms),
+        );
+        let (bg, mut thumbs) = match &snap {
+            Some(s) => {
+                let bg = markhor_render::blur_surface(s, sw as i32, sh as i32, self.theme.metrics.blur_divisor);
+                let mut thumbs = std::collections::HashMap::new();
+                for w in &self.stacking {
+                    if let Some(c) = self.clients.get(w) {
+                        if c.desktop == self.current_desktop && !c.minimised {
+                            // Per-window GetImage of the FRAME (frame
+                            // decorations + client): the window's own
+                            // pixels, correct under overlap — a
+                            // snapshot crop is not.
+                            let fh = c.h + self.titlebar() as u32;
+                            if let Some(t) = markhor_render::capture_window(&self.conn, c.frame, c.w, fh) {
+                                thumbs.insert(*w, t);
+                            }
+                        }
+                    }
+                }
+                (Some(bg), thumbs)
+            }
+            None => (None, std::collections::HashMap::new()),
+        };
+        let _ = &mut thumbs;
+        let win = match markhor_x11::create_window(
+            &self.conn,
+            self.root,
+            0,
+            0,
+            sw,
+            sh,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::KEY_PRESS | EventMask::EXPOSURE,
+            true,
+        ) {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-mission-control");
+        let _ = self.conn.map_window(win);
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        // macOS keeps the menu bar and the Dock visible in Mission
+        // Control: restack the panel and dock windows above the MC
+        // window (the compositor paints in tree/stacking order).
+        if let Ok(tree) = self.conn.query_tree(self.root) {
+            if let Ok(reply) = tree.reply() {
+                for child in reply.children {
+                    let name = markhor_x11::get_text_property(
+                        &self.conn,
+                        child,
+                        AtomEnum::WM_NAME.into(),
+                        &self.atoms,
+                    )
+                    .unwrap_or_default();
+                    if name == "markhor-panel" || name == "markhor-dock" {
+                        let _ = self.conn.configure_window(
+                            child,
+                            &ConfigureWindowAux::new()
+                                .sibling(win)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
+            }
+        }
+        let entrance = markhor_appkit::Entrance::new_perf(
+            &self.theme.metrics,
+            markhor_theme::MotionKind::MissionDeck,
+            self.reduced(),
+        );
+        println!("ENTRANCE kind=mission-control dur_ms={}", entrance.duration_ms());
+        markhor_core::log("markhor-wm", &format!("ENTRANCE kind=mission-control dur_ms={}", entrance.duration_ms()));
+        self.mc = Some(McState {
+            entrance,
+            win,
+            tiles: Vec::new(),
+            pills: Vec::new(),
+            bg,
+            thumbs,
+            hover_tile: None,
+            hover_pill: None,
+            add_pill: None,
+            press: None,
+            drag: None,
+            closed: std::collections::HashSet::new(),
+            scene: markhor_render::scene::Scene::new(),
+            prev_alpha: 0.0,
+            exposes: 0,
+        });
+        self.draw_mission_control();
+        if let Some(c) = &mut self.comp {
+            c.request_full();
+        }
+        self.arm_settle(Some(win));
+        let _ = self.conn.flush();
+    }
+
+    fn close_mission_control(&mut self) {
+        if let Some(c) = &mut self.comp {
+            c.request_full();
+        }
+        if let Some(mc) = self.mc.take() {
+            let _ = self.conn.destroy_window(mc.win);
+            // The veil covered the corner triangles; refresh the
+            // grips' retained pixels now it is gone.
+            self.sync_all_grips();
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// v0.0.41 retained-scene Mission Deck. Nodes: 1
+    /// backdrop (blurred snapshot + dim, full-strength from
+    /// the first entrance frame as before), per-tile shadow +
+    /// tile (thumbnail/icon + label), per-tile hover badge
+    /// (added/removed on hover — the tile raster stays
+    /// cached), drag thumbnail (moves cached), per-Place
+    /// pill + hover badge, "+" pill, empty-Space text.
+    /// Entrance: tile/pill nodes carry the fade as scene
+    /// opacity and the rise as rounded bounds offset, and
+    /// entrance frames present via changed-block diff (as
+    /// Control Hub v0.0.38); settled hover/drag/add/remove
+    /// repaint and present only the affected nodes; unchanged
+    /// redraws present 0. Named deltas: entrance offset
+    /// rounded to whole pixels, tile/pill label text grayscale
+    /// AA on transparent retained rasters.
+    fn draw_mission_control(&mut self) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let Some(mc_win) = self.mc.as_ref().map(|m| m.win) else { return };
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let gen = self.theme.generation;
+        let reduced = self.reduced();
+        // Collect tiles for the current desktop.
+        let wins: Vec<(Window, String, String)> = self
+            .stacking
+            .iter()
+            .filter_map(|w| {
+                self.clients.get(w).and_then(|c| {
+                    if c.desktop == self.current_desktop && !self.mc.as_ref().map(|s| s.closed.contains(w)).unwrap_or(false) {
+                        let (_, class) = markhor_x11::window_class(&self.conn, *w);
+                        Some((*w, c.title.clone(), class.to_lowercase()))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+            markhor_core::log("markhor-wm", &format!("MC_DRAW wins={} thumbs={}", wins.len(), self.mc.as_ref().map(|s| s.thumbs.len()).unwrap_or(0)));
+        }
+        // Clone the snapshot handles out of McState (ImageSurface
+        // is refcounted; the borrow of self.mc cannot span the
+        // &mut self icon drawing below).
+        let mc_bg = self.mc.as_ref().and_then(|s| s.bg.clone());
+        let mc_thumbs: std::collections::HashMap<Window, cairo::ImageSurface> =
+            self.mc.as_ref().map(|s| s.thumbs.clone()).unwrap_or_default();
+        let mc_hover_tile = self.mc.as_ref().and_then(|s| s.hover_tile);
+        let mc_hover_pill = self.mc.as_ref().and_then(|s| s.hover_pill);
+        let mc_drag = self.mc.as_ref().and_then(|s| s.drag);
+        let prev_alpha = self.mc.as_ref().map(|s| s.prev_alpha).unwrap_or(0.0);
+        // v0.0.19 entrance: tiles/pills fade + rise into place;
+        // backdrop is full-strength from frame 1, geometry/hits
+        // are final throughout, Reduce Motion = settled instantly.
+        let (mc_alpha, mc_offset) = match self.mc.as_ref() {
+            Some(s) if !m.reduce_motion => (s.entrance.alpha(), s.entrance.offset(&m)),
+            _ => (1.0, 0.0),
+        };
+        // Snap the ease-out tail to settled: alpha 0.999x ->
+        // 1.0 is invisible, but as a scene opacity change it
+        // damages every tile/pill bound and was charged to the
+        // first hover (270,264px presented for a 22x22 badge).
+        let (mc_alpha, mc_offset) = if mc_alpha > 0.999 {
+            (1.0, 0.0)
+        } else {
+            (mc_alpha, mc_offset)
+        };
+        let off_i = mc_offset.round() as i32;
+        // Geometry (unchanged from the pre-scene layout).
+        let cols = (wins.len() as i32).clamp(1, 3);
+        let tile_w = 300;
+        let tile_h = 200;
+        let gap = 28;
+        let rows = ((wins.len() as i32 + cols - 1) / cols).max(1);
+        let grid_w = cols * tile_w + (cols - 1) * gap;
+        let grid_h = rows * (tile_h + 30) + (rows - 1) * gap;
+        let gx = (sw as i32 - grid_w) / 2;
+        let gy = ((sh as i32 - grid_h) / 2 + 20).max(m.panel_height + 64);
+        let mut tiles: Vec<(i32, i32, i32, i32, Window)> = Vec::new();
+        for (i, (w, _, _)) in wins.iter().enumerate() {
+            let cx = gx + (i as i32 % cols) * (tile_w + gap);
+            let cy = gy + (i as i32 / cols) * (tile_h + 30 + gap);
+            tiles.push((cx, cy, tile_w, tile_h, *w));
+        }
+        // Places strip across the TOP (macOS position), just
+        // under the menu bar which stays visible.
+        let pill_w = 92;
+        let pill_h = 30;
+        let pill_y = m.panel_height + 10;
+        let add_w = 44;
+        let total = self.desktops as i32 * pill_w + (self.desktops as i32 - 1) * 10 + 10 + add_w;
+        let mut px = (sw as i32 - total) / 2;
+        let mut pills: Vec<(i32, i32, i32, i32, u32)> = Vec::new();
+        for d in 0..self.desktops {
+            pills.push((px, pill_y, pill_w, pill_h, d));
+            px += pill_w + 10;
+        }
+        let add_pill: Option<(i32, i32, i32, i32)> =
+            if self.desktops < 16 { Some((px, pill_y, add_w, pill_h)) } else { None };
+        let desktops = self.desktops;
+        let current_desktop = self.current_desktop;
+        let empty_desktops: std::collections::HashSet<u32> = (0..desktops)
+            .filter(|d| !self.clients.values().any(|c| c.desktop == *d))
+            .collect();
+
+        let ver = |tag: &str, extra: &dyn Fn(&mut VersionBuilder)| -> u64 {
+            let mut v = VersionBuilder::new();
+            v.str(tag).u64(gen).str(&t.mode);
+            extra(&mut v);
+            v.finish()
+        };
+        let shadow_mg = if reduced { 0 } else { markhor_render::popup_margin(&m) };
+        let mut specs: Vec<NodeSpec> = Vec::new();
+        specs.push(NodeSpec::new(
+            1,
+            Bounds::new(0, 0, sw as i32, sh as i32),
+            ver("mc-backdrop", &|v: &mut VersionBuilder| {
+                v.bool(mc_bg.is_some());
+            }),
+        ));
+        // Tile shadows first (under every tile), then tiles.
+        for (cx, cy, _, _, w) in &tiles {
+            if shadow_mg > 0 {
+                specs.push(
+                    NodeSpec::new(
+                        0x3000_0000 + *w as u64,
+                        Bounds::new(cx - shadow_mg, cy - shadow_mg + off_i, tile_w + 2 * shadow_mg, tile_h + 2 * shadow_mg),
+                        ver("mc-shadow", &|_| {}),
+                    )
+                    .with_opacity(mc_alpha),
+                );
+            }
+        }
+        for (i, (cx, cy, _, _, w)) in tiles.iter().enumerate() {
+            let (_, title, class) = &wins[i];
+            let thumb_dims = mc_thumbs.get(w).map(|s| (s.width(), s.height()));
+            specs.push(
+                NodeSpec::new(
+                    0x1000_0000 + *w as u64,
+                    Bounds::new(*cx, cy + off_i, tile_w, tile_h + 30),
+                    ver("mc-tile", &|v: &mut VersionBuilder| {
+                        v.str(title).str(class).bool(reduced);
+                        match thumb_dims {
+                            Some((tw, th)) => {
+                                v.bool(true).i32(tw).i32(th);
+                            }
+                            None => {
+                                v.bool(false);
+                            }
+                        }
+                    }),
+                )
+                .with_opacity(mc_alpha),
+            );
+            // Item N6: hovered tile grows a close badge (macOS
+            // shows the × on hover in Mission Deck).
+            if mc_hover_tile == Some(*w) && mc_drag.map(|d| d.0) != Some(*w) {
+                specs.push(
+                    NodeSpec::new(
+                        0x2000_0000 + *w as u64,
+                        Bounds::new(cx - 1, cy - 1 + off_i, 22, 22),
+                        ver("mc-tile-badge", &|_| {}),
+                    )
+                    .with_opacity(mc_alpha),
+                );
+            }
+        }
+        if wins.is_empty() {
+            specs.push(
+                NodeSpec::new(
+                    4,
+                    Bounds::new(0, sh as i32 / 2 + off_i, sw as i32, m.font_size.ceil() as i32 + 8),
+                    ver("mc-empty", &|_| {}),
+                )
+                .with_opacity(mc_alpha),
+            );
+        }
+        // Item N6: the dragged thumbnail follows the pointer
+        // (above its grid slot, below the Places strip — the
+        // pre-scene paint order).
+        if let Some((dw_win, off_x, off_y, cur_x, cur_y)) = mc_drag {
+            if mc_thumbs.contains_key(&dw_win) {
+                specs.push(
+                    NodeSpec::new(
+                        3,
+                        Bounds::new(cur_x - off_x, cur_y - off_y + off_i, tile_w, tile_h),
+                        ver("mc-drag", &|v: &mut VersionBuilder| {
+                            v.u64(dw_win as u64);
+                        }),
+                    )
+                    .with_opacity(mc_alpha),
+                );
+            }
+        }
+        for (px, py, pw, ph, d) in &pills {
+            let active = *d == current_desktop;
+            specs.push(
+                NodeSpec::new(
+                    200 + *d as u64,
+                    Bounds::new(*px, py - off_i, *pw, *ph),
+                    ver("mc-pill", &|v: &mut VersionBuilder| {
+                        v.u64(*d as u64).bool(active);
+                    }),
+                )
+                .with_opacity(mc_alpha),
+            );
+            if mc_hover_pill == Some(*d) && !active && empty_desktops.contains(d) {
+                specs.push(
+                    NodeSpec::new(
+                        300 + *d as u64,
+                        Bounds::new(px + pw - 12, py - 6 - off_i, 18, 18),
+                        ver("mc-pill-badge", &|_| {}),
+                    )
+                    .with_opacity(mc_alpha),
+                );
+            }
+        }
+        if let Some((ax, ay, aw, ah)) = add_pill {
+            specs.push(
+                NodeSpec::new(2, Bounds::new(ax, ay - off_i, aw, ah), ver("mc-add-pill", &|_| {}))
+                    .with_opacity(mc_alpha),
+            );
+        }
+
+        let tile_by_id: std::collections::HashMap<u64, usize> = tiles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (0x1000_0000 + t.4 as u64, i))
+            .collect();
+        let pill_by_id: std::collections::HashMap<u64, usize> =
+            pills.iter().enumerate().map(|(i, p)| (200 + p.4 as u64, i)).collect();
+        let icons = &mut self.icons;
+        let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| {
+            let gray = |ctx: &cairo::Context| {
+                let mut fo = cairo::FontOptions::new().unwrap();
+                fo.set_antialias(cairo::Antialias::Gray);
+                ctx.set_font_options(&fo);
+            };
+            match id {
+                1 => {
+                    // v0.0.7 backdrop: the blurred desktop
+                    // snapshot, dimmed by the mc_dim_alpha token.
+                    // Flat fill remains the no-compositor fallback.
+                    if let Some(bg) = &mc_bg {
+                        let _ = ctx.set_source_surface(bg, 0.0, 0.0);
+                        let _ = ctx.paint();
+                        markhor_render::set(ctx, Rgba(0.0, 0.0, 0.0, m.mc_dim_alpha));
+                        ctx.rectangle(0.0, 0.0, sw as f64, sh as f64);
+                        let _ = ctx.fill();
+                    } else {
+                        markhor_render::set(ctx, t.colors.c(&t.colors.background).with_alpha(0.92));
+                        ctx.rectangle(0.0, 0.0, sw as f64, sh as f64);
+                        let _ = ctx.fill();
+                    }
+                }
+                2 => {
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, add_w as f64, pill_h as f64, pill_h as f64 / 2.0, t.colors.c(&t.colors.surface).with_alpha(0.7));
+                    gray(ctx);
+                    markhor_render::draw_text_box(ctx, 0.0, 3.0, add_w as f64, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "+", true);
+                }
+                3 => {
+                    if let Some((dw_win, _, _, _, _)) = mc_drag {
+                        if let Some(thumb) = mc_thumbs.get(&dw_win) {
+                            let (tw0, th0) = (thumb.width() as f64, thumb.height() as f64);
+                            let scale = (tile_w as f64 / tw0).min(tile_h as f64 / th0);
+                            let (dw, dh) = (tw0 * scale, th0 * scale);
+                            // Pre-scene position: thumbnail
+                            // top-left at the grab-offset point.
+                            let (dx, dy) = (0.0, 0.0);
+                            ctx.save().unwrap();
+                            markhor_render::rounded_rect(ctx, dx, dy, dw, dh, m.radius_md);
+                            ctx.clip();
+                            ctx.translate(dx, dy);
+                            ctx.scale(scale, scale);
+                            let _ = ctx.set_source_surface(thumb, 0.0, 0.0);
+                            let _ = ctx.paint_with_alpha(0.9);
+                            ctx.restore().unwrap();
+                            markhor_render::stroke_rounded(ctx, dx, dy, dw, dh, m.radius_md, t.colors.c(&t.colors.accent), 2.0);
+                        }
+                    }
+                }
+                4 => {
+                    gray(ctx);
+                    markhor_render::draw_text_box(ctx, 0.0, 0.0, sw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No windows on this Place", true);
+                }
+                _ if id >= 0x3000_0000 => {
+                    ctx.translate(shadow_mg as f64, shadow_mg as f64);
+                    markhor_render::draw_shadow(ctx, &m, 0.0, 0.0, tile_w as f64, tile_h as f64, m.radius_lg);
+                }
+                _ if id >= 0x2000_0000 => {
+                    // Close badge, node-local (badge centre 11,11).
+                    markhor_render::set(ctx, Rgba(0.1, 0.1, 0.12, 0.85));
+                    ctx.arc(11.0, 11.0, 11.0, 0.0, std::f64::consts::TAU);
+                    let _ = ctx.fill();
+                    markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
+                    ctx.set_line_width(2.0);
+                    ctx.move_to(6.0, 6.0);
+                    ctx.line_to(16.0, 16.0);
+                    ctx.move_to(16.0, 6.0);
+                    ctx.line_to(6.0, 16.0);
+                    let _ = ctx.stroke();
+                }
+                _ if id >= 0x1000_0000 => {
+                    let Some(&i) = tile_by_id.get(&id) else { return };
+                    let (w, title, class) = &wins[i];
+                    match mc_thumbs.get(w) {
+                        Some(thumb) => {
+                            // Live thumbnail: the window's real
+                            // content (frame included) scaled to
+                            // fit the tile, aspect preserved,
+                            // rounded-corner clip.
+                            let (tw0, th0) = (thumb.width() as f64, thumb.height() as f64);
+                            let scale = (tile_w as f64 / tw0).min(tile_h as f64 / th0);
+                            let (dw, dh) = (tw0 * scale, th0 * scale);
+                            let dx = (tile_w as f64 - dw) / 2.0;
+                            let dy = (tile_h as f64 - dh) / 2.0;
+                            ctx.save().unwrap();
+                            markhor_render::rounded_rect(ctx, dx, dy, dw, dh, m.radius_md);
+                            ctx.clip();
+                            ctx.translate(dx, dy);
+                            ctx.scale(scale, scale);
+                            let _ = ctx.set_source_surface(thumb, 0.0, 0.0);
+                            let _ = ctx.paint();
+                            ctx.restore().unwrap();
+                            markhor_render::stroke_rounded(ctx, dx, dy, dw, dh, m.radius_md, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                        }
+                        None => {
+                            // No snapshot for this window
+                            // (compositor off or minimised): honest
+                            // icon tile, as before.
+                            markhor_render::fill_rounded(ctx, 0.0, 0.0, tile_w as f64, tile_h as f64, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.9));
+                            icons.draw_icon_app(ctx, class, title, "", (tile_w as f64 - 64.0) / 2.0, 46.0, 64.0);
+                        }
+                    }
+                    gray(ctx);
+                    markhor_render::draw_text_box(ctx, 0.0, (tile_h + 6) as f64, tile_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, true);
+                }
+                _ if (300..400).contains(&id) => {
+                    // Space-remove badge, node-local (centre 9,9).
+                    markhor_render::set(ctx, Rgba(0.1, 0.1, 0.12, 0.9));
+                    ctx.arc(9.0, 9.0, 9.0, 0.0, std::f64::consts::TAU);
+                    let _ = ctx.fill();
+                    markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
+                    ctx.set_line_width(1.6);
+                    ctx.move_to(5.0, 5.0);
+                    ctx.line_to(13.0, 13.0);
+                    ctx.move_to(13.0, 5.0);
+                    ctx.line_to(5.0, 13.0);
+                    let _ = ctx.stroke();
+                }
+                _ => {
+                    let Some(&i) = pill_by_id.get(&id) else { return };
+                    let d = pills[i].4;
+                    let active = d == current_desktop;
+                    let col = if active {
+                        t.colors.c(&t.colors.accent)
+                    } else {
+                        t.colors.c(&t.colors.surface).with_alpha(0.7)
+                    };
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, pill_h as f64 / 2.0, col);
+                    let fg = if active { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                    gray(ctx);
+                    markhor_render::draw_text_box(ctx, 0.0, 7.0, pill_w as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &format!("Space {}", d + 1), true);
+                }
+            }
+        };
+        // Take the scene out so the painter can borrow the icon
+        // cache (disjoint fields, but the scene lives inside
+        // self.mc).
+        let mut scene = match &mut self.mc {
+            Some(mc) => std::mem::replace(&mut mc.scene, markhor_render::scene::Scene::new()),
+            None => return,
+        };
+        if mc_alpha < 0.999 || prev_alpha < 0.999 {
+            scene.frame_present_changed(&self.conn, mc_win, sw as i32, sh as i32, &specs, painter, m.repaint_block_px);
+        } else {
+            scene.frame(&self.conn, mc_win, sw as i32, sh as i32, &specs, painter);
+        }
+        if let Some(mc) = &mut self.mc {
+            mc.scene = scene;
+            mc.prev_alpha = mc_alpha;
+            mc.tiles = tiles;
+            mc.pills = pills;
+            mc.add_pill = add_pill;
+        }
+        // The MC window's backing pixmap is replaced by the server
+        // during the map/draw burst (the same effect that blanked frame
+        // titlebars): drop the compositor's cached picture for it so the
+        // next paint re-names the final pixmap, and force that paint.
+        if let Some(c) = &mut self.comp {
+            c.invalidate(&self.conn, mc_win);
+            c.dirty = true;
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Item N8: (re)build the server keymap snapshot used to
+    /// resolve binding keysyms to keycodes.
+    fn load_keymap(&mut self) {
+        let setup = self.conn.setup().clone();
+        let (first, last) = (setup.min_keycode, setup.max_keycode);
+        self.kb_keymap.clear();
+        if let Ok(cookie) = self.conn.get_keyboard_mapping(first, last - first + 1) {
+            if let Ok(rep) = cookie.reply() {
+                let per = rep.keysyms_per_keycode as usize;
+                if per > 0 {
+                    for (i, chunk) in rep.keysyms.chunks(per).enumerate() {
+                        let syms: Vec<u32> = chunk.iter().map(|k| *k as u32).collect();
+                        self.kb_keymap.insert(first + i as u8, syms);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keycode_for(&self, keysym: u32) -> Option<u8> {
+        // Prefer a key whose UNSHIFTED keysym matches (so
+        // "ctrl+3" grabs the digit key, not a shifted symbol).
+        for (code, syms) in &self.kb_keymap {
+            if syms.first() == Some(&keysym) {
+                return Some(*code);
+            }
+        }
+        for (code, syms) in &self.kb_keymap {
+            if syms.contains(&keysym) {
+                return Some(*code);
+            }
+        }
+        None
+    }
+
+    /// Item N8: drop all shortcut grabs and re-grab from
+    /// keybindings.toml (defaults + user overrides). Called at
+    /// startup and whenever the file's mtime changes, so a
+    /// Settings rebind takes effect without a session restart.
+    fn grab_bindings(&mut self) {
+        for (code, mods) in std::mem::take(&mut self.kb_grabbed) {
+            let _ = self.conn.ungrab_key(code, self.root, mods.into());
+        }
+        self.kb_grabs.clear();
+        if self.kb_keymap.is_empty() {
+            self.load_keymap();
+        }
+        let bindings = markhor_core::keybinds::load();
+        let lock_variants: [u16; 4] = [
+            0,
+            u16::from(ModMask::M2),
+            u16::from(ModMask::LOCK),
+            u16::from(ModMask::M2) | u16::from(ModMask::LOCK),
+        ];
+        for (action, text) in &bindings {
+            let Some((mods, keysym)) = markhor_core::keybinds::parse_binding(text) else {
+                markhor_core::log("markhor-wm", &format!("KEYBIND_BAD action={} binding={:?}", action, text));
+                continue;
+            };
+            let Some(code) = self.keycode_for(keysym) else {
+                markhor_core::log("markhor-wm", &format!("KEYBIND_NOKEY action={} binding={:?}", action, text));
+                continue;
+            };
+            for extra in lock_variants {
+                let m = mods | extra;
+                let _ = self.conn.grab_key(true, self.root, m.into(), code, GrabMode::ASYNC, GrabMode::ASYNC);
+                self.kb_grabbed.push((code, m));
+            }
+            self.kb_grabs.push((action.clone(), mods, keysym, code));
+        }
+        self.kb_mtime = markhor_core::keybinds::mtime();
+        println!("KEYBINDS_LOADED count={}", self.kb_grabs.len());
+        markhor_core::log("markhor-wm", &format!("KEYBINDS_LOADED count={}", self.kb_grabs.len()));
+        let _ = self.conn.flush();
+    }
+
+    /// Item N8: fire one bound action.
+    fn run_key_action(&mut self, action: &str) {
+        println!("KEYBIND_FIRED action={}", action);
+        markhor_core::log("markhor-wm", &format!("KEYBIND_FIRED action={}", action));
+        match action {
+            "launchpad" => {
+                let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "launchpad"}));
+            }
+            "spotlight" => {
+                let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"}));
+            }
+            "mission-control" => self.toggle_mission_control(),
+            "lock" => {
+                markhor_core::apps::launch(&["markhor-lock".to_string()]);
+            }
+            "screenshot-full" => {
+                markhor_core::apps::launch(&["markhor-screenshot".to_string(), "--full".to_string()]);
+            }
+            "screenshot-region" => {
+                markhor_core::apps::launch(&["markhor-screenshot".to_string(), "--region".to_string()]);
+            }
+            "terminal" => {
+                let apps = markhor_core::apps::scan();
+                let entry = apps
+                    .iter()
+                    .find(|a| a.id == "markhor-terminal" || a.id == "xfce4-terminal")
+                    .cloned();
+                match entry {
+                    Some(e) => {
+                        let _ = markhor_core::apps::launch_entry(&e, &[], &[], "markhor-wm");
+                    }
+                    None => {
+                        markhor_core::apps::launch(&["xfce4-terminal".to_string()]);
+                    }
+                }
+            }
+            "files" => {
+                markhor_core::apps::launch(&["markhor-files".to_string()]);
+            }
+            "tile-left" => {
+                self.ipc(&serde_json::json!({"cmd": "tile", "side": "left"}));
+            }
+            "tile-right" => {
+                self.ipc(&serde_json::json!({"cmd": "tile", "side": "right"}));
+            }
+            "maximise" => {
+                self.ipc(&serde_json::json!({"cmd": "zoom"}));
+            }
+            "close-window" => {
+                self.ipc(&serde_json::json!({"cmd": "close"}));
+            }
+            _ => {
+                if let Some(n) = action.strip_prefix("space-").and_then(|s| s.parse::<u32>().ok()) {
+                    if n >= 1 {
+                        self.switch_desktop(n - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// _NET_WM_PID of a client window (0 when unreadable).
+    fn client_pid(&self, win: Window) -> u32 {
+        let atom = self
+            .conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(0);
+        if atom == 0 {
+            return 0;
+        }
+        markhor_x11::get_cardinals(&self.conn, win, atom).first().copied().unwrap_or(0)
+    }
+
+    fn ipc(&mut self, req: &serde_json::Value) -> serde_json::Value {
+        let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+        let win = req.get("window").and_then(|w| w.as_u64()).map(|w| w as Window);
+        let target = win.or(self.active);
+        match cmd {
+            "tile" => {
+                if let Some(w) = target {
+                    let side = req.get("side").and_then(|s| s.as_str()).unwrap_or("left");
+                    let (ax, ay, aw, ah) = self.workarea();
+                    if let Some(mut c) = self.clients.get(&w).cloned() {
+                        if !c.maximised {
+                            c.saved = Some((c.x, c.y, c.w, c.h));
+                        }
+                        let half = aw / 2;
+                        c.x = if side == "left" { ax } else { ax + half as i32 };
+                        c.y = ay + self.titlebar();
+                        c.w = half;
+                        c.h = ah.saturating_sub(self.titlebar() as u32);
+                        c.maximised = false;
+                        self.clients.insert(w, c);
+                        self.layout(w);
+                    }
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false, "error": "no window"})
+                }
+            }
+            "minimise" => {
+                if let Some(w) = target {
+                    self.set_minimised(w, true);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
+            }
+            "reload-wallpaper" => {
+                // Item I3: Photos' Set as Wallpaper writes
+                // wallpapers.toml then asks for this re-render.
+                self.refresh_wallpaper(true);
+                if let Some(c) = &mut self.comp {
+                    c.request_full();
+                }
+                serde_json::json!({"ok": true})
+            }
+            "zoom" => {
+                if let Some(w) = target {
+                    let on = !self.clients.get(&w).map(|c| c.maximised).unwrap_or(false);
+                    self.set_maximised(w, on);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
+            }
+            "fullscreen" => {
+                // v0.0.180: explicit fullscreen toggle
+                // (same set_fullscreen path as the
+                // _NET_WM_STATE client message).
+                if let Some(w) = target {
+                    let on = !self.clients.get(&w).map(|c| c.fullscreen).unwrap_or(false);
+                    self.set_fullscreen(w, on);
+                    serde_json::json!({"ok": true, "fullscreen": on})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
+            }
+            "close" => {
+                if let Some(w) = target {
+                    self.close_client(w);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
+            }
+            "mission-control" => {
+                self.toggle_mission_control();
+                serde_json::json!({"ok": true})
+            }
+            "hide-app" => {
+                // Item N5: the panel's Hide <App> — minimise
+                // every window of the active window's process
+                // (falling back to the active window alone when
+                // its PID is unreadable).
+                if let Some(w) = target {
+                    let pid = self.client_pid(w);
+                    let wins: Vec<Window> = self
+                        .clients
+                        .keys()
+                        .copied()
+                        .filter(|x| pid > 0 && self.client_pid(*x) == pid)
+                        .collect();
+                    let wins = if wins.is_empty() { vec![w] } else { wins };
+                    for x in &wins {
+                        self.set_minimised(*x, true);
+                    }
+                    println!("HIDE_APP pid={} wins={}", pid, wins.len());
+                    markhor_core::log("markhor-wm", &format!("HIDE_APP pid={} wins={}", pid, wins.len()));
+                    serde_json::json!({"ok": true, "hidden": wins.len()})
+                } else {
+                    serde_json::json!({"ok": false, "error": "no window"})
+                }
+            }
+            "space-move" => {
+                if let Some(w) = target {
+                    let n = req.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                    self.move_to_desktop(w, n);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false, "error": "no window"})
+                }
+            }
+            "space" => {
+                let n = req.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                self.switch_desktop(n);
+                serde_json::json!({"ok": true})
+            }
+            "space-next" => {
+                let n = (self.current_desktop + 1) % self.desktops;
+                self.switch_desktop(n);
+                serde_json::json!({"ok": true})
+            }
+            "space-prev" => {
+                let n = (self.current_desktop + self.desktops - 1) % self.desktops;
+                self.switch_desktop(n);
+                serde_json::json!({"ok": true})
+            }
+            "activate" => {
+                if let Some(w) = target {
+                    self.focus(w);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
+            }
+            _ => serde_json::json!({"ok": false, "error": "unknown cmd"}),
+        }
+    }
+}
+
+fn main() {
+    let (conn, screen) = match markhor_x11::connect() {
+        Ok(v) => v,
+        Err(e) => {
+            markhor_core::log("markhor-wm", &format!("connect failed: {}", e));
+            std::process::exit(1);
+        }
+    };
+    let root = markhor_x11::root(&conn, screen);
+    let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
+    let aux = ChangeWindowAttributesAux::new().event_mask(
+        EventMask::SUBSTRUCTURE_REDIRECT
+            | EventMask::SUBSTRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
+            | EventMask::BUTTON_PRESS,
+    );
+    if conn.change_window_attributes(root, &aux).is_err() {
+        markhor_core::log("markhor-wm", "another window manager is already running");
+        std::process::exit(1);
+    }
+    let check = markhor_x11::create_window(&conn, root, -100, -100, 1, 1, EventMask::NO_EVENT, true).expect("check");
+    markhor_x11::set_cardinal(&conn, root, atoms.net_supporting_wm_check, &[check]);
+    markhor_x11::set_cardinal(&conn, check, atoms.net_supporting_wm_check, &[check]);
+    markhor_x11::set_str_property(&conn, check, atoms.net_wm_name, atoms.utf8_string, "markhor-wm");
+    let supported: Vec<Atom> = vec![
+        atoms.net_supported,
+        atoms.net_client_list,
+        atoms.net_client_list_stacking,
+        atoms.net_active_window,
+        atoms.net_wm_state,
+        atoms.net_wm_desktop,
+        atoms.net_current_desktop,
+        atoms.net_number_of_desktops,
+        atoms.net_workarea,
+        atoms.net_frame_extents,
+        atoms.net_moveresize_window,
+        atoms.wm_protocols,
+    ];
+    let _ = conn.change_property(
+        PropMode::REPLACE,
+        root,
+        atoms.net_supported,
+        AtomEnum::ATOM,
+        32,
+        supported.len() as u32,
+        &supported.iter().flat_map(|a| a.to_ne_bytes()).collect::<Vec<u8>>(),
+    );
+    markhor_x11::set_cardinal(&conn, root, atoms.net_number_of_desktops, &[1]);
+    markhor_x11::set_cardinal(&conn, root, atoms.net_current_desktop, &[0]);
+
+    let xdnd_atoms = markhor_appkit::xdnd::Atoms::load(&conn);
+    let theme = LiveTheme::new();
+    let cursor_theme_name = theme.theme.cursor_theme.clone();
+    let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
+    let menu = markhor_appkit::context_menu(&conn, screen);
+    let mut wm = Wm {
+        conn,
+        screen,
+        visual,
+        colormap,
+        root,
+        atoms,
+        clients: HashMap::new(),
+        frame_scenes: HashMap::new(),
+        frame_forced_at: HashMap::new(),
+        frame_last_size: HashMap::new(),
+        frame_title_log: HashSet::new(),
+        frame_of: HashMap::new(),
+        grip_of: HashMap::new(),
+        stacking: Vec::new(),
+        active: None,
+        drag: Drag::None,
+        theme,
+        cursors: markhor_x11::CursorTheme::load(&cursor_theme_name),
+        cursor_theme_name: cursor_theme_name.clone(),
+        last_click: (0, 0, 0),
+        ignore_unmap: HashSet::new(),
+        hover_cursor: None,
+        traffic_hover: None,
+        pending_event: None,
+        comp: None,
+        desktops: 4,
+        current_desktop: 0,
+        mc: None,
+        icons: markhor_render::IconCache::new("WhiteSur"),
+        wallpaper_pixmap: None,
+        wallpaper_picture: None,
+        wallpaper_key: None,
+        wallpaper_size: (0, 0),
+        last_size: (0, 0),
+        corner_armed: None,
+        corner_poll: std::time::Instant::now(),
+        show_desktop_set: Vec::new(),
+        settle_until: None,
+        settle_windows: Vec::new(),
+        last_comp_paint: None,
+        anim: None,
+        menu,
+        kb_grabs: Vec::new(),
+        kb_grabbed: Vec::new(),
+        kb_keymap: std::collections::HashMap::new(),
+        kb_mtime: None,
+        kb_poll: std::time::Instant::now(),
+        last_anim_tick: std::time::Instant::now(),
+        drag_pacer: MotionPacer::default(),
+        last_mc_draw: std::time::Instant::now(),
+        theme_poll_at: std::time::Instant::now(),
+        size_poll_at: std::time::Instant::now(),
+        dock_cfg_fingerprint: dock_cfg_fingerprint(&markhor_core::config_file("dock.toml")),
+        kb_suspended: false,
+        xdnd: xdnd_atoms,
+        desktop_hover: None,
+        desktop_pending: None,
+        desktop_highlight: None,
+        desktop_highlight_action: None,
+        desktop_win: 0,
+    };
+    wm.refresh_wallpaper(true);
+    wm.publish_workarea();
+    {
+        let size = wm.theme.theme.cursor_size;
+        wm.cursors.apply(&wm.conn, root, "left_ptr", size as u32, &wm.atoms);
+    }
+    // Manage windows that already exist (WM restart case).
+    let existing: Vec<Window> = wm
+        .conn
+        .query_tree(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.children)
+        .unwrap_or_default();
+    for w in existing {
+        let viewable = wm
+            .conn
+            .get_window_attributes(w)
+            .ok()
+            .and_then(|a| a.reply().ok())
+            .map(|attr| attr.map_state == MapState::VIEWABLE && !attr.override_redirect)
+            .unwrap_or(false);
+        if viewable {
+            wm.frame_client(w);
+        }
+    }
+    markhor_x11::set_cardinal(&wm.conn, root, wm.atoms.net_number_of_desktops, &[wm.desktops]);
+    {
+        let names = (1..=wm.desktops)
+            .map(|i| format!("Space {}", i))
+            .collect::<Vec<_>>()
+            .join("\0");
+        let _ = wm.conn.change_property(
+            PropMode::REPLACE,
+            root,
+            wm.atoms.net_desktop_names,
+            wm.atoms.utf8_string,
+            8,
+            names.len() as u32,
+            names.as_bytes(),
+        );
+    }
+    // Compositor decision (item I5): the overlay compositor
+    // flickers white under software rasterisation (the owner's
+    // proot laptop, fixed there by hand with MARKHOR_WM_NO_COMP=1).
+    // The DE now decides itself: probe for a DRI render node
+    // and the DRI3 extension — both absent under Xvfb/llvmpipe-
+    // class servers — and default compositing OFF there. The
+    // wm.toml comp_mode token (auto|on|off, Settings →
+    // Appearance) overrides the probe; the env kill-switch
+    // always wins.
+    let comp_mode = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+        .get("comp_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_string();
+    let dri_render = std::fs::read_dir("/dev/dri")
+        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")))
+        .unwrap_or(false);
+    let dri3 = wm
+        .conn
+        .query_extension(b"DRI3")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.present)
+        .unwrap_or(false);
+    let software = !dri_render || !dri3;
+    let (want_comp, comp_reason) = if std::env::var("MARKHOR_WM_NO_COMP").is_ok() {
+        (false, "env MARKHOR_WM_NO_COMP".to_string())
+    } else {
+        match comp_mode.as_str() {
+            "off" => (false, "wm.toml comp_mode=off".to_string()),
+            "on" => (true, "wm.toml comp_mode=on".to_string()),
+            _ if software => (
+                false,
+                format!("auto: software rendering detected (dri_render_node={} dri3={})", dri_render, dri3),
+            ),
+            _ => (true, "auto: DRI hardware path present".to_string()),
+        }
+    };
+    markhor_core::log(
+        "markhor-wm",
+        &format!("COMP_DECISION comp={} mode={} reason={}", if want_comp { "on" } else { "off" }, comp_mode, comp_reason),
+    );
+    match if want_comp {
+        comp::Compositor::init(&wm.conn, screen, root)
+    } else {
+        None
+    } {
+        Some(c) => {
+            markhor_x11::set_cardinal(&wm.conn, root, wm.atoms.markhor_compositor, &[1]);
+            if let Ok(cookie) = wm.conn.intern_atom(false, b"_MARKHOR_COMP_OFF") {
+                if let Ok(rep) = cookie.reply() {
+                    markhor_x11::set_cardinal(&wm.conn, root, rep.atom, &[0]);
+                }
+            }
+            markhor_x11::set_window_list(&wm.conn, root, wm.atoms.markhor_compositor_overlay, &[c.overlay]);
+            let _ = wm.conn.map_window(c.overlay);
+            // Track every existing window.
+            let mut all: Vec<Window> = Vec::new();
+            fn walk(conn: &Conn, parent: Window, out: &mut Vec<Window>) {
+                if let Ok(t) = conn.query_tree(parent) {
+                    if let Ok(r) = t.reply() {
+                        for ch in r.children {
+                            out.push(ch);
+                            walk(conn, ch, out);
+                        }
+                    }
+                }
+            }
+            walk(&wm.conn, root, &mut all);
+            let mut c = c;
+            if let Some(pic) = wm.wallpaper_picture {
+                c.set_background_picture(Some(pic));
+            }
+            for w in all {
+                c.track(&wm.conn, w);
+            }
+            wm.comp = Some(c);
+        }
+        None => {
+            markhor_x11::set_cardinal(&wm.conn, root, wm.atoms.markhor_compositor, &[0]);
+            // Item I5: shell components paint wallpaper backdrops
+            // behind their cards when this flag is set.
+            if let Ok(cookie) = wm.conn.intern_atom(false, b"_MARKHOR_COMP_OFF") {
+                if let Ok(rep) = cookie.reply() {
+                    markhor_x11::set_cardinal(&wm.conn, root, rep.atom, &[1]);
+                }
+            }
+            if want_comp {
+                markhor_core::log("markhor-wm", "COMPOSITOR_OFF (extensions unavailable)");
+            } else {
+                markhor_core::log("markhor-wm", "COMPOSITOR_OFF (by COMP_DECISION)");
+            }
+        }
+    }
+    wm.create_desktop_window();
+    // Corner grips were created during initial manage, before
+    // the compositor decision: hide them if compositing won.
+    wm.sync_all_grips();
+    // Global shortcuts (item N8): grabbed from keybindings.toml
+    // (defaults + Settings overrides), reloaded live on change.
+    // This replaces the old hard-coded keycode grabs (keycode 73
+    // was labelled F3 but is not F3 on evdev layouts — bindings
+    // are resolved by keysym now).
+    wm.grab_bindings();
+    let (sw, sh) = markhor_x11::screen_size(&wm.conn, screen);
+    println!("WM_READY screen={}x{}", sw, sh);
+    markhor_core::log("markhor-wm", &format!("WM_READY screen={}x{}", sw, sh));
+    let _ = wm.conn.flush();
+
+    // IPC queue.
+    let queue: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let q = queue.clone();
+        markhor_ipc::serve_background("wm", move |req| {
+            q.lock().unwrap().push(req);
+            serde_json::json!({"ok": true, "queued": true})
+        });
+    }
+    // NOTE: IPC replies are "queued" acks; callers that need state use X
+    // properties. Commands take effect on the WM thread below.
+
+    loop {
+        // Drain IPC.
+        let pending: Vec<_> = {
+            let mut q = queue.lock().unwrap();
+            q.drain(..).collect()
+        };
+        for req in pending {
+            let _ = wm.ipc(&req);
+        }
+        // v0.0.229: wallpaper state lives in
+        // wallpapers.toml, which the theme poll does not
+        // watch — check the spec on the same 250 ms tick
+        // (cache-key compare; no re-render when unchanged)
+        // so a Settings/Photos Set repaints the desktop
+        // live even without the reload IPC.
+        let theme_changed =
+            if wm.theme_poll_at.elapsed() >= std::time::Duration::from_millis(250) {
+                wm.theme_poll_at = std::time::Instant::now();
+                wm.refresh_wallpaper(false);
+                wm.theme.poll()
+            } else {
+                false
+            };
+        if theme_changed {
+            // Item P4: a cursor-theme change applies live —
+            // rebuild the cursor cache and re-dress the root.
+            if wm.theme.theme.cursor_theme != wm.cursor_theme_name {
+                wm.cursor_theme_name = wm.theme.theme.cursor_theme.clone();
+                wm.cursors = markhor_x11::CursorTheme::load(&wm.cursor_theme_name);
+                let size = wm.theme.theme.cursor_size;
+                wm.cursors.apply(&wm.conn, wm.root, "left_ptr", size as u32, &wm.atoms);
+                println!("CURSOR_THEME_LIVE {}", wm.cursor_theme_name);
+            }
+            if let Some(c) = &mut wm.comp {
+                c.request_full();
+            }
+            wm.refresh_wallpaper(false);
+            wm.relayout_maximised();
+            // v0.0.151: client background pixels follow the
+            // theme surface (light<->dark expose fill).
+            let surface_px = wm.theme.theme.colors.surface_pixel();
+            for cl in wm.clients.values() {
+                if markhor_x11::geometry(&wm.conn, cl.win).map(|g| g.depth) == Some(24) {
+                    markhor_x11::set_background_pixel(&wm.conn, cl.win, surface_px);
+                }
+                markhor_x11::set_background_pixel(&wm.conn, cl.frame, 0xff00_0000 | surface_px);
+            }
+            let wins: Vec<Window> = wm.clients.keys().copied().collect();
+            for w in wins {
+                wm.layout(w);
+            }
+        }
+        // Live RANDR resize (v0.0.9 item A): the root size changed
+        // under us (xrandr, an RDP client resize) — rebuild the
+        // wallpaper at the new size, re-clamp every window into the
+        // new screen, republish the workarea and repaint fully.
+        // Panel/Dock/widgets watch the same live size themselves.
+        if wm.size_poll_at.elapsed() >= std::time::Duration::from_millis(500) {
+            wm.size_poll_at = std::time::Instant::now();
+            // v0.0.211: dock.toml changes (auto-hide toggle,
+            // icon size) change the reserved band — re-layout
+            // maximised windows against the new work area.
+            // v0.0.225: fingerprint compare (no is_some
+            // guard) — first creation, deletion and
+            // same-tick rewrites all relayout. Then a
+            // change-gated repair sweep so any geometry
+            // drift under a maximised/fullscreen flag is
+            // fixed within 500 ms even without a config
+            // change.
+            let dock_fp = dock_cfg_fingerprint(&markhor_core::config_file("dock.toml"));
+            if dock_fp != wm.dock_cfg_fingerprint {
+                wm.dock_cfg_fingerprint = dock_fp;
+                println!("DOCK_CFG_CHANGED relayout");
+                wm.relayout_maximised();
+            } else {
+                wm.enforce_maximised_fullscreen(false);
+            }
+            let cur = markhor_x11::screen_size(&wm.conn, wm.screen);
+            if wm.last_size == (0, 0) {
+                wm.last_size = cur;
+            } else if cur != wm.last_size {
+                wm.last_size = cur;
+                let (sw, sh) = (cur.0 as i32, cur.1 as i32);
+                if wm.desktop_win != 0 {
+                    let _ = wm.conn.configure_window(
+                        wm.desktop_win,
+                        &ConfigureWindowAux::new()
+                            .x(0)
+                            .y(0)
+                            .width(cur.0 as u32)
+                            .height(cur.1 as u32),
+                    );
+                    use x11rb::protocol::shape::{self, SK, SO};
+                    let full = [Rectangle { x: 0, y: 0, width: cur.0, height: cur.1 }];
+                    let _ = shape::rectangles(
+                        &wm.conn,
+                        SO::SET,
+                        SK::INPUT,
+                        ClipOrdering::UNSORTED,
+                        wm.desktop_win,
+                        0,
+                        0,
+                        &full,
+                    );
+                }
+                wm.refresh_wallpaper(false);
+                wm.publish_workarea();
+                let wins: Vec<Window> = wm.clients.keys().copied().collect();
+                for w in wins {
+                    if let Some(mut cl) = wm.clients.get(&w).cloned() {
+                        // v0.0.225: fullscreen wins over
+                        // maximised on resize (was checked
+                        // second, so a maximised+fullscreen
+                        // window got workarea geometry).
+                        if cl.fullscreen {
+                            cl.x = 0;
+                            cl.y = wm.titlebar();
+                            cl.w = sw.max(1) as u32;
+                            cl.h = (sh - wm.titlebar()).max(1) as u32;
+                            wm.clients.insert(w, cl);
+                        } else if cl.maximised {
+                            let (x, y, ww, hh) = wm.workarea();
+                            cl.x = x;
+                            cl.y = y + wm.titlebar();
+                            cl.w = ww;
+                            cl.h = hh.saturating_sub(wm.titlebar() as u32);
+                            wm.clients.insert(w, cl);
+                        } else {
+                            // Clamp: never wider/taller than the
+                            // screen, never fully off-screen.
+                            cl.w = cl.w.min(sw.max(1) as u32);
+                            cl.h = cl.h.min((sh - wm.titlebar()).max(1) as u32);
+                            cl.x = cl.x.clamp(0, (sw - cl.w as i32).max(0));
+                            cl.y = cl.y.clamp(wm.titlebar(), (sh - cl.h as i32).max(wm.titlebar()));
+                            wm.clients.insert(w, cl);
+                        }
+                    }
+                    wm.layout(w);
+                }
+                if let Some(c) = &mut wm.comp {
+                    c.request_full();
+                }
+                println!("SCREEN_RESIZED {}x{}", cur.0, cur.1);
+                markhor_core::log("markhor-wm", &format!("SCREEN_RESIZED {}x{}", cur.0, cur.1));
+            }
+        }
+        // Item N8 live reload: a Settings rebind rewrites
+        // keybindings.toml; pick it up within ~1 s and re-grab.
+        // While Settings is capturing (fresh _MARKHOR_KB_CAPTURE),
+        // all grabs are dropped so the chord reaches it; a
+        // capture flag older than 120 s is stale (Settings
+        // died mid-capture) and grabs return.
+        if wm.kb_poll.elapsed() >= std::time::Duration::from_millis(1000) {
+            wm.kb_poll = std::time::Instant::now();
+            let capture_since: u32 = (|| {
+                let atom = wm.conn.intern_atom(false, b"_MARKHOR_KB_CAPTURE").ok()?.reply().ok()?.atom;
+                let rep = wm.conn.get_property(false, wm.root, atom, x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+                rep.value32().and_then(|mut v| v.next())
+            })()
+            .unwrap_or(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            let capturing = capture_since != 0 && now_secs.saturating_sub(capture_since) < 120;
+            if capturing && !wm.kb_suspended {
+                for (code, mods) in std::mem::take(&mut wm.kb_grabbed) {
+                    let _ = wm.conn.ungrab_key(code, wm.root, mods.into());
+                }
+                wm.kb_suspended = true;
+                println!("KEYBINDS_SUSPENDED (settings capture)");
+                markhor_core::log("markhor-wm", "KEYBINDS_SUSPENDED");
+                let _ = wm.conn.flush();
+            } else if !capturing && wm.kb_suspended {
+                wm.kb_suspended = false;
+                wm.grab_bindings();
+                println!("KEYBINDS_RESUMED count={}", wm.kb_grabs.len());
+            } else if !capturing && markhor_core::keybinds::mtime() != wm.kb_mtime {
+                wm.grab_bindings();
+                println!("KEYBINDS_RELOADED count={}", wm.kb_grabs.len());
+            }
+        }
+        // Hot corners (v0.0.9): poll the pointer ~6x/s; entering a
+        // 6 px corner zone fires its corners.toml action once
+        // (edge-triggered — the pointer must leave to re-arm).
+        if wm.corner_poll.elapsed() >= std::time::Duration::from_millis(150) {
+            wm.corner_poll = std::time::Instant::now();
+            let actions = Wm::corner_actions();
+            if actions.iter().any(|a| a != "none") {
+                // Read the pointer position into plain values first:
+                // firing a corner mutably borrows the WM.
+                let pointer = wm
+                    .conn
+                    .query_pointer(wm.root)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| (r.root_x as i32, r.root_y as i32));
+                if let Some((px, py)) = pointer {
+                    {
+                        let (sw, sh) = markhor_x11::screen_size(&wm.conn, wm.screen);
+                        let (sw, sh) = (sw as i32, sh as i32);
+                        let zone = if px <= 6 && py <= 6 {
+                            Some(0)
+                        } else if px >= sw - 7 && py <= 6 {
+                            Some(1)
+                        } else if px <= 6 && py >= sh - 7 {
+                            Some(2)
+                        } else if px >= sw - 7 && py >= sh - 7 {
+                            Some(3)
+                        } else {
+                            None
+                        };
+                        match zone {
+                            Some(idx) if wm.corner_armed != Some(idx) => {
+                                wm.corner_armed = Some(idx);
+                                let action = actions[idx].clone();
+                                if action != "none" {
+                                    wm.fire_hot_corner(idx, &action);
+                                }
+                            }
+                            None => wm.corner_armed = None,
+                            _ => {}
+                        }
+                    }
+                }
+            } else if wm.corner_armed.is_some() {
+                wm.corner_armed = None;
+            }
+        }
+        wm.desktop_xdnd_tick();
+        wm.tick_anim();
+        // v0.0.36: a paced drag position parked by the reduced
+        // profile applies as soon as its interval elapses. The
+        // loop wakes at least every 8 ms (the idle sleep
+        // below), so pending motion is never stranded; a queued
+        // ButtonRelease is handled after this and applies the
+        // final position itself if still pending.
+        if let Some((mx, my)) = wm.drag_pacer.take_due(std::time::Instant::now()) {
+            if !matches!(wm.drag, Drag::None) {
+                wm.handle_motion(mx, my);
+            }
+        }
+        let event = match wm.pending_event.take() {
+            Some(e) => e,
+            None => match wm.conn.poll_for_event() {
+                Ok(Some(e)) => e,
+                Ok(None) => {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    // v0.0.151: a paced compositor paint or a
+                    // settle expiry must not wait for input.
+                    wm.paint_compositor();
+                    continue;
+                }
+                Err(_) => break,
+            },
+        };
+        // Item I1: an open desktop context menu claims events
+        // before anything else in the WM.
+        if wm.menu.is_open() {
+            match wm.menu.handle_event(&wm.conn, &event) {
+                markhor_appkit::menu::Outcome::Action(a) => {
+                    wm.desktop_menu_action(&a);
+                    let _ = wm.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Closed | markhor_appkit::menu::Outcome::Consumed => {
+                    let _ = wm.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Ignored => {}
+            }
+        }
+        match event {
+            Event::MapRequest(e) => wm.frame_client(e.window),
+            Event::CreateNotify(e) => {
+                if let Some(c) = &mut wm.comp {
+                    c.track(&wm.conn, e.window);
+                    c.dirty = true;
+                }
+            }
+            Event::MapNotify(e) => {
+                wm.arm_settle(Some(e.window));
+                if let Some(c) = &mut wm.comp {
+                    c.track(&wm.conn, e.window);
+                    // A newly mapped window must appear even if its
+                    // first damage raced our tracking: repaint its box.
+                    c.note_window(e.window);
+                    c.dirty = true;
+                }
+                // Redraw decorations on MapNotify, not only at MapRequest
+                // time: with Composite redirection, PutImages issued
+                // during the framing sequence can land before the server
+                // has finalised the frame's backing pixmap and are lost
+                // (titlebar stayed blank until an unrelated later redraw).
+                // By MapNotify the window is fully realised and the draw
+                // sticks.
+                if let Some(&win) = wm.frame_of.get(&e.window) {
+                    wm.draw_frame_forced(win);
+                } else if wm.clients.contains_key(&e.window) {
+                    wm.draw_frame_forced(e.window);
+                }
+            }
+            Event::ConfigureNotify(e) => {
+                // A configure can make the server replace the
+                // window's backing pixmap (the named picture then
+                // shows a stale band of the window forever — seen
+                // as a transparent strip through markhor-settings after a
+                // theme-poll relayout).  Settle region-scoped
+                // (v0.0.151); full paint debounced to expiry.
+                wm.arm_settle(Some(e.window));
+                if let Some(c) = &mut wm.comp {
+                    c.invalidate(&wm.conn, e.window);
+                    c.invalidate_shape(&wm.conn, e.window);
+                    c.note_window(e.window);
+                    c.dirty = true;
+                }
+                // The server finalises a window's backing pixmap when a
+                // configure completes; decorations drawn during the
+                // initial map/configure burst can land in a pixmap that
+                // is then replaced. Redrawing on ConfigureNotify (of the
+                // frame or its client) puts the titlebar into the final
+                // pixmap — the same reason a later manual relayout always
+                // worked. v0.0.41: force only inside the burst (no
+                // forced present yet, or one within 700 ms — map,
+                // resize layout); a later stacking-only configure
+                // (focus raise) preserves the pixmap, and forcing
+                // there re-presented the whole frame on every focus
+                // change, defeating the titlebar scene.
+                let target = wm
+                    .frame_of
+                    .get(&e.window)
+                    .copied()
+                    .or_else(|| wm.clients.contains_key(&e.window).then_some(e.window));
+                if let Some(win) = target {
+                    let burst = wm
+                        .frame_forced_at
+                        .get(&win)
+                        .map(|t| t.elapsed() < std::time::Duration::from_millis(700))
+                        .unwrap_or(true);
+                    if burst {
+                        wm.draw_frame_forced(win);
+                    } else {
+                        wm.draw_frame(win);
+                    }
+                }
+            }
+            Event::DamageNotify(e) => {
+                if let Some(c) = &mut wm.comp {
+                    c.note_damage(e.damage);
+                    // Re-name the damaged window's pixmap at the next
+                    // paint: a cached picture can point at a pixmap the
+                    // server replaced (resize/reparent), which made
+                    // freshly drawn content (e.g. frame titlebars) lag
+                    // one paint behind.
+                    c.invalidate(&wm.conn, e.drawable);
+                    c.damage_count += 1;
+                    let n = c.damage_count;
+                    c.dirty = true;
+                    markhor_x11::set_cardinal(&wm.conn, wm.root, wm.atoms.markhor_damage_count, &[n as u32]);
+                }
+            }
+            Event::KeyPress(e) => {
+                // Item N8: dispatch through the configurable
+                // bindings table. The stored keysym is compared
+                // against both shift levels of the pressed
+                // keycode so bindings like ctrl+shift+3 match
+                // the digit keysym (not the shifted '#').
+                let state = u16::from(e.state) & markhor_core::keybinds::MOD_RELEVANT;
+                let syms = wm.kb_keymap.get(&e.detail).cloned().unwrap_or_default();
+                if wm.mc.is_some() && syms.first() == Some(&0xff1b) {
+                    wm.close_mission_control();
+                } else {
+                    let fired = wm
+                        .kb_grabs
+                        .iter()
+                        .find(|(_, m, ks, c)| {
+                            *m == state && *c == e.detail && syms.iter().take(2).any(|s| s == ks)
+                        })
+                        .map(|t| t.0.clone());
+                    if let Some(action) = fired {
+                        wm.run_key_action(&action);
+                    }
+                }
+            }
+            Event::UnmapNotify(e) => {
+                // v0.0.58: an unmapped frame's backing pixmap
+                // may be recreated undefined on remap
+                // (minimise/restore, desktop switch) — forget
+                // the presented size so the next draw clears
+                // the whole frame alpha again.
+                if let Some(&win) = wm.frame_of.get(&e.window) {
+                    wm.frame_last_size.remove(&win);
+                }
+                if let Some(c) = &mut wm.comp {
+                    c.invalidate_shape(&wm.conn, e.window);
+                    // v0.0.53: repaint the vacated area (incl.
+                    // shadow margin) NOW — settle full paints
+                    // only run when dirty, and unmap never set
+                    // it, so a closed popover's last frame could
+                    // linger in the overlay indefinitely.
+                    if let Some(g) = markhor_x11::geometry(&wm.conn, e.window) {
+                        c.note_rect(g.x as i32, g.y as i32, g.width as i32, g.height as i32);
+                    }
+                    c.dirty = true;
+                }
+                // Any unmap can leave a ghost in the overlay (the
+                // area below needs a repaint the damage stream does
+                // not always describe): settle (region now, full
+                // on expiry, v0.0.151).
+                wm.arm_settle(Some(e.window));
+                if wm.clients.contains_key(&e.window) && !wm.ignore_unmap.remove(&e.window) {
+                    // Client withdrew itself.
+                    let frame = wm.clients.get(&e.window).map(|c| c.frame);
+                    wm.unframe(e.window);
+                    let _ = frame;
+                }
+            }
+            Event::DestroyNotify(e) => {
+                if let Some(c) = &mut wm.comp {
+                    c.invalidate_shape(&wm.conn, e.window);
+                    // v0.0.53: geometry is gone with the window;
+                    // the settle full paint covers the vacated
+                    // area, but only if dirty — set it (it was
+                    // set) and arm settle like unmap.
+                    c.untrack(&wm.conn, e.window);
+                    c.dirty = true;
+                }
+                wm.arm_settle(None);
+                if wm.clients.contains_key(&e.window) {
+                    wm.unframe(e.window);
+                }
+            }
+            Event::ConfigureRequest(e) => {
+                // v0.0.225: maximised/fullscreen geometry is
+                // WM-owned — a client ConfigureRequest must
+                // not slide the window under the Dock while
+                // the flag stays set. Ignore the geometry
+                // fields and re-assert (layout() re-configures
+                // frame+client, which is the synthetic reply).
+                if wm.clients.get(&e.window)
+                    .map(|c| c.maximised || c.fullscreen).unwrap_or(false)
+                {
+                    println!("CONFIGURE_REQUEST_IGNORED_MAXIMISED win={}", e.window);
+                    wm.enforce_maximised_fullscreen(false);
+                    wm.layout(e.window);
+                } else if let Some(c) = wm.clients.get(&e.window).cloned() {
+                    let mut c = c;
+                    if e.value_mask.contains(ConfigWindow::X) {
+                        c.x = e.x as i32;
+                    }
+                    if e.value_mask.contains(ConfigWindow::Y) {
+                        c.y = e.y as i32 + wm.titlebar();
+                    }
+                    if e.value_mask.contains(ConfigWindow::WIDTH) {
+                        c.w = (e.width as u32).clamp(c.min_w, c.max_w);
+                    }
+                    if e.value_mask.contains(ConfigWindow::HEIGHT) {
+                        c.h = (e.height as u32).clamp(c.min_h, c.max_h);
+                    }
+                    wm.clients.insert(e.window, c);
+                    wm.layout(e.window);
+                } else {
+                    let aux = ConfigureWindowAux::from_configure_request(&e);
+                    let _ = wm.conn.configure_window(e.window, &aux);
+                }
+            }
+            Event::ClientMessage(e) => {
+                let data = e.data.as_data32();
+                if e.type_ == wm.xdnd.enter
+                    || e.type_ == wm.xdnd.position
+                    || e.type_ == wm.xdnd.leave
+                    || e.type_ == wm.xdnd.drop
+                {
+                    wm.handle_desktop_xdnd(&e);
+                } else if e.type_ == wm.atoms.net_active_window {
+                    if wm.clients.contains_key(&e.window) {
+                        wm.focus(e.window);
+                    }
+                } else if e.type_ == wm.atoms.net_wm_state {
+                    let action = data[0];
+                    for atom in [data[1], data[2]] {
+                        if atom == wm.atoms.net_wm_state_maximized_horz
+                            || atom == wm.atoms.net_wm_state_maximized_vert
+                        {
+                            let cur = wm.clients.get(&e.window).map(|c| c.maximised).unwrap_or(false);
+                            let on = match action {
+                                1 => true,
+                                2 => false,
+                                _ => !cur,
+                            };
+                            wm.set_maximised(e.window, on);
+                        } else if atom == wm.atoms.net_wm_state_fullscreen {
+                            let cur = wm.clients.get(&e.window).map(|c| c.fullscreen).unwrap_or(false);
+                            let on = match action {
+                                1 => true,
+                                2 => false,
+                                _ => !cur,
+                            };
+                            wm.set_fullscreen(e.window, on);
+                        } else if atom == wm.atoms.net_wm_state_hidden {
+                            if action == 1 {
+                                wm.set_minimised(e.window, true);
+                            }
+                        }
+                    }
+                } else if e.type_ == wm.atoms.net_current_desktop {
+                    wm.switch_desktop(data[0]);
+                } else if e.type_ == wm.atoms.net_wm_desktop {
+                    wm.move_to_desktop(e.window, data[0]);
+                } else if e.type_ == wm.atoms.net_moveresize_window {
+                    // v0.0.225: same WM-owned geometry guard
+                    // as ConfigureRequest (see above).
+                    if wm.clients.get(&e.window)
+                        .map(|c| c.maximised || c.fullscreen).unwrap_or(false)
+                    {
+                        println!("MOVERESIZE_IGNORED_MAXIMISED win={}", e.window);
+                        wm.enforce_maximised_fullscreen(false);
+                        wm.layout(e.window);
+                    } else if let Some(mut c) = wm.clients.get(&e.window).cloned() {
+                        let flags = data[0];
+                        if flags & (1 << 8) != 0 {
+                            c.x = data[1] as i32;
+                        }
+                        if flags & (1 << 9) != 0 {
+                            c.y = data[2] as i32 + wm.titlebar();
+                        }
+                        if flags & (1 << 10) != 0 {
+                            c.w = (data[3] as u32).clamp(c.min_w, c.max_w);
+                        }
+                        if flags & (1 << 11) != 0 {
+                            c.h = (data[4] as u32).clamp(c.min_h, c.max_h);
+                        }
+                        wm.clients.insert(e.window, c);
+                        wm.layout(e.window);
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                    markhor_core::log("markhor-wm", &format!("PRESS event={:#x} child={:#x} root=({}, {}) ev=({}, {})", e.event, e.child, e.root_x, e.root_y, e.event_x, e.event_y));
+                }
+                if wm.mc.as_ref().map(|m| m.win) == Some(e.event) {
+                    // Item N6 press routing: × badges and the "+"
+                    // pill act immediately; a Space pill switches
+                    // (and exits); a tile press is PENDING — the
+                    // release decides click (activate + exit) vs
+                    // drag (move to a Space); a press anywhere
+                    // else dismisses MC.
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let (tiles, pills, add_pill, hover_tile, hover_pill) = match &wm.mc {
+                        Some(mc) => (mc.tiles.clone(), mc.pills.clone(), mc.add_pill, mc.hover_tile, mc.hover_pill),
+                        None => (Vec::new(), Vec::new(), None, None, None),
+                    };
+                    let in_rect = |r: (i32, i32, i32, i32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+                    if let Some(ap) = add_pill {
+                        if in_rect(ap) {
+                            wm.add_desktop();
+                            wm.draw_mission_control();
+                            continue;
+                        }
+                    }
+                    let pill_hit = pills.iter().find(|p| in_rect((p.0, p.1, p.2, p.3))).copied();
+                    if let Some((px, py, pw, _ph, d)) = pill_hit {
+                        let badge = (px + pw - 12, py - 6, 18, 18);
+                        let empty = !wm.clients.values().any(|c| c.desktop == d);
+                        if hover_pill == Some(d) && d != wm.current_desktop && empty && in_rect(badge) {
+                            wm.remove_desktop(d);
+                            wm.draw_mission_control();
+                        } else {
+                            wm.close_mission_control();
+                            wm.switch_desktop(d);
+                        }
+                        continue;
+                    }
+                    let tile_hit = tiles.iter().find(|t| in_rect((t.0, t.1, t.2, t.3))).copied();
+                    if let Some((tx, ty, _tw, _th, win)) = tile_hit {
+                        let badge = (tx - 1, ty - 1, 22, 22);
+                        if hover_tile == Some(win) && in_rect(badge) {
+                            wm.close_client(win);
+                            if let Some(mc) = &mut wm.mc {
+                                mc.closed.insert(win);
+                                mc.hover_tile = None;
+                            }
+                            println!("MC_CLOSE_WIN win={:#x}", win);
+                            markhor_core::log("markhor-wm", &format!("MC_CLOSE_WIN win={:#x}", win));
+                            wm.draw_mission_control();
+                        } else if let Some(mc) = &mut wm.mc {
+                            mc.press = Some((win, x, y, x - tx, y - ty));
+                        }
+                        continue;
+                    }
+                    wm.close_mission_control();
+                } else if (e.event == wm.root || e.event == wm.desktop_win) && e.detail == 3 {
+                    // Item I1: right-click on the desktop itself
+                    // (the desktop drop window covers it since
+                    // v0.0.32; root kept for safety).
+                    wm.open_desktop_menu(e.root_x as i32, e.root_y as i32);
+                } else if let Some(&(win, zone)) = wm.grip_of.get(&e.event) {
+                    // v0.0.15: press in the extreme rounded corner
+                    // triangle (comp-off grip). Start the same
+                    // resize drag a frame/client corner press
+                    // starts; motion/release flow through the
+                    // shared handlers.
+                    if e.detail == 1 {
+                        // Set the drag BEFORE focus: focus
+                        // restacks/refreshes grips, and
+                        // sync_grips' dragging guard is what
+                        // stops it unmapping the pressed grip
+                        // (which would kill the implicit grab
+                        // established by this very press).
+                        if let Some(c) = wm.clients.get(&win).cloned() {
+                            if !c.maximised && !c.fullscreen {
+                                wm.drag = Drag::Resize {
+                                    win,
+                                    zone,
+                                    sx: e.root_x as i32,
+                                    sy: e.root_y as i32,
+                                    geo: (c.x, c.y, c.w, c.h),
+                                };
+                                println!(
+                                    "GRIP_RESIZE_START win={:#x} zone={:?} root=({}, {}) geo={}x{}+{}+{}",
+                                    win, zone, e.root_x, e.root_y, c.w, c.h, c.x, c.y
+                                );
+                                markhor_core::log(
+                                    "markhor-wm",
+                                    &format!("GRIP_RESIZE_START win={:#x} zone={:?}", win, zone),
+                                );
+                            }
+                        }
+                        wm.focus(win);
+                    }
+                } else if let Some(&win) = wm.frame_of.get(&e.event) {
+                    let _ = win;
+                    wm.handle_button_press(e.event, e.root_x as i32, e.root_y as i32, e.event_x as i32, e.event_y as i32);
+                } else if wm.clients.contains_key(&e.event) {
+                    // Client press, frozen by the passive SYNC grab.
+                    // Edge/corner presses become WM resize drags
+                    // (pointer thawed to ASYNC for the WM); every
+                    // other press is REPLAYED to the application,
+                    // which then receives the whole gesture normally.
+                    let c = wm.clients.get(&e.event).cloned();
+                    let mut kept = false;
+                    if let Some(c) = c {
+                        let z = wm.client_zone(&c, e.event_x as i32, e.event_y as i32);
+                        if z != Zone::Client && !c.maximised && !c.fullscreen {
+                            let name = wm.zone_cursor(z);
+                            let size = wm.theme.theme.cursor_size;
+                            wm.cursors.apply(&wm.conn, c.frame, name, size as u32, &wm.atoms);
+                            wm.cursors.apply(&wm.conn, e.event, name, size as u32, &wm.atoms);
+                            wm.drag = Drag::Resize {
+                                win: e.event,
+                                zone: z,
+                                sx: e.root_x as i32,
+                                sy: e.root_y as i32,
+                                geo: (c.x, c.y, c.w, c.h),
+                            };
+                            kept = true;
+                        }
+                    }
+                    if kept {
+                        let _ = wm.conn.allow_events(Allow::ASYNC_POINTER, Time::CURRENT_TIME);
+                    } else {
+                        let _ = wm.conn.allow_events(Allow::REPLAY_POINTER, Time::CURRENT_TIME);
+                    }
+                    wm.focus(e.event);
+                }
+            }
+            Event::MotionNotify(e) => {
+                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                    markhor_core::log("markhor-wm", &format!("MOTION event={:#x} root=({}, {}) drag={}", e.event, e.root_x, e.root_y, if matches!(wm.drag, Drag::None) { "none" } else { "active" }));
+                }
+                if wm.mc.as_ref().map(|m| m.win) == Some(e.event) {
+                    // Item N6: Mission Deck hover + thumbnail
+                    // drag tracking. A pending press becomes a
+                    // drag past a 6 px threshold; hover changes
+                    // and drag moves repaint MC.
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let mut changed = false;
+                    if let Some(mc) = &mut wm.mc {
+                        let ht = mc.tiles.iter().find(|t| x >= t.0 && x < t.0 + t.2 && y >= t.1 && y < t.1 + t.3).map(|t| t.4);
+                        let hp = mc.pills.iter().find(|p| x >= p.0 && x < p.0 + p.2 && y >= p.1 && y < p.1 + p.3).map(|p| p.4);
+                        if ht != mc.hover_tile || hp != mc.hover_pill {
+                            mc.hover_tile = ht;
+                            mc.hover_pill = hp;
+                            changed = true;
+                        }
+                        if mc.drag.is_none() {
+                            if let Some((w, sx, sy, ox, oy)) = mc.press {
+                                if (x - sx).abs() + (y - sy).abs() > 6 {
+                                    mc.drag = Some((w, ox, oy, x, y));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(d) = &mut mc.drag {
+                            if d.3 != x || d.4 != y {
+                                d.3 = x;
+                                d.4 = y;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        wm.draw_mission_control();
+                    }
+                } else if !matches!(wm.drag, Drag::None) {
+                    // v0.0.28 coalesce: drain queued motion events
+                    // and apply only the latest position — RDP
+                    // delivers motion in bursts and every applied
+                    // step costs a window move + client repaint.
+                    let (mut mx, mut my) = (e.root_x as i32, e.root_y as i32);
+                    loop {
+                        match wm.conn.poll_for_event() {
+                            Ok(Some(Event::MotionNotify(m))) => {
+                                mx = m.root_x as i32;
+                                my = m.root_y as i32;
+                            }
+                            Ok(Some(other)) => {
+                                wm.pending_event = Some(other);
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    // v0.0.36: in the reduced profile apply at
+                    // most once per remote-frame interval,
+                    // coalescing to the latest position (the
+                    // loop-top take_due / button release apply
+                    // the parked final position). Full profile
+                    // applies every motion, unchanged.
+                    let reduced = wm.reduced();
+                    let interval = wm.theme.metrics.frame_interval_ms(true);
+                    if let Some((mx, my)) = wm
+                        .drag_pacer
+                        .offer((mx, my), std::time::Instant::now(), reduced, interval)
+                    {
+                        wm.handle_motion(mx, my);
+                    }
+                } else {
+                    // Hover: publish the contextual cursor for the
+                    // zone under the pointer (frame titlebar/edges,
+                    // client edges), changing it only on transitions.
+                    let zone = if let Some(&(_, zone)) = wm.grip_of.get(&e.event) {
+                        Some(zone)
+                    } else if let Some(&win) = wm.frame_of.get(&e.event) {
+                        wm.clients.get(&win).map(|c| {
+                            let fy = e.event_y as i32;
+                            let fx = e.event_x as i32;
+                            // Frame coords: reuse zone_at with a
+                            // synthetic client-relative conversion —
+                            // zone_at expects frame coords already.
+                            let _ = (fx, fy);
+                            wm.zone_at(c, fx, fy)
+                        })
+                    } else if let Some(c) = wm.clients.get(&e.event) {
+                        Some(wm.client_zone(c, e.event_x as i32, e.event_y as i32))
+                    } else {
+                        None
+                    };
+                    if let Some(z) = zone {
+                        let name = wm.zone_cursor(z);
+                        if wm.hover_cursor != Some((e.event, name)) {
+                            wm.hover_cursor = Some((e.event, name));
+                            let size = wm.theme.theme.cursor_size;
+                            wm.cursors.apply(&wm.conn, e.event, name, size as u32, &wm.atoms);
+                        }
+                    }
+                    // v0.0.19 traffic-light glyphs: hovering any of
+                    // close/min/max arms the cluster; motion anywhere
+                    // else (titlebar, client, another frame) disarms
+                    // it. Redraw only on transitions.
+                    let new_hover = match wm.frame_of.get(&e.event) {
+                        Some(&win) => wm
+                            .clients
+                            .get(&win)
+                            .and_then(|c| wm.traffic_hit(c, e.event_x as i32, e.event_y as i32))
+                            .map(|_| win),
+                        None => None,
+                    };
+                    if new_hover != wm.traffic_hover {
+                        let old = std::mem::replace(&mut wm.traffic_hover, new_hover);
+                        if let Some(w) = old {
+                            if Some(w) != new_hover {
+                                wm.draw_frame(w);
+                            }
+                        }
+                        if let Some(w) = new_hover {
+                            wm.draw_frame(w);
+                        }
+                        let _ = wm.conn.flush();
+                    }
+                }
+            }
+            Event::LeaveNotify(e) => {
+                // Pointer left a frame entirely (or into its client):
+                // the traffic cluster returns to plain dots even
+                // without a further motion event.
+                if let Some(&win) = wm.frame_of.get(&e.event) {
+                    if wm.traffic_hover == Some(win) {
+                        wm.traffic_hover = None;
+                        wm.draw_frame(win);
+                        let _ = wm.conn.flush();
+                    }
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if wm.mc.as_ref().map(|m| m.win) == Some(e.event) {
+                    // Item N6 release routing: a drag ending over
+                    // a Space pill moves the window there (MC
+                    // stays open); a drag ending elsewhere just
+                    // drops the thumbnail back; a plain click
+                    // (press, no drag) activates + exits.
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let (drag, press, pills) = match &wm.mc {
+                        Some(mc) => (mc.drag, mc.press, mc.pills.clone()),
+                        None => (None, None, Vec::new()),
+                    };
+                    if let Some(mc) = &mut wm.mc {
+                        mc.drag = None;
+                        mc.press = None;
+                    }
+                    if let Some((w, _, _, _, _)) = drag {
+                        let target = pills
+                            .iter()
+                            .find(|p| x >= p.0 && x < p.0 + p.2 && y >= p.1 && y < p.1 + p.3)
+                            .map(|p| p.4);
+                        if let Some(d) = target {
+                            if wm.clients.get(&w).map(|c| c.desktop) != Some(d) {
+                                wm.move_to_desktop(w, d);
+                                println!("MC_MOVED win={:#x} space={}", w, d + 1);
+                                markhor_core::log("markhor-wm", &format!("MC_MOVED win={:#x} space={}", w, d + 1));
+                            }
+                        }
+                        wm.draw_mission_control();
+                    } else if let Some((w, _, _, _, _)) = press {
+                        wm.close_mission_control();
+                        wm.focus(w);
+                    }
+                } else {
+                    let dragged = match &wm.drag {
+                        Drag::Move { win, .. } => Some(*win),
+                        Drag::Resize { win, .. } => Some(*win),
+                        Drag::None => None,
+                    };
+                    // v0.0.36: a paced (pending) drag position
+                    // must land at the release point, not be
+                    // dropped with the drag.
+                    if dragged.is_some() {
+                        if let Some((mx, my)) =
+                            wm.drag_pacer.take_final((e.root_x as i32, e.root_y as i32))
+                        {
+                            wm.handle_motion(mx, my);
+                        }
+                    } else {
+                        wm.drag_pacer.reset();
+                    }
+                    wm.drag = Drag::None;
+                    if let Some(w) = dragged {
+                        // Final geometry: full layout once on
+                        // release (v0.0.28 drag fast path skipped
+                        // frame redraw/shapes/grips per motion).
+                        wm.layout(w);
+                    }
+                }
+            }
+            Event::SelectionNotify(e) => {
+                if e.selection == wm.xdnd.selection && e.requestor == wm.desktop_win {
+                    wm.handle_desktop_selection(&e);
+                }
+            }
+            Event::Expose(e) => {
+                if wm.mc.as_ref().map(|m| m.win) == Some(e.window) && e.count == 0 {
+                    // Map expose: scene diff (nothing new).
+                    // Later expose (uncover): force full present.
+                    if let Some(mc) = &mut wm.mc {
+                        if mc.exposes > 0 {
+                            mc.scene.invalidate_present();
+                        }
+                        mc.exposes += 1;
+                    }
+                    wm.draw_mission_control();
+                } else if let Some(&win) = wm.frame_of.get(&e.window) {
+                    if e.count == 0 {
+                        wm.draw_frame_forced(win);
+                    }
+                }
+            }
+            Event::PropertyNotify(e) => {
+                if e.window == wm.desktop_win && e.state == Property::NEW_VALUE
+                    && wm.desktop_pending.as_ref().map(|p| p.incr.is_some() && p.prop == e.atom).unwrap_or(false)
+                {
+                    wm.handle_desktop_incr_chunk(e.atom);
+                } else if wm.clients.contains_key(&e.window)
+                    && (e.atom == wm.atoms.net_wm_name || e.atom == u32::from(AtomEnum::WM_NAME))
+                {
+                    let title = markhor_x11::window_title(&wm.conn, e.window, &wm.atoms);
+                    if let Some(c) = wm.clients.get_mut(&e.window) {
+                        c.title = title;
+                    }
+                    wm.draw_frame(e.window);
+                }
+            }
+            Event::Error(e) => {
+                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                    markhor_core::log("markhor-wm", &format!("X_ERROR code={} major={} minor={} bad={:#x}", e.error_code, e.major_opcode, e.minor_opcode, e.bad_value));
+                }
+            }
+            _ => {}
+        }
+        // If more events are already queued, handle them before
+        // painting: the paint is the expensive part and the queue
+        // may contain a MapRequest that matters more. EXCEPT while
+        // an animation runs: every animation tick generates
+        // ConfigureNotify events, so the queue never drained and
+        // the overlay froze for the whole animation (the genie
+        // mid-flight capture showed the first tick's frame, then
+        // nothing until the animation ended — and the minimised
+        // window's ghost lingered after it). During animations,
+        // paint first; the stashed event is handled next pass.
+        if wm.pending_event.is_none() {
+            if let Ok(Some(e)) = wm.conn.poll_for_event() {
+                wm.pending_event = Some(e);
+                let _ = wm.conn.flush();
+                if wm.anim.is_none() {
+                    continue;
+                }
+            }
+        }
+        // v0.0.41: also draw one settled frame after the
+        // entrance completes (prev_alpha < 1) so the final
+        // fade step is presented by the entrance, not charged
+        // to the first hover.
+        if wm.mc.as_ref().map(|s| !s.entrance.done() || s.prev_alpha < 1.0).unwrap_or(false)
+            && !wm.theme.metrics.reduce_motion
+            && wm.last_mc_draw.elapsed()
+                >= std::time::Duration::from_millis(
+                    wm.theme.metrics.frame_interval_ms(wm.reduced()),
+                )
+        {
+            wm.last_mc_draw = std::time::Instant::now();
+            wm.draw_mission_control();
+        }
+        wm.paint_compositor();
+        let _ = wm.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::MotionPacer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn full_profile_applies_every_motion() {
+        let mut p = MotionPacer::default();
+        let t0 = Instant::now();
+        assert_eq!(p.offer((1, 1), t0, false, 33), Some((1, 1)));
+        assert_eq!(p.offer((2, 2), t0 + Duration::from_millis(1), false, 33), Some((2, 2)));
+        assert_eq!(p.take_due(t0 + Duration::from_millis(100)), None);
+    }
+
+    #[test]
+    fn reduced_paces_and_coalesces_to_latest() {
+        let mut p = MotionPacer::default();
+        let t0 = Instant::now();
+        // First motion of a drag applies immediately.
+        assert_eq!(p.offer((10, 10), t0, true, 33), Some((10, 10)));
+        // Inside the interval: parked, latest wins.
+        assert_eq!(p.offer((20, 20), t0 + Duration::from_millis(10), true, 33), None);
+        assert_eq!(p.offer((30, 30), t0 + Duration::from_millis(20), true, 33), None);
+        assert_eq!(p.take_due(t0 + Duration::from_millis(32)), None);
+        assert_eq!(p.take_due(t0 + Duration::from_millis(33)), Some((30, 30)));
+        // Next interval measured from the applied pending motion.
+        assert_eq!(p.offer((40, 40), t0 + Duration::from_millis(40), true, 33), None);
+        assert_eq!(p.take_due(t0 + Duration::from_millis(66)), Some((40, 40)));
+    }
+
+    #[test]
+    fn release_always_applies_final_position() {
+        let mut p = MotionPacer::default();
+        let t0 = Instant::now();
+        assert_eq!(p.offer((10, 10), t0, true, 33), Some((10, 10)));
+        assert_eq!(p.offer((20, 20), t0 + Duration::from_millis(5), true, 33), None);
+        // Release before the interval: final (release) position.
+        assert_eq!(p.take_final((25, 25)), Some((25, 25)));
+        // Pacing reset: next drag's first motion is immediate.
+        assert_eq!(p.offer((1, 1), t0 + Duration::from_millis(6), true, 33), Some((1, 1)));
+        // Release with nothing pending applies nothing extra.
+        assert_eq!(p.take_final((2, 2)), None);
+    }
+}
+
+#[cfg(test)]
+mod frame_title_tests {
+    use super::frame_title_geometry;
+
+    #[test]
+    fn frame_title_bound_geometry() {
+        // 480-wide frame (the About dialog), default
+        // cluster_w=76 (traffic_margin 12 + 3*12 + 2*8
+        // + spacing_md 12), spacing_md=12: an over-long
+        // title ellipsises into the 328 between the
+        // symmetric insets, ink in [76, 404] — clear of
+        // the lights, which end at 64.
+        assert_eq!(frame_title_geometry(480, 600, 76, 12), (76, 328));
+        // A title that fits between the insets keeps
+        // its old node (text + 2*spacing_md, centred).
+        assert_eq!(frame_title_geometry(480, 100, 76, 12), (178, 124));
+        // Text exactly filling the inset width inks
+        // centred as before; only the node shrinks.
+        assert_eq!(frame_title_geometry(480, 328, 76, 12), (76, 328));
+        // Larger cluster shrinks the box symmetrically.
+        assert_eq!(frame_title_geometry(480, 600, 100, 12), (100, 280));
+        // Degenerate narrow frame clamps to a 1px node,
+        // still centred.
+        assert_eq!(frame_title_geometry(100, 600, 76, 12), (49, 1));
+    }
+
+    #[test]
+    fn dock_band_reserve_token_driven() {
+        let m = markhor_theme::Metrics::default();
+        // v0.0.246 overlay default (owner order): NO band
+        // in either auto-hide mode, with or without a
+        // dock.toml, whatever the icon/magnification —
+        // existing configs without the key get overlay.
+        for cfg in [
+            serde_json::json!({}),
+            serde_json::json!({"autohide": false}),
+            serde_json::json!({"autohide": true}),
+            serde_json::json!({"reserve_space": false, "icon_size": 64}),
+            serde_json::json!({"icon_size": 54, "magnification": true}),
+            serde_json::json!({"autohide": true, "magnification": true, "icon_size": 54}),
+        ] {
+            assert_eq!(super::dock_band_reserve(&m, &cfg), 0, "{cfg}");
+        }
+        // Explicit reserve_space: the v0.0.153 band, icon
+        // 48 + 2*8 padding + 10 dot row + 6 bottom margin
+        // + 12 spacing_md = 92. Explicit reserve also wins
+        // over auto-hide (the toggle is never dead).
+        assert_eq!(super::dock_band_reserve(&m,
+            &serde_json::json!({"reserve_space": true})), 92);
+        assert_eq!(super::dock_band_reserve(&m,
+            &serde_json::json!({"reserve_space": true, "autohide": true})), 92);
+        // User icon_size override wins, clamped to tokens.
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!({"reserve_space": true, "icon_size": 64})), 108);
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!({"reserve_space": true, "icon_size": 500})),
+            m.dock_max_icon + 2 * m.dock_padding + 10
+                + m.dock_bottom_margin + m.spacing_md);
+        // v0.0.225 magnification bound: icon 54, mag 0.5,
+        // protrusion 27-11=16 > spacing_md 12, so reserve
+        // grows by 4: 54+16+10+6+12+4 = 102. Maximised
+        // bottom then sits exactly at the magnified icon
+        // top (card top - 16), zero overlap.
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!(
+                {"reserve_space": true, "icon_size": 54, "magnification": true})), 102);
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!(
+                {"reserve_space": true, "icon_size": 54, "magnification": false})), 98);
+        // Icon 48 magnification: protrusion 24-11=13,
+        // excess 1 over the gap.
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!(
+                {"reserve_space": true, "magnification": true})), 93);
+        // Reserve + auto-hide + magnification: the full
+        // bounded band (explicit reserve wins).
+        assert_eq!(
+            super::dock_band_reserve(&m, &serde_json::json!(
+                {"reserve_space": true, "autohide": true, "magnification": true, "icon_size": 54})), 102);
+    }
+
+    #[test]
+    fn dock_cfg_fingerprint_transitions() {
+        // v0.0.225: absent -> created -> same-size rewrite
+        // -> deleted are all distinct fingerprints (the
+        // first-creation toggle the old is_some guard ate).
+        let dir = std::env::temp_dir()
+            .join(format!("nx225-fp-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("dock.toml");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(super::dock_cfg_fingerprint(&path), None);
+        std::fs::write(&path, "autohide = true\n").unwrap();
+        let created = super::dock_cfg_fingerprint(&path);
+        assert!(created.is_some());
+        // Same length, different content (same mtime tick
+        // possible): hash must differ.
+        std::fs::write(&path, "autohide = fals\n").unwrap();
+        let rewritten = super::dock_cfg_fingerprint(&path);
+        assert_ne!(created, rewritten);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(super::dock_cfg_fingerprint(&path), None);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Comment=Events and schedules, with iCalendar import and export
+Exec=markhor-calendar
+Icon=markhor-calendar
+Terminal=false
+Categories=Office;Calendar;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Maps
+Comment=OpenStreetMap viewer
+Exec=markhor-maps
+Icon=markhor-maps
+Terminal=false
+Categories=Utility;Geography;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Minder
+Comment=Browse files and folders
+Exec=markhor-files
+Icon=markhor-files
+Terminal=false
+Categories=System;FileManager;
+MimeType=inode/directory;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Weather
+Comment=Forecasts from Open-Meteo
+Exec=markhor-weather
+Icon=markhor-weather
+Terminal=false
+Categories=Utility;

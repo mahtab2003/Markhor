@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Contacts
+Comment=Address book (vCard)
+Exec=markhor-contacts
+Icon=markhor-contacts
+Terminal=false
+Categories=Office;ContactManagement;

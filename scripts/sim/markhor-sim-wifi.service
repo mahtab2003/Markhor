@@ -1,0 +1,10 @@
+[Unit]
+Description=Markhor simulated Wi-Fi (mac80211_hwsim AP + client)
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/markhor-sim-wifi.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

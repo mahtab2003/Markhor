@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=Write and organise notes
+Exec=markhor-notes
+Icon=markhor-notes
+Terminal=false
+Categories=Office;TextEditor;

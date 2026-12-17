@@ -1,0 +1,1784 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-appkit — shared scaffolding for the Markhor ecosystem apps
+//! (v0.0.8): window creation in the shell's normal-window style,
+//! keyboard decoding, civil-date math, JSON stores, desktop
+//! notifications through the real org.freedesktop.Notifications
+//! service (markhor-notify), and the shell's button/field drawing so
+//! every app looks and behaves like the rest of the desktop.
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+
+pub use markhor_theme::{Metrics, Rgba, Theme};
+pub type Conn = markhor_x11::Conn;
+
+pub mod clipboard;
+pub mod controls;
+pub mod image_edit;
+pub mod menu;
+pub mod open_panel;
+pub mod sheets;
+pub mod xdnd;
+pub use controls::{apply_cursor_name, caret_visible, monotonic_ms, ControlState, Entrance, FocusKey, HitKind, HoverTracker};
+pub use markhor_theme::MotionKind;
+pub use clipboard::{Clipboard, TextEdit};
+pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
+pub use sheets::{AlertButton, AlertSheet, ColourPanel, PrintSheet, SheetOutcome};
+pub use menu::{menu_item_at, menu_reveal, menu_step, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
+
+/// Build a shared context menu bound to this app's connection
+/// (item I1): resolves the root window and the ARGB
+/// visual/colormap the menu windows need.
+pub fn context_menu(conn: &Conn, screen: usize) -> ContextMenu {
+    let root = markhor_x11::root(conn, screen);
+    let (visual, colormap) = markhor_x11::argb_visual(conn, screen).unwrap_or((0, 0));
+    ContextMenu::new(screen, root, visual, colormap)
+}
+
+/// The (ContextMenu, Clipboard) pair for an appkit app on the
+/// default screen — the standard item-I wiring.
+pub fn menu_and_clipboard(conn: &Conn) -> (ContextMenu, Clipboard) {
+    let root = markhor_x11::root(conn, 0);
+    (context_menu(conn, 0), Clipboard::new(conn, 0, root).expect("clipboard helper window"))
+}
+
+// --- Windows ---------------------------------------------------------------
+
+/// Open a normal app window (framed by markhor-wm): geometry from the
+/// `MARKHOR_<APP>_GEOMETRY` env var when set ("x,y,w,h", used by the
+/// proof scripts), else the given default. Returns
+/// (connection, window, width, height); the window is mapped.
+pub fn open_window(
+    class: &str,
+    title: &str,
+    geo_env: &str,
+    default: (i32, i32, i32, i32),
+) -> (Conn, Window, i32, i32) {
+    let (conn, screen) = markhor_x11::connect().expect("connect to X server");
+    let root = markhor_x11::root(&conn, screen);
+    let (gx, gy, gw, gh) = match std::env::var(geo_env) {
+        Ok(g) => {
+            let parts: Vec<i32> = g.split(',').filter_map(|s| s.parse().ok()).collect();
+            if parts.len() == 4 {
+                (parts[0], parts[1], parts[2], parts[3])
+            } else {
+                default
+            }
+        }
+        Err(_) => default,
+    };
+    // v0.0.151: theme-surface background pixel — the window
+    // maps before the app's first present, and resize growth
+    // exposes new area before the redraw lands; the server
+    // fills both with the surface colour instead of undefined
+    // white/black (the comp-off/RDP expose flash). The WM
+    // re-applies it on theme change for framed clients.
+    let surface_px = Theme::load().colors.surface_pixel();
+    let win = markhor_x11::create_window_bg(
+        &conn,
+        root,
+        gx as i16,
+        gy as i16,
+        gw as u16,
+        gh as u16,
+        EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::KEY_PRESS
+            | EventMask::EXPOSURE
+            | EventMask::PROPERTY_CHANGE
+            | EventMask::STRUCTURE_NOTIFY,
+        false,
+        Some(surface_px),
+    )
+    .expect("app window");
+    markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), title);
+    let class_inst = format!("{}\0{}\0", class, class);
+    markhor_x11::set_str_property(&conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), &class_inst);
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+    (conn, win, gw, gh)
+}
+
+/// Poll one event with a small sleep; None = nothing right now.
+///
+/// Display loss is fatal, exactly as in the shell surfaces
+/// (markhor-wm/panel/dock break out of their loops on Err): when the
+/// X connection dies — logout, xrdp session teardown, X server
+/// death — poll_for_event returns Err immediately on every
+/// call, so swallowing it as "nothing right now" turned every
+/// appkit app into an orphan busy-spinning at ~100% CPU
+/// forever (owner incident 2026-12-14: markhor-calendar held a
+/// whole core for 2 days after his RDP session ended, load
+/// ~1.0 on the 2-core box, RDP stuttering). Exit promptly
+/// instead; a GUI app has nothing to do without its display.
+pub fn poll_event(conn: &Conn) -> Option<Event> {
+    match conn.poll_for_event() {
+        Ok(Some(e)) => Some(e),
+        Ok(None) => {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            None
+        }
+        Err(e) => {
+            markhor_core::log(
+                "markhor-appkit",
+                &format!("display connection lost ({e}); exiting"),
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+// --- Keyboard ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Key {
+    Char(char),
+    Enter,
+    Backspace,
+    Escape,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+/// Decode an X keycode (evdev layout, as the rest of the shell
+/// assumes) into an editing key. Shift and Caps state come from the
+/// event's state mask.
+pub fn decode_key(detail: u8, state: u16) -> Option<Key> {
+    match detail {
+        9 => return Some(Key::Escape),
+        22 => return Some(Key::Backspace),
+        36 => return Some(Key::Enter),
+        23 => return Some(Key::Tab),
+        65 => return Some(Key::Char(' ')),
+        113 => return Some(Key::Left),
+        114 => return Some(Key::Right),
+        111 => return Some(Key::Up),
+        116 => return Some(Key::Down),
+        119 => return Some(Key::Delete),
+        110 => return Some(Key::Home),
+        115 => return Some(Key::End),
+        112 => return Some(Key::PageUp),
+        117 => return Some(Key::PageDown),
+        _ => {}
+    }
+    let shift = state & 1 != 0;
+    let (base, shifted) = match detail {
+        24..=33 => {
+            let i = (detail - 24) as usize;
+            ("qwertyuiop".chars().nth(i)?, "QWERTYUIOP".chars().nth(i)?)
+        }
+        38..=46 => {
+            let i = (detail - 38) as usize;
+            ("asdfghjkl".chars().nth(i)?, "ASDFGHJKL".chars().nth(i)?)
+        }
+        52..=58 => {
+            let i = (detail - 52) as usize;
+            ("zxcvbnm".chars().nth(i)?, "ZXCVBNM".chars().nth(i)?)
+        }
+        10..=19 => {
+            let i = (detail - 10) as usize;
+            ("1234567890".chars().nth(i)?, "!@#$%^&*()".chars().nth(i)?)
+        }
+        20 => ('-', '_'),
+        21 => ('=', '+'),
+        34 => ('[', '{'),
+        35 => (']', '}'),
+        47 => (';', ':'),
+        48 => ('\'', '"'),
+        49 => ('`', '~'),
+        51 => ('\\', '|'),
+        59 => (',', '<'),
+        60 => ('.', '>'),
+        61 => ('/', '?'),
+        _ => return None,
+    };
+    Some(Key::Char(if shift { shifted } else { base }))
+}
+
+/// v0.0.224: decode a server KEYSYM (not a keycode). The
+/// hardcoded evdev keycodes in decode_key are only right on a
+/// local Xorg/Xvfb keymap; on the owner's RDP path (xrdp /
+/// Remmina layout) arrows can arrive on other keycodes or as
+/// keypad keysyms, and were silently dropped (Moonlight
+/// Up/Down dead while typing worked). Keysyms are layout-
+/// truth: Up is Up wherever it sits. Pure.
+pub fn keysym_key(keysym: u32) -> Option<Key> {
+    Some(match keysym {
+        0xff1b => Key::Escape,
+        0xff08 => Key::Backspace,
+        0xff0d | 0xff8d => Key::Enter, // Return, KP_Enter
+        0xff09 | 0xff89 => Key::Tab,   // Tab, KP_Tab
+        0xff51 | 0xff96 => Key::Left,  // Left, KP_Left
+        0xff52 | 0xff97 => Key::Up,    // Up, KP_Up
+        0xff53 | 0xff98 => Key::Right, // Right, KP_Right
+        0xff54 | 0xff99 => Key::Down,  // Down, KP_Down
+        0xffff | 0xff9f => Key::Delete,
+        0xff50 | 0xff95 => Key::Home,
+        0xff57 | 0xff9c => Key::End,
+        0xff55 | 0xff9a => Key::PageUp,
+        0xff56 | 0xff9b => Key::PageDown,
+        // Keypad digits/operators type their characters.
+        0xffb0..=0xffb9 => Key::Char((b'0' + (keysym - 0xffb0) as u8) as char),
+        0xffaa => Key::Char('*'),
+        0xffab => Key::Char('+'),
+        0xffad => Key::Char('-'),
+        0xffae => Key::Char('.'),
+        0xffaf => Key::Char('/'),
+        0xffbd => Key::Char('='),
+        // Printable ASCII keysyms are the character itself
+        // (shift level already applied by the keymap lookup).
+        0x20..=0x7e => Key::Char(keysym as u8 as char),
+        _ => return None,
+    })
+}
+
+/// v0.0.224: a snapshot of the server keyboard mapping
+/// (get_keyboard_mapping), refreshed by callers when a
+/// surface opens so a layout change / RDP keymap is picked
+/// up. decode() resolves detail->keysym first and falls
+/// back to the evdev keycode table only when the server
+/// gives no usable keysym.
+pub struct Keymap {
+    min_keycode: u8,
+    per: usize,
+    keysyms: Vec<u32>,
+}
+
+impl Keymap {
+    pub fn load(conn: &Conn) -> Option<Keymap> {
+        let setup = conn.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let reply = conn
+            .get_keyboard_mapping(min, max - min + 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        Some(Keymap { min_keycode: min, per, keysyms: reply.keysyms })
+    }
+
+    /// Keysym for `detail` at the shift level `state`
+    /// selects (Caps Lock flips letters). 0 = unmapped.
+    pub fn keysym(&self, detail: u8, state: u16) -> u32 {
+        let idx = (detail as usize).saturating_sub(self.min_keycode as usize);
+        let shift = state & 1 != 0;
+        let level = if shift && self.per > 1 { 1 } else { 0 };
+        let ks = self.keysyms.get(idx * self.per + level).copied().unwrap_or(0);
+        // Shifted level unmapped (some RDP maps): the base
+        // keysym still names the key (arrows etc.).
+        if ks == 0 && level == 1 {
+            return self.keysyms.get(idx * self.per).copied().unwrap_or(0);
+        }
+        ks
+    }
+
+    pub fn decode(&self, detail: u8, state: u16) -> Option<Key> {
+        let ks = self.keysym(detail, state);
+        if ks != 0 {
+            if let Some(key) = keysym_key(ks) {
+                // Caps Lock: letters flip case (the keymap
+                // shift level alone does not carry it).
+                if state & 2 != 0 {
+                    if let Key::Char(c) = key {
+                        if c.is_ascii_alphabetic() {
+                            let flipped = if c.is_ascii_lowercase() {
+                                c.to_ascii_uppercase()
+                            } else {
+                                c.to_ascii_lowercase()
+                            };
+                            return Some(Key::Char(flipped));
+                        }
+                    }
+                }
+                return Some(key);
+            }
+            // A real but non-editing keysym (F-keys,
+            // modifiers, dead keys): not a character, and
+            // NOT the evdev key that happens to share the
+            // keycode on another layout.
+            return None;
+        }
+        decode_key(detail, state)
+    }
+}
+
+/// Apply an editing key to a single-line text field with a byte
+/// cursor. Returns true when the text changed.
+pub fn edit_line(text: &mut String, cursor: &mut usize, key: &Key) -> bool {
+    match key {
+        Key::Char(c) => {
+            text.insert(*cursor, *c);
+            *cursor += c.len_utf8();
+            true
+        }
+        Key::Backspace => {
+            if *cursor > 0 {
+                let prev = text[..*cursor].chars().last().map(|c| c.len_utf8()).unwrap_or(0);
+                *cursor -= prev;
+                text.remove(*cursor);
+                return true;
+            }
+            false
+        }
+        Key::Delete => {
+            if *cursor < text.len() {
+                text.remove(*cursor);
+                return true;
+            }
+            false
+        }
+        Key::Left => {
+            if *cursor > 0 {
+                *cursor -= text[..*cursor].chars().last().map(|c| c.len_utf8()).unwrap_or(0);
+            }
+            false
+        }
+        Key::Right => {
+            if *cursor < text.len() {
+                *cursor += text[*cursor..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            }
+            false
+        }
+        Key::Home => {
+            *cursor = 0;
+            false
+        }
+        Key::End => {
+            *cursor = text.len();
+            false
+        }
+        _ => false,
+    }
+}
+
+// --- Dates -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Date {
+    pub y: i32,
+    pub m: u32,
+    pub d: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTime {
+    pub date: Date,
+    pub h: u32,
+    pub mi: u32,
+    pub s: u32,
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant).
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as i64;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era as i64 * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(z: i64) -> Date {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    Date { y: (if m <= 2 { y + 1 } else { y }) as i32, m: m as u32, d: d as u32 }
+}
+
+/// 0 = Monday .. 6 = Sunday.
+pub fn weekday(y: i32, m: u32, d: u32) -> usize {
+    let days = days_from_civil(y, m, d);
+    (((days + 3) % 7 + 7) % 7) as usize
+}
+
+pub fn days_in_month(y: i32, m: u32) -> u32 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)) as u32
+}
+
+pub const MONTHS: &[&str] = &[
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+pub const WEEKDAYS: &[&str] = &["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Local wall-clock now, from the system `date` (honours TZ like
+/// every other program on the machine); falls back to UTC civil.
+pub fn now_local() -> DateTime {
+    if let Ok(out) = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let p: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        if p.len() == 6 {
+            return DateTime {
+                date: Date { y: p[0] as i32, m: p[1] as u32, d: p[2] as u32 },
+                h: p[3] as u32,
+                mi: p[4] as u32,
+                s: p[5] as u32,
+            };
+        }
+    }
+    let secs = now_unix();
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    DateTime {
+        date: civil_from_days(days),
+        h: (rem / 3600) as u32,
+        mi: ((rem % 3600) / 60) as u32,
+        s: (rem % 60) as u32,
+    }
+}
+
+/// Minutes since the epoch for a local DateTime, treating the wall
+/// clock as if it were UTC — only ever compared against values
+/// produced the same way (due-time checks, alarm checks).
+pub fn to_epoch_min(dt: &DateTime) -> i64 {
+    days_from_civil(dt.date.y, dt.date.m, dt.date.d) * 1440 + (dt.h * 60 + dt.mi) as i64
+}
+
+pub fn fmt_date(d: &Date) -> String {
+    format!("{:04}-{:02}-{:02}", d.y, d.m, d.d)
+}
+
+pub fn fmt_time(h: u32, mi: u32) -> String {
+    format!("{:02}:{:02}", h, mi)
+}
+
+pub fn parse_date(s: &str) -> Option<Date> {
+    let p: Vec<i64> = s.split('-').filter_map(|x| x.parse().ok()).collect();
+    if p.len() == 3 && p[0] > 0 && (1..=12).contains(&p[1]) && p[2] >= 1 && p[2] <= 31 {
+        Some(Date { y: p[0] as i32, m: p[1] as u32, d: p[2] as u32 })
+    } else {
+        None
+    }
+}
+
+pub fn parse_time(s: &str) -> Option<(u32, u32)> {
+    let p: Vec<u32> = s.split(':').filter_map(|x| x.parse().ok()).collect();
+    if p.len() == 2 && p[0] < 24 && p[1] < 60 {
+        Some((p[0], p[1]))
+    } else {
+        None
+    }
+}
+
+// --- Stores ------------------------------------------------------------------
+
+pub fn load_json(path: &std::path::Path) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+pub fn save_json(path: &std::path::Path, v: &serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(v) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+// --- Images ------------------------------------------------------------------
+
+/// Load an image file as a cairo surface, using the shared disk
+/// cache at ~/.cache/markhor/thumbs: PNGs decode in-process, other
+/// formats are converted once via ImageMagick when present. `px`
+/// bounds the longest side of the cached conversion. Returns None
+/// when the image cannot be decoded on this system.
+/// Downscale to at most `px` on the long side
+/// (identity when already small).
+fn downscale_surface(src: &cairo::ImageSurface, px: i32) -> cairo::ImageSurface {
+    let (iw, ih) = (src.width(), src.height());
+    let longest = iw.max(ih);
+    if longest <= px.max(1) || longest <= 0 {
+        return src.clone();
+    }
+    let s = px.max(1) as f64 / longest as f64;
+    let (ow, oh) = (
+        ((iw as f64 * s).round() as i32).max(1),
+        ((ih as f64 * s).round() as i32).max(1),
+    );
+    let Ok(out) = cairo::ImageSurface::create(cairo::Format::ARgb32, ow, oh) else {
+        return src.clone();
+    };
+    if let Ok(ctx) = cairo::Context::new(&out) {
+        ctx.scale(s, s);
+        let _ = ctx.set_source_surface(src, 0.0, 0.0);
+        let _ = ctx.paint();
+    }
+    out
+}
+
+pub fn load_image_cached(path: &std::path::Path, px: i32) -> Option<cairo::ImageSurface> {
+    // v0.0.229: PNG/JPEG/WebP decode in-process
+    // (markhor-render); ImageMagick below is only the
+    // fallback for other formats (BMP/GIF/TIFF).
+    if let Some(s) = markhor_render::load_image_surface(path) {
+        return Some(downscale_surface(&s, px));
+    }
+    let mut h: u64 = 1469598103934665603;
+    for b in path.to_string_lossy().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    // Nanosecond mtime + size in the key: an in-place edit
+    // (image_edit rotate/crop/…) within the same second as the
+    // cached conversion must not serve the pre-edit pixels.
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let size = meta.map(|m| m.len()).unwrap_or(0);
+    let dir = markhor_core::home_dir().join(".cache/markhor/thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    let cache = dir.join(format!("{:x}-{}-{}-{}.png", h, mtime, size, px));
+    if !cache.exists() {
+        let geo = format!("{}x{}>", px, px);
+        let _ = std::process::Command::new("convert")
+            .arg(path)
+            .arg("-auto-orient")
+            .arg("-thumbnail")
+            .arg(geo)
+            .arg(&cache)
+            .status();
+    }
+    if let Ok(mut f) = std::fs::File::open(&cache) {
+        if let Ok(s) = cairo::ImageSurface::create_from_png(&mut f) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+// --- Notifications -----------------------------------------------------------
+
+/// Post a desktop notification through the session's real
+/// org.freedesktop.Notifications service (markhor-notify). Falls back to
+/// the notify-send binary, then gives up honestly (returns false).
+pub fn notify(app: &str, summary: &str, body: &str, icon: &str) -> bool {
+    let attempt = (|| -> zbus::Result<u32> {
+        let conn = zbus::blocking::Connection::session()?;
+        let proxy = zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )?;
+        let hints: std::collections::HashMap<&str, zbus::zvariant::Value> = std::collections::HashMap::new();
+        proxy.call::<_, _, u32>(
+            "Notify",
+            &(
+                app,
+                0u32,
+                icon,
+                summary,
+                body,
+                Vec::<&str>::new(),
+                hints,
+                -1i32,
+            ),
+        )
+    })();
+    if attempt.is_ok() {
+        return true;
+    }
+    std::process::Command::new("notify-send")
+        .args(["-a", app, "-i", icon, summary, body])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+// --- Drawing helpers -----------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub struct Hits {
+    pub list: Vec<(i32, i32, i32, i32, String)>,
+    /// v0.0.19: per-region kind + disabled flag, parallel to
+    /// `list` (kept separate so existing tuple consumers hold).
+    pub kinds: Vec<HitKind>,
+    pub disabled: Vec<bool>,
+}
+
+impl Hits {
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.kinds.clear();
+        self.disabled.clear();
+    }
+    pub fn push(&mut self, x: i32, y: i32, w: i32, h: i32, action: &str) {
+        self.push_kind(x, y, w, h, action, HitKind::Button);
+    }
+    pub fn push_kind(&mut self, x: i32, y: i32, w: i32, h: i32, action: &str, kind: HitKind) {
+        self.list.push((x, y, w, h, action.to_string()));
+        self.kinds.push(kind);
+        self.disabled.push(false);
+    }
+    pub fn push_disabled(&mut self, x: i32, y: i32, w: i32, h: i32, action: &str) {
+        self.push_kind(x, y, w, h, action, HitKind::Button);
+        if let Some(d) = self.disabled.last_mut() {
+            *d = true;
+        }
+    }
+    fn index_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.list
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (hx, hy, hw, hh, _))| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+            .map(|(i, _)| i)
+    }
+    pub fn at(&self, x: i32, y: i32) -> Option<String> {
+        self.index_at(x, y).map(|i| self.list[i].4.clone())
+    }
+    pub fn kind_at(&self, x: i32, y: i32) -> HitKind {
+        self.index_at(x, y)
+            .and_then(|i| self.kinds.get(i).copied())
+            .unwrap_or(HitKind::Plain)
+    }
+    pub fn is_disabled(&self, action: &str) -> bool {
+        self.list
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.4 == action)
+            .map(|(i, _)| self.disabled.get(i).copied().unwrap_or(false))
+            .unwrap_or(false)
+    }
+    /// Rect of the (last-registered) region for `action`.
+    pub fn rect(&self, action: &str) -> Option<(i32, i32, i32, i32)> {
+        self.list.iter().rev().find(|e| e.4 == action).map(|e| (e.0, e.1, e.2, e.3))
+    }
+    pub fn kind_of(&self, action: &str) -> HitKind {
+        self.list
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.4 == action)
+            .and_then(|(i, _)| self.kinds.get(i).copied())
+            .unwrap_or(HitKind::Plain)
+    }
+    /// Focusable enabled actions in registration order (Tab).
+    pub fn focus_order(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (i, e) in self.list.iter().enumerate() {
+            let kind = self.kinds.get(i).copied().unwrap_or(HitKind::Plain);
+            if kind.focusable()
+                && !self.disabled.get(i).copied().unwrap_or(false)
+                && !out.contains(&e.4)
+            {
+                out.push(e.4.clone());
+            }
+        }
+        out
+    }
+}
+
+pub fn heading(ctx: &cairo::Context, x: i32, y: i32, m: &Metrics, t: &Theme, text: &str) {
+    markhor_render::draw_text(ctx, x as f64, y as f64, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), text);
+}
+
+/// v0.0.172: bounded heading for data-driven titles (a
+/// contact name, a podcast feed title, a font family
+/// name). The plain heading() above draws unbounded, so
+/// a long value ran past its pane and over neighbouring
+/// controls; heading_box ellipsises into max_w (the
+/// draw_text_box rule) and returns the width actually
+/// used, so callers can log/prove the bound. A
+/// non-positive max_w draws nothing and returns 0 —
+/// a pane too narrow for a heading shows none rather
+/// than ink outside it. Fixed literal headings keep
+/// heading().
+pub fn heading_box(ctx: &cairo::Context, x: i32, y: i32, max_w: i32, m: &Metrics, t: &Theme, text: &str) -> f64 {
+    if max_w <= 0 {
+        return 0.0;
+    }
+    markhor_render::draw_text_box(ctx, x as f64, y as f64, max_w as f64, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), text, false)
+}
+
+/// v0.0.175 measured form label column. Audit: the
+/// Contacts editor put its fields at a fixed label_x +
+/// 110 and the Calendar event editor at label_x + 96,
+/// drawing the labels unbounded, so at font_size 17
+/// "First name" (~105 px) touched the field box and
+/// "Repeat until" ran under it. The column is now the
+/// widest label measured at the current font_size plus
+/// the spacing_md gap, floored at the caller's
+/// *_label_column_min_width token (so the default text
+/// size keeps the old geometry exact) and clamped so
+/// the field keeps form_field_min_width in a narrow
+/// pane — labels then ellipsise into label_max
+/// (draw_text_box_vcenter) instead of overlapping the
+/// field, macOS-style. Invariants: label_max + gap <=
+/// col, col + field_w == avail_w (avail_w >= 0), and
+/// field_w >= form_field_min_width whenever avail_w
+/// allows it. Live-reloads with font_size/metrics like
+/// every other geometry because it is recomputed from
+/// the tokens on each paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormLabelColumn {
+    /// Label column width: fields start at label_x + col.
+    pub col: i32,
+    /// Width labels may use before ellipsising
+    /// (col - spacing_md gap, floored at 0).
+    pub label_max: i32,
+    /// Field width left of the column (avail_w - col).
+    pub field_w: i32,
+    /// Widest measured label width (px, rounded up).
+    pub widest: i32,
+}
+
+/// Pure geometry half of [`form_label_column`], split
+/// out so the clamp/invariants are unit-testable
+/// without a cairo surface.
+pub fn form_label_column_geom(widest: f64, avail_w: i32, floor: i32, m: &Metrics) -> FormLabelColumn {
+    let gap = m.spacing_md.max(0);
+    let widest = widest.max(0.0).ceil() as i32;
+    let want = floor.max(0).max(widest + gap);
+    let max_col = (avail_w - m.form_field_min_width.max(0)).max(0);
+    let col = want.min(max_col).min(avail_w.max(0));
+    FormLabelColumn {
+        col,
+        label_max: (col - gap).max(0),
+        field_w: (avail_w - col).max(0),
+        widest,
+    }
+}
+
+/// Measure `labels` at the current font_size and lay
+/// out the label column inside `avail_w` (the editor
+/// pane width from the label x to the fields' right
+/// edge), floored at `floor` (the caller's
+/// *_label_column_min_width token).
+pub fn form_label_column(
+    ctx: &cairo::Context,
+    labels: &[&str],
+    avail_w: i32,
+    floor: i32,
+    m: &Metrics,
+) -> FormLabelColumn {
+    let widest = labels
+        .iter()
+        .map(|l| markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, l).0)
+        .fold(0.0_f64, f64::max);
+    form_label_column_geom(widest, avail_w, floor, m)
+}
+
+/// v0.0.176 bounded measured button row: lay out
+/// buttons of the given measured widths inside
+/// `avail_w` with spacing_sm gaps. A row that fits
+/// keeps its exact measured widths (default geometry
+/// unchanged); a row that does not fit shrinks
+/// proportionally so every button stays inside the
+/// pane and clickable, labels ellipsising in-button
+/// (button_state) instead of the last buttons running
+/// off the window edge unreachable — the Contacts
+/// footer at 560 wide / font_size 17 painted
+/// "Export vCard" half off-screen and Add Photo
+/// entirely off it. Buttons are held at the
+/// button_min_width floor while the pane can afford
+/// it (the excess is taken from the widest buttons);
+/// when even the floors do not fit, the bound wins
+/// and widths scale below the floor. Invariants:
+/// sum(widths) + spacing_sm * (n - 1) <= avail_w
+/// whenever avail_w >= 0, every width >= 0, and a
+/// fitting row is returned unchanged. Pure.
+pub fn bounded_button_row(widths: &[i32], avail_w: i32, m: &Metrics) -> Vec<i32> {
+    bounded_button_row_gap(widths, avail_w, m.spacing_sm, m)
+}
+
+/// v0.0.177: bounded_button_row with a caller-chosen
+/// gap token — compact rows (the Calendar segmented
+/// control, spacing_xs between segments) cannot use
+/// the spacing_sm gap without changing their default
+/// geometry. Same invariants with `gap` in place of
+/// spacing_sm.
+pub fn bounded_button_row_gap(widths: &[i32], avail_w: i32, gap: i32, m: &Metrics) -> Vec<i32> {
+    let n = widths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let gap = gap.max(0);
+    let gaps = gap * (n as i32 - 1);
+    let avail = avail_w.max(0);
+    let room = (avail - gaps).max(0);
+    let natural: Vec<i32> = widths.iter().map(|w| (*w).max(0)).collect();
+    let total: i32 = natural.iter().sum();
+    if total <= room {
+        return natural;
+    }
+    if room == 0 || total == 0 {
+        return vec![0; n];
+    }
+    // Proportional shrink, floored; the rounding
+    // remainder goes to the widest buttons first so
+    // the row fills the pane exactly.
+    let mut out: Vec<i32> = natural
+        .iter()
+        .map(|w| (*w as i64 * room as i64 / total as i64) as i32)
+        .collect();
+    let mut rem = room - out.iter().sum::<i32>();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(natural[i]));
+    let mut k = 0;
+    while rem > 0 {
+        out[order[k % n]] += 1;
+        rem -= 1;
+        k += 1;
+    }
+    // Hold the button_min_width floor while affordable:
+    // raise sub-floor buttons, taking the excess from
+    // the currently widest button above the floor.
+    let floor = m.button_min_width.max(0);
+    if floor > 0 && floor * n as i32 <= room {
+        loop {
+            let Some(i) = (0..n).find(|&i| out[i] < floor) else { break };
+            let need = floor - out[i];
+            let Some(j) = (0..n)
+                .filter(|&j| j != i && out[j] > floor)
+                .max_by_key(|&j| out[j])
+            else {
+                break;
+            };
+            let take = need.min(out[j] - floor);
+            out[i] += take;
+            out[j] -= take;
+        }
+    }
+    out
+}
+
+/// v0.0.20: keyboard focus ring overlay — drawn after an app's
+/// controls, around the Tab-focused hit rect, inset by the
+/// focus_ring_inset token at focus_ring_width in the accent.
+/// Lets apps that draw plain button()/rows show traversal focus
+/// without switching every control to button_state.
+pub fn draw_focus_ring(ctx: &cairo::Context, hits: &Hits, focused: Option<&str>, m: &Metrics, t: &Theme) {
+    let Some(action) = focused else { return };
+    let Some((x, y, w, h)) = hits.rect(action) else { return };
+    let i = m.focus_ring_inset as f64;
+    markhor_render::stroke_rounded(
+        ctx,
+        x as f64 - i,
+        y as f64 - i,
+        w as f64 + 2.0 * i,
+        h as f64 + 2.0 * i,
+        m.control_radius + i,
+        t.colors.c(&t.colors.accent),
+        m.focus_ring_width,
+    );
+}
+
+fn tint(base: Rgba, over: Rgba, alpha: f64) -> Rgba {
+    Rgba(
+        base.0 + (over.0 - base.0) * alpha,
+        base.1 + (over.1 - base.1) * alpha,
+        base.2 + (over.2 - base.2) * alpha,
+        base.3,
+    )
+}
+
+/// v0.0.49: measured button width for a label — the label's
+/// real ink width at the base font size plus the
+/// row_padding_x insets button_state ellipsises inside and a
+/// spacing_xs breathing margin. Callers that sized buttons
+/// from guessed literals shipped ellipsised labels
+/// ("Mo...", "Clear Pi...", "Thumb...") because Inter at the
+/// base size is wider than the guesses; sizing from the
+/// measured label keeps every label fully visible at any
+/// font size / text scale, token-driven.
+pub fn button_width(ctx: &cairo::Context, label: &str, m: &Metrics) -> i32 {
+    button_width_inset(ctx, label, m, m.row_padding_x)
+}
+
+/// v0.0.85: button_width with a caller-chosen label inset
+/// token. Compact toolbar rows (Calculator's memory row:
+/// six labels across the 320 px pad) cannot afford the
+/// row_padding_x inset on every button — measured labels
+/// plus 2x10 px insets overflow the pad — so they pass the
+/// selection_padding_x token instead and pair this with
+/// button_state_inset so sizing and ellipsising agree. No
+/// spacing_xs breathing margin: compact rows lay out with
+/// explicit gaps between buttons, and the margin on top of
+/// the gaps made six measured widths sum to the whole pad
+/// with zero gap left (buttons touching).
+pub fn button_width_inset(ctx: &cairo::Context, label: &str, m: &Metrics, inset: i32) -> i32 {
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, label);
+    tw.ceil() as i32 + 2 * inset.max(0)
+}
+
+pub fn button(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    active: bool,
+    action: &str,
+    m: &Metrics,
+    t: &Theme,
+) {
+    button_state(ctx, hits, x, y, w, label, active, action, ControlState::default(), m, t);
+}
+
+/// v0.0.19: button with macOS control states. Hover lightens/
+/// darkens by the hover tint token, pressed by the pressed
+/// token, disabled fades by disabled_alpha (and registers a
+/// disabled hit so it can never activate), focused draws the
+/// accent focus ring at focus_ring_width. Geometry/radius are
+/// tokens (button_height / control_radius).
+#[allow(clippy::too_many_arguments)]
+pub fn button_state(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    active: bool,
+    action: &str,
+    state: ControlState,
+    m: &Metrics,
+    t: &Theme,
+) {
+    button_state_inset(ctx, hits, x, y, w, label, active, action, state, m, t, m.row_padding_x)
+}
+
+/// v0.0.85: button_state with a caller-chosen label inset
+/// token (see button_width_inset). The label ellipsises
+/// inside `inset` on both sides; everything else — states,
+/// tokens, hit rect — is button_state's.
+#[allow(clippy::too_many_arguments)]
+/// v0.0.160: label inset for a button of width `w`
+/// whose label measures `label_w`: the token inset,
+/// shrunk just enough for the label to fit whole
+/// when the button itself is wide enough. Pure.
+pub fn button_label_pad(w: i32, label_w: f64, inset: i32) -> f64 {
+    let room = ((w as f64 - label_w) / 2.0).floor().max(0.0);
+    (inset.max(0) as f64).min(room)
+}
+
+pub fn button_state_inset(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    active: bool,
+    action: &str,
+    state: ControlState,
+    m: &Metrics,
+    t: &Theme,
+    inset: i32,
+) {
+    let h = m.button_height as f64;
+    let (mut bg, mut fg) = if active {
+        (t.colors.c(&t.colors.accent), Rgba(1.0, 1.0, 1.0, 1.0))
+    } else {
+        (t.colors.c(&t.colors.surface), t.colors.c(&t.colors.text))
+    };
+    let ink = t.colors.c(&t.colors.text);
+    if !state.disabled {
+        if state.pressed {
+            bg = tint(bg, ink, m.pressed_tint_alpha);
+        } else if state.hovered {
+            bg = tint(bg, ink, m.hover_tint_alpha);
+        }
+    } else {
+        bg = bg.with_alpha(m.disabled_alpha);
+        fg = fg.with_alpha(m.disabled_alpha);
+    }
+    markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
+    if state.focused && !state.disabled {
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+    }
+    // v0.0.31: label at the base text size (11 default),
+    // ink-centred, ellipsised inside the inset (row_padding_x
+    // by default) so it never touches the button border.
+    // v0.0.160: the inset yields to a measured label
+    // that fits the button but not the inset box
+    // (stepper glyphs / Done at font_size 17
+    // ellipsised to an ellipsis in a wide-enough
+    // button); labels that fit the inset box are
+    // untouched.
+    let label_w = markhor_render::text_size(ctx, &m.font_family, m.font_size,
+        markhor_render::Weight::Normal, label).0;
+    let pad = button_label_pad(w, label_w, inset);
+    markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, m.font_size, markhor_render::Weight::Normal, fg, label, true);
+    if state.disabled {
+        hits.push_disabled(x, y, w, m.button_height, action);
+    } else {
+        hits.push(x, y, w, m.button_height, action);
+    }
+}
+
+/// v0.0.64 volume slider math: x within the track maps to
+/// 0..100 (rounded), clamped past either end. Pure.
+pub fn volume_at_x(x: i32, sx: i32, w: i32) -> i32 {
+    (((x - sx) as f64 / w.max(1) as f64).clamp(0.0, 1.0) * 100.0).round() as i32
+}
+
+/// v0.0.64 macOS-style volume slider: accent-filled track +
+/// knob, width from the volume_slider_width token, hit rect
+/// button_height tall with action "volume" (DividerV cursor).
+/// The caller owns drag state: press/motion preview the
+/// value, release commits once (seek/EQ drag pattern).
+pub fn volume_slider(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, volume: i32, m: &Metrics, t: &Theme) {
+    volume_slider_w(ctx, hits, x, y, volume, m.volume_slider_width, m, t);
+}
+
+/// v0.0.195: volume_slider bounded to a caller width
+/// (the Player volume row at narrow widths); the
+/// token width stays the default everywhere else.
+#[allow(clippy::too_many_arguments)]
+pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, volume: i32, width: i32, m: &Metrics, t: &Theme) {
+    let w = width.max(0);
+    let cy = y as f64 + m.button_height as f64 / 2.0;
+    let frac = volume.clamp(0, 100) as f64 / 100.0;
+    markhor_render::fill_rounded(ctx, x as f64, cy - 3.0, w as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.5));
+    if frac > 0.0 {
+        markhor_render::fill_rounded(ctx, x as f64, cy - 3.0, w as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
+    }
+    let kx = x as f64 + w as f64 * frac;
+    markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+    ctx.arc(kx, cy, 7.0, 0.0, std::f64::consts::TAU);
+    let _ = ctx.fill();
+    markhor_render::set(ctx, t.colors.c(&t.colors.surface));
+    ctx.arc(kx, cy, 3.0, 0.0, std::f64::consts::TAU);
+    let _ = ctx.fill();
+    hits.push_kind(x, y, w, m.button_height, "volume", HitKind::DividerV);
+}
+
+/// v0.0.65 scrollbar thumb geometry: (thumb_y, thumb_h) for a
+/// track at `track_y`/`track_h`, a `view_h` viewport and
+/// `max_scroll` of hidden content at offset `scroll`. The
+/// thumb is the visible fraction of the track (28 px floor,
+/// the long-standing Files/Photos value), positioned
+/// proportionally; no overflow means a full-track thumb.
+/// Pure; shared by Files (icon + list) and Photos so the
+/// painted thumb and the drag hit-test can never disagree.
+pub fn scrollbar_thumb(track_y: i32, track_h: i32, view_h: i32, max_scroll: i32, scroll: i32) -> (i32, i32) {
+    if max_scroll <= 0 || track_h <= 0 {
+        return (track_y, track_h.max(0));
+    }
+    let content_h = (view_h.max(0) + max_scroll) as f64;
+    let thumb_h = ((track_h as f64 * view_h.max(0) as f64 / content_h) as i32).clamp(28.min(track_h), track_h);
+    let travel = (track_h - thumb_h).max(0) as f64;
+    let frac = (scroll.clamp(0, max_scroll) as f64 / max_scroll as f64).clamp(0.0, 1.0);
+    (track_y + (travel * frac) as i32, thumb_h)
+}
+
+/// v0.0.65 scrollbar thumb drag: the scroll offset for a
+/// pointer at `pointer_y` that grabbed the thumb
+/// `grab_offset` px below its top. The grab offset is
+/// preserved (no jump on grab, a plain click on the thumb
+/// changes nothing) and the thumb tracks the pointer 1:1
+/// along its travel, clamped at both ends. Pure.
+pub fn scrollbar_drag_scroll(pointer_y: i32, grab_offset: i32, track_y: i32, track_h: i32, thumb_h: i32, max_scroll: i32) -> i32 {
+    if max_scroll <= 0 {
+        return 0;
+    }
+    let travel = (track_h - thumb_h).max(1) as f64;
+    let frac = ((pointer_y - grab_offset - track_y) as f64 / travel).clamp(0.0, 1.0);
+    (frac * max_scroll as f64).round() as i32
+}
+
+/// v0.0.65 scrollbar track click (the scrollbar_click token):
+/// "position" jumps proportionally to the click, "page"
+/// pages `page` px towards it from `current`. Pure; this is
+/// the exact behaviour Files has had since v0.0.8, now shared
+/// with Photos.
+pub fn scrollbar_click_scroll(y: i32, track_y: i32, track_h: i32, current: i32, max_scroll: i32, page: i32, position: bool) -> i32 {
+    if max_scroll <= 0 {
+        return 0;
+    }
+    let frac = (y - track_y) as f64 / track_h.max(1) as f64;
+    if position {
+        ((frac * max_scroll as f64) as i32).clamp(0, max_scroll)
+    } else {
+        let cur_frac = current as f64 / max_scroll as f64;
+        if frac > cur_frac {
+            (current + page).min(max_scroll)
+        } else {
+            (current - page).max(0)
+        }
+    }
+}
+
+/// v0.0.224: scrollbar_visibility token, one decision for
+/// every thumb: "when-scrolling" shows only while dragging
+/// or within 1.2 s of the last scroll; anything else
+/// (automatic/always) always shows. Paint AND press must
+/// both gate on this — a painted-but-dead thumb (Settings
+/// content, modal, menus before v0.0.224) is the defect.
+/// Pure.
+pub fn scrollbar_shown(visibility: &str, dragging: bool, since_scroll_ms: u128) -> bool {
+    match visibility {
+        "when-scrolling" => dragging || since_scroll_ms < 1200,
+        _ => true,
+    }
+}
+
+/// Middle-ellipsise `text` to fit `max_w` under `measure`
+/// (v0.0.58): head and tail both survive, joined by "…", the
+/// macOS path-field truncation. Pure; unit-tested with a fake
+/// measure. Returns the text unchanged when it already fits.
+pub fn ellipsize_middle(text: &str, max_w: f64, measure: &dyn Fn(&str) -> f64) -> String {
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // Longest head+tail (split evenly, tail favoured by one
+    // char so a filename survives) whose measured width with
+    // the ellipsis fits.
+    let mut best: Option<String> = None;
+    for keep in 0..=chars.len() {
+        let tail = keep / 2 + keep % 2;
+        let head = keep - tail;
+        let cand: String = chars[..head]
+            .iter()
+            .chain(std::iter::once(&'…'))
+            .chain(chars[chars.len() - tail..].iter())
+            .collect();
+        if measure(&cand) <= max_w {
+            best = Some(cand);
+        } else if best.is_some() {
+            break;
+        }
+    }
+    best.unwrap_or_else(|| "…".to_string())
+}
+
+/// A text field: rounded surface, the text (scrolled to the cursor),
+/// and a caret when focused.
+#[allow(clippy::too_many_arguments)]
+pub fn text_field(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    action: &str,
+    m: &Metrics,
+    t: &Theme,
+) {
+    text_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, ControlState { focused, ..Default::default() }, m, t);
+}
+
+/// v0.0.19: text field with control states — hover tint,
+/// disabled fade, focus ring, BLINKING caret (caret_blink_ms
+/// token), and a TextField hit kind so HoverTracker shows the
+/// I-beam cursor over it.
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_state(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    action: &str,
+    state: ControlState,
+    m: &Metrics,
+    t: &Theme,
+) {
+    let h = m.field_height as f64;
+    let mut bg = t.colors.c(&t.colors.surface);
+    if state.hovered && !state.disabled && !focused {
+        bg = tint(bg, t.colors.c(&t.colors.text), m.hover_tint_alpha);
+    }
+    if state.disabled {
+        bg = bg.with_alpha(m.disabled_alpha);
+    }
+    markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
+    if focused || state.focused {
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), if state.focused { m.focus_ring_width } else { 1.5 });
+    }
+    let text_col = if state.disabled {
+        t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha)
+    } else {
+        t.colors.c(&t.colors.text)
+    };
+    // v0.0.31: text inset is the row_padding_x token (was a
+    // literal 10), text at the base size, ink-centred.
+    let pad = m.row_padding_x.max(0) as f64;
+    if text.is_empty() {
+        // v0.0.161: placeholder ellipsises inside the
+        // field (was unbounded: "/path or album name"
+        // at font_size 17 painted past the Photos
+        // sidebar over the grid captions).
+        markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), placeholder, false);
+        if focused && caret_visible(m, monotonic_ms()) {
+            let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, "Ag");
+            let baseline = y as f64 + h / 2.0 + (ascent - descent) / 2.0;
+            markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+            ctx.rectangle(x as f64 + pad + 1.0, baseline - ascent, 1.6, ascent + descent);
+            let _ = ctx.fill();
+        }
+    } else {
+        let before = &text[..cursor.min(text.len())];
+        let (bw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, before);
+        let avail = w as f64 - 2.0 * pad - 4.0;
+        // v0.0.58: an UNFOCUSED field whose text overflows
+        // middle-ellipsises (macOS path-field behaviour)
+        // instead of scrolling to the caret and hard-clipping
+        // the head — the Player path field shipped showing
+        // "ome/hatch/…/fixture.mkv" with the leading "/" and
+        // part of "home" silently cut (v0.0.57 shots, light
+        // and dark). Focused editing keeps scroll-to-caret.
+        let display: String = if focused {
+            text.to_string()
+        } else {
+            ellipsize_middle(text, avail, &|s| {
+                markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, s).0
+            })
+        };
+        let scroll = if focused {
+            (bw - avail).max(0.0)
+        } else {
+            0.0
+        };
+        ctx.save().unwrap();
+        ctx.rectangle(x as f64, y as f64, w as f64, h);
+        ctx.clip();
+        let baseline = markhor_render::draw_text_vcenter(ctx, x as f64 + pad - scroll, y as f64, h, &m.font_family, m.font_size, markhor_render::Weight::Normal, text_col, &display);
+        if focused && caret_visible(m, monotonic_ms()) {
+            let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, text);
+            markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+            ctx.rectangle(x as f64 + pad + 1.0 + bw - scroll, baseline - ascent, 1.6, ascent + descent);
+            let _ = ctx.fill();
+        }
+        ctx.restore().unwrap();
+    }
+    if state.disabled {
+        hits.push_kind(x, y, w, m.field_height, action, HitKind::TextField);
+        if let Some(d) = hits.disabled.last_mut() {
+            *d = true;
+        }
+    } else {
+        hits.push_kind(x, y, w, m.field_height, action, HitKind::TextField);
+    }
+}
+
+/// v0.0.211 (owner card-padding defect, all apps): shared
+/// two-line label/value card geometry. Balanced token
+/// padding (spacing_sm) top AND bottom, label/value line
+/// boxes from the font sizes, height grows with text —
+/// never the old 3px-top/3px-bottom Weather card where
+/// the value ink sat on the card edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TwoLineCard {
+    pub pad_x: i32,
+    pub pad_y: i32,
+    pub label_off: i32,
+    pub value_off: i32,
+    pub height: i32,
+}
+
+pub fn two_line_card_geom(m: &Metrics) -> TwoLineCard {
+    let pad_y = m.spacing_sm.max(0);
+    let label_h = m.small_font_size.ceil() as i32;
+    let value_h = m.font_size.ceil() as i32;
+    let gap = m.spacing_xs.max(0);
+    TwoLineCard {
+        pad_x: m.row_padding_x.max(0),
+        pad_y,
+        label_off: pad_y,
+        value_off: pad_y + label_h + gap,
+        height: pad_y + label_h + gap + value_h + pad_y,
+    }
+}
+
+/// Paint a two-line label/value card (Weather detail
+/// cards and kin) with the shared geometry.
+#[allow(clippy::too_many_arguments)]
+pub fn two_line_card(ctx: &cairo::Context, x: i32, y: i32, w: i32,
+                     label: &str, value: &str, m: &Metrics, t: &Theme) {
+    let g = two_line_card_geom(m);
+    markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64,
+        g.height as f64, m.radius_md,
+        t.colors.c(&t.colors.surface).with_alpha(0.7));
+    let tw = (w - g.pad_x - m.spacing_sm).max(0) as f64;
+    markhor_render::draw_text_box(ctx, (x + g.pad_x) as f64,
+        (y + g.label_off) as f64, tw, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text_secondary), label, false);
+    markhor_render::draw_text_box(ctx, (x + g.pad_x) as f64,
+        (y + g.value_off) as f64, tw, &m.font_family,
+        m.font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text), value, false);
+}
+
+/// Designed empty state (broken-spaces rule): centred glyph,
+/// title, and a hint line — never a blank region.
+pub fn empty_state(
+    ctx: &cairo::Context,
+    icons: &mut markhor_render::IconCache,
+    icon: &str,
+    title: &str,
+    hint: &str,
+    cx: f64,
+    cy: f64,
+    m: &Metrics,
+    t: &Theme,
+) {
+    empty_state_w(ctx, icons, icon, title, hint, cx, cy, 600.0, m, t);
+}
+
+/// v0.0.165: empty_state bounded to a caller width —
+/// the fixed 600 px text box clipped its hint past
+/// the window edge in a narrow Reminders pane. Title
+/// ellipsises inside `width`, hint wraps to two
+/// centred lines inside it.
+#[allow(clippy::too_many_arguments)]
+pub fn empty_state_w(
+    ctx: &cairo::Context,
+    icons: &mut markhor_render::IconCache,
+    icon: &str,
+    title: &str,
+    hint: &str,
+    cx: f64,
+    cy: f64,
+    width: f64,
+    m: &Metrics,
+    t: &Theme,
+) {
+    let width = width.max(0.0);
+    icons.draw_icon(ctx, icon, "", cx - 36.0, cy - 36.0, 72.0);
+    // v0.0.31: stacked text advances by line_height + spacing
+    // tokens, not guessed constants.
+    let title_y = cy + 36.0 + m.spacing_md as f64;
+    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), title, true);
+    if !hint.is_empty() {
+        // The hint wraps to two centred lines instead of being
+        // ellipsised mid-word (the Voice Notes empty state
+        // shipped "…to rec…" in the v0.0.10 capture).
+        markhor_render::draw_text_multiline(ctx, cx - width / 2.0, title_y + markhor_render::line_height(m, m.heading_font_size) + m.spacing_xs as f64, width, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, 2, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_line_card_padding_balanced() {
+        let mut m = Metrics::default();
+        let g = two_line_card_geom(&m);
+        assert_eq!(g.pad_y, m.spacing_sm);
+        assert_eq!(g.label_off, g.pad_y);
+        // bottom padding equals top padding exactly
+        assert_eq!(g.height - (g.value_off + m.font_size.ceil() as i32), g.pad_y);
+        m.font_size = 17.0; m.small_font_size = 15.0;
+        let g = two_line_card_geom(&m);
+        assert_eq!(g.height - (g.value_off + 17), g.pad_y);
+        assert!(g.height > 40);
+    }
+
+    #[test]
+    fn volume_slider_math() {
+        assert_eq!(volume_at_x(100, 100, 120), 0);
+        assert_eq!(volume_at_x(220, 100, 120), 100);
+        assert_eq!(volume_at_x(160, 100, 120), 50);
+        assert_eq!(volume_at_x(130, 100, 120), 25);
+        assert_eq!(volume_at_x(0, 100, 120), 0);
+        assert_eq!(volume_at_x(9999, 100, 120), 100);
+        assert_eq!(volume_at_x(100, 100, 0), 0);
+    }
+
+        #[test]
+    fn button_label_pad_yields_to_measured_label() {
+        assert_eq!(button_label_pad(122, 80.0, 10), 10.0);
+        assert_eq!(button_label_pad(64, 45.0, 10), 9.0);
+        assert_eq!(button_label_pad(30, 14.0, 10), 8.0);
+        assert_eq!(button_label_pad(70, 85.0, 10), 0.0);
+        assert_eq!(button_label_pad(0, 10.0, 10), 0.0);
+    }
+
+    #[test]
+    fn scrollbar_thumb_drag_and_click_math() {
+        // Thumb: visible fraction of the track, proportional
+        // position, 28 px floor, full track when no overflow.
+        assert_eq!(scrollbar_thumb(112, 440, 440, 1096, 0), (112, 126));
+        assert_eq!(scrollbar_thumb(112, 440, 440, 1096, 1096), (426, 126));
+        assert_eq!(scrollbar_thumb(112, 440, 440, 0, 0), (112, 440));
+        assert_eq!(scrollbar_thumb(0, 400, 100, 100_000, 0).1, 28);
+        // Drag: grab offset preserved (no jump on grab or on
+        // a plain click), 1:1 along the travel, clamped.
+        // Track 112..552, thumb 126 tall, travel 314, max 1096:
+        // grabbed 63 px into the thumb at scroll 0.
+        assert_eq!(scrollbar_drag_scroll(175, 63, 112, 440, 126, 1096), 0);
+        assert_eq!(scrollbar_drag_scroll(332, 63, 112, 440, 126, 1096), 548);
+        assert_eq!(scrollbar_drag_scroll(489, 63, 112, 440, 126, 1096), 1096);
+        assert_eq!(scrollbar_drag_scroll(9999, 63, 112, 440, 126, 1096), 1096);
+        assert_eq!(scrollbar_drag_scroll(-9999, 63, 112, 440, 126, 1096), 0);
+        assert_eq!(scrollbar_drag_scroll(300, 10, 112, 440, 126, 0), 0);
+        // Round-trip: dragging to the painted thumb position
+        // of a scroll offset returns that offset (±1 rounding).
+        let (ty, th) = scrollbar_thumb(112, 440, 440, 1096, 548);
+        assert!((scrollbar_drag_scroll(ty + 63, 63, 112, 440, th, 1096) - 548).abs() <= 1);
+        // Track click: position jumps proportionally, page
+        // pages towards the click, both clamped.
+        assert_eq!(scrollbar_click_scroll(332, 112, 440, 0, 1096, 500, true), 548);
+        assert_eq!(scrollbar_click_scroll(500, 112, 440, 0, 1096, 500, false), 500);
+        assert_eq!(scrollbar_click_scroll(120, 112, 440, 900, 1096, 500, false), 400);
+        assert_eq!(scrollbar_click_scroll(551, 112, 440, 900, 1096, 500, false), 1096);
+        assert_eq!(scrollbar_click_scroll(300, 112, 440, 0, 0, 500, true), 0);
+        // Visibility token: when-scrolling hides after
+        // 1.2 s idle, never while dragging; others show.
+        assert!(scrollbar_shown("automatic", false, 999_999));
+        assert!(scrollbar_shown("always", false, 999_999));
+        assert!(scrollbar_shown("when-scrolling", false, 1199));
+        assert!(!scrollbar_shown("when-scrolling", false, 1200));
+        assert!(scrollbar_shown("when-scrolling", true, 999_999));
+    }
+
+    #[test]
+    fn civil_math_roundtrips() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(weekday(1970, 1, 1), 3); // Thursday
+        let d = civil_from_days(days_from_civil(2026, 12, 9));
+        assert_eq!((d.y, d.m, d.d), (2026, 12, 9));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(parse_date("2026-12-09"), Some(Date { y: 2026, m: 12, d: 9 }));
+        assert_eq!(parse_date("2026-13-01"), None);
+        assert_eq!(parse_time("23:59"), Some((23, 59)));
+        assert_eq!(parse_time("24:00"), None);
+    }
+
+    #[test]
+    fn edit_line_edits_at_cursor() {
+        let mut s = "helo".to_string();
+        let mut c = 2usize;
+        assert!(edit_line(&mut s, &mut c, &Key::Char('l')));
+        assert_eq!(s, "hello");
+        assert!(edit_line(&mut s, &mut c, &Key::Backspace));
+        assert_eq!(s, "helo");
+        edit_line(&mut s, &mut c, &Key::End);
+        assert!(edit_line(&mut s, &mut c, &Key::Char('!')));
+        assert_eq!(s, "helo!");
+    }
+
+    #[test]
+    fn ellipsize_middle_keeps_head_and_tail() {
+        let measure = |s: &str| s.chars().count() as f64 * 10.0;
+        // Fits: unchanged.
+        assert_eq!(ellipsize_middle("/home/a.mkv", 200.0, &measure), "/home/a.mkv");
+        // Overflow: head + … + tail, measured to fit, filename kept.
+        let out = ellipsize_middle("/home/hatch/Videos/fixture.mkv", 150.0, &measure);
+        assert!(measure(&out) <= 150.0, "{out}");
+        assert_eq!(out, "/home/h…ure.mkv");
+        assert!(out.contains('…'), "{out}");
+        // Degenerate width: just the ellipsis.
+        assert_eq!(ellipsize_middle("abcdef", 5.0, &measure), "…");
+    }
+
+    #[test]
+    fn form_label_column_grows_and_clamps() {
+        // v0.0.175: default text keeps the old fixed
+        // column exact (floor wins over the measured
+        // label + spacing_md gap); font_size 17 labels
+        // grow the column past the floor; a narrow pane
+        // clamps it so the field keeps
+        // form_field_min_width and labels ellipsise.
+        let m = Metrics::default();
+        assert_eq!((m.spacing_md, m.form_field_min_width), (12, 160));
+        // Contacts at defaults: widest label ~68 px in a
+        // 548 px editor pane -> the old 110 column.
+        let g = form_label_column_geom(68.0, 548, m.contacts_label_column_min_width, &m);
+        assert_eq!((g.col, g.label_max, g.field_w), (110, 98, 438));
+        // Calendar at defaults: old 96 column exact.
+        let g = form_label_column_geom(72.0, 416, m.calendar_label_column_min_width, &m);
+        assert_eq!((g.col, g.label_max, g.field_w), (96, 84, 320));
+        // font_size 17: "First name" ~105 px -> column
+        // 105 + 12 gap, label clear of the field.
+        let g = form_label_column_geom(105.0, 548, m.contacts_label_column_min_width, &m);
+        assert_eq!((g.col, g.label_max, g.field_w), (117, 105, 431));
+        assert!(g.label_max >= g.widest);
+        // Narrow pane: column clamps, field keeps its
+        // 160 px minimum, label_max < widest (ellipsise).
+        let g = form_label_column_geom(105.0, 212, m.contacts_label_column_min_width, &m);
+        assert_eq!((g.col, g.label_max, g.field_w), (52, 40, 160));
+        assert!(g.label_max < g.widest);
+        // Degenerate panes never go negative.
+        for avail in [-50, 0, 40, 160] {
+            let g = form_label_column_geom(105.0, avail, 110, &m);
+            assert!(g.col >= 0 && g.label_max >= 0 && g.field_w >= 0, "{avail} {g:?}");
+            assert!(g.col <= avail.max(0), "{avail} {g:?}");
+        }
+        // No-overlap invariant sweep: label box + gap
+        // never crosses the field, column + field fills
+        // the pane, and the field minimum holds
+        // whenever the pane can afford it.
+        for avail in (0..=900).step_by(7) {
+            for widest in [0.0, 40.0, 68.0, 105.0, 200.0] {
+                let g = form_label_column_geom(widest, avail, 110, &m);
+                assert!(g.label_max + m.spacing_md <= g.col || g.col < m.spacing_md,
+                    "avail {avail} widest {widest} {g:?}");
+                assert_eq!(g.col + g.field_w, avail, "avail {avail} {g:?}");
+                if avail >= m.form_field_min_width {
+                    assert!(g.field_w >= m.form_field_min_width, "avail {avail} {g:?}");
+                }
+                if avail >= 110 + m.form_field_min_width && widest <= 98.0 {
+                    assert_eq!(g.col, 110, "avail {avail} widest {widest} {g:?}");
+                }
+            }
+        }
+        // Real measurement: the Contacts labels at
+        // font_size 17 measure wider than the old fixed
+        // column's label box (98), so the column must
+        // grow; at the default size they fit the floor.
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 60).unwrap();
+        let ctx = cairo::Context::new(&surface).unwrap();
+        let labels = ["First name", "Last name", "Company", "Birthday", "Address"];
+        let g = form_label_column(&ctx, &labels, 548, m.contacts_label_column_min_width, &m);
+        assert_eq!(g.col, 110, "default geometry unchanged: {g:?}");
+        assert!(g.widest <= g.label_max, "{g:?}");
+        let mut large = m.clone();
+        large.font_size = 17.0;
+        let g = form_label_column(&ctx, &labels, 548, large.contacts_label_column_min_width, &large);
+        assert!(g.col > 110, "large text must grow the column: {g:?}");
+        assert!(g.label_max >= g.widest, "label clear of field: {g:?}");
+        assert_eq!(g.col, g.widest + large.spacing_md, "{g:?}");
+    }
+
+    #[test]
+    fn bounded_button_row_shrinks_inside_pane() {
+        // v0.0.176: a fitting row keeps its exact
+        // measured widths; an overflowing row (the
+        // Contacts footer at 560 wide / font_size 17:
+        // Save/Delete/Export vCard/Add Photo measured
+        // ~62/78/124/110 in a 212 px editor pane)
+        // shrinks inside the pane with every button
+        // still present and clickable.
+        let m = Metrics::default();
+        assert_eq!((m.spacing_sm, m.button_min_width), (8, 48));
+        let fits = [52, 64, 96, 88];
+        assert_eq!(bounded_button_row(&fits, 552, &m), fits.to_vec());
+        // Exact fit (widths + 3 gaps == pane) unchanged.
+        assert_eq!(bounded_button_row(&fits, 324, &m), fits.to_vec());
+        let narrow = bounded_button_row(&[62, 78, 124, 110], 212, &m);
+        assert_eq!(narrow.len(), 4);
+        assert_eq!(narrow.iter().sum::<i32>() + 3 * m.spacing_sm, 212, "{narrow:?}");
+        assert!(narrow.iter().all(|w| *w > 0), "{narrow:?}");
+        // Widest stays widest (proportional, not equalised).
+        assert!(narrow[2] > narrow[3] && narrow[3] > narrow[1] && narrow[1] > narrow[0],
+            "{narrow:?}");
+        // Floor held while affordable: a tiny first
+        // button is raised to button_min_width, taken
+        // from the widest.
+        let floored = bounded_button_row(&[20, 200, 200], 300, &m);
+        assert_eq!(floored[0], m.button_min_width, "{floored:?}");
+        assert_eq!(floored.iter().sum::<i32>() + 2 * m.spacing_sm, 300);
+        // Five buttons (photo present) in the narrow
+        // pane: floors unaffordable, bound still wins.
+        let five = bounded_button_row(&[62, 78, 124, 128, 142], 212, &m);
+        assert_eq!(five.iter().sum::<i32>() + 4 * m.spacing_sm, 212, "{five:?}");
+        assert!(five.iter().all(|w| *w > 0), "{five:?}");
+        // Degenerate panes never go negative or overflow.
+        for avail in [-50, 0, 10, 24, 40] {
+            let out = bounded_button_row(&[62, 78, 124, 110], avail, &m);
+            assert!(out.iter().all(|w| *w >= 0), "avail {avail} {out:?}");
+            assert!(out.iter().sum::<i32>() + 3 * m.spacing_sm <= avail.max(3 * m.spacing_sm),
+                "avail {avail} {out:?}");
+        }
+        assert!(bounded_button_row(&[], 212, &m).is_empty());
+        // Invariant sweep: the row always ends inside
+        // the pane, and fitting rows are untouched.
+        for avail in (0..=900).step_by(7) {
+            for widths in [&[52, 64, 96, 88][..], &[62, 78, 124, 110][..],
+                           &[64, 78, 112][..], &[20, 200, 200][..]] {
+                let out = bounded_button_row(widths, avail, &m);
+                let gaps = m.spacing_sm * (widths.len() as i32 - 1);
+                if avail >= gaps {
+                    assert!(out.iter().sum::<i32>() + gaps <= avail,
+                        "avail {avail} {widths:?} -> {out:?}");
+                }
+                if widths.iter().sum::<i32>() + gaps <= avail {
+                    assert_eq!(out, widths.to_vec(), "avail {avail}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heading_box_ellipsises_inside_its_box() {
+        // v0.0.172: a long data-driven heading must use
+        // at most max_w; a short one keeps its natural
+        // width; a degenerate box draws nothing.
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 60).unwrap();
+        let ctx = cairo::Context::new(&surface).unwrap();
+        let m = Metrics::default();
+        let t = Theme::builtin("light");
+        let long = "Alexandra Extremely Long Contact Name That Overflows The Editor Pane";
+        let used = heading_box(&ctx, 0, 0, 200, &m, &t, long);
+        assert!(used > 0.0 && used <= 200.0, "used {used}");
+        let (natural, _) = markhor_render::text_size(&ctx, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, long);
+        assert!(natural > 200.0, "fixture must overflow: {natural}");
+        let short = heading_box(&ctx, 0, 30, 400, &m, &t, "Ada");
+        let (ada, _) = markhor_render::text_size(&ctx, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, "Ada");
+        assert!((short - ada).abs() <= 1.0, "short {short} natural {ada}");
+        assert_eq!(heading_box(&ctx, 0, 0, 0, &m, &t, long), 0.0);
+        assert_eq!(heading_box(&ctx, 0, 0, -50, &m, &t, long), 0.0);
+    }
+
+    #[test]
+    fn decode_key_maps_letters_and_shift() {
+        assert_eq!(decode_key(38, 0), Some(Key::Char('a')));
+        assert_eq!(decode_key(38, 1), Some(Key::Char('A')));
+        assert_eq!(decode_key(10, 1), Some(Key::Char('!')));
+        assert_eq!(decode_key(22, 0), Some(Key::Backspace));
+        assert_eq!(decode_key(36, 0), Some(Key::Enter));
+    }
+
+    #[test]
+    fn keysym_key_arrows_keypad_and_printable() {
+        // v0.0.224 Moonlight arrows: keysyms, incl. keypad
+        // variants an RDP layout may send.
+        assert_eq!(keysym_key(0xff52), Some(Key::Up));
+        assert_eq!(keysym_key(0xff54), Some(Key::Down));
+        assert_eq!(keysym_key(0xff97), Some(Key::Up));
+        assert_eq!(keysym_key(0xff99), Some(Key::Down));
+        assert_eq!(keysym_key(0xff0d), Some(Key::Enter));
+        assert_eq!(keysym_key(0xff8d), Some(Key::Enter));
+        assert_eq!(keysym_key(0xff1b), Some(Key::Escape));
+        assert_eq!(keysym_key(0xff08), Some(Key::Backspace));
+        assert_eq!(keysym_key(0xff55), Some(Key::PageUp));
+        assert_eq!(keysym_key(0x61), Some(Key::Char('a')));
+        assert_eq!(keysym_key(0x41), Some(Key::Char('A')));
+        assert_eq!(keysym_key(0xffb3), Some(Key::Char('3')));
+        assert_eq!(keysym_key(0xffe1), None); // Shift_L
+        // Remapped keymap: detail 200 is Up, detail 111 is
+        // 'a' — decode follows the keysym, not evdev.
+        let mut keysyms = vec![0u32; 256];
+        keysyms[200] = 0xff52;
+        keysyms[111] = 0x61;
+        let km = Keymap { min_keycode: 0, per: 1, keysyms };
+        assert_eq!(km.decode(200, 0), Some(Key::Up));
+        assert_eq!(km.decode(111, 0), Some(Key::Char('a')));
+        // Unmapped detail falls back to the evdev table.
+        assert_eq!(km.decode(116, 0), Some(Key::Down));
+    }
+}
+
+/// Global menus (v0.0.12 item N5). Transport choice (documented
+/// in docs/PLAN-V4-ECOSYSTEM.md): an X property, not D-Bus —
+/// every Markhor component already speaks X properties, there is no
+/// session-bus service to keep alive, and the panel can read the
+/// focused window's menu synchronously. The app publishes its
+/// menu tree as JSON in `_MARKHOR_APP_MENU` (UTF8_STRING) on its main
+/// window; the panel renders it in the menu bar; a click comes
+/// back as a `_MARKHOR_MENU_ACTION` ClientMessage with
+/// data32 = [menu_index, item_index, 0, 0, 0], which the app
+/// maps back to the action string it registered.
+pub mod appmenu {
+    use super::Conn;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, PropMode};
+    use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// (menu title, [(item label, action), ...]). A label of
+    /// "-" is a separator. The app menu (About/Hide/Quit) and
+    /// the Window menu are owned by the panel — publish only
+    /// File/Edit/View/Help-style menus here.
+    pub type Menus = Vec<(String, Vec<(String, String)>)>;
+
+    fn atom(conn: &Conn, name: &[u8]) -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+    }
+
+    /// Publish (or republish, when items change) the menu tree.
+    pub fn publish(conn: &Conn, win: u32, menus: &Menus) {
+        let Some(prop) = atom(conn, b"_MARKHOR_APP_MENU") else { return };
+        let Some(utf8) = atom(conn, b"UTF8_STRING") else { return };
+        let items: Vec<serde_json::Value> = menus
+            .iter()
+            .map(|(title, items)| {
+                serde_json::json!({
+                    "title": title,
+                    "items": items.iter().map(|(label, action)| {
+                        serde_json::json!({"label": label, "action": action, "enabled": label != "-"})
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let text = serde_json::json!({"menus": items}).to_string();
+        let _ = conn.change_property(
+            PropMode::REPLACE,
+            win,
+            prop,
+            utf8,
+            8,
+            text.len() as u32,
+            text.as_bytes(),
+        );
+        let _ = conn.flush();
+    }
+
+    /// If `event` is a panel menu activation for this app,
+    /// return the action string the app registered for it.
+    pub fn action_for(conn: &Conn, menus: &Menus, event: &Event) -> Option<String> {
+        let Event::ClientMessage(e) = event else { return None };
+        let ty = atom(conn, b"_MARKHOR_MENU_ACTION")?;
+        if e.type_ != ty {
+            return None;
+        }
+        let data = e.data.as_data32();
+        let (mi, ii) = (data[0] as usize, data[1] as usize);
+        menus.get(mi)?.1.get(ii).map(|(_, action)| action.clone())
+    }
+
+    /// Convenience for app event loops: handle the event and
+    /// return the ClientMessage in the shape action_for wants.
+    pub fn as_client_message(event: &Event) -> Option<&ClientMessageEvent> {
+        match event {
+            Event::ClientMessage(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn _unused(_: AtomEnum) {}
+}

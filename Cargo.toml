@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/markhor-core", "crates/markhor-x11", "crates/markhor-ipc", "crates/markhor-theme",
+    "crates/markhor-render", "crates/markhor-wm", "crates/markhor-session", "crates/markhor-panel",
+    "crates/markhor-dock", "crates/markhor-launcher", "crates/markhor-settings", "crates/markhor-notify",
+    "crates/markhor-control", "crates/markhor-lock", "crates/markhorctl", "crates/markhor-search", "crates/markhor-plugin-hello", "crates/markhor-files", "crates/markhor-widgets",
+    "crates/markhor-appkit", "crates/markhor-notes", "crates/markhor-calendar", "crates/markhor-reminders",
+    "crates/markhor-photos", "crates/markhor-music", "crates/markhor-store", "crates/markhor-calculator",
+    "crates/markhor-clock", "crates/markhor-weather", "crates/markhor-preview", "crates/markhor-screenshot",
+    "crates/markhor-saver", "crates/markhor-contacts", "crates/markhor-stickies", "crates/markhor-maps",
+    "crates/markhor-podcasts", "crates/markhor-voicememos", "crates/markhor-fonts", "crates/markhor-player",
+    "crates/markhor-polkit-agent", "crates/markhor-portal",
+]
+[workspace.package]
+version = "0.0.247"
+edition = "2021"
+license = "GPL-3.0-or-later"
+[workspace.dependencies]
+x11rb = { version = "0.14", features = ["render", "shape", "xfixes", "damage", "composite", "randr", "screensaver", "xtest", "allow-unsafe-code"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+cairo-rs = { version = "0.20", package = "cairo-rs" }
+pango = "0.20"
+pangocairo = "0.20"
+png = "0.17"
+zbus = { version = "5", features = ["blocking-api"] }
+[profile.release]
+opt-level = 2
+debug = false

@@ -1,0 +1,4 @@
+.fail
+load-module module-null-sink sink_name=markhor_sim sink_properties=device.description=Simulated_Output
+set-default-sink markhor_sim
+.nofail

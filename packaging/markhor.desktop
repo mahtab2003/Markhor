@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Markhor
+Comment=macOS-inspired desktop environment for Linux (X11)
+Exec=markhor
+TryExec=markhor
+Type=Application
+Icon=markhor
+DesktopNames=Markhor
+Keywords=desktop;session;

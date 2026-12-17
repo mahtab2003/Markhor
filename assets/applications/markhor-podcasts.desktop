@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Podcasts
+Comment=RSS podcast subscriptions
+Exec=markhor-podcasts
+Icon=markhor-podcasts
+Terminal=false
+Categories=AudioVideo;Audio;

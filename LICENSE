@@ -1,0 +1,19 @@
+Markhor — a macOS-inspired desktop environment for Linux (X11)
+Copyright (C) 2026 NXTSDEV and the Markhor contributors
+
+Markhor is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at
+your option) any later version.
+
+Markhor is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+for more details.
+
+The full GPL-3.0 text ships in this repository at
+assets/licences/GPL-3.0.txt (also docs/GPL-3.0.txt) and at
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+Bundled third-party assets (icon themes, cursors, glyphs) keep their
+own licences; see THIRD_PARTY.md and assets/licences/.

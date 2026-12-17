@@ -1,0 +1,2745 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-dock — the Dock. A floating, translucent, centred bar at the bottom
+//! of the screen with: pinned apps (defaults shipped in code, overridable
+//! in dock.toml), running apps with indicator dots, a separator, and a
+//! Trash item. Icons come from the active icon theme (WhiteSur) through
+//! markhor-render's cache. Pointer proximity magnifies icons, hovering shows a
+//! label, dragging the top edge resizes the Dock (persisted to dock.toml),
+//! and items use the hand cursor. Clicking a running app activates it via
+//! the WM; clicking a pinned app launches or activates it.
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
+
+use markhor_theme::{LiveTheme, Rgba};
+
+type Conn = markhor_x11::Conn;
+
+/// Separator slot width (v0.0.31, owner defect "trash icon way
+/// too left"): ODD, so the 1 px separator line sits exactly on
+/// the slot centre and the gap from the line to the icon on
+/// each side is identical. The old 12 px slot put the line at
+/// +5 (centre 5.5 of 12): 9 px to the last app, 10 px to Trash.
+const SEP_SLOT_W: i32 = 13;
+/// Card inset inside the bar window (shadow room), each side.
+const CARD_INSET: i32 = 4;
+
+/// Pure Dock geometry (v0.0.31): given per-item slot widths
+/// (icon size, or SEP_SLOT_W for separators), the dock padding
+/// and inter-slot gap, returns (total bar width, slot x/width
+/// list in bar coordinates). The card is drawn at
+/// (CARD_INSET, 2) with width total-2*CARD_INSET, and the
+/// first/last slots sit exactly `padding` inside the card on
+/// BOTH sides. The old total (2*padding + slots + gaps, first
+/// slot at CARD_INSET+padding) left the last slot — Trash —
+/// flush against the card's right edge (0 px inset vs 8 px on
+/// the left), which read as Trash crowding the separator.
+fn dock_geometry(padding: i32, gap: i32, widths: &[i32]) -> (i32, Vec<(i32, i32)>) {
+    let content: i32 = widths.iter().sum::<i32>()
+        + gap * (widths.len().saturating_sub(1) as i32);
+    let total = 2 * CARD_INSET + 2 * padding + content;
+    let mut slots = Vec::with_capacity(widths.len());
+    let mut cx = CARD_INSET + padding;
+    for &w in widths {
+        slots.push((cx, w));
+        cx += w + gap;
+    }
+    (total, slots)
+}
+
+/// v0.0.180 (owner screenshot): icon row sat high in the
+/// card (top gap 10, bottom gap 16 comp-off) because the
+/// icon top was padding+2 while the dot row added its
+/// height only below. Centre the icon+dot GROUP in the
+/// card: group = base icon + dot row (less the 2 px the
+/// dot itself sits inside that row), top gap == bottom
+/// gap. Magnified icons grow UP from the resting bottom
+/// edge (macOS), so the dot row never moves. Card rect:
+/// comp-off (mg=0) fills the bar (0..height); comp-on it
+/// insets (2..height-6) for the shadow.
+fn dock_card_y_h(height: i32, mg: i32) -> (i32, i32) {
+    if mg == 0 { (0, height) } else { (2, height - 8) }
+}
+fn dock_icon_top(height: i32, mg: i32, base: i32, sz: i32, dot_row: i32) -> i32 {
+    let (cy, ch) = dock_card_y_h(height, mg);
+    let group = base + (dot_row - 2).max(0);
+    // v0.0.224 (owner: icons "a bit upward"): the
+    // icon+dot GROUP was centred, so the icon mass sat
+    // high with the whole dot row below it (comp-off
+    // icon 48/54: top gap 9, icon-bottom gap 17, dot
+    // bottom gap 10). Bias the resting top down by a
+    // fifth of the dot-row token comp-off (+2 px at
+    // the default 10) and a tenth comp-on (+1 px; the
+    // comp-on dot gap is already only 6). Result
+    // comp-off: top gap 11, icon-bottom gap 15, dot
+    // bottom gap 8; comp-on top gap 6 (rel card),
+    // dot bottom gap 5. Dot derives from this fn, so
+    // dot-to-icon spacing is unchanged; magnified
+    // icons grow up from the new resting bottom
+    // (protrusion shrinks by the bias, headroom
+    // unchanged and still sufficient).
+    let bias = if mg == 0 {
+        (dot_row.max(0) / 5).min(4)
+    } else {
+        (dot_row.max(0) / 10).min(2)
+    };
+    let resting = cy + ((ch - group) / 2).max(0) + bias;
+    // v0.0.211: NO clamp to the card top. A magnified icon
+    // grows UP from its resting bottom edge into the window
+    // headroom (dock_headroom); clamping the top to the card
+    // pushed the overflow out of the card bottom, where it
+    // clipped at the screen edge (owner RDP defect, icon 54
+    // + magnification). Negative = above the card, by design.
+    resting + base - sz
+}
+fn dock_dot_y(height: i32, mg: i32, base: i32, dot_row: i32) -> f64 {
+    // Dot centre inside the dot row under the resting icon.
+    (dock_icon_top(height, mg, base, base, dot_row) + base) as f64
+        + (dot_row as f64) / 2.0
+}
+
+/// v0.0.211: extra window height ABOVE the card when
+/// magnification is enabled, so the largest magnified icon
+/// (base + ceil(base * dock_magnification)) fits in full
+/// with spacing_sm to spare. The card itself never moves:
+/// the window grows upward by exactly this much and every
+/// bar-relative coordinate shifts down by it inside the
+/// window. Zero when magnification is off (resting geometry
+/// byte-identical to before).
+fn dock_headroom(base: i32, magnification: bool, dock_magnification: f64, spacing_sm: i32) -> i32 {
+    if !magnification {
+        return 0;
+    }
+    ((base as f64 * dock_magnification).ceil() as i32).max(0) + spacing_sm.max(0)
+}
+
+/// Bar-relative rects of the icons that protrude above the
+/// card top (magnified past the resting top gap). These are
+/// unioned into the BOUNDING and INPUT shapes: without them
+/// the protruding part of a magnified icon is clipped by
+/// the card shape comp-off and unclickable everywhere.
+/// `slots`/`sizes` are the magnified slot layout; separators
+/// never protrude.
+fn protruding_icon_rects(
+    slots: &[(i32, i32)],
+    separators: &[bool],
+    height: i32,
+    mg: i32,
+    base: i32,
+    dot_row: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    let (cy, _) = dock_card_y_h(height, mg);
+    let mut out = Vec::new();
+    for (i, &(cx, sz)) in slots.iter().enumerate() {
+        if separators.get(i).copied().unwrap_or(false) || sz <= base {
+            continue;
+        }
+        let iy = dock_icon_top(height, mg, base, sz, dot_row);
+        if iy < cy {
+            out.push((cx, iy, sz, sz));
+        }
+    }
+    out
+}
+
+/// Corner radius of a magnified icon's BOUNDING rect and of
+/// the comp-off surface bump painted behind its protruding
+/// part — the two must agree or shaped-but-unpainted pixels
+/// render black on the bare server.
+fn icon_shape_radius(sz: i32) -> i32 {
+    (sz / 4).max(4)
+}
+
+fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// v0.0.211 auto-hide band test (pure): is any viewable,
+/// non-excluded client window intersecting the Dock band
+/// (bottom strip across the Dock's x-range)? Clients are
+/// (x, y, w, h, viewable, excluded) in root coordinates;
+/// excluded = the Dock/label themselves, shell ABOVE
+/// windows and the desktop, filtered by the caller.
+fn band_occupied(band: (i32, i32, i32, i32), clients: &[(i32, i32, i32, i32, bool, bool)]) -> bool {
+    clients
+        .iter()
+        .any(|&(x, y, w, h, viewable, excluded)| {
+            viewable && !excluded && rects_intersect(band, (x, y, w, h))
+        })
+}
+
+/// v0.0.211 auto-hide decision (pure): (should_hide, reason).
+/// Reveal zone is dock_reveal_zone_px tall at the screen
+/// bottom (was a 5 px strip the host Dock could cover in
+/// RDP). Pointer on the Dock itself also reveals. And the
+/// Dock never hides while its band is clear of client
+/// windows — with only floating windows on screen there is
+/// nothing to get out of the way of (macOS behaviour, owner
+/// defect: Dock stayed hidden over an empty desktop).
+fn autohide_decision(
+    pointer_y: i32,
+    screen_h: i32,
+    reveal_zone_px: i32,
+    pointer_on_dock: bool,
+    band_occupied: bool,
+) -> (bool, &'static str) {
+    if pointer_on_dock {
+        (false, "pointer-on-dock")
+    } else if pointer_y >= screen_h - reveal_zone_px.max(1) {
+        (false, "pointer-in-reveal-zone")
+    } else if !band_occupied {
+        (false, "band-clear")
+    } else {
+        (true, "pointer-away-band-occupied")
+    }
+}
+
+/// v0.0.225 (owner: Dock taking area / over fullscreen):
+/// the whole visibility decision in one pure place.
+/// - Fullscreen client active: macOS hides the Dock
+///   regardless of the autohide setting; it reveals only
+///   while the pointer is on the Dock or in the bottom
+///   reveal zone (scoped to the Dock's x-range by the
+///   caller — a pointer parked at a bottom corner in RDP
+///   must not keep it over the content), and hides again
+///   as soon as the pointer leaves.
+/// - Autohide on: the v0.0.211 decision.
+/// - Otherwise: stay shown (None = no autohide management;
+///   the caller unhides a Dock left hidden by fullscreen).
+/// `pointer_on_dock` must come from LIVE root pointer
+/// coordinates, not the last MotionNotify: a missed
+/// LeaveNotify (RDP focus/edge transitions) left pointer_x
+/// stale and the Dock stayed over a maximised window.
+fn dock_visibility_decision(
+    autohide: bool,
+    fullscreen_active: bool,
+    pointer_y: i32,
+    screen_h: i32,
+    reveal_zone_px: i32,
+    pointer_in_reveal_zone: bool,
+    pointer_on_dock: bool,
+    band_occupied: bool,
+) -> Option<(bool, &'static str)> {
+    if fullscreen_active {
+        if pointer_on_dock {
+            Some((false, "fullscreen-pointer-on-dock"))
+        } else if pointer_in_reveal_zone {
+            Some((false, "fullscreen-reveal-zone"))
+        } else {
+            Some((true, "fullscreen-hidden"))
+        }
+    } else if autohide {
+        // Reveal-zone membership already implies the
+        // pointer is at the bottom edge inside the Dock's
+        // x-range; feed autohide_decision a y that says so.
+        let py = if pointer_in_reveal_zone {
+            screen_h - 1
+        } else {
+            pointer_y.min(screen_h - reveal_zone_px.max(1) - 1)
+        };
+        Some(autohide_decision(py, screen_h, reveal_zone_px, pointer_on_dock, band_occupied))
+    } else {
+        None
+    }
+}
+
+/// Root property markhor-launcher publishes while Markpad is open
+/// (v0.0.31, owner defect "dock is showing in launchpad"): the
+/// Dock unmaps itself while this is 1 and remaps when it
+/// clears. Moonlight does NOT set it (macOS keeps the Dock
+/// visible under Moonlight; Mission Deck likewise).
+
+const LAUNCHPAD_OPEN_ATOM: &[u8] = b"_MARKHOR_LAUNCHPAD_OPEN";
+
+#[derive(Clone, Debug)]
+struct DockItem {
+    id: String,
+    label: String,
+    icon: String,
+    categories: String,
+    exec: Option<Vec<String>>,
+    /// The full .desktop entry when this item came from a scan
+    /// (v0.0.12 item N3: launches go through launch_entry so
+    /// Terminal=/TryExec=/field codes are honoured).
+    entry: Option<markhor_core::apps::AppEntry>,
+    action: Option<String>, // "launchpad" | "trash"
+    /// Item P5b: a pinned FILE (right of the separator); opens
+    /// via xdg-open. None for app items.
+    file: Option<String>,
+    running_win: Option<Window>,
+    running: bool,
+    separator: bool,
+}
+
+struct DockCfg {
+    icon_size: Option<i32>,
+    magnification: bool,
+    show_running: bool,
+    autohide: bool,
+    show_recents: bool,
+    autohide_delay_ms: i64,
+    pinned: Vec<String>,
+    /// Item P5b: pinned file paths (right of the separator).
+    files: Vec<String>,
+}
+
+fn load_cfg(metrics_default_icon: i32) -> DockCfg {
+    let v = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+    let pinned = v
+        .get("pinned")
+        .and_then(|p| p.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+        .filter(|a: &Vec<String>| !a.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "files".into(),
+                "launchpad".into(),
+                "terminal".into(),
+                "firefox".into(),
+                "settings".into(),
+            ]
+        });
+    let _ = metrics_default_icon;
+    DockCfg {
+        icon_size: v.get("icon_size").and_then(|i| i.as_i64()).map(|i| i as i32),
+        magnification: v.get("magnification").and_then(|b| b.as_bool()).unwrap_or(false),
+        show_running: v.get("show_running").and_then(|b| b.as_bool()).unwrap_or(true),
+        autohide: v.get("autohide").and_then(|b| b.as_bool()).unwrap_or(false),
+        show_recents: v.get("show_recents").and_then(|b| b.as_bool()).unwrap_or(true),
+        autohide_delay_ms: v.get("autohide_delay_ms").and_then(|b| b.as_i64()).unwrap_or(0).clamp(0, 5000),
+        pinned,
+        files: v
+            .get("files")
+            .and_then(|p| p.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default(),
+    }
+}
+
+fn save_cfg(cfg: &DockCfg) {
+    // Merge into the existing dock.toml: Settings owns other
+    // keys in the same file (minimise_effect, show_recents,
+    // autohide_delay_ms) and a replace would silently erase
+    // them (found in the item-I pass).
+    let path = markhor_core::config_file("dock.toml");
+    let mut v = markhor_core::read_toml_json(&path);
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    let obj = v.as_object_mut().unwrap();
+    obj.insert("icon_size".into(), serde_json::json!(cfg.icon_size));
+    obj.insert("magnification".into(), serde_json::json!(cfg.magnification));
+    obj.insert("show_running".into(), serde_json::json!(cfg.show_running));
+    obj.insert("autohide".into(), serde_json::json!(cfg.autohide));
+    obj.insert("pinned".into(), serde_json::json!(cfg.pinned));
+    obj.insert("files".into(), serde_json::json!(cfg.files));
+    let _ = markhor_core::write_toml_json(&path, &v);
+}
+
+fn theme_cursor_name(dock: &Dock) -> String {
+    dock.theme.theme.cursor_theme.clone()
+}
+
+fn pin_spec(id: &str) -> Option<DockItem> {
+    let item = |label: &str, icon: &str, exec: Option<Vec<String>>, action: Option<&str>| DockItem {
+        id: id.to_string(),
+        label: label.to_string(),
+        icon: icon.to_string(),
+        categories: String::new(),
+        exec,
+        entry: None,
+        action: action.map(|s| s.to_string()),
+        file: None,
+        running_win: None,
+        running: false,
+        separator: false,
+    };
+    match id {
+        "files" => Some(item("Minder", "markhor-files", Some(vec!["markhor-files".into()]), None)),
+        "launchpad" => Some(item("Markpad", "launchpad", None, Some("launchpad"))),
+        "terminal" => {
+            let term = ["markhor-terminal", "xfce4-terminal", "gnome-terminal", "kgx", "xterm"]
+                .iter()
+                .find(|t| {
+                    std::process::Command::new("which")
+                        .arg(t)
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "xterm".into());
+            Some(item("Terminal", "markhor-terminal", Some(vec![term]), None))
+        }
+        "firefox" => {
+            // Resolve whichever Firefox the system actually has
+            // (v0.0.161: the VPS had none installed and the pin
+            // exec'd a missing binary). Fall back to "firefox"
+            // so the failure notification can name it.
+            let bin = ["firefox", "firefox-esr"]
+                .iter()
+                .find(|b| markhor_core::apps::exe_exists(b))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "firefox".into());
+            Some(item("Firefox", "firefox", Some(vec![bin]), None))
+        }
+        "settings" => Some(item("Settings", "markhor-settings", Some(vec!["markhor-settings".into()]), None)),
+        _ => {
+            // Any other id is treated as a .desktop id.
+            markhor_core::apps::scan()
+                .into_iter()
+                .find(|a| a.id == id)
+                .map(|a| DockItem {
+                    id: a.id.clone(),
+                    label: a.name.clone(),
+                    icon: a.icon.clone(),
+                    categories: a.categories.clone(),
+                    exec: Some(a.exec.clone()),
+                    entry: Some(a.clone()),
+                    action: None,
+                    file: None,
+                    running_win: None,
+                    running: false,
+                    separator: false,
+                })
+        }
+    }
+}
+
+struct Dock {
+    conn: Conn,
+    screen: usize,
+    root: Window,
+    atoms: markhor_x11::Atoms,
+    win: Window,
+    visual: Visualid,
+    colormap: Colormap,
+    theme: LiveTheme,
+    cfg: DockCfg,
+    icons: markhor_render::IconCache,
+    cursors: markhor_x11::CursorTheme,
+    items: Vec<DockItem>,
+    /// Item I1: shared context menu + the dock item it belongs to.
+    menu: markhor_appkit::ContextMenu,
+    menu_item: Option<usize>,
+    hits: Vec<(i32, i32, usize)>, // x, width, item index (from last draw)
+    pointer_x: i32,               // -1 when outside
+    hover: i32,                   // item index or -1
+    label_win: Option<Window>,
+    /// v0.0.41: retained hover-label scene + shown state for
+    /// the reused label window.
+    label_scene: markhor_render::scene::Scene,
+    label_shown: bool,
+    /// v0.0.19: pending hover label — (item index, hover start).
+    /// The label shows only after dock_label_delay_ms of
+    /// CONTINUOUS hover on the same icon (macOS-like); moving to
+    /// another icon restarts the delay. Magnification stays
+    /// immediate. Checked every loop pass in main().
+    label_pending: Option<(i32, std::time::Instant)>,
+    /// Last _MARKHOR_DOCK_ICON_CENTERS payload published on root, so
+    /// draw() (every motion event while magnifying) only writes
+    /// the property when the resting geometry actually changes.
+    published_centres: String,
+    /// Cheap signature of everything publish_icon_centres depends
+    /// on, checked before any WM_CLASS round-trips.
+    centres_sig: String,
+    geom_log: String,
+    drag_resize: Option<(i32, i32)>, // start pointer root y, start icon size
+    hidden: bool,
+    /// v0.0.31: unmapped because Markpad is open (separate
+    /// from the auto-hide `hidden` slide-down state).
+    launchpad_hidden: bool,
+    launchpad_atom: Atom,
+    /// Last stale-property check while launchpad_hidden (a
+    /// crashed launcher must not leave the Dock unmapped).
+    lp_check_at: std::time::Instant,
+    /// (total_w, height, margin, headroom, protruding icon
+    /// rects) the INPUT shape was last set for (v0.0.211:
+    /// headroom/icon rects included so magnification motion
+    /// re-shapes exactly when the geometry moves, and the
+    /// Expose that shaping generates re-draws to the same key
+    /// — no expose loop).
+    shape_key: (i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>),
+    /// (total_w, height, margin, headroom, hidden, radius,
+    /// protruding icon rects) the BOUNDING shape was last
+    /// set for.
+    shape_b_key: (i32, i32, i32, i32, bool, i32, Vec<(i32, i32, i32, i32)>),
+    /// v0.0.18 (D1): an opaque wallpaper backdrop was painted
+    /// into the margin (comp-off or the startup race) and has
+    /// not yet been cleared by a comp-on present with the
+    /// bounding shape dropped. Clearing on EVERY draw looped:
+    /// shape changes generate Expose, Expose redraws, redraw
+    /// changed the shape again (markhor-dock at 64% CPU, starving
+    /// the Store catalogue load past the daily-driver gate).
+    backdrop_stale: bool,
+    /// Retained-mode Dock scene (v0.0.36).
+    scene: markhor_render::scene::Scene,
+}
+
+/// Rectangles approximating a rounded rect, for X Shape bounding
+/// regions (same row-merge construction as markhor-wm's).
+fn rounded_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<x11rb::protocol::xproto::Rectangle> {
+    use x11rb::protocol::xproto::Rectangle;
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let r = r.max(0).min(w / 2).min(h / 2);
+    if r == 0 {
+        return vec![Rectangle { x: x0 as i16, y: y0 as i16, width: w as u16, height: h as u16 }];
+    }
+    let inset = |dy: i32| -> i32 {
+        let d = (r - dy) as f64;
+        let v = r as f64 - (r as f64 * r as f64 - d * d).max(0.0).sqrt();
+        v.ceil() as i32
+    };
+    let mut out: Vec<Rectangle> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let mut l = 0;
+        let mut rr = 0;
+        if y < r {
+            l = l.max(inset(y));
+            rr = rr.max(inset(y));
+        }
+        if y >= h - r {
+            let dy = y - (h - r);
+            l = l.max(inset(r - 1 - dy));
+            rr = rr.max(inset(r - 1 - dy));
+        }
+        let mut y2 = y + 1;
+        while y2 < h {
+            let (mut l2, mut r2) = (0, 0);
+            if y2 < r {
+                l2 = l2.max(inset(y2));
+                r2 = r2.max(inset(y2));
+            }
+            if y2 >= h - r {
+                let dy = y2 - (h - r);
+                l2 = l2.max(inset(r - 1 - dy));
+                r2 = r2.max(inset(r - 1 - dy));
+            }
+            if (l2, r2) != (l, rr) {
+                break;
+            }
+            y2 += 1;
+        }
+        out.push(Rectangle {
+            x: (x0 + l) as i16,
+            y: (y0 + y) as i16,
+            width: (w - l - rr).max(0) as u16,
+            height: (y2 - y) as u16,
+        });
+        y = y2;
+    }
+    out
+}
+
+/// _NET_WM_PID of a window, when the app published it.
+fn window_pid(conn: &Conn, win: Window) -> Option<u32> {
+    let atom = conn.intern_atom(false, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
+    let reply = conn.get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+    reply.value32().and_then(|mut it| it.next())
+}
+
+fn trash_counts() -> (usize, usize) {
+    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/Trash");
+    let count = |d: &std::path::Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
+    (count(&base.join("files")), count(&base.join("info")))
+}
+
+/// Empty the Trash (same store markhor-files uses); returns the
+/// number of entries removed.
+fn empty_trash() -> usize {
+    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/Trash");
+    let mut n = 0;
+    for sub in ["files", "info"] {
+        if let Ok(entries) = std::fs::read_dir(base.join(sub)) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                if ok {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn item_matches(it: &DockItem, key: &str) -> bool {
+    // A running window matches its pinned item by id, label, or the
+    // basename of the pinned exec command.  The exec check matters:
+    // WM_CLASS is "Xfce4-terminal" for the terminal, which matches
+    // neither pinned id "terminal" nor label "Terminal", so every
+    // running terminal spawned a duplicate Dock icon (a generic
+    // "X" letter tile) and widened/re-centred the Dock, shifting
+    // the pinned icons under later clicks (daily-driver step 4:
+    // the Firefox-restore click hit Settings instead).
+    if it.id.eq_ignore_ascii_case(key) || it.label.eq_ignore_ascii_case(key) {
+        return true;
+    }
+    if let Some(exec) = it.exec.as_ref().and_then(|e| e.first()) {
+        let base = exec.rsplit('/').next().unwrap_or(exec.as_str());
+        if base.eq_ignore_ascii_case(key) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Dock {
+    fn base_icon(&self) -> i32 {
+        self.cfg
+            .icon_size
+            .unwrap_or(self.theme.metrics.dock_icon_size)
+            .clamp(self.theme.metrics.dock_min_icon, self.theme.metrics.dock_max_icon)
+    }
+
+    fn rebuild_items(&mut self) {
+        let mut items: Vec<DockItem> = Vec::new();
+        for id in &self.cfg.pinned {
+            if let Some(mut it) = pin_spec(id) {
+                items.push({
+                    it.running = false;
+                    it
+                });
+            }
+        }
+        // Running apps from the EWMH client list.
+        let clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
+        let apps = markhor_core::apps::scan();
+        let mut seen_classes: Vec<String> = Vec::new();
+        for w in clients {
+            let (instance, class) = markhor_x11::window_class(&self.conn, w);
+            let key = if !class.is_empty() { class.clone() } else { instance.clone() };
+            if key.is_empty() || seen_classes.contains(&key) {
+                // Mark pinned item running if it matches.
+                if let Some(it) = items.iter_mut().find(|i| item_matches(i, &key)) {
+                    it.running = true;
+                    it.running_win = Some(w);
+                }
+                continue;
+            }
+            seen_classes.push(key.clone());
+            // Match against pinned first.
+            if let Some(it) = items.iter_mut().find(|i| item_matches(i, &key)) {
+                it.running = true;
+                it.running_win = Some(w);
+                continue;
+            }
+            if self.cfg.show_running {
+                let app = apps.iter().find(|a| {
+                    a.id.eq_ignore_ascii_case(&key)
+                        || a.exec.first().map(|e| e.rsplit('/').next().unwrap_or(e).eq_ignore_ascii_case(&key)).unwrap_or(false)
+                });
+                items.push(DockItem {
+                    id: key.clone(),
+                    label: app.map(|a| a.name.clone()).unwrap_or_else(|| key.clone()),
+                    icon: app.map(|a| a.icon.clone()).unwrap_or_else(|| key.to_lowercase()),
+                    categories: app.map(|a| a.categories.clone()).unwrap_or_default(),
+                    exec: app.map(|a| a.exec.clone()),
+                    entry: app.cloned(),
+                    action: None,
+                    file: None,
+                    running_win: Some(w),
+                    running: true,
+                    separator: false,
+                });
+            }
+        }
+        // Recent apps (v0.0.9): up to 3, most recent first, that
+        // are not already pinned or running here — macOS's Dock
+        // recents section, behind the show_recents token.
+        if self.cfg.show_recents {
+            let mut recents: Vec<DockItem> = Vec::new();
+            for app in markhor_core::apps::recents() {
+                // v0.0.53: dedupe by identity, not id alone —
+                // pinned ids are short ("files"/"terminal"/
+                // "settings") while recents carry desktop ids
+                // ("markhor-files"/…), so Files appeared twice: pinned
+                // with its running dot plus a recent copy (owner
+                // screenshot). Match id, label, or exec basename,
+                // the same identity rule as running windows.
+                let app_exec = app.exec.first().map(|e| e.rsplit('/').next().unwrap_or(e).to_string()).unwrap_or_default();
+                let dup = items.iter().chain(recents.iter()).any(|i| {
+                    i.id == app.id
+                        || item_matches(i, &app.id)
+                        || item_matches(i, &app.name)
+                        || (!app_exec.is_empty() && item_matches(i, &app_exec))
+                });
+                if dup {
+                    continue;
+                }
+                recents.push(DockItem {
+                    id: app.id.clone(),
+                    label: app.name.clone(),
+                    icon: app.icon.clone(),
+                    categories: app.categories.clone(),
+                    exec: Some(app.exec.clone()),
+                    entry: Some(app.clone()),
+                    action: None,
+                    file: None,
+                    running_win: None,
+                    running: false,
+                    separator: false,
+                });
+                if recents.len() >= 3 {
+                    break;
+                }
+            }
+            if !recents.is_empty() {
+                items.push(DockItem {
+                    id: "sep-recents".into(),
+                    label: String::new(),
+                    icon: String::new(),
+                    categories: String::new(),
+                    exec: None,
+                    entry: None,
+                    action: None,
+                    file: None,
+                    running_win: None,
+                    running: false,
+                    separator: true,
+                });
+                items.extend(recents);
+            }
+        }
+        items.push(DockItem {
+            id: "sep".into(),
+            label: String::new(),
+            icon: String::new(),
+            categories: String::new(),
+            exec: None,
+            entry: None,
+            action: None,
+            file: None,
+            running_win: None,
+            running: false,
+            separator: true,
+        });
+        // Item P5b: pinned files sit right of the separator,
+        // before the Trash (the macOS Dock layout).
+        for path in &self.cfg.files {
+            let p = std::path::Path::new(path);
+            if !p.exists() {
+                continue;
+            }
+            let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+            let icon = if p.is_dir() { "folder" } else { "text-x-generic" };
+            items.push(DockItem {
+                id: format!("file:{}", path),
+                label,
+                icon: icon.into(),
+                categories: String::new(),
+                exec: None,
+                entry: None,
+                action: None,
+                file: Some(path.clone()),
+                running_win: None,
+                running: false,
+                separator: false,
+            });
+        }
+        items.push(DockItem {
+            id: "trash".into(),
+            label: "Trash".into(),
+            // v0.0.16: the vendored user-trash glyph is near-white
+            // (drawn for a dark Dock) and vanished on the light
+            // Dock card; both themes ship a dark-bodied variant
+            // for light surfaces. Theme poll rebuilds items, so
+            // this follows appearance live.
+            icon: if self.theme.theme.mode == "light" {
+                "user-trash-dark".into()
+            } else {
+                "user-trash".into()
+            },
+            categories: String::new(),
+            exec: Some(vec!["markhor-files".into(), "--trash".into()]),
+            entry: None,
+            action: Some("trash".into()),
+            file: None,
+            running_win: None,
+            running: false,
+            separator: false,
+        });
+        self.items = items;
+    }
+
+    /// v0.0.28 reduced-effects profile (auto = comp-off/RDP).
+    fn reduced(&self) -> bool {
+        self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root))
+    }
+
+    /// Window headroom above the card right now (v0.0.211).
+    /// Hidden state keeps its exact pre-existing geometry
+    /// (4 px reveal strip), so headroom is 0 while hidden
+    /// and the window grows upward on unhide.
+    fn headroom(&self) -> i32 {
+        if self.hidden {
+            return 0;
+        }
+        let m = &self.theme.metrics;
+        dock_headroom(self.base_icon(), self.cfg.magnification, m.dock_magnification, m.spacing_sm)
+    }
+
+    /// Flip the auto-hide state, logging the reason
+    /// (v0.0.211: DOCK_AUTOHIDE state changes carry why, so
+    /// an RDP session log shows reveal-zone vs band-clear
+    /// vs pointer-away instead of a silent disappearance).
+    fn set_hidden(&mut self, hidden: bool, reason: &str) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        println!("DOCK_AUTOHIDE hidden={} reason={}", hidden, reason);
+        markhor_core::log("markhor-dock", &format!("DOCK_AUTOHIDE hidden={} reason={}", hidden, reason));
+        self.draw();
+    }
+
+    /// v0.0.211: does any viewable client window intersect
+    /// the Dock band (bottom strip across the Dock's
+    /// x-range, dock height + bottom margin tall)? The
+    /// Dock/label, shell ABOVE windows and the desktop are
+    /// excluded. Geometry is translated to root coords
+    /// (client windows sit inside WM frames, so get_geometry
+    /// alone is frame-relative).
+    fn dock_band_occupied(&self) -> bool {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = &self.theme.metrics;
+        let (total_w, height, _) = self.layout();
+        let band = (
+            (sw as i32 - total_w) / 2,
+            sh as i32 - height - m.dock_bottom_margin,
+            total_w,
+            height + m.dock_bottom_margin,
+        );
+        let current_desktop = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_current_desktop)
+            .first()
+            .copied();
+        let mut clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
+        if clients.is_empty() {
+            // No EWMH list (no WM / not yet published): fall
+            // back to root children; the exclusions below
+            // filter shell/desktop/frames-with-ABOVE out.
+            if let Ok(tree) = self.conn.query_tree(self.root) {
+                if let Ok(reply) = tree.reply() {
+                    clients = reply.children;
+                }
+            }
+        }
+        let mut rects: Vec<(i32, i32, i32, i32, bool, bool)> = Vec::new();
+        for w in clients {
+            if w == self.win || Some(w) == self.label_win || w == self.root {
+                continue;
+            }
+            let viewable = self
+                .conn
+                .get_window_attributes(w)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|a| a.map_state == MapState::VIEWABLE)
+                .unwrap_or(false);
+            if !viewable {
+                continue;
+            }
+            let types = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_window_type);
+            if types.iter().any(|t| {
+                *t == self.atoms.net_wm_window_type_desktop
+                    || *t == self.atoms.net_wm_window_type_dock
+            }) {
+                continue;
+            }
+            let states = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state);
+            if states.iter().any(|s| {
+                *s == self.atoms.net_wm_state_above || *s == self.atoms.net_wm_state_hidden
+            }) {
+                continue;
+            }
+            if let Some(cur) = current_desktop {
+                if let Some(d) = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_desktop)
+                    .first()
+                    .copied()
+                {
+                    // 0xFFFF_FFFF = on all desktops.
+                    if d != cur && d != 0xFFFF_FFFF {
+                        continue;
+                    }
+                }
+            }
+            let Some(geo) = markhor_x11::geometry(&self.conn, w) else { continue };
+            let Ok(trans) = self.conn.translate_coordinates(w, self.root, 0, 0) else { continue };
+            let Ok(t) = trans.reply() else { continue };
+            let border = geo.border_width as i32;
+            rects.push((
+                t.dst_x as i32 - border,
+                t.dst_y as i32 - border,
+                geo.width as i32 + 2 * border,
+                geo.height as i32 + 2 * border,
+                true,
+                false,
+            ));
+        }
+        band_occupied(band, &rects)
+    }
+
+    /// v0.0.225: is a viewable client on the current
+    /// desktop in _NET_WM_STATE_FULLSCREEN? The Dock then
+    /// hides (macOS) instead of restacking itself above
+    /// the fullscreen app forever (the v0.0.180 restack
+    /// made it permanently over fullscreen content; the
+    /// reveal path keeps that responsiveness on hover).
+    fn fullscreen_active(&self) -> bool {
+        let current_desktop = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_current_desktop)
+            .first().copied();
+        for w in markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list) {
+            if w == self.win {
+                continue;
+            }
+            let states = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state);
+            if !states.iter().any(|st| *st == self.atoms.net_wm_state_fullscreen)
+                || states.iter().any(|st| *st == self.atoms.net_wm_state_hidden)
+            {
+                continue;
+            }
+            let viewable = self.conn.get_window_attributes(w)
+                .ok().and_then(|c| c.reply().ok())
+                .map(|a| a.map_state == MapState::VIEWABLE)
+                .unwrap_or(false);
+            if !viewable {
+                continue;
+            }
+            if let Some(cur) = current_desktop {
+                if let Some(d) = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_desktop)
+                    .first().copied()
+                {
+                    if d != cur && d != 0xFFFF_FFFF {
+                        continue;
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn item_size(&self, idx: usize, widths: &[i32]) -> i32 {
+        let base = self.base_icon();
+        // v0.0.211: magnification honours the owner's toggle
+        // in EVERY profile, comp-off/RDP included (it was
+        // silently disabled by the reduced profile, so the
+        // toggle read ON and did nothing). Hidden state
+        // stays at resting size so its geometry is unchanged.
+        if !self.cfg.magnification || self.pointer_x < 0 || self.hidden {
+            return base;
+        }
+        let m = &self.theme.metrics;
+        // Centre of this item in dock coords (same slot math
+        // as draw(); the old hand-rolled sum missed CARD_INSET).
+        let (_, slots) = dock_geometry(m.dock_padding, m.dock_gap, widths);
+        let cx = slots.get(idx).map(|(x, w)| x + w / 2).unwrap_or(0);
+        let dist = (self.pointer_x - cx).abs() as f64;
+        let range = base as f64 * 2.2;
+        if dist >= range {
+            return base;
+        }
+        let t = 1.0 - dist / range;
+        // Cosine falloff: exactly 1 + magnification at the pointer,
+        // exactly the base size at the edge of the affected range.
+        let falloff = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+        let scale = 1.0 + m.dock_magnification * falloff;
+        ((base as f64) * scale) as i32
+    }
+
+    fn layout(&self) -> (i32, i32, Vec<i32>) {
+        // Returns (total width, height, per-item widths at base size).
+        let m = &self.theme.metrics;
+        let base = self.base_icon();
+        let widths: Vec<i32> = self
+            .items
+            .iter()
+            .map(|i| if i.separator { SEP_SLOT_W } else { base })
+            .collect();
+        // Magnified widths for layout stability: current sizes.
+        let sizes: Vec<i32> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| if it.separator { SEP_SLOT_W } else { self.item_size(i, &widths) })
+            .collect();
+        let (total, _) = dock_geometry(m.dock_padding, m.dock_gap, &sizes);
+        let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
+        (total, height, widths)
+    }
+
+    /// The current wallpaper file (effective spec,
+    /// wallpapers.toml v2) — for the item-I5 comp-off
+    /// backdrop.
+    fn wallpaper_file(&self, t: &markhor_theme::Theme) -> Option<std::path::PathBuf> {
+        markhor_theme::desktop_wallpaper_path(t)
+    }
+
+    fn draw(&mut self) {
+        // v0.0.31: while Markpad is open the Dock window is
+        // unmapped; draw() must not restack it ABOVE the veil
+        // (that restack is exactly how it showed through).
+        if self.launchpad_hidden {
+            return;
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let (total_w, height, widths) = self.layout();
+        // Item K1: window = bar + popup margin; (x, y) below are
+        // the BAR's screen position, the window sits one margin
+        // up-left so the bar lands unchanged and its shadow
+        // renders in full (incl. while magnified).
+        // v0.0.53: Dock was the only surface keeping the full
+        // shadow margin comp-off, painting a wallpaper backdrop
+        // slab over windows beneath (owner screenshot). Live
+        // margin like every other popup: comp-off mg == 0,
+        // shaped opaque card, no shadow/backdrop.
+        let mg = markhor_render::popup_margin_live(&m, markhor_x11::comp_off(&self.conn, self.root));
+        // v0.0.211 magnification headroom: the window grows
+        // UPWARD by `head` when magnification is enabled so a
+        // magnified icon fits above the card in full; the
+        // card's screen position is unchanged (bar coords
+        // shift down by head inside the window). Hidden
+        // geometry is untouched (head == 0 while hidden).
+        let head = self.headroom();
+        let base_icon = self.base_icon();
+        let sizes: Vec<i32> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| if it.separator { SEP_SLOT_W } else { self.item_size(i, &widths) })
+            .collect();
+        let (_, slots) = dock_geometry(m.dock_padding, m.dock_gap, &sizes);
+        self.hits.clear();
+        for (i, &(cx, slot_w)) in slots.iter().enumerate() {
+            self.hits.push((cx, slot_w, i));
+        }
+        // Bar-relative rects of icons protruding above the
+        // card; unioned into INPUT + BOUNDING below.
+        let separators: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
+        let icon_rects = protruding_icon_rects(
+            &slots,
+            &separators,
+            height,
+            mg,
+            base_icon,
+            m.dock_dot_row_height,
+        );
+        let x = (sw as i32 - total_w) / 2 - mg;
+        let y = if self.hidden {
+            sh as i32 - 4 - mg
+        } else {
+            sh as i32 - height - m.dock_bottom_margin - mg - head
+        };
+        // v0.0.18 (D1): clamp the window to the screen bottom.
+        // Bar + full margin extended ~62 px past the bottom
+        // edge; the off-screen margin could never be repainted
+        // or verified and only existed to hold stale pixels.
+        // The card and its visible shadow halo sit well above
+        // the clamp. Headroom is above the card, so the clamp
+        // never clips a magnified icon at the screen bottom.
+        let win_h = if self.hidden {
+            height + 2 * mg
+        } else {
+            (height + 2 * mg + head).min((sh as i32 - y).max(1))
+        };
+        let aux = ConfigureWindowAux::new().x(x).y(y).width((total_w + 2 * mg) as u32).height(win_h as u32);
+        // Item P3: while shown, keep the Dock stacked above
+        // client windows so the bottom-edge reveal is visible
+        // (and clickable) over a maximised application. But
+        // never while our own context menu is open: the raise
+        // would bury the menu under the Dock window (its lower
+        // rows vanished behind the bar in the v0.0.14 P7 shot).
+        let aux = if self.hidden || self.menu.is_open() { aux } else { aux.stack_mode(StackMode::ABOVE) };
+        let _ = self.conn.configure_window(self.win, &aux);
+        // Item P3 follow-through (v0.0.14 daily-driver find): the
+        // window is bar + popup margin on every side, and P3 stacks
+        // it ABOVE clients — without an INPUT shape the transparent
+        // margin swallows clicks meant for windows below (the
+        // Reminders Add button sat under the top margin and never
+        // received its press). Shape input to the bar itself
+        // (v0.0.211: plus the protruding magnified-icon rects,
+        // NOT the whole headroom, so the transparent headroom
+        // stays click-through); the shadow margins stay
+        // click-through, and the hidden state's on-screen strip
+        // remains inside the shape so the bottom-edge reveal
+        // still triggers.
+        let shape_key = (total_w, height, mg, head, icon_rects.clone());
+        if self.shape_key != shape_key {
+            self.shape_key = shape_key;
+            // XFixes shape requests require the per-client version
+            // handshake first (markhor-wm's comp.rs does the same):
+            // without it the server treats us as a 1.0 client and
+            // SetWindowShapeRegion fails silently.
+            let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
+            if let Ok(region) = self.conn.generate_id() {
+                let mut rects = vec![Rectangle {
+                    x: mg as i16,
+                    y: (mg + head) as i16,
+                    width: total_w as u16,
+                    height: (height + 6) as u16,
+                }];
+                for &(rx, ry, rw, rh) in &icon_rects {
+                    rects.push(Rectangle {
+                        x: (mg + rx) as i16,
+                        y: (mg + head + ry) as i16,
+                        width: rw as u16,
+                        height: rh as u16,
+                    });
+                }
+                let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, &rects);
+                let _ = x11rb::protocol::xfixes::set_window_shape_region(
+                    &self.conn,
+                    self.win,
+                    x11rb::protocol::shape::SK::INPUT,
+                    0,
+                    0,
+                    region,
+                );
+                let _ = x11rb::protocol::xfixes::destroy_region(&self.conn, region);
+            }
+        }
+        // Item P3 follow-through (v0.0.14 watchdog audit): the
+        // window is bar + popup margin, and in comp-off mode the
+        // margin is painted with the wallpaper backdrop — so over
+        // a maximised app the Dock sat inside a hard-edged grey
+        // rectangle (the whole window). Bound the window to the
+        // bar + its visible shadow halo (20 px; the blur's alpha
+        // is ~0 beyond that) so the margin shows the app below.
+        // The INPUT shape above is untouched (it is the bar
+        // itself).
+        //
+        // v0.0.225 (owner: black border/corners in hide mode,
+        // comp-off): the hidden state used to REMOVE the
+        // BOUNDING shape, so the 4 px reveal strip was the
+        // full rectangle and the unpainted rounded corners
+        // rendered pure black on the bare server (measured
+        // 12 px (0,0,0) squares at both strip ends). Keep the
+        // SAME rounded shape while hidden (head == 0): the
+        // strip centre stays inside the shape so hover/click
+        // reveal is unchanged, and the corners show what is
+        // beneath. Cache: identical geometry on unhide is a
+        // correct hit (the shape was never removed); with
+        // magnification the y differs by headroom, so the
+        // helper re-shapes. Manual-shape paths below still
+        // forget the cache. The card shape is BOUNDING-only
+        // (shape_window_rounded_bounding): the old
+        // shape_window_rounded also set INPUT, clobbering the
+        // bar+icon INPUT shape owned above. With protruding
+        // magnified icons the BOUNDING shape is the rounded
+        // card (or halo) PLUS the icon rects, set manually —
+        // and the cache is forgotten so a later card-only
+        // shape can never cache-hit past it.
+        let bkey = (
+            total_w,
+            height,
+            mg,
+            head,
+            self.hidden,
+            m.dock_radius.round() as i32,
+            icon_rects.clone(),
+        );
+        // Manual BOUNDING rects for this geometry (None =
+        // comp-off card-only via the helper, hidden or
+        // shown). Computed unconditionally: the
+        // backdrop-clear path below re-applies exactly
+        // these after its present.
+        let bounding_rects: Option<Vec<Rectangle>> = if mg == 0 && icon_rects.is_empty() {
+            None
+        } else {
+            let mut rects = if mg == 0 {
+                rounded_rects(mg, mg + head, total_w, height, m.dock_radius.round() as i32)
+            } else {
+                let halo = 20;
+                rounded_rects(
+                    mg + 4 - halo,
+                    mg + head + 2 - halo,
+                    total_w - 8 + 2 * halo,
+                    height - 8 + 2 * halo,
+                    (m.dock_radius as i32 + halo).max(0),
+                )
+            };
+            for &(rx, ry, rw, rh) in &icon_rects {
+                rects.extend(rounded_rects(
+                    mg + rx,
+                    mg + head + ry,
+                    rw,
+                    rh,
+                    icon_shape_radius(rw),
+                ));
+            }
+            Some(rects)
+        };
+        if self.shape_b_key != bkey {
+            self.shape_b_key = bkey.clone();
+            use x11rb::protocol::shape::{self, SK, SO};
+            // Same XFixes handshake as the INPUT shape above.
+            let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
+            if let Some(rects) = &bounding_rects {
+                markhor_render::forget_shaped_cache(self.win);
+                if let Ok(region) = self.conn.generate_id() {
+                    let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, rects);
+                    let _ = x11rb::protocol::xfixes::set_window_shape_region(
+                        &self.conn,
+                        self.win,
+                        SK::BOUNDING,
+                        0,
+                        0,
+                        region,
+                    );
+                    let _ = x11rb::protocol::xfixes::destroy_region(&self.conn, region);
+                }
+            } else {
+                // v0.0.53 comp-off, no protruding icon: shape
+                // BOUNDING to the card itself (card fills the
+                // bar comp-off, offset by headroom); corners
+                // show the window/desktop beneath, no slab.
+                markhor_render::shape_window_rounded_bounding(
+                    &self.conn,
+                    self.win,
+                    mg,
+                    mg + head,
+                    total_w,
+                    height,
+                    m.dock_radius,
+                );
+            }
+        }
+        // Retained-mode Dock (v0.0.36): one card/background node
+        // plus one node per item (stable id hashed from the item
+        // id, so a running-dot flip or a magnification size
+        // change repaints only that item; items that merely
+        // shift as the bar re-centres are recomposited from
+        // their cached rasters). Item rasters are transparent
+        // icon+dot over the card node — the scene recomposites
+        // the damaged bounds, so presenting an item never
+        // erases the card beneath it.
+        let comp_off = markhor_x11::comp_off(&self.conn, self.root);
+        let reduced = self.reduced();
+        // v0.0.53: no wallpaper backdrop comp-off (stale slab).
+        let wallpaper: Option<std::path::PathBuf> = None;
+
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let bg_version = {
+            let mut v = VersionBuilder::new();
+            v.u64(self.theme.generation)
+                .bool(comp_off)
+                .bool(reduced)
+                .i32(x)
+                .i32(y)
+                .i32(total_w)
+                .i32(height)
+                .i32(mg)
+                .i32(head)
+                .str(wallpaper.as_deref().and_then(|p| p.to_str()).unwrap_or(""));
+            v.finish()
+        };
+        let mut specs: Vec<NodeSpec> = vec![NodeSpec::new(
+            1,
+            Bounds::new(0, 0, total_w + 2 * mg, win_h),
+            bg_version,
+        )];
+        for (i, item) in self.items.iter().enumerate() {
+            let (cx, slot_w) = slots[i];
+            let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height);
+            // Node bounds grow upward with a protruding
+            // magnified icon (bar-relative top may be
+            // negative); the painter compensates so bar
+            // coordinates stay the drawing space.
+            let node_top = if item.separator { 0 } else { iy.min(0) };
+            let id = {
+                let mut v = VersionBuilder::new();
+                v.str("dock-item").str(&item.id);
+                v.finish()
+            };
+            let version = {
+                let mut v = VersionBuilder::new();
+                v.u64(self.theme.generation)
+                    .str(&t.icon_theme)
+                    .bool(m.mac_style_icons)
+                    .str(&item.label)
+                    .str(&item.icon)
+                    .str(&item.categories)
+                    .bool(item.running)
+                    .bool(item.separator)
+                    .bool(comp_off)
+                    .i32(slot_w)
+                    .i32(iy)
+                    .i32(node_top)
+                    .i32(height)
+                    .i32(mg);
+                v.finish()
+            };
+            specs.push(NodeSpec::new(
+                id,
+                Bounds::new(mg + cx, mg + head + node_top, slot_w, height - node_top),
+                version,
+            ));
+        }
+
+        // v0.0.18 (D1): the BOUNDING shape clips DRAWING as
+        // well as display on the bare server, so a present()
+        // could never clear margin pixels outside the shape —
+        // the opaque wallpaper backdrop painted during the
+        // startup race (comp_off() true before markhor-wm published
+        // _MARKHOR_COMPOSITOR) stayed in the pixmap forever and the
+        // compositor showed it as a slab around the Dock.
+        // Comp-on, drop the shape for the present (display
+        // goes through the overlay, which now clips by the
+        // shape itself) and re-apply it after; the INPUT
+        // shape is separate and untouched. Comp-off the shape
+        // is what hides the margin, so it stays. Retained-mode:
+        // force a full present so every margin pixel is
+        // rewritten while the shape is dropped.
+        let clear_shape = self.backdrop_stale && !self.hidden && !comp_off;
+        if clear_shape {
+            use x11rb::protocol::shape::{self, SK, SO};
+            // Full-rectangle shape (not mask-None removal,
+            // which did not reliably unclip drawing here):
+            // present() can then write every margin pixel.
+            let full = [x11rb::protocol::xproto::Rectangle {
+                x: 0,
+                y: 0,
+                width: (total_w + 2 * mg) as u16,
+                height: win_h as u16,
+            }];
+            let _ = shape::rectangles(
+                &self.conn,
+                SO::SET,
+                SK::BOUNDING,
+                x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+                self.win,
+                0,
+                0,
+                &full,
+            );
+            // Manual shape: the shaped cache no longer
+            // describes the server state (v0.0.211).
+            markhor_render::forget_shaped_cache(self.win);
+            let _ = self.conn.flush();
+            self.scene.invalidate_present();
+        }
+
+        let items = self.items.clone();
+        let icons = &mut self.icons;
+        let conn = &self.conn;
+        let win = self.win;
+        self.scene.frame(
+            conn,
+            win,
+            total_w + 2 * mg,
+            win_h,
+            &specs,
+            &mut |id, ctx, _node_w, _node_h| {
+                if id == 1 {
+                    // Item I5 comp-off backdrop: no compositor
+                    // means the margin's alpha would render
+                    // black — paint the wallpaper region behind
+                    // the bar instead.
+                    if let Some(p) = &wallpaper {
+                        markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, x, y, total_w + 2 * mg, height + 2 * mg + head);
+                    }
+                    ctx.translate(mg as f64, (mg + head) as f64);
+                    // v0.0.53: comp-off the card fills the window
+                    // opaque (height = icon + symmetric padding +
+                    // dot row, icons centred); comp-on it insets
+                    // inside the shadow margin as before.
+                    let (cx0, cy0, cw0, ch0) = if mg == 0 {
+                        (0.0, 0.0, total_w as f64, height as f64)
+                    } else {
+                        (4.0, 2.0, (total_w - 8) as f64, (height - 8) as f64)
+                    };
+                    if !reduced && mg > 0 {
+                        markhor_render::draw_shadow(ctx, &m, cx0, cy0, cw0, ch0, m.dock_radius);
+                    }
+                    let fill = if mg == 0 {
+                        t.colors.c(&t.colors.surface).with_alpha(1.0)
+                    } else {
+                        t.colors.surface_rgba()
+                    };
+                    markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, fill);
+                    markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
+                    return;
+                }
+                // Item node: node-local (0,0) is the slot's
+                // top-left in bar coords; draw in bar coords.
+                let Some(i) = items.iter().position(|item| {
+                    let mut v = VersionBuilder::new();
+                    v.str("dock-item").str(&item.id);
+                    v.finish() == id
+                }) else {
+                    return;
+                };
+                let item = &items[i];
+                let (cx, slot_w) = slots[i];
+                let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height);
+                let node_top = if item.separator { 0 } else { iy.min(0) };
+                ctx.translate(-cx as f64, -node_top as f64);
+                if item.separator {
+                    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.8));
+                    let (scy, sch) = dock_card_y_h(height, mg);
+                    ctx.rectangle(cx as f64 + ((SEP_SLOT_W - 1) / 2) as f64, (scy + m.dock_padding) as f64, 1.0, (sch - 2 * m.dock_padding).max(1) as f64);
+                    let _ = ctx.fill();
+                    return;
+                }
+                let sz = slot_w;
+                // v0.0.211 comp-off: the protruding part of a
+                // magnified icon sits in BOUNDING-shaped
+                // window area above the card. Transparent
+                // pixels there render BLACK on the bare
+                // server, so paint an opaque surface bump
+                // behind the protrusion, clipped to above
+                // the card top and corner-matched to the
+                // shape rect (icon_shape_radius) — no shaped
+                // pixel is left unpainted. Comp-on alpha
+                // blends, so the icon floats as before.
+                let (card_y, _) = dock_card_y_h(height, mg);
+                if mg == 0 && sz > base_icon && iy < card_y {
+                    ctx.save().unwrap();
+                    ctx.rectangle(cx as f64, iy as f64, sz as f64, (card_y - iy) as f64);
+                    ctx.clip();
+                    markhor_render::fill_rounded(
+                        ctx,
+                        cx as f64,
+                        iy as f64,
+                        sz as f64,
+                        sz as f64,
+                        icon_shape_radius(sz) as f64,
+                        t.colors.c(&t.colors.surface).with_alpha(1.0),
+                    );
+                    markhor_render::stroke_rounded(
+                        ctx,
+                        cx as f64,
+                        iy as f64,
+                        sz as f64,
+                        sz as f64,
+                        icon_shape_radius(sz) as f64,
+                        t.colors.c(&t.colors.border).with_alpha(0.45),
+                        1.0,
+                    );
+                    ctx.restore().unwrap();
+                }
+                icons.draw_icon_app(ctx, &item.icon, &item.label, &item.categories, cx as f64, iy as f64, sz as f64);
+                if item.running {
+                    let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
+                    ctx.arc(cx as f64 + sz as f64 / 2.0, dot_y, 2.0, 0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.75));
+                    let _ = ctx.fill();
+                }
+            },
+        );
+        if clear_shape {
+            self.backdrop_stale = false;
+            // Re-apply the bounding shape right away (the
+            // shape block above already recorded this key):
+            // exactly the rects computed for this geometry,
+            // halo + protruding icons included.
+            self.shape_b_key = bkey;
+            if let Some(rects) = &bounding_rects {
+                markhor_render::forget_shaped_cache(self.win);
+                if let Ok(region) = self.conn.generate_id() {
+                    let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, rects);
+                    let _ = x11rb::protocol::xfixes::set_window_shape_region(
+                        &self.conn,
+                        self.win,
+                        x11rb::protocol::shape::SK::BOUNDING,
+                        0,
+                        0,
+                        region,
+                    );
+                    let _ = x11rb::protocol::xfixes::destroy_region(&self.conn, region);
+                }
+            } else {
+                markhor_render::shape_window_rounded_bounding(
+                    &self.conn,
+                    self.win,
+                    mg,
+                    mg + head,
+                    total_w,
+                    height,
+                    m.dock_radius,
+                );
+            }
+            let _ = self.conn.flush();
+        }
+        {
+            // v0.0.180 geometry log (deduped) for the
+            // centring proof: gaps must match.
+            let (cy, ch) = dock_card_y_h(height, mg);
+            let top = dock_icon_top(height, mg, base_icon, base_icon,
+                m.dock_dot_row_height);
+            let line = format!(
+                "DOCK_GEOMETRY height={} mg={} headroom={} card_y={} card_h={} icon_top={} icon={} dot_y={} top_gap={} bottom_gap={}",
+                height, mg, head, cy, ch, top, base_icon,
+                dock_dot_y(height, mg, base_icon, m.dock_dot_row_height) as i32,
+                top - cy,
+                (cy + ch) - (top + base_icon + (m.dock_dot_row_height - 2).max(0)));
+            if line != self.geom_log {
+                self.geom_log = line.clone();
+                println!("{}", line);
+            }
+        }
+        self.publish_icon_centres();
+    }
+
+    /// v0.0.19: publish resting (unmagnified) icon centres on the
+    /// root window as _MARKHOR_DOCK_ICON_CENTERS, lines "key\tx\ty",
+    /// so markhor-wm can aim the genie/scale minimise at the app's own
+    /// Dock icon instead of screen centre. Keys: item id, label,
+    /// exec basename, and — for running items — the window's real
+    /// WM_CLASS/instance (the exact key the WM looks up). The
+    /// shown-position centre is published even while auto-hidden:
+    /// the genie still pours into where the Dock lives.
+    fn publish_icon_centres(&mut self) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // Signature gate: draw() runs per motion event while
+        // magnifying; only recompute (incl. WM_CLASS lookups)
+        // when items/geometry actually changed.
+        let sig = format!(
+            "{}x{} base={} pad={} gap={} margin={} items={:?}",
+            sw,
+            sh,
+            self.base_icon(),
+            self.theme.metrics.dock_padding,
+            self.theme.metrics.dock_gap,
+            self.theme.metrics.dock_bottom_margin,
+            self.items
+                .iter()
+                .map(|i| (i.id.clone(), i.label.clone(), i.exec.clone(), i.running_win, i.separator))
+                .collect::<Vec<_>>()
+        );
+        if sig == self.centres_sig {
+            return;
+        }
+        self.centres_sig = sig;
+        let m = &self.theme.metrics;
+        let base = self.base_icon();
+        let widths: Vec<i32> = self.items.iter().map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
+        let (total, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+        let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
+        let dock_x = (sw as i32 - total) / 2;
+        let cy = sh as i32 - height - m.dock_bottom_margin
+            + dock_icon_top(height, 0, base, base, m.dock_dot_row_height) + base / 2;
+        let mut lines: Vec<String> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let (slot_x, sz) = slots[i];
+            let cx = dock_x + slot_x;
+            if !item.separator {
+                let centre_x = cx + sz / 2;
+                let mut keys = vec![item.id.clone(), item.label.clone()];
+                if let Some(exec) = item.exec.as_ref().and_then(|e| e.first()) {
+                    keys.push(exec.rsplit('/').next().unwrap_or(exec.as_str()).to_string());
+                }
+                if let Some(w) = item.running_win {
+                    let (instance, class) = markhor_x11::window_class(&self.conn, w);
+                    keys.push(class);
+                    keys.push(instance);
+                }
+                for k in keys {
+                    if k.is_empty() || k.contains('\t') || k.contains('\n') {
+                        continue;
+                    }
+                    let line = format!("{}\t{}\t{}", k, centre_x, cy);
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        let payload = lines.join("\n");
+        if payload == self.published_centres {
+            return;
+        }
+        self.published_centres = payload.clone();
+        if let Ok(cookie) = self.conn.intern_atom(false, b"_MARKHOR_DOCK_ICON_CENTERS") {
+            if let Ok(reply) = cookie.reply() {
+                markhor_x11::set_str_property(
+                    &self.conn,
+                    self.root,
+                    reply.atom,
+                    AtomEnum::STRING.into(),
+                    &payload,
+                );
+                let _ = self.conn.flush();
+            }
+        }
+    }
+
+    /// v0.0.31: follow _MARKHOR_LAUNCHPAD_OPEN (published by
+    /// markhor-launcher). Unmap while Markpad is open so the Dock
+    /// can never stack over the veil; remap + redraw on close
+    /// (Esc, veil click, app launch and the popup-epoch close
+    /// all funnel through the launcher's hide()). Polled every
+    /// loop pass as well as on PropertyNotify, so a missed
+    /// notification cannot strand either state. While hidden,
+    /// a 2 s liveness check guards against a crashed launcher
+    /// leaving the property set: no mapped markhor-launcher window
+    /// on the root means the property is stale.
+    fn sync_launchpad(&mut self) {
+        let mut open = markhor_x11::get_cardinals(&self.conn, self.root, self.launchpad_atom)
+            .first()
+            .copied()
+            .unwrap_or(0)
+            == 1;
+        if open && self.launchpad_hidden && self.lp_check_at.elapsed() > std::time::Duration::from_secs(2) {
+            self.lp_check_at = std::time::Instant::now();
+            if !self.launcher_window_mapped() {
+                open = false;
+                println!("DOCK_LAUNCHPAD_STALE cleared (no mapped markhor-launcher)");
+            }
+        }
+        if open && !self.launchpad_hidden {
+            self.launchpad_hidden = true;
+            self.lp_check_at = std::time::Instant::now();
+            self.hide_label();
+            self.label_pending = None;
+            self.pointer_x = -1;
+            self.hover = -1;
+            let _ = self.conn.unmap_window(self.win);
+            let _ = self.conn.flush();
+            println!("DOCK_HIDDEN launchpad-open");
+            markhor_core::log("markhor-dock", "DOCK_HIDDEN launchpad-open");
+        } else if !open && self.launchpad_hidden {
+            self.launchpad_hidden = false;
+            let _ = self.conn.map_window(self.win);
+            self.scene.invalidate_present();
+            let _ = self.conn.flush();
+            self.draw();
+            println!("DOCK_SHOWN launchpad-closed");
+            markhor_core::log("markhor-dock", "DOCK_SHOWN launchpad-closed");
+        }
+    }
+
+    fn launcher_window_mapped(&self) -> bool {
+        let Ok(cookie) = self.conn.query_tree(self.root) else { return true };
+        let Ok(tree) = cookie.reply() else { return true };
+        for child in tree.children {
+            let name = markhor_x11::get_text_property(&self.conn, child, AtomEnum::WM_NAME.into(), &self.atoms);
+            if name.as_deref() == Some("markhor-launcher") {
+                if let Ok(c) = self.conn.get_window_attributes(child) {
+                    if let Ok(attrs) = c.reply() {
+                        if attrs.map_state == MapState::VIEWABLE {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// v0.0.41: the hover label window is REUSED (created once,
+    /// then configure + map/unmap) with a retained scene —
+    /// backdrop (comp-off wallpaper region) / card / text
+    /// nodes — instead of create+destroy per hover (the
+    /// deferred "dock label needs window reuse" item). A
+    /// re-show of the same label repaints 0 nodes; a different
+    /// label repaints the text node (plus the backdrop when
+    /// the position moved comp-off). Present is forced full
+    /// after every unmap/remap (unmapped contents are
+    /// undefined without backing store — the v0.0.14 black
+    /// label), so presented px is the label area, as before.
+    /// Named delta: label text grayscale AA on its transparent
+    /// retained raster.
+    fn show_label(&mut self, text: &str, center_x_root: i32) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let gen = self.theme.generation;
+        let mut surf0 = markhor_render::new_surface(4, 4);
+        let ctx0 = cairo::Context::new(&surf0).unwrap();
+        let (tw, th) = markhor_render::text_size(&ctx0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, text);
+        drop(ctx0);
+        let _ = &mut surf0;
+        // v0.0.31: 12 px padding each side (was 10, and the
+        // text x was hard-coded to 10 so it only centred when
+        // the measured width rounded kindly).
+        let (w, h) = (tw as i32 + 24, th as i32 + 12);
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let label_x = (center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4));
+        let y = sh as i32 - (self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height) - m.dock_bottom_margin - h - 8;
+        let win = match self.label_win {
+            Some(win) => win,
+            None => match markhor_x11::create_argb_window(
+                &self.conn,
+                self.screen,
+                self.root,
+                label_x as i16,
+                y as i16,
+                w as u16,
+                h as u16,
+                self.visual,
+                self.colormap,
+                EventMask::NO_EVENT,
+                true,
+            ) {
+                Ok(win) => {
+                    self.label_win = Some(win);
+                    win
+                }
+                Err(_) => return,
+            },
+        };
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new().x(label_x).y(y).width(w as u32).height(h as u32),
+        );
+        // Map BEFORE presenting: drawing to an unmapped window
+        // without backing store is discarded by the X server, so
+        // the old present-then-map order showed a pure-black label
+        // (found in the v0.0.14 P3 shot: an 80x20 black rect above
+        // the dock with no text).
+        let was_shown = self.label_shown;
+        let _ = self.conn.map_window(win);
+        let _ = self.conn.flush();
+        if !was_shown {
+            self.label_scene.invalidate_present();
+        }
+        self.label_shown = true;
+        // v0.0.53: shaped opaque label comp-off, no backdrop.
+        let comp_off = markhor_x11::comp_off(&self.conn, self.root);
+        if comp_off {
+            markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h, m.radius_sm);
+        } else {
+            markhor_render::clear_window_shape(&self.conn, win);
+        }
+        let wallpaper: Option<std::path::PathBuf> = None;
+        let text_w = ((tw.ceil() as i32) + 2 * m.spacing_sm).clamp(1, w);
+        let text_x = (w - text_w) / 2;
+        let ver = |tag: &str, extra: &dyn Fn(&mut VersionBuilder)| -> u64 {
+            let mut v = VersionBuilder::new();
+            v.str(tag).u64(gen).str(&t.mode);
+            extra(&mut v);
+            v.finish()
+        };
+        let specs = vec![
+            NodeSpec::new(
+                1,
+                Bounds::new(0, 0, w, h),
+                ver("dock-label-backdrop", &|v: &mut VersionBuilder| {
+                    v.bool(comp_off);
+                    if comp_off {
+                        // Wallpaper region depends on position;
+                        // comp-on the backdrop is empty and a move
+                        // must not repaint it.
+                        v.i32(label_x).i32(y);
+                    }
+                    if let Some(p) = &wallpaper {
+                        v.str(&p.to_string_lossy());
+                    }
+                }),
+            ),
+            NodeSpec::new(2, Bounds::new(0, 0, w, h), ver("dock-label-card", &|_| {})),
+            NodeSpec::new(
+                3,
+                Bounds::new(text_x, 0, text_w, h),
+                ver("dock-label-text", &|v: &mut VersionBuilder| {
+                    v.str(text);
+                }),
+            ),
+        ];
+        let text = text.to_string();
+        let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| match id {
+            1 => {
+                if let Some(p) = &wallpaper {
+                    markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, label_x, y, w, h);
+                }
+            }
+            2 => {
+                markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.menu_background).with_alpha(if comp_off { 1.0 } else { 0.92 }));
+                markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+            }
+            _ => {
+                let mut fo = cairo::FontOptions::new().unwrap();
+                fo.set_antialias(cairo::Antialias::Gray);
+                ctx.set_font_options(&fo);
+                markhor_render::draw_text_vcenter(ctx, (text_w as f64 - tw) / 2.0, 0.0, h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &text);
+            }
+        };
+        self.label_scene.frame(&self.conn, win, w, h, &specs, painter);
+        let _ = self.conn.flush();
+    }
+
+    fn hide_label(&mut self) {
+        if self.label_shown {
+            if let Some(w) = self.label_win {
+                let _ = self.conn.unmap_window(w);
+                let _ = self.conn.flush();
+            }
+            self.label_shown = false;
+        }
+    }
+
+    fn item_center_root(&self, idx: usize) -> i32 {
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (total_w, _, _) = self.layout();
+        let dock_x = (sw as i32 - total_w) / 2;
+        for (x, w, i) in &self.hits {
+            if *i == idx {
+                return dock_x + x + w / 2;
+            }
+        }
+        dock_x + total_w / 2
+    }
+
+    /// Item I1: right-click menu for a Dock item. Every entry
+    /// acts: Open launches/activates; Options ▸ Keep in Dock
+    /// toggles the pin in dock.toml (persisted via save_cfg);
+    /// Quit terminates the running app's process (its
+    /// _NET_WM_PID), falling back to a WM close.
+    fn open_item_menu(&mut self, idx: usize, root_x: i32, root_y: i32) {
+        let Some(item) = self.items.get(idx).cloned() else { return };
+        if item.separator {
+            return;
+        }
+        if let Some(path) = &item.file {
+            let _ = path;
+            self.menu_item = Some(idx);
+            self.menu.open(&self.conn, root_x - 12, root_y - 120, vec![
+                markhor_appkit::MenuItem::new("Open", "open"),
+                markhor_appkit::MenuItem::new("Remove from Dock", "remove-file"),
+            ]);
+            println!("DOCK_MENU_OPEN file={}", item.id);
+            return;
+        }
+        let mut items = vec![markhor_appkit::MenuItem::new("Open", "open")];
+        let is_special = item.action.is_some();
+        if !is_special && item.exec.is_some() {
+            let pinned = self.cfg.pinned.iter().any(|p| p == &item.id);
+            let keep = if pinned {
+                markhor_appkit::MenuItem::checked("Keep in Dock", "unpin", true)
+            } else {
+                markhor_appkit::MenuItem::new("Keep in Dock", "pin")
+            };
+            items.push(markhor_appkit::MenuItem::submenu("Options", vec![keep]));
+        }
+        if item.action.as_deref() == Some("trash") {
+            let (files, _) = trash_counts();
+            if files > 0 {
+                items.push(markhor_appkit::MenuItem::new("Empty Trash", "empty-trash"));
+            }
+        }
+        if item.running && item.running_win.is_some() {
+            items.push(markhor_appkit::MenuItem::separator());
+            items.push(markhor_appkit::MenuItem::new("Quit", "quit"));
+        }
+        self.menu_item = Some(idx);
+        // The menu opens ABOVE the Dock: anchor its bottom-left
+        // near the click by opening at (x, y - estimated height)
+        // — the menu clamps to the screen itself; a small offset
+        // keeps it off the bar.
+        self.menu.open(&self.conn, root_x - 12, root_y - 190, items);
+        println!("DOCK_MENU_OPEN item={}", item.id);
+    }
+
+    /// Item P7: the Dock's own menu (right-click on empty Dock
+    /// area): settings + the two toggles owners reach for.
+    fn open_dock_menu(&mut self, root_x: i32, root_y: i32) {
+        self.menu_item = None;
+        let items = vec![
+            markhor_appkit::MenuItem::new("Dock Settings…", "dock-settings"),
+            markhor_appkit::MenuItem::separator(),
+            markhor_appkit::MenuItem::checked("Magnification", "toggle-magnification", self.cfg.magnification),
+            markhor_appkit::MenuItem::checked("Auto-hide", "toggle-autohide", self.cfg.autohide),
+        ];
+        self.menu.open(&self.conn, root_x - 12, root_y - 150, items);
+        println!("DOCK_MENU_OPEN dock");
+    }
+
+    fn menu_action(&mut self, action: &str) {
+        // Item P7: Dock-level actions need no item.
+        match action {
+            "dock-settings" => {
+                let _ = std::process::Command::new("markhor-settings").arg("--page").arg("desktop-dock").spawn();
+                return;
+            }
+            "toggle-magnification" => {
+                self.cfg.magnification = !self.cfg.magnification;
+                save_cfg(&self.cfg);
+                println!("DOCK_MAGNIFICATION {}", self.cfg.magnification);
+                self.draw();
+                return;
+            }
+            "toggle-autohide" => {
+                self.cfg.autohide = !self.cfg.autohide;
+                save_cfg(&self.cfg);
+                println!("DOCK_AUTOHIDE {}", self.cfg.autohide);
+                if self.hidden {
+                    self.set_hidden(false, "autohide-toggled");
+                } else {
+                    self.draw();
+                }
+                return;
+            }
+            "remove-file" => {
+                if let Some(idx) = self.menu_item {
+                    if let Some(item) = self.items.get(idx).cloned() {
+                        if let Some(path) = &item.file {
+                            self.cfg.files.retain(|f| f != path);
+                            save_cfg(&self.cfg);
+                            println!("DOCK_FILE_UNPINNED {}", path);
+                        }
+                    }
+                }
+                self.rebuild_items();
+                self.draw();
+                return;
+            }
+            _ => {}
+        }
+        let Some(idx) = self.menu_item else { return };
+        let Some(item) = self.items.get(idx).cloned() else { return };
+        match action {
+            "open" => self.activate_or_launch(idx),
+            "pin" => {
+                if !self.cfg.pinned.iter().any(|p| p == &item.id) {
+                    self.cfg.pinned.push(item.id.clone());
+                    save_cfg(&self.cfg);
+                    println!("DOCK_PINNED id={}", item.id);
+                }
+                self.rebuild_items();
+                self.draw();
+            }
+            "unpin" => {
+                self.cfg.pinned.retain(|p| p != &item.id);
+                save_cfg(&self.cfg);
+                println!("DOCK_UNPINNED id={}", item.id);
+                self.rebuild_items();
+                self.draw();
+            }
+            "quit" => {
+                if let Some(w) = item.running_win {
+                    let pid = window_pid(&self.conn, w);
+                    if let Some(pid) = pid {
+                        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                        println!("DOCK_QUIT pid={} item={}", pid, item.id);
+                    } else {
+                        let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": w}));
+                        println!("DOCK_QUIT fallback-close item={}", item.id);
+                    }
+                }
+                self.rebuild_items();
+                self.draw();
+            }
+            "empty-trash" => {
+                let n = empty_trash();
+                println!("DOCK_EMPTY_TRASH removed={}", n);
+                self.rebuild_items();
+                self.draw();
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_or_launch(&mut self, idx: usize) {
+        let Some(item) = self.items.get(idx).cloned() else { return };
+        if let Some(path) = &item.file {
+            // Item P5b: pinned files open with the system handler.
+            match std::process::Command::new("xdg-open").arg(path).spawn() {
+                Ok(_) => println!("DOCK_FILE_OPEN {}", path),
+                Err(e) => {
+                    markhor_appkit::notify("Markhor", "Could not open file", &format!("{}: {}", path, e), "dialog-error");
+                }
+            }
+            return;
+        }
+        match item.action.as_deref() {
+            Some("launchpad") => {
+                let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "launchpad"}));
+                return;
+            }
+            _ => {}
+        }
+        if let Some(w) = item.running_win {
+            let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "activate", "window": w}));
+        } else if let Some(entry) = &item.entry {
+            // Item N3: full entry launch (Terminal=, TryExec=,
+            // field codes, failure notification) — never silent.
+            markhor_core::apps::record_recent(entry);
+            let _ = markhor_core::apps::launch_entry(entry, &[], &[], "markhor-dock");
+        } else if let Some(exec) = &item.exec {
+            // Special pins carry a raw argv: record the launch
+            // for the recents section and report failures too.
+            markhor_core::apps::record_recent(&markhor_core::apps::AppEntry::simple(
+                &item.id,
+                &item.label,
+                exec.clone(),
+                &item.icon,
+                &item.categories,
+            ));
+            if !markhor_core::apps::launch(exec) {
+                markhor_core::log("markhor-dock", &format!("LAUNCH_FAIL app={} exec={:?}", item.label, exec));
+                let why = if exec.first().map(|b| !markhor_core::apps::exe_exists(b)).unwrap_or(false) {
+                    format!("{} is not installed on this system", exec[0])
+                } else {
+                    "the command failed to start".to_string()
+                };
+                markhor_appkit::notify("Markhor", &format!("Could not open {}", item.label), &why, "dialog-error");
+            }
+        }
+    }
+}
+
+fn main() {
+    // v0.0.19 idle-PSS pass: return startup-transient heap pages
+    // (icon/font decoding arenas) to the OS once settled, as
+    // markhor-wm already does. One-shot; malloc_trim is thread-safe.
+    markhor_render::spawn_heap_trim();
+    let (conn, screen) = match markhor_x11::connect() {
+        Ok(v) => v,
+        Err(e) => {
+            markhor_core::log("markhor-dock", &format!("connect failed: {}", e));
+            std::process::exit(1);
+        }
+    };
+    let root = markhor_x11::root(&conn, screen);
+    let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
+    let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
+    let theme = LiveTheme::new();
+    let cfg = load_cfg(theme.metrics.dock_icon_size);
+    let win = markhor_x11::create_argb_window(
+        &conn,
+        screen,
+        root,
+        0,
+        0,
+        400,
+        80,
+        visual,
+        colormap,
+        EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::EXPOSURE,
+        true,
+    )
+    .expect("dock window");
+    let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_window_type, AtomEnum::ATOM, &[atoms.net_wm_window_type_dock]);
+    // Item P3: the Dock lives ABOVE client windows — without
+    // this, a maximised app covers the auto-hide reveal even
+    // though the pointer polling fires correctly.
+    let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_state, AtomEnum::ATOM, &[atoms.net_wm_state_above]);
+    markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-dock");
+    let _ = conn.map_window(win);
+    let _ = conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
+    conn.flush().unwrap();
+
+    let launchpad_atom = conn
+        .intern_atom(false, LAUNCHPAD_OPEN_ATOM)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let cursor_name = theme.theme.cursor_theme.clone();
+    let menu = markhor_appkit::context_menu(&conn, screen);
+    let mut dock = Dock {
+        conn,
+        screen,
+        root,
+        atoms,
+        win,
+        visual,
+        colormap,
+        icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
+        cursors: markhor_x11::CursorTheme::load(&cursor_name),
+        theme,
+        cfg,
+        items: Vec::new(),
+        menu,
+        menu_item: None,
+        hits: Vec::new(),
+        pointer_x: -1,
+        hover: -1,
+        label_win: None,
+        label_scene: markhor_render::scene::Scene::new(),
+        label_shown: false,
+        label_pending: None,
+        published_centres: String::new(),
+        centres_sig: String::new(),
+        geom_log: String::new(),
+        drag_resize: None,
+        shape_key: (0, 0, 0, 0, Vec::new()),
+        shape_b_key: (0, 0, 0, 0, false, 0, Vec::new()),
+        backdrop_stale: true,
+        hidden: false,
+        launchpad_hidden: false,
+        launchpad_atom,
+        lp_check_at: std::time::Instant::now(),
+        scene: markhor_render::scene::Scene::new(),
+    };
+    dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
+    dock.rebuild_items();
+    dock.draw();
+    println!("DOCK_READY items={}", dock.items.len());
+    markhor_core::log("markhor-dock", &format!("DOCK_READY items={}", dock.items.len()));
+
+    let mut cfg_mtime = std::fs::metadata(markhor_core::config_file("dock.toml"))
+        .and_then(|m| m.modified())
+        .ok();
+    let mut last_size = markhor_x11::screen_size(&dock.conn, dock.screen);
+    let mut last_cursor_name = theme_cursor_name(&dock);
+    // Item I5: markhor-wm may publish _MARKHOR_COMP_OFF after our first
+    // draw (startup race) — redraw when it flips so the
+    // wallpaper backdrop appears. v0.0.18: seed with the
+    // opposite of the current value so the first loop pass
+    // always redraws once — if the compositor came up
+    // between our first draw and this read, the flip was
+    // otherwise never observed and the startup backdrop
+    // (the D1 slab) stayed.
+    let mut last_comp_off = !markhor_x11::comp_off(&dock.conn, dock.root);
+    let mut hide_pending: Option<(bool, std::time::Instant)> = None;
+    // v0.0.211: dock-band occupancy cache (the client scan
+    // is several round-trips per window; 200 ms staleness is
+    // invisible next to the hide delay and keeps the 25 ms
+    // loop cheap while the band stays clear).
+    let mut band_cache: Option<(std::time::Instant, bool)> = None;
+    // v0.0.225: fullscreen-client scan cache (same 200 ms
+    // reasoning as band_cache).
+    let mut fs_cache: Option<(std::time::Instant, bool)> = None;
+    let mut last_restack = std::time::Instant::now();
+    loop {
+        // v0.0.31: Markpad open/close (also on PropertyNotify
+        // below; the poll makes it robust to a missed event).
+        dock.sync_launchpad();
+        // v0.0.19 dock label delay: show only after
+        // dock_label_delay_ms of continuous hover on the same
+        // icon (label_pending is (re)armed on every hover change
+        // in the motion handler; magnification is unaffected).
+        if let Some((idx, since)) = dock.label_pending {
+            let delay = dock.theme.metrics.dock_label_delay_ms;
+            if dock.hover != idx {
+                dock.label_pending = None;
+            } else if since.elapsed().as_millis() as u64 >= delay {
+                dock.label_pending = None;
+                {
+                    if let Some(item) = dock.items.get(idx as usize).filter(|i| !i.separator) {
+                        let label = item.label.clone();
+                        let cx = dock.item_center_root(idx as usize);
+                        dock.show_label(&label, cx);
+                        println!("DOCK_LABEL shown icon={} delay_ms={}", label, delay);
+                        markhor_core::log(
+                            "markhor-dock",
+                            &format!("DOCK_LABEL shown icon={} delay_ms={}", label, delay),
+                        );
+                    }
+                }
+            }
+        }
+        // Live RANDR resize (v0.0.9 item A): draw() re-centres and
+        // re-sizes the Dock window from the live screen size.
+        {
+            let cur = markhor_x11::screen_size(&dock.conn, dock.screen);
+            if cur != last_size {
+                last_size = cur;
+                dock.draw();
+                println!("DOCK_RESIZED {}x{}", cur.0, cur.1);
+                markhor_core::log("markhor-dock", &format!("DOCK_RESIZED {}x{}", cur.0, cur.1));
+            }
+        }
+        if dock.theme.poll() {
+            // Item P4: cursor theme changes apply live here too.
+            let cn = theme_cursor_name(&dock);
+            if cn != last_cursor_name {
+                last_cursor_name = cn.clone();
+                dock.cursors = markhor_x11::CursorTheme::load(&cn);
+                println!("DOCK_CURSOR_THEME_LIVE {}", cn);
+            }
+            dock.icons.set_theme(&dock.theme.theme.icon_theme.clone());
+            dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
+            dock.rebuild_items();
+            dock.draw();
+        }
+        {
+            let co = markhor_x11::comp_off(&dock.conn, dock.root);
+            if co != last_comp_off {
+                last_comp_off = co;
+                dock.draw();
+            }
+        }
+        let now_mtime = std::fs::metadata(markhor_core::config_file("dock.toml"))
+            .and_then(|m| m.modified())
+            .ok();
+        if now_mtime != cfg_mtime {
+            cfg_mtime = now_mtime;
+            dock.cfg = load_cfg(dock.theme.metrics.dock_icon_size);
+            band_cache = None;
+            dock.rebuild_items();
+            // Settings turning auto-hide OFF must unhide a
+            // hidden Dock (the loop below only runs while
+            // autohide is on, so it could never reveal).
+            if !dock.cfg.autohide && dock.hidden {
+                dock.set_hidden(false, "autohide-off");
+            } else {
+                dock.draw();
+            }
+        }
+        // Auto-hide / fullscreen-hide management from LIVE
+        // pointer position (v0.0.225), with the
+        // autohide_delay_ms token: the state flips only
+        // after the pointer has stayed in the new zone for
+        // the configured delay, so edge grazes don't
+        // flicker the Dock. Reveal zone is
+        // dock_reveal_zone_px tall at the screen bottom
+        // AND inside the Dock's x-range (was: any x, so a
+        // pointer parked at a bottom corner in RDP kept
+        // the Dock revealed over a maximised window), and
+        // pointer-on-Dock is computed from root coords
+        // every pass (was: stale pointer_x from the last
+        // MotionNotify — a missed LeaveNotify stranded it
+        // shown). Fullscreen hides regardless of autohide
+        // (macOS); reveal on bottom-edge hover only, hide
+        // again when the pointer leaves.
+        if !dock.launchpad_hidden && !dock.menu.is_open() {
+            let root_id = dock.root;
+            let pointer = dock.conn.query_pointer(root_id)
+                .ok().and_then(|q| q.reply().ok())
+                .map(|r| (r.root_x as i32, r.root_y as i32));
+            if let Some((px, py)) = pointer {
+                let (sw, sh) = markhor_x11::screen_size(&dock.conn, dock.screen);
+                let (total_w, height, _) = dock.layout();
+                let dock_x = (sw as i32 - total_w) / 2;
+                let in_x = px >= dock_x && px < dock_x + total_w;
+                let reveal = dock.theme.metrics.dock_reveal_zone_px;
+                let in_reveal = in_x && py >= sh as i32 - reveal.max(1);
+                let card_top = sh as i32 - height - dock.theme.metrics.dock_bottom_margin;
+                let on_dock = in_x && !dock.hidden
+                    && py >= card_top - dock.headroom() && py < sh as i32;
+                // Keep magnification/hover state honest too:
+                // if the live pointer is off the Dock, no
+                // stale pointer_x may keep icons magnified.
+                if !on_dock && dock.pointer_x >= 0 && !dock.hidden
+                    && dock.drag_resize.is_none()
+                {
+                    dock.pointer_x = -1;
+                    dock.hover = -1;
+                    dock.hide_label();
+                    dock.draw();
+                }
+                let fs_active = match fs_cache {
+                    Some((at, v)) if at.elapsed() < std::time::Duration::from_millis(200) => v,
+                    _ => {
+                        let v = dock.fullscreen_active();
+                        fs_cache = Some((std::time::Instant::now(), v));
+                        v
+                    }
+                };
+                // Band scan only when it can change the
+                // decision (autohide, not fullscreen, pointer
+                // away from reveal zone and off the Dock).
+                let band_occupied = if !dock.cfg.autohide || fs_active || on_dock || in_reveal {
+                    true // decision short-circuits before band
+                } else {
+                    match band_cache {
+                        Some((at, v)) if at.elapsed() < std::time::Duration::from_millis(200) => v,
+                        _ => {
+                            let v = dock.dock_band_occupied();
+                            band_cache = Some((std::time::Instant::now(), v));
+                            v
+                        }
+                    }
+                };
+                match dock_visibility_decision(
+                    dock.cfg.autohide, fs_active, py, sh as i32, reveal,
+                    in_reveal, on_dock, band_occupied,
+                ) {
+                    Some((should_hide, reason)) => {
+                        if should_hide != dock.hidden {
+                            // Fullscreen hide/reveal is
+                            // immediate (macOS); the delay
+                            // token governs autohide flips.
+                            let delay = if fs_active { 0 } else { dock.cfg.autohide_delay_ms };
+                            if delay <= 0 {
+                                dock.set_hidden(should_hide, reason);
+                                hide_pending = None;
+                            } else {
+                                match hide_pending {
+                                    Some((target, since)) if target == should_hide => {
+                                        if since.elapsed().as_millis() as i64 >= delay {
+                                            dock.set_hidden(should_hide, reason);
+                                            hide_pending = None;
+                                        }
+                                    }
+                                    _ => hide_pending = Some((should_hide, std::time::Instant::now())),
+                                }
+                            }
+                        } else {
+                            hide_pending = None;
+                        }
+                    }
+                    None => {
+                        // Neither autohide nor fullscreen: a
+                        // Dock hidden by either must come back.
+                        hide_pending = None;
+                        if dock.hidden {
+                            dock.set_hidden(false, "autohide-off-fullscreen-exit");
+                        }
+                    }
+                }
+            }
+        }
+        // v0.0.180: keep the Dock stacked above client
+        // windows even when a client raises itself —
+        // draw() only re-raises on Dock-side triggers, so
+        // a fullscreen app could bury it and clicks died.
+        // v0.0.225: in fullscreen the Dock is HIDDEN
+        // except while revealed by bottom-edge hover, so
+        // this restack (skipped while hidden) only keeps
+        // the revealed Dock responsive over fullscreen,
+        // it no longer parks it there. Never while our
+        // menu is open (would bury the menu) or Markpad
+        // holds us unmapped. The label, when shown,
+        // re-raises above the Dock.
+        if last_restack.elapsed().as_millis() >= 400
+            && !dock.hidden && !dock.launchpad_hidden && !dock.menu.is_open()
+        {
+            last_restack = std::time::Instant::now();
+            // Only restack when a non-ABOVE window (a
+            // client frame) actually sits above us, and
+            // slot in directly above the topmost such
+            // window — shell overlays carrying
+            // _NET_WM_STATE_ABOVE (Moonlight, Control
+            // Center, menus) stay above the Dock.
+            if let Ok(tree) = dock.conn.query_tree(dock.root) {
+                if let Ok(reply) = tree.reply() {
+                    if let Some(pos) = reply.children.iter().position(|w| *w == dock.win) {
+                        let mut bury: Option<Window> = None;
+                        for w in &reply.children[pos + 1..] {
+                            if Some(*w) == dock.label_win {
+                                continue;
+                            }
+                            let viewable = dock.conn.get_window_attributes(*w)
+                                .ok().and_then(|c| c.reply().ok())
+                                .map(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE)
+                                .unwrap_or(false);
+                            if !viewable {
+                                continue;
+                            }
+                            let above = dock.conn.get_property(
+                                false, *w, dock.atoms.net_wm_state,
+                                AtomEnum::ATOM, 0, 8)
+                                .ok().and_then(|c| c.reply().ok())
+                                .and_then(|p| p.value32().map(|mut v| {
+                                    v.any(|x| x == dock.atoms.net_wm_state_above)
+                                }))
+                                .unwrap_or(false);
+                            if !above {
+                                bury = Some(*w);
+                            }
+                        }
+                        if let Some(sib) = bury {
+                            let _ = dock.conn.configure_window(
+                                dock.win,
+                                &ConfigureWindowAux::new()
+                                    .sibling(sib)
+                                    .stack_mode(StackMode::ABOVE),
+                            );
+                            if dock.label_shown {
+                                if let Some(lw) = dock.label_win {
+                                    let _ = dock.conn.configure_window(
+                                        lw,
+                                        &ConfigureWindowAux::new()
+                                            .sibling(dock.win)
+                                            .stack_mode(StackMode::ABOVE),
+                                    );
+                                }
+                            }
+                            let _ = dock.conn.flush();
+                        }
+                    }
+                }
+            }
+        }
+        let event = match dock.conn.poll_for_event() {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            Err(_) => break,
+        };
+        // Item I1: an open context menu gets first claim on
+        // every event.
+        if dock.menu.is_open() {
+            match dock.menu.handle_event(&dock.conn, &event) {
+                markhor_appkit::menu::Outcome::Action(a) => {
+                    dock.menu_action(&a);
+                    let _ = dock.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Closed => {
+                    dock.draw();
+                    let _ = dock.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Consumed => {
+                    let _ = dock.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Ignored => {}
+            }
+        }
+        match event {
+            Event::Expose(e) => {
+                if e.count > 0 { continue; } // coalesce shape-expose burst (v0.0.53)
+                if e.window == dock.win {
+                    dock.scene.invalidate_present();
+                    dock.draw();
+                }
+            }
+            Event::PropertyNotify(e) => {
+                dock.sync_launchpad();
+                if e.atom == dock.atoms.net_client_list {
+                    band_cache = None;
+                    fs_cache = None;
+                    dock.rebuild_items();
+                    dock.draw();
+                }
+            }
+            Event::EnterNotify(_) => {
+                let size = dock.theme.theme.cursor_size;
+                dock.cursors.apply(&dock.conn, dock.win, "pointer", size as u32, &dock.atoms);
+            }
+            Event::LeaveNotify(_) => {
+                dock.pointer_x = -1;
+                dock.label_pending = None;
+                if dock.hover != -1 {
+                    dock.hover = -1;
+                    dock.hide_label();
+                }
+                dock.draw();
+            }
+            Event::MotionNotify(e) => {
+                let mg = markhor_render::popup_margin_live(&dock.theme.metrics, markhor_x11::comp_off(&dock.conn, dock.root));
+                // Bar coords: window origin is margin+headroom
+                // up-left of the card (v0.0.211 headroom).
+                let (x, y) = (e.event_x as i32 - mg, e.event_y as i32 - mg - dock.headroom());
+                if let Some((start_y, start_size)) = dock.drag_resize {
+                    // Root coords: card top and headroom both
+                    // move as the icon size changes, so a
+                    // bar-relative delta would feed back.
+                    let delta = start_y - e.root_y as i32;
+                    let new_size = (start_size + delta).clamp(
+                        dock.theme.metrics.dock_min_icon,
+                        dock.theme.metrics.dock_max_icon,
+                    );
+                    if dock.cfg.icon_size != Some(new_size) {
+                        dock.cfg.icon_size = Some(new_size);
+                        save_cfg(&dock.cfg);
+                        dock.draw();
+                    }
+                } else {
+                    // Top-edge strip -> resize cursor; elsewhere hand
+                    // cursor. v0.0.28: apply only on zone change
+                    // (was an X round-trip per motion event).
+                    thread_local! {
+                        static LAST_CURSOR: std::cell::Cell<&'static str> =
+                            std::cell::Cell::new("");
+                    }
+                    // Resize strip is the card's top edge only;
+                    // y < 0 is a protruding magnified icon.
+                    let want = if (0..=4).contains(&y) { "ns-resize" } else { "pointer" };
+                    if LAST_CURSOR.with(|c| c.get()) != want {
+                        LAST_CURSOR.with(|c| c.set(want));
+                        let size = dock.theme.theme.cursor_size;
+                        dock.cursors.apply(&dock.conn, dock.win, want, size as u32, &dock.atoms);
+                    }
+                    dock.pointer_x = x;
+                    let hit = dock
+                        .hits
+                        .iter()
+                        .find(|(hx, hw, _)| x >= *hx && x < hx + hw)
+                        .map(|(_, _, i)| *i as i32)
+                        .unwrap_or(-1);
+                    let hover_changed = hit != dock.hover;
+                    if hover_changed {
+                        dock.hover = hit;
+                        dock.hide_label();
+                        // Arm (or restart) the label delay for the
+                        // newly hovered icon; the loop-top check
+                        // shows it after dock_label_delay_ms of
+                        // continuous hover on THIS icon.
+                        dock.label_pending = if hit >= 0
+                            && dock.items.get(hit as usize).map(|i| !i.separator).unwrap_or(false)
+                        {
+                            Some((hit, std::time::Instant::now()))
+                        } else {
+                            None
+                        };
+                    }
+                    // v0.0.28: redraw only when something visual
+                    // changes — magnification tracking, or a hover
+                    // transition. Plain motion over the Dock used
+                    // to repaint the whole bar per event.
+                    // v0.0.211: magnification tracks in every
+                    // profile, comp-off/RDP included.
+                    if hover_changed || dock.cfg.magnification {
+                        dock.draw();
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                dock.label_pending = None;
+                let mg = markhor_render::popup_margin_live(&dock.theme.metrics, markhor_x11::comp_off(&dock.conn, dock.root));
+                let (x, y) = (e.event_x as i32 - mg, e.event_y as i32 - mg - dock.headroom());
+                if e.detail == 3 {
+                    // Right-click: context menu for the item, or
+                    // the Dock's own menu on empty area (item P7).
+                    dock.hide_label();
+                    if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
+                        dock.open_item_menu(idx, e.root_x as i32, e.root_y as i32);
+                    } else {
+                        dock.open_dock_menu(e.root_x as i32, e.root_y as i32);
+                    }
+                } else if (0..=4).contains(&y) {
+                    // y < 0 is a protruding magnified icon:
+                    // activate it, never start a resize.
+                    dock.drag_resize = Some((e.root_y as i32, dock.base_icon()));
+                } else if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
+                    dock.activate_or_launch(idx);
+                }
+            }
+            Event::ButtonRelease(_) => {
+                dock.drag_resize = None;
+            }
+            _ => {}
+        }
+        let _ = dock.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner defect T4: separator gaps symmetric, Trash centred
+    /// in its slot, equal card insets at both ends — for the
+    /// default metrics and a spread of icon sizes/paddings,
+    /// with and without pinned files right of the separator.
+    #[test]
+    fn dock_geometry_symmetric() {
+        for &(base, padding, gap) in &[(48, 8, 4), (64, 8, 4), (36, 6, 3), (72, 10, 6), (48, 8, 0)] {
+            for right in [1usize, 3] {
+                // 5 apps, separator, `right` items (files + Trash).
+                let mut widths = vec![base; 5];
+                widths.push(SEP_SLOT_W);
+                widths.extend(vec![base; right]);
+                let (total, slots) = dock_geometry(padding, gap, &widths);
+                // Card insets: first slot and last slot (Trash).
+                let left_inset = slots[0].0 - CARD_INSET;
+                let (lx, lw) = *slots.last().unwrap();
+                let right_inset = (total - CARD_INSET) - (lx + lw);
+                assert_eq!(left_inset, padding, "base={base} right={right}");
+                assert_eq!(right_inset, padding, "base={base} right={right}");
+                // Separator line centred in its slot; gaps to the
+                // neighbouring icons equal within 1 px (exact here).
+                let (sx, sw_) = slots[5];
+                let line_x = sx + (SEP_SLOT_W - 1) / 2;
+                assert_eq!(line_x * 2 + 1, sx * 2 + sw_, "line on slot centre");
+                let (px, pw) = slots[4];
+                let (nx, _) = slots[6];
+                let gap_left = line_x - (px + pw);
+                let gap_right = nx - (line_x + 1);
+                assert!((gap_left - gap_right).abs() <= 1, "{gap_left} vs {gap_right}");
+                assert_eq!(gap_left, gap + (SEP_SLOT_W - 1) / 2);
+                // Trash centre == its slot centre (exact: slot
+                // width is the icon size it is drawn at).
+                assert_eq!(lx + lw / 2, lx + base / 2);
+            }
+        }
+    }
+
+
+    #[test]
+    fn dock_icon_group_centred_in_card() {
+        // v0.0.180 owner screenshot: icons sat high
+        // (top 10 / bottom 16 comp-off at defaults).
+        // Icon+dot group must centre: top gap ==
+        // bottom gap within 1 px, comp-off and
+        // comp-on, across icon sizes/paddings.
+        for &(base, padding, dot) in &[(48, 8, 10), (64, 8, 10), (36, 6, 10), (72, 10, 12)] {
+            let height = base + 2 * padding + dot;
+            for mg in [0, 34] {
+                let (cy, ch) = dock_card_y_h(height, mg);
+                let top = dock_icon_top(height, mg, base, base, dot);
+                let group_bottom = top + base + (dot - 2);
+                let top_gap = top - cy;
+                let bottom_gap = (cy + ch) - group_bottom;
+                // v0.0.224: deliberate downward bias
+                // (dot/5 comp-off, dot/10 comp-on), so
+                // top_gap exceeds bottom_gap by 2*bias.
+                let bias = if mg == 0 { (dot / 5).min(4) } else { (dot / 10).min(2) };
+                assert!((top_gap - bottom_gap - 2 * bias).abs() <= 1,
+                    "base={base} mg={mg} top_gap={top_gap} bottom_gap={bottom_gap} bias={bias}");
+                // Magnified grows up from resting bottom,
+                // always (v0.0.211 headroom; no card-top
+                // clamp pushing overflow out of the bottom).
+                let mag = dock_icon_top(height, mg, base, base + 16, dot);
+                assert_eq!(mag + base + 16, top + base);
+                // Dot centre inside card, below icon.
+                let dy = dock_dot_y(height, mg, base, dot);
+                assert!(dy > (top + base) as f64 && dy < (cy + ch) as f64);
+            }
+        }
+        // Exact defaults comp-off: card 0..74, icon
+        // 11..59 (was 9..57), dot centre 64 (was 62),
+        // group gaps 11/7. Icon 54: card 0..80, top
+        // 11, icon bottom 65, dot centre 70.
+        assert_eq!(dock_icon_top(74, 0, 48, 48, 10), 11);
+        assert_eq!(dock_dot_y(74, 0, 48, 10), 64.0);
+        assert_eq!(dock_icon_top(80, 0, 54, 54, 10), 11);
+        assert_eq!(dock_dot_y(80, 0, 54, 10), 70.0);
+        // Comp-on (mg>0): card 2..68 at icon 48, top
+        // 8 (rel card 6, was 5), dot centre 61.
+        assert_eq!(dock_icon_top(74, 34, 48, 48, 10), 8);
+        assert_eq!(dock_dot_y(74, 34, 48, 10), 61.0);
+    }
+
+    #[test]
+    fn magnification_headroom_and_icon_top() {
+        // Owner case: icon 54, magnification 0.5, spacing_sm
+        // 8 comp-off. Headroom = ceil(54*0.5)+8 = 35; card
+        // height 54+16+10 = 80, resting top 9, magnified
+        // size 81, top 11+54-81 = -16 (above the card,
+        // inside the headroom; v0.0.224 bias moved the
+        // resting bottom 63 -> 65), bottom pinned at
+        // the resting bottom — never clipped at the
+        // card/screen bottom.
+        assert_eq!(dock_headroom(54, true, 0.5, 8), 35);
+        assert_eq!(dock_headroom(54, false, 0.5, 8), 0);
+        assert_eq!(dock_headroom(48, true, 0.5, 8), 32);
+        assert_eq!(dock_headroom(55, true, 0.5, 8), 36); // ceil
+        let (height, base, dot) = (80, 54, 10);
+        assert_eq!(dock_icon_top(height, 0, base, base, dot), 11);
+        let mag_top = dock_icon_top(height, 0, base, 81, dot);
+        assert_eq!(mag_top, -16);
+        assert_eq!(mag_top + 81, 11 + base);
+        assert!(mag_top + dock_headroom(base, true, 0.5, 8) >= 8);
+        // Every size/magnification: magnified top fits in
+        // headroom above the card (comp-off and comp-on).
+        for &(b, pad) in &[(24, 8), (48, 8), (54, 8), (96, 8)] {
+            let h = b + 2 * pad + dot;
+            let head = dock_headroom(b, true, 0.5, 8);
+            let sz = b + (b as f64 * 0.5).ceil() as i32;
+            for mg in [0, 68] {
+                let (cy, _) = dock_card_y_h(h, mg);
+                let top = dock_icon_top(h, mg, b, sz, dot);
+                assert!(top >= cy - head, "b={b} mg={mg} top={top} head={head} cy={cy}");
+            }
+        }
+    }
+
+    #[test]
+    fn protruding_icon_rects_only_magnified() {
+        // Slots at magnified sizes; only icons grown past
+        // the resting top gap protrude, separators never do.
+        let slots = vec![(12, 54), (74, 81), (163, SEP_SLOT_W), (184, 60)];
+        let seps = vec![false, false, true, false];
+        let rects = protruding_icon_rects(&slots, &seps, 80, 0, 54, 10);
+        // 81px icon: top -16 protrudes. 60px: top 5,
+        // inside the card. Resting 54: top 11, inside.
+        assert_eq!(rects, vec![(74, -16, 81, 81)]);
+        // No magnification => no rects (card-only shape).
+        let flat = vec![(12, 54), (74, 54)];
+        assert!(protruding_icon_rects(&flat, &[false, false], 80, 0, 54, 10).is_empty());
+    }
+
+    #[test]
+    fn autohide_reveal_zone_and_band() {
+        let sh = 1080;
+        // Reveal zone 16: bottom 16 rows reveal even with a
+        // maximised window in the band; 17th row does not.
+        assert_eq!(autohide_decision(sh - 1, sh, 16, false, true), (false, "pointer-in-reveal-zone"));
+        assert_eq!(autohide_decision(sh - 16, sh, 16, false, true), (false, "pointer-in-reveal-zone"));
+        assert_eq!(autohide_decision(sh - 17, sh, 16, false, true), (true, "pointer-away-band-occupied"));
+        // Pointer on the Dock reveals from anywhere.
+        assert_eq!(autohide_decision(400, sh, 16, true, true), (false, "pointer-on-dock"));
+        // Band clear (only floating windows): never hide.
+        assert_eq!(autohide_decision(400, sh, 16, false, false), (false, "band-clear"));
+        assert_eq!(autohide_decision(0, sh, 16, false, false), (false, "band-clear"));
+    }
+
+    #[test]
+    fn visibility_fullscreen_and_autohide() {
+        let sh = 1080;
+        // Fullscreen hides regardless of autohide/band.
+        assert_eq!(
+            dock_visibility_decision(false, true, 400, sh, 16, false, false, false),
+            Some((true, "fullscreen-hidden")));
+        assert_eq!(
+            dock_visibility_decision(true, true, 400, sh, 16, false, false, true),
+            Some((true, "fullscreen-hidden")));
+        // Reveal only on Dock / in (x-scoped) reveal zone.
+        assert_eq!(
+            dock_visibility_decision(false, true, sh - 2, sh, 16, true, false, true),
+            Some((false, "fullscreen-reveal-zone")));
+        assert_eq!(
+            dock_visibility_decision(false, true, sh - 40, sh, 16, false, true, true),
+            Some((false, "fullscreen-pointer-on-dock")));
+        // Pointer at bottom edge but OUTSIDE Dock x-range:
+        // caller passes in_reveal=false; stays hidden even
+        // though py is in the bottom rows.
+        assert_eq!(
+            dock_visibility_decision(false, true, sh - 1, sh, 16, false, false, true),
+            Some((true, "fullscreen-hidden")));
+        assert_eq!(
+            dock_visibility_decision(true, false, sh - 1, sh, 16, false, false, true),
+            Some((true, "pointer-away-band-occupied")));
+        // Autohide paths unchanged.
+        assert_eq!(
+            dock_visibility_decision(true, false, sh - 2, sh, 16, true, false, true),
+            Some((false, "pointer-in-reveal-zone")));
+        assert_eq!(
+            dock_visibility_decision(true, false, 400, sh, 16, false, false, false),
+            Some((false, "band-clear")));
+        // Neither: no management (caller unhides).
+        assert_eq!(
+            dock_visibility_decision(false, false, 400, sh, 16, false, false, true),
+            None);
+    }
+
+    #[test]
+    fn band_occupied_intersection_and_exclusions() {
+        // Dock band: x 600..1320, y 994..1080 (height 80 +
+        // margin 6 at 1920x1080-ish geometry).
+        let band = (600, 994, 720, 86);
+        let client = |x, y, w, h| (x, y, w, h, true, false);
+        // Floating window above the band: clear.
+        assert!(!band_occupied(band, &[client(700, 200, 800, 600)]));
+        // Maximised window reaching the bottom: occupied.
+        assert!(band_occupied(band, &[client(0, 28, 1920, 1052)]));
+        // Window overlapping the band's x-range partially.
+        assert!(band_occupied(band, &[client(1200, 900, 400, 200)]));
+        // Window in the bottom strip but beside the Dock.
+        assert!(!band_occupied(band, &[client(1400, 900, 400, 180)]));
+        // Edge-touching is not intersecting.
+        assert!(!band_occupied(band, &[client(700, 794, 400, 200)]));
+        // Unviewable / excluded (desktop, shell ABOVE, the
+        // Dock itself) never occupy the band.
+        assert!(!band_occupied(band, &[(0, 0, 1920, 1080, false, false)]));
+        assert!(!band_occupied(band, &[(0, 0, 1920, 1080, true, true)]));
+        assert!(!band_occupied(band, &[]));
+    }
+
+    #[test]
+    fn pinned_identity_matches_desktop_id_recents() {
+        // v0.0.53 duplicate-face defect: pinned "files" must
+        // identity-match recent/running "markhor-files" (exec
+        // basename), likewise terminal/settings; unrelated apps
+        // must not match.
+        for (pin, desktop) in [("files", "markhor-files"), ("settings", "markhor-settings")] {
+            let it = pin_spec(pin).expect("pin");
+            assert!(item_matches(&it, desktop), "{pin} vs {desktop}");
+        }
+        let files = pin_spec("files").unwrap();
+        assert!(!item_matches(&files, "markhor-music"));
+        assert!(item_matches(&files, "Markhor-files")); // WM_CLASS form
+    }
+}

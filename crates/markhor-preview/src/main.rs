@@ -1,0 +1,2055 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-preview — Preview for Markhor (v0.0.8 ecosystem): the image
+//! and PDF viewer Files opens by default.
+//!
+//! Images decode through the shared cache (PNG in-process, other
+//! formats via ImageMagick). PDFs render page-by-page with
+//! pdftoppm into the cache; without pdftoppm the app shows the
+//! honest unsupported state. Zoom: fit / actual / + / − with drag
+//! panning when zoomed; ←/→ step through sibling images (or PDF
+//! pages).
+
+use std::path::PathBuf;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+
+use markhor_appkit::{empty_state_w, HitKind, HoverTracker, Hits};
+
+mod pdf_rotate;
+use markhor_theme::{LiveTheme, Metrics, Theme};
+
+const IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
+
+fn is_image(p: &PathBuf) -> bool {
+    p.extension().map(|e| IMG_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false)
+}
+
+fn is_pdf(p: &PathBuf) -> bool {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase() == "pdf").unwrap_or(false)
+}
+
+fn siblings(path: &PathBuf) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else { return vec![path.clone()] };
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if is_image(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    if out.is_empty() {
+        out.push(path.clone());
+    }
+    out
+}
+
+/// Render a PDF's pages to cached PNGs with pdftoppm; returns the
+/// page images (empty when pdftoppm is unavailable or fails).
+fn pdf_pages(path: &PathBuf) -> Vec<PathBuf> {
+    let mut h: u64 = 1469598103934665603;
+    // Key on path + size + mtime: after a saved page rotation
+    // (v0.0.34) the file changes under the same path and the
+    // cached renders must not be reused.
+    let stamp = std::fs::metadata(path)
+        .map(|md| {
+            let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            format!("{}:{}", md.len(), mt.map(|d| d.as_nanos()).unwrap_or(0))
+        })
+        .unwrap_or_default();
+    for b in format!("{}|{}", path.to_string_lossy(), stamp).bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let dir = markhor_core::home_dir().join(".cache/markhor/pdf");
+    let _ = std::fs::create_dir_all(&dir);
+    let prefix = dir.join(format!("{:x}", h));
+    // v0.0.125: pdftoppm zero-pads the page suffix to
+    // the page-count width ("-01.png" for 10+ pages,
+    // "-001.png" for 100+), so probing only "-1.png"
+    // found zero pages for every 10+-page PDF.
+    let first = page_render_path(&dir, h, 1);
+    if first.is_none() {
+        let _ = std::process::Command::new("pdftoppm")
+            .arg("-png")
+            .arg("-r")
+            .arg("110")
+            .arg(path)
+            .arg(&prefix)
+            .status();
+    }
+    let mut out = Vec::new();
+    for n in 1..=200 {
+        match page_render_path(&dir, h, n) {
+            Some(p) => out.push(p),
+            None => break,
+        }
+    }
+    out
+}
+
+/// v0.0.125: the cached render for page `n`, probing
+/// pdftoppm's zero-padded suffixes as well as the
+/// plain one (see pdf_pages).
+fn page_render_path(dir: &std::path::Path, h: u64, n: usize) -> Option<PathBuf> {
+    for cand in [
+        format!("{:x}-{}.png", h, n),
+        format!("{:x}-{:02}.png", h, n),
+        format!("{:x}-{:03}.png", h, n),
+    ] {
+        let p = dir.join(cand);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// PDF text per page via pdftotext (form-feed separated).
+fn pdf_text_pages(path: &PathBuf) -> Vec<String> {
+    let out = std::process::Command::new("pdftotext").arg("-layout").arg(path).arg("-").output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            let mut pages: Vec<String> = text.split('\u{c}').map(|p| p.to_string()).collect();
+            if pages.last().map(|p| p.trim().is_empty()).unwrap_or(false) {
+                pages.pop();
+            }
+            pages
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Pages (1-based) whose text contains the query.
+fn pdf_search(path: &PathBuf, query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    pdf_text_pages(path)
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.to_lowercase().contains(&q))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// Save an annotated copy: page/image surface + ops -> PNG next
+/// to the source ("<stem>-annotated.png").
+fn save_annotated(surface: &cairo::ImageSurface, ops: &[DrawOp], source: &PathBuf, font: &str) -> Option<PathBuf> {
+    let (iw, ih) = (surface.width(), surface.height());
+    let out = cairo::ImageSurface::create(cairo::Format::ARgb32, iw, ih).ok()?;
+    {
+        let ctx = cairo::Context::new(&out).ok()?;
+        markhor_render::set(&ctx, markhor_theme::Rgba::rgb("#ffffff"));
+        ctx.rectangle(0.0, 0.0, iw as f64, ih as f64);
+        let _ = ctx.fill();
+        let _ = ctx.set_source_surface(surface, 0.0, 0.0);
+        let _ = ctx.paint();
+        paint_ops(&ctx, ops, font);
+    }
+    out.flush();
+    let stem = source.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "document".into());
+    let dir = source.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| markhor_core::home_dir());
+    let path = dir.join(format!("{}-annotated.png", stem));
+    let mut f = std::fs::File::create(&path).ok()?;
+    out.write_to_png(&mut f).ok()?;
+    println!("PREVIEW_ANNOTATED_SAVED path={}", path.to_string_lossy());
+    Some(path)
+}
+
+#[derive(Clone)]
+enum DrawOp {
+    Pen(Vec<(f64, f64)>),
+    Highlight(f64, f64, f64, f64),
+}
+
+fn paint_ops(ctx: &cairo::Context, ops: &[DrawOp], _font: &str) {
+    for op in ops {
+        match op {
+            DrawOp::Pen(pts) => {
+                markhor_render::set(ctx, markhor_theme::Rgba::rgb("#ff3b30"));
+                ctx.set_line_width(3.0);
+                if let Some((fx, fy)) = pts.first() {
+                    ctx.move_to(*fx, *fy);
+                    for (x, y) in pts.iter().skip(1) {
+                        ctx.line_to(*x, *y);
+                    }
+                    let _ = ctx.stroke();
+                }
+            }
+            DrawOp::Highlight(x, y, w, h) => {
+                markhor_render::set(ctx, markhor_theme::Rgba::rgb("#ffd60a").with_alpha(0.45));
+                ctx.rectangle(*x, *y, *w, *h);
+                let _ = ctx.fill();
+            }
+        }
+    }
+}
+
+/// Export as PDF into ~/Documents (image via ImageMagick; a PDF
+/// source is copied). Returns the output path.
+fn export_pdf(source: &PathBuf) -> Option<PathBuf> {
+    let docs = markhor_core::home_dir().join("Documents");
+    let _ = std::fs::create_dir_all(&docs);
+    let stem = source.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "document".into());
+    let out = docs.join(format!("{}.pdf", stem));
+    let ok = if is_pdf(source) {
+        std::fs::copy(source, &out).is_ok()
+    } else {
+        std::process::Command::new("convert").arg(source).arg(&out).status().map(|s| s.success()).unwrap_or(false)
+    };
+    if ok && out.exists() {
+        println!("PREVIEW_EXPORTED_PDF path={}", out.to_string_lossy());
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// v0.0.19: shared control states, read against the PREVIOUS
+/// frame's complete hit list (the current one is still being
+/// built while drawing).
+#[allow(clippy::too_many_arguments)]
+fn btn_dis(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, disabled: bool, m: &Metrics, t: &Theme) {
+    let mut st = tr.state(prev, action);
+    st.disabled = disabled;
+    markhor_appkit::button_state(ctx, hits, x, y, w, label, active, action, st, m, t);
+}
+#[allow(clippy::too_many_arguments)]
+fn btn(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, m: &Metrics, t: &Theme) {
+    btn_dis(tr, prev, hits, ctx, x, y, w, label, active, action, false, m, t);
+}
+#[allow(clippy::too_many_arguments)]
+fn field(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, text: &str, cursor: usize, focused: bool, placeholder: &str, action: &str, m: &Metrics, t: &Theme) {
+    let mut st = tr.state(prev, action);
+    let focused = focused || st.focused;
+    st.focused = focused;
+    markhor_appkit::text_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, st, m, t);
+}
+
+/// v0.0.125 search-hits line bound. Audit: the
+/// toolbar row-2 "Found on page(s) ..." line (the
+/// full hit list, unbounded length) painted via
+/// unbounded draw_text at (330, 54), while the
+/// Annotate tool row is right-aligned ending at
+/// w - 10, so a long hit list ran under the tool
+/// buttons and past the window edge. Now the line
+/// ellipsises into the width left before the tool
+/// row after the spacing_sm gap, ink at the same
+/// origin, so a line that fits paints exactly as
+/// before; the status line already carries the
+/// full list boxed at the window foot.
+fn search_hits_max_w(hits_x: i32, tools_x: i32, gap: i32) -> f64 {
+    (tools_x - gap - hits_x).max(0) as f64
+}
+
+/// v0.0.193 bounded Preview geometry. Audit:
+/// the Cannot display / Cannot render empty
+/// state used the fixed 600 px box centred on
+/// the canvas, so at narrow 700 with the
+/// sidebar shown (canvas 150..700) the box ran
+/// 125..725 and the canvas clip cut the hint
+/// at both edges (at the default 860 the old
+/// centre already was the canvas centre, cx
+/// 505, box 205..805 inside 150..860).
+/// Neighbour audit at font_size 17 / narrow:
+/// the sidebar token was unclamped in the
+/// paint path (a token wider than the window
+/// made the canvas width negative; draw()
+/// already clamped it), thumbnail/label/hit
+/// widths (side_w-16, side_w-36) could go
+/// negative under a small token, the sidebar
+/// scrollbar track sat at side_w-10 (6 px
+/// thumb past a tiny sidebar), the canvas fit
+/// width (canvas_w-32) and status width
+/// (w-32) could go negative, toolbar row 1's
+/// right cluster (fixed x from w-420) painted
+/// over the name/page field at narrow widths,
+/// and row 2's measured tool row painted over
+/// the search field/button. Now the empty box
+/// is capped at preview_empty_max_width and
+/// centred on the canvas pane (150..860 at
+/// 860, cx 505, 600 box exact; 150..700 at
+/// narrow 700, cx 425, 550 box; sidebar hidden
+/// at 700, cx 350, 600 exact), both toolbar
+/// rows shrink inside the window clear of
+/// their left block (exact at 860), and
+/// neighbour widths clamp at 0. Pure;
+/// PREVIEW_EMPTY logs it (shown=1 only in the
+/// empty state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EmptyGeom { side_w: i32, canvas_x: i32, canvas_w: i32, cx: i32, w: i32 }
+
+fn preview_empty_geom(w: i32, sidebar: bool, m: &Metrics) -> EmptyGeom {
+    let side_w = if sidebar {
+        m.preview_sidebar_width.clamp(0, w.max(0))
+    } else {
+        0
+    };
+    let canvas_w = (w - side_w).max(0);
+    EmptyGeom {
+        side_w,
+        canvas_x: side_w,
+        canvas_w,
+        cx: side_w + canvas_w / 2,
+        w: m.preview_empty_max_width.max(0).min(canvas_w),
+    }
+}
+
+/// Pane width past a fixed inset, clamped at 0.
+fn pane_w(pw: i32, inset: i32) -> i32 {
+    (pw - inset).max(0)
+}
+
+/// Toolbar row 1 (pure): name / page field /
+/// "of N" on the left, the Fit..next cluster
+/// right-aligned ending at w-10. The cluster
+/// keeps its natural widths and irregular
+/// gaps while they fit clear of the left
+/// block (exact at the default 860: cluster
+/// x 440..850); below that the widths shrink
+/// (bounded_button_row_gap, gaps preserved)
+/// so the cluster starts clear of the left
+/// block instead of painting over it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row1Geom {
+    name_w: i32,
+    field_x: i32,
+    field_w: i32,
+    of_x: i32,
+    of_max: i32,
+    xs: Vec<i32>,
+    ws: Vec<i32>,
+}
+
+const ROW1_NATURAL: [i32; 7] = [52, 62, 40, 40, 84, 44, 44];
+const ROW1_GAPS: [i32; 6] = [6, 6, 6, 12, 8, 6];
+
+fn row1_geom(w: i32, m: &Metrics) -> Row1Geom {
+    let w = w.max(0);
+    let name_w = 240.min(pane_w(w, 16));
+    let field_x = (16 + name_w + 8).min(w);
+    let field_w = 64.min(pane_w(w, field_x));
+    let of_x = (field_x + field_w + 6).min(w);
+    // Left block reserve: "of N" ink at font_size
+    // 17 plus a spacing_sm gap before the cluster.
+    let left_end = (of_x + 44 + m.spacing_sm).min(w);
+    let gaps: i32 = ROW1_GAPS.iter().sum();
+    let avail = pane_w(w, 10 + left_end);
+    let ws = markhor_appkit::bounded_button_row_gap(
+        &ROW1_NATURAL, (avail - gaps).max(0), 0, m);
+    let total: i32 = ws.iter().sum::<i32>() + gaps;
+    let start = (w - 10 - total).max(left_end).min(w);
+    let mut xs = Vec::with_capacity(7);
+    let mut x = start;
+    for i in 0..7 {
+        xs.push(x.min(w));
+        x += ws[i] + ROW1_GAPS.get(i).copied().unwrap_or(0);
+    }
+    Row1Geom {
+        name_w,
+        field_x,
+        field_w,
+        of_x,
+        of_max: (start - m.spacing_sm - of_x).max(0),
+        xs,
+        ws,
+    }
+}
+
+/// Toolbar row 2 (pure): search field + Search
+/// button on the left, the measured tool row
+/// (Annotate/Highlight/Crop/rotate/rotate/Save
+/// Annotated) right-aligned ending at w-10
+/// with spacing_sm gaps. Exact while the
+/// measured widths fit clear of the Search
+/// button (the default 860); below that the
+/// widths shrink inside the remaining room
+/// instead of painting over the search block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row2Geom {
+    field_w: i32,
+    search_x: i32,
+    search_w: i32,
+    xs: Vec<i32>,
+    ws: Vec<i32>,
+}
+
+fn row2_geom(w: i32, natural: &[i32; 6], m: &Metrics) -> Row2Geom {
+    let w = w.max(0);
+    let field_w = 220.min(pane_w(w, 16));
+    let search_x = (16 + field_w + 8).min(w);
+    let search_w = 76.min(pane_w(w, search_x + 10));
+    let left_end = (search_x + search_w + m.spacing_sm).min(w);
+    let gaps = m.spacing_sm.max(0) * 5;
+    let avail = pane_w(w, 10 + left_end);
+    let ws = markhor_appkit::bounded_button_row_gap(
+        natural, (avail - gaps).max(0), 0, m);
+    let total: i32 = ws.iter().sum::<i32>() + gaps;
+    let start = (w - 10 - total).max(left_end).min(w);
+    let mut xs = Vec::with_capacity(6);
+    let mut x = start;
+    for i in 0..6 {
+        xs.push(x.min(w));
+        x += ws[i] + m.spacing_sm.max(0);
+    }
+    Row2Geom { field_w, search_x, search_w, xs, ws }
+}
+
+/// v0.0.168 thumbnail sidebar scroll. Audit: the
+/// sidebar loop broke at `sy > h - 120` with a 112 px
+/// step from y=98, so at client h~572 exactly four
+/// thumbnails painted and pages beyond the fourth
+/// were unreachable via thumbnails (no scroll, no
+/// wheel handling at all). Now the thumbnail strip
+/// scrolls in px, clipped to the sidebar viewport
+/// (the v0.0.166/v0.0.167 sidebar_geom pattern):
+/// shared appkit scrollbar math, gutter thumb per
+/// scrollbar_visibility, thumb drag (grab offset
+/// preserved), track click per scrollbar_click,
+/// wheel over the sidebar scrolls the strip only
+/// (3 thumbnail steps per notch via scroll_factor,
+/// natural default; the canvas is untouched),
+/// Up/Down/Home/End scroll it too (Left/Right and
+/// PageUp/PageDown keep their page-step meaning),
+/// changing page reveals its thumbnail, hits
+/// register only the visible part of a card,
+/// clamped at both ends, the retained-scene
+/// fingerprint carries the offset + bar visibility.
+/// Default geometry is unchanged when the strip fits
+/// (no thumb): first card at area_y+6, 104 px tall,
+/// 112 px step, as before.
+const THUMB_TOP_PAD: i32 = 6;
+const THUMB_CARD_H: i32 = 104;
+const THUMB_STEP: i32 = 112;
+
+#[derive(Clone, Copy)]
+struct ThumbGeom {
+    top: i32,
+    view_h: i32,
+    content_h: i32,
+    max_off: i32,
+    track_x: i32,
+    thumb_y: i32,
+    thumb_h: i32,
+    page: i32,
+}
+
+fn thumb_geom(side_w: i32, area_y: i32, area_h: i32, n: usize, off: i32) -> ThumbGeom {
+    let view_h = area_h.max(0);
+    let content_h = if n == 0 {
+        0
+    } else {
+        THUMB_TOP_PAD + (n as i32 - 1) * THUMB_STEP + THUMB_CARD_H + THUMB_TOP_PAD
+    };
+    let max_off = (content_h - view_h).max(0);
+    let (thumb_y, thumb_h) = if max_off > 0 && view_h > 0 {
+        markhor_appkit::scrollbar_thumb(area_y, view_h, view_h, max_off, off.clamp(0, max_off))
+    } else {
+        (area_y, 0)
+    };
+    ThumbGeom {
+        top: area_y,
+        view_h,
+        content_h,
+        max_off,
+        // Thumb painted 6 px wide at the sidebar's
+        // right edge, like the other gutter thumbs.
+        track_x: (side_w - 10).clamp(0, pane_w(side_w, 6)),
+        thumb_y,
+        thumb_h,
+        page: view_h,
+    }
+}
+
+/// Offset that reveals thumbnail `idx` (page change
+/// can land past the fold): scrolls the minimum
+/// amount, clamped.
+fn thumb_reveal(idx: usize, n: usize, area_h: i32, off: i32) -> i32 {
+    let g = thumb_geom(0, 0, area_h, n, off);
+    let card_top = THUMB_TOP_PAD + idx as i32 * THUMB_STEP;
+    let card_bottom = card_top + THUMB_CARD_H;
+    let mut next = off.clamp(0, g.max_off);
+    if card_top - THUMB_TOP_PAD < next {
+        next = card_top - THUMB_TOP_PAD;
+    } else if card_bottom + THUMB_TOP_PAD > next + g.view_h {
+        next = card_bottom + THUMB_TOP_PAD - g.view_h;
+    }
+    next.clamp(0, g.max_off)
+}
+
+struct Preview {
+    conn: markhor_appkit::Conn,
+    win: Window,
+    w: i32,
+    h: i32,
+    theme: LiveTheme,
+    icons: markhor_render::IconCache,
+    hits: Hits,
+    prev_hits: Hits,
+    tracker: HoverTracker,
+    control_press: bool,
+    last_caret_draw: std::time::Instant,
+    files: Vec<PathBuf>, // images: siblings; pdf: page PNGs
+    is_pdf_doc: bool,
+    source: PathBuf,
+    idx: usize,
+    zoom: f64, // 0 = fit, 1 = actual, else explicit factor over fit
+    pan: (f64, f64),
+    dragging: Option<(i32, i32, f64, f64)>,
+    surface_cache: std::collections::HashMap<PathBuf, Option<cairo::ImageSurface>>,
+    sidebar: bool,
+    tool: u8,      // 0 pan, 1 pen, 2 highlight, 3 crop
+    ops: std::collections::HashMap<usize, Vec<DrawOp>>,
+    current_op: Option<DrawOp>,
+    crop_rect: Option<(f64, f64, f64, f64)>, // image coords
+    transform: (f64, f64, f64),              // ox, oy, scale of last draw
+    f_page: String,
+    f_page_c: usize,
+    f_search: String,
+    f_search_c: usize,
+    focus: u8, // 0 none, 1 page, 2 search
+    edit_anchor: Option<usize>,
+    search_hits: Vec<usize>,
+    search_hits_log: Vec<String>,
+    status: String,
+    // Item I1: context menu + clipboard (canvas).
+    menu: markhor_appkit::ContextMenu,
+    clip: markhor_appkit::Clipboard,
+    scene: markhor_render::scene::Scene,
+    hits_painted: bool,
+    // v0.0.168 thumbnail sidebar scroll state.
+    side_scroll: i32,
+    side_sb_drag: Option<(i32, i32, i32, i32, i32)>,
+    last_side_scroll: std::time::Instant,
+    side_log: String,
+    // v0.0.193 empty-state geometry log dedupe.
+    empty_log: String,
+    // v0.0.233: own CUPS print sheet overlay (was
+    // blind lp to the default queue).
+    print_sheet: Option<markhor_appkit::PrintSheet>,
+}
+
+impl Preview {
+    fn current_surface(&mut self) -> Option<cairo::ImageSurface> {
+        let p = self.files.get(self.idx)?.clone();
+        if let Some(v) = self.surface_cache.get(&p) {
+            return v.clone();
+        }
+        let v = if self.is_pdf_doc {
+            std::fs::File::open(&p).ok().and_then(|mut f| cairo::ImageSurface::create_from_png(&mut f).ok())
+        } else {
+            markhor_appkit::load_image_cached(&p, 2400)
+        };
+        self.surface_cache.insert(p, v.clone());
+        v
+    }
+
+    /// v0.0.47: retained-scene draw. Nodes: backdrop /
+    /// toolbar (both rows) / sidebar (thumbnails) /
+    /// canvas (image/page, annotations, crop) / status.
+    /// Page/search typing repaints the toolbar only;
+    /// zoom the toolbar + canvas; page change toolbar +
+    /// sidebar + canvas; hover/pressed the node holding
+    /// the control; an unchanged frame paints/presents 0.
+    /// Rendering, annotation, rotate-save and search are
+    /// untouched.
+    fn draw(&mut self) {
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let (w, h) = (self.w, self.h);
+        // Control states are read against the previous
+        // frame's complete hit list (as before); clone it
+        // so an unchanged frame keeps its hits for clicks.
+        self.prev_hits = self.hits.clone();
+        // Warm the surface cache so the canvas hash below
+        // is settled within the frame.
+        let _ = self.current_surface();
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let gen = self.theme.generation;
+        let area_y = 88;
+        let area_h = (h - area_y - 34).max(0);
+        let side_w = if self.sidebar { m.preview_sidebar_width.min(w) } else { 0 };
+        let caret = markhor_appkit::caret_visible(&m, markhor_appkit::monotonic_ms());
+        let base = |id: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
+            let mut v = VersionBuilder::new();
+            v.u64(gen).str(&t.mode).u64(id);
+            extra(&mut v);
+            NodeSpec::new(id, b, v.finish())
+        };
+        let mut specs: Vec<NodeSpec> = Vec::new();
+        specs.push(base(1, Bounds::new(0, 0, w, h), &|_| {}));
+        {
+            let b = Bounds::new(0, 0, w, area_y.min(h));
+            let ctl = self.ctl_fp(b);
+            let name = self.source.file_name()
+                .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let hits: Vec<String> = self.search_hits.iter().map(|p| p.to_string()).collect();
+            let tool = (name, self.files.len(), self.idx,
+                self.f_page.clone(), self.f_page_c, self.focus == 1,
+                self.zoom, self.sidebar, self.tool,
+                self.f_search.clone(), self.f_search_c, self.focus == 2,
+                hits.join(","), self.ops.get(&self.idx).map(|o| o.is_empty()).unwrap_or(true));
+            specs.push(base(2, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).str(&tool.0).u64(tool.1 as u64).u64(tool.2 as u64)
+                    .str(&tool.3).u64(tool.4 as u64).bool(tool.5)
+                    .bool(caret && tool.5).f64(tool.6).bool(tool.7)
+                    .u64(tool.8 as u64).str(&tool.9).u64(tool.10 as u64)
+                    .bool(tool.11).bool(caret && tool.11).str(&tool.12)
+                    .bool(tool.13);
+            }));
+        }
+        {
+            let b = Bounds::new(0, area_y, side_w, area_h);
+            let ctl = self.ctl_fp(b);
+            let files: Vec<String> = self.files.iter()
+                .map(|f| f.to_string_lossy().to_string()).collect();
+            let side = (self.sidebar, self.idx, files.join(";"), self.is_pdf_doc,
+                self.side_scroll, self.sidebar_scrollbar_shown(&m));
+            specs.push(base(3, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).bool(side.0).u64(side.1 as u64).str(&side.2).bool(side.3)
+                    .i32(side.4).bool(side.5);
+            }));
+        }
+        {
+            let b = Bounds::new(side_w, area_y, (w - side_w).max(0), area_h);
+            let ctl = self.ctl_fp(b);
+            let op_sig = |op: &DrawOp| match op {
+                DrawOp::Pen(pts) => format!("pen{}:{:?}", pts.len(), pts.last()),
+                DrawOp::Highlight(x, y, ow, oh) => format!("hl{x:.0},{y:.0},{ow:.0},{oh:.0}"),
+            };
+            let ops: Vec<String> = self.ops.get(&self.idx)
+                .map(|os| os.iter().map(op_sig).collect()).unwrap_or_default();
+            let canvas = (self.idx,
+                self.files.get(self.idx).map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+                self.zoom, self.pan.0, self.pan.1, self.sidebar,
+                self.is_pdf_doc, ops.join(";"),
+                self.current_op.as_ref().map(op_sig).unwrap_or_default(),
+                format!("{:?}", self.crop_rect),
+                self.print_sheet.as_ref().map(|p| format!(
+                    "{}|{}|{}|{:?}|{}", p.selected, p.copies,
+                    p.pages, p.chosen, p.status))
+                    .unwrap_or_default());
+            specs.push(base(4, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).u64(canvas.0 as u64).str(&canvas.1).f64(canvas.2)
+                    .f64(canvas.3).f64(canvas.4).bool(canvas.5).bool(canvas.6)
+                    .str(&canvas.7).str(&canvas.8).str(&canvas.9)
+                    .str(&canvas.10);
+            }));
+        }
+        {
+            let b = Bounds::new(0, (h - 34).max(0), w, 34.min(h));
+            let ctl = self.ctl_fp(b);
+            let status = self.status.clone();
+            specs.push(base(5, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).str(&status);
+            }));
+        }
+        self.hits_painted = false;
+        let bounds: std::collections::HashMap<u64, Bounds> =
+            specs.iter().map(|s| (s.id, s.bounds)).collect();
+        let mut scene = std::mem::take(&mut self.scene);
+        // Present via changed-block diff (v0.0.38 pattern):
+        // adjacent node damage would otherwise merge into
+        // one bounding present.
+        scene.frame_present_changed_begin();
+        let mut stats = scene.frame_to_surface(w, h, &specs, &mut |id, ctx, _nw, _nh| {
+            self.paint_node(id, ctx, bounds[&id], &m, &t);
+        });
+        scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
+        self.scene = scene;
+    }
+
+    /// Paint one scene node: run the original full-body
+    /// painter clipped to the node's bounds (the v0.0.40
+    /// Settings band pattern). The first node painted in a
+    /// frame captures the hit list the body rebuilds; later
+    /// nodes discard theirs. An unchanged frame paints no
+    /// node and keeps the previous hits. Named delta: text
+    /// grayscale AA on transparent retained rasters.
+    fn paint_node(&mut self, id: u64, ctx: &cairo::Context, b: markhor_render::scene::Bounds, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        if id == 1 {
+            markhor_render::set(ctx, t.colors.c(&t.colors.background));
+            ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
+            let _ = ctx.fill();
+            return;
+        }
+        let mut fo = cairo::FontOptions::new().unwrap();
+        fo.set_antialias(cairo::Antialias::Gray);
+        ctx.set_font_options(&fo);
+        ctx.save().unwrap();
+        ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
+        ctx.clip();
+        ctx.translate(-b.x as f64, -b.y as f64);
+        let saved = std::mem::take(&mut self.hits);
+        self.draw_body(ctx.clone(), m.clone(), t.clone());
+        if self.hits_painted {
+            self.hits = saved;
+        } else {
+            self.hits_painted = true;
+        }
+        ctx.restore().unwrap();
+    }
+
+    /// v0.0.47 scene: fingerprint of the rendered control
+    /// states for hit regions from the previous frame
+    /// intersecting `b`. Unlike the plain-button apps,
+    /// Preview renders hover/pressed (button_state /
+    /// text_field_state, thumbnail tint), so those are
+    /// hashed alongside the keyboard-focus ring, as
+    /// Photos hashes its viewer-toolbar hover.
+    fn ctl_fp(&self, b: markhor_render::scene::Bounds) -> u64 {
+        use markhor_render::scene::VersionBuilder;
+        let mut v = VersionBuilder::new();
+        for (x, y, w, h, action) in &self.prev_hits.list {
+            if *x < b.x + b.w && b.x < x + w && *y < b.y + b.h && b.y < y + h {
+                let st = self.tracker.state(&self.prev_hits, action);
+                if st.hovered || st.pressed || st.focused {
+                    v.str(action).bool(st.hovered).bool(st.pressed).bool(st.focused);
+                }
+            }
+        }
+        v.finish()
+    }
+
+    fn draw_body(&mut self, ctx: cairo::Context, m: markhor_theme::Metrics, t: markhor_theme::Theme) {
+        let (w, h) = (self.w, self.h);
+        self.hits.clear();
+        {
+            markhor_render::set(&ctx, t.colors.c(&t.colors.background));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            // Toolbar row 1: name, page field, zoom, nav.
+            // v0.0.49: toolbar title follows the current
+            // page/file (it stayed on the opened file while
+            // paging through siblings); a PDF keeps its
+            // document name (pages are renders of it).
+            let name = if self.is_pdf_doc {
+                self.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            } else {
+                self.files.get(self.idx).and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            };
+            // v0.0.193: both toolbar rows bounded
+            // inside the window (row1_geom/row2_geom;
+            // exact at the default 860).
+            let r1 = row1_geom(w, &m);
+            markhor_render::draw_text_box(&ctx, 16.0, 16.0, r1.name_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
+            field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.field_x, 10, r1.field_w, &self.f_page, self.f_page_c, self.focus == 1, &format!("{}", self.idx + 1), "field:page", &m, &t);
+            markhor_render::draw_text_box(&ctx, r1.of_x as f64, 18.0, r1.of_max as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("of {}", self.files.len()), false);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[0], 10, r1.ws[0], "Fit", self.zoom == 0.0, "zoom:fit", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[1], 10, r1.ws[1], "100%", self.zoom == 1.0, "zoom:100", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[2], 10, r1.ws[2], "−", false, "zoom:-", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[3], 10, r1.ws[3], "+", false, "zoom:+", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[4], 10, r1.ws[4], "Sidebar", self.sidebar, "sidebar", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[5], 10, r1.ws[5], "‹", false, "prev", self.idx == 0, &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[6], 10, r1.ws[6], "›", false, "next", self.idx + 1 >= self.files.len(), &m, &t);
+            // Toolbar row 2: search + tools.
+            // v0.0.49: tool row laid out right-aligned from
+            // measured label widths ("Annotate" and "Save
+            // Annotated" ellipsised at the guessed widths).
+            // v0.0.125: laid out before the search-hits
+            // line so that line can be bounded clear of it.
+            let ann_w = markhor_appkit::button_width(&ctx, "Annotate", &m);
+            let hi_w = markhor_appkit::button_width(&ctx, "Highlight", &m);
+            let crop_w = markhor_appkit::button_width(&ctx, "Crop", &m);
+            let save_w = markhor_appkit::button_width(&ctx, "Save Annotated", &m);
+            let gap = m.spacing_sm;
+            let r2 = row2_geom(w, &[ann_w, hi_w, crop_w, 36, 36, save_w], &m);
+            let tx = r2.xs[0];
+            field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, 16, 46, r2.field_w, &self.f_search, self.f_search_c, self.focus == 2, "Search in document", "field:search", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.search_x, 47, r2.search_w, "Search", false, "search", self.f_search.trim().is_empty(), &m, &t);
+            if !self.search_hits.is_empty() {
+                let hits_line = format!("Found on page(s) {}", self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
+                let (line_w, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &hits_line);
+                let hits_max = search_hits_max_w(330, tx, gap);
+                let hits_log = format!("line_w={} max_w={} x=330 w={} chars={} tools_x={}",
+                    line_w.round() as i32, hits_max.round() as i32, w,
+                    hits_line.chars().count(), tx);
+                if !self.search_hits_log.contains(&hits_log) {
+                    println!("PREVIEW_SEARCH_HITS {}", hits_log);
+                    self.search_hits_log.push(hits_log);
+                }
+                markhor_render::draw_text_box(&ctx, 330.0, 54.0, hits_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &hits_line, false);
+            }
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[0], 47, r2.ws[0], "Annotate", self.tool == 1, "tool:pen", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[1], 47, r2.ws[1], "Highlight", self.tool == 2, "tool:highlight", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[2], 47, r2.ws[2], "Crop", self.tool == 3, "tool:crop", &m, &t);
+            // Rotate Left / Right: narrow glyph buttons in the
+            // old Rotate slot (no tooltips; the menus and the
+            // status line carry the meaning).
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[3], 47, r2.ws[3], "⟲", false, "rotate-ccw", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[4], 47, r2.ws[4], "⟳", false, "rotate", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[5], 47, r2.ws[5], "Save Annotated", false, "save-annotated", self.ops.get(&self.idx).map(|o| o.is_empty()).unwrap_or(true), &m, &t);
+            let area_y = 88;
+            let area_h = (h - area_y - 34).max(0);
+            let eg = preview_empty_geom(w, self.sidebar, &m);
+            let side_w = eg.side_w;
+            {
+                let shown = self.current_surface().is_none();
+                let log = format!(
+                    "shown={} side_w={} canvas_x={} canvas_w={} cx={} w={} win_w={} row1_x={} row1_right={} tools_x={} tools_right={} sb_x={} sb_w={}",
+                    shown as u8, eg.side_w, eg.canvas_x, eg.canvas_w,
+                    eg.cx, eg.w, w, r1.xs[0], r1.xs[6] + r1.ws[6],
+                    r2.xs[0], r2.xs[5] + r2.ws[5], r1.xs[4], r1.ws[4]);
+                if log != self.empty_log {
+                    println!("PREVIEW_EMPTY {}", log);
+                    self.empty_log = log;
+                }
+            }
+            // Sidebar: page thumbnails / sibling list.
+            // v0.0.168: the strip scrolls in px, clipped
+            // to the viewport (thumb_geom); cards outside
+            // are skipped, partial cards at the edges
+            // clip, and hits register only the visible
+            // part so Tab/clicks never land on a card
+            // that is not painted. At offset 0 with the
+            // strip fitting, every card paints exactly
+            // where it did before (no thumb).
+            if self.sidebar {
+                markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(0.7));
+                ctx.rectangle(0.0, area_y as f64, side_w as f64, area_h as f64);
+                let _ = ctx.fill();
+                let files = self.files.clone();
+                let tg = thumb_geom(side_w, area_y, area_h, files.len(), self.side_scroll);
+                let side_off = self.side_scroll.clamp(0, tg.max_off);
+                let log = format!(
+                    "pages={} top={} view_h={} content_h={} max_off={} offset={} thumb_y={} thumb_h={} track_x={} idx={}",
+                    files.len(), tg.top, tg.view_h, tg.content_h, tg.max_off,
+                    side_off, tg.thumb_y, tg.thumb_h, tg.track_x, self.idx);
+                if log != self.side_log {
+                    println!("PREVIEW_SIDEBAR {}", log);
+                    self.side_log = log;
+                }
+                ctx.save().unwrap();
+                ctx.rectangle(0.0, area_y as f64, side_w as f64, area_h as f64);
+                ctx.clip();
+                for (i, f) in files.iter().enumerate() {
+                    let sy = area_y + THUMB_TOP_PAD + 4 - side_off + i as i32 * THUMB_STEP;
+                    if sy + THUMB_CARD_H - 4 <= area_y || sy - 4 >= area_y + area_h {
+                        continue;
+                    }
+                    let thumb_st = self.tracker.state(&self.prev_hits, &format!("goto:{}", i));
+                    if i == self.idx {
+                        markhor_render::fill_rounded(&ctx, 8.0, sy as f64 - 4.0, pane_w(side_w, 16) as f64, 104.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.45));
+                    } else if thumb_st.hovered || thumb_st.pressed {
+                        markhor_render::fill_rounded(&ctx, 8.0, sy as f64 - 4.0, pane_w(side_w, 16) as f64, 104.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if thumb_st.pressed { 0.35 } else { 0.2 }));
+                    }
+                    // Thumbnail from the surface cache (small).
+                    let thumb = if self.is_pdf_doc {
+                        std::fs::File::open(f).ok().and_then(|mut fh| cairo::ImageSurface::create_from_png(&mut fh).ok())
+                    } else {
+                        markhor_appkit::load_image_cached(f, 256)
+                    };
+                    if let Some(img) = thumb {
+                        let iw = img.width() as f64;
+                        let ih = img.height() as f64;
+                        let scale = (pane_w(side_w, 36) as f64 / iw).min(76.0 / ih).max(0.0);
+                        ctx.save().unwrap();
+                        ctx.translate((side_w as f64 - iw * scale) / 2.0, sy as f64 + (76.0 - ih * scale) / 2.0);
+                        ctx.scale(scale, scale);
+                        let _ = ctx.set_source_surface(&img, 0.0, 0.0);
+                        let _ = ctx.paint();
+                        ctx.restore().unwrap();
+                    }
+                    let label = if self.is_pdf_doc {
+                        format!("Page {}", i + 1)
+                    } else {
+                        f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                    };
+                    markhor_render::draw_text_box(&ctx, 8.0, (sy + 80) as f64, pane_w(side_w, 16) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &label, true);
+                    // Visible-part hit only.
+                    let hy = (sy - 4).max(area_y);
+                    let vh = (sy - 4 + THUMB_CARD_H).min(area_y + area_h) - hy;
+                    if vh >= m.spacing_sm {
+                        self.hits.push_kind(8, hy, pane_w(side_w, 16), vh, &format!("goto:{}", i), HitKind::Plain);
+                    }
+                }
+                ctx.restore().unwrap();
+                // v0.0.168 sidebar scrollbar thumb (shared
+                // geometry with the press hit-test).
+                if tg.max_off > 0 && self.sidebar_scrollbar_shown(&m) {
+                    markhor_render::fill_rounded(
+                        &ctx,
+                        tg.track_x as f64,
+                        tg.thumb_y as f64,
+                        6.0,
+                        tg.thumb_h as f64,
+                        m.radius_xs,
+                        t.colors.c(&t.colors.text_secondary).with_alpha(0.7),
+                    );
+                }
+            }
+            // Canvas. Clip to the canvas area: a zoomed
+            // image larger than the canvas used to paint
+            // over the toolbar and sidebar (pre-existing;
+            // found by the v0.0.47 proof screenshots).
+            let canvas_x = eg.canvas_x;
+            let canvas_w = eg.canvas_w;
+            ctx.save().unwrap();
+            ctx.rectangle(canvas_x as f64, area_y as f64, canvas_w as f64, area_h as f64);
+            ctx.clip();
+            match self.current_surface() {
+                Some(img) => {
+                    let iw = img.width() as f64;
+                    let ih = img.height() as f64;
+                    let (dw, dh) = (iw, ih);
+                    let fit = (pane_w(canvas_w, 32) as f64 / dw).min(area_h as f64 / dh).min(1.0).max(0.0);
+                    let scale = if self.zoom == 0.0 { fit } else if self.zoom == 1.0 { 1.0 } else { fit * self.zoom };
+                    let ox = canvas_x as f64 + (canvas_w as f64 - dw * scale) / 2.0 + self.pan.0;
+                    let oy = area_y as f64 + (area_h as f64 - dh * scale) / 2.0 + self.pan.1;
+                    self.transform = (ox, oy, scale);
+                    ctx.save().unwrap();
+                    ctx.rectangle(ox, oy, dw * scale, dh * scale);
+                    ctx.clip();
+                    markhor_render::set(&ctx, markhor_theme::Rgba::rgb("#ffffff"));
+                    ctx.rectangle(ox, oy, dw * scale, dh * scale);
+                    let _ = ctx.fill();
+                    ctx.restore().unwrap();
+                    ctx.save().unwrap();
+                    ctx.translate(ox, oy);
+                    ctx.scale(scale, scale);
+                    let _ = ctx.set_source_surface(&img, 0.0, 0.0);
+                    let _ = ctx.paint();
+                    // Annotation ops in displayed-page coordinates:
+                    // pdftoppm applies the page /Rotate, and PDF
+                    // rotation itself is saved to the file
+                    // (v0.0.34), so what is annotated is what is
+                    // saved — no separate view rotation exists.
+                    if let Some(ops) = self.ops.get(&self.idx) {
+                        paint_ops(&ctx, ops, &m.font_family);
+                    }
+                    if let Some(op) = &self.current_op {
+                        paint_ops(&ctx, std::slice::from_ref(op), &m.font_family);
+                    }
+                    if let Some((cx, cy, cw, ch)) = self.crop_rect {
+                        markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
+                        ctx.set_line_width(2.0 / scale.max(0.1));
+                        ctx.rectangle(cx, cy, cw, ch);
+                        let _ = ctx.stroke();
+                    }
+                    ctx.restore().unwrap();
+                }
+                None => {
+                    let (title, hint) = if self.is_pdf_doc {
+                        ("Cannot render this PDF", "pdftoppm (poppler-utils) is not available on this system.")
+                    } else {
+                        ("Cannot display this image", "The format could not be decoded on this system.")
+                    };
+                    empty_state_w(&ctx, &mut self.icons, "eog", title, hint, eg.cx as f64, h as f64 / 2.0, eg.w as f64, &m, &t);
+                }
+            }
+            ctx.restore().unwrap();
+            if !self.status.is_empty() {
+                markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+            }
+            if let Some(sheet) = &mut self.print_sheet {
+                let side_w = if self.sidebar {
+                    m.preview_sidebar_width.min(w)
+                } else { 0 };
+                sheet.paint_in(&ctx,
+                    (side_w, 88, (w - side_w).max(0),
+                     (h - 88 - 34).max(0)), &m, &t);
+            }
+        }
+    }
+
+    fn sidebar_scrollbar_shown(&self, m: &Metrics) -> bool {
+        match m.scrollbar_visibility.as_str() {
+            "when-scrolling" => {
+                self.side_sb_drag.is_some()
+                    || self.last_side_scroll.elapsed().as_millis() < 1200
+            }
+            _ => true,
+        }
+    }
+
+    fn sidebar_geom_now(&self) -> ThumbGeom {
+        let m = &self.theme.metrics;
+        let side_w = if self.sidebar { m.preview_sidebar_width.min(self.w) } else { 0 };
+        thumb_geom(side_w, 88, (self.h - 88 - 34).max(0), self.files.len(), self.side_scroll)
+    }
+
+    /// Scroll the thumbnail strip by `delta` px,
+    /// clamped; logs the offset so proofs can assert
+    /// reachability.
+    fn sidebar_scroll_by(&mut self, delta: i32) {
+        let g = self.sidebar_geom_now();
+        self.side_scroll = (self.side_scroll + delta).clamp(0, g.max_off);
+        self.last_side_scroll = std::time::Instant::now();
+        println!("PREVIEW_SIDE_SCROLL offset={} max={}", self.side_scroll, g.max_off);
+    }
+
+    /// v0.0.168 sidebar scrollbar press: thumb drag
+    /// with grab offset preserved, track click per
+    /// scrollbar_click, only while shown, checked
+    /// before the thumbnail hits.
+    fn sidebar_scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        if !self.sidebar {
+            return false;
+        }
+        let m = self.theme.metrics.clone();
+        if !self.sidebar_scrollbar_shown(&m) {
+            return false;
+        }
+        let g = self.sidebar_geom_now();
+        let side_w = m.preview_sidebar_width.min(self.w);
+        if g.max_off <= 0
+            || x < g.track_x - m.spacing_xs
+            || x >= side_w
+            || y < g.top || y >= g.top + g.view_h {
+            return false;
+        }
+        self.last_side_scroll = std::time::Instant::now();
+        if y >= g.thumb_y && y < g.thumb_y + g.thumb_h {
+            self.side_sb_drag =
+                Some((y - g.thumb_y, g.top, g.view_h, g.thumb_h, g.max_off));
+            println!("PREVIEW_SIDE_SB_DRAG_BEGIN offset={} max={} grab={}",
+                self.side_scroll.clamp(0, g.max_off), g.max_off, y - g.thumb_y);
+        } else {
+            let next = markhor_appkit::scrollbar_click_scroll(
+                y, g.top, g.view_h,
+                self.side_scroll.clamp(0, g.max_off), g.max_off, g.page,
+                m.scrollbar_click == "position");
+            self.side_scroll = next;
+            println!("PREVIEW_SIDE_SB_TRACK offset={} max={}", next, g.max_off);
+        }
+        self.draw();
+        true
+    }
+
+    fn goto_page(&mut self, i: usize) {
+        if i < self.files.len() {
+            self.idx = i;
+            // v0.0.168: reveal the new page's thumbnail.
+            let area_h = (self.h - 88 - 34).max(0);
+            let next = thumb_reveal(i, self.files.len(), area_h, self.side_scroll);
+            if next != self.side_scroll {
+                self.side_scroll = next;
+                self.last_side_scroll = std::time::Instant::now();
+                println!("PREVIEW_SIDE_REVEAL index={} offset={}", i, next);
+            }
+            self.pan = (0.0, 0.0);
+            self.crop_rect = None;
+            println!("PREVIEW_PAGE page={} of={}", i + 1, self.files.len());
+        }
+    }
+
+    /// Rotate Right (+90) / Left (-90). Images are really rotated
+    /// on disk, format preserved (markhor-appkit image_edit). A PDF's
+    /// current page is rotated and SAVED into the document
+    /// (v0.0.34, macOS Preview behaviour: the current/selected
+    /// page rotates, the change persists) via an incremental
+    /// update of the page /Rotate entry; encrypted/signed PDFs
+    /// are refused honestly in the status line.
+    fn rotate_current(&mut self, degrees: i32) {
+        if self.is_pdf_doc {
+            let page = self.idx + 1;
+            match pdf_rotate::rotate_page(&self.source, page, degrees) {
+                Ok(r) => {
+                    // Re-render from the changed file (cache key
+                    // includes size+mtime) and drop annotation /
+                    // crop coordinates taken against the old
+                    // orientation of this page.
+                    self.files = pdf_pages(&self.source);
+                    self.surface_cache.clear();
+                    self.ops.remove(&self.idx);
+                    self.crop_rect = None;
+                    self.current_op = None;
+                    self.pan = (0.0, 0.0);
+                    println!("PREVIEW_PDF_ROTATE_SAVED page={} rotate={} pages={}", r.page, r.rotate, r.pages);
+                    self.status = format!("Rotated page {} {} and saved (now {}°)", r.page, if degrees > 0 { "right" } else { "left" }, r.rotate);
+                }
+                Err(e) => {
+                    println!("PREVIEW_PDF_ROTATE_FAIL page={}", page);
+                    self.status = format!("Rotate not saved: {}", e);
+                }
+            }
+            return;
+        }
+        let path = self.current_path();
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match markhor_appkit::image_edit::rotate_image_file(&path, degrees) {
+            Ok(()) => {
+                // The pixels changed under us: drop the cached
+                // surface, and any crop/annotation coordinates
+                // taken against the old orientation.
+                self.surface_cache.remove(&path);
+                self.pan = (0.0, 0.0);
+                self.crop_rect = None;
+                self.current_op = None;
+                self.ops.remove(&self.idx);
+                println!("PREVIEW_ROTATE_SAVED deg={} path={}", degrees, path.to_string_lossy());
+                self.status = format!("Rotated {} and saved {}", if degrees > 0 { "right" } else { "left" }, name);
+            }
+            Err(e) => {
+                println!("PREVIEW_ROTATE_FAIL deg={} path={}", degrees, path.to_string_lossy());
+                self.status = format!("Rotate failed: {}", e);
+            }
+        }
+    }
+
+    fn act(&mut self, action: &str) {
+        if action == "about" {
+            markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-preview".into()]);
+            return;
+        }
+        if action.starts_with("edit:") {
+            self.edit_action(action);
+            self.draw();
+            return;
+        }
+        if let Some(i) = action.strip_prefix("goto:") {
+            if let Ok(i) = i.parse::<usize>() {
+                self.goto_page(i);
+            }
+            self.draw();
+            return;
+        }
+        match action {
+            "prev" => self.goto_page(self.idx.saturating_sub(1)),
+            "next" => self.goto_page((self.idx + 1).min(self.files.len().saturating_sub(1))),
+            "zoom:fit" => {
+                self.zoom = 0.0;
+                self.pan = (0.0, 0.0);
+            }
+            "zoom:100" => {
+                self.zoom = 1.0;
+                self.pan = (0.0, 0.0);
+            }
+            "zoom:+" => {
+                self.zoom = if self.zoom == 0.0 { 1.5 } else if self.zoom == 1.0 { 2.0 } else { (self.zoom * 1.25).min(6.0) };
+            }
+            "zoom:-" => {
+                self.zoom = if self.zoom == 0.0 { 0.75 } else if self.zoom == 1.0 { 0.75 } else { (self.zoom / 1.25).max(0.2) };
+            }
+            "sidebar" => self.sidebar = !self.sidebar,
+            "field:page" => { self.focus = 1; self.tracker.focused = Some(action.into()); }
+            "field:search" => { self.focus = 2; self.tracker.focused = Some(action.into()); }
+            "page:go" => {
+                if let Ok(n) = self.f_page.trim().parse::<usize>() {
+                    if n >= 1 && n <= self.files.len() {
+                        self.goto_page(n - 1);
+                        self.status = format!("Page {}", n);
+                    } else {
+                        self.status = format!("Page must be 1-{}", self.files.len());
+                    }
+                }
+                self.focus = 0;
+            }
+            "search" => {
+                let q = self.f_search.trim().to_string();
+                if q.is_empty() {
+                    self.status = "Type a search term".into();
+                } else if self.is_pdf_doc {
+                    self.search_hits = pdf_search(&self.source, &q);
+                    if let Some(first) = self.search_hits.first() {
+                        self.goto_page(first - 1);
+                        self.status = format!("{} found on page(s) {}", q, self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
+                    } else {
+                        self.status = format!("No matches for {}", q);
+                    }
+                    println!("PREVIEW_SEARCH query={} hits={:?}", q, self.search_hits);
+                } else {
+                    self.status = "Text search needs a PDF document".into();
+                }
+            }
+            "tool:pen" => self.tool = if self.tool == 1 { 0 } else { 1 },
+            "tool:highlight" => self.tool = if self.tool == 2 { 0 } else { 2 },
+            "tool:crop" => {
+                self.tool = if self.tool == 3 { 0 } else { 3 };
+                self.status = "Drag a crop rectangle on the image".into();
+            }
+            "rotate" => self.rotate_current(90),
+            "rotate-ccw" => self.rotate_current(-90),
+            "save-annotated" => {
+                if let Some(surf) = self.current_surface() {
+                    let ops = self.ops.get(&self.idx).cloned().unwrap_or_default();
+                    if ops.is_empty() {
+                        self.status = "Draw with Annotate or Highlight first".into();
+                    } else {
+                        match save_annotated(&surf, &ops, &self.current_path(), &self.theme.metrics.font_family.clone()) {
+                            Some(path) => self.status = format!("Saved {}", path.to_string_lossy()),
+                            None => self.status = "Could not save annotated copy".into(),
+                        }
+                    }
+                }
+            }
+            "crop:apply" => {
+                if let (Some(surf), Some((cx, cy, cw, ch))) = (self.current_surface(), self.crop_rect) {
+                    let (cw, ch) = (cw.abs() as i32, ch.abs() as i32);
+                    if cw > 4 && ch > 4 {
+                        if let Ok(out) = cairo::ImageSurface::create(cairo::Format::ARgb32, cw, ch) {
+                            let ctx = cairo::Context::new(&out).unwrap();
+                            let _ = ctx.set_source_surface(&surf, -cx.min(cx + self.crop_rect.unwrap().2), -cy.min(cy + self.crop_rect.unwrap().3));
+                            let _ = ctx.paint();
+                            drop(ctx);
+                            out.flush();
+                            let stem = self.source.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
+                            let dir = self.source.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| markhor_core::home_dir());
+                            let path = dir.join(format!("{}-cropped.png", stem));
+                            if let Ok(mut f) = std::fs::File::create(&path) {
+                                let _ = out.write_to_png(&mut f);
+                                println!("PREVIEW_CROPPED path={} width={} height={}", path.to_string_lossy(), cw, ch);
+                                self.status = format!("Saved crop {}", path.to_string_lossy());
+                            }
+                        }
+                    }
+                    self.crop_rect = None;
+                    self.tool = 0;
+                }
+            }
+            "export-pdf" => match export_pdf(&self.source) {
+                Some(path) => self.status = format!("Exported {}", path.to_string_lossy()),
+                None => self.status = "Export failed (ImageMagick convert needed for images)".into(),
+            },
+            "print" => {
+                // v0.0.233: own print sheet (printer,
+                // copies, pages, colour/duplex) — never
+                // blind lp. No printer = sheet says so.
+                let sheet = markhor_appkit::PrintSheet::collect(
+                    self.current_path());
+                println!("PREVIEW_PRINT_SHEET {}", sheet.log_line());
+                self.print_sheet = Some(sheet);
+            }
+            _ => {}
+        }
+        self.draw();
+    }
+
+    fn edit_action(&mut self, action: &str) {
+        let (text, cursor) = match self.focus {
+            1 => (&mut self.f_page, &mut self.f_page_c),
+            2 => (&mut self.f_search, &mut self.f_search_c),
+            _ => {
+                if action == "edit:copy" {
+                    let p = self.current_path();
+                    self.clip.set_text(&self.conn, &p.to_string_lossy());
+                    self.status = "File path copied".into();
+                }
+                return;
+            }
+        };
+        let sel = self.edit_anchor.map(|a| (a.min(*cursor), a.max(*cursor))).filter(|(a, b)| a != b);
+        match action {
+            "edit:select-all" => { self.edit_anchor = Some(0); *cursor = text.len(); }
+            "edit:copy" => {
+                let t = match sel { Some((a, b)) => text[a..b].to_string(), None => text.clone() };
+                self.clip.set_text(&self.conn, &t);
+            }
+            "edit:cut" => {
+                let (a, b) = sel.unwrap_or((0, text.len()));
+                let t = text[a..b].to_string();
+                self.clip.set_text(&self.conn, &t);
+                text.replace_range(a..b, "");
+                *cursor = a;
+                self.edit_anchor = None;
+            }
+            "edit:paste" => {
+                if let Some(t) = self.clip.get_text(&self.conn) {
+                    let t = t.replace('\n', " ");
+                    if let Some((a, b)) = sel {
+                        text.replace_range(a..b, &t);
+                        *cursor = a + t.len();
+                    } else {
+                        text.insert_str(*cursor, &t);
+                        *cursor += t.len();
+                    }
+                    self.edit_anchor = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Item I1: canvas context menu ----
+
+    fn current_path(&self) -> PathBuf {
+        if self.is_pdf_doc {
+            self.source.clone()
+        } else {
+            self.files.get(self.idx).cloned().unwrap_or_else(|| self.source.clone())
+        }
+    }
+
+    fn open_canvas_menu(&mut self, x: i32, y: i32) {
+        use markhor_appkit::MenuItem;
+        let mut items = vec![
+            MenuItem::new("Annotate", "ctx:pen"),
+            MenuItem::new("Highlight", "ctx:highlight"),
+            MenuItem::new("Crop", "ctx:crop"),
+            MenuItem::new("Rotate Right", "ctx:rotate"),
+            MenuItem::new("Rotate Left", "ctx:rotate-ccw"),
+            MenuItem::new("Save Annotated Copy", "ctx:save-annotated"),
+            MenuItem::separator(),
+            MenuItem::new("Export as PDF", "ctx:export-pdf"),
+            MenuItem::new("Print", "ctx:print"),
+            MenuItem::separator(),
+            MenuItem::new("Copy File Path", "ctx:copy-path"),
+            MenuItem::new("Open in Files", "ctx:reveal"),
+        ];
+        if self.files.len() > 1 {
+            items.push(MenuItem::separator());
+            if self.idx > 0 {
+                items.push(MenuItem::new("Previous Document", "ctx:prev"));
+            }
+            if self.idx + 1 < self.files.len() {
+                items.push(MenuItem::new("Next Document", "ctx:next"));
+            }
+        }
+        self.menu.open(&self.conn, x, y, items);
+        println!("PREVIEW_MENU file={}", self.current_path().display());
+    }
+
+    fn preview_menu_action(&mut self, action: &str) {
+        match action {
+            "ctx:copy-path" => {
+                let p = self.current_path();
+                self.clip.set_text(&self.conn, &p.to_string_lossy());
+                println!("PREVIEW_COPY kind=path value={}", p.display());
+                self.status = "File path copied".into();
+            }
+            "ctx:reveal" => {
+                let p = self.current_path();
+                let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("/"));
+                match std::process::Command::new("markhor-files").arg(&dir).spawn() {
+                    Ok(_) => {
+                        println!("PREVIEW_REVEAL dir={}", dir.display());
+                        self.status = format!("Opened {} in Files", dir.display());
+                    }
+                    Err(e) => self.status = format!("Could not open Files: {}", e),
+                }
+            }
+            "ctx:prev" => self.act("prev"),
+            "ctx:next" => self.act("next"),
+            "ctx:pen" => self.act("tool:pen"),
+            "ctx:highlight" => self.act("tool:highlight"),
+            "ctx:crop" => self.act("tool:crop"),
+            "ctx:rotate" => self.act("rotate"),
+            "ctx:rotate-ccw" => self.act("rotate-ccw"),
+            "ctx:save-annotated" => self.act("save-annotated"),
+            "ctx:export-pdf" => self.act("export-pdf"),
+            "ctx:print" => self.act("print"),
+            _ => {}
+        }
+        self.draw();
+    }
+
+    fn print_sheet_outcome(&mut self,
+                           outcome: markhor_appkit::SheetOutcome<()>) {
+        match outcome {
+            markhor_appkit::SheetOutcome::Done(()) => {
+                if let Some(sheet) = &mut self.print_sheet {
+                    match sheet.print() {
+                        Ok(msg) => {
+                            println!("PREVIEW_PRINT {}", msg);
+                            self.status = msg;
+                            self.print_sheet = None;
+                        }
+                        Err(msg) => sheet.status = msg,
+                    }
+                }
+            }
+            markhor_appkit::SheetOutcome::Cancelled => {
+                println!("PREVIEW_PRINT_CANCELLED");
+                self.print_sheet = None;
+            }
+            markhor_appkit::SheetOutcome::Pending => {}
+        }
+        self.draw();
+    }
+
+    fn key(&mut self, detail: u8, state: u16) {
+        let cmd = state & 64 != 0 && state & 4 != 0; // Cmd = Super+Ctrl
+        let Some(key) = markhor_appkit::decode_key(detail, state) else { return };
+        if self.print_sheet.is_some() {
+            let outcome = self.print_sheet.as_mut().unwrap().key(&key);
+            self.print_sheet_outcome(outcome);
+            return;
+        }
+        if cmd {
+            if let markhor_appkit::Key::Char(c) = key {
+                match c.to_ascii_lowercase() {
+                    'f' => { self.focus = 2; self.tracker.focused = Some("field:search".into()); self.draw(); }
+                    'a' => { self.edit_action("edit:select-all"); self.draw(); }
+                    'c' => { self.edit_action("edit:copy"); self.draw(); }
+                    'x' => { self.edit_action("edit:cut"); self.draw(); }
+                    'v' => { self.edit_action("edit:paste"); self.draw(); }
+                    's' => self.act("save-annotated"),
+                    'p' => self.act("print"),
+                    'r' => self.act("rotate"),
+                    'l' => self.act("rotate-ccw"),
+                    '0' => self.act("zoom:fit"),
+                    '1' => self.act("zoom:100"),
+                    'q' => std::process::exit(0),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if detail == 23 {
+            if let Some(action) = self.tracker.tab(&self.hits, state & 1 != 0) {
+                self.focus = match action.as_str() {
+                    "field:page" => 1,
+                    "field:search" => 2,
+                    _ => 0,
+                };
+            }
+            self.draw();
+            return;
+        }
+        if matches!(key, markhor_appkit::Key::Enter | markhor_appkit::Key::Char(' ')) && self.focus == 0 {
+            if let Some(action) = self.tracker.focused.clone() {
+                if !action.starts_with("field:") {
+                    self.act(&action);
+                    return;
+                }
+            }
+        }
+        if self.focus != 0 {
+            if key == markhor_appkit::Key::Enter {
+                if self.focus == 1 { self.act("page:go"); } else { self.act("search"); }
+                return;
+            }
+            if key == markhor_appkit::Key::Escape {
+                self.focus = 0;
+                self.tracker.focused = None;
+                self.draw();
+                return;
+            }
+            self.edit_anchor = None;
+            let changed = if self.focus == 1 {
+                markhor_appkit::edit_line(&mut self.f_page, &mut self.f_page_c, &key)
+            } else {
+                markhor_appkit::edit_line(&mut self.f_search, &mut self.f_search_c, &key)
+            };
+            if changed {
+                self.draw();
+            }
+            return;
+        }
+        match detail {
+            113 => self.act("prev"),  // Left
+            114 => self.act("next"),  // Right
+            112 => self.act("prev"),  // PageUp
+            117 => self.act("next"),  // PageDown
+            // v0.0.168: Up/Down/Home/End scroll the
+            // thumbnail strip (Left/Right/PageUp/
+            // PageDown keep page-step meaning).
+            111 => { self.sidebar_scroll_by(-THUMB_STEP); self.draw(); }
+            116 => { self.sidebar_scroll_by(THUMB_STEP); self.draw(); }
+            110 => { self.sidebar_scroll_by(-i32::MAX / 2); self.draw(); }
+            115 => { self.sidebar_scroll_by(i32::MAX / 2); self.draw(); }
+            21 => self.act("zoom:+"), // =
+            20 => self.act("zoom:-"), // -
+            19 => self.act("zoom:100"),
+            9 => {
+                self.tool = 0;
+                self.crop_rect = None;
+                self.draw();
+            }
+            _ => {}
+        }
+    }
+
+    /// Window coords -> image coords via the last draw transform
+    /// (displayed-page coordinates; see draw()).
+    fn to_image(&self, x: i32, y: i32) -> (f64, f64) {
+        let (ox, oy, scale) = self.transform;
+        ((x as f64 - ox) / scale.max(0.01), (y as f64 - oy) / scale.max(0.01))
+    }
+}
+
+fn cli(args: &[String]) -> bool {
+    match args.get(1).map(|a| a.as_str()) {
+        Some("--pages") if args.len() == 3 => {
+            let path = PathBuf::from(&args[2]);
+            let n = if is_pdf(&path) { pdf_pages(&path).len() } else { 1 };
+            println!("PREVIEW_PAGES_OK pages={}", n);
+            true
+        }
+        Some("--search") if args.len() == 4 => {
+            let hits = pdf_search(&PathBuf::from(&args[2]), &args[3]);
+            println!("PREVIEW_SEARCH_OK hits={:?}", hits);
+            true
+        }
+        Some("--annotate-box") if args.len() == 7 => {
+            // --annotate-box <file> <x> <y> <w> <h>: highlight box
+            // saved to <stem>-annotated.png (same save path as UI).
+            let path = PathBuf::from(&args[2]);
+            let nums: Vec<f64> = args[3..].iter().filter_map(|a| a.parse().ok()).collect();
+            let surf = if is_pdf(&path) {
+                pdf_pages(&path).first().and_then(|p| std::fs::File::open(p).ok()).and_then(|mut f| cairo::ImageSurface::create_from_png(&mut f).ok())
+            } else {
+                markhor_appkit::load_image_cached(&path, 2400)
+            };
+            match (surf, nums.len()) {
+                (Some(surf), 4) => {
+                    let ops = vec![
+                        DrawOp::Highlight(nums[0], nums[1], nums[2], nums[3]),
+                        DrawOp::Pen(vec![(nums[0], nums[1]), (nums[0] + nums[2], nums[1] + nums[3])]),
+                    ];
+                    match save_annotated(&surf, &ops, &path, "Sans") {
+                        Some(out) => println!("PREVIEW_ANNOTATE_OK path={}", out.to_string_lossy()),
+                        None => println!("PREVIEW_ANNOTATE_FAIL"),
+                    }
+                }
+                _ => println!("PREVIEW_ANNOTATE_FAIL"),
+            }
+            true
+        }
+        Some("--export-pdf") if args.len() == 3 => {
+            match export_pdf(&PathBuf::from(&args[2])) {
+                Some(out) => println!("PREVIEW_EXPORT_OK path={}", out.to_string_lossy()),
+                None => println!("PREVIEW_EXPORT_FAIL"),
+            }
+            true
+        }
+        Some("--pdf-rotations") if args.len() == 3 => {
+            // Effective /Rotate per page, in order.
+            match pdf_rotate::page_rotations(&PathBuf::from(&args[2])) {
+                Ok(rots) => println!("PREVIEW_PDF_ROTATIONS_OK rotations={:?}", rots),
+                Err(e) => {
+                    eprintln!("markhor-preview: {}", e);
+                    println!("PREVIEW_PDF_ROTATIONS_FAIL");
+                }
+            }
+            true
+        }
+        Some(flag @ ("--rotate" | "--rotate-ccw")) if args.len() == 3 || args.len() == 4 => {
+            // Rotate in place: an image file format-preservingly
+            // (markhor-appkit image_edit), or a PDF page (default page
+            // 1, optional 4th arg) saved into the document
+            // (v0.0.34). --rotate is clockwise, --rotate-ccw
+            // counter-clockwise.
+            let path = PathBuf::from(&args[2]);
+            let degrees = if flag == "--rotate-ccw" { -90 } else { 90 };
+            if is_pdf(&path) {
+                let page: usize = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(1);
+                match pdf_rotate::rotate_page(&path, page, degrees) {
+                    Ok(r) => println!("PREVIEW_PDF_ROTATE_OK page={} rotate={} pages={}", r.page, r.rotate, r.pages),
+                    Err(e) => {
+                        eprintln!("markhor-preview: pdf rotate failed: {}", e);
+                        println!("PREVIEW_PDF_ROTATE_FAIL");
+                    }
+                }
+            } else {
+                match markhor_appkit::image_edit::rotate_image_file(&path, degrees) {
+                    Ok(()) => println!("PREVIEW_ROTATE_OK"),
+                    Err(e) => {
+                        eprintln!("markhor-preview: rotate failed: {}", e);
+                        println!("PREVIEW_ROTATE_FAIL");
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if cli(&args) {
+        return;
+    }
+    let arg = args.get(1).map(PathBuf::from);
+    let Some(path) = arg.filter(|p| p.exists()) else {
+        println!("PREVIEW_ERROR usage: markhor-preview <image-or-pdf>");
+        return;
+    };
+    let (files, is_pdf_doc, idx) = if is_pdf(&path) {
+        (pdf_pages(&path), true, 0)
+    } else {
+        let sibs = siblings(&path);
+        let idx = sibs.iter().position(|p| p == &path).unwrap_or(0);
+        (sibs, false, idx)
+    };
+    let doc_title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Preview".into());
+    let (conn, win, w, h) = markhor_appkit::open_window("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (180, 100, 860, 600));
+    let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
+            | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
+            | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW));
+    let theme = LiveTheme::new();
+    let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let mut app = Preview {
+        icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
+        conn,
+        win,
+        w,
+        h,
+        theme,
+        hits: Hits::default(),
+        prev_hits: Hits::default(),
+        tracker: HoverTracker::new(),
+        control_press: false,
+        last_caret_draw: std::time::Instant::now(),
+        files,
+        is_pdf_doc,
+        source: path.clone(),
+        idx,
+        zoom: 0.0,
+        pan: (0.0, 0.0),
+        dragging: None,
+        surface_cache: std::collections::HashMap::new(),
+        sidebar: true,
+        tool: 0,
+        ops: std::collections::HashMap::new(),
+        current_op: None,
+        crop_rect: None,
+        transform: (0.0, 0.0, 1.0),
+        f_page: String::new(),
+        f_page_c: 0,
+        f_search: String::new(),
+        f_search_c: 0,
+        focus: 0,
+        edit_anchor: None,
+        search_hits: Vec::new(),
+        search_hits_log: Vec::new(),
+        status: String::new(),
+        menu,
+        clip,
+        scene: markhor_render::scene::Scene::new(),
+        hits_painted: false,
+        side_scroll: 0,
+        side_sb_drag: None,
+        last_side_scroll: std::time::Instant::now(),
+        side_log: String::new(),
+        empty_log: String::new(),
+        print_sheet: None,
+    };
+    // v0.0.168: an image opened deep in its sibling
+    // list starts with its thumbnail revealed.
+    app.side_scroll = thumb_reveal(app.idx, app.files.len(), (app.h - 88 - 34).max(0), 0);
+    app.draw();
+    // Item N5: publish the global-menu tree to the panel.
+    let menubar: markhor_appkit::appmenu::Menus = vec![
+        ("File".into(), vec![
+            ("Save Annotated Copy".into(), "save-annotated".into()),
+            ("Export as PDF".into(), "export-pdf".into()),
+            ("Print".into(), "print".into()),
+        ]),
+        ("Edit".into(), vec![
+            ("Cut".into(), "edit:cut".into()),
+            ("Copy".into(), "edit:copy".into()),
+            ("Paste".into(), "edit:paste".into()),
+            ("-".into(), "-".into()),
+            ("Select All".into(), "edit:select-all".into()),
+            ("Find".into(), "field:search".into()),
+        ]),
+        ("View".into(), vec![
+            ("Sidebar".into(), "sidebar".into()),
+            ("Previous Page".into(), "prev".into()),
+            ("Next Page".into(), "next".into()),
+            ("-".into(), "-".into()),
+            ("Zoom to Fit".into(), "zoom:fit".into()),
+            ("Actual Size".into(), "zoom:100".into()),
+            ("Zoom In".into(), "zoom:+".into()),
+            ("Zoom Out".into(), "zoom:-".into()),
+        ]),
+        ("Tools".into(), vec![
+            ("Annotate".into(), "tool:pen".into()),
+            ("Highlight".into(), "tool:highlight".into()),
+            ("Crop".into(), "tool:crop".into()),
+            ("Rotate Right".into(), "rotate".into()),
+            ("Rotate Left".into(), "rotate-ccw".into()),
+        ]),
+        ("Help".into(), vec![("About Preview".into(), "about".into())]),
+    ];
+    markhor_appkit::appmenu::publish(&app.conn, app.win, &menubar);
+    println!(
+        "PREVIEW_READY file={} kind={} items={}",
+        path.display(),
+        if is_pdf_doc { "pdf" } else { "image" },
+        app.files.len()
+    );
+    markhor_core::log("markhor-preview", "PREVIEW_READY");
+    loop {
+        if app.theme.poll() {
+            app.icons.set_theme(&app.theme.theme.icon_theme.clone());
+            app.draw();
+        }
+        // Caret blink: redraw at most every caret_blink_ms/2
+        // while a field is focused (poll loop sleeps 20 ms).
+        let blink = app.theme.metrics.caret_blink_ms;
+        if app.focus != 0 && blink > 0 && app.last_caret_draw.elapsed() >= std::time::Duration::from_millis((blink / 2).max(1)) {
+            app.last_caret_draw = std::time::Instant::now();
+            app.draw();
+        }
+        let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
+        app.clip.handle_event(&app.conn, &event);
+        if app.menu.is_open() {
+            match app.menu.handle_event(&app.conn, &event) {
+                markhor_appkit::menu::Outcome::Action(a) => {
+                    app.preview_menu_action(&a);
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Closed | markhor_appkit::menu::Outcome::Consumed => {
+                    app.draw();
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Ignored => {}
+            }
+        }
+        // Item N5: panel global-menu activation.
+        if let Some(action) = markhor_appkit::appmenu::action_for(&app.conn, &menubar, &event) {
+            app.act(&action);
+            let _ = app.conn.flush();
+            continue;
+        }
+        match event {
+            Event::Expose(e) => {
+                if e.window == app.win {
+                    app.scene.note_expose(e.x as i32, e.y as i32, e.width as i32, e.height as i32);
+                    if e.count == 0 {
+                        app.draw();
+                    }
+                }
+            }
+            Event::ConfigureNotify(e) => {
+                if e.window == app.win {
+                    // v0.0.59: NW bit-gravity means a shrink sends no
+                    // expose; redraw on the size change itself (the
+                    // block diff presents only what moved).
+                    let resized = app.w != e.width as i32 || app.h != e.height as i32;
+                    app.w = e.width as i32;
+                    app.h = e.height as i32;
+                    if resized {
+                        app.draw();
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                if e.detail == 4 || e.detail == 5 {
+                    // v0.0.168: wheel over the sidebar
+                    // scrolls the thumbnail strip only
+                    // (3 thumbnail steps per notch via
+                    // scroll_factor, clamped); wheel
+                    // over the canvas keeps doing
+                    // nothing, as before.
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let side_w = app.theme.metrics.preview_sidebar_width.min(app.w);
+                    if app.sidebar && x < side_w && y >= 88 && y < app.h - 34 {
+                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
+                        let delta = (raw * THUMB_STEP as f64
+                            * app.theme.metrics.scroll_factor()) as i32;
+                        app.sidebar_scroll_by(delta);
+                        app.draw();
+                    }
+                } else if e.detail == 3 {
+                    if (e.event_y as i32) > 88 {
+                        app.open_canvas_menu(e.root_x as i32, e.root_y as i32);
+                    }
+                } else if e.detail == 1 {
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    if app.print_sheet.is_some() {
+                        let outcome = app.print_sheet.as_mut()
+                            .unwrap().press(x, y);
+                        app.print_sheet_outcome(outcome);
+                        let _ = app.conn.flush();
+                        continue;
+                    }
+                    app.tracker.pointer = Some((x, y));
+                    // v0.0.168: the sidebar scrollbar owns
+                    // its gutter before thumbnail hits.
+                    if app.sidebar_scrollbar_press(x, y) {
+                        let _ = app.conn.flush();
+                        continue;
+                    }
+                    if let Some(action) = app.hits.at(x, y) {
+                        if action.starts_with("goto:") {
+                            // Sidebar selection stays on press.
+                            app.act(&action);
+                        } else {
+                            if !action.starts_with("field:") { app.tracker.focused = None; }
+                            app.control_press = app.tracker.on_press(&app.hits, x, y);
+                            if app.control_press { app.draw(); }
+                        }
+                    } else if y > 88 {
+                        app.focus = 0;
+                        app.tracker.focused = None;
+                        match app.tool {
+                            1 => {
+                                let p = app.to_image(x, y);
+                                app.current_op = Some(DrawOp::Pen(vec![p]));
+                            }
+                            2 => {
+                                let (ix, iy) = app.to_image(x, y);
+                                app.current_op = Some(DrawOp::Highlight(ix, iy, 0.0, 0.0));
+                                app.dragging = Some((x, y, ix, iy));
+                            }
+                            3 => {
+                                let (ix, iy) = app.to_image(x, y);
+                                app.crop_rect = Some((ix, iy, 0.0, 0.0));
+                                app.dragging = Some((x, y, ix, iy));
+                            }
+                            _ => app.dragging = Some((x, y, app.pan.0, app.pan.1)),
+                        }
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                // v0.0.168 sidebar thumb drag: 1:1 along
+                // the travel, grab offset preserved.
+                if let Some((grab, ty, th, thumb_h, max_off)) = app.side_sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32, grab, ty, th, thumb_h, max_off);
+                    if next != app.side_scroll {
+                        app.side_scroll = next;
+                        app.last_side_scroll = std::time::Instant::now();
+                        println!("PREVIEW_SIDE_SB_DRAG offset={} max={}", next, max_off);
+                        app.draw();
+                    }
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                let (x, y) = (e.event_x as i32, e.event_y as i32);
+                let hover_changed = app.tracker.on_motion(&app.hits, x, y);
+                app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
+                if hover_changed && app.dragging.is_none() && app.current_op.is_none() {
+                    app.draw();
+                }
+                let img_pt = app.to_image(x, y);
+                match app.tool {
+                    1 => {
+                        if let Some(DrawOp::Pen(pts)) = &mut app.current_op {
+                            pts.push(img_pt);
+                            app.draw();
+                        }
+                    }
+                    2 => {
+                        if let (Some(DrawOp::Highlight(hx, hy, hw, hh)), Some((_, _, sx, sy))) = (&mut app.current_op, app.dragging) {
+                            let (ix, iy) = img_pt;
+                            *hx = sx.min(ix);
+                            *hy = sy.min(iy);
+                            *hw = (ix - sx).abs();
+                            *hh = (iy - sy).abs();
+                            app.draw();
+                        }
+                    }
+                    3 => {
+                        if let (Some((cx, cy, cw, ch)), Some((_, _, sx, sy))) = (&mut app.crop_rect, app.dragging) {
+                            let (ix, iy) = img_pt;
+                            *cx = sx;
+                            *cy = sy;
+                            *cw = ix - sx;
+                            *ch = iy - sy;
+                            app.draw();
+                        }
+                    }
+                    _ => {
+                        if let Some((sx, sy, px, py)) = app.dragging {
+                            app.pan = (px + (x - sx) as f64, py + (y - sy) as f64);
+                            app.draw();
+                        }
+                    }
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if e.detail == 1 && app.side_sb_drag.take().is_some() {
+                    let g = app.sidebar_geom_now();
+                    println!("PREVIEW_SIDE_SB_DRAG_END offset={} max={}",
+                        app.side_scroll.clamp(0, g.max_off), g.max_off);
+                    app.draw();
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                if e.detail == 1 && app.control_press {
+                    app.control_press = false;
+                    if let Some(action) = app.tracker.on_release(&app.hits, e.event_x as i32, e.event_y as i32) {
+                        println!("CONTROL_ACTIVATE app=preview action={}", action);
+                        app.act(&action);
+                    } else {
+                        app.draw();
+                    }
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                if let Some(op) = app.current_op.take() {
+                    let keep = match &op {
+                        DrawOp::Pen(pts) => pts.len() > 1,
+                        DrawOp::Highlight(_, _, w, h) => *w > 4.0 && *h > 4.0,
+                    };
+                    if keep {
+                        app.ops.entry(app.idx).or_default().push(op);
+                        println!("PREVIEW_ANNOTATE_OP page={}", app.idx + 1);
+                    }
+                }
+                if app.tool == 3 && app.crop_rect.map(|(_, _, w, h)| w.abs() > 4.0 && h.abs() > 4.0).unwrap_or(false) {
+                    app.act("crop:apply");
+                }
+                app.dragging = None;
+                app.draw();
+            }
+            Event::LeaveNotify(e) => {
+                if e.event == app.win && app.tracker.on_leave() { app.draw(); }
+            }
+            Event::KeyPress(e) => app.key(e.detail, u16::from(e.state)),
+            _ => {}
+        }
+        let _ = app.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pane_w, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
+
+    #[test]
+    fn search_hits_bound_geometry() {
+        // Hits line at x=330, spacing_sm=8: it
+        // ellipsises into the width before the tool
+        // row, ending 8 before Annotate.
+        assert_eq!(search_hits_max_w(330, 418, 8), 80.0);
+        assert_eq!(330.0 + search_hits_max_w(330, 418, 8), 410.0);
+        // Wide window, tool row further right: more room.
+        assert_eq!(search_hits_max_w(330, 798, 8), 460.0);
+        assert_eq!(330.0 + search_hits_max_w(330, 798, 8), 790.0);
+        // Degenerate widths clamp at zero, never negative.
+        assert_eq!(search_hits_max_w(330, 338, 8), 0.0);
+        assert_eq!(search_hits_max_w(330, 200, 8), 0.0);
+    }
+
+#[test]
+    fn preview_empty_and_toolbar_geometry() {
+        let m = markhor_theme::Metrics::default();
+        // Default 860, sidebar shown: exact old
+        // centre/box (canvas 150..860, cx 505).
+        let g = preview_empty_geom(860, true, &m);
+        assert_eq!((g.side_w, g.canvas_x, g.canvas_w, g.cx, g.w),
+                   (150, 150, 710, 505, 600));
+        // Narrow 700, sidebar shown: pane-bounded.
+        let g = preview_empty_geom(700, true, &m);
+        assert_eq!((g.side_w, g.canvas_x, g.canvas_w, g.cx, g.w),
+                   (150, 150, 550, 425, 550));
+        // Sidebar hidden at 700: 600 box exact.
+        let g = preview_empty_geom(700, false, &m);
+        assert_eq!((g.side_w, g.canvas_x, g.canvas_w, g.cx, g.w),
+                   (0, 0, 700, 350, 600));
+        // Row 1 exact at 860, bounded clear of the
+        // left block at narrow 700.
+        let r = row1_geom(860, &m);
+        assert_eq!(r.xs, vec![440, 498, 566, 612, 664, 756, 806]);
+        assert_eq!(r.ws, vec![52, 62, 40, 40, 84, 44, 44]);
+        assert_eq!((r.name_w, r.field_x, r.field_w, r.of_x),
+                   (240, 264, 64, 334));
+        let r = row1_geom(700, &m);
+        assert_eq!(r.xs[0], 386);
+        assert_eq!(r.xs[6] + r.ws[6], 690);
+        assert!(r.ws.iter().all(|&x| x > 0));
+        // Row 2 exact with measured widths at 860,
+        // bounded clear of Search at narrow 700.
+        let natural = [95, 95, 60, 36, 36, 130];
+        let r = row2_geom(860, &natural, &m);
+        assert_eq!(r.ws, natural.to_vec());
+        assert_eq!(r.xs[0], 358);
+        assert_eq!(r.xs[5] + r.ws[5], 850);
+        assert_eq!((r.field_w, r.search_x, r.search_w), (220, 244, 76));
+        let r = row2_geom(700, &natural, &m);
+        assert_eq!(r.xs[0], 328);
+        assert_eq!(r.xs[5] + r.ws[5], 690);
+        assert!(r.ws.iter().all(|&x| x > 0));
+        // Invariant sweep: empty box inside the
+        // canvas, toolbar rows inside the window
+        // and clear of their left blocks.
+        for w in (0..=1200).step_by(7) {
+            for sidebar in [true, false] {
+                let g = preview_empty_geom(w, sidebar, &m);
+                assert!(g.w >= 0 && g.w <= g.canvas_w, "{w} {g:?}");
+                assert!(g.cx - g.w / 2 >= g.canvas_x, "{w} {g:?}");
+                assert!(g.cx + g.w / 2 <= g.canvas_x + g.canvas_w,
+                        "{w} {g:?}");
+            }
+            let r = row1_geom(w, &m);
+            assert!(r.ws.iter().all(|&x| x >= 0), "{w} {r:?}");
+            if w >= 500 {
+                assert!(r.xs[0] >= r.of_x + 44, "{w} {r:?}");
+                assert_eq!(r.xs[6] + r.ws[6], w - 10, "{w} {r:?}");
+            }
+            let r = row2_geom(w, &natural, &m);
+            assert!(r.ws.iter().all(|&x| x >= 0), "{w} {r:?}");
+            if w >= 500 {
+                assert!(r.xs[0] >= r.search_x + r.search_w, "{w} {r:?}");
+                assert_eq!(r.xs[5] + r.ws[5], w - 10, "{w} {r:?}");
+            }
+            assert_eq!(pane_w(w, 32), (w - 32).max(0));
+        }
+        // Scrollbar track inside a tiny sidebar.
+        assert_eq!(thumb_geom(150, 88, 450, 12, 0).track_x, 140);
+        assert_eq!(thumb_geom(8, 88, 450, 12, 0).track_x, 0);
+        assert_eq!(thumb_geom(0, 88, 450, 12, 0).track_x, 0);
+    }
+
+    #[test]
+    fn thumb_sidebar_scroll_geometry() {
+        // 12 pages at client h 572 (area 88..538,
+        // view 450): content overflows, thumb inside
+        // the track, bottom-aligned at max offset.
+        let g = thumb_geom(150, 88, 450, 12, 0);
+        assert_eq!(g.content_h, 1348);
+        assert_eq!(g.max_off, 898);
+        assert_eq!(g.thumb_y, 88);
+        assert!(g.thumb_h >= 28 && g.thumb_h < 450);
+        let end = thumb_geom(150, 88, 450, 12, 898);
+        assert_eq!(end.thumb_y + end.thumb_h, 88 + 450);
+        // Offsets clamp for the thumb.
+        assert_eq!(thumb_geom(150, 88, 450, 12, 9999).thumb_y, end.thumb_y);
+        assert_eq!(thumb_geom(150, 88, 450, 12, -50).thumb_y, 88);
+        // Fits (3 pages): no overflow, no thumb,
+        // default geometry unchanged. (4 pages
+        // overflow by the 2 px of bottom padding.)
+        assert_eq!(thumb_geom(150, 88, 450, 4, 0).max_off, 2);
+        let fit = thumb_geom(150, 88, 450, 3, 0);
+        assert_eq!(fit.max_off, 0);
+        assert_eq!(fit.thumb_h, 0);
+        assert_eq!(thumb_geom(150, 88, 450, 0, 0).content_h, 0);
+        // Shared drag/track math reaches both ends.
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 10, 88, 450, g.thumb_h, 898), 898);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 10, 88, 450, g.thumb_h, 898), 0);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(530, 88, 450, 0, 898, 450, false), 450);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(95, 88, 450, 898, 898, 450, false), 448);
+    }
+
+    #[test]
+    fn thumb_reveal_clamp() {
+        // Page 12 (idx 11) from the top: revealed at
+        // max offset, card fully inside the viewport.
+        assert_eq!(thumb_reveal(11, 12, 450, 0), 898);
+        // Page 1 from the bottom: back to 0.
+        assert_eq!(thumb_reveal(0, 12, 450, 898), 0);
+        // Already visible: offset unchanged.
+        assert_eq!(thumb_reveal(2, 12, 450, 0), 0);
+        assert_eq!(thumb_reveal(5, 12, 450, 300), 300);
+        // Just past the fold: minimum scroll.
+        let off = thumb_reveal(4, 12, 450, 0);
+        assert!(off > 0 && off < 224, "{off}");
+        // Fits: always 0.
+        assert_eq!(thumb_reveal(2, 3, 450, 0), 0);
+    }
+
+    #[test]
+    fn page_render_path_padded_suffixes() {
+        // pdftoppm pads to the page-count width:
+        // a 12-page PDF renders "-01.png" .. "-12.png",
+        // which the old "-1.png" probe never found.
+        let dir = std::env::temp_dir().join(format!("markhor-preview-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abc-01.png"), b"x").unwrap();
+        std::fs::write(dir.join("abc-12.png"), b"x").unwrap();
+        std::fs::write(dir.join("def-001.png"), b"x").unwrap();
+        std::fs::write(dir.join("123-1.png"), b"x").unwrap();
+        assert_eq!(super::page_render_path(&dir, 0xabc, 1), Some(dir.join("abc-01.png")));
+        assert_eq!(super::page_render_path(&dir, 0xabc, 12), Some(dir.join("abc-12.png")));
+        assert_eq!(super::page_render_path(&dir, 0xdef, 1), Some(dir.join("def-001.png")));
+        assert_eq!(super::page_render_path(&dir, 0x123, 1), Some(dir.join("123-1.png")));
+        assert_eq!(super::page_render_path(&dir, 0x9, 1), None);
+        assert_eq!(super::page_render_path(&dir, 0xabc, 2), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

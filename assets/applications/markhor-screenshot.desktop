@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+Comment=Capture the screen, a region or a window
+Exec=markhor-screenshot
+Icon=markhor-screenshot
+Terminal=false
+Categories=Graphics;Utility;

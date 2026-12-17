@@ -1,0 +1,2947 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-store — Markhor Store for Markhor (v0.0.8 ecosystem).
+//!
+//! Browse/search the machine's REAL apt catalogue (parsed from
+//! `apt-cache dumpavail`), with installed state from dpkg. Install
+//! and remove go through PackageKit on the system bus with the
+//! interactive=true hint set before the mutating call (PackageKit
+//! 1.x has no allow-interactive flag; the hint is what makes
+//! polkit prompt). Dependency previews are read-only
+//! `apt-get -s` simulations — never a PackageKit simulate, which
+//! the apt backend ignores. When PackageKit or the system bus is
+//! unavailable the app says so plainly instead of faking success.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+
+use markhor_appkit::{decode_key, edit_line, heading, HitKind, HoverTracker, Hits, Key};
+use markhor_theme::{LiveTheme, Metrics, Theme};
+
+#[derive(Clone)]
+struct Pkg {
+    name: String,
+    version: String,
+    section: String,
+    size: u64,
+    desc: String,
+    long_desc: String,
+}
+
+/// v0.0.96: catalogue search shared by the --search CLI.
+/// The CLI used to `.take(10)` name-only matches and report
+/// the capped count as matches=, so every hit past the 10th
+/// was unreachable from the CLI even though the GUI search
+/// is uncapped. Now: every package whose name OR short
+/// description contains the query (the GUI's match rule),
+/// no cap, in catalogue order.
+fn search_catalogue<'a>(catalogue: &'a [Pkg], query: &str) -> Vec<&'a Pkg> {
+    let q = query.to_lowercase();
+    catalogue.iter()
+        .filter(|p| p.name.to_lowercase().contains(&q) || p.desc.to_lowercase().contains(&q))
+        .collect()
+}
+
+fn load_catalogue() -> Vec<Pkg> {
+    let out = match std::process::Command::new("apt-cache").arg("dumpavail").output() {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut pkgs = Vec::new();
+    let mut cur: Option<Pkg> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            if let Some(p) = cur.take() {
+                if !p.name.is_empty() {
+                    pkgs.push(p);
+                }
+            }
+            continue;
+        }
+        if line.starts_with(' ') {
+            // Long description continuation.
+            if let Some(p) = &mut cur {
+                if p.long_desc.len() < 600 { p.long_desc.push_str(line.trim()); p.long_desc.push(' '); }
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim();
+        match k {
+            "Package" => {
+                if let Some(p) = cur.take() {
+                    if !p.name.is_empty() {
+                        pkgs.push(p);
+                    }
+                }
+                cur = Some(Pkg { name: v.to_string(), version: String::new(), section: String::new(), size: 0, desc: String::new(), long_desc: String::new() });
+            }
+            "Version" => {
+                if let Some(p) = &mut cur {
+                    if p.version.is_empty() {
+                        p.version = v.to_string();
+                    }
+                }
+            }
+            "Section" => {
+                if let Some(p) = &mut cur {
+                    p.section = v.to_string();
+                }
+            }
+            "Size" => {
+                if let Some(p) = &mut cur {
+                    p.size = v.parse().unwrap_or(0);
+                }
+            }
+            "Description" => {
+                if let Some(p) = &mut cur {
+                    if p.desc.is_empty() {
+                        p.desc = v.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = cur.take() {
+        if !p.name.is_empty() {
+            pkgs.push(p);
+        }
+    }
+    // dumpavail can repeat a package across archives; keep the first.
+    let mut seen = HashSet::new();
+    pkgs.retain(|p| seen.insert(p.name.clone()));
+    pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+    pkgs
+}
+
+fn installed_set() -> HashSet<String> {
+    // v0.0.16: filter on dpkg status — without it a package in
+    // unpack/config-files state counted as installed, which the
+    // busy-poll below would surface as a premature row flip.
+    let out = std::process::Command::new("dpkg-query")
+        .args(["-W", "-f=${Package} ${db:Status-Status}\n"])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| {
+                let (name, status) = l.rsplit_once(' ')?;
+                (status == "installed").then(|| name.to_string())
+            })
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+fn simulate(action: &str, pkg: &str) -> String {
+    let out = std::process::Command::new("apt-get")
+        .args(["-s", action, pkg])
+        .output();
+    match out {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            text
+        }
+        Err(e) => format!("apt-get simulation failed: {}", e),
+    }
+}
+
+/// v0.0.101: every Inst/Remv change line from an
+/// `apt-get -s` simulation, uncapped. The GUI Preview
+/// action used to `.take(4)` these and join them into
+/// the one-line status, so a package with more than
+/// four dependencies previewed incompletely with no
+/// count of the rest; the --preview CLI printed only
+/// a count of Inst lines. Now both surfaces list
+/// every change (the GUI in a scrolling sheet).
+fn preview_changes(sim: &str) -> Vec<String> {
+    sim.lines()
+        .filter(|l| l.starts_with("Inst ") || l.starts_with("Remv "))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+// --- PackageKit ---------------------------------------------------------------
+
+enum PkMsg {
+    Progress(String),
+    ProgressPct(u32),
+    Done(String),
+    Failed(String),
+    /// Item I4: the upgradable list (name, old, new, pkg-id)
+    /// plus the source it honestly came from.
+    UpdatesList(Vec<Update>, String),
+}
+
+#[derive(Clone)]
+struct Update {
+    name: String,
+    old: String,
+    new: String,
+    id: String,
+}
+
+/// One installed GUI application for the Installed tab
+/// (item I4): the .desktop entry joined with its owning dpkg
+/// package's version and installed size.
+#[derive(Clone)]
+struct InstalledApp {
+    name: String,
+    icon: String,
+    exec: Vec<String>,
+    /// Full entry for launches (item N3: launch_entry honours
+    /// Terminal=/TryExec=/field codes and reports failures).
+    entry: markhor_core::apps::AppEntry,
+    pkg: String,
+    version: String,
+    size_kb: u64,
+    local: bool, // no owning package (per-user .desktop)
+}
+
+fn dpkg_versions() -> std::collections::HashMap<String, (String, u64)> {
+    let mut out = std::collections::HashMap::new();
+    if let Ok(o) = std::process::Command::new("dpkg-query").args(["-W", "-f=${Package} ${Version} ${Installed-Size}\n"]).output() {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut parts = line.splitn(3, ' ');
+            if let (Some(p), Some(v), Some(s)) = (parts.next(), parts.next(), parts.next()) {
+                out.insert(p.to_string(), (v.to_string(), s.parse().unwrap_or(0)));
+            }
+        }
+    }
+    out
+}
+
+/// The Installed tab's data: every scanned GUI app whose
+/// .desktop file is owned by an installed dpkg package (one
+/// batched dpkg-query -S call), plus Markhor's own per-user apps
+/// (labelled as local installs — they belong to the markhor
+/// package on a real install and resolve there).
+fn load_installed_apps() -> Vec<InstalledApp> {
+    let apps = markhor_core::apps::scan();
+    let versions = dpkg_versions();
+    let dirs = ["/usr/share/applications", "/usr/local/share/applications"];
+    let mut paths: Vec<String> = Vec::new();
+    for a in &apps {
+        for d in dirs {
+            let p = format!("{}/{}.desktop", d, a.id);
+            if std::path::Path::new(&p).exists() {
+                paths.push(p);
+                break;
+            }
+        }
+    }
+    let mut owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if !paths.is_empty() {
+        if let Ok(o) = std::process::Command::new("dpkg-query").arg("-S").args(&paths).output() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Some((pkg, path)) = line.split_once(": ") {
+                    owner.insert(path.trim().to_string(), pkg.trim().to_string());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for a in apps {
+        let mut found: Option<InstalledApp> = None;
+        for d in dirs {
+            let p = format!("{}/{}.desktop", d, a.id);
+            if let Some(pkg) = owner.get(&p) {
+                let (version, size_kb) = versions.get(pkg).cloned().unwrap_or_default();
+                found = Some(InstalledApp {
+                    name: a.name.clone(),
+                    icon: a.icon.clone(),
+                    exec: a.exec.clone(),
+                    entry: a.clone(),
+                    pkg: pkg.clone(),
+                    version,
+                    size_kb,
+                    local: false,
+                });
+                break;
+            }
+        }
+        if let Some(f) = found {
+            out.push(f);
+        } else if a.id.starts_with("markhor-") {
+            // Per-user seeded Markhor apps (dev sessions): they are
+            // part of the markhor package on a real install.
+            out.push(InstalledApp {
+                name: a.name.clone(),
+                icon: a.icon.clone(),
+                exec: a.exec.clone(),
+                entry: a.clone(),
+                pkg: "markhor".into(),
+                version: String::new(),
+                size_kb: 0,
+                local: true,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// PackageKit updates worker (item I4): RefreshCache, then
+/// GetUpdates collecting Package signals; falls back to
+/// `apt list --upgradable` when PackageKit is unreachable,
+/// and says which source produced the list.
+fn pk_updates_thread(tx: Sender<PkMsg>) {
+    let run_pk = || -> Result<Vec<Update>, String> {
+        let conn = zbus::blocking::Connection::system().map_err(|e| format!("no system bus: {}", e))?;
+        let new_tid = |conn: &zbus::blocking::Connection| -> Result<zbus::zvariant::OwnedObjectPath, String> {
+            let pk = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", "/org/freedesktop/PackageKit", "org.freedesktop.PackageKit")
+                .map_err(|e| e.to_string())?;
+            pk.call("CreateTransaction", &()).map_err(|e| format!("PackageKit CreateTransaction: {}", e))
+        };
+        // RefreshCache (its own transaction).
+        {
+            let tid = new_tid(&conn)?;
+            let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
+                .map_err(|e| e.to_string())?;
+            let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+            proxy.call::<_, _, ()>("RefreshCache", &(false)).map_err(|e| format!("PackageKit RefreshCache: {}", e))?;
+            for msg in signals.by_ref() {
+                let member = msg.header().member().map(|m| m.as_str().to_string());
+                match member.as_deref() {
+                    Some("Finished") => break,
+                    Some("ErrorCode") => {
+                        let body = msg.body();
+                        if let Ok((code, details)) = body.deserialize::<(u32, String)>() {
+                            return Err(format!("PackageKit refresh error {}: {}", code, details));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // GetUpdates.
+        let tid = new_tid(&conn)?;
+        let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
+            .map_err(|e| e.to_string())?;
+        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        proxy.call::<_, _, ()>("GetUpdates", &(0u64)).map_err(|e| format!("PackageKit GetUpdates: {}", e))?;
+        let versions = dpkg_versions();
+        let mut out = Vec::new();
+        for msg in signals.by_ref() {
+            let member = msg.header().member().map(|m| m.as_str().to_string());
+            match member.as_deref() {
+                Some("Package") => {
+                    let body = msg.body();
+                    if let Ok((_info, id, _summary)) = body.deserialize::<(u32, String, String)>() {
+                        // package-id = name;version;arch;repo
+                        let mut parts = id.split(';');
+                        if let (Some(name), Some(newv)) = (parts.next(), parts.next()) {
+                            let old = versions.get(name).map(|(v, _)| v.clone()).unwrap_or_default();
+                            out.push(Update { name: name.to_string(), old, new: newv.to_string(), id: id.clone() });
+                        }
+                    }
+                }
+                Some("Finished") => break,
+                Some("ErrorCode") => {
+                    let body = msg.body();
+                    if let Ok((code, details)) = body.deserialize::<(u32, String)>() {
+                        return Err(format!("PackageKit GetUpdates error {}: {}", code, details));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    };
+    match run_pk() {
+        Ok(list) => {
+            let _ = tx.send(PkMsg::UpdatesList(list, "PackageKit".into()));
+        }
+        Err(pk_err) => {
+            // Honest fallback: apt's own upgradable listing.
+            let mut list = Vec::new();
+            if let Ok(o) = std::process::Command::new("apt").args(["list", "--upgradable"]).output() {
+                for line in String::from_utf8_lossy(&o.stdout).lines().skip(1) {
+                    // name/repo new-version arch [upgradable from: old]
+                    let mut parts = line.split_whitespace();
+                    if let (Some(name_repo), Some(newv)) = (parts.next(), parts.next()) {
+                        let name = name_repo.split('/').next().unwrap_or(name_repo).to_string();
+                        let old = line
+                            .split("[upgradable from: ")
+                            .nth(1)
+                            .map(|s| s.trim_end_matches(']').trim().to_string())
+                            .unwrap_or_default();
+                        list.push(Update { name, old, new: newv.to_string(), id: String::new() });
+                    }
+                }
+            }
+            let _ = tx.send(PkMsg::UpdatesList(list, format!("apt list (PackageKit failed: {})", pk_err)));
+        }
+    }
+}
+
+/// UpdatePackages worker (item I4): same hint + single-stream
+/// discipline as install/remove. With no stored package-ids
+/// (apt-fallback list) it resolves each name first.
+fn pk_update_thread(names: Vec<String>, ids: Vec<String>, tx: Sender<PkMsg>) {
+    let progress_tx = tx.clone();
+    let run = move || -> Result<String, String> {
+        let conn = zbus::blocking::Connection::system().map_err(|e| format!("no system bus: {}", e))?;
+        let mut use_ids = ids.into_iter().filter(|i| !i.is_empty()).collect::<Vec<_>>();
+        if use_ids.is_empty() {
+            for n in &names {
+                use_ids.push(pk_resolve(&conn, n)?);
+            }
+        }
+        let tid: zbus::zvariant::OwnedObjectPath = {
+            let pk = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", "/org/freedesktop/PackageKit", "org.freedesktop.PackageKit")
+                .map_err(|e| e.to_string())?;
+            pk.call("CreateTransaction", &()).map_err(|e| format!("PackageKit CreateTransaction: {}", e))?
+        };
+        let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
+            .map_err(|e| e.to_string())?;
+        let _: Result<(), zbus::Error> = proxy.call("SetHints", &(vec!["interactive=true"]));
+        *pk_cancel_slot().lock().unwrap() = Some(tid.to_string());
+        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        proxy
+            .call::<_, _, ()>("UpdatePackages", &(0u64, use_ids))
+            .map_err(|e| format!("PackageKit UpdatePackages: {}", e))?;
+        let _ = progress_tx.send(PkMsg::Progress(format!("Updating {} package(s)…", names.len())));
+        let started = std::time::Instant::now();
+        for msg in signals.by_ref() {
+            if started.elapsed() > std::time::Duration::from_secs(600) {
+                return Err("PackageKit transaction timed out".into());
+            }
+            let member = msg.header().member().map(|m| m.as_str().to_string());
+            match member.as_deref() {
+                Some("Finished") => {
+                    let body = msg.body();
+                    let (exit, _): (u32, u32) = body.deserialize().map_err(|e| e.to_string())?;
+                    if exit == 1 {
+                        return Ok(format!("Updated {}", names.join(", ")));
+                    }
+                    return Err(format!("PackageKit transaction exited with code {}", exit));
+                }
+                Some("ErrorCode") => {
+                    let body = msg.body();
+                    if let Ok((code, details)) = body.deserialize::<(u32, String)>() {
+                        return Err(format!("PackageKit error {}: {}", code, details));
+                    }
+                }
+                Some("ItemProgress") => {
+                    let body = msg.body();
+                    if let Ok((_id, _status, pct)) = body.deserialize::<(String, u32, u32)>() {
+                        if pct <= 100 { let _ = progress_tx.send(PkMsg::ProgressPct(pct)); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err("PackageKit signal stream closed before Finished".into())
+    };
+    match run() {
+        Ok(msg) => {
+            let _ = tx.send(PkMsg::Done(msg));
+        }
+        Err(e) => {
+            let _ = tx.send(PkMsg::Failed(e));
+        }
+    }
+}
+
+/// Resolve a package name to its PackageKit package-id via the
+/// Resolve method (collecting the Package signal).
+fn pk_resolve(conn: &zbus::blocking::Connection, name: &str) -> Result<String, String> {
+    let tid: zbus::zvariant::OwnedObjectPath = {
+        let pk = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", "/org/freedesktop/PackageKit", "org.freedesktop.PackageKit")
+            .map_err(|e| e.to_string())?;
+        pk.call("CreateTransaction", &()).map_err(|e| format!("PackageKit CreateTransaction: {}", e))?
+    };
+    let tx = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
+        .map_err(|e| e.to_string())?;
+    let mut signals = tx.receive_signal("Package").map_err(|e| e.to_string())?;
+    tx.call::<_, _, ()>("Resolve", &(1u64, vec![name])).map_err(|e| format!("PackageKit Resolve: {}", e))?;
+    // The Package signal carries (info u32, package_id String, summary String).
+    let msg = signals.next().ok_or("PackageKit Resolve returned no package")?;
+    let body = msg.body();
+    let (_, pkg_id, _): (u32, String, String) = body.deserialize().map_err(|e| e.to_string())?;
+    Ok(pkg_id)
+}
+
+/// Live transaction path for Cancel (set by worker threads).
+fn pk_cancel_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+fn pk_cancel_current() {
+    let tid = pk_cancel_slot().lock().unwrap().clone();
+    if let Some(tid) = tid {
+        std::thread::spawn(move || {
+            if let Ok(conn) = zbus::blocking::Connection::system() {
+                if let Ok(proxy) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction") {
+                    let _: Result<(), zbus::Error> = proxy.call("Cancel", &());
+                    println!("STORE_PK_CANCEL_SENT");
+                }
+            }
+        });
+    }
+}
+fn pk_transact(action: &str, name: String, tx: Sender<PkMsg>) {
+    let progress_tx = tx.clone();
+    let run = move || -> Result<String, String> {
+        let conn = zbus::blocking::Connection::system().map_err(|e| format!("no system bus: {}", e))?;
+        let pkg_id = pk_resolve(&conn, &name)?;
+        let tid: zbus::zvariant::OwnedObjectPath = {
+            let pk = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", "/org/freedesktop/PackageKit", "org.freedesktop.PackageKit")
+                .map_err(|e| e.to_string())?;
+            pk.call("CreateTransaction", &()).map_err(|e| format!("PackageKit CreateTransaction: {}", e))?
+        };
+        let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
+            .map_err(|e| e.to_string())?;
+        // Interactive hint BEFORE the mutating call (polkit prompt).
+        let _: Result<(), zbus::Error> = proxy.call("SetHints", &(vec!["interactive=true"]));
+        *pk_cancel_slot().lock().unwrap() = Some(tid.to_string());
+        // ONE stream for ALL of the transaction's signals: two
+        // per-member streams race on the shared connection and
+        // swallow each other's messages (see the wait loop note).
+        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let ids = vec![pkg_id];
+        match action {
+            "install" => proxy
+                .call::<_, _, ()>("InstallPackages", &(0u64, ids))
+                .map_err(|e| format!("PackageKit InstallPackages: {}", e))?,
+            _ => proxy
+                .call::<_, _, ()>("RemovePackages", &(0u64, ids, true, false))
+                .map_err(|e| format!("PackageKit RemovePackages: {}", e))?,
+        }
+        let _ = progress_tx.send(PkMsg::Progress(format!("{} {}: transaction running…", action, name)));
+        // Wait for the transaction's Finished / ErrorCode on the
+        // single all-signals stream, matching by member name.
+        // v0.0.9 fix (VPS-proven): the original loop polled two
+        // per-member zbus streams with blocking next() calls — the
+        // ErrorCode poll blocked forever on success, and parallel
+        // streams swallow each other's messages — so the UI sat at
+        // "transaction running…" after dpkg had already committed
+        // the install. Liveness deadline: 600 s without completion
+        // (progress signals keep arriving during healthy runs).
+        let started = std::time::Instant::now();
+        for msg in signals.by_ref() {
+            if started.elapsed() > std::time::Duration::from_secs(600) {
+                return Err("PackageKit transaction timed out".into());
+            }
+            let member = msg.header().member().map(|m| m.as_str().to_string());
+            match member.as_deref() {
+                Some("Finished") => {
+                    let body = msg.body();
+                    // PackageKit Finished = (exit u32, runtime u32).
+                    let (exit, _): (u32, u32) = body.deserialize().map_err(|e| e.to_string())?;
+                    // v0.0.16: timestamp the Finished receipt so a
+                    // slow row refresh can be attributed (backend
+                    // latency vs UI reload) from the log alone.
+                    println!(
+                        "STORE_PK_FINISHED action={} pkg={} exit={} elapsed_ms={}",
+                        action,
+                        name,
+                        exit,
+                        started.elapsed().as_millis()
+                    );
+                    if exit == 1 {
+                        return Ok(format!("{} {} completed", action, name));
+                    }
+                    return Err(format!("PackageKit transaction exited with code {}", exit));
+                }
+                Some("ErrorCode") => {
+                    let body = msg.body();
+                    if let Ok((code, details)) = body.deserialize::<(u32, String)>() {
+                        return Err(format!("PackageKit error {}: {}", code, details));
+                    }
+                }
+                Some("ItemProgress") => {
+                    let body = msg.body();
+                    if let Ok((_id, _status, pct)) = body.deserialize::<(String, u32, u32)>() {
+                        if pct <= 100 { let _ = progress_tx.send(PkMsg::ProgressPct(pct)); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err("PackageKit signal stream closed before Finished".into())
+    };
+    match run() {
+        Ok(msg) => {
+            let _ = tx.send(PkMsg::Done(msg));
+        }
+        Err(e) => {
+            let _ = tx.send(PkMsg::Failed(e));
+        }
+    }
+}
+
+// --- App ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Browse,
+    Installed,
+    Updates,
+}
+
+/// v0.0.19: shared control states, read against the PREVIOUS
+/// frame's complete hit list (the current one is still being
+/// built while drawing).
+#[allow(clippy::too_many_arguments)]
+fn btn_dis(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, disabled: bool, m: &Metrics, t: &Theme) {
+    let mut st = tr.state(prev, action);
+    st.disabled = disabled;
+    markhor_appkit::button_state(ctx, hits, x, y, w, label, active, action, st, m, t);
+}
+#[allow(clippy::too_many_arguments)]
+fn btn(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, m: &Metrics, t: &Theme) {
+    btn_dis(tr, prev, hits, ctx, x, y, w, label, active, action, false, m, t);
+}
+#[allow(clippy::too_many_arguments)]
+fn field(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, x: i32, y: i32, w: i32, text: &str, cursor: usize, focused: bool, placeholder: &str, action: &str, m: &Metrics, t: &Theme) {
+    let mut st = tr.state(prev, action);
+    let focused = focused || st.focused;
+    st.focused = focused;
+    markhor_appkit::text_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, st, m, t);
+}
+
+struct Store {
+    conn: markhor_appkit::Conn,
+    win: Window,
+    w: i32,
+    h: i32,
+    theme: LiveTheme,
+    icons: markhor_render::IconCache,
+    hits: Hits,
+    prev_hits: Hits,
+    tracker: HoverTracker,
+    last_caret_draw: std::time::Instant,
+    catalogue: Vec<Pkg>,
+    installed: HashSet<String>,
+    category: String, // "all" | "installed" | section name
+    query: String,
+    query_c: usize,
+    focus_search: bool,
+    selected: Option<String>,
+    scroll: i32,
+    /// v0.0.79 list scrollbar thumb drag: (grab offset,
+    /// track_y, track_h, thumb_h, max_off), same shape as
+    /// the other apps' sb_drag, plus the last-scroll
+    /// instant for scrollbar_visibility.
+    sb_drag: Option<(i32, i32, i32, i32, i32)>,
+    last_scroll: std::time::Instant,
+    /// v0.0.80 Browse category sidebar scroll offset, in
+    /// rows, with its own thumb drag + last-scroll instant
+    /// (the sidebar and the list scroll independently).
+    cat_scroll: i32,
+    cat_sb_drag: Option<(i32, i32, i32, i32, i32)>,
+    last_cat_scroll: std::time::Instant,
+    /// v0.0.101 Preview sheet: (package, every simulated
+    /// change), row scroll offset, thumb drag and
+    /// last-scroll instant for scrollbar_visibility.
+    preview: Option<(String, Vec<String>)>,
+    preview_scroll: i32,
+    preview_sb_drag: Option<(i32, i32, i32, i32, i32)>,
+    last_preview_scroll: std::time::Instant,
+    status: String,
+    busy: bool,
+    pk_rx: Receiver<PkMsg>,
+    pk_tx: Sender<PkMsg>,
+    // Item I4: App Center tabs.
+    tab: Tab,
+    installed_apps: Vec<InstalledApp>,
+    updates: Vec<Update>,
+    updates_state: u8, // 0 not loaded, 1 loading, 2 loaded
+    updates_source: String,
+    // Item I1/I3: row context menu.
+    menu: markhor_appkit::ContextMenu,
+    menu_pkg: Option<String>,
+    // v0.0.16: category list cached after catalogue load (was
+    // rebuilt from ~90k packages on every draw).
+    categories: Vec<String>,
+    // v0.0.16: last installed-set poll while a transaction runs.
+    last_busy_poll: std::time::Instant,
+    // v0.0.16: catalogue still loading (loading state drawn).
+    loading: bool,
+    /// v0.0.20: catalogue load runs on a thread; result arrives
+    /// here so the window stays responsive (busy cursor) instead
+    /// of blocking the event loop for the whole apt-cache dump.
+    load_rx: Option<std::sync::mpsc::Receiver<(Vec<Pkg>, HashSet<String>, Vec<InstalledApp>)>>,
+    sort: u8, // 0 name, 1 size, 2 installed first
+    detail: Option<String>,
+    progress_pct: Option<u32>,
+    last_failed: Option<(String, String)>,
+    vis_cache: Vec<usize>,
+    vis_key: String,
+    clip: markhor_appkit::Clipboard,
+    // v0.0.128 last logged detail-pane name geometries.
+    detail_name_log: Vec<String>,
+    /// v0.0.185 deduped empty-state geometry log.
+    empty_log: String,
+    /// v0.0.197 deduped toolbar/detail geometry log.
+    geom_log: String,
+    scene: markhor_render::scene::Scene,
+    hits_painted: bool,
+}
+
+/// v0.0.79 Store list scrollbar. Audit: the shared
+/// pixel scroll offset (Browse catalogue / Installed /
+/// Updates, one offset for the three tab lists) was
+/// wheel-only — ButtonPress detail 4/5 anywhere in the
+/// window (toolbar, sidebar and detail page included),
+/// clamped only at the top in the handler (draw()
+/// clamped the painted offset, so the wheel kept
+/// accumulating past the end), with no painted thumb,
+/// no thumb drag and no track click. Worse, the row
+/// painters used the ABSOLUTE row index for the row's
+/// y (`list_y + vi * row_h - scroll % row_h` after
+/// `enumerate().skip(scroll / row_h)`), so scrolling
+/// down pushed the rows DOWN the window instead of up
+/// — a few wheel notches left a growing blank gap at
+/// the list top and rows fell off the bottom. Same
+/// pattern as Voice Notes v0.0.78, in pixel units (the
+/// offset stays pixels; view = visible rows * row_h,
+/// max = hidden rows * row_h, page = one viewport):
+/// shared appkit scrollbar math, one geometry helper
+/// shared by painting and the press hit-test. The
+/// Browse category sidebar still truncates at the fold
+/// (named deferred, next in this pattern).
+/// v0.0.128 Detail/status pane name + version bound.
+/// Audit: the Browse detail pane painted
+/// "{name} {version}" unbounded via draw_text at
+/// (px, dy + 10) while the description below it was
+/// already boxed to pw; the longest catalogue line
+/// (google-android-platform-34-upsidedowncakeprivacy
+/// sandbox-installer + its version, 119 chars) ran
+/// past the window edge at narrow widths. Now the
+/// line ellipsises into pw — the same content width
+/// as the description and status lines below it,
+/// ending 20 before the right edge — ink at the same
+/// origin, so a line that fits paints exactly as
+/// before.
+fn detail_name_max_w(pw: i32) -> f64 {
+    (pw as f64).max(0.0)
+}
+
+/// v0.0.185 Store empty-state geometry. Audit: all
+/// four empty states (Browse loading / no-results,
+/// Installed, Updates) used the fixed 600 px box
+/// centred at (px+w)/2, so at narrow widths it
+/// clipped past the pane (at 700 wide: box 160..760
+/// against the 220..680 pane) and sat 10 px right
+/// of the pane centre even at the default 980.
+/// Neighbour audit at font_size 17 / narrow: the
+/// row/state/status text widths (pw-190, pw-300,
+/// pw-260, pw) and row hit widths could go
+/// negative, the Installed/Updates headings were
+/// unbounded draw_text, and the Browse search
+/// field's 120 px floor pushed the clear button
+/// over the Sort button at narrow widths. Now the
+/// empty box is capped at store_empty_max_width
+/// and centred on the pane (the default 600 px box
+/// is exact at 980 wide), text/hit widths clamp
+/// at 0, headings ellipsise inside the pane, and
+/// the search field yields to the measured toolbar
+/// (the result count drops out before the field
+/// collapses at narrow/font 17), the
+/// Installed/Updates sub line moves below the
+/// grown heading ink, and the Updates
+/// Refresh/Update All buttons grow to their
+/// measured labels (exact at default width).
+/// Pure; STORE_EMPTY
+/// logs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EmptyGeom {
+    cx: i32,
+    w: i32,
+}
+
+fn store_empty_geom(px: i32, pw: i32,
+                    m: &markhor_theme::Metrics) -> EmptyGeom {
+    let pw = pw.max(0);
+    EmptyGeom {
+        cx: px + pw / 2,
+        w: m.store_empty_max_width.max(0).min(pw),
+    }
+}
+
+/// Pane text width past a fixed inset, clamped at
+/// 0 (was pw-inset, negative at degenerate widths).
+fn pane_text_w(pw: i32, inset: i32) -> i32 {
+    (pw - inset).max(0)
+}
+
+/// v0.0.223 content pane geometry (pure):
+/// content_edge_padding was documented, shipped
+/// in every theme and already a Theme Editor
+/// slider, but consumed nowhere — editing it
+/// changed nothing. The Store content pane
+/// hard-coded exactly that inset at all five
+/// sites (browse, detail, installed, updates,
+/// preview sheet: px = sidebar + 20,
+/// pw = w - px - 20), so the token now drives
+/// it with default rendering exact. The pad
+/// clamps at 0 and the pane width never goes
+/// negative, so an extreme pad at a narrow
+/// width shrinks the pane instead of painting
+/// past the window edge.
+fn content_pane(sw: i32, w: i32,
+                m: &markhor_theme::Metrics) -> (i32, i32) {
+    let pad = m.content_edge_padding.max(0);
+    let px = sw + pad;
+    (px, (w - px - pad).max(0))
+}
+
+/// Browse toolbar geometry (pure): search field +
+/// clear + Sort + Refresh + result count,
+/// right-aligned from measured widths. The search
+/// field was floored at 120 px, so the clear
+/// button overlapped Sort at narrow widths; with
+/// the floor simply removed it collapsed to a
+/// caret sliver at narrow/font 17. Now the result
+/// count drops out first when the field would
+/// fall below SEARCH_MIN_W. v0.0.197: at narrow
+/// 480 (pane 240) / font_size 17 even that left
+/// Sort painting over the sidebar with the
+/// search field collapsed to 0, so search, Sort
+/// and Refresh now shrink proportionally inside
+/// the pane (labels ellipsise in-button, every
+/// control reachable). Exact at the default
+/// width (count shown, same positions) and at
+/// every width where the count-drop layout
+/// already kept the field usable.
+const SEARCH_MIN_W: i32 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolbarGeom {
+    search_w: i32,
+    sort_x: i32,
+    sort_w: i32,
+    refresh_x: i32,
+    refresh_w: i32,
+    count_x: i32,
+    show_count: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn browse_toolbar(px: i32, pw: i32, count_w: i32,
+                  refresh_w: i32, sort_w: i32, gap: i32,
+                  clear_w: i32) -> ToolbarGeom {
+    let layout = |count_w: i32| {
+        let count_x = px + pw - count_w;
+        let refresh_x = count_x - gap - refresh_w;
+        let sort_x = refresh_x - gap - sort_w;
+        (sort_x - gap - clear_w - gap - px,
+         sort_x, refresh_x, count_x)
+    };
+    let (search_w, sort_x, refresh_x, count_x) =
+        layout(count_w);
+    if search_w >= SEARCH_MIN_W {
+        return ToolbarGeom { search_w, sort_x, sort_w,
+                             refresh_x, refresh_w,
+                             count_x, show_count: true };
+    }
+    let (search_w, sort_x, refresh_x, count_x) = layout(0);
+    if search_w >= SEARCH_MIN_W {
+        return ToolbarGeom { search_w, sort_x, sort_w,
+                             refresh_x, refresh_w,
+                             count_x, show_count: false };
+    }
+    // v0.0.197 proportional shrink: the pane holds
+    // search + clear + Sort + Refresh + 3 gaps.
+    let avail = (pw - clear_w - 3 * gap).max(0);
+    let desired = SEARCH_MIN_W + sort_w.max(0)
+        + refresh_w.max(0);
+    let scale = |v: i32| if desired > 0 {
+        (v.max(0) as i64 * avail as i64 / desired as i64)
+            as i32
+    } else { 0 };
+    let search_w = scale(SEARCH_MIN_W).min(avail);
+    let sort_w2 = scale(sort_w).min(avail - search_w);
+    let refresh_w2 = avail - search_w - sort_w2;
+    let sort_x = px + search_w + gap + clear_w + gap;
+    let refresh_x = sort_x + sort_w2 + gap;
+    ToolbarGeom { search_w, sort_x, sort_w: sort_w2,
+                  refresh_x, refresh_w: refresh_w2,
+                  count_x: px + pw, show_count: false }
+}
+
+/// v0.0.197 Store detail action row + Screenshots
+/// card geometry (pure). The row was fixed
+/// offsets from bx=px+88 (Open/Install 96,
+/// Remove at +104, Preview changes at +208
+/// width 150, right edge bx+358) and the card a
+/// fixed 300 px, so at narrow 480 (px=220,
+/// pw=240) Preview changes painted and
+/// hit-tested entirely past the window edge,
+/// Remove crossed it, and the card/text clipped
+/// at the edge. Now the row shrinks
+/// proportionally inside the pane (exact at the
+/// default 980) and the card is capped by
+/// store_detail_card_max_width to the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailGeom {
+    a_x: i32,
+    a_w: i32,
+    b_x: i32,
+    b_w: i32,
+    preview_x: i32,
+    preview_w: i32,
+    card_w: i32,
+    card_text_w: i32,
+}
+
+fn store_detail_geom(px: i32, pw: i32,
+                     m: &markhor_theme::Metrics) -> DetailGeom {
+    let bx = px + 88;
+    let avail = (px + pw.max(0) - bx).max(0);
+    let total = 358;
+    let (a_w, b_off, b_w, p_off) = if avail >= total {
+        (96, 104, 96, 208)
+    } else {
+        let scale = |v: i32| (v as i64 * avail as i64
+            / total as i64) as i32;
+        (scale(96), scale(104), scale(96), scale(208))
+    };
+    let preview_x = bx + p_off;
+    let card_w = m.store_detail_card_max_width.max(0)
+        .min(pw.max(0));
+    DetailGeom {
+        a_x: bx, a_w,
+        b_x: bx + b_off, b_w,
+        preview_x,
+        preview_w: if avail >= total { 150 }
+                   else { (bx + avail - preview_x).max(0) },
+        card_w,
+        card_text_w: (card_w - 32).max(0),
+    }
+}
+
+/// v0.0.197 Updates header buttons (pure):
+/// Refresh + Update All right-aligned in the
+/// pane, shrinking proportionally when their
+/// measured widths exceed it (they painted over
+/// the heading/sub-line at narrow/font 17).
+/// Exact when they fit. Returns
+/// (refresh_x, refresh_w, all_x, all_w) relative
+/// to the pane left edge.
+fn updates_header_geom(pw: i32, refresh_w: i32,
+                       all_w: i32, gap: i32)
+    -> (i32, i32, i32, i32) {
+    let pw = pw.max(0);
+    let total = refresh_w.max(0)
+        + if all_w > 0 { gap + all_w.max(0) } else { 0 };
+    if total <= pw {
+        return (pw - total, refresh_w.max(0),
+                pw - all_w.max(0), all_w.max(0));
+    }
+    let avail = (pw - if all_w > 0 { gap } else { 0 })
+        .max(0);
+    let denom = (refresh_w.max(0) + all_w.max(0)).max(1);
+    let rw = (refresh_w.max(0) as i64 * avail as i64
+        / denom as i64) as i32;
+    let aw = avail - rw;
+    (0, rw, (rw + if all_w > 0 { gap } else { 0 }).min(pw), aw)
+}
+
+/// Installed/Updates sub-line y: below the heading
+/// ink at large text (the fixed y=38 overlapped
+/// the font_size 17 heading), exact 38 at default.
+fn heading_sub_y(m: &markhor_theme::Metrics) -> i32 {
+    let ink = markhor_render::line_height(m, m.font_size + 2.0);
+    ((16.0 + ink + 2.0).ceil() as i32).max(38)
+}
+
+fn list_row_h(m: &markhor_theme::Metrics) -> i32 { m.large_row_height }
+
+/// (list_y, visible whole rows) per tab — the exact
+/// numbers the three painters use.
+fn list_geometry(tab: Tab, h: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
+    match tab {
+        // Detail/status pane reserved below (150 px).
+        Tab::Browse => (58, ((h - 58 - 150) / list_row_h(&m)).max(1)),
+        Tab::Installed | Tab::Updates => {
+            (66, ((h - 66 - 40) / list_row_h(&m)).max(1))
+        }
+    }
+}
+
+struct ListScrollbar {
+    track_x: i32,
+    track_y: i32,
+    track_h: i32,
+    thumb_y: i32,
+    thumb_h: i32,
+    max_off: i32,
+    page: i32,
+}
+
+fn list_scrollbar(w: i32, h: i32, tab: Tab, total: usize, off: i32, m: &markhor_theme::Metrics) -> Option<ListScrollbar> {
+    let (list_y, view_rows) = list_geometry(tab, h, m);
+    let view_h = view_rows * list_row_h(m);
+    let max_off = (total as i32 - view_rows).max(0) * list_row_h(m);
+    if max_off <= 0 || view_h <= 0 {
+        return None;
+    }
+    let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+        list_y, view_h, view_h, max_off, off.clamp(0, max_off));
+    // Thumb painted 6 px wide in the gutter right of
+    // the rows (rows and their Install/Open/Update
+    // buttons end at w-20, so the thumb at w-14 is
+    // clear of both); the press is checked before the
+    // row/button hits.
+    Some(ListScrollbar {
+        track_x: w - 14, track_y: list_y, track_h: view_h,
+        thumb_y, thumb_h, max_off, page: view_h,
+    })
+}
+
+/// v0.0.80 Browse category sidebar scrollbar. Audit:
+/// the category list (~142 sections on this machine)
+/// was painted from y=144 at a 31 px pitch and simply
+/// truncated at the fold — 15 rows reachable in a
+/// 620 px window, the rest unreachable by any means
+/// (no offset, no wheel, no thumb), unlike macOS.
+/// The sidebar now genuinely scrolls in row units with
+/// the shared appkit scrollbar math, one geometry
+/// helper shared by painting and the press hit-test,
+/// mirroring the v0.0.79 list.
+const CAT_TOP: i32 = 144;
+fn cat_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
+fn cat_row_h(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height - m.spacing_xs }
+
+fn cat_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
+    // Painted rows: y = 144, 175, ... while the row top
+    // stays <= h-40 (the old draw loop's break).
+    ((h - 40 - CAT_TOP).max(0) / cat_pitch(&m) + 1).max(1)
+}
+
+fn cat_scrollbar(sw: i32, h: i32, total: usize, off: i32, m: &markhor_theme::Metrics) -> Option<ListScrollbar> {
+    let visible = cat_visible_rows(h, &m);
+    let max_off = total as i32 - visible;
+    if max_off <= 0 {
+        return None;
+    }
+    let track_h = (visible - 1) * cat_pitch(&m) + cat_row_h(&m);
+    let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+        CAT_TOP, track_h, visible, max_off, off.clamp(0, max_off));
+    // Thumb painted 6 px wide at the sidebar's right
+    // edge (category text ends well clear of it); the
+    // press is checked before the category row hits.
+    Some(ListScrollbar {
+        track_x: sw - 10, track_y: CAT_TOP, track_h,
+        thumb_y, thumb_h, max_off, page: visible,
+    })
+}
+
+/// v0.0.101 Preview sheet geometry: an 8-row viewport
+/// over every simulated change, sheet anchored above
+/// the status line in the content column. One helper
+/// shared by painting, wheel and press hit-tests.
+const PREVIEW_ROWS: i32 = 8;
+fn preview_row_h(m: &markhor_theme::Metrics) -> i32 { m.dense_row_height }
+const PREVIEW_HEAD_H: i32 = 40;
+
+fn preview_panel(sw: i32, w: i32, h: i32, m: &markhor_theme::Metrics) -> (i32, i32, i32, i32) {
+    let (px, pw) = content_pane(sw, w, m);
+    let ph = PREVIEW_HEAD_H + PREVIEW_ROWS * preview_row_h(&m) + 12;
+    (px, (h - 34 - ph).max(0), pw, ph)
+}
+
+fn preview_scrollbar(sw: i32, w: i32, h: i32, total: usize, off: i32, m: &markhor_theme::Metrics) -> Option<ListScrollbar> {
+    let (px, py, pw, _ph) = preview_panel(sw, w, h, m);
+    let max_off = total as i32 - PREVIEW_ROWS;
+    if max_off <= 0 {
+        return None;
+    }
+    let track_y = py + PREVIEW_HEAD_H;
+    let track_h = PREVIEW_ROWS * preview_row_h(&m);
+    let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+        track_y, track_h, PREVIEW_ROWS, max_off, off.clamp(0, max_off));
+    Some(ListScrollbar {
+        track_x: px + pw - 14, track_y, track_h,
+        thumb_y, thumb_h, max_off, page: PREVIEW_ROWS,
+    })
+}
+
+impl Store {
+    /// Rows in the current tab's list (0 on the detail
+    /// page, which has no list).
+    fn list_total(&mut self) -> usize {
+        if self.detail.is_some() {
+            return 0;
+        }
+        match self.tab {
+            Tab::Browse => self.visible().len(),
+            Tab::Installed => self.installed_apps.len(),
+            Tab::Updates => self.updates.len(),
+        }
+    }
+
+    fn scrollbar_shown(&self, m: &Metrics) -> bool {
+        match m.scrollbar_visibility.as_str() {
+            "when-scrolling" => {
+                self.sb_drag.is_some()
+                    || self.last_scroll.elapsed().as_millis() < 1200
+            }
+            _ => true,
+        }
+    }
+
+    /// v0.0.79 list scrollbar press: thumb press drags
+    /// (grab offset preserved, no jump), track click
+    /// pages/jumps per scrollbar_click, only while
+    /// shown, checked before the row/button hits.
+    fn scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        let m = self.theme.metrics.clone();
+        if !self.scrollbar_shown(&m) {
+            return false;
+        }
+        let total = self.list_total();
+        let Some(sb) = list_scrollbar(self.w, self.h, self.tab, total, self.scroll, &self.theme.metrics)
+        else {
+            return false;
+        };
+        if x < sb.track_x - m.spacing_xs
+            || x >= self.w
+            || y < sb.track_y || y >= sb.track_y + sb.track_h {
+            return false;
+        }
+        self.last_scroll = std::time::Instant::now();
+        if y >= sb.thumb_y && y < sb.thumb_y + sb.thumb_h {
+            self.sb_drag = Some((y - sb.thumb_y, sb.track_y, sb.track_h, sb.thumb_h, sb.max_off));
+            println!("STORE_SB_DRAG_BEGIN offset={} max={} grab={}",
+                self.scroll.clamp(0, sb.max_off), sb.max_off, y - sb.thumb_y);
+        } else {
+            let next = markhor_appkit::scrollbar_click_scroll(
+                y, sb.track_y, sb.track_h,
+                self.scroll.clamp(0, sb.max_off), sb.max_off, sb.page,
+                m.scrollbar_click == "position");
+            self.scroll = next;
+            println!("STORE_SB_TRACK offset={} max={}", next, sb.max_off);
+        }
+        self.draw();
+        true
+    }
+
+    /// v0.0.79: paint the list scrollbar thumb (shared
+    /// appkit math, one geometry helper for paint +
+    /// hit-test), only while shown per
+    /// scrollbar_visibility.
+    fn paint_scrollbar(&self, ctx: &cairo::Context, m: &Metrics, t: &Theme, total: usize) {
+        if self.scrollbar_shown(m) {
+            if let Some(sb) = list_scrollbar(self.w, self.h, self.tab, total, self.scroll, &self.theme.metrics) {
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
+                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+            }
+        }
+    }
+
+    fn cat_scrollbar_shown(&self, m: &Metrics) -> bool {
+        match m.scrollbar_visibility.as_str() {
+            "when-scrolling" => {
+                self.cat_sb_drag.is_some()
+                    || self.last_cat_scroll.elapsed().as_millis() < 1200
+            }
+            _ => true,
+        }
+    }
+
+    /// v0.0.80 category sidebar scrollbar press: thumb
+    /// press drags (grab offset preserved, no jump),
+    /// track click pages/jumps per scrollbar_click, only
+    /// while shown and only on Browse, checked before
+    /// the category row hits.
+    fn cat_scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        if self.tab != Tab::Browse || self.detail.is_some() {
+            return false;
+        }
+        let m = self.theme.metrics.clone();
+        if !self.cat_scrollbar_shown(&m) {
+            return false;
+        }
+        let sw = m.store_sidebar_width.min(self.w);
+        let total = self.categories().len();
+        let Some(sb) = cat_scrollbar(sw, self.h, total, self.cat_scroll, &self.theme.metrics)
+        else {
+            return false;
+        };
+        if x < sb.track_x - m.spacing_xs
+            || x >= sw
+            || y < sb.track_y || y >= sb.track_y + sb.track_h {
+            return false;
+        }
+        self.last_cat_scroll = std::time::Instant::now();
+        if y >= sb.thumb_y && y < sb.thumb_y + sb.thumb_h {
+            self.cat_sb_drag = Some((y - sb.thumb_y, sb.track_y, sb.track_h, sb.thumb_h, sb.max_off));
+            println!("STORE_CAT_SB_DRAG_BEGIN offset={} max={} grab={}",
+                self.cat_scroll.clamp(0, sb.max_off), sb.max_off, y - sb.thumb_y);
+        } else {
+            let next = markhor_appkit::scrollbar_click_scroll(
+                y, sb.track_y, sb.track_h,
+                self.cat_scroll.clamp(0, sb.max_off), sb.max_off, sb.page,
+                m.scrollbar_click == "position");
+            self.cat_scroll = next;
+            println!("STORE_CAT_SB_TRACK offset={} max={}", next, sb.max_off);
+        }
+        self.draw();
+        true
+    }
+
+    /// v0.0.80: paint the category sidebar thumb, only
+    /// while shown per scrollbar_visibility.
+    fn paint_cat_scrollbar(&self, ctx: &cairo::Context, m: &Metrics, t: &Theme, total: usize) {
+        if self.cat_scrollbar_shown(m) {
+            let sw = m.store_sidebar_width.min(self.w);
+            if let Some(sb) = cat_scrollbar(sw, self.h, total, self.cat_scroll, &self.theme.metrics) {
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
+                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+            }
+        }
+    }
+
+    fn preview_scrollbar_shown(&self, m: &Metrics) -> bool {
+        match m.scrollbar_visibility.as_str() {
+            "when-scrolling" => {
+                self.preview_sb_drag.is_some()
+                    || self.last_preview_scroll.elapsed().as_millis() < 1200
+            }
+            _ => true,
+        }
+    }
+
+    /// v0.0.101 Preview sheet scrollbar press: thumb
+    /// drag (grab preserved), track click pages/jumps
+    /// per scrollbar_click, only while shown, checked
+    /// before the row/button hits under the sheet.
+    fn preview_scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        let Some((_, changes)) = &self.preview else { return false };
+        let total = changes.len();
+        let m = self.theme.metrics.clone();
+        if !self.preview_scrollbar_shown(&m) {
+            return false;
+        }
+        let sw = m.store_sidebar_width.min(self.w);
+        let Some(sb) = preview_scrollbar(sw, self.w, self.h, total, self.preview_scroll, &self.theme.metrics)
+        else {
+            return false;
+        };
+        if x < sb.track_x - m.spacing_xs
+            || x >= sb.track_x + 14
+            || y < sb.track_y || y >= sb.track_y + sb.track_h {
+            return false;
+        }
+        self.last_preview_scroll = std::time::Instant::now();
+        if y >= sb.thumb_y && y < sb.thumb_y + sb.thumb_h {
+            self.preview_sb_drag = Some((y - sb.thumb_y, sb.track_y, sb.track_h, sb.thumb_h, sb.max_off));
+            println!("STORE_PREVIEW_SB_DRAG_BEGIN offset={} max={} grab={}",
+                self.preview_scroll.clamp(0, sb.max_off), sb.max_off, y - sb.thumb_y);
+        } else {
+            let next = markhor_appkit::scrollbar_click_scroll(
+                y, sb.track_y, sb.track_h,
+                self.preview_scroll.clamp(0, sb.max_off), sb.max_off, sb.page,
+                m.scrollbar_click == "position");
+            self.preview_scroll = next;
+            println!("STORE_PREVIEW_SB_TRACK offset={} max={}", next, sb.max_off);
+        }
+        self.draw();
+        true
+    }
+
+    /// v0.0.101: paint the Preview sheet — every
+    /// simulated change in an 8-row scrolling viewport
+    /// (was the first 4 joined into the status line),
+    /// header with the true count, Close button, gutter
+    /// thumb per scrollbar_visibility. Painted last so
+    /// its hits sit above the page beneath.
+    fn draw_preview(&mut self, ctx: &cairo::Context, m: &Metrics, t: &Theme) {
+        let Some((name, changes)) = self.preview.clone() else { return };
+        let sw = m.store_sidebar_width.min(self.w);
+        let (px, py, pw, ph) = preview_panel(sw, self.w, self.h, &self.theme.metrics);
+        let max_off = (changes.len() as i32 - PREVIEW_ROWS).max(0);
+        self.preview_scroll = self.preview_scroll.clamp(0, max_off);
+        markhor_render::fill_rounded(ctx, px as f64, py as f64, pw as f64, ph as f64,
+            m.radius_lg, t.colors.c(&t.colors.surface));
+        markhor_render::stroke_rounded(ctx, px as f64, py as f64, pw as f64, ph as f64,
+            m.radius_lg, t.colors.c(&t.colors.border), 1.0);
+        let head = if changes.is_empty() {
+            format!("Preview {}: no changes (or simulation unavailable)", name)
+        } else {
+            format!("Preview {}: {} change(s)", name, changes.len())
+        };
+        markhor_render::draw_text_box_vcenter(ctx, (px + 16) as f64, py as f64,
+            (pw - 130) as f64, PREVIEW_HEAD_H as f64, &m.font_family,
+            m.font_size, markhor_render::Weight::Semibold,
+            t.colors.c(&t.colors.text), &head, false);
+        btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx,
+            px + pw - 96, py + 6, 80, "Close", false, "preview:close", m, t);
+        // Swallow clicks on the sheet body (above the
+        // page hits beneath, below Close/scrollbar).
+        self.hits.push_kind(px, py + PREVIEW_HEAD_H, pw,
+            ph - PREVIEW_HEAD_H, "preview:sheet", HitKind::Plain);
+        if changes.is_empty() {
+            markhor_render::draw_text_box(ctx, (px + 16) as f64,
+                (py + PREVIEW_HEAD_H + 8) as f64, (pw - 32) as f64,
+                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "The read-only apt simulation reported no installs or removals for this package.", false);
+        }
+        for (i, line) in changes.iter().skip(self.preview_scroll as usize)
+            .take(PREVIEW_ROWS as usize).enumerate() {
+            let ry = py + PREVIEW_HEAD_H + i as i32 * preview_row_h(&m);
+            markhor_render::draw_text_box_vcenter(ctx, (px + 16) as f64, ry as f64,
+                (pw - 44) as f64, preview_row_h(&m) as f64, &m.font_family,
+                m.small_font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), line, false);
+        }
+        if self.preview_scrollbar_shown(m) {
+            if let Some(sb) = preview_scrollbar(sw, self.w, self.h, changes.len(), self.preview_scroll, &self.theme.metrics) {
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
+                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+            }
+        }
+    }
+
+    fn categories(&self) -> Vec<String> {
+        // Item I4: "installed" left the category list — the
+        // Installed TAB is that view now, with real management.
+        // v0.0.16: cached at load; the scan is over ~90k rows.
+        if !self.categories.is_empty() {
+            return self.categories.clone();
+        }
+        let mut out = vec!["all".to_string()];
+        let mut secs: Vec<String> = self.catalogue.iter().map(|p| p.section.clone()).filter(|s| !s.is_empty()).collect();
+        secs.sort();
+        secs.dedup();
+        out.extend(secs);
+        out
+    }
+
+    fn visible(&mut self) -> Vec<usize> {
+        // v0.0.17 row-lag fix: cache the filtered+sorted index
+        // list; recomputing lowercase scans over ~90k packages
+        // twice per draw made typing/scrolling lag.
+        let key = format!("{}|{}|{}|{}|{}", self.query, self.category, self.sort, self.catalogue.len(), self.installed.len());
+        if key != self.vis_key {
+            let q = self.query.to_lowercase();
+            let mut idx: Vec<usize> = self.catalogue.iter().enumerate()
+                .filter(|(_, p)| match self.category.as_str() {
+                    "all" => true,
+                    "installed" => self.installed.contains(&p.name),
+                    s => p.section == s,
+                })
+                .filter(|(_, p)| q.is_empty() || p.name.to_lowercase().contains(&q) || p.desc.to_lowercase().contains(&q))
+                .map(|(i, _)| i).collect();
+            match self.sort {
+                1 => idx.sort_by(|a, b| self.catalogue[*b].size.cmp(&self.catalogue[*a].size)),
+                2 => idx.sort_by_key(|i| !self.installed.contains(&self.catalogue[*i].name)),
+                _ => {}
+            }
+            self.vis_cache = idx;
+            self.vis_key = key;
+        }
+        self.vis_cache.clone()
+    }
+
+    /// v0.0.48: retained-scene draw. Nodes: backdrop /
+    /// sidebar (tabs + categories) / toolbar (search row,
+    /// tab headings, detail Back) / content (package,
+    /// installed and updates lists, detail body) / status.
+    /// Search typing repaints toolbar + content; hover the
+    /// node holding the row/control; tab and category
+    /// switches sidebar + toolbar + content; Preview
+    /// changes the status node only; an unchanged frame
+    /// paints/presents 0. Catalogue loading, PackageKit
+    /// transactions and the honest blocker are untouched.
+    fn draw(&mut self) {
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let (w, h) = (self.w, self.h);
+        // Control states are read against the previous
+        // frame's complete hit list (as before); clone it
+        // so an unchanged frame keeps its hits for clicks.
+        self.prev_hits = self.hits.clone();
+        // Warm the visible-list cache so the hashes below
+        // are settled within the frame.
+        let vis = self.visible();
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let gen = self.theme.generation;
+        let sw = m.store_sidebar_width.min(w);
+        let caret = markhor_appkit::caret_visible(&m, markhor_appkit::monotonic_ms());
+        let tab_id = match self.tab { Tab::Browse => 0u64, Tab::Installed => 1, Tab::Updates => 2 };
+        let base = |id: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
+            let mut v = VersionBuilder::new();
+            v.u64(gen).str(&t.mode).u64(id);
+            extra(&mut v);
+            NodeSpec::new(id, b, v.finish())
+        };
+        let mut specs: Vec<NodeSpec> = Vec::new();
+        specs.push(base(1, Bounds::new(0, 0, w, h), &|_| {}));
+        {
+            let b = Bounds::new(0, 0, sw, h);
+            let ctl = self.ctl_fp(b);
+            let cats = if self.tab == Tab::Browse && self.detail.is_none() {
+                self.categories().join(";")
+            } else { String::new() };
+            let side = (tab_id, self.updates.len(), self.category.clone(),
+                cats, self.detail.is_some(), self.cat_scroll,
+                self.cat_scrollbar_shown(&m));
+            specs.push(base(2, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).u64(side.0).u64(side.1 as u64).str(&side.2)
+                    .str(&side.3).bool(side.4).i32(side.5).bool(side.6);
+            }));
+        }
+        {
+            let b = Bounds::new(sw, 0, (w - sw).max(0), 58.min(h));
+            let ctl = self.ctl_fp(b);
+            let tool = (tab_id, self.detail.clone().unwrap_or_default(),
+                self.query.clone(), self.query_c, self.focus_search,
+                self.sort, self.loading, self.busy, vis.len(),
+                self.installed_apps.len(), self.updates_state,
+                self.updates.len(), self.updates_source.clone());
+            specs.push(base(3, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).u64(tool.0).str(&tool.1).str(&tool.2)
+                    .u64(tool.3 as u64).bool(tool.4).bool(caret && tool.4)
+                    .u64(tool.5 as u64).bool(tool.6).bool(tool.7)
+                    .u64(tool.8 as u64).u64(tool.9 as u64).u64(tool.10 as u64)
+                    .u64(tool.11 as u64).str(&tool.12);
+            }));
+        }
+        {
+            let b = Bounds::new(sw, 58.min(h), (w - sw).max(0), (h - 58 - 34).max(0));
+            let ctl = self.ctl_fp(b);
+            // Hash only the rows that can be on screen (the
+            // catalogue is ~90k rows; hashing it whole per
+            // frame would defeat the migration).
+            let skip = (self.scroll.max(0) / 52) as usize;
+            let rows: Vec<String> = vis.iter().skip(skip).take(24)
+                .map(|&i| { let p = &self.catalogue[i];
+                    format!("{}|{}|{}|{}", p.name, p.version, p.desc, self.installed.contains(&p.name)) })
+                .collect();
+            let apps: Vec<String> = self.installed_apps.iter().skip(skip).take(24)
+                .map(|a| format!("{}|{}|{}|{}|{}", a.pkg, a.name, a.version, a.size_kb, a.local))
+                .collect();
+            let upds: Vec<String> = self.updates.iter().skip(skip).take(24)
+                .map(|u| format!("{}|{}|{}", u.name, u.old, u.new)).collect();
+            let detail = self.detail.as_ref().map(|name| {
+                let pkg = self.catalogue.iter().find(|p| &p.name == name)
+                    .map(|p| format!("{}|{}|{}|{}|{}", p.version, p.section, p.size, p.desc, p.long_desc))
+                    .unwrap_or_default();
+                let app = self.installed_apps.iter().find(|a| &a.pkg == name)
+                    .map(|a| format!("{}|{}|{}", a.name, a.icon, a.version)).unwrap_or_default();
+                format!("{}|{}|{}|{}", name, pkg, app, self.installed.contains(name))
+            }).unwrap_or_default();
+            let sel = self.selected.as_ref().map(|name| {
+                let pkg = self.catalogue.iter().find(|p| &p.name == name)
+                    .map(|p| format!("{}|{}|{}|{}", p.version, p.section, p.size, p.desc))
+                    .unwrap_or_default();
+                format!("{}|{}", name, pkg)
+            }).unwrap_or_default();
+            let preview_fp = self.preview.as_ref().map(|(n, c)|
+                format!("{}|{}|{}|{}|{}", n, c.len(), self.preview_scroll,
+                    self.preview_scrollbar_shown(&m), c.join(";")))
+                .unwrap_or_default();
+            let content = (tab_id, detail, sel, self.scroll, self.scrollbar_shown(&m),
+                self.category.clone(),
+                self.query.clone(), self.sort, self.loading, self.busy,
+                self.progress_pct.map(|p| p as i64).unwrap_or(-1),
+                self.last_failed.is_some(), rows.join(";"), apps.join(";"),
+                upds.join(";"), self.updates_state, self.installed_apps.len(),
+                self.updates.len(), preview_fp);
+            specs.push(base(4, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).u64(content.0).str(&content.1).str(&content.2)
+                    .i32(content.3).bool(content.4).str(&content.5).str(&content.6)
+                    .u64(content.7 as u64).bool(content.8).bool(content.9)
+                    .i64(content.10).bool(content.11).str(&content.12)
+                    .str(&content.13).str(&content.14).u64(content.15 as u64)
+                    .u64(content.16 as u64).u64(content.17 as u64).str(&content.18);
+            }));
+        }
+        {
+            let b = Bounds::new(sw, (h - 34).max(0), (w - sw).max(0), 34.min(h));
+            let ctl = self.ctl_fp(b);
+            let status = self.status.clone();
+            specs.push(base(5, b, &move |v: &mut VersionBuilder| {
+                v.u64(ctl).str(&status);
+            }));
+        }
+        self.hits_painted = false;
+        let bounds: std::collections::HashMap<u64, Bounds> =
+            specs.iter().map(|s| (s.id, s.bounds)).collect();
+        let mut scene = std::mem::take(&mut self.scene);
+        scene.frame_present_changed_begin();
+        let mut stats = scene.frame_to_surface(w, h, &specs, &mut |id, ctx, _nw, _nh| {
+            self.paint_node(id, ctx, bounds[&id], &m, &t);
+        });
+        scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
+        self.scene = scene;
+    }
+
+    /// Paint one scene node: run the original full-body
+    /// painter clipped to the node's bounds (the v0.0.40
+    /// Settings band pattern). The first node painted in a
+    /// frame captures the hit list the body rebuilds; later
+    /// nodes discard theirs. An unchanged frame paints no
+    /// node and keeps the previous hits. Named delta: text
+    /// grayscale AA on transparent retained rasters.
+    fn paint_node(&mut self, id: u64, ctx: &cairo::Context, b: markhor_render::scene::Bounds, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        if id == 1 {
+            markhor_render::set(ctx, t.colors.c(&t.colors.background));
+            ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
+            let _ = ctx.fill();
+            return;
+        }
+        let mut fo = cairo::FontOptions::new().unwrap();
+        fo.set_antialias(cairo::Antialias::Gray);
+        ctx.set_font_options(&fo);
+        ctx.save().unwrap();
+        ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
+        ctx.clip();
+        ctx.translate(-b.x as f64, -b.y as f64);
+        let saved = std::mem::take(&mut self.hits);
+        self.draw_body(ctx.clone(), m.clone(), t.clone());
+        if self.hits_painted {
+            self.hits = saved;
+        } else {
+            self.hits_painted = true;
+        }
+        ctx.restore().unwrap();
+    }
+
+    /// v0.0.48 scene: fingerprint of the rendered control
+    /// states for hit regions from the previous frame
+    /// intersecting `b`. Store renders hover/pressed
+    /// (button_state/text_field_state, tab/category/row
+    /// tints), so those are hashed alongside the
+    /// keyboard-focus ring, as Preview does.
+    fn ctl_fp(&self, b: markhor_render::scene::Bounds) -> u64 {
+        use markhor_render::scene::VersionBuilder;
+        let mut v = VersionBuilder::new();
+        for (x, y, w, h, action) in &self.prev_hits.list {
+            if *x < b.x + b.w && b.x < x + w && *y < b.y + b.h && b.y < y + h {
+                let st = self.tracker.state(&self.prev_hits, action);
+                if st.hovered || st.pressed || st.focused {
+                    v.str(action).bool(st.hovered).bool(st.pressed).bool(st.focused);
+                }
+            }
+        }
+        v.finish()
+    }
+
+    /// v0.0.185: paint a pane-bounded empty state
+    /// (store_empty_geom) and log its geometry.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_empty(&mut self, ctx: &cairo::Context, kind: &str,
+                  title: &str, hint: &str, px: i32, pw: i32,
+                  cy: f64, m: &Metrics, t: &Theme) {
+        let g = store_empty_geom(px, pw, m);
+        let log = format!("kind={} px={} pw={} cx={} w={}",
+                          kind, px, pw, g.cx, g.w);
+        if log != self.empty_log {
+            println!("STORE_EMPTY {}", log);
+            self.empty_log = log;
+        }
+        markhor_appkit::empty_state_w(ctx, &mut self.icons,
+            "application-software", title, hint,
+            g.cx as f64, cy, g.w as f64, m, t);
+    }
+
+    fn draw_body(&mut self, ctx: cairo::Context, m: Metrics, t: Theme) {
+        let (w, h) = (self.w, self.h);
+        self.hits.clear();
+        {
+            markhor_render::set(&ctx, t.colors.c(&t.colors.background));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            // Sidebar: App Center tabs (item I4), then the
+            // Browse categories.
+            let sw = m.store_sidebar_width;
+            markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
+            ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
+            let _ = ctx.fill();
+            for (i, (tab, label)) in [(Tab::Browse, "Browse"), (Tab::Installed, "Installed"), (Tab::Updates, "Updates")].iter().enumerate() {
+                let ty = 12 + i as i32 * 31;
+                let tab_action = match tab { Tab::Browse => "tab:browse", Tab::Installed => "tab:installed", Tab::Updates => "tab:updates" };
+                let st = self.tracker.state(&self.prev_hits, tab_action);
+                if self.tab == *tab {
+                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, 26.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                } else if st.hovered || st.pressed {
+                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, 26.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
+                }
+                if st.focused { markhor_render::stroke_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, 26.0, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                let text = if *tab == Tab::Updates && !self.updates.is_empty() {
+                    format!("{} ({})", label, self.updates.len())
+                } else {
+                    label.to_string()
+                };
+                markhor_render::draw_text_box_vcenter(&ctx, 18.0, ty as f64, (sw - 34) as f64, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &text, false);
+                self.hits.push(8, ty, sw - 16, 26, tab_action);
+            }
+            if self.detail.is_some() {
+                self.draw_detail(&ctx, &m, &t, w, h);
+                return;
+            }
+            if self.tab == Tab::Installed {
+                // The Installed/Updates bodies render in the
+                // main area below; the sidebar ends at the tabs.
+                self.draw_installed(&ctx, &m, &t, w, h);
+                return;
+            }
+            if self.tab == Tab::Updates {
+                self.draw_updates(&ctx, &m, &t, w, h);
+                return;
+            }
+            markhor_render::draw_text(&ctx, 16.0, 116.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Categories");
+            // v0.0.80: the category list scrolls in row
+            // units (was truncated at the fold — most
+            // sections unreachable). Clamp here so a
+            // catalogue refresh or resize cannot strand
+            // the offset past the end.
+            let cats = self.categories();
+            let cat_total = cats.len();
+            let cat_max = (cat_total as i32 - cat_visible_rows(h, &m)).max(0);
+            self.cat_scroll = self.cat_scroll.clamp(0, cat_max);
+            let mut y = CAT_TOP;
+            for cat in cats.into_iter().skip(self.cat_scroll as usize)
+                .take(cat_visible_rows(h, &m) as usize) {
+                let label = match cat.as_str() {
+                    "all" => "All Packages".to_string(),
+                    "installed" => "Installed".to_string(),
+                    s => {
+                        let base = s.rsplit('/').next().unwrap_or(s);
+                        let mut chars = base.chars();
+                        match chars.next() {
+                            Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                            None => base.to_string(),
+                        }
+                    }
+                };
+                let st = self.tracker.state(&self.prev_hits, &format!("cat:{}", cat));
+                if self.category == cat {
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                } else if st.hovered || st.pressed {
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
+                }
+                if st.focused { markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                markhor_render::draw_text_box_vcenter(&ctx, 18.0, y as f64, (sw - 34) as f64, cat_row_h(&m) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                self.hits.push_kind(8, y, sw - 16, cat_row_h(&m), &format!("cat:{}", cat), HitKind::Plain);
+                y += cat_pitch(&m);
+            }
+            self.paint_cat_scrollbar(&ctx, &m, &t, cat_total);
+            // Main: search + list.
+            let (px, pw) = content_pane(sw, w, &m);
+            // v0.0.49: toolbar laid out right-aligned from
+            // measured widths — the result count ellipsised
+            // ("89820 r...") in its guessed 74px box, and
+            // "Sort: Installed" in 118. The count is measured
+            // at the widest plausible catalogue size so the
+            // row does not jump as the filter changes.
+            let result_count = self.visible().len();
+            let count_label = format!("{} results", result_count);
+            let (count_tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &format!("{} results", self.catalogue.len().max(result_count)));
+            let count_w = count_tw.ceil() as i32 + m.spacing_xs;
+            let refresh_w = markhor_appkit::button_width(&ctx, "Refresh", &m);
+            let sort_w = ["Sort: Name", "Sort: Size", "Sort: Installed"]
+                .iter().map(|l| markhor_appkit::button_width(&ctx, l, &m)).max().unwrap_or(118);
+            let gap = m.spacing_sm;
+            let clear_w = 34;
+            let tb = browse_toolbar(px, pw, count_w,
+                refresh_w, sort_w, gap, clear_w);
+            let (search_w, sort_x, refresh_x, count_x) =
+                (tb.search_w, tb.sort_x, tb.refresh_x, tb.count_x);
+            {
+                let log = format!("kind=browse win_w={} edge_pad={} px={} pw={} search_w={} sort_x={} sort_w={} refresh_x={} refresh_w={} count={} right={}",
+                    w, m.content_edge_padding.max(0), px, pw, tb.search_w, tb.sort_x, tb.sort_w,
+                    tb.refresh_x, tb.refresh_w,
+                    tb.show_count as i32,
+                    tb.refresh_x + tb.refresh_w);
+                if log != self.geom_log {
+                    println!("STORE_GEOM {}", log);
+                    self.geom_log = log;
+                }
+            }
+            field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px, 14, search_w, &self.query, self.query_c, self.focus_search, "Search packages", "field:search", &m, &t);
+            if !self.query.is_empty() {
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + search_w + gap, 15, clear_w, "×", false, "search:clear", &m, &t);
+            }
+            let sort_label = ["Sort: Name", "Sort: Size", "Sort: Installed"][self.sort as usize];
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, sort_x, 15, tb.sort_w, sort_label, false, "sort:cycle", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, refresh_x, 15, tb.refresh_w, "Refresh", false, "refresh-cache", self.busy || self.loading, &m, &t);
+            if tb.show_count {
+                markhor_render::draw_text_box_vcenter(&ctx, count_x as f64, 14.0, count_w as f64, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &count_label, false);
+            }
+            let row_h = list_row_h(&m);
+            let (list_y, view_rows) = list_geometry(Tab::Browse, h, &m);
+            // Clamp before borrowing the catalogue for the list.
+            let list_len = self.visible().len();
+            let max_scroll = ((list_len as i32 - view_rows).max(0)) * row_h;
+            self.scroll = self.scroll.clamp(0, max_scroll);
+            let list = self.visible();
+            if list.is_empty() {
+                if self.loading {
+                    self.draw_empty(&ctx, "browse-loading", "Loading catalogue…", "Reading the system package lists.", px, pw, (h / 2 - 40) as f64, &m, &t);
+                } else {
+                    self.draw_empty(&ctx, "browse", "No packages found", "Try a different search or category.", px, pw, (h / 2 - 40) as f64, &m, &t);
+                }
+            }
+            // v0.0.79: clip rows to the list viewport —
+            // the partial row at a pixel offset painted
+            // over the toolbar above and the detail pane
+            // below (each scene node repaints the body
+            // clipped only to its own band).
+            ctx.save().unwrap();
+            ctx.rectangle((px - 6) as f64, list_y as f64,
+                (pw + 12) as f64, (view_rows * row_h) as f64);
+            ctx.clip();
+            let skip = (self.scroll / row_h) as usize;
+            for (vi, &idx) in list.iter().enumerate().skip(skip).take(view_rows as usize + 1) {
+                // v0.0.79: row y from the position WITHIN
+                // the viewport (vi - skip); the absolute
+                // index pushed rows down as you scrolled.
+                let ry = list_y + (vi - skip) as i32 * row_h - (self.scroll % row_h);
+                if ry + row_h < list_y || ry > h - 140 {
+                    continue;
+                }
+                // Clone the row's fields (≤ view_rows+1 rows) so
+                // icon/hit mutation does not fight the borrow.
+                let p = self.catalogue[idx].clone();
+                let is_inst = self.installed.contains(&p.name);
+                let sel = self.selected.as_deref() == Some(p.name.as_str());
+                if sel {
+                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+                } else if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).hovered {
+                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+                }
+                self.icons.draw_icon(&ctx, "application-software", &p.name, px as f64, (ry + 6) as f64, 34.0);
+                // Item M4: two-line row — each line's ink centred
+                // in its half of the text block, the block centred
+                // against the 34 px icon (centre ry+23).
+                markhor_render::draw_text_box_vcenter(&ctx, (px + 46) as f64, (ry + 3) as f64, pane_text_w(pw, 190) as f64, 21.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &p.name, false);
+                markhor_render::draw_text_box_vcenter(&ctx, (px + 46) as f64, (ry + 25) as f64, pane_text_w(pw, 190) as f64, 19.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} — {}", p.version, p.desc), false);
+                let (label, action, active) = if is_inst {
+                    ("Remove", format!("remove:{}", p.name), false)
+                } else {
+                    ("Install", format!("install:{}", p.name), true)
+                };
+                btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + pw - 96, ry + 8, 96, label, active, &action, self.busy, &m, &t);
+                self.hits.push_kind(px - 6, ry, pane_text_w(pw, 110), row_h - 6, &format!("pkg:{}", p.name), HitKind::Plain);
+            }
+            ctx.restore().unwrap();
+            self.paint_scrollbar(&ctx, &m, &t, list_len);
+            if self.busy {
+                let bw2 = pw - 130;
+                markhor_render::fill_rounded(&ctx, px as f64, (h - 152) as f64, bw2 as f64, 8.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
+                let pct = self.progress_pct.unwrap_or(0).min(100) as f64 / 100.0;
+                if pct > 0.0 { markhor_render::fill_rounded(&ctx, px as f64, (h - 152) as f64, bw2 as f64 * pct, 8.0, m.radius_xs, t.colors.c(&t.colors.accent)); }
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + pw - 110, h - 162, 110, "Cancel", false, "pk:cancel", &m, &t);
+            }
+            if self.last_failed.is_some() && !self.busy {
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + pw - 110, h - 162, 110, "Retry", true, "pk:retry", &m, &t);
+            }
+            // Detail / status pane.
+            let dy = h - 128;
+            markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
+            ctx.rectangle(px as f64, dy as f64, pw as f64, 1.0);
+            let _ = ctx.fill();
+            if let Some(name) = &self.selected {
+                if let Some(p) = self.catalogue.iter().find(|p| &p.name == name) {
+                    // v0.0.128: boxed name + version line
+                    // (was unbounded draw_text; a long
+                    // package name/version ran past the
+                    // window edge at narrow widths).
+                    let name_line = format!("{} {}", p.name, p.version);
+                    let (line_w, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, &name_line);
+                    let name_max = detail_name_max_w(pw);
+                    let name_log = format!("line_w={} max_w={} x={} w={} pw={} chars={}",
+                        line_w.round() as i32, name_max.round() as i32, px, w, pw,
+                        name_line.chars().count());
+                    if !self.detail_name_log.contains(&name_log) {
+                        println!("STORE_DETAIL_NAME {}", name_log);
+                        self.detail_name_log.push(name_log);
+                    }
+                    markhor_render::draw_text_box(&ctx, px as f64, (dy + 10) as f64, name_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name_line, false);
+                    let size_mb = p.size as f64 / 1_000_000.0;
+                    markhor_render::draw_text_box(&ctx, px as f64, (dy + 34) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} · {:.1} MB download · {}", p.section, size_mb, p.desc), false);
+                    btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px, dy + 62, 190, "Preview changes", false, "preview", &m, &t);
+                }
+            }
+            if !self.status.is_empty() {
+                markhor_render::draw_text_box(&ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+            }
+            self.draw_preview(&ctx, &m, &t);
+        }
+    }
+
+    fn draw_detail(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
+        let (px, pw) = content_pane(m.store_sidebar_width, w, m);
+        let name = self.detail.clone().unwrap_or_default();
+        btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px, 14, 90, "‹ Back", false, "detail:back", m, t);
+        let pkg = self.catalogue.iter().find(|p| p.name == name).cloned();
+        let inst_app = self.installed_apps.iter().find(|a| a.pkg == name).cloned();
+        let is_inst = self.installed.contains(&name);
+        self.icons.draw_icon_app(ctx, inst_app.as_ref().map(|a| a.icon.as_str()).unwrap_or("application-software"), &name, "", px as f64, 58.0, 72.0);
+        let title = inst_app.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| name.clone());
+        // v0.0.49: title/subtitle boxed to the content width
+        // (unbounded draw_text clipped at the right edge).
+        markhor_render::draw_text_box(ctx, (px + 88) as f64, 62.0, pane_text_w(pw, 88) as f64, &m.font_family, m.font_size + 8.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &title, false);
+        let (version, section, size) = pkg.as_ref().map(|p| (p.version.clone(), p.section.clone(), p.size)).unwrap_or_else(|| (inst_app.as_ref().map(|a| a.version.clone()).unwrap_or_default(), String::new(), 0));
+        markhor_render::draw_text_box(ctx, (px + 88) as f64, 96.0, pane_text_w(pw, 88) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary),
+            &format!("{} · version {} · {} · {:.1} MB download · {}", name, if version.is_empty() { "—" } else { &version }, section, size as f64 / 1_000_000.0, if is_inst { "Installed" } else { "Not installed" }), false);
+        // v0.0.197: bounded action row (exact at 980).
+        let dg = store_detail_geom(px, pw, m);
+        {
+            let log = format!("kind=detail win_w={} edge_pad={} px={} pw={} a_x={} a_w={} b_x={} b_w={} preview_x={} preview_w={} card_w={} right={}",
+                w, m.content_edge_padding.max(0), px, pw, dg.a_x, dg.a_w, dg.b_x, dg.b_w,
+                dg.preview_x, dg.preview_w, dg.card_w,
+                dg.preview_x + dg.preview_w);
+            if log != self.geom_log {
+                println!("STORE_GEOM {}", log);
+                self.geom_log = log;
+            }
+        }
+        if is_inst {
+            if inst_app.is_some() { btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, dg.a_x, 122, dg.a_w, "Open", true, &format!("openapp:{}", name), m, t); }
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, dg.b_x, 122, dg.b_w, "Remove", false, &format!("remove:{}", name), self.busy, m, t);
+        } else {
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, dg.a_x, 122, dg.a_w, "Install", true, &format!("install:{}", name), self.busy, m, t);
+        }
+        btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, dg.preview_x, 122, dg.preview_w, "Preview changes", false, "preview", m, t);
+        if self.busy {
+            markhor_render::fill_rounded(ctx, px as f64, 162.0, pane_text_w(pw, 130) as f64, 8.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
+            let pct = self.progress_pct.unwrap_or(0).min(100) as f64 / 100.0;
+            if pct > 0.0 { markhor_render::fill_rounded(ctx, px as f64, 162.0, pane_text_w(pw, 130) as f64 * pct, 8.0, m.radius_xs, t.colors.c(&t.colors.accent)); }
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 110, 152, 110, "Cancel", false, "pk:cancel", m, t);
+        }
+        let desc = pkg.as_ref().map(|p| if p.long_desc.trim().is_empty() { p.desc.clone() } else { format!("{}. {}", p.desc, p.long_desc.trim()) }).unwrap_or_else(|| "No catalogue description on this machine.".into());
+        markhor_render::draw_text(ctx, px as f64, 192.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "About");
+        markhor_render::draw_text_multiline(ctx, px as f64, 218.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &desc, 6, false);
+        // Screenshots: apt/AppStream here carries none — honest placeholder.
+        markhor_render::draw_text(ctx, px as f64, 330.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Screenshots");
+        markhor_render::fill_rounded(ctx, px as f64, 358.0, dg.card_w as f64, 150.0, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.7));
+        markhor_render::draw_text_multiline(ctx, (px + 16) as f64, 400.0, dg.card_text_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No screenshots in the local package metadata for this package.", 3, false);
+        if self.last_failed.is_some() && !self.busy {
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 110, 152, 110, "Retry", true, "pk:retry", m, t);
+        }
+        if !self.status.is_empty() {
+            markhor_render::draw_text_box(ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+        }
+        self.draw_preview(ctx, m, t);
+    }
+
+    /// Item I4: the Installed tab — every installed GUI app
+    /// with its package version + installed size, Open and
+    /// Remove actions.
+    fn draw_installed(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
+        let (px, pw) = content_pane(m.store_sidebar_width, w, m);
+        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Installed", false);
+        markhor_render::draw_text_box_vcenter(ctx, px as f64, heading_sub_y(m) as f64, pane_text_w(pw, 0) as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} applications · from the system .desktop set ∩ installed packages (dpkg)", self.installed_apps.len()), false);
+        let row_h = list_row_h(&m);
+        let (list_y, view_rows) = list_geometry(Tab::Installed, h, m);
+        let max_scroll = ((self.installed_apps.len() as i32 - view_rows).max(0)) * row_h;
+        self.scroll = self.scroll.clamp(0, max_scroll);
+        if self.installed_apps.is_empty() {
+            self.draw_empty(ctx, "installed", "No installed applications found", "No .desktop entry on this machine is owned by an installed package.", px, pw, (h / 2 - 40) as f64, m, t);
+        }
+        let apps = self.installed_apps.clone();
+        ctx.save().unwrap();
+        ctx.rectangle((px - 6) as f64, list_y as f64,
+            (pw + 12) as f64, (view_rows * row_h) as f64);
+        ctx.clip();
+        let skip = (self.scroll / row_h) as usize;
+        for (vi, a) in apps.iter().enumerate().skip(skip).take(view_rows as usize + 1) {
+            let ry = list_y + (vi - skip) as i32 * row_h - (self.scroll % row_h);
+            if ry + row_h < list_y || ry > h - 30 {
+                continue;
+            }
+            if self.tracker.state(&self.prev_hits, &format!("pkg:{}", a.pkg)).hovered {
+                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+            }
+            self.icons.draw_icon_app(ctx, &a.icon, &a.name, "", px as f64, (ry + 6) as f64, 34.0);
+            markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, (ry + 3) as f64, pane_text_w(pw, 300) as f64, 21.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &a.name, false);
+            let sub = if a.local {
+                format!("{} · local install (part of the markhor package)", a.pkg)
+            } else if a.size_kb >= 1024 {
+                format!("{} {} · {:.1} MB on disk", a.pkg, a.version, a.size_kb as f64 / 1024.0)
+            } else {
+                format!("{} {} · {} KB on disk", a.pkg, a.version, a.size_kb)
+            };
+            markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, (ry + 25) as f64, pane_text_w(pw, 300) as f64, 19.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 204, ry + 8, 96, "Open", false, &format!("openapp:{}", a.pkg), m, t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 96, ry + 8, 96, "Remove", false, &format!("remove:{}", a.pkg), self.busy, m, t);
+            self.hits.push_kind(px - 6, ry, pane_text_w(pw, 220), row_h - 6, &format!("pkg:{}", a.pkg), HitKind::Plain);
+        }
+        ctx.restore().unwrap();
+        self.paint_scrollbar(ctx, m, t, apps.len());
+        if !self.status.is_empty() {
+            markhor_render::draw_text_box(ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+        }
+        self.draw_preview(ctx, m, t);
+    }
+
+    /// Item I4: the Updates tab — Refresh (PackageKit
+    /// RefreshCache), the upgradable list old → new, Update
+    /// All + per-package update.
+    fn draw_updates(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
+        let (px, pw) = content_pane(m.store_sidebar_width, w, m);
+        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Updates", false);
+        let state = match self.updates_state {
+            1 => "Refreshing via PackageKit…".to_string(),
+            2 if self.updates.is_empty() => format!("Up to date · checked via {}", self.updates_source),
+            2 => format!("{} update(s) available · via {}", self.updates.len(), self.updates_source),
+            _ => "Not checked yet".to_string(),
+        };
+        // v0.0.185: buttons grow to their measured
+        // labels (fixed 100/108 ellipsised "Update
+        // All" at font_size 17); floors keep the
+        // default geometry exact.
+        let refresh_w = markhor_appkit::button_width(ctx, "Refresh", m).max(100);
+        let all_w = if self.updates.is_empty() { 0 } else {
+            markhor_appkit::button_width(ctx, "Update All", m).max(108)
+        };
+        let btns_w = refresh_w + if all_w > 0 { all_w + 12 } else { 0 };
+        // v0.0.197: header buttons bounded to the pane.
+        let (urx, urw, uax, uaw) =
+            updates_header_geom(pw, refresh_w, all_w, 12);
+        markhor_render::draw_text_box_vcenter(ctx, px as f64, heading_sub_y(m) as f64, pane_text_w(pw, btns_w.min(pw.max(0)) + 52) as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &state, false);
+        btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + urx, 12, urw, "Refresh", false, "upd:refresh", self.updates_state == 1 || self.busy, m, t);
+        if !self.updates.is_empty() {
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + uax, 12, uaw, "Update All", true, "upd:all", self.busy, m, t);
+        }
+        let row_h = list_row_h(&m);
+        let (list_y, view_rows) = list_geometry(Tab::Updates, h, m);
+        let max_scroll = ((self.updates.len() as i32 - view_rows).max(0)) * row_h;
+        self.scroll = self.scroll.clamp(0, max_scroll);
+        if self.updates_state == 2 && self.updates.is_empty() {
+            self.draw_empty(ctx, "updates", "Everything is up to date", "No package on this machine has a newer version available.", px, pw, (h / 2 - 40) as f64, m, t);
+        }
+        let updates = self.updates.clone();
+        ctx.save().unwrap();
+        ctx.rectangle((px - 6) as f64, list_y as f64,
+            (pw + 12) as f64, (view_rows * row_h) as f64);
+        ctx.clip();
+        let skip = (self.scroll / row_h) as usize;
+        for (vi, u) in updates.iter().enumerate().skip(skip).take(view_rows as usize + 1) {
+            let ry = list_y + (vi - skip) as i32 * row_h - (self.scroll % row_h);
+            if ry + row_h < list_y || ry > h - 30 {
+                continue;
+            }
+            if self.tracker.state(&self.prev_hits, &format!("pkg:{}", u.name)).hovered {
+                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+            }
+            self.icons.draw_icon(ctx, "application-software", &u.name, px as f64, (ry + 6) as f64, 34.0);
+            markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, (ry + 3) as f64, pane_text_w(pw, 190) as f64, 21.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &u.name, false);
+            markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, (ry + 25) as f64, pane_text_w(pw, 190) as f64, 19.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} → {}", u.old, u.new), false);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 96, ry + 8, 96, "Update", true, &format!("upd:one:{}", u.name), self.busy, m, t);
+            self.hits.push_kind(px - 6, ry, pane_text_w(pw, 110), row_h - 6, &format!("pkg:{}", u.name), HitKind::Plain);
+        }
+        ctx.restore().unwrap();
+        self.paint_scrollbar(ctx, m, t, updates.len());
+        if !self.status.is_empty() {
+            markhor_render::draw_text_box(ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+        }
+        self.draw_preview(ctx, m, t);
+    }
+
+    fn start_updates_refresh(&mut self) {
+        if self.updates_state == 1 {
+            return;
+        }
+        self.updates_state = 1;
+        self.status = "Refreshing package lists via PackageKit…".into();
+        let tx = self.pk_tx.clone();
+        std::thread::spawn(move || pk_updates_thread(tx));
+        self.draw();
+    }
+
+    fn start_update(&mut self, names: Vec<String>) {
+        if self.busy {
+            self.status = "Another transaction is already running".into();
+            self.draw();
+            return;
+        }
+        self.busy = true;
+        let ids: Vec<String> = self
+            .updates
+            .iter()
+            .filter(|u| names.contains(&u.name))
+            .map(|u| u.id.clone())
+            .collect();
+        self.status = format!("Requesting update of {} via PackageKit…", names.join(", "));
+        let tx = self.pk_tx.clone();
+        std::thread::spawn(move || pk_update_thread(names, ids, tx));
+        self.draw();
+    }
+
+    fn open_pkg_menu(&mut self, name: &str, x: i32, y: i32) {
+        use markhor_appkit::MenuItem;
+        self.menu_pkg = Some(name.to_string());
+        let is_inst = self.installed.contains(name);
+        let mut items = Vec::new();
+        if is_inst {
+            // Open only when a .desktop entry exists for it.
+            if self.installed_apps.iter().any(|a| a.pkg == name) {
+                items.push(MenuItem::new("Open", "ctx:open"));
+            }
+            items.push(MenuItem::new("Remove", "ctx:remove"));
+        } else {
+            items.push(MenuItem::new("Install", "ctx:install"));
+        }
+        items.push(MenuItem::new("View Details", "ctx:detail"));
+        items.push(MenuItem::new("Preview Changes", "ctx:preview"));
+        self.menu.open(&self.conn, x, y, items);
+        println!("STORE_MENU pkg={}", name);
+    }
+
+    fn store_menu_action(&mut self, action: &str) {
+        let Some(name) = self.menu_pkg.clone() else { return };
+        match action {
+            "ctx:install" => {
+                self.selected = Some(name.clone());
+                self.start_pk("install", &name);
+            }
+            "ctx:remove" => {
+                self.selected = Some(name.clone());
+                self.start_pk("remove", &name);
+            }
+            "ctx:open" => {
+                if let Some(a) = self.installed_apps.iter().find(|a| a.pkg == name) {
+                    if markhor_core::apps::launch_entry(&a.entry, &[], &[], "markhor-store").is_ok() {
+                        println!("STORE_OPEN_APP pkg={}", name);
+                    }
+                }
+            }
+            "ctx:detail" => { self.act(&format!("pkg:{}", name)); return; }
+            "ctx:preview" => {
+                self.selected = Some(name);
+                self.act("preview");
+                return;
+            }
+            _ => {}
+        }
+        self.draw();
+    }
+
+    fn start_pk(&mut self, action: &str, name: &str) {
+        if self.busy {
+            self.status = "Another transaction is already running".into();
+            self.draw();
+            return;
+        }
+        self.busy = true;
+        self.progress_pct = None;
+        self.last_failed = Some((action.to_string(), name.to_string()));
+        self.status = format!("Requesting {} of {} via PackageKit…", action, name);
+        let tx = self.pk_tx.clone();
+        let action = action.to_string();
+        let name = name.to_string();
+        std::thread::spawn(move || pk_transact(&action, name, tx));
+        self.draw();
+    }
+
+    fn act(&mut self, action: &str) {
+        if action == "about" {
+            markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-store".into()]);
+            return;
+        }
+        if action == "preview:close" {
+            self.preview = None;
+            self.preview_scroll = 0;
+            println!("STORE_PREVIEW_CLOSE");
+        } else if action == "preview:sheet" {
+            // Sheet body: swallow the click.
+        } else if action == "detail:back" {
+            self.preview = None;
+            self.detail = None;
+            println!("STORE_DETAIL_BACK");
+        } else if action == "search:clear" {
+            self.query.clear(); self.query_c = 0; self.scroll = 0;
+            println!("STORE_SEARCH count={}", self.visible().len());
+        } else if action == "sort:cycle" {
+            self.sort = (self.sort + 1) % 3; self.scroll = 0;
+            println!("STORE_SORT mode={}", self.sort);
+        } else if action == "refresh-cache" {
+            self.status = "Refreshing package catalogue…".into(); self.draw();
+            self.catalogue = load_catalogue();
+            self.installed = installed_set();
+            self.installed_apps = load_installed_apps();
+            self.categories = Vec::new(); self.categories = self.categories();
+            self.vis_key.clear();
+            self.status = format!("Catalogue refreshed: {} packages", self.catalogue.len());
+            println!("STORE_REFRESH packages={}", self.catalogue.len());
+        } else if action == "pk:cancel" {
+            pk_cancel_current();
+            self.status = "Cancelling transaction…".into();
+        } else if action == "pk:retry" {
+            if let Some((a, n)) = self.last_failed.take() { self.start_pk(&a, &n); return; }
+        } else if action == "copy-name" {
+            if let Some(n) = self.selected.clone().or_else(|| self.detail.clone()) {
+                self.clip.set_text(&self.conn, &n);
+                self.status = "Package name copied".into();
+            }
+        } else if action == "focus-search" {
+            self.tab = Tab::Browse; self.detail = None; self.focus_search = true;
+            self.tracker.focused = Some("field:search".into());
+        } else if let Some(tb) = action.strip_prefix("tab:") {
+            self.tab = match tb {
+                "installed" => Tab::Installed,
+                "updates" => Tab::Updates,
+                _ => Tab::Browse,
+            };
+            self.scroll = 0;
+            self.detail = None;
+            self.preview = None;
+            println!("STORE_TAB {}", tb);
+            self.focus_search = self.tab == Tab::Browse && self.focus_search;
+            if self.tab == Tab::Updates && self.updates_state == 0 {
+                self.start_updates_refresh();
+                return;
+            }
+        } else if action == "upd:refresh" {
+            self.updates_state = 0;
+            self.start_updates_refresh();
+            return;
+        } else if action == "upd:all" {
+            let names: Vec<String> = self.updates.iter().map(|u| u.name.clone()).collect();
+            if !names.is_empty() {
+                self.start_update(names);
+            }
+            return;
+        } else if let Some(n) = action.strip_prefix("upd:one:") {
+            self.start_update(vec![n.to_string()]);
+            return;
+        } else if let Some(pkg) = action.strip_prefix("openapp:") {
+            if let Some(a) = self.installed_apps.iter().find(|a| a.pkg == pkg) {
+                if markhor_core::apps::launch_entry(&a.entry, &[], &[], "markhor-store").is_ok() {
+                    self.status = format!("Opened {}", a.name);
+                    println!("STORE_OPEN_APP pkg={}", pkg);
+                } else {
+                    self.status = format!("Could not open {} — see the notification for the error", a.name);
+                }
+            }
+        } else if let Some(c) = action.strip_prefix("cat:") {
+            self.category = c.to_string();
+            self.scroll = 0;
+            println!("STORE_CATEGORY cat={} count={}", c, self.visible().len());
+        } else if let Some(n) = action.strip_prefix("pkg:") {
+            self.selected = Some(n.to_string());
+            self.detail = Some(n.to_string());
+            self.preview = None;
+            println!("STORE_DETAIL pkg={}", n);
+        } else if let Some(n) = action.strip_prefix("install:") {
+            let n = n.to_string();
+            self.selected = Some(n.clone());
+            self.start_pk("install", &n);
+            return;
+        } else if let Some(n) = action.strip_prefix("remove:") {
+            let n = n.to_string();
+            self.selected = Some(n.clone());
+            self.start_pk("remove", &n);
+            return;
+        } else {
+            match action {
+                "field:search" => { self.focus_search = true; self.tracker.focused = Some(action.into()); }
+                "preview" => {
+                    if let Some(name) = self.selected.clone().or_else(|| self.detail.clone()) {
+                        let is_inst = self.installed.contains(&name);
+                        let sim = simulate(if is_inst { "remove" } else { "install" }, &name);
+                        let changes = preview_changes(&sim);
+                        let max_off = (changes.len() as i32 - PREVIEW_ROWS).max(0);
+                        self.status = if changes.is_empty() {
+                            format!("Preview {}: no changes (or simulation unavailable)", name)
+                        } else {
+                            format!("Preview {}: {} change(s) — scroll the sheet to see every one", name, changes.len())
+                        };
+                        println!("STORE_PREVIEW pkg={} changes={} max={}", name, changes.len(), max_off);
+                        self.preview = Some((name, changes));
+                        self.preview_scroll = 0;
+                        self.last_preview_scroll = std::time::Instant::now();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.draw();
+    }
+
+    fn key(&mut self, detail: u8, state: u16) {
+        if state & (64 | 4) != 0 {
+            match decode_key(detail, 0) {
+                Some(Key::Char('f')) => self.act("focus-search"),
+                Some(Key::Char('c')) => self.act("copy-name"),
+                Some(Key::Char('r')) => self.act("refresh-cache"),
+                _ => {}
+            }
+            return;
+        }
+        if detail == 23 {
+            if let Some(action) = self.tracker.tab(&self.hits, state & 1 != 0) {
+                self.focus_search = action == "field:search";
+            }
+            self.draw();
+            return;
+        }
+        let Some(key) = decode_key(detail, state) else { return };
+        if matches!(key, Key::Enter | Key::Char(' ')) {
+            if let Some(action) = self.tracker.focused.clone() {
+                if !action.starts_with("field:") {
+                    self.act(&action);
+                    return;
+                }
+            }
+        }
+        if key == Key::Escape {
+            if self.preview.is_some() { self.act("preview:close"); }
+            else if self.detail.is_some() { self.act("detail:back"); } else { self.act("search:clear"); }
+            return;
+        }
+        if !self.focus_search {
+            return;
+        }
+        if edit_line(&mut self.query, &mut self.query_c, &key) {
+            self.scroll = 0;
+            let n = self.visible().len(); println!("STORE_SEARCH query={} count={}", self.query, n);
+            self.draw();
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--search" {
+        let catalogue = load_catalogue();
+        let hits = search_catalogue(&catalogue, &args[2]);
+        for p in &hits {
+            println!("{} {} — {}", p.name, p.version, p.desc);
+        }
+        println!("STORE_SEARCH_OK matches={}", hits.len());
+        return;
+    }
+    if args.len() == 3 && args[1] == "--preview" {
+        let sim = simulate("install", &args[2]);
+        let changes = preview_changes(&sim);
+        for line in &changes {
+            println!("{}", line);
+        }
+        println!("STORE_PREVIEW_OK changes={}", changes.len());
+        return;
+    }
+    if args.len() == 2 && args[1] == "--installed" {
+        // Item I4 proof surface: the Installed tab's data.
+        let apps = load_installed_apps();
+        for a in &apps {
+            println!("{} | pkg={} version={} size_kb={} local={}", a.name, a.pkg, a.version, a.size_kb, a.local);
+        }
+        println!("STORE_INSTALLED_OK count={}", apps.len());
+        return;
+    }
+    if args.len() == 2 && args[1] == "--updates" {
+        // Item I4 proof surface: refresh + upgradable list via
+        // the same worker the Updates tab uses.
+        let (tx, rx) = std::sync::mpsc::channel();
+        pk_updates_thread(tx);
+        match rx.recv() {
+            Ok(PkMsg::UpdatesList(list, source)) => {
+                for u in &list {
+                    println!("{} {} -> {}", u.name, u.old, u.new);
+                }
+                println!("STORE_UPDATES_OK count={} source={}", list.len(), source);
+            }
+            _ => println!("STORE_UPDATES_FAIL no response"),
+        }
+        return;
+    }
+    let (conn, win, w, h) = markhor_appkit::open_window("markhor-store", "Markhor Store", "MARKHOR_STORE_GEOMETRY", (110, 70, 980, 620));
+    let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
+            | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
+            | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW));
+    let theme = LiveTheme::new();
+    let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let (pk_tx, pk_rx) = std::sync::mpsc::channel();
+    // v0.0.16: paint the loading state BEFORE the catalogue
+    // load (apt-cache dumpavail over ~90k packages takes
+    // seconds); the window used to sit mapped and BLACK for
+    // the whole load — the v0.0.16 audit's app-store shot.
+    let catalogue: Vec<Pkg> = Vec::new();
+    let installed: HashSet<String> = HashSet::new();
+    let installed_apps: Vec<InstalledApp> = Vec::new();
+    let pk_ok = std::path::Path::new("/run/dbus/system_bus_socket").exists();
+    let mut app = Store {
+        icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
+        conn,
+        win,
+        w,
+        h,
+        theme,
+        hits: Hits::default(),
+        prev_hits: Hits::default(),
+        tracker: HoverTracker::new(),
+        last_caret_draw: std::time::Instant::now(),
+        catalogue,
+        installed,
+        category: "all".into(),
+        query: String::new(),
+        query_c: 0,
+        focus_search: false,
+        selected: None,
+        scroll: 0,
+        sb_drag: None,
+        last_scroll: std::time::Instant::now(),
+        cat_scroll: 0,
+        cat_sb_drag: None,
+        last_cat_scroll: std::time::Instant::now(),
+        preview: None,
+        preview_scroll: 0,
+        preview_sb_drag: None,
+        last_preview_scroll: std::time::Instant::now(),
+        status: "Loading package catalogue…".into(),
+        busy: false,
+        pk_rx,
+        pk_tx,
+        tab: Tab::Browse,
+        installed_apps,
+        updates: Vec::new(),
+        updates_state: 0,
+        updates_source: String::new(),
+        menu,
+        menu_pkg: None,
+        categories: Vec::new(),
+        last_busy_poll: std::time::Instant::now(),
+        loading: true,
+        load_rx: None,
+        sort: 0,
+        detail: None,
+        progress_pct: None,
+        last_failed: None,
+        vis_cache: Vec::new(),
+        vis_key: String::new(),
+        clip,
+        detail_name_log: Vec::new(),
+        empty_log: String::new(),
+        geom_log: String::new(),
+        scene: markhor_render::scene::Scene::new(),
+        hits_painted: false,
+    };
+    app.draw();
+    let _ = app.conn.flush();
+    println!("STORE_LOADING");
+    let (load_tx, load_rx) = std::sync::mpsc::channel();
+    app.load_rx = Some(load_rx);
+    std::thread::spawn(move || {
+        let _ = load_tx.send((load_catalogue(), installed_set(), load_installed_apps()));
+    });
+    // Item N5: publish the global-menu tree to the panel.
+    let menubar: markhor_appkit::appmenu::Menus = vec![
+        ("File".into(), vec![("Refresh Catalogue".into(), "refresh-cache".into()), ("Refresh Updates".into(), "upd:refresh".into()), ("Update All".into(), "upd:all".into())]),
+        ("Edit".into(), vec![("Find".into(), "focus-search".into()), ("Copy Package Name".into(), "copy-name".into()), ("Clear Search".into(), "search:clear".into())]),
+        ("View".into(), vec![("Browse".into(), "tab:browse".into()), ("Installed".into(), "tab:installed".into()), ("Updates".into(), "tab:updates".into()), ("Cycle Sort".into(), "sort:cycle".into()), ("Back".into(), "detail:back".into())]),
+        ("Help".into(), vec![("About Store".into(), "about".into())]),
+    ];
+    markhor_appkit::appmenu::publish(&app.conn, app.win, &menubar);
+    loop {
+        if app.loading {
+            if let Some(rx) = &app.load_rx {
+                if let Ok((catalogue, installed, installed_apps)) = rx.try_recv() {
+                    app.catalogue = catalogue;
+                    app.installed = installed;
+                    app.installed_apps = installed_apps;
+                    app.categories = app.categories();
+                    app.loading = false;
+                    app.load_rx = None;
+                    app.status = if pk_ok {
+                        String::new()
+                    } else {
+                        "PackageKit unavailable: no system bus on this machine — installs will report the blocker".into()
+                    };
+                    println!("STORE_READY packages={} categories={} pk={}", app.catalogue.len(), app.categories.len(), if pk_ok { "available" } else { "unavailable" });
+                    markhor_core::log("markhor-store", "STORE_READY");
+                    app.draw();
+                }
+            }
+        }
+        if app.theme.poll() {
+            app.icons.set_theme(&app.theme.theme.icon_theme.clone());
+            app.draw();
+        }
+        // v0.0.16: while a transaction runs, poll dpkg state
+        // once a second and redraw on change — the Browse row
+        // flips as soon as dpkg commits, instead of waiting for
+        // PackageKit's Finished (observed ~30 s later). `busy`
+        // still gates new transactions until Finished.
+        if app.busy && app.last_busy_poll.elapsed() >= std::time::Duration::from_secs(1) {
+            app.last_busy_poll = std::time::Instant::now();
+            let now_installed = installed_set();
+            if now_installed != app.installed {
+                app.installed = now_installed;
+                println!("STORE_ROW_REFRESH source=busy-poll");
+                app.draw();
+            }
+        }
+        while let Ok(msg) = app.pk_rx.try_recv() {
+            match msg {
+                PkMsg::Progress(s) => app.status = s,
+                PkMsg::ProgressPct(pct) => { app.progress_pct = Some(pct); app.status = format!("Transaction {}%…", pct); }
+                PkMsg::Done(s) => {
+                    app.status = s;
+                    app.busy = false;
+                    app.progress_pct = None;
+                    app.last_failed = None;
+                    app.vis_key.clear();
+                    app.installed = installed_set();
+                    // Row state first, redraw, then the heavier
+                    // installed-apps rescan (v0.0.16).
+                    app.draw();
+                    app.installed_apps = load_installed_apps();
+                    println!("STORE_PK_DONE");
+                    // A completed update changes the list.
+                    if app.updates_state == 2 {
+                        app.updates_state = 0;
+                        app.start_updates_refresh();
+                    }
+                }
+                PkMsg::Failed(s) => {
+                    // Item N1(b): a failed transaction is NEVER
+                    // silent — the exact PackageKit/polkit error
+                    // text goes to the status line verbatim, to
+                    // stdout and to the log, and stays until the
+                    // next action replaces it.
+                    println!("STORE_PK_FAILED {}", s);
+                    markhor_core::log("markhor-store", &format!("STORE_PK_FAILED {}", s));
+                    app.status = format!("Failed: {}", s);
+                    app.busy = false;
+                }
+                PkMsg::UpdatesList(list, source) => {
+                    app.updates = list;
+                    app.updates_source = source;
+                    app.updates_state = 2;
+                    app.status = format!("Updates checked via {}", app.updates_source);
+                    println!("STORE_UPDATES_LISTED count={} source={}", app.updates.len(), app.updates_source);
+                }
+            }
+            app.draw();
+        }
+        // Caret blink: redraw at most every caret_blink_ms/2
+        // while the search field is focused (poll sleeps 20 ms).
+        let blink = app.theme.metrics.caret_blink_ms;
+        if app.focus_search && blink > 0 && app.last_caret_draw.elapsed() >= std::time::Duration::from_millis((blink / 2).max(1)) {
+            app.last_caret_draw = std::time::Instant::now();
+            app.draw();
+        }
+        let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
+        app.clip.handle_event(&app.conn, &event);
+        if app.menu.is_open() {
+            match app.menu.handle_event(&app.conn, &event) {
+                markhor_appkit::menu::Outcome::Action(a) => {
+                    app.store_menu_action(&a);
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Closed | markhor_appkit::menu::Outcome::Consumed => {
+                    app.draw();
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Ignored => {}
+            }
+        }
+        // Item N5: panel global-menu activation.
+        if let Some(action) = markhor_appkit::appmenu::action_for(&app.conn, &menubar, &event) {
+            app.act(&action);
+            let _ = app.conn.flush();
+            continue;
+        }
+        match event {
+            Event::Expose(e) => {
+                if e.window == app.win {
+                    app.scene.note_expose(e.x as i32, e.y as i32, e.width as i32, e.height as i32);
+                    if e.count == 0 {
+                        app.draw();
+                    }
+                }
+            }
+            Event::ConfigureNotify(e) => {
+                if e.window == app.win {
+                    // v0.0.59: NW bit-gravity means a shrink sends no
+                    // expose; redraw on the size change itself (the
+                    // block diff presents only what moved).
+                    let resized = app.w != e.width as i32 || app.h != e.height as i32;
+                    app.w = e.width as i32;
+                    app.h = e.height as i32;
+                    if resized {
+                        app.draw();
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                if e.detail == 4 || e.detail == 5 {
+                    // v0.0.79: wheel over the list only
+                    // (was anywhere in the window —
+                    // toolbar, sidebar and detail page
+                    // included), clamped at both ends
+                    // (was clamped only at the top, the
+                    // offset accumulating past the end).
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let sw = app.theme.metrics.store_sidebar_width;
+                    let (list_y, view_rows) = list_geometry(app.tab, app.h, &app.theme.metrics);
+                    let (ppx, ppy, ppw, pph) = preview_panel(sw.min(app.w), app.w, app.h, &app.theme.metrics);
+                    if app.preview.is_some() && x >= ppx && x < ppx + ppw
+                        && y >= ppy && y < ppy + pph {
+                        // v0.0.101: wheel over the Preview
+                        // sheet scrolls its changes only
+                        // (3 rows/notch), clamped both ends.
+                        let total = app.preview.as_ref().map(|(_, c)| c.len()).unwrap_or(0);
+                        let max_off = (total as i32 - PREVIEW_ROWS).max(0);
+                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
+                        let delta = (raw * app.theme.metrics.scroll_factor()) as i32;
+                        app.preview_scroll = (app.preview_scroll + delta).clamp(0, max_off);
+                        app.last_preview_scroll = std::time::Instant::now();
+                        println!("STORE_PREVIEW_SCROLL offset={} max={}", app.preview_scroll, max_off);
+                        app.draw();
+                    } else if app.detail.is_none() && app.tab == Tab::Browse
+                        && x < sw && y >= CAT_TOP
+                        && y < CAT_TOP + (cat_visible_rows(app.h, &app.theme.metrics) - 1) * cat_pitch(&app.theme.metrics) + cat_row_h(&app.theme.metrics) {
+                        // v0.0.80: wheel over the category
+                        // sidebar scrolls the categories
+                        // (3 rows/notch, same scroll_factor
+                        // convention as the list), clamped
+                        // at both ends.
+                        let total = app.categories().len();
+                        let max_off = (total as i32 - cat_visible_rows(app.h, &app.theme.metrics)).max(0);
+                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
+                        let delta = (raw * app.theme.metrics.scroll_factor()) as i32;
+                        app.cat_scroll = (app.cat_scroll + delta).clamp(0, max_off);
+                        app.last_cat_scroll = std::time::Instant::now();
+                        println!("STORE_CAT_SCROLL offset={} max={}", app.cat_scroll, max_off);
+                        app.draw();
+                    } else if app.detail.is_none() && x >= sw
+                        && y >= list_y && y < list_y + view_rows * list_row_h(&app.theme.metrics) {
+                        let total = app.list_total();
+                        let max_off = (total as i32 - view_rows).max(0) * list_row_h(&app.theme.metrics);
+                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
+                        let delta = (raw * 26.0 * app.theme.metrics.scroll_factor()) as i32;
+                        app.scroll = (app.scroll + delta).clamp(0, max_off);
+                        app.last_scroll = std::time::Instant::now();
+                        println!("STORE_SCROLL offset={} max={}", app.scroll, max_off);
+                        app.draw();
+                    }
+                } else if e.detail == 3 {
+                    if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
+                        if let Some(n) = action.strip_prefix("pkg:") {
+                            let n = n.to_string();
+                            app.selected = Some(n.clone());
+                            app.open_pkg_menu(&n, e.root_x as i32, e.root_y as i32);
+                        }
+                    }
+                    app.draw();
+                } else if e.detail == 1
+                    && app.preview_scrollbar_press(e.event_x as i32, e.event_y as i32) {
+                    // v0.0.101: Preview gutter before page hits.
+                } else if e.detail == 1
+                    && app.cat_scrollbar_press(e.event_x as i32, e.event_y as i32) {
+                    // v0.0.80: category gutter before row hits.
+                } else if e.detail == 1
+                    && app.scrollbar_press(e.event_x as i32, e.event_y as i32) {
+                    // v0.0.79: scrollbar gutter before row hits.
+                } else if e.detail == 1 {
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    app.tracker.pointer = Some((x, y));
+                    match app.hits.at(x, y) {
+                        // List-row selection stays on press.
+                        Some(action) if action.starts_with("pkg:") => app.act(&action),
+                        Some(action) => {
+                            if !action.starts_with("field:") { app.tracker.focused = None; }
+                            if app.tracker.on_press(&app.hits, x, y) { app.draw(); }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Event::ButtonRelease(e) => {
+                // v0.0.79: release ends the scrollbar drag
+                // wherever the pointer is.
+                if e.detail == 1 && app.preview_sb_drag.is_some() {
+                    let (_, _, _, _, max_off) = app.preview_sb_drag.take().unwrap();
+                    app.last_preview_scroll = std::time::Instant::now();
+                    println!("STORE_PREVIEW_SB_DRAG_END offset={} max={}", app.preview_scroll, max_off);
+                    app.draw();
+                } else if e.detail == 1 && app.cat_sb_drag.is_some() {
+                    let (_, _, _, _, max_off) = app.cat_sb_drag.take().unwrap();
+                    app.last_cat_scroll = std::time::Instant::now();
+                    println!("STORE_CAT_SB_DRAG_END offset={} max={}", app.cat_scroll, max_off);
+                    app.draw();
+                } else if e.detail == 1 && app.sb_drag.is_some() {
+                    let (_, _, _, _, max_off) = app.sb_drag.take().unwrap();
+                    app.last_scroll = std::time::Instant::now();
+                    println!("STORE_SB_DRAG_END offset={} max={}", app.scroll, max_off);
+                    app.draw();
+                } else if e.detail == 1 {
+                    if let Some(action) = app.tracker.on_release(&app.hits, e.event_x as i32, e.event_y as i32) {
+                        println!("CONTROL_ACTIVATE app=store action={}", action);
+                        app.act(&action);
+                    } else {
+                        app.draw();
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                // v0.0.101: Preview thumb drag, live 1:1.
+                if let Some((grab, track_y, track_h, thumb_h, max_off)) = app.preview_sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
+                    app.last_preview_scroll = std::time::Instant::now();
+                    if next != app.preview_scroll {
+                        app.preview_scroll = next;
+                        println!("STORE_PREVIEW_SB_DRAG offset={} max={}", next, max_off);
+                        app.draw();
+                    }
+                }
+                // v0.0.80: category thumb drag, live 1:1.
+                if let Some((grab, track_y, track_h, thumb_h, max_off)) = app.cat_sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
+                    app.last_cat_scroll = std::time::Instant::now();
+                    if next != app.cat_scroll {
+                        app.cat_scroll = next;
+                        println!("STORE_CAT_SB_DRAG offset={} max={}", next, max_off);
+                        app.draw();
+                    }
+                }
+                // v0.0.79: list thumb drag, live 1:1.
+                if let Some((grab, track_y, track_h, thumb_h, max_off)) = app.sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
+                    app.last_scroll = std::time::Instant::now();
+                    if next != app.scroll {
+                        app.scroll = next;
+                        println!("STORE_SB_DRAG offset={} max={}", next, max_off);
+                        app.draw();
+                    }
+                }
+                let changed = app.tracker.on_motion(&app.hits, e.event_x as i32, e.event_y as i32);
+                app.tracker.busy = app.busy || app.loading;
+                app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
+                if changed { app.draw(); }
+            }
+            Event::LeaveNotify(e) => {
+                if e.event == app.win && app.tracker.on_leave() { app.draw(); }
+            }
+            Event::KeyPress(e) => app.key(e.detail, u16::from(e.state)),
+            _ => {}
+        }
+        let _ = app.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_scrollbar_geometry_and_drag_math() {
+        // 980x620 window. Browse: list_y 58, 7 whole
+        // rows above the detail pane, track x=966 y=58
+        // h=378 (large pitch 54), page = 378 px. A
+        // catalogue-scale list (89,820) floors the thumb
+        // at 28 px; max offset (89820-7)*54.
+        // Installed/Updates: list_y 66, 9 rows, h=486.
+        assert_eq!(list_geometry(Tab::Browse, 620, &markhor_theme::Metrics::default()), (58, 7));
+        assert_eq!(list_geometry(Tab::Installed, 620, &markhor_theme::Metrics::default()), (66, 9));
+        assert_eq!(list_geometry(Tab::Updates, 620, &markhor_theme::Metrics::default()), (66, 9));
+        assert!(list_scrollbar(980, 620, Tab::Browse, 7, 0, &markhor_theme::Metrics::default()).is_none());
+        assert!(list_scrollbar(980, 620, Tab::Browse, 0, 0, &markhor_theme::Metrics::default()).is_none());
+        let max = (89820 - 7) * 54;
+        let sb = list_scrollbar(980, 620, Tab::Browse, 89820, 0, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (966, 58, 378));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (58, 28, max, 378));
+        // Grab at thumb centre (grab=14): no jump, half
+        // travel (+168) lands at half the offset, ends clamp.
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(72, 14, 58, 378, 28, max), 0);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(247, 14, 58, 378, 28, max), max / 2);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(422, 14, 58, 378, 28, max), max);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 14, 58, 378, 28, max), max);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 14, 58, 378, 28, max), 0);
+        let end = list_scrollbar(980, 620, Tab::Browse, 89820, max, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 58 + 378);
+        // Track click pages one viewport, or jumps.
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(424, 58, 378, 0, max, 378, false), 378);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(66, 58, 378, max / 2, max, 378, false), max / 2 - 378);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(247, 58, 378, 0, max, 378, true), max / 2);
+        // Category sidebar: sidebar pitch 32, 14 visible
+        // rows in a 620 px window, track x=190 y=144
+        // h=444.
+        assert_eq!(cat_visible_rows(620, &markhor_theme::Metrics::default()), 14);
+        assert!(cat_scrollbar(200, 620, 14, 0, &markhor_theme::Metrics::default()).is_none());
+        assert!(cat_scrollbar(200, 620, 0, 0, &markhor_theme::Metrics::default()).is_none());
+        let csb = cat_scrollbar(200, 620, 142, 0, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!((csb.track_x, csb.track_y, csb.track_h), (190, 144, 444));
+        assert_eq!(csb.max_off, 128);
+        assert_eq!(csb.page, 14);
+        let cend = cat_scrollbar(200, 620, 142, 128, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(cend.thumb_y + cend.thumb_h, 144 + 444);
+        // Installed tab geometry with a short overflow.
+        let sb = list_scrollbar(980, 620, Tab::Installed, 29, 0, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!((sb.track_y, sb.track_h, sb.max_off, sb.page), (66, 486, 20 * 54, 486));
+    }
+
+    #[test]
+    fn preview_changes_uncapped_and_sheet_geometry() {
+        // v0.0.101: 18 Inst + 2 Remv interleaved with
+        // other simulation lines. The old GUI kept the
+        // first 4; the old CLI counted Inst only.
+        let mut sim = String::from("Reading package lists... Done\n");
+        for i in 1..=18 {
+            sim.push_str(&format!("Inst dep-{i:02} (1.0 Ubuntu:24.04/noble [amd64])\n"));
+            if i == 5 { sim.push_str("Remv old-a [1.0]\nConf dep-05 (1.0)\n"); }
+            if i == 12 { sim.push_str("Remv old-b [2.0]\n"); }
+        }
+        sim.push_str("18 upgraded, 18 newly installed.\n");
+        let changes = preview_changes(&sim);
+        assert_eq!(changes.len(), 20);
+        assert_eq!(changes[4], "Inst dep-05 (1.0 Ubuntu:24.04/noble [amd64])");
+        assert_eq!(changes[5], "Remv old-a [1.0]");
+        assert!(changes[19].starts_with("Inst dep-18"));
+        assert!(preview_changes("no changes here\n").is_empty());
+        // Sheet in a 980x620 window, sidebar 200: panel
+        // x=220 w=740, head 40 + 8*24 + 12 = 244 tall
+        // (dense pitch 24), y=620-34-244=342; track
+        // x=946 y=382 h=192.
+        assert_eq!(preview_panel(200, 980, 620, &markhor_theme::Metrics::default()), (220, 342, 740, 244));
+        assert!(preview_scrollbar(200, 980, 620, 8, 0, &markhor_theme::Metrics::default()).is_none());
+        let sb = preview_scrollbar(200, 980, 620, 20, 0, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (946, 382, 192));
+        assert_eq!((sb.max_off, sb.page), (12, 8));
+        let end = preview_scrollbar(200, 980, 620, 20, 12, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 382 + 192);
+    }
+
+    #[test]
+    fn cli_search_is_uncapped_and_matches_name_or_desc() {
+        // v0.0.96: 25 name matches + 3 description-only
+        // matches + 2 non-matches. The old CLI returned the
+        // first 10 name matches and reported matches=10.
+        let mk = |name: &str, desc: &str| Pkg {
+            name: name.into(), version: "1.0".into(), section: "misc".into(),
+            size: 0, desc: desc.into(), long_desc: String::new(),
+        };
+        let mut catalogue: Vec<Pkg> = (1..=25)
+            .map(|i| mk(&format!("firefox-addon-{i:02}"), "add-on"))
+            .collect();
+        catalogue.push(mk("unrelated-a", "nothing here"));
+        catalogue.push(mk("desc-hit-1", "works with Firefox"));
+        catalogue.push(mk("desc-hit-2", "FIREFOX theme"));
+        catalogue.push(mk("desc-hit-3", "a firefox wrapper"));
+        catalogue.push(mk("unrelated-b", "nothing either"));
+        let hits = search_catalogue(&catalogue, "FireFox");
+        assert_eq!(hits.len(), 28);
+        assert_eq!(hits[10].name, "firefox-addon-11");
+        assert_eq!(hits[24].name, "firefox-addon-25");
+        assert_eq!(hits[27].name, "desc-hit-3");
+        assert!(search_catalogue(&catalogue, "no-such-thing").is_empty());
+    }
+
+    #[test]
+    fn detail_name_bound_geometry() {
+        // Default 980-wide window, sidebar 200:
+        // px=220, pw=740; the name line ellipsises
+        // into 740, ending at 960, 20 before the
+        // right edge — same box as the description.
+        assert_eq!(detail_name_max_w(740), 740.0);
+        assert_eq!(220.0 + detail_name_max_w(740), 960.0);
+        // Narrow 560-wide window: pw=320, box ends
+        // at 540, still 20 before the edge;
+        // degenerate widths clamp at zero.
+        assert_eq!(detail_name_max_w(320), 320.0);
+        assert_eq!(220.0 + detail_name_max_w(320), 540.0);
+        assert_eq!(detail_name_max_w(0), 0.0);
+        assert_eq!(detail_name_max_w(-40), 0.0);
+    }
+
+    #[test]
+    fn store_empty_state_pane_bounded() {
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(m.store_empty_max_width, 600);
+        // Default 980 wide: px=220, pw=740. The empty
+        // box keeps the old 600 px width, centred on
+        // the pane (220+370; the old (px+w)/2=600 sat
+        // 10 px right of centre).
+        let g = store_empty_geom(220, 740, &m);
+        assert_eq!((g.cx, g.w), (590, 600));
+        // Narrow 700 wide: pw=460, the empty box is
+        // pane-bounded instead of the fixed 600 px
+        // box (160..760) clipping past the pane
+        // (220..680), still centred.
+        let g = store_empty_geom(220, 460, &m);
+        assert_eq!((g.cx, g.w), (450, 460));
+        // Neighbour clamps: row/state text widths and
+        // the search field never go negative; the
+        // default search width is unchanged.
+        assert_eq!(pane_text_w(740, 190), 550);
+        assert_eq!(pane_text_w(460, 300), 160);
+        assert_eq!(pane_text_w(100, 300), 0);
+        assert_eq!(pane_text_w(-40, 0), 0);
+        // Toolbar: exact at default (count shown);
+        // narrow/font 17 drops the count so the
+        // search field stays usable; degenerate
+        // widths clamp at 0 with no overlap.
+        let tb = browse_toolbar(220, 740, 95, 75, 125, 8, 34);
+        assert!(tb.show_count);
+        assert_eq!((tb.search_w, tb.sort_x, tb.refresh_x,
+                    tb.count_x), (379, 649, 782, 865));
+        let tb = browse_toolbar(220, 460, 150, 95, 165, 8, 34);
+        assert!(!tb.show_count);
+        assert!(tb.search_w >= SEARCH_MIN_W, "{tb:?}");
+        assert_eq!(220 + tb.search_w + 8 + 34 + 8, tb.sort_x);
+        // v0.0.197: degenerate widths shrink
+        // proportionally instead of collapsing the
+        // field to 0 / painting Sort over the sidebar.
+        let tb = browse_toolbar(220, 100, 150, 95, 165, 8, 34);
+        assert!(tb.search_w > 0 && tb.sort_x >= 220
+                && tb.refresh_x + tb.refresh_w <= 320,
+                "{tb:?}");
+        // Heading sub line: exact 38 at default,
+        // below the grown heading at font_size 17.
+        assert_eq!(heading_sub_y(&m), 38);
+        let mut big = m.clone();
+        big.font_size = 17.0;
+        assert!(heading_sub_y(&big) > 38);
+        // Invariant sweep: empty box inside the pane,
+        // centred on it, capped at the token, never
+        // negative; text widths clamped at 0.
+        for px in [0, 220] {
+            for pw in (-40..=900).step_by(7) {
+                let g = store_empty_geom(px, pw, &m);
+                let bound = pw.max(0);
+                assert_eq!(g.w,
+                           m.store_empty_max_width.min(bound),
+                           "px={px} pw={pw} {g:?}");
+                assert_eq!(g.cx, px + bound / 2,
+                           "px={px} pw={pw} {g:?}");
+                assert!(g.cx - g.w / 2 >= px
+                        && g.cx + g.w / 2 <= px + bound,
+                        "px={px} pw={pw} {g:?}");
+                for inset in [0, 88, 190, 260, 300] {
+                    assert_eq!(pane_text_w(pw, inset),
+                               (pw - inset).max(0),
+                               "pw={pw} inset={inset}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn store_toolbar_detail_window_bounded() {
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(m.store_detail_card_max_width, 300);
+        // Toolbar exact at default 980 (px=220,
+        // pw=740): count shown, measured widths kept.
+        let tb = browse_toolbar(220, 740, 95, 75, 125, 8, 34);
+        assert_eq!((tb.search_w, tb.sort_x, tb.sort_w,
+                    tb.refresh_x, tb.refresh_w, tb.count_x,
+                    tb.show_count),
+                   (379, 649, 125, 782, 75, 865, true));
+        // Narrow 480 (pw=240) at font_size 17
+        // measured widths: search/Sort/Refresh shrink
+        // proportionally inside the pane, Sort clear
+        // of the sidebar, right edge exact.
+        let tb = browse_toolbar(220, 240, 150, 95, 165, 8, 34);
+        assert!(!tb.show_count);
+        assert!(tb.search_w > 0 && tb.sort_w > 0
+                && tb.refresh_w > 0, "{tb:?}");
+        assert_eq!(220 + tb.search_w + 8 + 34 + 8, tb.sort_x);
+        assert_eq!(tb.sort_x + tb.sort_w + 8, tb.refresh_x);
+        assert_eq!(tb.refresh_x + tb.refresh_w, 460);
+        // Detail exact at default 980: fixed offsets
+        // and the 300 px card unchanged.
+        let dg = store_detail_geom(220, 740, &m);
+        assert_eq!((dg.a_x, dg.a_w, dg.b_x, dg.b_w,
+                    dg.preview_x, dg.preview_w,
+                    dg.card_w, dg.card_text_w),
+                   (308, 96, 412, 96, 516, 150, 300, 268));
+        // Narrow 480: row inside the pane (Preview
+        // changes reachable, right edge 460), card
+        // pane-bounded.
+        let dg = store_detail_geom(220, 240, &m);
+        assert!(dg.a_w > 0 && dg.b_w > 0
+                && dg.preview_w > 0, "{dg:?}");
+        assert!(dg.a_x >= 220 && dg.b_x > dg.a_x
+                && dg.preview_x > dg.b_x, "{dg:?}");
+        assert_eq!(dg.preview_x + dg.preview_w, 460);
+        assert_eq!((dg.card_w, dg.card_text_w), (240, 208));
+        // Updates header exact when it fits, bounded
+        // when measured widths exceed the pane.
+        assert_eq!(updates_header_geom(740, 100, 108, 12),
+                   (520, 100, 632, 108));
+        let (rx, rw, ax, aw) =
+            updates_header_geom(240, 130, 150, 12);
+        assert_eq!(rx, 0);
+        assert!(rw > 0 && aw > 0 && ax + aw == 240);
+        assert_eq!(updates_header_geom(240, 100, 0, 12),
+                   (140, 100, 240, 0));
+        // Invariant sweep: toolbar and detail row
+        // never paint/hit past the pane, never
+        // negative, no overlap, at any width.
+        for pw in (-40..=900).step_by(7) {
+            let tb = browse_toolbar(220, pw, 150, 95, 165, 8, 34);
+            let bound = 220 + pw.max(0);
+            assert!(tb.search_w >= 0 && tb.sort_w >= 0
+                    && tb.refresh_w >= 0, "pw={pw} {tb:?}");
+            if pw >= 58 {
+                assert!(tb.sort_x >= 220
+                        && tb.refresh_x >= tb.sort_x
+                        && tb.refresh_x + tb.refresh_w <= bound,
+                        "pw={pw} {tb:?}");
+            }
+            let dg = store_detail_geom(220, pw, &m);
+            assert!(dg.a_w >= 0 && dg.b_w >= 0
+                    && dg.preview_w >= 0
+                    && dg.card_w >= 0
+                    && dg.card_text_w >= 0, "pw={pw} {dg:?}");
+            assert!(dg.preview_x + dg.preview_w <= bound.max(308),
+                    "pw={pw} {dg:?}");
+            assert!(dg.card_w <= pw.max(0), "pw={pw} {dg:?}");
+            let (rx, rw, ax, aw) =
+                updates_header_geom(pw, 130, 150, 12);
+            assert!(rx >= 0 && rw >= 0 && aw >= 0
+                    && ax + aw <= pw.max(0),
+                    "pw={pw} rx={rx} rw={rw} ax={ax} aw={aw}");
+        }
+    }
+    #[test]
+    fn store_content_edge_padding_token() {
+        // v0.0.223: content_edge_padding (20) was
+        // documented, themed and a Theme Editor
+        // slider but consumed nowhere. Default
+        // geometry is the old hard-coded inset
+        // exact (sidebar 200 -> px 220, pw 740 at
+        // 980; narrow 480 -> pw 240).
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(m.content_edge_padding, 20);
+        assert_eq!(content_pane(200, 980, &m), (220, 740));
+        assert_eq!(content_pane(200, 480, &m), (220, 240));
+        // Custom pad moves both edges.
+        let mut custom = m.clone();
+        custom.content_edge_padding = 36;
+        assert_eq!(content_pane(200, 980, &custom),
+                   (236, 708));
+        assert_eq!(content_pane(200, 480, &custom),
+                   (236, 208));
+        // Zero / negative clamp; extreme pad at a
+        // narrow width shrinks the pane to 0,
+        // never negative or past the edge.
+        custom.content_edge_padding = 0;
+        assert_eq!(content_pane(200, 980, &custom),
+                   (200, 780));
+        custom.content_edge_padding = -8;
+        assert_eq!(content_pane(200, 980, &custom),
+                   (200, 780));
+        custom.content_edge_padding = 400;
+        let (px, pw) = content_pane(200, 480, &custom);
+        assert_eq!(pw, 0);
+        assert!(px >= 200);
+    }
+}

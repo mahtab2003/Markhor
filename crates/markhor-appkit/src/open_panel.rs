@@ -1,0 +1,1529 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! v0.0.229 (owner round 2 slice 6, audit E1.7): the
+//! macOS-style open/save panel, one reusable component
+//! in markhor-appkit. Before this, own-image wallpaper
+//! selection, Photos import and Theme Editor
+//! import/export were raw typed path fields — no
+//! browsing, no thumbnails, no search.
+//!
+//! Host contract: the panel is an overlay card painted
+//! over the host window (like the Settings selection
+//! modal). The host forwards press/wheel/key while it
+//! is open and acts on [`Outcome`]. The panel itself
+//! writes nothing (except an explicit New Folder), so
+//! Cancel is byte-exact for every host config file.
+//! Geometry is one pure function shared by paint and
+//! press, so the two can never disagree.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::{edit_line, Key, Metrics, Theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKind {
+    /// Choose one existing file.
+    OpenFile,
+    /// Choose a folder (the current folder, or a
+    /// selected subfolder).
+    OpenFolder,
+    /// Choose a destination path (folder + name field).
+    SaveFile,
+}
+
+#[derive(Debug, Clone)]
+pub struct PanelSpec {
+    pub title: String,
+    pub kind: PanelKind,
+    /// Lowercase extensions without dot; empty = all
+    /// files selectable. Non-matching files are greyed,
+    /// not hidden (macOS behaviour); folders always
+    /// navigable.
+    pub extensions: Vec<String>,
+    pub filter_label: String,
+    pub start_dir: PathBuf,
+    pub choose_label: String,
+    /// SaveFile: initial file name.
+    pub save_name: String,
+    /// Extra sidebar place shown first (e.g. Wallpapers).
+    pub extra_place: Option<(String, PathBuf)>,
+}
+
+impl PanelSpec {
+    pub fn open_file(title: &str, start_dir: PathBuf) -> PanelSpec {
+        PanelSpec {
+            title: title.to_string(),
+            kind: PanelKind::OpenFile,
+            extensions: Vec::new(),
+            filter_label: "All files".into(),
+            start_dir,
+            choose_label: "Choose".into(),
+            save_name: String::new(),
+            extra_place: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Chosen(PathBuf),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Grid,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Search,
+    List,
+    SaveName,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<i64>,
+    selectable: bool,
+}
+
+pub struct OpenPanel {
+    spec: PanelSpec,
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    sel: Option<usize>,
+    search: String,
+    search_c: usize,
+    save_name: String,
+    save_c: usize,
+    focus: Focus,
+    view: View,
+    scroll: i32,
+    places: Vec<(String, PathBuf)>,
+    last_click: Option<(PathBuf, Instant)>,
+    thumbs: std::collections::HashMap<PathBuf, Option<cairo::ImageSurface>>,
+    pub status: String,
+}
+
+type Rect = (i32, i32, i32, i32);
+
+fn in_rect(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+/// Panel card geometry. Pure given window + metrics;
+/// paint and press share it.
+struct Geom {
+    card: Rect,
+    title: Rect,
+    search: Rect,
+    sidebar: Rect,
+    crumbs: Rect,
+    view_grid: Rect,
+    view_list: Rect,
+    main: Rect,
+    preview: Option<Rect>,
+    filter_label: Rect,
+    save_field: Option<Rect>,
+    new_folder: Rect,
+    cancel: Rect,
+    choose: Rect,
+}
+
+fn geometry(win_w: i32, win_h: i32, m: &Metrics, save: bool) -> Geom {
+    let pad = m.card_padding.max(8);
+    let gap = m.spacing_sm.max(4);
+    let ctrl = m.settings_control_height.max(18);
+    let card_w = 880.min((win_w - 2 * m.spacing_xl).max(320)).min(win_w.max(1));
+    let card_h = 580.min((win_h - 2 * m.spacing_xl).max(340)).min(win_h.max(1));
+    let card_x = ((win_w - card_w) / 2).max(0);
+    let card_y = ((win_h - card_h) / 2).max(0);
+    let inner_x = card_x + pad;
+    let inner_w = (card_w - 2 * pad).max(0);
+    let mut y = card_y + pad;
+    let search_w = 220.min(inner_w / 2).max(120);
+    let title = (inner_x, y, (inner_w - search_w - gap).max(0), ctrl);
+    let search = (inner_x + inner_w - search_w, y, search_w, ctrl);
+    y += ctrl + gap;
+    let footer_y = card_y + card_h - pad - ctrl;
+    let body_h = (footer_y - gap - y).max(0);
+    let sidebar_w = 150.min(inner_w / 3).max(96);
+    let sidebar = (inner_x, y, sidebar_w, body_h);
+    let preview_w = if card_w >= 680 { 184 } else { 0 };
+    let main_x = inner_x + sidebar_w + gap;
+    let main_w = (inner_w - sidebar_w - gap - if preview_w > 0 { preview_w + gap } else { 0 }).max(0);
+    let crumbs = (main_x, y, (main_w - 2 * 64 - gap).max(0), ctrl);
+    let view_grid = (main_x + main_w - 2 * 64 - gap, y, 64, ctrl);
+    let view_list = (main_x + main_w - 64, y, 64, ctrl);
+    let main = (main_x, y + ctrl + gap, main_w, (body_h - ctrl - gap).max(0));
+    let preview = if preview_w > 0 {
+        Some((main_x + main_w + gap, y, preview_w, body_h))
+    } else {
+        None
+    };
+    let btn_w = 110.min((inner_w - gap) / 2).max(64);
+    let choose = (inner_x + inner_w - btn_w, footer_y, btn_w, ctrl);
+    let cancel = (choose.0 - gap - btn_w, footer_y, btn_w, ctrl);
+    let nf_w = ((m.font_size * 7.5) as i32).clamp(110, 160).min(inner_w / 3).max(64);
+    let new_folder = (inner_x, footer_y, nf_w, ctrl);
+    let (filter_label, save_field) = if save {
+        let fx = new_folder.0 + new_folder.2 + gap;
+        let fw = (cancel.0 - gap - fx).max(0);
+        ((fx, footer_y, 0, ctrl), Some((fx, footer_y, fw, ctrl)))
+    } else {
+        let fx = new_folder.0 + new_folder.2 + gap;
+        ((fx, footer_y, (cancel.0 - gap - fx).max(0), ctrl), None)
+    };
+    Geom {
+        card: (card_x, card_y, card_w, card_h),
+        title,
+        search,
+        sidebar,
+        crumbs,
+        view_grid,
+        view_list,
+        main,
+        preview,
+        filter_label,
+        save_field,
+        new_folder,
+        cancel,
+        choose,
+    }
+}
+
+const CELL_W: i32 = 108;
+const CELL_H: i32 = 100;
+
+fn grid_cols(main_w: i32) -> i32 {
+    (main_w / CELL_W).max(1)
+}
+
+fn entry_rect(geom: &Geom, view: View, index: usize, scroll: i32, m: &Metrics) -> Rect {
+    let (mx, my, mw, _) = geom.main;
+    match view {
+        View::Grid => {
+            let cols = grid_cols(mw);
+            let col = index as i32 % cols;
+            let row = index as i32 / cols;
+            (
+                mx + col * CELL_W,
+                my + row * CELL_H - scroll,
+                CELL_W - m.spacing_sm,
+                CELL_H - m.spacing_sm,
+            )
+        }
+        View::List => {
+            let row_h = m.list_row_height.max(24);
+            (mx, my + index as i32 * row_h - scroll, mw, row_h - 2)
+        }
+    }
+}
+
+fn content_height(geom: &Geom, view: View, count: usize, m: &Metrics) -> i32 {
+    match view {
+        View::Grid => {
+            let cols = grid_cols(geom.main.2);
+            ((count as i32 + cols - 1) / cols) * CELL_H
+        }
+        View::List => count as i32 * m.list_row_height.max(24),
+    }
+}
+
+fn home() -> PathBuf {
+    markhor_core::home_dir()
+}
+
+fn default_places(extra: &Option<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    let h = home();
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    if let Some((label, path)) = extra {
+        out.push((label.clone(), path.clone()));
+    }
+    for (label, sub) in [
+        ("Home", ""),
+        ("Desktop", "Desktop"),
+        ("Documents", "Documents"),
+        ("Downloads", "Downloads"),
+        ("Pictures", "Pictures"),
+    ] {
+        let p = if sub.is_empty() { h.clone() } else { h.join(sub) };
+        if p.is_dir() && !out.iter().any(|(_, q)| q == &p) {
+            out.push((label.to_string(), p));
+        }
+    }
+    out
+}
+
+impl OpenPanel {
+    pub fn new(spec: PanelSpec) -> OpenPanel {
+        let dir = if spec.start_dir.is_dir() {
+            spec.start_dir.clone()
+        } else {
+            home()
+        };
+        let places = default_places(&spec.extra_place);
+        let save_name = spec.save_name.clone();
+        let save_c = save_name.len();
+        let focus = if spec.kind == PanelKind::SaveFile {
+            Focus::SaveName
+        } else {
+            Focus::List
+        };
+        let mut panel = OpenPanel {
+            spec,
+            dir,
+            entries: Vec::new(),
+            sel: None,
+            search: String::new(),
+            search_c: 0,
+            save_name,
+            save_c,
+            focus,
+            view: View::Grid,
+            scroll: 0,
+            places,
+            last_click: None,
+            thumbs: std::collections::HashMap::new(),
+            status: String::new(),
+        };
+        panel.rescan();
+        panel
+    }
+
+    pub fn title(&self) -> &str {
+        &self.spec.title
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn selectable(&self, path: &Path, is_dir: bool) -> bool {
+        if is_dir {
+            return true;
+        }
+        match self.spec.kind {
+            PanelKind::OpenFolder => false,
+            _ => {
+                if self.spec.extensions.is_empty() {
+                    return true;
+                }
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                self.spec.extensions.iter().any(|e| e == &ext)
+            }
+        }
+    }
+
+    fn make_entry(&self, path: PathBuf) -> Option<Entry> {
+        let meta = std::fs::metadata(&path).ok()?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            return None;
+        }
+        let is_dir = meta.is_dir();
+        Some(Entry {
+            selectable: self.selectable(&path, is_dir),
+            path,
+            name,
+            is_dir,
+            size: meta.len(),
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64),
+        })
+    }
+
+    fn rescan(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let mut out: Vec<Entry> = Vec::new();
+        if q.is_empty() {
+            if let Ok(rd) = std::fs::read_dir(&self.dir) {
+                for e in rd.flatten() {
+                    if let Some(entry) = self.make_entry(e.path()) {
+                        out.push(entry);
+                    }
+                }
+            }
+        } else {
+            // Search this folder and subfolders (depth
+            // cap, entry cap — a home-wide walk must
+            // never hang the panel).
+            fn walk(
+                panel: &OpenPanel,
+                dir: &Path,
+                q: &str,
+                depth: i32,
+                out: &mut Vec<Entry>,
+            ) {
+                if depth < 0 || out.len() >= 500 {
+                    return;
+                }
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if name.to_lowercase().contains(q) {
+                            if let Some(entry) = panel.make_entry(p.clone()) {
+                                out.push(entry);
+                            }
+                        }
+                        if p.is_dir() {
+                            walk(panel, &p, q, depth - 1, out);
+                        }
+                        if out.len() >= 500 {
+                            return;
+                        }
+                    }
+                }
+            }
+            walk(self, &self.dir.clone(), &q, 3, &mut out);
+        }
+        out.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        self.entries = out;
+        self.scroll = 0;
+        self.sel = self.entries.iter().position(|e| e.selectable);
+    }
+
+    fn navigate(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            self.dir = dir;
+            self.search.clear();
+            self.search_c = 0;
+            self.rescan();
+        }
+    }
+
+    fn selected(&self) -> Option<&Entry> {
+        self.sel.and_then(|i| self.entries.get(i))
+    }
+
+    fn can_choose(&self) -> bool {
+        match self.spec.kind {
+            PanelKind::OpenFile => self
+                .selected()
+                .map(|e| !e.is_dir && e.selectable)
+                .unwrap_or(false),
+            PanelKind::OpenFolder => true,
+            PanelKind::SaveFile => !self.save_name.trim().is_empty(),
+        }
+    }
+
+    fn choose(&self) -> Option<Outcome> {
+        match self.spec.kind {
+            PanelKind::OpenFile => self
+                .selected()
+                .filter(|e| !e.is_dir && e.selectable)
+                .map(|e| Outcome::Chosen(e.path.clone())),
+            PanelKind::OpenFolder => {
+                let target = self
+                    .selected()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+                    .unwrap_or_else(|| self.dir.clone());
+                Some(Outcome::Chosen(target))
+            }
+            PanelKind::SaveFile => {
+                let name = self.save_name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let mut path = self.dir.join(name);
+                if path.extension().is_none() {
+                    if let Some(ext) = self.spec.extensions.first() {
+                        path.set_extension(ext);
+                    }
+                }
+                Some(Outcome::Chosen(path))
+            }
+        }
+    }
+
+    fn activate_selected(&mut self) -> Option<Outcome> {
+        let entry = self.selected()?.clone();
+        if entry.is_dir {
+            if self.spec.kind == PanelKind::SaveFile {
+                self.navigate(entry.path);
+                None
+            } else if self.spec.kind == PanelKind::OpenFolder {
+                // Single activation selects; Choose (or
+                // double-click) confirms. Enter on a
+                // folder navigates into it (macOS).
+                self.navigate(entry.path);
+                None
+            } else {
+                self.navigate(entry.path);
+                None
+            }
+        } else if entry.selectable {
+            if self.spec.kind == PanelKind::SaveFile {
+                self.save_name = entry.name.clone();
+                self.save_c = self.save_name.len();
+                None
+            } else {
+                self.choose()
+            }
+        } else {
+            None
+        }
+    }
+
+    fn ensure_visible(&mut self, win_w: i32, win_h: i32, m: &Metrics) {
+        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let Some(sel) = self.sel else { return };
+        let r = entry_rect(&geom, self.view, sel, 0, m);
+        let top = r.1 - geom.main.1;
+        let bottom = top + r.3;
+        if top < self.scroll {
+            self.scroll = top;
+        } else if bottom > self.scroll + geom.main.3 {
+            self.scroll = bottom - geom.main.3;
+        }
+        let max = (content_height(&geom, self.view, self.entries.len(), m) - geom.main.3).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+    }
+
+    fn move_sel(&mut self, delta: i32, win_w: i32, win_h: i32, m: &Metrics) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let cur = self.sel.unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, self.entries.len() as i32 - 1);
+        self.sel = Some(next as usize);
+        self.ensure_visible(win_w, win_h, m);
+    }
+
+    /// Press routing. detail: 1 = click, 4/5 = wheel.
+    /// Returns an outcome when the panel closes.
+    pub fn press(
+        &mut self,
+        x: i32,
+        y: i32,
+        detail: u8,
+        win_w: i32,
+        win_h: i32,
+        m: &Metrics,
+    ) -> Option<Outcome> {
+        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        if detail == 4 || detail == 5 {
+            if in_rect(geom.main, x, y) {
+                let step = if detail == 5 { 48 } else { -48 };
+                let max = (content_height(&geom, self.view, self.entries.len(), m)
+                    - geom.main.3)
+                    .max(0);
+                self.scroll = (self.scroll + step).clamp(0, max);
+            }
+            return None;
+        }
+        if detail != 1 {
+            return None;
+        }
+        if !in_rect(geom.card, x, y) {
+            return Some(Outcome::Cancelled);
+        }
+        if in_rect(geom.cancel, x, y) {
+            return Some(Outcome::Cancelled);
+        }
+        if in_rect(geom.choose, x, y) {
+            if self.can_choose() {
+                return self.choose();
+            }
+            self.status = match self.spec.kind {
+                PanelKind::SaveFile => "Type a file name first".into(),
+                PanelKind::OpenFile => "Select a file first".into(),
+                PanelKind::OpenFolder => String::new(),
+            };
+            return None;
+        }
+        if in_rect(geom.new_folder, x, y) {
+            self.new_folder();
+            return None;
+        }
+        if in_rect(geom.search, x, y) {
+            self.focus = Focus::Search;
+            return None;
+        }
+        if let Some(r) = geom.save_field {
+            if in_rect(r, x, y) {
+                self.focus = Focus::SaveName;
+                return None;
+            }
+        }
+        if in_rect(geom.view_grid, x, y) {
+            self.view = View::Grid;
+            self.scroll = 0;
+            return None;
+        }
+        if in_rect(geom.view_list, x, y) {
+            self.view = View::List;
+            self.scroll = 0;
+            return None;
+        }
+        // Sidebar places (below the Favourites
+        // heading — same offset paint uses).
+        let row_h = m.sidebar_row_height.max(24);
+        let places_top = self.places_top(&geom, m);
+        for (i, (_, path)) in self.places.clone().iter().enumerate() {
+            let r = (
+                geom.sidebar.0,
+                places_top + i as i32 * row_h,
+                geom.sidebar.2,
+                row_h - 2,
+            );
+            if in_rect(r, x, y) {
+                self.navigate(path.clone());
+                return None;
+            }
+        }
+        // Breadcrumb segments.
+        for (r, path) in self.crumb_rects(&geom, m) {
+            if in_rect(r, x, y) {
+                self.navigate(path);
+                return None;
+            }
+        }
+        // Entries.
+        if in_rect(geom.main, x, y) {
+            self.focus = Focus::List;
+            for i in 0..self.entries.len() {
+                let r = entry_rect(&geom, self.view, i, self.scroll, m);
+                if r.1 + r.3 < geom.main.1 || r.1 > geom.main.1 + geom.main.3 {
+                    continue;
+                }
+                if in_rect(r, x, y) {
+                    let entry = self.entries[i].clone();
+                    let now = Instant::now();
+                    let double = self
+                        .last_click
+                        .as_ref()
+                        .map(|(p, at)| {
+                            p == &entry.path
+                                && now.duration_since(*at).as_millis() < 450
+                        })
+                        .unwrap_or(false);
+                    self.sel = Some(i);
+                    self.last_click = Some((entry.path.clone(), now));
+                    if double {
+                        if entry.is_dir {
+                            if self.spec.kind == PanelKind::OpenFolder {
+                                return Some(Outcome::Chosen(entry.path));
+                            }
+                            self.navigate(entry.path);
+                            return None;
+                        }
+                        return self.activate_selected();
+                    }
+                    if self.spec.kind == PanelKind::SaveFile && !entry.is_dir && entry.selectable {
+                        self.save_name = entry.name.clone();
+                        self.save_c = self.save_name.len();
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn new_folder(&mut self) {
+        let mut name = "untitled folder".to_string();
+        let mut n = 2;
+        while self.dir.join(&name).exists() {
+            name = format!("untitled folder {}", n);
+            n += 1;
+        }
+        match std::fs::create_dir(self.dir.join(&name)) {
+            Ok(()) => {
+                self.status = format!("Created {}", name);
+                self.rescan();
+                self.sel = self.entries.iter().position(|e| e.name == name);
+            }
+            Err(e) => self.status = format!("Could not create folder: {}", e),
+        }
+    }
+
+    fn crumb_rects(&self, geom: &Geom, m: &Metrics) -> Vec<(Rect, PathBuf)> {
+        // Ancestors from root to current dir; segment
+        // widths from name length (paint ellipsises
+        // inside the same rects, so press == paint).
+        let mut chain: Vec<PathBuf> = Vec::new();
+        let mut cur: Option<&Path> = Some(&self.dir);
+        while let Some(p) = cur {
+            chain.push(p.to_path_buf());
+            cur = p.parent();
+        }
+        chain.reverse();
+        // Keep the last segments that fit.
+        let char_w = (m.font_size * 0.74).max(5.0);
+        let seg_w = |p: &Path| -> i32 {
+            let label = crumb_label(p);
+            (label.chars().count() as f64 * char_w) as i32 + 2 * m.spacing_sm + 26
+        };
+        let mut start = 0;
+        while start + 1 < chain.len()
+            && chain.iter().skip(start).map(|p| seg_w(p)).sum::<i32>() > geom.crumbs.2
+        {
+            start += 1;
+        }
+        let mut out = Vec::new();
+        let mut x = geom.crumbs.0;
+        for p in chain.iter().skip(start) {
+            let w = seg_w(p).min(geom.crumbs.0 + geom.crumbs.2 - x);
+            if w <= 0 {
+                break;
+            }
+            out.push(((x, geom.crumbs.1, w, geom.crumbs.3), p.clone()));
+            x += w;
+        }
+        out
+    }
+
+    /// Key routing. `cmd` = Cmd/Super modifier held
+    /// (Cmd+Up = parent folder).
+    pub fn key(
+        &mut self,
+        key: &Key,
+        cmd: bool,
+        win_w: i32,
+        win_h: i32,
+        m: &Metrics,
+    ) -> Option<Outcome> {
+        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let cols = match self.view {
+            View::Grid => grid_cols(geom.main.2),
+            View::List => 1,
+        };
+        match key {
+            Key::Escape => return Some(Outcome::Cancelled),
+            Key::Enter => {
+                if self.focus == Focus::SaveName {
+                    return self.choose();
+                }
+                if let Some(out) = self.activate_selected() {
+                    return Some(out);
+                }
+                if self.can_choose() && self.spec.kind != PanelKind::OpenFile {
+                    return self.choose();
+                }
+                return None;
+            }
+            Key::Tab => {
+                self.focus = match self.focus {
+                    Focus::List => Focus::Search,
+                    Focus::Search => {
+                        if self.spec.kind == PanelKind::SaveFile {
+                            Focus::SaveName
+                        } else {
+                            Focus::List
+                        }
+                    }
+                    Focus::SaveName => Focus::List,
+                };
+                return None;
+            }
+            Key::Up if cmd => {
+                if let Some(parent) = self.dir.parent().map(|p| p.to_path_buf()) {
+                    self.navigate(parent);
+                }
+                return None;
+            }
+            Key::Left => {
+                if self.focus == Focus::List {
+                    self.move_sel(-1, win_w, win_h, m);
+                    return None;
+                }
+            }
+            Key::Right => {
+                if self.focus == Focus::List {
+                    self.move_sel(1, win_w, win_h, m);
+                    return None;
+                }
+            }
+            Key::Up => {
+                if self.focus == Focus::List {
+                    self.move_sel(-cols, win_w, win_h, m);
+                    return None;
+                }
+            }
+            Key::Down => {
+                if self.focus == Focus::List {
+                    self.move_sel(cols, win_w, win_h, m);
+                    return None;
+                }
+            }
+            Key::PageUp => {
+                self.move_sel(-cols * 4, win_w, win_h, m);
+                return None;
+            }
+            Key::PageDown => {
+                self.move_sel(cols * 4, win_w, win_h, m);
+                return None;
+            }
+            Key::Home => {
+                if self.focus == Focus::List {
+                    self.sel = Some(0);
+                    self.scroll = 0;
+                    return None;
+                }
+            }
+            Key::End => {
+                if self.focus == Focus::List && !self.entries.is_empty() {
+                    self.sel = Some(self.entries.len() - 1);
+                    self.ensure_visible(win_w, win_h, m);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        // Text editing for the focused field; typing in
+        // the list starts a search (type-ahead).
+        match self.focus {
+            Focus::Search => {
+                if edit_line(&mut self.search, &mut self.search_c, key) {
+                    self.rescan();
+                }
+            }
+            Focus::SaveName => {
+                edit_line(&mut self.save_name, &mut self.save_c, key);
+            }
+            Focus::List => {
+                if let Key::Char(c) = key {
+                    if *c != ' ' {
+                        self.focus = Focus::Search;
+                        self.search = c.to_string();
+                        self.search_c = self.search.len();
+                        self.rescan();
+                    }
+                } else if *key == Key::Backspace {
+                    if let Some(parent) = self.dir.parent().map(|p| p.to_path_buf()) {
+                        self.navigate(parent);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// One-line geometry/state log for proofs (real
+    /// click coordinates come from here, never guessed).
+    pub fn log_line(&self, win_w: i32, win_h: i32, m: &Metrics) -> String {
+        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let sel = self.selected().map(|e| e.name.clone()).unwrap_or_default();
+        let first = if self.entries.is_empty() {
+            (0, 0, 0, 0)
+        } else {
+            entry_rect(&geom, self.view, 0, self.scroll, m)
+        };
+        let places: Vec<String> = self
+            .places
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| {
+                format!(
+                    "{}@{},{}",
+                    label.replace(' ', "_"),
+                    geom.sidebar.0 + geom.sidebar.2 / 2,
+                    self.places_top(&geom, m) + i as i32 * m.sidebar_row_height.max(24)
+                        + m.sidebar_row_height.max(24) / 2
+                )
+            })
+            .collect();
+        format!(
+            "OPEN_PANEL title={:?} dir={} entries={} sel={:?} view={} search={:?} scroll={} \
+             card={},{},{},{} search_xy={},{} choose_xy={},{} cancel_xy={},{} \
+             grid_xy={},{} list_xy={},{} first_xy={},{} places={}",
+            self.spec.title,
+            self.dir.display(),
+            self.entries.len(),
+            sel,
+            match self.view { View::Grid => "grid", View::List => "list" },
+            self.search,
+            self.scroll,
+            geom.card.0, geom.card.1, geom.card.2, geom.card.3,
+            geom.search.0 + geom.search.2 / 2, geom.search.1 + geom.search.3 / 2,
+            geom.choose.0 + geom.choose.2 / 2, geom.choose.1 + geom.choose.3 / 2,
+            geom.cancel.0 + geom.cancel.2 / 2, geom.cancel.1 + geom.cancel.3 / 2,
+            geom.view_grid.0 + geom.view_grid.2 / 2, geom.view_grid.1 + geom.view_grid.3 / 2,
+            geom.view_list.0 + geom.view_list.2 / 2, geom.view_list.1 + geom.view_list.3 / 2,
+            first.0 + first.2 / 2, first.1 + first.3 / 2,
+            places.join(";")
+        )
+    }
+
+    fn thumb(&mut self, path: &Path) -> Option<cairo::ImageSurface> {
+        if let Some(hit) = self.thumbs.get(path) {
+            return hit.clone();
+        }
+        let loaded = crate::load_image_cached(path, 192);
+        self.thumbs.insert(path.to_path_buf(), loaded.clone());
+        loaded
+    }
+
+    /// Paint the overlay over the whole host window.
+    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32, m: &Metrics, t: &Theme) {
+        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let pad = m.card_padding.max(8);
+        // Scrim + card.
+        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
+        ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
+        let _ = ctx.fill();
+        markhor_render::fill_rounded(
+            ctx,
+            geom.card.0 as f64,
+            geom.card.1 as f64,
+            geom.card.2 as f64,
+            geom.card.3 as f64,
+            m.card_radius,
+            t.colors.c(&t.colors.surface),
+        );
+        markhor_render::stroke_rounded(
+            ctx,
+            geom.card.0 as f64,
+            geom.card.1 as f64,
+            geom.card.2 as f64,
+            geom.card.3 as f64,
+            m.card_radius,
+            t.colors.c(&t.colors.border),
+            1.0,
+        );
+        // Title + search.
+        markhor_render::draw_text_box_vcenter(
+            ctx,
+            geom.title.0 as f64,
+            geom.title.1 as f64,
+            geom.title.2 as f64,
+            geom.title.3 as f64,
+            &m.font_family,
+            m.heading_font_size,
+            markhor_render::Weight::Bold,
+            t.colors.c(&t.colors.text),
+            &self.spec.title,
+            false,
+        );
+        let mut hits = crate::Hits::default();
+        crate::text_field(
+            ctx,
+            &mut hits,
+            geom.search.0,
+            geom.search.1,
+            geom.search.2,
+            &self.search.clone(),
+            self.search_c,
+            self.focus == Focus::Search,
+            "Search",
+            "panel:search",
+            m,
+            t,
+        );
+        // Sidebar places.
+        markhor_render::fill_rounded(
+            ctx,
+            geom.sidebar.0 as f64,
+            geom.sidebar.1 as f64,
+            geom.sidebar.2 as f64,
+            geom.sidebar.3 as f64,
+            m.radius_md,
+            t.colors.c(&t.colors.background),
+        );
+        let row_h = m.sidebar_row_height.max(24);
+        markhor_render::draw_text_box(
+            ctx,
+            (geom.sidebar.0 + m.spacing_md) as f64,
+            (geom.sidebar.1 + m.spacing_xs) as f64,
+            (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+            &m.font_family,
+            m.small_font_size,
+            markhor_render::Weight::Semibold,
+            t.colors.c(&t.colors.text_secondary),
+            "Favourites",
+            false,
+        );
+        // Places start below the heading; press() uses
+        // the same offset via places_top().
+        let places_top = self.places_top(&geom, m);
+        for (i, (label, path)) in self.places.clone().iter().enumerate() {
+            let ry = places_top + i as i32 * row_h;
+            if ry + row_h > geom.sidebar.1 + geom.sidebar.3 {
+                break;
+            }
+            let active = &self.dir == path;
+            if active {
+                markhor_render::fill_rounded(
+                    ctx,
+                    (geom.sidebar.0 + m.spacing_xs) as f64,
+                    ry as f64,
+                    (geom.sidebar.2 - 2 * m.spacing_xs) as f64,
+                    (row_h - 2) as f64,
+                    m.selection_radius,
+                    t.colors.c(&t.colors.selection).with_alpha(0.35),
+                );
+            }
+            markhor_render::draw_text_box_vcenter(
+                ctx,
+                (geom.sidebar.0 + m.spacing_md) as f64,
+                ry as f64,
+                (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                (row_h - 2) as f64,
+                &m.font_family,
+                m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text),
+                label,
+                false,
+            );
+        }
+        // Breadcrumbs + view toggle.
+        for (r, path) in self.crumb_rects(&geom, m) {
+            let label = crumb_label(&path);
+            let active = path == self.dir;
+            markhor_render::fill_rounded(
+                ctx,
+                r.0 as f64,
+                r.1 as f64,
+                (r.2 - 4) as f64,
+                r.3 as f64,
+                m.control_radius,
+                if active {
+                    t.colors.c(&t.colors.selection).with_alpha(0.3)
+                } else {
+                    t.colors.c(&t.colors.background)
+                },
+            );
+            markhor_render::draw_text_box_vcenter(
+                ctx,
+                (r.0 + m.spacing_sm) as f64,
+                r.1 as f64,
+                (r.2 - 4 - 2 * m.spacing_sm) as f64,
+                r.3 as f64,
+                &m.font_family,
+                m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text),
+                &label,
+                false,
+            );
+        }
+        for (r, label, active) in [
+            (geom.view_grid, "Grid", self.view == View::Grid),
+            (geom.view_list, "List", self.view == View::List),
+        ] {
+            crate::button(ctx, &mut hits, r.0, r.1, r.2, label, active, "panel:view", m, t);
+        }
+        // Entries, clipped to main.
+        let _ = ctx.save();
+        ctx.rectangle(
+            geom.main.0 as f64,
+            geom.main.1 as f64,
+            geom.main.2 as f64,
+            geom.main.3 as f64,
+        );
+        ctx.clip();
+        if self.entries.is_empty() {
+            markhor_render::draw_text_box(
+                ctx,
+                geom.main.0 as f64,
+                (geom.main.1 + m.spacing_lg) as f64,
+                geom.main.2 as f64,
+                &m.font_family,
+                m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                if self.search.is_empty() {
+                    "This folder is empty."
+                } else {
+                    "No matches in this folder or its subfolders."
+                },
+                true,
+            );
+        }
+        let entries = self.entries.clone();
+        for (i, entry) in entries.iter().enumerate() {
+            let r = entry_rect(&geom, self.view, i, self.scroll, m);
+            if r.1 + r.3 < geom.main.1 || r.1 > geom.main.1 + geom.main.3 {
+                continue;
+            }
+            self.paint_entry(ctx, entry, r, self.sel == Some(i), m, t);
+        }
+        let _ = ctx.restore();
+        // Scrollbar thumb.
+        let max_scroll =
+            (content_height(&geom, self.view, self.entries.len(), m) - geom.main.3).max(0);
+        if max_scroll > 0 {
+            let (thumb_y, thumb_h) = crate::scrollbar_thumb(
+                geom.main.1,
+                geom.main.3,
+                geom.main.3,
+                max_scroll,
+                self.scroll,
+            );
+            markhor_render::fill_rounded(
+                ctx,
+                (geom.main.0 + geom.main.2 - 6) as f64,
+                thumb_y as f64,
+                6.0,
+                thumb_h as f64,
+                m.radius_xs,
+                t.colors.c(&t.colors.text_secondary).with_alpha(0.7),
+            );
+        }
+        // Preview pane.
+        if let Some(pr) = geom.preview {
+            self.paint_preview(ctx, pr, m, t);
+        }
+        // Footer.
+        crate::button(
+            ctx,
+            &mut hits,
+            geom.new_folder.0,
+            geom.new_folder.1,
+            geom.new_folder.2,
+            "New Folder",
+            false,
+            "panel:new-folder",
+            m,
+            t,
+        );
+        if let Some(r) = geom.save_field {
+            let name = self.save_name.clone();
+            crate::text_field(
+                ctx,
+                &mut hits,
+                r.0,
+                r.1,
+                r.2,
+                &name,
+                self.save_c,
+                self.focus == Focus::SaveName,
+                "File name",
+                "panel:save-name",
+                m,
+                t,
+            );
+        } else {
+            let label = if self.status.is_empty() {
+                self.spec.filter_label.clone()
+            } else {
+                self.status.clone()
+            };
+            markhor_render::draw_text_box_vcenter(
+                ctx,
+                geom.filter_label.0 as f64,
+                geom.filter_label.1 as f64,
+                geom.filter_label.2 as f64,
+                geom.filter_label.3 as f64,
+                &m.font_family,
+                m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                &label,
+                false,
+            );
+        }
+        crate::button(
+            ctx,
+            &mut hits,
+            geom.cancel.0,
+            geom.cancel.1,
+            geom.cancel.2,
+            "Cancel",
+            false,
+            "panel:cancel",
+            m,
+            t,
+        );
+        let choose_state = crate::ControlState {
+            disabled: !self.can_choose(),
+            ..Default::default()
+        };
+        crate::button_state(
+            ctx,
+            &mut hits,
+            geom.choose.0,
+            geom.choose.1,
+            geom.choose.2,
+            &self.spec.choose_label.clone(),
+            true,
+            "panel:choose",
+            choose_state,
+            m,
+            t,
+        );
+        let _ = pad;
+    }
+
+    fn places_top(&self, geom: &Geom, m: &Metrics) -> i32 {
+        geom.sidebar.1 + m.spacing_xs + m.list_row_height.max(20)
+    }
+
+    fn paint_entry(
+        &mut self,
+        ctx: &cairo::Context,
+        entry: &Entry,
+        r: Rect,
+        selected: bool,
+        m: &Metrics,
+        t: &Theme,
+    ) {
+        let dim = if entry.selectable || entry.is_dir {
+            1.0
+        } else {
+            m.disabled_alpha
+        };
+        if selected {
+            markhor_render::fill_rounded(
+                ctx,
+                r.0 as f64,
+                r.1 as f64,
+                r.2 as f64,
+                r.3 as f64,
+                m.selection_radius,
+                t.colors.c(&t.colors.selection).with_alpha(0.35),
+            );
+        }
+        let text_col = t.colors.c(&t.colors.text).with_alpha(dim);
+        match self.view {
+            View::Grid => {
+                let thumb_h = r.3 - m.list_row_height.max(20) - m.spacing_xs;
+                let thumb = (r.0 + m.spacing_xs, r.1 + m.spacing_xs, r.2 - 2 * m.spacing_xs, thumb_h);
+                self.paint_thumb(ctx, entry, thumb, dim, m, t);
+                markhor_render::draw_text_box(
+                    ctx,
+                    r.0 as f64,
+                    (r.1 + r.3 - m.list_row_height.max(20)) as f64,
+                    r.2 as f64,
+                    &m.font_family,
+                    m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    text_col,
+                    &entry.name,
+                    true,
+                );
+            }
+            View::List => {
+                let icon = (r.0 + m.spacing_sm, r.1 + 3, 34, (r.3 - 6).max(10));
+                self.paint_thumb(ctx, entry, icon, dim, m, t);
+                let name_x = r.0 + 34 + 2 * m.spacing_sm;
+                let meta = if entry.is_dir {
+                    "Folder".to_string()
+                } else {
+                    markhor_core::names::fmt_storage_bytes(entry.size)
+                };
+                let meta_w = 90;
+                markhor_render::draw_text_box_vcenter(
+                    ctx,
+                    name_x as f64,
+                    r.1 as f64,
+                    (r.2 - (name_x - r.0) - meta_w - m.spacing_sm).max(0) as f64,
+                    r.3 as f64,
+                    &m.font_family,
+                    m.font_size,
+                    markhor_render::Weight::Normal,
+                    text_col,
+                    &entry.name,
+                    false,
+                );
+                markhor_render::draw_text_box_vcenter(
+                    ctx,
+                    (r.0 + r.2 - meta_w - m.spacing_sm) as f64,
+                    r.1 as f64,
+                    meta_w as f64,
+                    r.3 as f64,
+                    &m.font_family,
+                    m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary).with_alpha(dim),
+                    &meta,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn paint_thumb(
+        &mut self,
+        ctx: &cairo::Context,
+        entry: &Entry,
+        r: Rect,
+        dim: f64,
+        m: &Metrics,
+        t: &Theme,
+    ) {
+        if entry.is_dir {
+            // Folder glyph: tab + body, accent-tinted.
+            let col = t.colors.c(&t.colors.accent).with_alpha(0.75 * dim);
+            let tab_w = (r.2 as f64 * 0.45).min(36.0);
+            markhor_render::fill_rounded(
+                ctx,
+                r.0 as f64,
+                r.1 as f64,
+                tab_w,
+                (r.3 as f64 * 0.35).max(6.0),
+                m.radius_xs,
+                col,
+            );
+            markhor_render::fill_rounded(
+                ctx,
+                r.0 as f64,
+                r.1 as f64 + r.3 as f64 * 0.22,
+                r.2 as f64,
+                r.3 as f64 * 0.78,
+                m.radius_sm,
+                col,
+            );
+            return;
+        }
+        if markhor_theme::wallpaper::is_image_name(&entry.name) {
+            if let Some(surf) = self.thumb(&entry.path.clone()) {
+                let (iw, ih) = (surf.width() as f64, surf.height() as f64);
+                if iw >= 1.0 && ih >= 1.0 {
+                    // Fit inside the thumb box (whole
+                    // image visible — a thumbnail must
+                    // not mislead about aspect).
+                    let s = (r.2 as f64 / iw).min(r.3 as f64 / ih);
+                    let (dw, dh) = (iw * s, ih * s);
+                    let dx = r.0 as f64 + (r.2 as f64 - dw) / 2.0;
+                    let dy = r.1 as f64 + (r.3 as f64 - dh) / 2.0;
+                    let _ = ctx.save();
+                    markhor_render::rounded_rect(ctx, dx, dy, dw, dh, m.radius_sm);
+                    ctx.clip();
+                    ctx.translate(dx, dy);
+                    ctx.scale(s, s);
+                    let _ = ctx.set_source_surface(&surf, 0.0, 0.0);
+                    let _ = ctx.paint_with_alpha(dim);
+                    let _ = ctx.restore();
+                    return;
+                }
+            }
+        }
+        // Generic file page.
+        markhor_render::fill_rounded(
+            ctx,
+            r.0 as f64,
+            r.1 as f64,
+            r.2 as f64,
+            r.3 as f64,
+            m.radius_sm,
+            t.colors.c(&t.colors.background).with_alpha(dim),
+        );
+        markhor_render::stroke_rounded(
+            ctx,
+            r.0 as f64,
+            r.1 as f64,
+            r.2 as f64,
+            r.3 as f64,
+            m.radius_sm,
+            t.colors.c(&t.colors.border).with_alpha(dim),
+            1.0,
+        );
+        let ext = entry
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        if !ext.is_empty() {
+            markhor_render::draw_text_box_vcenter(
+                ctx,
+                r.0 as f64,
+                r.1 as f64,
+                r.2 as f64,
+                r.3 as f64,
+                &m.font_family,
+                m.small_font_size,
+                markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text_secondary).with_alpha(dim),
+                &ext,
+                true,
+            );
+        }
+    }
+
+    fn paint_preview(&mut self, ctx: &cairo::Context, pr: Rect, m: &Metrics, t: &Theme) {
+        markhor_render::fill_rounded(
+            ctx,
+            pr.0 as f64,
+            pr.1 as f64,
+            pr.2 as f64,
+            pr.3 as f64,
+            m.radius_md,
+            t.colors.c(&t.colors.background),
+        );
+        let pad = m.spacing_md;
+        let Some(entry) = self.selected().cloned() else {
+            markhor_render::draw_text_box(
+                ctx,
+                (pr.0 + pad) as f64,
+                (pr.1 + pad) as f64,
+                (pr.2 - 2 * pad) as f64,
+                &m.font_family,
+                m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "No selection",
+                true,
+            );
+            return;
+        };
+        let img_box = (pr.0 + pad, pr.1 + pad, pr.2 - 2 * pad, 150.min(pr.3 / 2));
+        if entry.is_dir {
+            // Folder glyph centred at a sane size, not
+            // stretched over the whole preview box.
+            let fw = 96.min(img_box.2);
+            let fh = 72.min(img_box.3);
+            let fb = (
+                img_box.0 + (img_box.2 - fw) / 2,
+                img_box.1 + (img_box.3 - fh) / 2,
+                fw,
+                fh,
+            );
+            self.paint_thumb(ctx, &entry, fb, 1.0, m, t);
+        } else {
+            self.paint_thumb(ctx, &entry, img_box, 1.0, m, t);
+        }
+        let mut y = img_box.1 + img_box.3 + m.spacing_md;
+        let line = |ctx: &cairo::Context, y: i32, text: &str, bold: bool| {
+            markhor_render::draw_text_box(
+                ctx,
+                (pr.0 + pad) as f64,
+                y as f64,
+                (pr.2 - 2 * pad) as f64,
+                &m.font_family,
+                m.small_font_size,
+                if bold {
+                    markhor_render::Weight::Semibold
+                } else {
+                    markhor_render::Weight::Normal
+                },
+                t.colors.c(if bold { &t.colors.text } else { &t.colors.text_secondary }),
+                text,
+                true,
+            );
+        };
+        line(ctx, y, &entry.name, true);
+        y += m.list_row_height;
+        if entry.is_dir {
+            line(ctx, y, "Folder", false);
+            y += m.list_row_height;
+        } else {
+            if let Some((w, h)) = markhor_render::image_dimensions(&entry.path) {
+                line(ctx, y, &format!("{} × {} pixels", w, h), false);
+                y += m.list_row_height;
+            }
+            line(
+                ctx,
+                y,
+                &markhor_core::names::fmt_storage_bytes(entry.size),
+                false,
+            );
+            y += m.list_row_height;
+        }
+        if let Some(ts) = entry.modified {
+            let days = ts.div_euclid(86400);
+            let date = crate::civil_from_days(days);
+            line(
+                ctx,
+                y,
+                &format!("Modified {:04}-{:02}-{:02}", date.y, date.m, date.d),
+                false,
+            );
+        }
+    }
+}
+
+fn crumb_label(path: &Path) -> String {
+    if path == home() {
+        return "Home".to_string();
+    }
+    match path.file_name() {
+        Some(n) => n.to_string_lossy().to_string(),
+        None => "/".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("markhor-panel-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("alpha.jpg"), b"\xff\xd8\xff").unwrap();
+        std::fs::write(base.join("beta.png"), b"\x89PNG").unwrap();
+        std::fs::write(base.join("notes.txt"), b"hi").unwrap();
+        std::fs::write(base.join("sub/gamma.jpg"), b"\xff\xd8\xff").unwrap();
+        base
+    }
+
+    #[test]
+    fn panel_filter_search_and_choose() {
+        let base = fixture("filter");
+        let m = Metrics::default();
+        let mut spec = PanelSpec::open_file("Choose", base.clone());
+        spec.extensions = vec!["jpg".into(), "png".into()];
+        let mut panel = OpenPanel::new(spec);
+        // Folder first, then images; txt greyed.
+        assert_eq!(panel.entries.len(), 4);
+        assert!(panel.entries[0].is_dir);
+        let txt = panel.entries.iter().find(|e| e.name == "notes.txt").unwrap();
+        assert!(!txt.selectable);
+        // Search recurses into subfolders.
+        panel.key(&Key::Char('g'), false, 980, 620, &m);
+        assert!(panel.entries.iter().any(|e| e.name == "gamma.jpg"));
+        panel.key(&Key::Escape, false, 980, 620, &m);
+        // Fresh panel: keyboard down + enter chooses a file.
+        let mut spec = PanelSpec::open_file("Choose", base.clone());
+        spec.extensions = vec!["jpg".into(), "png".into()];
+        let mut panel = OpenPanel::new(spec);
+        panel.key(&Key::Right, false, 980, 620, &m);
+        let out = panel.key(&Key::Enter, false, 980, 620, &m);
+        assert!(matches!(out, Some(Outcome::Chosen(_))));
+        // Cancel writes nothing and returns Cancelled.
+        let out = panel.press(2, 2, 1, 980, 620, &m);
+        assert_eq!(out, Some(Outcome::Cancelled));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panel_save_name_and_folder_kind() {
+        let base = fixture("save");
+        let m = Metrics::default();
+        let mut spec = PanelSpec::open_file("Export", base.clone());
+        spec.kind = PanelKind::SaveFile;
+        spec.extensions = vec!["toml".into()];
+        spec.save_name = "my-theme".into();
+        let panel = OpenPanel::new(spec);
+        assert_eq!(
+            panel.choose(),
+            Some(Outcome::Chosen(base.join("my-theme.toml")))
+        );
+        let mut spec = PanelSpec::open_file("Import", base.clone());
+        spec.kind = PanelKind::OpenFolder;
+        let panel = OpenPanel::new(spec);
+        // No folder selected beyond the first entry
+        // (sub): choose returns it; with selection on a
+        // file it would return the current folder.
+        assert!(panel.can_choose());
+        let _ = m;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

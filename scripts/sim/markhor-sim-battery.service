@@ -1,0 +1,10 @@
+[Unit]
+Description=Markhor simulated battery (test_power parameter permissions for the trial user)
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "chmod 666 /sys/module/test_power/parameters/battery_capacity /sys/module/test_power/parameters/battery_status /sys/module/test_power/parameters/ac_online /sys/module/test_power/parameters/usb_online"
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

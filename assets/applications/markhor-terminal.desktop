@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Mac-styled terminal (xfce4-terminal)
+Exec=markhor-terminal
+Icon=markhor-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=xfce4-terminal
+Actions=SplitHorizontal;SplitVertical;
+
+[Desktop Action SplitHorizontal]
+Name=New Split Pane (Side by Side)
+Exec=markhor-terminal --split
+
+[Desktop Action SplitVertical]
+Name=New Split Pane (Stacked)
+Exec=markhor-terminal --split-vertical

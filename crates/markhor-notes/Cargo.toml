@@ -1,0 +1,19 @@
+[package]
+name = "markhor-notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "markhor-notes"
+path = "src/main.rs"
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-x11 = { path = "../markhor-x11" }
+markhor-theme = { path = "../markhor-theme" }
+markhor-render = { path = "../markhor-render" }
+markhor-appkit = { path = "../markhor-appkit" }
+x11rb.workspace = true
+cairo = { version = "0.20", package = "cairo-rs", features = ["png"] }
+serde_json.workspace = true

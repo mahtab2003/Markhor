@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Reminders
+Comment=To-do lists with due-date notifications
+Exec=markhor-reminders
+Icon=markhor-reminders
+Terminal=false
+Categories=Office;ProjectManagement;

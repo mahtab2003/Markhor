@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Music
+Comment=Play your music library
+Exec=markhor-music
+Icon=markhor-music
+Terminal=false
+Categories=AudioVideo;Audio;Player;

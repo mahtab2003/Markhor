@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clock
+Comment=World clock, alarms, timer and stopwatch
+Exec=markhor-clock
+Icon=markhor-clock
+Terminal=false
+Categories=Utility;

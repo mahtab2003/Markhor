@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=System Settings
+Comment=Configure the desktop, appearance, keyboard and more
+Exec=markhor-settings
+Icon=markhor-settings
+Terminal=false
+Categories=Settings;

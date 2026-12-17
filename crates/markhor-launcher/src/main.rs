@@ -1,0 +1,2162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-launcher — Markpad. A full-screen translucent window with a
+//! search pill and a grid of every installed application (from .desktop
+//! files), toggled over IPC ("launcher" socket: launchpad / hide).
+//! Typing filters the grid; Enter launches the first match; Esc closes;
+//! clicking an icon launches it. Moonlight mode (Phase 3): a centred
+//! panel with ranked results from markhor-search (apps, calculator, unit
+//! conversion, files); Enter/click activates (apps launch, files open
+//! with xdg-open).
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
+
+use markhor_theme::{LiveTheme, Rgba};
+
+type Conn = markhor_x11::Conn;
+
+/// v0.0.19 entrance motion: shared markhor_appkit::Entrance on
+/// markhor-theme split duration tokens (0/instant under Reduce Motion).
+use markhor_appkit::Entrance;
+
+/// (alpha, offset) for this frame. Reduce Motion is read live
+/// from the current metrics, so toggling it mid-entrance (live
+/// theme reload) settles the surface instantly.
+fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
+    match e {
+        Some(e) if !m.reduce_motion => (e.alpha(), e.offset(m)),
+        _ => (1.0, 0.0),
+    }
+}
+
+/// Root property the Dock follows (v0.0.31, owner defect
+/// "dock is showing in launchpad"): set to 1 BEFORE Markpad
+/// maps (and before the veil snapshot, so the blurred Dock is
+/// not baked into the backdrop), cleared in hide() — every
+/// close path (Esc, veil click, app launch, popup epoch,
+/// toggle) funnels through hide(). Moonlight never sets it:
+/// macOS keeps the Dock visible under Moonlight.
+fn set_launchpad_open(conn: &Conn, root: Window, open: bool) {
+    if let Ok(cookie) = conn.intern_atom(false, b"_MARKHOR_LAUNCHPAD_OPEN") {
+        if let Ok(reply) = cookie.reply() {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                root,
+                reply.atom,
+                AtomEnum::CARDINAL,
+                &[open as u32],
+            );
+            let _ = conn.flush();
+        }
+    }
+}
+
+/// Markpad grid geometry (v0.0.31, owner defect "icons too
+/// tight"): the icon is drawn at LP_ICON inside a
+/// LP_ICON_SLOT box centred in the cell, so trim-normalised
+/// icons (markhor-render scales opaque content to the full box)
+/// keep optical padding on every side instead of filling
+/// their slot edge-to-edge; the label sits LP_LABEL_GAP below
+/// the slot and is padded LP_LABEL_PAD from the cell edges.
+const LP_CELL_W: i32 = 128;
+const LP_CELL_H: i32 = 124;
+const LP_ICON_SLOT: i32 = 68;
+const LP_ICON: i32 = 60;
+const LP_LABEL_GAP: i32 = 8;
+const LP_LABEL_PAD: i32 = 8;
+
+/// Moonlight result-row geometry (v0.0.31, owner defect
+/// "uneven alignment on spotlight items and text"). Built on
+/// markhor-render's shared list_row_layout + line_height helpers
+/// (markhor-theme row/selection padding + line_height_factor
+/// tokens): the selection bubble is inset symmetrically from
+/// the card, the icon sits in a padded slot, title and
+/// subtitle share one text x at least selection_padding_x
+/// from the bubble edge, and the two-line block is centred
+/// in the row with SPOT_LINE_GAP between lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpotRow {
+    bubble_x: f64,
+    bubble_w: f64,
+    row_h: i32,
+    pitch: i32,
+    icon_x: f64, // absolute, card coordinates
+    icon_size: f64,
+    text_x: f64, // absolute, card coordinates
+    text_w: f64,
+    title_y: i32, // relative to row top
+    title_h: i32,
+    sub_y: i32,
+    sub_h: i32,
+}
+
+/// v0.0.215 (card-padding audit): Moonlight bubble ink pad
+/// was 6/14 default and 4/9 at font17 — the row height came
+/// from large_row_height alone while the two-line block
+/// (line_height boxes) outgrew it. Row height now derives
+/// from the block plus balanced spacing_sm padding (title
+/// offset spacing_sm+2: measured ink sits ~2px above its
+/// line box), pitch keeps a spacing_xs gap between bubbles,
+/// and the header/first-row/empty heights grow by the same
+/// font delta theme derive uses. Default: row 53 (was 50),
+/// pitch 57 (was 54), header exact.
+fn spot_font_delta(m: &markhor_theme::Metrics) -> i32 {
+    (m.font_size.ceil() as i32 - 11).max(0)
+}
+fn spot_block_h(m: &markhor_theme::Metrics) -> i32 {
+    let title_h = markhor_render::line_height(m, m.font_size + 1.0).ceil() as i32;
+    let sub_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32;
+    title_h + SPOT_LINE_GAP + sub_h
+}
+fn spot_title_y(m: &markhor_theme::Metrics) -> i32 { m.spacing_sm.max(0) + 2 }
+fn spot_row_h(m: &markhor_theme::Metrics) -> i32 {
+    spot_title_y(m) + spot_block_h(m) + m.spacing_sm.max(0)
+}
+fn spot_row_pitch(m: &markhor_theme::Metrics) -> i32 {
+    m.large_row_height.max(spot_row_h(m) + m.spacing_xs.max(0))
+}
+fn spot_first_row_y(m: &markhor_theme::Metrics) -> i32 { 66 + spot_font_delta(m) }
+const SPOT_LINE_GAP: i32 = 4;
+const SPOT_ICON_SIZE: f64 = 34.0;
+
+fn spot_row_layout(pw: i32, m: &markhor_theme::Metrics) -> SpotRow {
+    // Row rect 12..pw-12: list_row_layout insets the bubble a
+    // further max(row_padding_x - selection_padding_x, 4), so
+    // with the default tokens the bubble is 16..pw-16 — 10 px
+    // inside the card (6..pw-6) on BOTH sides. (The old
+    // hand-rolled bubble was 14..pw-26: 8 px left, 20 px right.)
+    let l = markhor_render::list_row_layout(
+        m,
+        12.0,
+        0.0,
+        (pw - 24) as f64,
+        spot_row_h(&m) as f64,
+        true,
+        SPOT_ICON_SIZE,
+    );
+    // Two-line block centred in the row, line heights from the
+    // shared line_height helper.
+    let title_h = markhor_render::line_height(m, m.font_size + 1.0).ceil() as i32;
+    let sub_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32;
+    let title_y = spot_title_y(m);
+    SpotRow {
+        bubble_x: l.bubble_x,
+        bubble_w: l.bubble_w,
+        row_h: spot_row_h(&m),
+        pitch: spot_row_pitch(&m),
+        icon_x: l.icon_x,
+        icon_size: l.icon_size,
+        text_x: l.text_x,
+        text_w: l.text_max_w,
+        title_y,
+        title_h,
+        sub_y: title_y + title_h + SPOT_LINE_GAP,
+        sub_h,
+    }
+}
+
+/// Panel height for `n` result rows (content-sized, as before).
+fn spot_panel_height(n: i32, empty_note: bool, m: &markhor_theme::Metrics) -> i32 {
+    if n > 0 {
+        spot_first_row_y(m) + (n - 1) * spot_row_pitch(m)
+            + spot_row_h(m) + m.spacing_md.max(0)
+    } else if empty_note {
+        130 + spot_font_delta(m)
+    } else {
+        76 + spot_font_delta(m)
+    }
+}
+
+/// v0.0.92 Moonlight results scrollbar. Audit: spot_draw
+/// painted spot_results .take(8) while markhor-search can
+/// return more (up to 6 apps + 3 notes + contacts + 5
+/// files), so every result past the 8th was unreachable —
+/// no scroll, and Enter always activated the first row.
+/// The same 8-row viewport now genuinely scrolls in row
+/// units with the shared appkit scrollbar math, one
+/// geometry helper shared by painting and the press
+/// hit-test, mirroring Clock suggestions (v0.0.91).
+/// Layout is identical when every result fits (no thumb):
+/// the 6 px thumb sits in the card gutter right of the
+/// row bubbles (bubble ends pw-16, card edge pw-6).
+/// Rows keep their absolute result index in spot_hits,
+/// so a scrolled row activates the correct result; a
+/// query change resets offset and selection, and
+/// Up/Down move the selection with the scroll following.
+const SPOT_VISIBLE: i32 = 8;
+
+fn spot_max_off(total: usize) -> i32 {
+    (total as i32 - SPOT_VISIBLE).max(0)
+}
+
+struct SpotScrollbar {
+    track_x: i32,
+    track_y: i32,
+    track_h: i32,
+    thumb_y: i32,
+    thumb_h: i32,
+    max_off: i32,
+    page: i32,
+}
+
+fn spot_scrollbar(pw: i32, total: usize, off: i32, m: &markhor_theme::Metrics) -> Option<SpotScrollbar> {
+    let max_off = spot_max_off(total);
+    if max_off <= 0 {
+        return None;
+    }
+    let track_y = spot_first_row_y(m);
+    let track_h = (SPOT_VISIBLE - 1) * spot_row_pitch(m) + spot_row_h(m);
+    let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+        track_y, track_h, SPOT_VISIBLE, max_off, off.clamp(0, max_off));
+    Some(SpotScrollbar {
+        track_x: pw - 14, track_y, track_h,
+        thumb_y, thumb_h, max_off, page: SPOT_VISIBLE,
+    })
+}
+
+/// Scroll offset that keeps `sel` inside the 8-row
+/// viewport, moving only when the selection leaves it.
+fn spot_follow(sel: i32, off: i32, total: usize) -> i32 {
+    let max_off = spot_max_off(total);
+    let mut off = off.clamp(0, max_off);
+    if sel < off {
+        off = sel;
+    } else if sel >= off + SPOT_VISIBLE {
+        off = sel - SPOT_VISIBLE + 1;
+    }
+    off.clamp(0, max_off)
+}
+
+fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
+    !m.reduce_motion && e.map(|e| !e.done()).unwrap_or(false)
+}
+
+/// A Moonlight row's resolved icon (v0.0.36): resolved once per
+/// frame so it can be hashed into the row node's version.
+#[derive(Clone)]
+enum SpotRowIcon {
+    App(String, String, String), // icon, name, categories
+    Icon(String, String),        // icon, label
+}
+
+/// Moonlight card background in card coordinates (shadow +
+/// frosted glass / fallback fill + border). The comp-off
+/// wallpaper backdrop is painted by the caller in window
+/// coordinates before translating to card origin.
+#[allow(clippy::too_many_arguments)]
+fn spot_paint_card(
+    ctx: &cairo::Context,
+    m: &markhor_theme::Metrics,
+    t: &markhor_theme::Theme,
+    pw: i32,
+    ph: i32,
+    mg: i32,
+    bg: Option<&cairo::ImageSurface>,
+    spot_x: i32,
+    spot_y: i32,
+) {
+    if mg > 0 {
+        markhor_render::draw_shadow(ctx, m, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl);
+    } else {
+        // v0.0.53 comp-off: opaque card filling the window
+        // (window shaped to it), no backdrop/frost.
+        markhor_render::fill_rounded(ctx, 0.0, 0.0, pw as f64, ph as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(1.0));
+        markhor_render::stroke_rounded(ctx, 0.0, 0.0, pw as f64, ph as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+        return;
+    }
+    // Frosted glass (v0.0.7): blurred desktop snapshot under a
+    // surface tint at the translucency_alpha token; the old
+    // near-opaque 0.97 fill is the no-snapshot fallback.
+    if let Some(bg) = bg {
+        ctx.save().unwrap();
+        markhor_render::rounded_rect(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl);
+        ctx.clip();
+        let _ = ctx.set_source_surface(bg, -(spot_x as f64), -(spot_y as f64));
+        let _ = ctx.paint();
+        ctx.restore().unwrap();
+        markhor_render::fill_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(m.effective_translucency_alpha()));
+    } else {
+        markhor_render::fill_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(0.97));
+    }
+    markhor_render::stroke_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+}
+
+/// Moonlight query header in card coordinates.
+fn spot_paint_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pw: i32, query: &str) {
+    // Grayscale AA: header/row text lives on a transparent
+    // retained node raster over the frosted card; subpixel
+    // (LCD) masks lose their per-channel alpha in the
+    // premultiplied raster and fringe when composited.
+    // Grayscale is also what translucent surfaces should use.
+    let mut fo = cairo::FontOptions::new().unwrap();
+    fo.set_antialias(cairo::Antialias::Gray);
+    ctx.set_font_options(&fo);
+    let shown = if query.is_empty() { "Moonlight Search".to_string() } else { query.to_string() };
+    let col = if query.is_empty() {
+        t.colors.c(&t.colors.text_secondary)
+    } else {
+        t.colors.c(&t.colors.text)
+    };
+    // Item M1: query ink centred in the header band.
+    let delta = spot_font_delta(m) as f64;
+    markhor_render::draw_text_vcenter(ctx, 28.0, 8.0, 44.0 + delta, &m.font_family, m.font_size + 7.0, markhor_render::Weight::Normal, col, &shown);
+    markhor_render::fill_rounded(ctx, 16.0, 58.0 + delta, (pw - 32) as f64, 1.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.7));
+}
+
+/// One Moonlight result row in card coordinates (`y` = row top).
+#[allow(clippy::too_many_arguments)]
+fn spot_paint_row(
+    ctx: &cairo::Context,
+    icons: &mut markhor_render::IconCache,
+    m: &markhor_theme::Metrics,
+    t: &markhor_theme::Theme,
+    row: &SpotRow,
+    y: i32,
+    selected: bool,
+    r: &markhor_search::ResultItem,
+    icon: &SpotRowIcon,
+) {
+    if selected {
+        markhor_render::draw_selection_bubble(ctx, row.bubble_x, y as f64, row.bubble_w, row.row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+    }
+    let icon_y = y as f64 + (row.row_h as f64 - row.icon_size) / 2.0;
+    match icon {
+        SpotRowIcon::App(icon, name, cats) => {
+            icons.draw_icon_app(ctx, icon, name, cats, row.icon_x, icon_y, row.icon_size);
+        }
+        SpotRowIcon::Icon(icon, label) => {
+            icons.draw_icon(ctx, icon, label, row.icon_x, icon_y, row.icon_size);
+        }
+    }
+    // Grayscale AA, as in spot_paint_header.
+    let mut fo = cairo::FontOptions::new().unwrap();
+    fo.set_antialias(cairo::Antialias::Gray);
+    ctx.set_font_options(&fo);
+    // Title/subtitle share one x; the two-line block is centred
+    // in the row (spot_row_layout).
+    markhor_render::draw_text_box_vcenter(ctx, row.text_x, (y + row.title_y) as f64, row.text_w, row.title_h as f64, &m.font_family, m.font_size + 1.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &r.title, false);
+    markhor_render::draw_text_box_vcenter(ctx, row.text_x, (y + row.sub_y) as f64, row.text_w, row.sub_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &r.subtitle, false);
+}
+
+struct Launcher {
+    conn: Conn,
+    screen: usize,
+    root: Window,
+    win: Window,
+    atoms: markhor_x11::Atoms,
+    visual: Visualid,
+    colormap: Colormap,
+    theme: LiveTheme,
+    icons: markhor_render::IconCache,
+    apps: Vec<markhor_core::apps::AppEntry>,
+    query: String,
+    visible: bool,
+    page: usize,
+    /// Blurred snapshot of the composited desktop taken when Markpad
+    /// opens (None = snapshot unavailable, fall back to the flat veil).
+    veil_bg: Option<cairo::ImageSurface>,
+    hits: Vec<(i32, i32, i32, i32, usize)>, // x,y,w,h, app index (into filtered list)
+    /// Page-dot hit rects (v0.0.8): x,y,w,h, page number.
+    dot_hits: Vec<(i32, i32, i32, i32, usize)>,
+    /// Apps per page, recomputed by draw() (event handlers need it).
+    per_page: usize,
+    /// Button-1 press x on the Markpad window, for drag paging.
+    press_x: Option<i32>,
+    /// In-flight page slide (smooth scrolling token): from page,
+    /// direction (+1 = forward), start time.
+    slide: Option<(usize, i32, std::time::Instant)>,
+    filtered: Vec<usize>,
+    // Moonlight state.
+    spot_win: Window,
+    spot_visible: bool,
+    spot_query: String,
+    spot_results: Vec<markhor_search::ResultItem>,
+    spot_hits: Vec<(i32, i32, i32, i32, usize)>, // x,y,w,h, result index
+    // v0.0.92: results scrollbar (row units) + selection.
+    spot_scroll: i32,
+    spot_sel: i32,
+    spot_sb_drag: Option<(i32, i32, i32, i32, i32)>,
+    last_spot_scroll: std::time::Instant,
+    /// Frosted backdrop snapshot for Moonlight (v0.0.7), taken before
+    /// the panel maps; None = fall back to the near-opaque fill.
+    spot_bg: Option<cairo::ImageSurface>,
+    spot_x: i32,
+    spot_y: i32,
+    spot_h: i32,
+    /// Item P1: Moonlight's live margin (0 under comp-off), fixed
+    /// at show time so draw/hit-test agree with the window size.
+    spot_mg: i32,
+    /// Item P8: popup epoch + grab state for both surfaces.
+    epoch: u32,
+    epoch_atom: Atom,
+    spot_grabbed: bool,
+    /// v0.0.19 entrance motion: Markpad (MotionKind::Markpad)
+    /// and Moonlight (MotionKind::Moonlight).
+    entrance: Option<Entrance>,
+    spot_entrance: Option<Entrance>,
+    /// v0.0.28: app scan + Moonlight result caches. scan() parses
+    /// every .desktop file; it ran on EVERY Markpad/Moonlight
+    /// open, and search() walked $HOME on every keystroke.
+    /// v0.0.56: invalidation is by scan_stamp (install/edit/remove
+    /// of a .desktop file), not a 60 s TTL — the TTL hid a newly
+    /// installed app from Markpad/Moonlight for up to a minute.
+    apps_stamp: u64,
+    /// v0.0.38: retained Markpad scene (veil + pill +
+    /// per-app cells + dots; see draw()).
+    lp_scene: markhor_render::scene::Scene,
+    /// Bumped per veil snapshot so the veil node notices a
+    /// fresh backdrop.
+    veil_gen: u64,
+    lp_prev_animating: bool,
+    spot_prev_alpha: f64,
+    lp_exposes: u32,
+    /// v0.0.36: retained-mode Moonlight scene (card + header
+    /// + per-row nodes; see spot_draw).
+    spot_scene: markhor_render::scene::Scene,
+    /// Bumped per backdrop snapshot so row/card versions
+    /// notice a fresh frosted background.
+    spot_bg_gen: u64,
+    spot_exposes: u32,
+    /// v0.0.53: next Expose burst is our own shape/resize;
+    /// content was just presented at final geometry, so do
+    /// not invalidate (full re-present) for it.
+    spot_self_expose: bool,
+    spot_cache: std::collections::HashMap<String, Vec<markhor_search::ResultItem>>,
+    /// v0.0.224 server keymap snapshot, refreshed on
+    /// every show (RDP layout is not evdev: hardcoded
+    /// 111/116 made Moonlight arrows dead there).
+    keymap: Option<markhor_appkit::Keymap>,
+}
+
+/// (v0.0.7: the blur implementation moved to markhor_render::blur_surface so
+/// every frosted surface — Markpad, Moonlight, Control Hub,
+/// Notice Center, Mission Deck — shares one implementation,
+/// parameterised by the blur_divisor token.)
+
+impl Launcher {
+    /// Frosted-glass veil, the macOS Markpad look (PLAN §1: "full-screen
+    /// blurred veil"): snapshot the compositor's already-painted overlay
+    /// with GetImage (the same read ovdump.rs uses for screenshots),
+    /// heavy-blur it by downscale/upscale, and paint it as the
+    /// background under the translucent white overlay. The blur is what
+    /// makes text unreadable underneath; the flat white overlay alone
+    /// left the terminal text sharp (measured 2026-12-09: uniform
+    /// ~53% white over the whole screen, every probe point changed).
+    /// Taken BEFORE the launcher maps, so the launcher itself is never
+    /// in the snapshot; cached for the open session (typing redraws
+    /// reuse it) and re-taken on every open. Any failure returns None
+    /// and draw() falls back to the flat veil — Markpad never fails
+    /// to open because the snapshot did.
+    fn snapshot_veil(&self) -> Option<cairo::ImageSurface> {
+        markhor_render::frosted_background(
+            &self.conn,
+            self.screen,
+            self.root,
+            &self.atoms,
+            self.theme.metrics.blur_divisor,
+        )
+    }
+
+    fn refilter(&mut self) {
+        let q = self.query.to_lowercase();
+        self.filtered = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| q.is_empty() || a.name.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        self.page = 0;
+        self.slide = None;
+        self.press_x = None;
+    }
+
+    /// Retained-mode Markpad (v0.0.38): frosted veil node
+    /// (full screen, painted once per open) + search pill node
+    /// + icon and label nodes per app cell (ids hashed from
+    /// the app's index in the scan, so search typing repaints
+    /// only cells whose app changed, an app that merely moves
+    /// slots is recomposited from its cached rasters, and page
+    /// slides move rasters without repainting; icon/label are
+    /// separate tight nodes because contiguous whole-cell
+    /// bounds merge into whole-grid damage on typing — that
+    /// measured worse than the old changed-block present)
+    /// + page-dots node.
+    /// Entrance: pill/cells/dots carry the fade as node
+    /// opacity and the rise as bounds; the veil is full
+    /// strength from frame one, as before. Named deltas:
+    /// entrance offset rounded to whole pixels, cell/pill text
+    /// grayscale AA on the transparent retained raster.
+    fn draw(&mut self) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        if !self.visible {
+            return;
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = (sw as i32, sh as i32);
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let (alpha, dy) = entrance_frame(self.entrance.as_ref(), &m);
+        let dy_i = dy.round() as i32;
+        // Captured before the slide-end clear below: the final
+        // slide frame also presents via block diff.
+        let animating = alpha < 0.999 || self.slide.is_some();
+
+        let cols = m.launcher_columns.max(1);
+        let rows = ((sh - 120 - 60) / LP_CELL_H).max(1);
+        let per_page = (cols * rows) as usize;
+        self.per_page = per_page;
+        let pages = (self.filtered.len() + per_page - 1) / per_page.max(1);
+
+        // Which pages are on screen (slide shows two).
+        let slide_ease = self.slide.map(|(from, dir, start)| {
+            let dur = m
+                .motion_ms_perf(
+                    markhor_theme::MotionKind::Markpad,
+                    m.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)),
+                )
+                .max(1) as f64;
+            let e = (start.elapsed().as_millis() as f64 / dur).min(1.0);
+            (from, dir, 1.0 - (1.0 - e) * (1.0 - e), e)
+        });
+        if let Some((_, _, _, e)) = slide_ease {
+            if e >= 1.0 {
+                self.slide = None;
+            }
+        }
+        let page_offsets: Vec<(usize, i32, bool)> = match slide_ease {
+            Some((from, dir, ease, _)) if self.slide.is_some() => vec![
+                (from, (-dir as f64 * ease * sw as f64).round() as i32, false),
+                (self.page, (dir as f64 * (1.0 - ease) * sw as f64).round() as i32, false),
+            ],
+            _ => vec![(self.page, 0, true)],
+        };
+
+        // Cell layout + hit rects (settled page only).
+        struct Cell {
+            app_idx: usize,
+            cx: i32,
+            cy: i32,
+        }
+        let mut cells: Vec<Cell> = Vec::new();
+        self.hits.clear();
+        for (page, x_off, record) in &page_offsets {
+            let gx = (sw - cols * LP_CELL_W) / 2 + x_off;
+            let gy = 120;
+            let start = page * per_page;
+            for (slot, app_idx) in self.filtered.iter().skip(start).take(per_page).enumerate() {
+                let cx = gx + (slot as i32 % cols) * LP_CELL_W;
+                let cy = gy + (slot as i32 / cols) * LP_CELL_H;
+                cells.push(Cell { app_idx: *app_idx, cx, cy });
+                if *record {
+                    self.hits.push((cx, cy, LP_CELL_W, LP_CELL_H, *app_idx));
+                }
+            }
+        }
+        self.dot_hits.clear();
+        if pages > 1 {
+            let dots_w = pages as f64 * 16.0;
+            let mut dx = (sw as f64 - dots_w) / 2.0;
+            for p in 0..pages {
+                self.dot_hits.push((dx as i32 - 4, sh - 40, 16, 28, p));
+                dx += 16.0;
+            }
+        }
+
+        let veil_version = {
+            let mut v = VersionBuilder::new();
+            v.u64(self.theme.generation)
+                .u64(self.veil_gen)
+                .bool(self.veil_bg.is_some())
+                .i32(sw)
+                .i32(sh);
+            v.finish()
+        };
+        let pill_version = {
+            let mut v = VersionBuilder::new();
+            v.u64(self.theme.generation).str(&self.query).i32(sw);
+            v.finish()
+        };
+        let pill_w = 280;
+        let pill_x = (sw - pill_w) / 2;
+        let mut specs: Vec<NodeSpec> = vec![
+            NodeSpec::new(1, Bounds::new(0, 0, sw, sh), veil_version),
+            NodeSpec::new(2, Bounds::new(pill_x, 46 + dy_i, pill_w, 30), pill_version)
+                .with_opacity(alpha),
+        ];
+        if self.filtered.is_empty() {
+            let version = VersionBuilder::new().u64(self.theme.generation).i32(sw).finish();
+            specs.push(
+                NodeSpec::new(3, Bounds::new(0, sh / 2 + dy_i, sw, 40), version)
+                    .with_opacity(alpha),
+            );
+        }
+        // Cell specs in page order; ids by app identity so a
+        // surviving app keeps its rasters across filter/page
+        // moves. Duplicate ids (same app twice in the scan)
+        // keep the first, per the scene contract.
+        // (id, app_idx, cx, cy, is_icon)
+        let mut cell_specs: Vec<(u64, usize, i32, i32, bool)> = Vec::new();
+        for cell in &cells {
+            let app = &self.apps[cell.app_idx];
+            let version = {
+                let mut v = VersionBuilder::new();
+                v.u64(self.theme.generation)
+                    .str(&t.icon_theme)
+                    .bool(m.mac_style_icons)
+                    .str(&app.name)
+                    .str(&app.icon)
+                    .str(&app.categories);
+                v.finish()
+            };
+            let ix = cell.cx + (LP_CELL_W - LP_ICON_SLOT) / 2 + (LP_ICON_SLOT - LP_ICON) / 2;
+            let iy = cell.cy + (LP_ICON_SLOT - LP_ICON) / 2;
+            for (kind, bounds, is_icon) in [
+                ("lp-icon", Bounds::new(ix, iy + dy_i, LP_ICON, LP_ICON), true),
+                (
+                    "lp-label",
+                    Bounds::new(
+                        cell.cx + LP_LABEL_PAD,
+                        cell.cy + LP_ICON_SLOT + LP_LABEL_GAP + dy_i,
+                        LP_CELL_W - 2 * LP_LABEL_PAD,
+                        LP_CELL_H - LP_ICON_SLOT - LP_LABEL_GAP,
+                    ),
+                    false,
+                ),
+            ] {
+                let id = VersionBuilder::new()
+                    .str(kind)
+                    .u64(cell.app_idx as u64)
+                    .finish();
+                if cell_specs.iter().any(|(cid, _, _, _, _)| *cid == id) {
+                    continue;
+                }
+                specs.push(NodeSpec::new(id, bounds, version).with_opacity(alpha));
+                cell_specs.push((id, cell.app_idx, cell.cx, cell.cy, is_icon));
+            }
+        }
+        if pages > 1 {
+            let dots_w = pages as i32 * 16;
+            let version = {
+                let mut v = VersionBuilder::new();
+                v.u64(self.theme.generation)
+                    .u64(self.page as u64)
+                    .u64(pages as u64)
+                    .i32(sw)
+                    .i32(sh);
+                v.finish()
+            };
+            specs.push(
+                NodeSpec::new(
+                    4,
+                    Bounds::new((sw - dots_w) / 2 - 8, sh - 40 + dy_i, dots_w + 16, 28),
+                    version,
+                )
+                .with_opacity(alpha),
+            );
+        }
+
+        let query = self.query.clone();
+        let page = self.page;
+        let apps = &self.apps;
+        let icons = &mut self.icons;
+        let veil_bg = &self.veil_bg;
+        let conn = &self.conn;
+        let win = self.win;
+        let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| {
+            match id {
+                1 => {
+                    // Frosted veil: blurred snapshot + translucent
+                    // overlay; flat overlay alone is the fallback.
+                    if let Some(bg) = veil_bg {
+                        let _ = ctx.set_source_surface(bg, 0.0, 0.0);
+                        let _ = ctx.paint();
+                    }
+                    markhor_render::set(ctx, t.colors.c(&t.colors.background).with_alpha(if veil_bg.is_some() { m.effective_veil_alpha() } else { 1.0 }));
+                    ctx.rectangle(0.0, 0.0, sw as f64, sh as f64);
+                    let _ = ctx.fill();
+                }
+                2 => {
+                    // Search pill, node-local = pill coords.
+                    let mut fo = cairo::FontOptions::new().unwrap();
+                    fo.set_antialias(cairo::Antialias::Gray);
+                    ctx.set_font_options(&fo);
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, 30.0, m.radius_md, t.colors.surface_rgba());
+                    markhor_render::stroke_rounded(ctx, 0.0, 0.0, pill_w as f64, 30.0, m.radius_md, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                    let shown = if query.is_empty() { "Search".to_string() } else { query.clone() };
+                    let col = if query.is_empty() {
+                        t.colors.c(&t.colors.text_secondary)
+                    } else {
+                        t.colors.c(&t.colors.text)
+                    };
+                    let (_, th) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &shown);
+                    markhor_render::draw_text_box(ctx, 0.0, (30.0 - th) / 2.0, pill_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown, true);
+                }
+                3 => {
+                    // Search with no matches (v0.0.16 R3).
+                    let mut fo = cairo::FontOptions::new().unwrap();
+                    fo.set_antialias(cairo::Antialias::Gray);
+                    ctx.set_font_options(&fo);
+                    markhor_render::draw_text_box(ctx, 0.0, 0.0, sw as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, markhor_theme::Rgba(1.0, 1.0, 1.0, 0.85), "No results", true);
+                }
+                4 => {
+                    // Page dots, node-local origin ((sw-dots_w)/2-8, sh-40).
+                    let dots_w = pages as f64 * 16.0;
+                    let mut dx = 8.0;
+                    for p in 0..pages {
+                        ctx.arc(dx + 4.0, 14.0, 3.5, 0.0, std::f64::consts::TAU);
+                        let a = if p == page { 0.9 } else { 0.35 };
+                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(a));
+                        let _ = ctx.fill();
+                        dx += 16.0;
+                    }
+                    let _ = dots_w;
+                }
+                _ => {
+                    let Some((_, app_idx, cx, cy, is_icon)) =
+                        cell_specs.iter().find(|(cid, _, _, _, _)| *cid == id)
+                    else {
+                        return;
+                    };
+                    let app = &apps[*app_idx];
+                    if *is_icon {
+                        // Node-local = icon box; v0.0.31 padding
+                        // is in the bounds placement.
+                        icons.draw_icon_app(ctx, &app.icon, &app.name, &app.categories, 0.0, 0.0, LP_ICON as f64);
+                    } else {
+                        let mut fo = cairo::FontOptions::new().unwrap();
+                        fo.set_antialias(cairo::Antialias::Gray);
+                        ctx.set_font_options(&fo);
+                        // Two-line macOS label, pango-enforced cap.
+                        markhor_render::draw_text_multiline(ctx, 0.0, 0.0, (LP_CELL_W - 2 * LP_LABEL_PAD) as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &app.name, 2, true);
+                    }
+                    let _ = (cx, cy);
+                }
+            }
+        };
+        if animating || self.lp_prev_animating {
+            // Entrance/slide (+ first settled frame): block-
+            // diff present, cached rasters (see
+            // Scene::frame_present_changed).
+            self.lp_scene.frame_present_changed(conn, win, sw, sh, &specs, painter, m.repaint_block_px);
+        } else {
+            self.lp_scene.frame(conn, win, sw, sh, &specs, painter);
+        }
+        self.lp_prev_animating = animating;
+    }
+
+    /// Change the Markpad page, honouring the scroll tokens:
+    /// with smooth scrolling (and motion allowed) the pages slide;
+    /// otherwise the change is instant.
+    fn set_page(&mut self, to: usize) {
+        let per_page = self.per_page.max(1);
+        let pages = (self.filtered.len() + per_page - 1) / per_page;
+        if pages == 0 || to >= pages || to == self.page {
+            return;
+        }
+        let from = self.page;
+        self.page = to;
+        if self.theme.metrics.smooth_scrolling && self.theme.motion_ms(markhor_theme::MotionKind::Markpad) > 0 {
+            self.slide = Some((from, if to > from { 1 } else { -1 }, std::time::Instant::now()));
+        }
+        self.draw();
+    }
+
+    fn rescan_apps(&mut self) {
+        let stamp = markhor_core::apps::scan_stamp();
+        if self.apps.is_empty() || stamp != self.apps_stamp {
+            self.apps = markhor_core::apps::scan();
+            self.apps_stamp = stamp;
+            self.spot_cache.clear();
+            println!("APPS_RESCAN count={}", self.apps.len());
+        }
+    }
+
+    fn show(&mut self) {
+        self.visible = true;
+        self.lp_exposes = 0;
+        self.query.clear();
+        self.rescan_apps();
+        self.refilter();
+        // v0.0.31: tell the Dock to unmap BEFORE the snapshot,
+        // so neither the crisp Dock nor its blurred ghost is in
+        // Markpad. The short settle lets the Dock process the
+        // property and the compositor repaint without it; it is
+        // a one-off cost on open, not per frame.
+        set_launchpad_open(&self.conn, self.root, true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Snapshot the desktop BEFORE mapping: the unmapped launcher is
+        // not in the composited image yet.
+        self.veil_bg = self.snapshot_veil();
+        self.veil_gen = self.veil_gen.wrapping_add(1);
+        self.lp_scene.invalidate_present();
+        // v0.0.151: comp-off the fullscreen veil maps over a
+        // theme-background fill, not transparent-black.
+        markhor_x11::set_background_pixel(
+            &self.conn,
+            self.win,
+            if markhor_x11::comp_off(&self.conn, self.root) {
+                0xff00_0000 | markhor_theme::Colors::pixel_of(&self.theme.theme.colors.background)
+            } else {
+                0
+            },
+        );
+        let _ = self.conn.map_window(self.win);
+        let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, self.win, Time::CURRENT_TIME);
+        // Item P8: opening closes every other shell
+        // popup — bump BEFORE grabbing so the holder
+        // releases (v0.0.224).
+        self.epoch = markhor_x11::bump_popup_epoch(&self.conn, self.root, &self.atoms);
+        self.grab_keys(self.win, "LAUNCHPAD");
+        let entrance = Entrance::new_perf(&self.theme.metrics, markhor_theme::MotionKind::Markpad, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
+        println!("ENTRANCE kind=launchpad dur_ms={}", entrance.duration_ms());
+        self.entrance = Some(entrance);
+        self.draw();
+        let _ = self.conn.flush();
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+        self.entrance = None;
+        self.veil_bg = None; // re-snapshot on the next open; never reuse stale blur
+        let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
+        let _ = self.conn.unmap_window(self.win);
+        let _ = self.conn.flush();
+        // v0.0.31: Dock remaps (see set_launchpad_open).
+        set_launchpad_open(&self.conn, self.root, false);
+    }
+
+    // --- Moonlight ---
+
+    fn spot_refilter(&mut self) {
+        // v0.0.92: a new query starts at the first results
+        // with the first row selected again.
+        if self.spot_scroll != 0 || self.spot_sel != 0 {
+            println!("SPOTLIGHT_RESET offset={} sel={}", self.spot_scroll, self.spot_sel);
+        }
+        self.spot_scroll = 0;
+        self.spot_sel = 0;
+        if let Some(hit) = self.spot_cache.get(&self.spot_query) {
+            self.spot_results = hit.clone();
+            return;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        self.spot_results = markhor_search::search(&self.spot_query, &self.apps, std::path::Path::new(&home));
+        self.spot_cache.insert(self.spot_query.clone(), self.spot_results.clone());
+    }
+
+    fn spot_scrollbar_shown(&self, m: &markhor_theme::Metrics) -> bool {
+        match m.scrollbar_visibility.as_str() {
+            "when-scrolling" => {
+                self.spot_sb_drag.is_some()
+                    || self.last_spot_scroll.elapsed().as_millis() < 1200
+            }
+            _ => true,
+        }
+    }
+
+    /// v0.0.92 results scrollbar press: thumb press drags
+    /// (grab offset preserved, no jump), track click
+    /// pages/jumps per scrollbar_click, only while shown,
+    /// checked before the row hits underneath.
+    fn spot_scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        let m = self.theme.metrics.clone();
+        if !self.spot_scrollbar_shown(&m) {
+            return false;
+        }
+        let pw = m.spotlight_width.clamp(320, 4096);
+        let Some(sb) = spot_scrollbar(pw, self.spot_results.len(), self.spot_scroll, &self.theme.metrics)
+        else {
+            return false;
+        };
+        if x < sb.track_x - m.spacing_xs
+            || x >= sb.track_x + 6 + m.spacing_xs
+            || y < sb.track_y || y >= sb.track_y + sb.track_h {
+            return false;
+        }
+        self.last_spot_scroll = std::time::Instant::now();
+        if y >= sb.thumb_y && y < sb.thumb_y + sb.thumb_h {
+            self.spot_sb_drag = Some((y - sb.thumb_y, sb.track_y, sb.track_h, sb.thumb_h, sb.max_off));
+            println!("SPOTLIGHT_SB_DRAG_BEGIN offset={} max={} grab={}",
+                self.spot_scroll.clamp(0, sb.max_off), sb.max_off, y - sb.thumb_y);
+        } else {
+            let next = markhor_appkit::scrollbar_click_scroll(
+                y, sb.track_y, sb.track_h,
+                self.spot_scroll.clamp(0, sb.max_off), sb.max_off, sb.page,
+                m.scrollbar_click == "position");
+            self.spot_scroll = next;
+            println!("SPOTLIGHT_SB_TRACK offset={} max={}", next, sb.max_off);
+        }
+        self.spot_draw();
+        true
+    }
+
+    /// v0.0.224: grab the keyboard and SAY whether it
+    /// worked (was `let _ =`, so a failed grab looked
+    /// exactly like dead arrow keys in the log). One
+    /// retries while the popup epoch closes whoever
+    /// held the grab (v0.0.224 proof: Control Hub
+    /// still held it when Moonlight opened — grabbing
+    /// before the epoch bump failed, and the old
+    /// `let _ =` hid it: arrows dead, log silent);
+    /// failure is logged SPOTLIGHT_GRAB_FAIL /
+    /// LAUNCHPAD_GRAB_FAIL.
+    fn grab_keys(&mut self, win: Window, tag: &str) {
+        self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        for attempt in 0..10 {
+            let ok = self.conn
+                .grab_keyboard(false, win, Time::CURRENT_TIME,
+                               GrabMode::ASYNC, GrabMode::ASYNC)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.status == GrabStatus::SUCCESS)
+                .unwrap_or(false);
+            if ok {
+                println!("{}_GRAB_OK attempt={}", tag, attempt);
+                return;
+            }
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        println!("{}_GRAB_FAIL", tag);
+        markhor_core::log("markhor-launcher", &format!("{}_GRAB_FAIL", tag));
+    }
+
+    fn spot_show(&mut self) {
+        self.spot_visible = true;
+        self.spot_scene.invalidate_present();
+        self.spot_exposes = 0;
+        self.spot_self_expose = true;
+        self.spot_query.clear();
+        self.rescan_apps();
+        self.spot_refilter();
+        // Frosted backdrop: snapshot BEFORE mapping, like Markpad.
+        self.spot_bg = self.snapshot_veil();
+        self.spot_bg_gen = self.spot_bg_gen.wrapping_add(1);
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let pw = self.theme.metrics.spotlight_width.clamp(320, sw as i32);
+        self.spot_x = (sw as i32 - pw) / 2;
+        self.spot_y = (sh as i32 - self.spot_h) / 3;
+        // Item K1: spot_x/spot_y are the CARD's screen position;
+        // the window sits one popup margin up-left of it.
+        // Item P1: the margin is LIVE (0 under comp-off) and the
+        // window is resized to match, not just repositioned.
+        let mg = markhor_render::popup_margin_live(&self.theme.metrics, markhor_x11::comp_off(&self.conn, self.root));
+        self.spot_mg = mg;
+        let _ = self.conn.configure_window(
+            self.spot_win,
+            &ConfigureWindowAux::new()
+                .x(self.spot_x - mg)
+                .y(self.spot_y - mg)
+                .width((pw + 2 * mg) as u32)
+                .height((self.spot_h + 2 * mg) as u32),
+        );
+        // v0.0.151: comp-off shaped card fills with the theme
+        // surface on map, never transparent-black.
+        markhor_x11::set_background_pixel(
+            &self.conn,
+            self.spot_win,
+            if mg == 0 { 0xff00_0000 | self.theme.theme.colors.surface_pixel() } else { 0 },
+        );
+        let _ = self.conn.map_window(self.spot_win);
+        let _ = self.conn.configure_window(self.spot_win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, self.spot_win, Time::CURRENT_TIME);
+        // Item P8: epoch (closes other popups, releasing
+        // any keyboard grab) BEFORE grabbing; pointer
+        // grab makes outside clicks reach us.
+        self.epoch = markhor_x11::bump_popup_epoch(&self.conn, self.root, &self.atoms);
+        self.grab_keys(self.spot_win, "SPOTLIGHT");
+        self.spot_grabbed = markhor_x11::grab_popup_pointer(&self.conn, self.spot_win);
+        let entrance = Entrance::new_perf(&self.theme.metrics, markhor_theme::MotionKind::Moonlight, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
+        println!("ENTRANCE kind=spotlight dur_ms={}", entrance.duration_ms());
+        self.spot_entrance = Some(entrance);
+        self.spot_draw();
+        let _ = self.conn.flush();
+        println!("SPOTLIGHT_SHOWN");
+    }
+
+    fn spot_hide(&mut self) {
+        self.spot_visible = false;
+        self.spot_sb_drag = None;
+        self.spot_entrance = None;
+        self.spot_bg = None; // re-snapshot on the next open
+        if self.spot_grabbed {
+            self.spot_grabbed = false;
+            markhor_x11::ungrab_popup_pointer(&self.conn);
+        }
+        let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
+        let _ = self.conn.unmap_window(self.spot_win);
+        let _ = self.conn.flush();
+    }
+
+    /// Retained-mode Moonlight (v0.0.36): settled frames are a
+    /// card/background node + header (query) node + one node
+    /// per result row, so typing repaints only the header and
+    /// the rows whose result changed, and a height change
+    /// repaints only the card (rows keep cached rasters). The
+    /// entrance fade rides the same nodes as opacity/offset
+    /// with changed-block presents (v0.0.38; per-node alpha
+    /// mid-fade is the named delta).
+    fn spot_draw(&mut self) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        if !self.spot_visible {
+            return;
+        }
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let pw = m.spotlight_width.clamp(320, 4096);
+        // Content-sized height (v0.0.7): macOS Moonlight hugs its
+        // results instead of leaving a mostly-empty 460px panel.
+        // v0.0.92: clamp here so a shorter result list
+        // cannot strand the offset/selection past the end.
+        let total = self.spot_results.len();
+        self.spot_scroll = self.spot_scroll.clamp(0, spot_max_off(total));
+        self.spot_sel = self.spot_sel.clamp(0, (total as i32 - 1).max(0));
+        let spot_scroll = self.spot_scroll;
+        let spot_sel = self.spot_sel;
+        let spot_sb_shown = self.spot_scrollbar_shown(&m);
+        let n = total.min(SPOT_VISIBLE as usize) as i32;
+        let empty_note = self.spot_results.is_empty() && !self.spot_query.is_empty();
+        let ph = spot_panel_height(n, empty_note, &m);
+        let mg = self.spot_mg;
+        if ph != self.spot_h {
+            self.spot_h = ph;
+            self.spot_self_expose = true;
+            let _ = self.conn.configure_window(
+                self.spot_win,
+                &ConfigureWindowAux::new().width((pw + 2 * mg) as u32).height((ph + 2 * mg) as u32),
+            );
+        }
+        let row = spot_row_layout(pw, &m);
+        self.spot_hits.clear();
+        for slot in 0..n as usize {
+            let y = spot_first_row_y(&m) + slot as i32 * spot_row_pitch(&m);
+            // Absolute result index: a scrolled row
+            // activates the correct result.
+            self.spot_hits.push((row.bubble_x as i32, y, row.bubble_w as i32, row.row_h,
+                spot_scroll as usize + slot));
+        }
+        // Resolve each row's icon once (also hashed into the row
+        // version, so an app rescan that changes an icon
+        // repaints that row).
+        let results: Vec<markhor_search::ResultItem> = self.spot_results.iter().skip(spot_scroll as usize).take(SPOT_VISIBLE as usize).cloned().collect();
+        let row_icons: Vec<SpotRowIcon> = results
+            .iter()
+            .map(|r| match r.kind.as_str() {
+                "app" => {
+                    let app = r.action.strip_prefix("appid:")
+                        .and_then(|id| self.apps.iter().find(|a| a.id == id));
+                    match app {
+                        Some(a) => SpotRowIcon::App(a.icon.clone(), a.name.clone(), a.categories.clone()),
+                        None => SpotRowIcon::Icon("markhor-spotlight-app".into(), r.title.clone()),
+                    }
+                }
+                "file" => SpotRowIcon::Icon(
+                    if std::path::Path::new(&r.action).is_dir() { "folder".into() } else { "text-x-generic".into() },
+                    r.title.clone(),
+                ),
+                "calc" => SpotRowIcon::Icon("markhor-spotlight-calc".into(), "=".into()),
+                "convert" => SpotRowIcon::Icon("markhor-spotlight-convert".into(), "⇄".into()),
+                _ => SpotRowIcon::Icon("markhor-spotlight-result".into(), r.title.clone()),
+            })
+            .collect();
+        let query = self.spot_query.clone();
+        let (alpha, dy) = entrance_frame(self.spot_entrance.as_ref(), &m);
+        let (alpha, dy) = if mg > 0 { (alpha, dy) } else { (1.0, 0.0) };
+        if mg == 0 {
+            markhor_render::shape_window_rounded(&self.conn, self.spot_win, 0, 0, pw, ph, m.radius_xl);
+        }
+        let dy_i = dy.round() as i32;
+        // v0.0.38 entrance: same band/header/row specs as
+        // settled, carrying fade as opacity and rise as
+        // bounds, presented via changed-block diff — the old
+        // single full-window grouped node repainted and
+        // re-presented the whole window (incl. shadow margin)
+        // every entrance frame, the comp-on spotlight
+        // presented-Mpx regression. Named delta: per-node
+        // alpha instead of group alpha mid-fade.
+        let grouped = alpha < 0.999;
+
+        let common = {
+            let mut v = VersionBuilder::new();
+            v.u64(self.theme.generation)
+                .i32(mg)
+                .i32(pw)
+                .i32(self.spot_x)
+                .i32(self.spot_y)
+                .bool(self.spot_bg.is_some())
+                .u64(self.spot_bg_gen)
+                .str(&t.icon_theme)
+                .bool(m.mac_style_icons);
+            v.finish()
+        };
+        let row_version = |slot: usize, r: &markhor_search::ResultItem, icon: &SpotRowIcon| {
+            let mut v = VersionBuilder::new();
+            // Offset/total/selection in the version: a
+            // scroll must not leave a stale row ghost.
+            v.u64(common).bool(spot_scroll as usize + slot == spot_sel as usize)
+                .i32(spot_scroll).i32(spot_sel).u64(total as u64)
+                .str(&r.kind).str(&r.title).str(&r.subtitle).str(&r.action);
+            match icon {
+                SpotRowIcon::App(a, b, c) => {
+                    v.str(a).str(b).str(c);
+                }
+                SpotRowIcon::Icon(a, b) => {
+                    v.str(a).str(b);
+                }
+            }
+            v.finish()
+        };
+
+        let win_w = pw + 2 * mg;
+        let win_h = ph + 2 * mg;
+        let specs: Vec<NodeSpec> = {
+            // Card background as fixed-height bands (ids 10+i,
+            // v0.0.36 finisher fix): a single full-height card
+            // node resized — and therefore repainted +
+            // re-presented whole — on every keystroke that
+            // changed the result count. Bands keep stable
+            // bounds/version across height changes (the card
+            // interior does not depend on ph except at the
+            // bottom edge, which lives in the last band), so a
+            // height change repaints only the bottom band(s).
+            let mut specs: Vec<NodeSpec> = Vec::new();
+            let mut band_y = 0;
+            let mut band_i = 0u64;
+            while band_y < win_h {
+                let band_h = spot_row_pitch(&m).min(win_h - band_y);
+                // Bands near the bottom edge paint the card's
+                // rounded corner / border / shadow, whose
+                // position depends on ph — hash ph into those
+                // bands only, or a shrink leaves a stale
+                // square-cornered card bottom (proof-caught).
+                let version = if band_y + band_h > mg + ph - 64 {
+                    VersionBuilder::new().u64(common).i32(ph).finish()
+                } else {
+                    common
+                };
+                specs.push(
+                    NodeSpec::new(10 + band_i, Bounds::new(0, band_y + dy_i, win_w, band_h), version)
+                        .with_opacity(alpha),
+                );
+                band_y += band_h;
+                band_i += 1;
+            }
+            specs.push(
+                NodeSpec::new(2, Bounds::new(mg, mg + dy_i, pw, spot_first_row_y(&m)), VersionBuilder::new().u64(common).str(&query).finish())
+                    .with_opacity(alpha),
+            );
+            for (i, r) in results.iter().enumerate() {
+                let y = spot_first_row_y(&m) + i as i32 * spot_row_pitch(&m);
+                specs.push(
+                    NodeSpec::new(100 + i as u64, Bounds::new(mg, mg + y + dy_i, pw, spot_row_h(&m)), row_version(i, r, &row_icons[i]))
+                        .with_opacity(alpha),
+                );
+            }
+            // v0.0.92: scrollbar thumb node (id 5), only
+            // while shown per scrollbar_visibility and only
+            // when results overflow the 8-row viewport.
+            if spot_sb_shown {
+                if let Some(sb) = spot_scrollbar(pw, total, spot_scroll, &m) {
+                    let version = VersionBuilder::new().u64(common)
+                        .i32(spot_scroll).u64(total as u64).i32(ph).finish();
+                    specs.push(
+                        NodeSpec::new(5, Bounds::new(mg + sb.track_x, mg + sb.track_y + dy_i, 6, sb.track_h), version)
+                            .with_opacity(alpha),
+                    );
+                }
+            }
+            if empty_note {
+                specs.push(
+                    NodeSpec::new(3, Bounds::new(mg, mg + spot_first_row_y(&m) + dy_i, pw, 40), VersionBuilder::new().u64(common).str(&query).finish())
+                        .with_opacity(alpha),
+                );
+            }
+            specs
+        };
+
+        let icons = &mut self.icons;
+        let bg = &self.spot_bg;
+        let conn = &self.conn;
+        let (screen, root, spot_win) = (self.screen, self.root, self.spot_win);
+        let (spot_x, spot_y) = (self.spot_x, self.spot_y);
+        let painter = &mut |id, ctx: &cairo::Context, _w, _h| {
+            // Item P1: comp-off corners show the wallpaper, not
+            // black. Painted by the card node (full window).
+            let paint_backdrop = |_ctx: &cairo::Context| {};
+            match id {
+                10..=99 => {
+                    // Card band: paint the whole card shifted so
+                    // this band's slice lands in the band raster
+                    // (the raster clips to the band).
+                    let band_y = (id - 10) as i32 * spot_row_pitch(&m);
+                    ctx.translate(0.0, -(band_y as f64));
+                    paint_backdrop(ctx);
+                    ctx.translate(mg as f64, mg as f64);
+                    spot_paint_card(ctx, &m, &t, pw, ph, mg, bg.as_ref(), spot_x, spot_y);
+                }
+                2 => {
+                    // Bounds origin is the card origin.
+                    spot_paint_header(ctx, &m, &t, pw, &query);
+                }
+                5 => {
+                    // Node-local: track origin; thumb offset
+                    // within the track.
+                    if let Some(sb) = spot_scrollbar(pw, total, spot_scroll, &m) {
+                        markhor_render::fill_rounded(ctx, 0.0, (sb.thumb_y - sb.track_y) as f64,
+                            6.0, sb.thumb_h as f64, m.radius_xs,
+                            t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                    }
+                }
+                3 => {
+                    // Node-local: card coords shifted by the
+                    // empty-note band's top.
+                    ctx.translate(0.0, -(spot_first_row_y(&m) as f64));
+                    markhor_render::draw_text_box(ctx, 0.0, (90 + spot_font_delta(&m)) as f64 - spot_first_row_y(&m) as f64, pw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No results", true);
+                }
+                _ => {
+                    let i = (id - 100) as usize;
+                    if let (Some(r), Some(icon)) = (results.get(i), row_icons.get(i)) {
+                        let y = spot_first_row_y(&m) + i as i32 * spot_row_pitch(&m);
+                        // Bounds origin is card (0, y): shift
+                        // so row paint uses card coords.
+                        ctx.translate(0.0, -(y as f64));
+                        spot_paint_row(ctx, icons, &m, &t, &row, y, spot_scroll as usize + i == spot_sel as usize, r, icon);
+                    }
+                }
+            }
+        };
+        if grouped || self.spot_prev_alpha < 0.999 {
+            self.spot_scene.frame_present_changed(conn, spot_win, win_w, win_h, &specs, painter, m.repaint_block_px);
+        } else {
+            self.spot_scene.frame(conn, spot_win, win_w, win_h, &specs, painter);
+        }
+        self.spot_prev_alpha = alpha;
+    }
+
+    fn spot_activate(&mut self, idx: usize) {
+        let Some(r) = self.spot_results.get(idx).cloned() else { return };
+        println!("SPOTLIGHT_ACTIVATE idx={} kind={} title={}", idx, r.kind, r.title);
+        match r.kind.as_str() {
+            "app" => {
+                self.spot_hide();
+                // v0.0.12 item N3: resolve the desktop id back to
+                // its entry and launch it properly.
+                if let Some(id) = r.action.strip_prefix("appid:") {
+                    if let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() {
+                        markhor_core::apps::record_recent(&app);
+                        let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+                    }
+                } else if !r.action.is_empty() {
+                    // v0.0.98: a bare-command action (a Contacts
+                    // result's "markhor-contacts") actually launches
+                    // it — before, Enter on a contact hid
+                    // Moonlight and opened nothing.
+                    let _ = std::process::Command::new(&r.action).spawn();
+                }
+            }
+            "file" => {
+                self.spot_hide();
+                let _ = std::process::Command::new("xdg-open").arg(&r.action).spawn();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    // v0.0.19 idle-PSS pass: return startup-transient heap pages
+    // (icon/font decoding arenas) to the OS once settled, as
+    // markhor-wm already does. One-shot; malloc_trim is thread-safe.
+    markhor_render::spawn_heap_trim();
+    // Item P5a: `markhor-launcher create` is the standalone launcher
+    // editor (its own window + loop); anything else is the
+    // Markpad/Moonlight service.
+    if std::env::args().nth(1).map(|a| a == "create").unwrap_or(false) {
+        create_editor_main();
+        return;
+    }
+    let (conn, screen) = match markhor_x11::connect() {
+        Ok(v) => v,
+        Err(e) => {
+            markhor_core::log("markhor-launcher", &format!("connect failed: {}", e));
+            std::process::exit(1);
+        }
+    };
+    let root = markhor_x11::root(&conn, screen);
+    let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
+    let _ = atoms;
+    let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
+    let theme = LiveTheme::new();
+    let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+    let win = markhor_x11::create_argb_window(
+        &conn,
+        screen,
+        root,
+        0,
+        0,
+        sw,
+        sh,
+        visual,
+        colormap,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::KEY_PRESS | EventMask::EXPOSURE,
+        true,
+    )
+    .expect("launcher window");
+    markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-launcher");
+    // Markpad must stay above normal windows: the WM re-raises the
+    // focused frame, so advertise _NET_WM_STATE_ABOVE and let the WM
+    // re-raise us after every frame raise (see markhor-wm raise_above_windows).
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms.net_wm_state,
+        AtomEnum::ATOM,
+        &[atoms.net_wm_state_above],
+    );
+    let spot_w = theme.metrics.spotlight_width.clamp(320, sw as i32);
+    let mg0 = markhor_render::popup_margin(&theme.metrics);
+    let spot_win = markhor_x11::create_argb_window(
+        &conn,
+        screen,
+        root,
+        ((sw as i32 - spot_w) / 2 - mg0) as i16,
+        ((sh as i32 - 460) / 3 - mg0) as i16,
+        (spot_w + 2 * mg0) as u16,
+        (460 + 2 * mg0) as u16,
+        visual,
+        colormap,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::KEY_PRESS | EventMask::EXPOSURE,
+        true,
+    )
+    .expect("spotlight window");
+    markhor_x11::set_str_property(&conn, spot_win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-spotlight");
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        spot_win,
+        atoms.net_wm_state,
+        AtomEnum::ATOM,
+        &[atoms.net_wm_state_above],
+    );
+    conn.flush().unwrap();
+
+    let cmd_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let q = cmd_queue.clone();
+        markhor_ipc::serve_background("launcher", move |req| {
+            let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            q.lock().unwrap().push(cmd);
+            serde_json::json!({"ok": true})
+        });
+    }
+
+    let epoch_atom = markhor_x11::popup_epoch_atom(&conn);
+    let mut launcher = Launcher {
+        conn,
+        screen,
+        root,
+        win,
+        atoms: atoms.clone(),
+        visual,
+        colormap,
+        icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
+        theme,
+        apps: markhor_core::apps::scan(),
+        query: String::new(),
+        visible: false,
+        page: 0,
+        dot_hits: Vec::new(),
+        per_page: 1,
+        press_x: None,
+        slide: None,
+        veil_bg: None,
+        hits: Vec::new(),
+        filtered: Vec::new(),
+        spot_win,
+        spot_visible: false,
+        spot_query: String::new(),
+        spot_results: Vec::new(),
+        spot_hits: Vec::new(),
+        spot_scroll: 0,
+        spot_sel: 0,
+        spot_sb_drag: None,
+        last_spot_scroll: std::time::Instant::now(),
+        spot_bg: None,
+        spot_x: 0,
+        spot_y: 0,
+        spot_h: 460,
+        spot_mg: 0,
+        epoch: 0,
+        epoch_atom,
+        spot_grabbed: false,
+        entrance: None,
+        spot_entrance: None,
+        apps_stamp: markhor_core::apps::scan_stamp(),
+        lp_scene: markhor_render::scene::Scene::new(),
+        veil_gen: 0,
+        lp_prev_animating: false,
+        spot_prev_alpha: 1.0,
+        lp_exposes: 0,
+        spot_scene: markhor_render::scene::Scene::new(),
+        spot_bg_gen: 0,
+        spot_exposes: 0,
+        spot_self_expose: false,
+        spot_cache: std::collections::HashMap::new(),
+        keymap: None,
+    };
+    // Clear any stale Markpad-open flag from a crashed
+    // previous launcher so the Dock is never stranded hidden.
+    set_launchpad_open(&launcher.conn, launcher.root, false);
+    let _ = launcher.conn.change_window_attributes(launcher.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
+    launcher.icons.set_mac_remap(launcher.theme.metrics.mac_style_icons);
+    launcher.refilter();
+    println!("LAUNCHER_READY apps={}", launcher.apps.len());
+    markhor_core::log("markhor-launcher", "LAUNCHER_READY");
+
+    loop {
+        let cmds: Vec<String> = {
+            let mut q = cmd_queue.lock().unwrap();
+            q.drain(..).collect()
+        };
+        for cmd in cmds {
+            match cmd.as_str() {
+                "launchpad" => {
+                    if launcher.visible {
+                        launcher.hide();
+                    } else {
+                        launcher.show();
+                    }
+                }
+                "hide" => launcher.hide(),
+                "spotlight" => {
+                    if launcher.spot_visible {
+                        launcher.spot_hide();
+                    } else {
+                        launcher.spot_show();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if launcher.theme.poll() {
+            launcher.icons.set_theme(&launcher.theme.theme.icon_theme.clone());
+            launcher.icons.set_mac_remap(launcher.theme.metrics.mac_style_icons);
+            launcher.draw();
+            if launcher.spot_visible {
+                launcher.spot_draw();
+            }
+        }
+        // Page-slide animation tick (smooth scrolling token).
+        if launcher.visible && launcher.slide.is_some() {
+            launcher.draw();
+        }
+        // v0.0.19 entrance ticks.
+        let lp_animating = launcher.visible
+            && entrance_active(launcher.entrance.as_ref(), &launcher.theme.metrics);
+        if lp_animating && launcher.slide.is_none() {
+            launcher.draw();
+        }
+        // v0.0.53: comp-off Moonlight is instant opaque (no
+        // fade); entrance ticks would only re-present the
+        // same frame (perf gate spotlight-type).
+        let spot_animating = launcher.spot_visible
+            && launcher.spot_mg > 0
+            && entrance_active(launcher.spot_entrance.as_ref(), &launcher.theme.metrics);
+        if spot_animating {
+            launcher.spot_draw();
+        }
+        let event = match launcher.conn.poll_for_event() {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                // v0.0.28 frame pacing (30 fps reduced profile).
+                let frame = launcher.theme.metrics.frame_interval_ms(
+                    launcher.theme.metrics.reduced_performance(markhor_x11::comp_off(&launcher.conn, launcher.root)),
+                );
+                let wait = if launcher.slide.is_some() || lp_animating || spot_animating {
+                    frame
+                } else {
+                    25
+                };
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                continue;
+            }
+            Err(_) => break,
+        };
+        if !launcher.visible && !launcher.spot_visible {
+            continue;
+        }
+        match event {
+            Event::PropertyNotify(e) => {
+                // Item P8: another shell popup opened — close ours.
+                if e.atom == launcher.epoch_atom
+                    && markhor_x11::popup_epoch(&launcher.conn, launcher.root) != launcher.epoch
+                {
+                    if launcher.visible {
+                        launcher.hide();
+                        println!("LAUNCHPAD_EPOCH_CLOSE");
+                    }
+                    if launcher.spot_visible {
+                        launcher.spot_hide();
+                        println!("SPOTLIGHT_EPOCH_CLOSE");
+                    }
+                }
+            }
+            Event::Expose(e) => {
+                // v0.0.53: shape changes emit one Expose per
+                // rounded-row rect (~20); drawing+invalidating
+                // per rect full-presented Moonlight ~50x per
+                // open (perf gate). Coalesce to the last rect.
+                if e.count > 0 {
+                    continue;
+                }
+                if e.window == launcher.win {
+                    // First expose is the map expose (content
+                    // already presented; diff sends nothing).
+                    // Later exposes mean uncover: full repaint.
+                    if launcher.lp_exposes > 0 {
+                        launcher.lp_scene.invalidate_present();
+                    }
+                    launcher.lp_exposes += 1;
+                    launcher.draw();
+                } else if e.window == launcher.spot_win {
+                    // Map expose: content already presented.
+                    // Later exposes (uncover, resize strip the
+                    // diff did not cover): full repaint.
+                    if launcher.spot_exposes > 0 && !launcher.spot_self_expose {
+                        launcher.spot_scene.invalidate_present();
+                    }
+                    launcher.spot_self_expose = false;
+                    launcher.spot_exposes += 1;
+                    launcher.spot_draw();
+                }
+            }
+            Event::ButtonPress(e) if e.event == launcher.spot_win => {
+                let mg = launcher.spot_mg;
+                let (x, y) = (e.event_x as i32 - mg, e.event_y as i32 - mg);
+                if e.detail == 4 || e.detail == 5 {
+                    // v0.0.92: wheel over the results area
+                    // scrolls results only, 3 rows/notch via
+                    // scroll_factor, clamped at both ends;
+                    // wheel over the header/outside scrolls
+                    // nothing (and never activates a row).
+                    let pw = launcher.theme.metrics.spotlight_width.clamp(320, 4096);
+                    let track_h = (SPOT_VISIBLE - 1) * spot_row_pitch(&launcher.theme.metrics) + spot_row_h(&launcher.theme.metrics);
+                    let over_results = x >= 0 && x < pw
+                        && y >= spot_first_row_y(&launcher.theme.metrics)
+                        && y < spot_first_row_y(&launcher.theme.metrics) + track_h
+                        && !launcher.spot_results.is_empty();
+                    if over_results {
+                        let max_off = spot_max_off(launcher.spot_results.len());
+                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
+                        let delta = (raw * launcher.theme.metrics.scroll_factor()) as i32;
+                        launcher.spot_scroll = (launcher.spot_scroll + delta).clamp(0, max_off);
+                        launcher.last_spot_scroll = std::time::Instant::now();
+                        println!("SPOTLIGHT_SCROLL offset={} max={}", launcher.spot_scroll, max_off);
+                        launcher.spot_draw();
+                    }
+                } else if e.detail == 1 && launcher.spot_scrollbar_press(x, y) {
+                    // v0.0.92: scrollbar gutter before row hits.
+                } else if e.detail == 1 {
+                    if let Some(&(_, _, _, _, idx)) = launcher
+                        .spot_hits
+                        .iter()
+                        .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+                    {
+                        launcher.spot_activate(idx);
+                    } else {
+                        launcher.spot_hide();
+                    }
+                }
+            }
+            Event::ButtonRelease(e) if e.event == launcher.spot_win => {
+                if e.detail == 1 && launcher.spot_sb_drag.is_some() {
+                    // v0.0.92: release ends the drag wherever
+                    // the pointer is.
+                    let (_, _, _, _, max_off) = launcher.spot_sb_drag.take().unwrap();
+                    launcher.last_spot_scroll = std::time::Instant::now();
+                    println!("SPOTLIGHT_SB_DRAG_END offset={} max={}", launcher.spot_scroll, max_off);
+                    launcher.spot_draw();
+                }
+            }
+            Event::MotionNotify(e) if e.event == launcher.spot_win => {
+                // v0.0.92: results thumb drag, live 1:1.
+                if let Some((grab, track_y, track_h, thumb_h, max_off)) = launcher.spot_sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32 - launcher.spot_mg, grab, track_y, track_h, thumb_h, max_off);
+                    launcher.last_spot_scroll = std::time::Instant::now();
+                    if next != launcher.spot_scroll {
+                        launcher.spot_scroll = next;
+                        println!("SPOTLIGHT_SB_DRAG offset={} max={}", next, max_off);
+                        launcher.spot_draw();
+                    }
+                }
+            }
+            Event::KeyPress(e) if e.event == launcher.spot_win => {
+                // v0.0.224: keysym decode via the server
+                // keymap (refreshed on show). Hardcoded
+                // evdev 111/116 was dead on the owner's
+                // RDP keymap while typing worked.
+                let key = match &launcher.keymap {
+                    Some(km) => km.decode(e.detail, u16::from(e.state)),
+                    None => markhor_appkit::decode_key(e.detail, u16::from(e.state)),
+                };
+                match key {
+                    Some(markhor_appkit::Key::Escape) => launcher.spot_hide(),
+                    Some(markhor_appkit::Key::Enter) => {
+                        launcher.spot_activate(launcher.spot_sel.max(0) as usize)
+                    }
+                    // Up/Down move the selection, clamped
+                    // at both ends (no wrap past the list
+                    // being read); scroll follows.
+                    Some(markhor_appkit::Key::Up | markhor_appkit::Key::Down) => {
+                        let total = launcher.spot_results.len();
+                        if total > 0 {
+                            let step: i32 = if key == Some(markhor_appkit::Key::Down) { 1 } else { -1 };
+                            launcher.spot_sel = (launcher.spot_sel + step)
+                                .clamp(0, total as i32 - 1);
+                            launcher.spot_scroll = spot_follow(
+                                launcher.spot_sel, launcher.spot_scroll, total);
+                            launcher.last_spot_scroll = std::time::Instant::now();
+                            println!("SPOTLIGHT_SELECT sel={} offset={} max={} detail={}",
+                                launcher.spot_sel, launcher.spot_scroll,
+                                spot_max_off(total), e.detail);
+                            launcher.spot_draw();
+                        }
+                    }
+                    Some(markhor_appkit::Key::Backspace) => {
+                        launcher.spot_query.pop();
+                        launcher.spot_refilter();
+                        launcher.spot_draw();
+                    }
+                    Some(markhor_appkit::Key::Char(ch)) => {
+                        launcher.spot_query.push(ch);
+                        launcher.spot_refilter();
+                        launcher.spot_draw();
+                    }
+                    _ => {
+                        // Unmatched: log the raw detail so
+                        // an RDP log is decisive, then try
+                        // the legacy rich char map.
+                        if let Some(ch) = keycode_to_char_rich(e.detail, u16::from(e.state)) {
+                            launcher.spot_query.push(ch);
+                            launcher.spot_refilter();
+                            launcher.spot_draw();
+                        } else {
+                            println!("SPOTLIGHT_KEY_UNMATCHED detail={} state={}",
+                                e.detail, u16::from(e.state));
+                        }
+                    }
+                }
+            }
+            Event::ButtonPress(e) => {
+                let (x, y) = (e.event_x as i32, e.event_y as i32);
+                // Wheel paging (v0.0.8): direction token flips the
+                // step, exactly like every other scrolling surface.
+                if e.detail == 4 || e.detail == 5 {
+                    let raw: i32 = if e.detail == 5 { 1 } else { -1 };
+                    let step = if launcher.theme.metrics.scroll_factor() >= 0.0 { raw } else { -raw };
+                    let to = (launcher.page as i32 + step).max(0) as usize;
+                    launcher.set_page(to);
+                } else if e.detail == 1 {
+                    // Page dots jump directly.
+                    if let Some(&(_, _, _, _, p)) = launcher
+                        .dot_hits
+                        .iter()
+                        .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+                    {
+                        launcher.set_page(p);
+                    } else if let Some(&(_, _, _, _, app_idx)) = launcher
+                        .hits
+                        .iter()
+                        .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+                    {
+                        let app = launcher.apps[app_idx].clone();
+                        launcher.hide();
+                        markhor_core::apps::record_recent(&app);
+                        let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+                    } else {
+                        // Press on empty veil: remember for a paging
+                        // drag; a plain click (no drag) dismisses.
+                        launcher.press_x = Some(x);
+                    }
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if e.detail == 1 {
+                    if let Some(px) = launcher.press_x.take() {
+                        let dx = e.event_x as i32 - px;
+                        if dx.abs() > 60 {
+                            // Drag paging: dragging the content left
+                            // brings the next page under Natural
+                            // scrolling; Traditional inverts.
+                            let mut step: i32 = if dx < 0 { 1 } else { -1 };
+                            if launcher.theme.metrics.scroll_direction != "natural" {
+                                step = -step;
+                            }
+                            let to = (launcher.page as i32 + step).max(0) as usize;
+                            launcher.set_page(to);
+                        } else {
+                            launcher.hide();
+                        }
+                    }
+                }
+            }
+            Event::KeyPress(e) => {
+                let key = match &launcher.keymap {
+                    Some(km) => km.decode(e.detail, u16::from(e.state)),
+                    None => markhor_appkit::decode_key(e.detail, u16::from(e.state)),
+                };
+                match key {
+                    Some(markhor_appkit::Key::Escape) => launcher.hide(),
+                    Some(markhor_appkit::Key::Enter) => {
+                        // Return: launch first filtered.
+                        if let Some(&first) = launcher.filtered.first() {
+                            let app = launcher.apps[first].clone();
+                            launcher.hide();
+                            markhor_core::apps::record_recent(&app);
+                            let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+                        }
+                    }
+                    Some(markhor_appkit::Key::Backspace) => {
+                        launcher.query.pop();
+                        launcher.refilter();
+                        launcher.draw();
+                    }
+                    Some(markhor_appkit::Key::Char(ch)) => {
+                        launcher.query.push(ch);
+                        launcher.refilter();
+                        launcher.draw();
+                    }
+                    _ => {
+                        if let Some(ch) = keycode_to_char(e.detail, u16::from(e.state)) {
+                            launcher.query.push(ch);
+                            launcher.refilter();
+                            launcher.draw();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = launcher.conn.flush();
+    }
+}
+
+/// Richer map for Moonlight: shifted digit symbols for arithmetic.
+fn keycode_to_char_rich(detail: u8, state: u16) -> Option<char> {
+    let shift = state & 1 != 0;
+    if shift {
+        let sym = match detail {
+            10 => '!',
+            11 => '@',
+            12 => '#',
+            13 => '$',
+            14 => '%',
+            15 => '^',
+            16 => '&',
+            17 => '*',
+            18 => '(',
+            19 => ')',
+            20 => '_',
+            21 => '+',
+            59 => '<',
+            60 => '>',
+            61 => '?',
+            47 => ':',
+            48 => '"',
+            _ => return keycode_to_char(detail, state),
+        };
+        return Some(sym);
+    }
+    keycode_to_char(detail, state)
+}
+
+/// Minimal US-layout keycode -> char mapping (evdev keycodes as used by
+/// Xvfb/Xorg with a pc105 us layout). Good enough for search filtering.
+fn keycode_to_char(detail: u8, state: u16) -> Option<char> {
+    let shift = state & 1 != 0;
+    let base = match detail {
+        24..=33 => "qwertyuiop".chars().nth((detail - 24) as usize),
+        38..=46 => "asdfghjkl".chars().nth((detail - 38) as usize),
+        52..=58 => "zxcvbnm".chars().nth((detail - 52) as usize),
+        10..=19 => "1234567890".chars().nth((detail - 10) as usize),
+        59 => Some(','),
+        60 => Some('.'),
+        61 => Some('/'),
+        47 => Some(';'),
+        48 => Some('\''),
+        20 => Some('-'),
+        21 => Some('='),
+        // v0.0.12 item N3: the space key was missing, so every
+        // multi-word query lost its spaces ("Broken App" became
+        // "BrokenApp" and matched nothing) — multi-word app
+        // names were unfindable in Moonlight.
+        65 => Some(' '),
+        _ => None,
+    }?;
+    Some(if shift { base.to_ascii_uppercase() } else { base })
+}
+
+/// v0.0.129 Create Launcher dialog status bound.
+/// Audit: the status line painted unbounded via
+/// draw_text at (24, 302*s), left of the Cancel
+/// button (x=250). The longest status, "Name and
+/// Command are both required" (34 chars) measures
+/// line_w=246 even at the default text size, so
+/// its ink ended at 270, under the Cancel button;
+/// at larger customised sizes it ran further.
+/// Now it
+/// ellipsises into the width before Cancel after
+/// the spacing_sm gap, ink at the same origin, so
+/// a line that fits paints exactly as before.
+fn editor_status_max_w(spacing_sm: i32) -> f64 {
+    (250.0 - 24.0 - spacing_sm as f64).max(0.0)
+}
+
+/// Item P5a: the Create Launcher editor. A small form — name,
+/// command, icon (cycle), category (cycle) — that writes a real
+/// .desktop into ~/.local/share/applications, where the app
+/// scanner (Markpad/Moonlight/Dock pinning) picks it up on
+/// its next scan, like any installed application.
+fn create_editor_main() {
+    const ICONS: &[&str] = &[
+        "utilities-terminal",
+        "text-editor",
+        "application-software",
+        "utilities-system-monitor",
+        "web-browser",
+        "folder",
+        "markhor-calculator",
+        "markhor-music",
+        "image-viewer",
+        "preferences-system",
+    ];
+    const CATS: &[&str] = &["Utility", "System", "Development", "Graphics", "Network", "Office", "AudioVideo", "Game"];
+    let (conn, screen) = match markhor_x11::connect() {
+        Ok(v) => v,
+        Err(_) => std::process::exit(1),
+    };
+    let root = markhor_x11::root(&conn, screen);
+    let (visual, colormap) = match markhor_x11::argb_visual(&conn, screen) {
+        Some(v) => v,
+        None => std::process::exit(1),
+    };
+    let mut theme = LiveTheme::new();
+    let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+    // The form's y layout was designed at the 13 pt default
+    // (heading 17 pt). At larger text sizes every row scales by
+    // the same factor and the window grows with it — otherwise
+    // the heading collides with the Name field and the hint
+    // line falls off the bottom (v0.0.14 screenshot audit).
+    let s0 = ((theme.metrics.font_size + 4.0) / 17.0).max(1.0);
+    let (w, h) = (470, (344.0 * s0) as i32 + 8);
+    let win = match markhor_x11::create_argb_window(
+        &conn,
+        screen,
+        root,
+        ((sw as i32 - w) / 2) as i16,
+        ((sh as i32 - h) / 3) as i16,
+        w as u16,
+        h as u16,
+        visual,
+        colormap,
+        EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE,
+        false,
+    ) {
+        Ok(w_) => w_,
+        Err(_) => std::process::exit(1),
+    };
+    markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Create Launcher");
+    let _ = conn.map_window(win);
+    let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+    let _ = conn.flush();
+    println!("LAUNCHER_EDITOR_READY");
+    let mut name = String::new();
+    let mut command = String::new();
+    let mut focus = 0usize; // 0 name, 1 command
+    let mut icon_idx = 0usize;
+    let mut cat_idx = 0usize;
+    let mut status = String::new();
+    // v0.0.129 last logged status geometries.
+    let status_log = std::cell::RefCell::new(Vec::<String>::new());
+    let draw = |conn: &Conn, theme: &LiveTheme, name: &str, command: &str, focus: usize, icon_idx: usize, cat_idx: usize, status: &str| {
+        let m = theme.metrics.clone();
+        let t = theme.theme.clone();
+        // Row positions scale with the text size (see s0 above);
+        // the hit zones in the event loop use the same factor.
+        let s = ((m.font_size + 4.0) / 17.0).max(1.0);
+        let mut surface = markhor_render::new_surface(w, h);
+        {
+            let ctx = cairo::Context::new(&surface).unwrap();
+            markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64, m.card_radius, t.colors.c(&t.colors.surface));
+            markhor_render::draw_text(&ctx, 24.0, 40.0 * s, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Create Launcher");
+            let field = |ctx: &cairo::Context, y: f64, label: &str, value: &str, focused: bool, m: &markhor_theme::Metrics, t: &markhor_theme::Theme| {
+                markhor_render::draw_text(ctx, 24.0, y + 16.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label);
+                let border = if focused { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) };
+                markhor_render::stroke_rounded(ctx, 110.0, y, 336.0, 26.0, m.control_radius, border, 1.5);
+                let shown = if value.is_empty() && focused { "|" } else { value };
+                markhor_render::draw_text_box_vcenter(ctx, 118.0, y, 320.0, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), shown, false);
+            };
+            field(&ctx, 78.0 * s, "Name", name, focus == 0, &m, &t);
+            field(&ctx, 122.0 * s, "Command", command, focus == 1, &m, &t);
+            markhor_render::draw_text(&ctx, 24.0, 182.0 * s, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Icon");
+            markhor_render::fill_rounded(&ctx, 110.0, 166.0 * s, 200.0, 26.0, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.6));
+            markhor_render::stroke_rounded(&ctx, 110.0, 166.0 * s, 200.0, 26.0, m.control_radius, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::draw_text_box_vcenter(&ctx, 118.0, 166.0 * s, 184.0, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), ICONS[icon_idx], false);
+            markhor_render::draw_text(&ctx, 24.0, 226.0 * s, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Category");
+            markhor_render::fill_rounded(&ctx, 110.0, 210.0 * s, 200.0, 26.0, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.6));
+            markhor_render::stroke_rounded(&ctx, 110.0, 210.0 * s, 200.0, 26.0, m.control_radius, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::draw_text_box_vcenter(&ctx, 118.0, 210.0 * s, 184.0, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), CATS[cat_idx], false);
+            // Buttons: Cancel (x 250) / Create (x 350), y 282 * s.
+            markhor_render::fill_rounded(&ctx, 250.0, 282.0 * s, 90.0, 30.0, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.7));
+            markhor_render::stroke_rounded(&ctx, 250.0, 282.0 * s, 90.0, 30.0, m.control_radius, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::draw_text_box_vcenter(&ctx, 250.0, 282.0 * s, 90.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Cancel", true);
+            markhor_render::fill_rounded(&ctx, 350.0, 282.0 * s, 96.0, 30.0, m.control_radius, t.colors.c(&t.colors.accent));
+            markhor_render::draw_text_box_vcenter(&ctx, 350.0, 282.0 * s, 96.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Create", true);
+            if !status.is_empty() {
+                // v0.0.129: boxed status line (was
+                // unbounded draw_text; it ran under
+                // the Cancel button).
+                let (line_w, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, status);
+                let status_max = editor_status_max_w(m.spacing_sm);
+                let log = format!("line_w={} max_w={} x=24 w={} chars={}",
+                    line_w.round() as i32, status_max.round() as i32, w,
+                    status.chars().count());
+                if !status_log.borrow().contains(&log) {
+                    println!("LAUNCHER_EDITOR_STATUS {}", log);
+                    status_log.borrow_mut().push(log);
+                }
+                markhor_render::draw_text_box(&ctx, 24.0, 302.0 * s, status_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), status, false);
+            }
+            markhor_render::draw_text(&ctx, 24.0, 330.0 * s, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Tab switches fields · Enter creates · Esc cancels");
+        }
+        markhor_render::present(conn, win, &mut surface, 0, 0);
+        let _ = conn.flush();
+    };
+    draw(&conn, &theme, &name, &command, focus, icon_idx, cat_idx, &status);
+    let do_create = |name: &str, command: &str, icon_idx: usize, cat_idx: usize| -> Result<std::path::PathBuf, String> {
+        let clean = |v: &str| v.replace(['\n', '\r'], " ");
+        let (name, command) = (clean(name.trim()), clean(command.trim()));
+        if name.is_empty() || command.is_empty() {
+            return Err("Name and Command are both required".into());
+        }
+        let slug: String = name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if slug.is_empty() {
+            return Err("The name needs at least one letter or digit".into());
+        }
+        let home = std::env::var("HOME").map_err(|_| "no HOME".to_string())?;
+        let dir = std::path::PathBuf::from(home).join(".local/share/applications");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.desktop", slug));
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\nCategories={};\nTerminal=false\n",
+            name, command, ICONS[icon_idx], CATS[cat_idx]
+        );
+        std::fs::write(&path, body).map_err(|e| e.to_string())?;
+        Ok(path)
+    };
+    loop {
+        if theme.poll() {
+            draw(&conn, &theme, &name, &command, focus, icon_idx, cat_idx, &status);
+        }
+        let event = match conn.poll_for_event() {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                continue;
+            }
+            Err(_) => break,
+        };
+        match event {
+            Event::Expose(e) => {
+                if e.window == win {
+                    draw(&conn, &theme, &name, &command, focus, icon_idx, cat_idx, &status);
+                }
+            }
+            Event::ButtonPress(e) => {
+                let (x, y) = (e.event_x as i32, e.event_y as i32);
+                // Hit zones use the draw layout's scale factor.
+                let s = ((theme.metrics.font_size + 4.0) / 17.0).max(1.0);
+                let in_y = |lo: f64, hi: f64| (y as f64) >= lo * s && (y as f64) < hi * s;
+                if in_y(78.0, 104.0) {
+                    focus = 0;
+                } else if in_y(122.0, 148.0) {
+                    focus = 1;
+                } else if in_y(166.0, 192.0) && x >= 110 && x < 310 {
+                    icon_idx = (icon_idx + 1) % ICONS.len();
+                } else if in_y(210.0, 236.0) && x >= 110 && x < 310 {
+                    cat_idx = (cat_idx + 1) % CATS.len();
+                } else if in_y(282.0, 312.0) && x >= 250 && x < 340 {
+                    break; // Cancel
+                } else if in_y(282.0, 312.0) && x >= 350 && x < 446 {
+                    match do_create(&name, &command, icon_idx, cat_idx) {
+                        Ok(path) => {
+                            println!("LAUNCHER_CREATED {}", path.display());
+                            break;
+                        }
+                        Err(msg) => status = msg,
+                    }
+                }
+                draw(&conn, &theme, &name, &command, focus, icon_idx, cat_idx, &status);
+            }
+            Event::KeyPress(e) => {
+                match e.detail {
+                    9 => break, // Escape
+                    23 => {
+                        focus = (focus + 1) % 2;
+                    }
+                    36 => match do_create(&name, &command, icon_idx, cat_idx) {
+                        Ok(path) => {
+                            println!("LAUNCHER_CREATED {}", path.display());
+                            break;
+                        }
+                        Err(msg) => status = msg,
+                    },
+                    22 => {
+                        if focus == 0 {
+                            name.pop();
+                        } else {
+                            command.pop();
+                        }
+                    }
+                    _ => {
+                        if let Some(ch) = keycode_to_char(e.detail, u16::from(e.state)) {
+                            if focus == 0 {
+                                name.push(ch);
+                            } else {
+                                command.push(ch);
+                            }
+                        }
+                    }
+                }
+                draw(&conn, &theme, &name, &command, focus, icon_idx, cat_idx, &status);
+            }
+            _ => {}
+        }
+    }
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner defect T7: bubble insets symmetric, icon padded,
+    /// text inset from the bubble edge >= 8 px, title/subtitle
+    /// one column, two-line block centred in the row.
+    #[test]
+    fn spotlight_row_geometry() {
+        for &(pw, font) in &[(680, 11.0), (680, 13.0), (480, 15.0)] {
+            let mut m = markhor_theme::Metrics::default();
+            m.font_size = font;
+            m.small_font_size = font - 2.0;
+            let r = spot_row_layout(pw, &m);
+            // Card is 6..pw-6; bubble inset equal both sides.
+            assert!((r.bubble_x - 6.0 - ((pw as f64 - 6.0) - (r.bubble_x + r.bubble_w))).abs() < 0.01);
+            // Icon inside bubble with padding, vertically centred
+            // by construction in spot_draw ((row_h-icon)/2).
+            assert!(r.icon_x - r.bubble_x >= 8.0);
+            assert!((r.row_h as f64 - r.icon_size) / 2.0 >= 8.0);
+            // Text column clear of the icon and >= 8 px from the
+            // bubble's left edge (selection_padding_x token).
+            assert!(r.text_x >= r.icon_x + r.icon_size + 8.0);
+            assert!(r.text_x - r.bubble_x >= 8.0);
+            assert!(r.bubble_x + r.bubble_w - (r.text_x + r.text_w) >= 8.0);
+            // v0.0.215: balanced card padding — title offset
+            // spacing_sm+2 (ink allowance), bottom line-box
+            // pad exactly spacing_sm.
+            let block_bottom = r.sub_y + r.sub_h;
+            assert_eq!(r.title_y, 10);
+            assert_eq!(r.row_h - block_bottom, 8);
+            assert_eq!(r.sub_y - (r.title_y + r.title_h), SPOT_LINE_GAP);
+        }
+        // Panel height hugs the rows.
+        let dm = markhor_theme::Metrics::default();
+        assert_eq!((spot_row_h(&dm), spot_row_pitch(&dm), spot_first_row_y(&dm)), (53, 57, 66));
+        assert_eq!(spot_panel_height(1, false, &dm), 66 + 53 + 12);
+        assert_eq!(spot_panel_height(8, false, &dm), 66 + 7 * 57 + 53 + 12);
+        // font17 (derived metrics): header +6, row from block.
+        let mut m17 = markhor_theme::Metrics::default();
+        m17.font_size = 17.0;
+        markhor_theme::derive_text_roles(&mut m17, &[]);
+        assert_eq!(spot_first_row_y(&m17), 72);
+        assert_eq!(spot_row_h(&m17), 10 + 50 + 8);
+        assert_eq!(spot_row_pitch(&m17), 72);
+        assert_eq!(spot_panel_height(0, false, &m17), 82);
+        assert_eq!(spot_panel_height(0, true, &m17), 136);
+    }
+
+    #[test]
+    fn spot_scrollbar_geometry_and_drag_math() {
+        // Default pw=680: 8 visible rows, track x=666
+        // y=66 h=452 (pitch 57, row 53), page = 8 rows. 12
+        // results -> max offset 4, thumb 452*8/12 = 301 px.
+        assert!(spot_scrollbar(680, 8, 0, &markhor_theme::Metrics::default()).is_none());
+        assert!(spot_scrollbar(680, 0, 0, &markhor_theme::Metrics::default()).is_none());
+        let sb = spot_scrollbar(680, 12, 0, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (666, 66, 452));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (66, 301, 4, 8));
+        // Thumb clear of the row bubble (ends pw-16=664)
+        // and inside the card edge (pw-6=674).
+        assert!(sb.track_x >= 664 && sb.track_x + 6 <= 674);
+        // Grab at thumb centre (grab=150): no jump, half
+        // travel (+76) lands at offset 2, ends clamp.
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(216, 150, 66, 452, 301, 4), 0);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(292, 150, 66, 452, 301, 4), 2);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(367, 150, 66, 452, 301, 4), 4);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 150, 66, 452, 301, 4), 4);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 150, 66, 452, 301, 4), 0);
+        let end = spot_scrollbar(680, 12, 4, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 66 + 452);
+        // Track click pages one screen, or jumps.
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(508, 66, 452, 2, 4, 8, false), 4);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(70, 66, 452, 4, 4, 8, false), 0);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(292, 66, 452, 0, 4, 8, true), 2);
+        // Selection follow: only moves when sel leaves the
+        // viewport, clamped at both ends.
+        assert_eq!(spot_follow(7, 0, 12), 0);
+        assert_eq!(spot_follow(8, 0, 12), 1);
+        assert_eq!(spot_follow(11, 1, 12), 4);
+        assert_eq!(spot_follow(4, 4, 12), 4);
+        assert_eq!(spot_follow(3, 4, 12), 3);
+        assert_eq!(spot_follow(0, 4, 12), 0);
+        assert_eq!(spot_follow(0, 0, 5), 0);
+    }
+
+    /// Owner defect T3: Markpad icon padded in its cell,
+    /// label clear of the icon slot and the cell edges.
+    #[test]
+    fn editor_status_bound_geometry() {
+        // Default spacing_sm=8: box is 218 wide from
+        // x=24, ending at 242 — 8 before Cancel
+        // (x=250) in the 470-wide dialog.
+        assert_eq!(editor_status_max_w(8), 218.0);
+        assert_eq!(24.0 + editor_status_max_w(8), 242.0);
+        // Larger spacing shrinks the box; degenerate
+        // spacing clamps at zero.
+        assert_eq!(editor_status_max_w(16), 210.0);
+        assert_eq!(editor_status_max_w(300), 0.0);
+    }
+
+    #[test]
+    fn launchpad_grid_padding() {
+        assert!(LP_ICON < LP_ICON_SLOT);
+        assert!((LP_CELL_W - LP_ICON) / 2 >= 24);
+        assert!(LP_LABEL_GAP >= 8);
+        assert!(LP_ICON_SLOT + LP_LABEL_GAP + 2 * 16 <= LP_CELL_H);
+    }
+}

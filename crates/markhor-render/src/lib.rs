@@ -1,0 +1,4050 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! markhor-render: cairo/pango drawing helpers, icon resolution and presenting
+//! rendered surfaces to X windows. All colours/sizes come from markhor-theme
+//! tokens at the call sites; this crate only provides the mechanics.
+
+pub mod scene;
+
+use cairo::{Context, ImageSurface, Format};
+use markhor_theme::Rgba;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+
+pub fn new_surface(w: i32, h: i32) -> ImageSurface {
+    ImageSurface::create(Format::ARgb32, w.max(1), h.max(1)).expect("image surface")
+}
+
+pub fn set(ctx: &Context, c: Rgba) {
+    ctx.set_source_rgba(c.0, c.1, c.2, c.3);
+}
+
+pub fn rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    ctx.new_sub_path();
+    ctx.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    ctx.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    ctx.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    ctx.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+    ctx.close_path();
+}
+
+pub fn fill_rounded(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, c: Rgba) {
+    rounded_rect(ctx, x, y, w, h, r);
+    set(ctx, c);
+    let _ = ctx.fill();
+}
+
+pub fn stroke_rounded(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, c: Rgba, width: f64) {
+    rounded_rect(ctx, x + width / 2.0, y + width / 2.0, w - width, h - width, r);
+    set(ctx, c);
+    ctx.set_line_width(width);
+    let _ = ctx.stroke();
+}
+
+/// Soft drop shadow, drawn the way every macOS surface gets one:
+/// the surface's silhouette is rendered once, blurred with a REAL
+/// blur (the shared downscale blur, radius = the shadow_radius
+/// token), and painted under the surface at shadow_alpha with the
+/// shadow_offset_y token. One implementation for the whole shell —
+/// Dock, menus, Control Hub, notifications, widgets, Mission
+/// Control tiles — so direction, softness and strength can never
+/// drift apart per component. (v0.0.9: replaces the layered-rects
+/// approximation whose visible banding and per-caller radii the
+/// owner flagged as "improper box shadowing"; all geometry comes
+/// from the Metrics tokens, never from call sites.)
+/// The margin every popup window must add around its visual
+/// card so the token shadow renders IN FULL (v0.0.10, item K1 —
+/// the owner's "cropped shadow everywhere": popup windows were
+/// sized exactly to their content, so the shadow's blur, which
+/// extends 2 × shadow_radius beyond the card plus the Y offset,
+/// was clipped at the window edge on every popup in the shell).
+///
+/// The shared popup pattern, used by markhor-panel menus, Control
+/// Center, Moonlight, notification banners, the Dock and the
+/// desktop widgets:
+///   * window size = card size + 2 × popup_margin on each axis,
+///     window position shifted by −margin so the CARD lands
+///     exactly where it did before;
+///   * drawing happens translated by (margin, margin), so all
+///     card-relative drawing code is unchanged;
+///   * pointer coordinates are translated by −margin before
+///     hit-testing; a click inside the margin is a click
+///     OUTSIDE the card.
+pub fn popup_margin(m: &markhor_theme::Metrics) -> i32 {
+    m.shadow_radius * 2 + m.shadow_offset_y.abs() + 2
+}
+
+/// The margin a popup should use RIGHT NOW (v0.0.14, item P1):
+/// the full token margin while a compositor is active, and ZERO
+/// when it is not. Without a compositor, an ARGB window's
+/// transparent margin renders as an opaque BLACK box on the raw
+/// framebuffer (the owner's v0.0.13 playtest: black boxes at menu
+/// corners and around popups on his comp-off RDP session). With
+/// margin 0 the card hugs the window and the border stroke every
+/// popup already draws carries the edge instead of the shadow —
+/// the draw_shadow call must be skipped too (guarded by
+/// `mg > 0` at every call site). Item I5 fixed this for context
+/// menus, the Dock and the widgets; P1 closes it for the panel
+/// menus, Control Hub, Moonlight and notification banners.
+pub fn popup_margin_live(m: &markhor_theme::Metrics, comp_off: bool) -> i32 {
+    if comp_off {
+        0
+    } else {
+        popup_margin(m)
+    }
+}
+
+/// Rectangles approximating a rounded rect, for X Shape regions
+/// (v0.0.53: the one shared construction; markhor-dock/markhor-wm carried
+/// private copies).
+pub fn rounded_shape_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<Rectangle> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let r = r.max(0).min(w / 2).min(h / 2);
+    if r == 0 {
+        return vec![Rectangle { x: x0 as i16, y: y0 as i16, width: w as u16, height: h as u16 }];
+    }
+    let inset = |dy: i32| -> i32 {
+        let d = (r - dy) as f64;
+        let v = r as f64 - (r as f64 * r as f64 - d * d).max(0.0).sqrt();
+        v.ceil() as i32
+    };
+    let insets = |y: i32| -> (i32, i32) {
+        let mut l = 0;
+        if y < r {
+            l = l.max(inset(y));
+        }
+        if y >= h - r {
+            let dy = y - (h - r);
+            l = l.max(inset(r - 1 - dy));
+        }
+        (l, l)
+    };
+    let mut out: Vec<Rectangle> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let (l, rr) = insets(y);
+        let mut y2 = y + 1;
+        while y2 < h && insets(y2) == (l, rr) {
+            y2 += 1;
+        }
+        out.push(Rectangle {
+            x: (x0 + l) as i16,
+            y: (y0 + y) as i16,
+            width: (w - l - rr).max(0) as u16,
+            height: (y2 - y) as u16,
+        });
+        y = y2;
+    }
+    out
+}
+
+/// v0.0.53 (owner stale-partial-render defect): shape a popup
+/// window to its card's rounded rect — BOUNDING and INPUT — so
+/// the area outside the card (rounded corners, and comp-off the
+/// whole shadow margin, which no longer exists: mg == 0) shows
+/// whatever is ACTUALLY beneath the window. This replaces the
+/// comp-off wallpaper-backdrop painting (item P1/I5): painting
+/// the wallpaper slice behind a card was only correct over the
+/// desktop itself; over a window it painted a stale-looking
+/// wallpaper strip/slab where the semi-transparent shadow
+/// should have blended (owner screenshots 2026-12-12: Dock slab
+/// over Files, Control Hub strip). A bare server cannot
+/// blend, so comp-off the honest rendering is an opaque card
+/// with shaped corners and no shadow. Comp-on callers keep the
+/// full margin + shadow and do not shape (or shape to the
+/// margin-inclusive bounds, which is a no-op visually).
+thread_local! {
+    static SHAPED_CACHE: std::cell::RefCell<std::collections::HashMap<Window, (i32, i32, i32, i32, i32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn shape_window_rounded(conn: &markhor_x11::Conn, win: Window, x: i32, y: i32, w: i32, h: i32, radius: f64) {
+    use x11rb::protocol::shape::{self, SK, SO};
+    use x11rb::protocol::xproto::ClipOrdering;
+    // Cache: re-issuing an identical shape generates Expose
+    // events and full repaints (Moonlight typing repaint
+    // regression, v0.0.53 perf gate). Same geometry = no-op.
+    let key = (x, y, w, h, radius.round() as i32);
+    let unchanged = SHAPED_CACHE.with(|c| c.borrow().get(&win) == Some(&key));
+    if unchanged {
+        return;
+    }
+    SHAPED_CACHE.with(|c| { c.borrow_mut().insert(win, key); });
+    let rects = rounded_shape_rects(x, y, w, h, radius.round() as i32);
+    if rects.is_empty() {
+        return;
+    }
+    for kind in [SK::BOUNDING, SK::INPUT] {
+        let _ = shape::rectangles(conn, SO::SET, kind, ClipOrdering::UNSORTED, win, 0, 0, &rects);
+    }
+}
+
+/// v0.0.211 (owner black Dock corners): forget the shaped
+/// cache entry without touching the server shape. Callers
+/// that clear a shape by hand (Dock auto-hide mask) MUST
+/// call this, or the next shape_window_rounded with the
+/// same geometry is a cache-hit no-op and the window keeps
+/// square black corners comp-off.
+pub fn forget_shaped_cache(win: Window) {
+    SHAPED_CACHE.with(|c| { c.borrow_mut().remove(&win); });
+}
+
+/// Shape only BOUNDING to the rounded rect, leaving INPUT
+/// to the caller (Dock owns a wider input shape).
+pub fn shape_window_rounded_bounding(conn: &markhor_x11::Conn, win: Window, x: i32, y: i32, w: i32, h: i32, radius: f64) {
+    use x11rb::protocol::shape::{self, SK, SO};
+    use x11rb::protocol::xproto::ClipOrdering;
+    let key = (x, y, w, h, radius.round() as i32);
+    let unchanged = SHAPED_CACHE.with(|c| c.borrow().get(&win) == Some(&key));
+    if unchanged { return; }
+    SHAPED_CACHE.with(|c| { c.borrow_mut().insert(win, key); });
+    let rects = rounded_shape_rects(x, y, w, h, radius.round() as i32);
+    if rects.is_empty() { return; }
+    let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects);
+}
+
+/// Remove any BOUNDING/INPUT shape (back to the full rectangle).
+pub fn clear_window_shape(conn: &markhor_x11::Conn, win: Window) {
+    use x11rb::protocol::shape::{self, SK, SO};
+    SHAPED_CACHE.with(|c| { c.borrow_mut().remove(&win); });
+    for kind in [SK::BOUNDING, SK::INPUT] {
+        let _ = shape::mask(conn, SO::SET, kind, win, 0, 0, 0u32);
+    }
+}
+
+pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let radius = m.shadow_radius.max(1);
+    let pad = (radius as f64 * 2.0).ceil();
+    let sw = (w + pad * 2.0).max(1.0) as i32;
+    let sh = (h + pad * 2.0).max(1.0) as i32;
+    let mut sil = new_surface(sw, sh);
+    {
+        let sctx = Context::new(&sil).unwrap();
+        fill_rounded(&sctx, pad, pad, w, h, r, Rgba(0.0, 0.0, 0.0, 1.0));
+    }
+    sil.flush();
+    let blurred = blur_surface(&sil, sw, sh, radius);
+    ctx.save().unwrap();
+    ctx.translate(x - pad, y - pad + m.shadow_offset_y as f64);
+    let _ = ctx.set_source_surface(&blurred, 0.0, 0.0);
+    let _ = ctx.paint_with_alpha(m.shadow_alpha.clamp(0.0, 1.0));
+    ctx.restore().unwrap();
+}
+
+pub fn vertical_gradient(ctx: &Context, x: f64, y: f64, w: f64, h: f64, top: Rgba, bottom: Rgba) {
+    let g = cairo::LinearGradient::new(0.0, y, 0.0, y + h);
+    g.add_color_stop_rgba(0.0, top.0, top.1, top.2, top.3);
+    g.add_color_stop_rgba(1.0, bottom.0, bottom.1, bottom.2, bottom.3);
+    ctx.rectangle(x, y, w, h);
+    let _ = ctx.set_source(&g);
+    let _ = ctx.fill();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Weight {
+    Normal,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+fn pango_weight(w: Weight) -> pango::Weight {
+    match w {
+        Weight::Normal => pango::Weight::Normal,
+        Weight::Medium => pango::Weight::Medium,
+        Weight::Semibold => pango::Weight::Semibold,
+        Weight::Bold => pango::Weight::Bold,
+    }
+}
+
+pub fn make_layout(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> pango::Layout {
+    let layout = pangocairo::functions::create_layout(ctx);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family(family);
+    desc.set_size((size * pango::SCALE as f64) as i32);
+    desc.set_weight(pango_weight(weight));
+    layout.set_font_description(Some(&desc));
+    layout.set_text(text);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
+    layout
+}
+
+pub fn text_size(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> (f64, f64) {
+    let layout = make_layout(ctx, family, size, weight, text);
+    let (w, h) = layout.pixel_size();
+    (w as f64, h as f64)
+}
+
+/// Draw text with its top-left at (x, y). Returns the pixel width used.
+pub fn draw_text(ctx: &Context, x: f64, y: f64, family: &str, size: f64, weight: Weight, color: Rgba, text: &str) -> f64 {
+    let layout = make_layout(ctx, family, size, weight, text);
+    set(ctx, color);
+    ctx.move_to(x, y);
+    pangocairo::functions::show_layout(ctx, &layout);
+    layout.pixel_size().0 as f64
+}
+
+/// Measured text geometry (item M1, v0.0.10): the INK extents of
+/// a single-line string plus its baseline and the font's
+/// ascent/descent, all relative to the layout origin draw_text
+/// uses. Control text must be placed from THESE numbers, never
+/// from hand-tuned offsets — that class of offset is why labels
+/// sat visibly off-centre in buttons, inputs, rows and menus
+/// across every app (they all share this drawing code).
+/// Returns (ink_x, ink_y, ink_w, ink_h, baseline, ascent, descent).
+pub fn text_ink(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let layout = make_layout(ctx, family, size, weight, text);
+    let (ink, _) = layout.pixel_extents();
+    let baseline = layout.baseline() as f64 / pango::SCALE as f64;
+    let mt = layout.context().metrics(layout.font_description().as_ref(), None);
+    let (ascent, descent) = (
+        mt.ascent() as f64 / pango::SCALE as f64,
+        mt.descent() as f64 / pango::SCALE as f64,
+    );
+    (ink.x() as f64, ink.y() as f64, ink.width() as f64, ink.height() as f64, baseline, ascent, descent)
+}
+
+/// The layout-origin Y that centres the text's INK vertically in
+/// the box (box_y, box_y + box_h).
+pub fn vcenter_origin_y(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str, box_y: f64, box_h: f64) -> f64 {
+    let (_, ink_y, _, ink_h, _, _, _) = text_ink(ctx, family, size, weight, text);
+    box_y + (box_h - ink_h) / 2.0 - ink_y
+}
+
+/// Draw single-line text with its ink vertically centred in the
+/// box span (box_y, box_h), left edge at x. Returns the text
+/// BASELINE in surface coordinates (for caret alignment).
+pub fn draw_text_vcenter(ctx: &Context, x: f64, box_y: f64, box_h: f64, family: &str, size: f64, weight: Weight, color: Rgba, text: &str) -> f64 {
+    let (_, _, _, _, baseline, _, _) = text_ink(ctx, family, size, weight, text);
+    let oy = vcenter_origin_y(ctx, family, size, weight, text, box_y, box_h);
+    draw_text(ctx, x, oy, family, size, weight, color, text);
+    oy + baseline
+}
+
+/// draw_text_box with ink-centred vertical placement: the text
+/// (ellipsised to w, optionally horizontally centred) has its
+/// ink vertically centred in (box_y, box_y + box_h).
+pub fn draw_text_box_vcenter(ctx: &Context, x: f64, box_y: f64, w: f64, box_h: f64, family: &str, size: f64, weight: Weight, color: Rgba, text: &str, center: bool) {
+    let layout = make_layout(ctx, family, size, weight, text);
+    layout.set_width((w * pango::SCALE as f64) as i32);
+    // v0.0.227 (owner Language screenshot): this is a
+    // SINGLE-line box. Without a line cap pango wrapped
+    // long/multi-line text (raw pkexec stderr in the
+    // Settings status band) into 3 lines and the whole
+    // ink block was centred in the 24 px box, clipping
+    // above and below. Cap at one line and ellipsise
+    // the end so ink can never overflow the box
+    // vertically; wrapped text belongs in
+    // draw_text_multiline.
+    layout.set_height(-1);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
+    if center {
+        layout.set_alignment(pango::Alignment::Center);
+    }
+    let (ink, _) = layout.pixel_extents();
+    let oy = box_y + (box_h - ink.height() as f64) / 2.0 - ink.y() as f64;
+    set(ctx, color);
+    ctx.move_to(x, oy);
+    pangocairo::functions::show_layout(ctx, &layout);
+}
+
+/// v0.0.31 shared text/row geometry. Every list, sidebar, menu
+/// and control row in the shell lays out through these helpers
+/// (tokens in markhor-theme Metrics) instead of per-app constants —
+/// the owner defect class was text touching the selection
+/// bubble's border and uneven vertical centring, re-invented
+/// slightly differently in every app.
+///
+/// Line height for `size` text: size x line_height_factor.
+/// Use for stacked-label advances and multi-line row sizing;
+/// add paragraph_spacing between paragraphs.
+pub fn line_height(m: &markhor_theme::Metrics, size: f64) -> f64 {
+    size * m.line_height_factor.max(1.0)
+}
+
+/// Minimum height of a single-line row holding `size` text:
+/// one line plus row_padding_y above and below. A selection
+/// bubble inside such a row keeps at least selection_padding_y
+/// of clearance around ink-centred text.
+pub fn min_list_row_height(m: &markhor_theme::Metrics, size: f64) -> f64 {
+    line_height(m, size) + 2.0 * m.row_padding_y.max(0) as f64
+}
+
+/// Minimum inset of text ink from a selection bubble's edge
+/// (the selection_padding_x token, as f64).
+pub fn text_inset_x(m: &markhor_theme::Metrics) -> f64 {
+    m.selection_padding_x.max(0) as f64
+}
+
+/// Geometry of one list/sidebar/menu row, computed from the
+/// metrics tokens by [`list_row_layout`]. All coordinates are
+/// in the caller's surface space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowLayout {
+    /// Selection/hover bubble rect: inset from the row rect so
+    /// row content keeps row_padding_x from the row edge and
+    /// selection_padding_x from the bubble edge.
+    pub bubble_x: f64,
+    pub bubble_y: f64,
+    pub bubble_w: f64,
+    pub bubble_h: f64,
+    /// Icon/tile rect (square, icon_size px), vertically centred
+    /// in the row; meaningful only when has_icon was true.
+    pub icon_x: f64,
+    pub icon_y: f64,
+    pub icon_size: f64,
+    /// Left edge for the title text. Guaranteed
+    /// text_x - bubble_x >= selection_padding_x (8 by default),
+    /// with or without an icon.
+    pub text_x: f64,
+    /// Width available to title/subtitle text before the right
+    /// selection_padding_x inset of the bubble — ellipsise to
+    /// this (draw_text_box_vcenter) so text never touches the
+    /// bubble's right border either.
+    pub text_max_w: f64,
+    /// Row vertical centre: centre icon and text ink on this
+    /// (draw_text_vcenter with box (bubble_y, bubble_h) does).
+    pub center_y: f64,
+}
+
+/// Lay out a list/sidebar/menu row from the metrics tokens.
+///
+/// (x, y, w, h) is the full row/hit rect. The bubble insets by
+/// max(row_padding_x - selection_padding_x, 4) horizontally and
+/// max(row_padding_y - selection_padding_y, 1) vertically, so
+/// with the defaults (row 10/5, selection 8/4) the bubble sits
+/// 4px / 1px inside the row and content starts 12px from the
+/// row edge, 8px from the bubble edge. An icon sits at that
+/// content inset, vertically centred; text follows it after a
+/// spacing_sm gap. Subtitle text uses the same text_x /
+/// text_max_w as the title (even left edge, owner defect).
+/// Draw the bubble with [`draw_selection_bubble`], the title
+/// with draw_text_box_vcenter(ctx, text_x, bubble_y,
+/// text_max_w, bubble_h, ...) for ink-centred text.
+pub fn list_row_layout(
+    m: &markhor_theme::Metrics,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    has_icon: bool,
+    icon_size: f64,
+) -> RowLayout {
+    let sel_x = text_inset_x(m);
+    let inset_x = (m.row_padding_x as f64 - sel_x).max(4.0);
+    let inset_y = (m.row_padding_y as f64 - m.selection_padding_y.max(0) as f64).max(1.0);
+    let bubble_x = x + inset_x;
+    let bubble_y = y + inset_y;
+    let bubble_w = (w - 2.0 * inset_x).max(0.0);
+    let bubble_h = (h - 2.0 * inset_y).max(0.0);
+    let icon_size = if has_icon { icon_size.max(0.0) } else { 0.0 };
+    let icon_x = bubble_x + sel_x;
+    let icon_y = y + (h - icon_size) / 2.0;
+    let text_x = if has_icon {
+        icon_x + icon_size + m.spacing_sm.max(0) as f64
+    } else {
+        bubble_x + sel_x
+    };
+    let text_max_w = (bubble_x + bubble_w - sel_x - text_x).max(0.0);
+    RowLayout {
+        bubble_x,
+        bubble_y,
+        bubble_w,
+        bubble_h,
+        icon_x,
+        icon_y,
+        icon_size,
+        text_x,
+        text_max_w,
+        center_y: y + h / 2.0,
+    }
+}
+
+/// Draw a selection/hover bubble (rounded rect at the
+/// selection_radius token unless the caller passes its own
+/// radius). Pair with [`list_row_layout`] so the text inset
+/// guarantee holds.
+pub fn draw_selection_bubble(ctx: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64, color: Rgba) {
+    fill_rounded(ctx, x, y, w, h, radius, color);
+}
+
+/// Draw text clipped/ellipsised to max_w, optionally centred in the box.
+pub fn draw_text_box(
+    ctx: &Context,
+    x: f64,
+    y: f64,
+    max_w: f64,
+    family: &str,
+    size: f64,
+    weight: Weight,
+    color: Rgba,
+    text: &str,
+    center: bool,
+) -> f64 {
+    let layout = make_layout(ctx, family, size, weight, text);
+    layout.set_width((max_w * pango::SCALE as f64) as i32);
+    if center {
+        layout.set_alignment(pango::Alignment::Center);
+    }
+    set(ctx, color);
+    ctx.move_to(x, y);
+    pangocairo::functions::show_layout(ctx, &layout);
+    layout.pixel_size().0 as f64
+}
+
+/// Draw text wrapped into at most `max_lines` lines inside `max_w`
+/// (`max_lines <= 0` wraps without a line cap and never
+/// ellipsises — v0.0.161, for full-width note lines whose
+/// neighbours shift by the wrapped height),
+/// ellipsising the final line — the macOS Markpad label rule,
+/// enforced by pango itself (wrap WordChar + line-count height +
+/// End ellipsis), so a label can NEVER overflow its box or overlap
+/// a neighbour at any size (v0.0.9, item E; replaces the hand-rolled
+/// word wrapper in markhor-launcher, whose char-chop loop produced
+/// mid-word cuts like "ImageMagick (color depth=q…"). Returns the
+/// pixel height used.
+pub fn draw_text_multiline(
+    ctx: &Context,
+    x: f64,
+    y: f64,
+    max_w: f64,
+    family: &str,
+    size: f64,
+    weight: Weight,
+    color: Rgba,
+    text: &str,
+    max_lines: i32,
+    center: bool,
+) -> f64 {
+    let layout = make_layout(ctx, family, size, weight, text);
+    layout.set_width((max_w * pango::SCALE as f64) as i32);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    if max_lines > 0 {
+        layout.set_height(-max_lines);
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+    } else {
+        layout.set_ellipsize(pango::EllipsizeMode::None);
+    }
+    if center {
+        layout.set_alignment(pango::Alignment::Center);
+    }
+    set(ctx, color);
+    ctx.move_to(x, y);
+    pangocairo::functions::show_layout(ctx, &layout);
+    layout.pixel_size().1 as f64
+}
+
+/// Measured height of `text` wrapped into `max_w` at most
+/// `max_lines` lines (v0.0.16): the sizing half of
+/// draw_text_multiline, so auto-height surfaces (notification
+/// banners) can size their window to the wrapped body instead
+/// of ellipsising it into a fixed-height card. Returns
+/// (height_px, line_count, truncated) — truncated is true when
+/// the text needs more than max_lines.
+pub fn wrapped_text_height(
+    ctx: &Context,
+    max_w: f64,
+    family: &str,
+    size: f64,
+    weight: Weight,
+    text: &str,
+    max_lines: i32,
+) -> (f64, i32, bool) {
+    let layout = make_layout(ctx, family, size, weight, text);
+    layout.set_width((max_w * pango::SCALE as f64) as i32);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    layout.set_ellipsize(pango::EllipsizeMode::None);
+    let lines = layout.line_count();
+    if max_lines > 0 {
+        layout.set_height(-max_lines);
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+    }
+    (
+        layout.pixel_size().1 as f64,
+        if max_lines > 0 { lines.min(max_lines) } else { lines },
+        max_lines > 0 && lines > max_lines,
+    )
+}
+
+/// Measured wrapped-text geometry (v0.0.138): the
+/// sizing half of draw_text_multiline including the
+/// wrapped layout's INK extents, so an auto-height
+/// card can place the wrapped block below its title
+/// and grow to keep a bottom margin under the ink
+/// (wrapped_text_height reports only the layout
+/// height). Returns (height_px, line_count,
+/// truncated, ink_top, ink_bottom) with the ink
+/// extents relative to the layout origin
+/// draw_text_multiline uses.
+pub fn wrapped_text_geometry(
+    ctx: &Context,
+    max_w: f64,
+    family: &str,
+    size: f64,
+    weight: Weight,
+    text: &str,
+    max_lines: i32,
+) -> (f64, i32, bool, f64, f64) {
+    let layout = make_layout(ctx, family, size, weight, text);
+    layout.set_width((max_w * pango::SCALE as f64) as i32);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    layout.set_ellipsize(pango::EllipsizeMode::None);
+    let lines = layout.line_count();
+    if max_lines > 0 {
+        layout.set_height(-max_lines);
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+    }
+    let (ink, _) = layout.pixel_extents();
+    (
+        layout.pixel_size().1 as f64,
+        if max_lines > 0 { lines.min(max_lines) } else { lines },
+        max_lines > 0 && lines > max_lines,
+        ink.y() as f64,
+        (ink.y() + ink.height()) as f64,
+    )
+}
+
+/// Present a rendered ARGB surface onto an X drawable with PutImage,
+/// converting to BGRx when the drawable is depth 24. Sent in row strips so
+/// fullscreen surfaces stay under the max request length.
+///
+/// v0.0.28 hot-path: depth + GC are cached per drawable (a drawable's
+/// depth never changes; the old code paid a GetGeometry round-trip
+/// plus create/free GC on EVERY present — every animation frame of
+/// every surface). Depth-32 strips go out zero-copy from the cairo
+/// buffer; depth-24 conversion writes into one reused buffer.
+pub fn present(conn: &markhor_x11::Conn, drawable: u32, surface: &mut ImageSurface, dx: i16, dy: i16) {
+    let (w, h) = (surface.width(), surface.height());
+    present_region(conn, drawable, surface, dx, dy, 0, 0, w, h);
+}
+
+/// Present only a sub-rectangle of the surface (v0.0.28: the WM
+/// titlebar strip instead of the whole frame surface on every
+/// drag motion). (sx, sy, w, h) is the source rect; (dx, dy) where
+/// it lands on the drawable.
+#[allow(clippy::too_many_arguments)]
+pub fn present_region(
+    conn: &markhor_x11::Conn,
+    drawable: u32,
+    surface: &mut ImageSurface,
+    dx: i16,
+    dy: i16,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+) {
+    let _ = surface.flush();
+    let (sw, sh) = (surface.width(), surface.height());
+    let sx = sx.clamp(0, sw.max(1) - 1);
+    let sy = sy.clamp(0, sh.max(1) - 1);
+    let w = w.min(sw - sx).max(0);
+    let h = h.min(sh - sy).max(0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Perf instrumentation: MARKHOR_PERF_STATS=<file> appends one line
+    // per present (unix_ms pid drawable w h) for scripts/perf-suite.py.
+    // Env lookup is cached; zero cost when unset.
+    {
+        use std::sync::OnceLock;
+        static STATS: OnceLock<Option<String>> = OnceLock::new();
+        if let Some(path) = STATS.get_or_init(|| std::env::var("MARKHOR_PERF_STATS").ok()) {
+            use std::io::Write;
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let line = format!("{} {} {:#x} {} {}\n", ms, std::process::id(), drawable, w, h);
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<u32, (u8, u32, u32, bool)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        static BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    }
+    let (depth, gc, root, is_window) = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&v) = c.get(&drawable) {
+            return v;
+        }
+        let geo = markhor_x11::geometry(conn, drawable);
+        let depth = geo.as_ref().map(|g| g.depth).unwrap_or(24);
+        let root = geo.as_ref().map(|g| g.root).unwrap_or(0);
+        // Pixmap drawables (shadow/mask construction) fail
+        // GetWindowAttributes; real windows answer it.
+        let is_window = conn
+            .get_window_attributes(drawable)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some();
+        let gc = conn.generate_id().unwrap_or(0);
+        if gc != 0 {
+            let _ = conn.create_gc(gc, drawable, &CreateGCAux::new().graphics_exposures(0));
+        }
+        c.insert(drawable, (depth, gc, root, is_window));
+        (depth, gc, root, is_window)
+    });
+    if gc == 0 {
+        return;
+    }
+    // v0.0.151 atomic present (comp-off only): PutImage strips
+    // land in an offscreen pixmap first, then ONE CopyArea
+    // moves the whole region onto the visible window. Direct
+    // strip presents let RDP/capture sample a half-updated
+    // window (top strips new, bottom strips old/exposed) —
+    // part of the movement strobe on the owner's path.
+    // Comp-on presents go to redirected backing pixmaps that
+    // nobody sees until the compositor's back-buffered paint,
+    // so they keep the direct path. Presented area (the perf
+    // metric) is unchanged; the copy is server-side.
+    let atomic = is_window && root != 0 && markhor_x11::comp_off(conn, root);
+    let staging: u32 = if atomic {
+        match conn.generate_id() {
+            Ok(pix) if conn.create_pixmap(depth, pix, drawable, w as u16, h as u16).is_ok() => pix,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let dest = if staging != 0 { staging } else { drawable };
+    let (dest_x, dest_y) = if staging != 0 { (0i16, 0i16) } else { (dx, dy) };
+    let stride = surface.stride() as usize;
+    let Ok(data) = surface.data() else { return };
+    let strip_rows: i32 = 96;
+    let mut row = 0;
+    while row < h {
+        let rows = strip_rows.min(h - row);
+        if depth == 32 && sx == 0 && stride == (sw as usize) * 4 && w == sw {
+            // Zero-copy: the cairo buffer IS the wire format.
+            let start = ((sy + row) as usize) * stride;
+            let end = start + (rows as usize) * stride;
+            let _ = conn.put_image(
+                ImageFormat::Z_PIXMAP, dest, gc,
+                w as u16, rows as u16, dest_x, dest_y + row as i16, 0, depth,
+                &data[start..end],
+            );
+        } else {
+            BUF.with(|b| {
+                let mut bytes = b.borrow_mut();
+                bytes.clear();
+                bytes.resize((w * rows * 4) as usize, 0);
+                for r in 0..rows {
+                    let src = ((sy + row + r) as usize) * stride + (sx as usize) * 4;
+                    let line = &data[src..src + (w as usize) * 4];
+                    let dst = &mut bytes[(r as usize) * (w as usize) * 4..];
+                    if depth == 32 {
+                        dst[..line.len()].copy_from_slice(line);
+                    } else {
+                        for (d, px) in dst.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                            d[0] = px[0]; d[1] = px[1]; d[2] = px[2]; d[3] = 0xff;
+                        }
+                    }
+                }
+                let _ = conn.put_image(
+                    ImageFormat::Z_PIXMAP, dest, gc,
+                    w as u16, rows as u16, dest_x, dest_y + row as i16, 0, depth,
+                    &bytes,
+                );
+            });
+        }
+        row += rows;
+    }
+    if staging != 0 {
+        // The single visible update for this region.
+        let _ = conn.copy_area(staging, drawable, gc, 0, 0, dx, dy, w as u16, h as u16);
+        let _ = conn.free_pixmap(staging);
+    }
+    let _ = conn.flush();
+}
+
+/// v0.0.29 region-limited repaint: the rectangles of `cur` whose
+/// pixels differ from `prev`, on a `block`-px grid (the
+/// repaint_block_px token), horizontally contiguous blocks merged
+/// per block row and identical spans merged vertically. Empty when
+/// the surfaces are pixel-identical. This is what lets Markpad
+/// search typing, Mission Deck hover/expose redraws and Files
+/// scrolling present only what actually changed instead of the
+/// whole surface — over RDP every presented pixel is re-encoded.
+pub fn changed_rects(
+    cur: &mut ImageSurface,
+    prev: &mut ImageSurface,
+    block: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    let (w, h) = (cur.width(), cur.height());
+    // v0.0.30: a size change (Moonlight's content-height window
+    // growing/shrinking per keystroke) diffs the overlap and
+    // presents only the strips beyond the old size — X keeps the
+    // top-left content across a resize, so the overlap is still
+    // on screen. Callers whose drawable moved as well as resized
+    // must clear `prev` (present_changed's contract).
+    let (ow, oh) = (w.min(prev.width()), h.min(prev.height()));
+    let block = block.clamp(8, 512);
+    let _ = cur.flush();
+    let _ = prev.flush();
+    let (cs, ps) = (cur.stride() as usize, prev.stride() as usize);
+    let (Ok(cd), Ok(pd)) = (cur.data(), prev.data()) else {
+        return vec![(0, 0, w, h)];
+    };
+    // Per block row: merged (x, w) spans of changed blocks.
+    let mut rows: Vec<(i32, i32, Vec<(i32, i32)>)> = Vec::new();
+    let mut y = 0;
+    while y < oh {
+        let bh = block.min(oh - y);
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        let mut x = 0;
+        while x < ow {
+            let bw = block.min(ow - x);
+            let mut changed = false;
+            for r in 0..bh {
+                let co = ((y + r) as usize) * cs + (x as usize) * 4;
+                let po = ((y + r) as usize) * ps + (x as usize) * 4;
+                let n = (bw as usize) * 4;
+                if cd[co..co + n] != pd[po..po + n] {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                if let Some(last) = spans.last_mut() {
+                    if last.0 + last.1 == x {
+                        last.1 += bw;
+                        x += bw;
+                        continue;
+                    }
+                }
+                spans.push((x, bw));
+            }
+            x += bw;
+        }
+        rows.push((y, bh, spans));
+        y += bh;
+    }
+    drop(cd);
+    drop(pd);
+    // Vertical merge: a span identical to one in the rect row
+    // above extends it instead of starting a new rect.
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for (ry, rh, spans) in rows {
+        for (sx, sw) in spans {
+            if let Some(r) = rects
+                .iter_mut()
+                .rev()
+                .find(|r| r.0 == sx && r.2 == sw && r.1 + r.3 == ry)
+            {
+                r.3 += rh;
+            } else {
+                rects.push((sx, ry, sw, rh));
+            }
+        }
+    }
+    // Strips beyond the old size have no on-screen content yet.
+    if w > prev.width() {
+        rects.push((prev.width(), 0, w - prev.width(), h));
+    }
+    if h > prev.height() {
+        rects.push((0, prev.height(), ow, h - prev.height()));
+    }
+    rects
+}
+
+/// Present `surface` onto `drawable`, sending only the blocks
+/// that changed since the last surface presented through this
+/// `prev` slot (v0.0.29; v0.0.30 diffs the overlap across a
+/// resize, Moonlight's per-keystroke height change). First
+/// present / a caller clearing `prev` (expose after uncover,
+/// reopen, move+resize) sends the full
+/// surface. Consumes the surface and keeps it as the new `prev`
+/// (no copy). Returns presented pixels. Pixel-identical redraws
+/// present nothing — the Mission Deck map-expose duplicate
+/// full-screen repaint is exactly that case.
+pub fn present_changed(
+    conn: &markhor_x11::Conn,
+    drawable: u32,
+    mut surface: ImageSurface,
+    prev: &mut Option<ImageSurface>,
+    block: i32,
+) -> i64 {
+    let (w, h) = (surface.width(), surface.height());
+    let rects = match prev.as_mut() {
+        Some(p) => changed_rects(&mut surface, p, block),
+        None => vec![(0, 0, w, h)],
+    };
+    let area: i64 = rects.iter().map(|r| r.2 as i64 * r.3 as i64).sum();
+    if area * 10 >= w as i64 * h as i64 * 9 && rects.len() > 1 {
+        // Nearly everything changed: one full present is fewer
+        // requests than a rect per block row.
+        present(conn, drawable, &mut surface, 0, 0);
+        *prev = Some(surface);
+        return w as i64 * h as i64;
+    }
+    for (x, y, rw, rh) in rects {
+        present_region(conn, drawable, &mut surface, x as i16, y as i16, x, y, rw, rh);
+    }
+    *prev = Some(surface);
+    area
+}
+
+// ---------------------------------------------------------------------------
+// Frosted glass (shared by Markpad, Moonlight, Control Hub,
+// Notice Center, Mission Deck and the lock screen)
+// ---------------------------------------------------------------------------
+
+/// Heavy frosted blur by downscale/upscale: shrink by `divisor`, then
+/// scale back up with a bilinear filter. No external blur library; at
+/// shell scales the result reads as frosted glass (no legible text
+/// survives). Moved here from markhor-launcher in v0.0.7 so every frosted
+/// surface uses the same implementation.
+pub fn blur_surface(src: &ImageSurface, sw: i32, sh: i32, divisor: i32) -> ImageSurface {
+    let divisor = divisor.max(1);
+    let dw = (sw / divisor).max(1);
+    let dh = (sh / divisor).max(1);
+    let small = ImageSurface::create(Format::ARgb32, dw, dh).expect("small blur surface");
+    {
+        let ctx = Context::new(&small).unwrap();
+        ctx.scale(dw as f64 / sw as f64, dh as f64 / sh as f64);
+        let _ = ctx.set_source_surface(src, 0.0, 0.0);
+        let _ = ctx.paint();
+    }
+    let out = ImageSurface::create(Format::ARgb32, sw, sh).expect("blur surface");
+    {
+        let ctx = Context::new(&out).unwrap();
+        let pat = cairo::SurfacePattern::create(&small);
+        pat.set_filter(cairo::Filter::Bilinear);
+        ctx.scale(sw as f64 / dw as f64, sh as f64 / dh as f64);
+        let _ = ctx.set_source(&pat);
+        let _ = ctx.paint();
+    }
+    out
+}
+
+/// Snapshot the compositor's already-painted overlay with GetImage
+/// (the same read ovdump.rs uses for screenshots). Returns None when
+/// there is no compositor overlay or the read fails — callers fall
+/// back to flat translucent fills, so a missing snapshot never breaks
+/// a component.
+pub fn snapshot_overlay(conn: &markhor_x11::Conn, screen: usize, overlay: Window) -> Option<ImageSurface> {
+    if overlay == 0 {
+        return None;
+    }
+    let (sw, sh) = markhor_x11::screen_size(conn, screen);
+    let img = conn
+        .get_image(ImageFormat::Z_PIXMAP, overlay, 0, 0, sw, sh, u32::MAX)
+        .ok()?
+        .reply()
+        .ok()?;
+    if img.data.len() < (sw as usize) * (sh as usize) * 4 {
+        return None;
+    }
+    let mut surf = ImageSurface::create(Format::ARgb32, sw as i32, sh as i32).ok()?;
+    {
+        // GetImage ZPixmap on the 24-bit overlay returns B,G,R,X per
+        // pixel; cairo ARgb32 in memory is B,G,R,A — copy through and
+        // force alpha opaque.
+        let mut data = surf.data().ok()?;
+        for (i, px) in img.data.chunks_exact(4).enumerate() {
+            let o = i * 4;
+            data[o] = px[0];
+            data[o + 1] = px[1];
+            data[o + 2] = px[2];
+            data[o + 3] = 0xff;
+        }
+    }
+    surf.mark_dirty();
+    Some(surf)
+}
+
+/// The compositor overlay window id published on the root window
+/// (0 when the compositor is off).
+pub fn overlay_window(conn: &markhor_x11::Conn, root: Window, atoms: &markhor_x11::Atoms) -> Window {
+    markhor_x11::get_cardinals(conn, root, atoms.markhor_compositor_overlay)
+        .into_iter()
+        .next()
+        .unwrap_or(0)
+}
+
+/// Blurred snapshot of the composited desktop, ready to paint as a
+/// frosted background. Take it BEFORE the caller's own window maps so
+/// the caller is never in its own backdrop.
+pub fn frosted_background(
+    conn: &markhor_x11::Conn,
+    screen: usize,
+    root: Window,
+    atoms: &markhor_x11::Atoms,
+    divisor: i32,
+) -> Option<ImageSurface> {
+    let ov = overlay_window(conn, root, atoms);
+    let snap = snapshot_overlay(conn, screen, ov)?;
+    let (sw, sh) = markhor_x11::screen_size(conn, screen);
+    Some(blur_surface(&snap, sw as i32, sh as i32, divisor))
+}
+
+/// Capture ONE window's own pixels via GetImage (v0.0.7 fix).
+/// With Composite redirection a window's GetImage reads its backing
+/// pixmap, so the capture shows the window itself even where other
+/// windows overlap it — a crop of the composited desktop snapshot
+/// cannot (overlapped regions show the covering window, which made
+/// every Mission Deck thumbnail show the topmost window).
+pub fn capture_window(
+    conn: &markhor_x11::Conn,
+    win: x11rb::protocol::xproto::Window,
+    w: u32,
+    h: u32,
+) -> Option<cairo::ImageSurface> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let img = conn
+        .get_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            win,
+            0,
+            0,
+            w as u16,
+            h as u16,
+            u32::MAX,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let stride = cairo::Format::ARgb32.stride_for_width(w).ok()?;
+    if (img.data.len() as i32) < stride * h as i32 {
+        return None;
+    }
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
+    {
+        let mut data = surf.data().ok()?;
+        data[..img.data.len()].copy_from_slice(&img.data);
+    }
+    Some(surf)
+}
+
+/// Crop a (x, y, w, h) region out of a full-screen surface into its
+/// own surface (used for Mission Deck's live window thumbnails).
+pub fn crop_surface(src: &ImageSurface, x: i32, y: i32, w: i32, h: i32) -> Option<ImageSurface> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let out = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+    {
+        let ctx = Context::new(&out).unwrap();
+        let _ = ctx.set_source_surface(src, -(x as f64), -(y as f64));
+        let _ = ctx.paint();
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Icons
+// ---------------------------------------------------------------------------
+
+/// Load a PNG file into a cairo surface (premultiplied BGRA).
+pub fn load_png_surface(path: &std::path::Path) -> Option<ImageSurface> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(file);
+    // Normalise to 8-bit colour: without this a 16-bit RGBA
+    // icon (some system icon themes ship them) decodes with
+    // line_size = width*8 and the per-pixel loop below walked
+    // off the destination row — launcher panic in Markpad
+    // (v0.0.32 daily-driver gate).
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width as i32, info.height as i32);
+    let mut surface = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+    let stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().ok()?;
+        for y in 0..info.height as usize {
+            let src_row = &buf[y * info.line_size..(y + 1) * info.line_size];
+            let dst_row = &mut data[y * stride..y * stride + (info.width as usize) * 4];
+            match info.color_type {
+                png::ColorType::Rgba => {
+                    for (i, px) in src_row.chunks_exact(4).enumerate() {
+                        let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
+                        let out = ((a << 24)
+                            | ((r * a / 255) << 16)
+                            | ((g * a / 255) << 8)
+                            | (b * a / 255))
+                            .to_le_bytes();
+                        dst_row[i * 4..i * 4 + 4].copy_from_slice(&out);
+                    }
+                }
+                png::ColorType::Rgb => {
+                    for (i, px) in src_row.chunks_exact(3).enumerate() {
+                        let out = (0xff00_0000u32 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32).to_le_bytes();
+                        dst_row[i * 4..i * 4 + 4].copy_from_slice(&out);
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for (i, v) in src_row.iter().take(info.width as usize).enumerate() {
+                        let g = *v as u32;
+                        let out = (0xff00_0000u32 | (g << 16) | (g << 8) | g).to_le_bytes();
+                        dst_row[i * 4..i * 4 + 4].copy_from_slice(&out);
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for (i, px) in src_row.chunks_exact(2).enumerate() {
+                        let (g, a) = (px[0] as u32, px[1] as u32);
+                        let v = g * a / 255;
+                        let out = ((a << 24) | (v << 16) | (v << 8) | v).to_le_bytes();
+                        dst_row[i * 4..i * 4 + 4].copy_from_slice(&out);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    surface.mark_dirty();
+    Some(surface)
+}
+
+/// The Markhor logo (v0.0.247): original NXTSDEV artwork, a
+/// leaping markhor as transparent negative space in a circle
+/// (assets/logo/, GPL-3.0-or-later with the project; see
+/// THIRD_PARTY.md). `white` picks the white-circle cut for dark
+/// backgrounds, the black circle otherwise. Returns false when
+/// the asset cannot be found so callers keep a drawn fallback.
+pub fn draw_logo(ctx: &Context, x: f64, y: f64, size: f64, white: bool) -> bool {
+    let name = if white { "markhor-circle-white-512.png" } else { "markhor-circle-512.png" };
+    draw_logo_file(ctx, x, y, size, name, None)
+}
+
+/// Mono markhor head for tiny slots (menu bar), painted in the
+/// caller's colour through the PNG's alpha mask so it follows
+/// the theme text token exactly.
+pub fn draw_logo_mono(ctx: &Context, x: f64, y: f64, size: f64, color: Rgba) -> bool {
+    draw_logo_file(ctx, x, y, size, "markhor-mono-512.png", Some(color))
+}
+
+fn draw_logo_file(ctx: &Context, x: f64, y: f64, size: f64, name: &str, tint: Option<Rgba>) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<std::collections::HashMap<String, Option<ImageSurface>>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let surf = c.entry(name.to_string()).or_insert_with(|| {
+            let dir = markhor_core::asset_dir("logo")?;
+            load_png_surface(&dir.join(name))
+        });
+        let Some(surf) = surf.as_ref() else { return false };
+        let w = surf.width() as f64;
+        if w <= 0.0 || size <= 0.0 { return false; }
+        let _ = ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(size / w, size / w);
+        if let Some(col) = tint {
+            set(ctx, col);
+            let _ = ctx.mask_surface(surf, 0.0, 0.0);
+        } else {
+            let _ = ctx.set_source_surface(surf, 0.0, 0.0);
+            let _ = ctx.paint();
+        }
+        let _ = ctx.restore();
+        true
+    })
+}
+
+
+/// v0.0.229: decode an image file in-process — PNG via
+/// the png crate, JPEG/WebP via the image crate
+/// (zune-jpeg / image-webp, pure Rust). Before this the
+/// wallpaper renderer was PNG-only and a phone-photo
+/// JPEG needed ImageMagick `convert` on Apply (and a
+/// Photos-set JPEG never rendered at all). Returns a
+/// premultiplied ARgb32 surface like load_png_surface.
+pub fn load_image_surface(path: &std::path::Path) -> Option<ImageSurface> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    // PNG by extension OR magic (v0.0.232: ~/.face has
+    // no extension; the image crate here has no PNG).
+    let is_png = ext == "png" || std::fs::read(path)
+        .map(|b| b.len() >= 8
+            && &b[0..8] == b"\x89PNG\r\n\x1a\n")
+        .unwrap_or(false);
+    if is_png {
+        if let Some(s) = load_png_surface(path) {
+            return Some(s);
+        }
+    }
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
+    if w < 1 || h < 1 || w > 16384 || h > 16384 {
+        return None;
+    }
+    let mut surface = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+    let stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().ok()?;
+        for (y, row) in rgba.rows().enumerate() {
+            let dst = &mut data[y * stride..y * stride + w as usize * 4];
+            for (i, px) in row.enumerate() {
+                let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
+                let out = ((a << 24)
+                    | ((r * a / 255) << 16)
+                    | ((g * a / 255) << 8)
+                    | (b * a / 255))
+                    .to_le_bytes();
+                dst[i * 4..i * 4 + 4].copy_from_slice(&out);
+            }
+        }
+    }
+    surface.mark_dirty();
+    Some(surface)
+}
+
+/// Image pixel dimensions without a full decode where
+/// the format allows (image crate header read; PNG
+/// falls back to the same path). For preview captions
+/// and the open panel's preview pane.
+pub fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .or_else(|| {
+            // PNG is not enabled in the image crate here
+            // (the png crate owns it); read its IHDR.
+            let bytes = std::fs::read(path).ok()?;
+            if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                Some((w, h))
+            } else {
+                None
+            }
+        })
+}
+
+/// v0.0.229: paint a wallpaper spec into (x, y, w, h),
+/// clipped to that rect — THE shared renderer for the
+/// WM root, lock, saver and Settings preview, laying
+/// out through markhor_theme::wallpaper::layout so every
+/// surface agrees on crop/bars/seams. Fit/Center
+/// surround is the spec's bg, else the theme's
+/// wallpaper_fallback token (dead before this slice);
+/// a missing/undecodable image paints that same
+/// fallback colour, never black/white broken space.
+/// Returns false when the image could not be decoded
+/// (fallback painted), true otherwise.
+pub fn paint_wallpaper(
+    ctx: &Context,
+    spec: &markhor_theme::wallpaper::Spec,
+    theme: &markhor_theme::Theme,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> bool {
+    use markhor_theme::wallpaper::Source;
+    if w < 1.0 || h < 1.0 {
+        return false;
+    }
+    let fallback = spec
+        .bg
+        .as_deref()
+        .unwrap_or(&theme.colors.wallpaper_fallback);
+    let _ = ctx.save();
+    ctx.rectangle(x, y, w, h);
+    ctx.clip();
+    let ok = match &spec.source {
+        Source::Solid { color } => {
+            set(ctx, Rgba::rgb(color));
+            ctx.rectangle(x, y, w, h);
+            let _ = ctx.fill();
+            true
+        }
+        Source::Gradient { from, to, angle } => {
+            let (a, b) = (Rgba::rgb(from), Rgba::rgb(to));
+            let rad = angle.to_radians();
+            let (dx, dy) = (rad.cos(), rad.sin());
+            // Project the rect corners onto the axis so
+            // the gradient spans the whole rect at any
+            // angle.
+            let cx = x + w / 2.0;
+            let cy = y + h / 2.0;
+            let half = ((w * dx).abs() + (h * dy).abs()) / 2.0;
+            let g = cairo::LinearGradient::new(
+                cx - dx * half,
+                cy - dy * half,
+                cx + dx * half,
+                cy + dy * half,
+            );
+            g.add_color_stop_rgba(0.0, a.0, a.1, a.2, 1.0);
+            g.add_color_stop_rgba(1.0, b.0, b.1, b.2, 1.0);
+            ctx.rectangle(x, y, w, h);
+            let _ = ctx.set_source(&g);
+            let _ = ctx.fill();
+            true
+        }
+        Source::Image { file } => {
+            // Surround first (Fit/Center bars; also the
+            // fallback under a transparent image).
+            set(ctx, Rgba::rgb(fallback));
+            ctx.rectangle(x, y, w, h);
+            let _ = ctx.fill();
+            let path = markhor_theme::wallpaper_path(file);
+            match path.as_deref().and_then(load_image_surface) {
+                Some(source) => {
+                    let (iw, ih) = (source.width() as f64, source.height() as f64);
+                    // Fractions from layout() are exact
+                    // at this rect for Fill/Fit/Stretch,
+                    // and for Center/Tile when the rect
+                    // is root-sized (WM/lock/saver).
+                    // Preview callers use
+                    // paint_wallpaper_preview, which
+                    // lays out against the root size.
+                    let l = markhor_theme::wallpaper::layout(spec.mode, iw, ih, w, h);
+                    paint_laid_out(ctx, &source, x, y, w, h, &l);
+                    true
+                }
+                None => false,
+            }
+        }
+    };
+    let _ = ctx.restore();
+    ok
+}
+
+/// Paint `spec` into a preview rect of root aspect,
+/// exact for Center/Tile too: layout is computed
+/// against the ROOT size (where 1:1 means 1:1) and the
+/// resulting fractions applied to the preview rect, so
+/// the preview shows precisely the desktop's crop,
+/// bars and tile phase, scaled.
+pub fn paint_wallpaper_preview(
+    ctx: &Context,
+    spec: &markhor_theme::wallpaper::Spec,
+    theme: &markhor_theme::Theme,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    root_w: f64,
+    root_h: f64,
+) -> bool {
+    use markhor_theme::wallpaper::Source;
+    if w < 1.0 || h < 1.0 {
+        return false;
+    }
+    if !matches!(spec.source, Source::Image { .. })
+        || matches!(spec.mode, markhor_theme::wallpaper::Mode::Fill | markhor_theme::wallpaper::Mode::Fit | markhor_theme::wallpaper::Mode::Stretch)
+    {
+        return paint_wallpaper(ctx, spec, theme, x, y, w, h);
+    }
+    let fallback = spec
+        .bg
+        .as_deref()
+        .unwrap_or(&theme.colors.wallpaper_fallback);
+    let _ = ctx.save();
+    ctx.rectangle(x, y, w, h);
+    ctx.clip();
+    set(ctx, Rgba::rgb(fallback));
+    ctx.rectangle(x, y, w, h);
+    let _ = ctx.fill();
+    let Source::Image { file } = &spec.source else {
+        let _ = ctx.restore();
+        return true;
+    };
+    let ok = match markhor_theme::wallpaper_path(file).as_deref().and_then(load_image_surface) {
+        Some(source) => {
+            let (iw, ih) = (source.width() as f64, source.height() as f64);
+            let l = markhor_theme::wallpaper::layout(spec.mode, iw, ih, root_w.max(1.0), root_h.max(1.0));
+            paint_laid_out(ctx, &source, x, y, w, h, &l);
+            true
+        }
+        None => false,
+    };
+    let _ = ctx.restore();
+    ok
+}
+
+fn paint_laid_out(
+    ctx: &Context,
+    source: &ImageSurface,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    l: &markhor_theme::wallpaper::Layout,
+) {
+    let (iw, ih) = (source.width() as f64, source.height() as f64);
+    if iw < 1.0 || ih < 1.0 {
+        return;
+    }
+    let (dw, dh) = (l.w * w, l.h * h);
+    if dw < 0.5 || dh < 0.5 {
+        return;
+    }
+    let _ = ctx.save();
+    ctx.translate(x + l.x * w, y + l.y * h);
+    ctx.scale(dw / iw, dh / ih);
+    if l.tile {
+        {
+            let pattern = cairo::SurfacePattern::create(source);
+            pattern.set_extend(cairo::Extend::Repeat);
+            pattern.set_filter(cairo::Filter::Good);
+            let _ = ctx.set_source(&pattern);
+            // Fill the whole target in tile space: the
+            // clip already bounds it to the rect, and
+            // the pattern repeats from the top-left.
+            ctx.rectangle(-l.x * w * iw / dw, -l.y * h * ih / dh, w * iw / dw, h * ih / dh);
+            let _ = ctx.fill();
+        }
+    } else {
+        let _ = ctx.set_source_surface(source, 0.0, 0.0);
+        ctx.source().set_filter(cairo::Filter::Good);
+        let _ = ctx.paint();
+    }
+    let _ = ctx.restore();
+}
+
+/// Return freed heap pages to the OS (v0.0.15 memory pass).
+/// Decoding a 1920x1080 wallpaper or a batch of icons leaves
+/// multi-MB arenas resident in long-lived shell components
+/// although the surfaces were dropped; glibc keeps them for
+/// reuse. Idle PSS is a release gate, so components trim after
+/// such transients. No-op cost when nothing is free.
+pub fn trim_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+/// v0.0.20: repeated heap trim for long-lived shell components.
+/// Icon/font decoding arenas keep growing past the one-shot 4 s
+/// trim as caches warm (dock idle PSS crept 8.8 -> 13 MB); trim
+/// at 4 s and 9 s after start, then every 30 s. malloc_trim on
+/// a settled heap is a quick arena walk.
+pub fn spawn_heap_trim() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        trim_heap();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        trim_heap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            trim_heap();
+        }
+    });
+}
+
+thread_local! {
+    /// Comp-off wallpaper backdrop cache (item I5), v0.0.15
+    /// memory pass: the wallpaper pre-rendered at SCREEN cover
+    /// size, keyed by (path, screen w, screen h). It used to
+    /// retain the full source image (1920x1080x4 = 8.3 MB) in
+    /// every component that paints a backdrop (dock, widgets,
+    /// panel, notify, launcher, control, menus) although only
+    /// the screen-sized cover crop is ever sampled. The cache
+    /// holds the cover at HALF screen resolution (1280x800 ->
+    /// 640x400, 1.0 MB): it is only ever shown in card margins
+    /// and rounded corners behind a translucent surface, where
+    /// a 2x upscale of a photographic backdrop is not
+    /// distinguishable, and it is never the desktop wallpaper
+    /// itself (markhor-wm renders that at full resolution).
+    /// Draws happen on the main thread of each component, so a
+    /// thread-local is safe.
+    static WALLPAPER_CACHE: std::cell::RefCell<Option<(std::path::PathBuf, i32, i32, ImageSurface)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Paint the screen-cover wallpaper region that lies behind a
+/// window at root position (win_x, win_y) into `ctx`, clipped to
+/// (0, 0, w, h) in surface coordinates. Used by shell surfaces
+/// (Dock, widgets) when the compositor is OFF: without a
+/// compositor an ARGB window's transparent regions render black
+/// on the raw framebuffer, so the card's margin must be opaque
+/// wallpaper instead. Same cover-crop maths as markhor-wm's
+/// render_wallpaper.
+/// Item P1 (v0.0.14): the comp-off window backdrop. A popup
+/// whose margin is 0 still has ROUNDED CORNERS, and a corner's
+/// transparent pixels render black on the raw framebuffer —
+/// the owner's "black box at the menu corner" was exactly one
+/// of these. Painting the wallpaper region over the whole
+/// window surface before the card makes every transparent
+/// pixel show the desktop instead. No-op while compositing.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_window_backdrop(
+    _ctx: &Context,
+    _conn: &markhor_x11::Conn,
+    _screen: usize,
+    _root: x11rb::protocol::xproto::Window,
+    _theme: &markhor_theme::Theme,
+    _win_x: i32,
+    _win_y: i32,
+    _w: i32,
+    _h: i32,
+) {
+    // v0.0.53: deliberately a no-op. Painting the wallpaper
+    // slice behind a comp-off card (item P1) is the owner's
+    // stale-partial-render defect: over any window the margin/
+    // corners showed wallpaper instead of the window beneath,
+    // reading as a leftover strip of a previous frame where the
+    // shadow should blend. Comp-off surfaces now shape their
+    // window to the card (shape_window_rounded) and fill the
+    // card opaque, so nothing outside the card is ever painted.
+    // Kept as a shared-layer guard so no caller can reintroduce
+    // backdrop painting by accident.
+}
+
+pub fn paint_wallpaper_region(ctx: &Context, path: &std::path::Path, sw: i32, sh: i32, win_x: i32, win_y: i32, w: i32, h: i32) {
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let drawn = WALLPAPER_CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        let stale = slot
+            .as_ref()
+            .map(|(p, cw, ch, _)| p != path || *cw != sw || *ch != sh)
+            .unwrap_or(true);
+        if stale {
+            // Decode the source, cover-crop it onto a screen-size
+            // surface, then DROP the source (v0.0.15: retaining it
+            // cost 8.3 MB per backdrop-painting component).
+            let Some(source) = load_image_surface(path) else {
+                return false;
+            };
+            let (iw, ih) = (source.width() as f64, source.height() as f64);
+            if iw < 1.0 || ih < 1.0 {
+                return false;
+            }
+            let (cw, ch) = ((sw / 2).max(1), (sh / 2).max(1));
+            let mut cover = new_surface(cw, ch);
+            {
+                let cctx = match Context::new(&cover) {
+                    Ok(c) => c,
+                    Err(_) => return false,
+                };
+                // Shared Fill layout (v0.0.229): the
+                // backdrop crop is the desktop crop.
+                let l = markhor_theme::wallpaper::layout(
+                    markhor_theme::wallpaper::Mode::Fill, iw, ih, cw as f64, ch as f64);
+                paint_laid_out(&cctx, &source, 0.0, 0.0, cw as f64, ch as f64, &l);
+            }
+            cover.flush();
+            *slot = Some((path.to_path_buf(), sw, sh, cover));
+            drop(source);
+            trim_heap();
+        }
+        let cover = &slot.as_ref().unwrap().3;
+        let _ = ctx.save();
+        ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = ctx.clip();
+        // Half-resolution cover: upscale 2x into screen coords.
+        ctx.translate(-win_x as f64, -win_y as f64);
+        ctx.scale(2.0, 2.0);
+        let _ = ctx.set_source_surface(cover, 0.0, 0.0);
+        let _ = ctx.paint();
+        let _ = ctx.restore();
+        true
+    });
+    if !drawn {
+        // No wallpaper file: fall back to an opaque dark fill —
+        // still better than the framebuffer's black-with-alpha-0
+        // garbage, and visibly a backdrop, not a glitch.
+        set(ctx, Rgba(0.12, 0.12, 0.14, 1.0));
+        ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = ctx.fill();
+    }
+}
+
+pub struct IconCache {
+    theme: String,
+    /// v0.0.226: freedesktop roots + parsed Inherits chain for
+    /// the selected theme, rebuilt on set_theme.
+    roots: IconRoots,
+    chain: Vec<ChainTheme>,
+    cache: std::collections::HashMap<String, Option<ImageSurface>>,
+    /// Alpha-trim boxes (item N2): icon name -> (left, top, width,
+    /// height) of the opaque content inside the rasterised
+    /// surface, so grid surfaces (Dock, Markpad) can normalise
+    /// every icon to the same optical box.
+    trims: std::collections::HashMap<String, (f64, f64, f64, f64)>,
+    /// Item P6: mac-style remap layer — the curated override map
+    /// (data file when installed, compiled-in fallback otherwise)
+    /// and the owner's preference flag (default ON).
+    mac_remap_on: bool,
+    remap: std::collections::HashMap<String, String>,
+}
+
+/// Item P6: the compiled-in copy of assets/icon-remap.json. The
+/// data file is authoritative when installed; this fallback keeps
+/// dev runs (no /usr/share/markhor) behaving identically. The unit
+/// test `remap_data_matches_builtin` fails if the two drift.
+const BUILTIN_REMAP: &[(&str, &str)] = &[
+    ("htop", "utilities-system-monitor"),
+    ("org.gnome.SystemMonitor", "utilities-system-monitor"),
+    ("gnome-system-monitor", "utilities-system-monitor"),
+    ("ksysguard", "utilities-system-monitor"),
+    ("stacer", "utilities-system-monitor"),
+    ("org.gnome.Software", "softwarecenter"),
+    ("gnome-software", "softwarecenter"),
+    ("org.kde.discover", "softwarecenter"),
+    ("pamac-manager", "softwarecenter"),
+    ("pamac", "softwarecenter"),
+    ("synaptic", "softwarecenter"),
+    ("mintinstall", "softwarecenter"),
+    ("snap-store", "softwarecenter"),
+    ("ubuntu-software", "softwarecenter"),
+    ("org.gnome.Terminal", "utilities-terminal"),
+    ("gnome-terminal", "utilities-terminal"),
+    ("org.xfce.terminal", "utilities-terminal"),
+    ("xfce4-terminal", "utilities-terminal"),
+    ("konsole", "utilities-terminal"),
+    ("org.kde.konsole", "utilities-terminal"),
+    ("terminator", "utilities-terminal"),
+    ("tilix", "utilities-terminal"),
+    ("com.gexperts.Tilix", "utilities-terminal"),
+    ("alacritty", "utilities-terminal"),
+    ("kitty", "utilities-terminal"),
+    ("xterm", "utilities-terminal"),
+    ("org.gnome.Console", "utilities-terminal"),
+    ("kgx", "utilities-terminal"),
+    ("gedit", "text-editor"),
+    ("org.gnome.gedit", "text-editor"),
+    ("org.gnome.TextEditor", "text-editor"),
+    ("gnome-text-editor", "text-editor"),
+    ("mousepad", "text-editor"),
+    ("org.xfce.mousepad", "text-editor"),
+    ("kate", "text-editor"),
+    ("org.kde.kate", "text-editor"),
+    ("pluma", "text-editor"),
+    ("xed", "text-editor"),
+    ("eog", "image-viewer"),
+    ("org.gnome.eog", "image-viewer"),
+    ("org.gnome.Loupe", "image-viewer"),
+    ("loupe", "image-viewer"),
+    ("gwenview", "image-viewer"),
+    ("org.kde.gwenview", "image-viewer"),
+    ("ristretto", "image-viewer"),
+    ("org.xfce.ristretto", "image-viewer"),
+    ("shotwell", "image-viewer"),
+    ("org.gnome.Nautilus", "file-manager"),
+    ("nautilus", "file-manager"),
+    ("org.xfce.thunar", "file-manager"),
+    ("thunar", "file-manager"),
+    ("nemo", "file-manager"),
+    ("caja", "file-manager"),
+    ("org.kde.dolphin", "file-manager"),
+    ("dolphin", "file-manager"),
+    ("pcmanfm", "file-manager"),
+    ("org.gnome.Calculator", "markhor-calculator"),
+    ("gnome-calculator", "markhor-calculator"),
+    ("org.gnome.Calendar", "markhor-calendar"),
+    ("gnome-calendar", "markhor-calendar"),
+    ("org.gnome.clocks", "markhor-clock"),
+    ("gnome-clocks", "markhor-clock"),
+    ("org.gnome.Contacts", "markhor-contacts"),
+    ("gnome-contacts", "markhor-contacts"),
+    ("org.gnome.Maps", "markhor-maps"),
+    ("gnome-maps", "markhor-maps"),
+    ("org.gnome.Weather", "markhor-weather"),
+    ("gnome-weather", "markhor-weather"),
+    ("org.gnome.Podcasts", "markhor-podcasts"),
+    ("org.gnome.FontViewer", "markhor-fonts"),
+    ("gnome-font-viewer", "markhor-fonts"),
+    ("org.gnome.Screenshot", "markhor-screenshot"),
+    ("gnome-screenshot", "markhor-screenshot"),
+    ("libreoffice-startcenter", "libreoffice"),
+    ("gvim", "vim"),
+    ("display-im6.q16", "display-im6.q16"),
+    ("obconf", "preferences-system"),
+    ("org.xfce.terminal-settings", "preferences-system"),
+    ("org.gimp.GIMP", "gimp"),
+    ("org.inkscape.Inkscape", "inkscape"),
+    ("org.blender.Blender", "blender"),
+    ("org.kde.krita", "krita"),
+    ("org.kde.digikam", "digikam"),
+    ("org.darktable.Darktable", "darktable"),
+    ("com.visualstudio.code", "visual-studio-code"),
+    ("org.mozilla.firefox", "firefox"),
+    ("org.mozilla.thunderbird", "thunderbird"),
+    ("org.chromium.Chromium", "chromium"),
+    ("com.google.Chrome", "google-chrome"),
+    ("org.brave.Browser", "brave"),
+    ("com.brave.Browser", "brave"),
+    ("org.telegram.desktop", "telegram"),
+    ("com.discordapp.Discord", "discord"),
+    ("org.videolan.VLC", "vlc"),
+    ("io.mpv.Mpv", "mpv"),
+    ("org.gnome.Totem", "org.gnome.Totem"),
+    ("org.gnome.Rhythmbox3", "rhythmbox"),
+    ("org.audacityteam.Audacity", "audacity"),
+    ("org.kde.kdenlive", "kdenlive"),
+    ("org.shotcut.Shotcut", "shotcut"),
+    ("org.obsproject.Studio", "obs"),
+    ("org.gnome.FileRoller", "file-roller"),
+    ("org.kde.ark", "file-roller"),
+    ("org.gnome.DiskUtility", "gnome-disks"),
+    ("org.gnome.baobab", "baobab"),
+    ("ca.desrt.dconf-editor", "dconf-editor"),
+    ("org.gnome.tweaks", "preferences-system"),
+    ("org.gnome.Extensions", "extensions"),
+    ("com.github.tchx84.Flatseal", "flatseal"),
+    ("org.transmissionbt.Transmission", "transmission"),
+    ("org.qbittorrent.qBittorrent", "qbittorrent"),
+    ("org.filezillaproject.Filezilla", "filezilla"),
+    ("org.remmina.Remmina", "remmina"),
+    ("org.gnome.Boxes", "gnome-boxes"),
+    ("org.wireshark.Wireshark", "wireshark"),
+    ("com.bitwarden.desktop", "bitwarden"),
+    ("com.slack.Slack", "slack"),
+    ("us.zoom.Zoom", "Zoom"),
+    ("com.skype.Client", "skype"),
+    ("org.kde.okular", "okular"),
+    ("org.gnome.Evince", "image-viewer"),
+    ("com.calibre_ebook.calibre", "calibre"),
+    ("org.gnome.SimpleScan", "scanner"),
+    ("org.gnome.Cheese", "cheese"),
+    ("org.gnome.Snapshot", "camera-photo"),
+    ("org.pitivi.Pitivi", "pitivi"),
+    ("org.openshot.OpenShot", "openshot"),
+    ("fr.handbrake.ghb", "multimedia-player"),
+    ("org.kde.k3b", "brasero"),
+    ("org.gnome.DejaDup", "deja-dup"),
+    ("org.gnome.Epiphany", "web-browser"),
+    ("org.kde.konqueror", "konqueror"),
+    ("org.kde.kdevelop", "applications-development"),
+    ("org.qt-project.qtcreator", "qtcreator"),
+    ("org.geany.Geany", "geany"),
+    ("org.eclipse.Java", "eclipse"),
+    ("com.jetbrains.IntelliJ-IDEA-Community", "idea"),
+    ("dev.zed.Zed", "zed"),
+    ("com.sublimehq.SublimeText", "sublime-text"),
+    ("org.freecad.FreeCAD", "freecad"),
+    ("org.librecad.LibreCAD", "librecad"),
+    ("org.scribus.Scribus", "scribus"),
+    ("org.godotengine.Godot", "godot"),
+    ("com.google.AndroidStudio", "android-studio"),
+    ("org.kde.plasma-systemmonitor", "utilities-system-monitor"),
+    ("io.missioncenter.MissionCenter", "io.missioncenter.MissionCenter"),
+    ("net.nokyan.Resources", "net.nokyan.Resources"),
+    ("org.gnome.seahorse.Application", "preferences-system"),
+    ("org.keepassxc.KeePassXC", "preferences-system"),
+    ("org.signal.Signal", "signal-desktop"),
+    ("io.elementary.files", "file-manager"),
+    ("pcmanfm-qt", "file-manager"),
+    ("org.xfce.xfce4-taskmanager", "utilities-system-monitor"),
+    ("xfce4-taskmanager", "utilities-system-monitor"),
+    ("btop", "btop"),
+    ("featherpad", "featherpad"),
+    ("org.featherpad.FeatherPad", "featherpad"),
+    ("com.github.maoschanz.drawing", "com.github.maoschanz.drawing"),
+    ("com.github.xournalpp.xournalpp", "com.github.xournalpp.xournalpp"),
+    ("com.github.johnfactotum.Foliate", "foliate"),
+    ("org.yorba.shotwell", "shotwell"),
+    ("org.shotwell.Shotwell", "shotwell"),
+    ("org.nomacs.ImageLounge", "nomacs"),
+    ("com.github.rafostar.Clapper", "multimedia-player"),
+    ("io.github.celluloid_player.Celluloid", "multimedia-player"),
+    ("org.strawberrymusicplayer.strawberry", "strawberry"),
+    ("com.github.neithern.g4music", "g4music"),
+    // Icon-coverage round (2026-12-11): name variants of the
+    // owner's dock set + flatpak ids that fell to category glyphs;
+    // claude-desktop is drawn in assets/icons/markhor-extra.
+    ("/usr/share/pixmaps/python3.12.xpm", "python"),
+    ("/usr/share/snapd/snapcraft-logo-bird.svg", "softwarecenter"),
+    ("chromium-browser", "chromium"),
+    ("claude", "claude-desktop"),
+    ("claude-desktop", "claude-desktop"),
+    ("code", "visual-studio-code"),
+    ("code-oss", "visual-studio-code"),
+    ("codium", "vscodium"),
+    ("com.anthropic.Claude", "claude-desktop"),
+    ("com.axosoft.GitKraken", "gitkraken"),
+    ("com.docker.Docker", "docker"),
+    ("com.getpostman.Postman", "postman"),
+    ("com.github.eneshecan.WhatsAppForLinux", "whatsapp"),
+    ("com.spotify.Client", "spotify-client"),
+    ("com.valvesoftware.Steam", "steam"),
+    ("com.vscodium.codium", "vscodium"),
+    ("dev.warp.Warp", "utilities-terminal"),
+    ("docker-desktop", "docker"),
+    ("element", "element-desktop"),
+    ("firefox-developer-edition", "firefox-developer-icon"),
+    ("firefox-esr", "firefox"),
+    ("foot", "utilities-terminal"),
+    ("gnome-control-center", "preferences-system"),
+    ("google-chrome-beta", "google-chrome"),
+    ("google-chrome-stable", "google-chrome"),
+    ("guvcview", "camera-photo"),
+    ("im.riot.Riot", "element-desktop"),
+    ("io.element.Element", "element-desktop"),
+    ("io.github.mimbrero.WhatsAppDesktop", "whatsapp"),
+    ("md.obsidian.Obsidian", "obsidian"),
+    ("mozilla-firefox", "firefox"),
+    ("mozilla-thunderbird", "thunderbird"),
+    ("net.thunderbird.Thunderbird", "thunderbird"),
+    ("obs-studio", "obs"),
+    ("org.gnome.Settings", "preferences-system"),
+    ("org.kde.systemsettings", "preferences-system"),
+    ("org.libreoffice.LibreOffice", "libreoffice"),
+    ("org.libreoffice.LibreOffice.base", "libreoffice-base"),
+    ("org.libreoffice.LibreOffice.calc", "libreoffice-calc"),
+    ("org.libreoffice.LibreOffice.draw", "libreoffice-draw"),
+    ("org.libreoffice.LibreOffice.impress", "libreoffice-impress"),
+    ("org.libreoffice.LibreOffice.math", "libreoffice-math"),
+    ("org.libreoffice.LibreOffice.writer", "libreoffice-writer"),
+    ("org.wezfurlong.wezterm", "utilities-terminal"),
+    ("python3", "python"),
+    ("signal", "signal-desktop"),
+    ("spotify", "spotify-client"),
+    ("systemsettings", "preferences-system"),
+    ("telegram-desktop", "telegram"),
+    ("webcamoid", "camera-photo"),
+    ("wezterm", "utilities-terminal"),
+    ("xfce4-settings-manager", "preferences-system"),
+    ("zoom", "Zoom"),
+];
+
+/// Item P6: load the remap data file from the first location
+/// that has it (clean-root gate root, system install, dev tree),
+/// else the compiled-in copy.
+fn load_remap() -> std::collections::HashMap<String, String> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(root) = IconCache::icon_root() {
+        candidates.push(root.join("usr/share/markhor/icon-remap.json"));
+    }
+    candidates.push(std::path::PathBuf::from("/usr/share/markhor/icon-remap.json"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            candidates.push(dir.join("assets/icon-remap.json"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets/icon-remap.json"));
+    }
+    for path in &candidates {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(obj) = v.as_object() {
+                    let map: std::collections::HashMap<String, String> = obj
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with('_'))
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect();
+                    if !map.is_empty() {
+                        return map;
+                    }
+                }
+            }
+        }
+    }
+    BUILTIN_REMAP.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// Raster size for on-demand SVG rasterisation (v0.0.15 memory
+/// pass: 192 -> 128). The largest resident draws are Markpad
+/// cells (72 px) and the magnified Dock (72 px at the default
+/// 48 px icon token x 1.5 magnification), so 128 keeps ~1.8x
+/// headroom over every default draw while each cached surface
+/// drops from 147 KB to 65 KB. Only a user who raises the Dock
+/// icon token towards its 96 px maximum AND magnifies past
+/// 128 px sees a slight upscale — the same trade every icon
+/// theme makes with its largest shipped size.
+const ICON_RASTER_PX: u32 = 128;
+
+/// Directory holding rasterised SVG icons for one theme:
+/// ~/.cache/markhor/icons/<theme>/ (XDG_CACHE_HOME honoured).
+fn icon_raster_cache_dir(theme: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let mut h = std::path::PathBuf::from(
+                std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
+            );
+            h.push(".cache");
+            h
+        });
+    base.join("markhor").join("icons").join(theme)
+}
+
+/// Rasterise an SVG file to a PNG in the disk cache with
+/// rsvg-convert (the same tool tools/build-assets.sh uses at
+/// package time) and return the PNG path. A cached raster is reused
+/// while it is at least as new as the SVG. Returns None when
+/// rsvg-convert is unavailable or fails — callers fall back to PNG
+/// icons, so a missing converter never breaks the shell.
+fn rasterize_svg(svg: &std::path::Path, theme: &str, name: &str) -> Option<std::path::PathBuf> {
+    let dir = icon_raster_cache_dir(theme);
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let out = dir.join(format!("{}@{}.png", safe, ICON_RASTER_PX));
+    let fresh = match (std::fs::metadata(&out), std::fs::metadata(svg)) {
+        (Ok(o), Ok(s)) => match (o.modified(), s.modified()) {
+            (Ok(om), Ok(sm)) => om >= sm,
+            _ => false,
+        },
+        _ => false,
+    };
+    if fresh {
+        return Some(out);
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let tmp = dir.join(format!(".tmp-{}-{}.png", safe, std::process::id()));
+    let status = std::process::Command::new("rsvg-convert")
+        .args(["-w", &ICON_RASTER_PX.to_string(), "-h", &ICON_RASTER_PX.to_string()])
+        .arg(svg)
+        .args(["-o"])
+        .arg(&tmp)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            if std::fs::rename(&tmp, &out).is_ok() {
+                Some(out)
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                None
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp);
+            None
+        }
+    }
+}
+
+/// v0.0.226 (owner round 2 slice 3, audit B): where a resolved
+/// icon actually came from. The Settings pack list and the
+/// per-pack audit gate classify with this so a pack is only
+/// credited for icons it (or its Inherits chain) really ships —
+/// never for the custom markhor-* hicolor art or a symbolic glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconOrigin {
+    /// Selected pack, its Inherits chain, or the vendored
+    /// WhiteSur/MacTahoe sibling cross-fill.
+    Pack,
+    /// markhor-extra internal supplement (always searched).
+    Supplement,
+    /// hicolor fallback (first-party markhor-* custom art lives here).
+    Custom,
+    /// /usr/share/pixmaps.
+    Pixmaps,
+    /// Symbolic (monochrome) glyph — last resort before the
+    /// letter tile, never ahead of a colour icon or custom art.
+    Symbolic,
+}
+
+/// One row of the honest icon-pack list (Settings modal).
+#[derive(Debug, Clone)]
+pub struct IconThemeInfo {
+    pub name: String,
+    pub detail: String,
+    /// Preview samples resolving from the pack itself (+Inherits).
+    pub preview_from_pack: usize,
+    pub preview_total: usize,
+}
+
+/// Preview samples shown in the Settings icon-theme modal; the
+/// scan-time gate resolves exactly these through the real
+/// resolver, so a listed pack is one that actually renders.
+pub const ICON_PREVIEW_SAMPLES: &[(&str, &str)] = &[
+    ("markhor-files", "Minder"),
+    ("markhor-settings", "Settings"),
+    ("terminal", "Terminal"),
+    ("firefox", "Browser"),
+    ("trash", "Trash"),
+];
+
+/// One declared icon directory from index.theme (or discovered
+/// by scanning a theme without one).
+#[derive(Debug, Clone)]
+struct ThemeDirSpec {
+    rel: String,
+    size: i32,
+    scale: i32,
+    max_size: i32,
+    context: String,
+    scalable: bool,
+    symbolic: bool,
+}
+
+impl ThemeDirSpec {
+    /// Preference order inside one theme: colour before symbolic,
+    /// scalable before fixed, larger effective size first (the
+    /// raster is 128px; downscaling beats upscaling), then
+    /// context (apps before places before devices ...).
+    fn rank(&self) -> (u8, u8, i64, u8) {
+        let ctx = match self.context.to_ascii_lowercase().as_str() {
+            "applications" | "apps" => 0,
+            "places" => 1,
+            "devices" => 2,
+            "categories" => 3,
+            "mimetypes" | "mimes" => 4,
+            "status" => 5,
+            "actions" => 6,
+            "emblems" => 7,
+            _ => 8,
+        };
+        let effective = if self.scalable {
+            self.max_size.max(512)
+        } else if self.size > 0 {
+            self.size * self.scale.max(1)
+        } else {
+            48
+        };
+        (
+            self.symbolic as u8,
+            if self.scalable { 0 } else { 1 },
+            -(effective as i64),
+            ctx,
+        )
+    }
+}
+
+/// A theme in the resolution chain: one on-disk root plus its
+/// declared directories, best first.
+#[derive(Debug, Clone)]
+struct ChainTheme {
+    root: std::path::PathBuf,
+    dirs: Vec<ThemeDirSpec>,
+    hicolor: bool,
+}
+
+/// Where icon themes live. `bases` are freedesktop base dirs in
+/// precedence order (user, system, dev tree); `flat_bases` hold
+/// the vendored flat packs (/usr/share/markhor/icons). MARKHOR_ICON_ROOT
+/// (clean-root gate) confines both under the unpacked .deb root.
+#[derive(Debug, Clone)]
+struct IconRoots {
+    bases: Vec<std::path::PathBuf>,
+    flat_bases: Vec<std::path::PathBuf>,
+    pixmaps: std::path::PathBuf,
+}
+
+impl IconRoots {
+    fn discover() -> IconRoots {
+        if let Some(root) = IconCache::icon_root() {
+            return IconRoots {
+                bases: vec![root.join("usr/share/icons")],
+                flat_bases: vec![root.join("usr/share/markhor/icons")],
+                pixmaps: root.join("usr/share/pixmaps"),
+            };
+        }
+        let mut bases = Vec::new();
+        let mut flat_bases = vec![std::path::PathBuf::from("/usr/share/markhor/icons")];
+        if let Ok(home) = std::env::var("HOME") {
+            bases.push(std::path::PathBuf::from(format!("{home}/.local/share/icons")));
+            bases.push(std::path::PathBuf::from(format!("{home}/.icons")));
+            flat_bases.push(std::path::PathBuf::from(format!("{home}/.local/share/icons")));
+        }
+        bases.push(std::path::PathBuf::from("/usr/share/icons"));
+        // Dev tree: assets/icons is itself a base dir (WhiteSur/,
+        // MacTahoe/, markhor-extra/ flat packs + hicolor/).
+        for dev in IconCache::dev_icon_roots("") {
+            if !bases.contains(&dev) {
+                bases.push(dev.clone());
+            }
+            if !flat_bases.contains(&dev) {
+                flat_bases.push(dev);
+            }
+        }
+        IconRoots {
+            bases,
+            flat_bases,
+            pixmaps: std::path::PathBuf::from("/usr/share/pixmaps"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedIndex {
+    inherits: Vec<String>,
+    hidden: bool,
+    directories: Vec<String>,
+    /// rel dir -> (Size, Scale, MaxSize, Context, Type)
+    sections: std::collections::HashMap<String, (i32, i32, i32, String, String)>,
+}
+
+/// Parse one index.theme. Cached per path+mtime: IconCache is
+/// constructed per surface and per modal highlight, and a big
+/// pack's index is tens of KB.
+fn parse_index_theme(path: &std::path::Path) -> Option<ParsedIndex> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<std::collections::HashMap<
+        std::path::PathBuf,
+        (std::time::SystemTime, ParsedIndex),
+    >>> = Mutex::new(None);
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    if let Ok(mut guard) = CACHE.lock() {
+        let map = guard.get_or_insert_with(Default::default);
+        if let Some((t, parsed)) = map.get(path) {
+            if *t == mtime {
+                return Some(parsed.clone());
+            }
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut parsed = ParsedIndex::default();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim(), value.trim());
+        if section == "Icon Theme" {
+            match key {
+                "Inherits" => {
+                    parsed.inherits = value
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "Hidden" => parsed.hidden = value.eq_ignore_ascii_case("true"),
+                "Directories" | "ScaledDirectories" => {
+                    for d in value.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        if !parsed.directories.iter().any(|x| x == d) {
+                            parsed.directories.push(d.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !section.is_empty() {
+            let e = parsed.sections.entry(section.clone()).or_default();
+            match key {
+                "Size" => e.0 = value.parse().unwrap_or(0),
+                "Scale" => e.1 = value.parse().unwrap_or(1),
+                "MaxSize" => e.2 = value.parse().unwrap_or(0),
+                "Context" => e.3 = value.to_string(),
+                "Type" => e.4 = value.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if let Ok(mut guard) = CACHE.lock() {
+        guard
+            .get_or_insert_with(Default::default)
+            .insert(path.to_path_buf(), (mtime, parsed.clone()));
+    }
+    Some(parsed)
+}
+
+fn dir_spec(rel: &str, meta: Option<&(i32, i32, i32, String, String)>) -> ThemeDirSpec {
+    let (mut size, mut scale, mut max_size, mut context, mut ty) =
+        (0, 1, 0, String::new(), String::new());
+    if let Some(m) = meta {
+        size = m.0;
+        scale = if m.1 > 0 { m.1 } else { 1 };
+        max_size = m.2;
+        context = m.3.clone();
+        ty = m.4.clone();
+    }
+    // Infer what index.theme did not declare from the path:
+    // both size/context (48x48/apps, scalable/places) and
+    // context/size (apps/48, places/64) layouts, @2 scales.
+    let mut scalable = ty.eq_ignore_ascii_case("scalable");
+    let mut symbolic = false;
+    for comp in rel.split('/') {
+        let lower = comp.to_ascii_lowercase();
+        if lower == "scalable" {
+            scalable = true;
+        } else if lower.starts_with("symbolic") {
+            symbolic = true;
+        } else if let Some((a, b)) = lower.split_once('x') {
+            if size == 0 {
+                if let Ok(n) = a.parse::<i32>() {
+                    size = n;
+                    if let Some((_, s)) = b.split_once('@') {
+                        scale = s.parse().unwrap_or(scale);
+                    }
+                }
+            }
+        } else if let Some((a, s)) = lower.split_once('@') {
+            if size == 0 {
+                if let Ok(n) = a.parse::<i32>() {
+                    size = n;
+                    scale = s.parse().unwrap_or(scale);
+                }
+            }
+        } else if size == 0 {
+            if let Ok(n) = lower.parse::<i32>() {
+                size = n;
+            }
+        }
+        if context.is_empty()
+            && matches!(
+                lower.as_str(),
+                "apps" | "places" | "devices" | "categories" | "mimetypes"
+                    | "mimes" | "status" | "actions" | "emblems" | "emotes"
+                    | "legacy" | "ui" | "animations" | "stock"
+            )
+        {
+            context = lower;
+        }
+    }
+    if scalable && max_size == 0 {
+        max_size = 512;
+    }
+    ThemeDirSpec {
+        rel: rel.to_string(),
+        size,
+        scale,
+        max_size,
+        context,
+        scalable,
+        symbolic,
+    }
+}
+
+fn has_icon_file(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".svg") || n.ends_with(".png") || n.ends_with(".xpm")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Declared directories for one theme root. With an index.theme,
+/// Directories= is authoritative (an index with no Directories —
+/// the empty `default` alias, the WhiteSur cursor theme — ships
+/// no icons and contributes none). Without one, scan: flat files
+/// at the root (vendored packs), else subdirs to depth 2
+/// (legacy layouts like locolor).
+fn theme_dir_specs(root: &std::path::Path) -> Vec<ThemeDirSpec> {
+    let index = root.join("index.theme");
+    if index.exists() {
+        if let Some(parsed) = parse_index_theme(&index) {
+            let mut specs: Vec<ThemeDirSpec> = parsed
+                .directories
+                .iter()
+                .map(|d| dir_spec(d, parsed.sections.get(d)))
+                .collect();
+            specs.sort_by_key(|s| s.rank());
+            return specs;
+        }
+    }
+    if has_icon_file(root) {
+        return vec![dir_spec(".", None)];
+    }
+    fn walk(
+        root: &std::path::Path,
+        rel: &str,
+        depth: usize,
+        out: &mut Vec<ThemeDirSpec>,
+    ) {
+        if depth > 2 || out.len() > 512 {
+            return;
+        }
+        let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if !e.path().is_dir() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == "cursors" {
+                    continue;
+                }
+                let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+                if has_icon_file(&e.path()) {
+                    out.push(dir_spec(&child, None));
+                }
+                walk(root, &child, depth + 1, out);
+            }
+        }
+    }
+    let mut specs = Vec::new();
+    walk(root, "", 1, &mut specs);
+    specs.sort_by_key(|s| s.rank());
+    specs
+}
+
+/// Build the freedesktop resolution chain for a theme: the theme
+/// in every base dir (user first), then Inherits= recursively
+/// (cycle-safe), hicolor always last.
+fn build_icon_chain(theme: &str, roots: &IconRoots) -> Vec<ChainTheme> {
+    fn visit(
+        name: &str,
+        roots: &IconRoots,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<ChainTheme>,
+        force: bool,
+    ) {
+        // hicolor is deferred so it lands last even when a pack
+        // lists it mid-Inherits.
+        if name == "hicolor" && !force {
+            return;
+        }
+        if !visited.insert(name.to_string()) {
+            return;
+        }
+        let mut inherits: Vec<String> = Vec::new();
+        for base in &roots.bases {
+            let root = base.join(name);
+            if !root.is_dir() {
+                continue;
+            }
+            if inherits.is_empty() {
+                if let Some(parsed) = parse_index_theme(&root.join("index.theme")) {
+                    inherits = parsed.inherits;
+                }
+            }
+            let dirs = theme_dir_specs(&root);
+            if !dirs.is_empty() {
+                out.push(ChainTheme {
+                    root,
+                    dirs,
+                    hicolor: name == "hicolor",
+                });
+            }
+        }
+        for parent in &inherits {
+            visit(parent, roots, visited, out, false);
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    visit(theme, roots, &mut visited, &mut out, theme == "hicolor");
+    visit("hicolor", roots, &mut visited, &mut out, true);
+    out
+}
+
+/// The honest pack list for Settings (audit B item 3): every
+/// installed theme that actually renders the preview samples
+/// from itself + Inherits, minus supplements and aliases that
+/// are not packs — `markhor-extra` (internal, always searched),
+/// `default` (empty alias), `LoginIcons` (19-icon login
+/// supplement), `hicolor` (fallback), Hidden=true themes, and
+/// cursor-only dirs. Adwaita stays, labelled for what it is:
+/// it ships places/status glyphs, not colour app icons.
+pub fn list_icon_themes() -> Vec<IconThemeInfo> {
+    let roots = IconRoots::discover();
+    let mut names: Vec<String> = Vec::new();
+    for base in roots.flat_bases.iter().chain(roots.bases.iter()) {
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<IconThemeInfo> = Vec::new();
+    for name in names {
+        if matches!(name.as_str(), "hicolor" | "markhor-extra" | "default" | "LoginIcons") {
+            continue;
+        }
+        let hidden = roots.bases.iter().any(|base| {
+            parse_index_theme(&base.join(&name).join("index.theme"))
+                .map(|p| p.hidden)
+                .unwrap_or(false)
+        });
+        if hidden {
+            continue;
+        }
+        let cache = IconCache::with_roots(&name, roots.clone());
+        let from_pack = ICON_PREVIEW_SAMPLES
+            .iter()
+            .filter(|(sample, _)| {
+                cache
+                    .app_icon_origin(sample)
+                    .map(|(_, origin)| origin == IconOrigin::Pack)
+                    .unwrap_or(false)
+            })
+            .count();
+        // Preview-resolution gate at scan time: a listed pack
+        // must render at least one preview icon from itself;
+        // anything else is a supplement wearing a pack's name.
+        if from_pack == 0 {
+            continue;
+        }
+        let total = ICON_PREVIEW_SAMPLES.len();
+        let detail = match name.as_str() {
+            "WhiteSur" | "MacTahoe" => "Bundled mac-style pack".to_string(),
+            "Adwaita" => {
+                "Places/status only — apps keep their own icons".to_string()
+            }
+            "ubuntu-mono-dark" | "ubuntu-mono-light" => {
+                "Mono panel/status glyphs — app icons from Humanity".to_string()
+            }
+            _ if from_pack < total => format!(
+                "Partial pack — {from_pack} of {total} preview icons from this pack"
+            ),
+            _ => "Full icon pack".to_string(),
+        };
+        out.push(IconThemeInfo {
+            name,
+            detail,
+            preview_from_pack: from_pack,
+            preview_total: total,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Minimal XPM (XPM3) decoder: freedesktop themes and pixmaps
+/// still ship .xpm icons, and the resolver probes them after
+/// svg/png. Supports `c #rgb/#rrggbb/#rrrrggggbbbb`, `c None`
+/// and a few named colours; anything else is a miss, not a crash.
+pub fn load_xpm_surface(path: &std::path::Path) -> Option<ImageSurface> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let strings: Vec<&str> = text
+        .split('"')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, s)| s)
+        .collect();
+    let header: Vec<i64> = strings
+        .first()?
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    if header.len() < 4 {
+        return None;
+    }
+    let (w, h, ncolors, cpp) = (header[0], header[1], header[2], header[3]);
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 || ncolors <= 0 || cpp <= 0 || cpp > 4 {
+        return None;
+    }
+    if strings.len() < 1 + ncolors as usize + h as usize {
+        return None;
+    }
+    let mut palette: std::collections::HashMap<String, Option<(u32, u32, u32)>> =
+        std::collections::HashMap::new();
+    for line in &strings[1..1 + ncolors as usize] {
+        if line.len() < cpp as usize {
+            return None;
+        }
+        let key = line[..cpp as usize].to_string();
+        let rest = line[cpp as usize..].trim();
+        // Colour spec is the token after the `c` key.
+        let mut tokens = rest.split_whitespace();
+        let mut colour = None;
+        let mut found = false;
+        while let Some(tok) = tokens.next() {
+            if tok == "c" {
+                colour = tokens.next().map(|s| s.to_string());
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        let value = match colour.as_deref() {
+            None | Some("None") | Some("none") | Some("transparent") => None,
+            Some(hex) if hex.starts_with('#') => {
+                let hex = &hex[1..];
+                let parse = |s: &str| u32::from_str_radix(s, 16).ok();
+                match hex.len() {
+                    3 => {
+                        let r = parse(&hex[0..1])? * 17;
+                        let g = parse(&hex[1..2])? * 17;
+                        let b = parse(&hex[2..3])? * 17;
+                        Some((r, g, b))
+                    }
+                    6 => Some((
+                        parse(&hex[0..2])?,
+                        parse(&hex[2..4])?,
+                        parse(&hex[4..6])?,
+                    )),
+                    12 => Some((
+                        parse(&hex[0..4])? >> 8,
+                        parse(&hex[4..8])? >> 8,
+                        parse(&hex[8..12])? >> 8,
+                    )),
+                    _ => None,
+                }
+            }
+            Some(name) => match name.to_ascii_lowercase().as_str() {
+                "black" => Some((0, 0, 0)),
+                "white" => Some((255, 255, 255)),
+                "red" => Some((255, 0, 0)),
+                "green" => Some((0, 128, 0)),
+                "blue" => Some((0, 0, 255)),
+                "yellow" => Some((255, 255, 0)),
+                "gray" | "grey" => Some((128, 128, 128)),
+                _ => None,
+            },
+        };
+        palette.insert(key, value);
+    }
+    let mut surface = ImageSurface::create(Format::ARgb32, w as i32, h as i32).ok()?;
+    let stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().ok()?;
+        for y in 0..h as usize {
+            let row = strings[1 + ncolors as usize + y];
+            if row.len() < (w * cpp) as usize {
+                return None;
+            }
+            for x in 0..w as usize {
+                let key = &row[x * cpp as usize..(x + 1) * cpp as usize];
+                let px = match palette.get(key) {
+                    Some(Some((r, g, b))) => {
+                        0xff00_0000u32 | (r << 16) | (g << 8) | b
+                    }
+                    _ => 0,
+                };
+                let dst = y * stride + x * 4;
+                data[dst..dst + 4].copy_from_slice(&px.to_le_bytes());
+            }
+        }
+    }
+    surface.mark_dirty();
+    Some(surface)
+}
+
+impl IconCache {
+    pub fn new(theme: &str) -> IconCache {
+        Self::with_roots(theme, IconRoots::discover())
+    }
+
+    fn with_roots(theme: &str, roots: IconRoots) -> IconCache {
+        let chain = build_icon_chain(theme, &roots);
+        IconCache {
+            theme: theme.to_string(),
+            roots,
+            chain,
+            cache: std::collections::HashMap::new(),
+            trims: std::collections::HashMap::new(),
+            mac_remap_on: true,
+            remap: load_remap(),
+        }
+    }
+
+    /// Item P6: set the mac-style remap preference (Settings →
+    /// Appearance, metrics token mac_style_icons). Changing it
+    /// drops cached app surfaces: lookup_app caches by target
+    /// name, but draw paths keyed on the app name must re-resolve.
+    pub fn set_mac_remap(&mut self, on: bool) {
+        if self.mac_remap_on != on {
+            self.mac_remap_on = on;
+            self.cache.clear();
+            self.trims.clear();
+        }
+    }
+
+    /// Item P6: the mac-style override for an app icon name, when
+    /// the preference is on. Consulted BEFORE the app's own icon.
+    pub fn mac_remap(&self, name: &str) -> Option<&str> {
+        if !self.mac_remap_on {
+            return None;
+        }
+        self.remap.get(name).map(|s| s.as_str())
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        if self.theme != theme {
+            self.theme = theme.to_string();
+            self.chain = build_icon_chain(theme, &self.roots);
+            self.cache.clear();
+            self.trims.clear();
+        }
+    }
+
+    /// Opaque-content trim box of a cached icon, in surface
+    /// pixels: (left, top, width, height). Computed once per
+    /// icon. Fully transparent icons fall back to the full box.
+    fn trim_of(&mut self, name: &str) -> Option<(f64, f64, f64, f64)> {
+        if let Some(t) = self.trims.get(name) {
+            return Some(*t);
+        }
+        let mut surf = self.cache.get(name).and_then(|o| o.as_ref())?.clone();
+        let (w, h) = (surf.width(), surf.height());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let stride = surf.stride() as usize;
+        let data = surf.data().ok()?;
+        let alpha = |x: usize, y: usize| -> u8 {
+            // ARGB32 in memory is BGRA on little-endian: alpha at +3.
+            data[y * stride + x * 4 + 3]
+        };
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1i32, -1i32);
+        for y in 0..h {
+            for x in 0..w {
+                if alpha(x as usize, y as usize) > 8 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        let t = if x1 < 0 {
+            (0.0, 0.0, w as f64, h as f64)
+        } else {
+            (x0 as f64, y0 as f64, (x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64)
+        };
+        self.trims.insert(name.to_string(), t);
+        Some(t)
+    }
+
+    /// `.desktop` Icon= names with no file in the vendored mac-style
+    /// themes, mapped to the closest glyph those themes DO ship
+    /// (v0.0.8: the full WhiteSur/MacTahoe SVG sets are vendored —
+    /// see THIRD_PARTY.md — so this table only covers dotted
+    /// freedesktop ids and vendor renames). Every target was checked
+    /// against the vendored sets. Names with no sensible match
+    /// (e.g. `qemu`, `applications-system-symbolic`) deliberately
+    /// have no alias and keep the letter-tile fallback.
+    fn icon_alias(name: &str) -> Option<&'static str> {
+        match name {
+            // Xfce Terminal's freedesktop name; same glyph the Dock pin
+            // uses (utilities-terminal).
+            "org.xfce.terminal" => Some("utilities-terminal"),
+            // A settings app, not a terminal: generic settings gear.
+            "org.xfce.terminal-settings" => Some("preferences-system"),
+            // gVim: the vendored sets ship a Vim glyph.
+            "gvim" => Some("vim"),
+            // ImageMagick's display viewer.
+            "display-im6.q16" => Some("image-viewer"),
+            // Dotted freedesktop ids -> the themes' flat names.
+            "org.mozilla.firefox" => Some("firefox"),
+            "org.mozilla.thunderbird" => Some("thunderbird"),
+            "com.visualstudio.code" => Some("visual-studio-code"),
+            "org.telegram.desktop" => Some("telegram"),
+            "org.videolan.VLC" => Some("vlc"),
+            "org.gimp.GIMP" => Some("gimp"),
+            "org.inkscape.Inkscape" => Some("inkscape"),
+            "org.chromium.Chromium" => Some("chromium"),
+            "com.google.Chrome" => Some("google-chrome"),
+            "org.gnome.TextEditor" => Some("text-editor"),
+            "org.gnome.Terminal" => Some("utilities-terminal"),
+            "org.gnome.Console" => Some("utilities-terminal"),
+            "org.gnome.Nautilus" => Some("file-manager"),
+            "org.gnome.Software" => Some("application-software"),
+            "org.pulseaudio.pavucontrol" => Some("multimedia-volume-control"),
+            "pavucontrol" => Some("multimedia-volume-control"),
+            // LibreOffice launcher: the suite glyph (the individual
+            // apps — libreoffice-writer/-calc/-impress — ship their
+            // own files and need no alias).
+            "libreoffice-startcenter" => Some("libreoffice"),
+            "libreoffice" => Some("libreoffice"),
+            // v0.0.16: a custom icon theme without the dark trash
+            // variant degrades to the standard glyph, not a tile.
+            "user-trash-dark" => Some("user-trash"),
+            "user-trash-full-dark" => Some("user-trash-full"),
+            // Empty-state glyphs (v0.0.16): these names have no
+            // file in the vendored themes and rendered as a "?"
+            // tile; the first-party app icons are the macOS-like
+            // choice for an app's own empty state.
+            // Icon-coverage round (2026-12-11): Icon= name variants
+            // of common third-party apps that resolved only to a
+            // category glyph (scripts/icon-audit.py). Targets are
+            // vendored WhiteSur/MacTahoe names, except claude-desktop
+            // / byobu / qemu, drawn in assets/icons/markhor-extra.
+            "code" | "code-oss" => Some("visual-studio-code"),
+            "codium" | "com.vscodium.codium" => Some("vscodium"),
+            "spotify" | "com.spotify.Client" => Some("spotify-client"),
+            "signal" | "org.signal.Signal" => Some("signal-desktop"),
+            "element" | "im.riot.Riot" | "io.element.Element" => {
+                Some("element-desktop")
+            }
+            "telegram-desktop" => Some("telegram"),
+            "firefox-esr" | "mozilla-firefox" => Some("firefox"),
+            "google-chrome-stable" | "google-chrome-beta" => {
+                Some("google-chrome")
+            }
+            "chromium-browser" => Some("chromium"),
+            "mozilla-thunderbird" | "net.thunderbird.Thunderbird" => {
+                Some("thunderbird")
+            }
+            "org.libreoffice.LibreOffice" => Some("libreoffice"),
+            "org.libreoffice.LibreOffice.writer" => Some("libreoffice-writer"),
+            "org.libreoffice.LibreOffice.calc" => Some("libreoffice-calc"),
+            "org.libreoffice.LibreOffice.impress" => Some("libreoffice-impress"),
+            "org.libreoffice.LibreOffice.draw" => Some("libreoffice-draw"),
+            "org.libreoffice.LibreOffice.base" => Some("libreoffice-base"),
+            "org.libreoffice.LibreOffice.math" => Some("libreoffice-math"),
+            "org.gnome.Settings" | "gnome-control-center"
+            | "xfce4-settings-manager" | "systemsettings"
+            | "org.kde.systemsettings" => Some("preferences-system"),
+            // WhiteSur/MacTahoe zoom.svg is a 32px action glyph; the
+            // brand tile is Zoom.svg (the remap layer wins for app
+            // lookup; this covers the bare resolver path).
+            "us.zoom.Zoom" => Some("Zoom"),
+            "obs-studio" | "org.obsproject.Studio" => Some("obs"),
+            "com.valvesoftware.Steam" => Some("steam"),
+            "md.obsidian.Obsidian" => Some("obsidian"),
+            "com.getpostman.Postman" => Some("postman"),
+            "com.docker.Docker" | "docker-desktop" => Some("docker"),
+            "com.axosoft.GitKraken" => Some("gitkraken"),
+            "com.slack.Slack" => Some("slack"),
+            "com.discordapp.Discord" => Some("discord"),
+            "claude" | "com.anthropic.Claude" => Some("claude-desktop"),
+            "org.gnome.Cheese" => Some("cheese"),
+            "org.gnome.Snapshot" => Some("camera-photo"),
+            "guvcview" | "webcamoid" => Some("camera-photo"),
+            "python3" => Some("python"),
+            "address-book" => Some("markhor-contacts"),
+            "multimedia-video-player" => Some("markhor-player"),
+            "podcasts" => Some("markhor-podcasts"),
+            _ => None,
+        }
+    }
+
+    /// The bundled mac-style themes: each inherits the other (the
+    /// freedesktop `Inherits=` idea) because their glyph naming
+    /// differs slightly — WhiteSur has "utilities-terminal" where
+    /// MacTahoe has "terminal", and each ships a few glyphs the
+    /// other lacks (Xfce app icons, the Markpad grid).
+    fn sibling_theme(theme: &str) -> Option<&'static str> {
+        match theme {
+            "WhiteSur" => Some("MacTahoe"),
+            "MacTahoe" => Some("WhiteSur"),
+            _ => None,
+        }
+    }
+
+    /// Clean-root override (v0.0.12 item N4 gate): when
+    /// MARKHOR_ICON_ROOT is set, the resolver searches ONLY under
+    /// that root — the clean-root gate unpacks the built .deb
+    /// into a temp root and proves every shipped .desktop
+    /// resolves there, with the dev tree and the host's icon
+    /// dirs unable to leak in and hide a packaging miss.
+    fn icon_root() -> Option<std::path::PathBuf> {
+        std::env::var_os("MARKHOR_ICON_ROOT")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+
+    /// Development asset roots: ancestors of the executable and
+    /// of the cwd that contain assets/icons/<sub>. A fixed
+    /// parent-count only worked for target/debug/<bin>; test
+    /// binaries sit one level deeper (target/debug/deps/) and
+    /// cargo test runs with cwd = the crate dir.
+    fn dev_icon_roots(sub: &str) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        let mut starts: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                starts.push(dir.to_path_buf());
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            starts.push(cwd);
+        }
+        for start in starts {
+            let mut cur: Option<&std::path::Path> = Some(&start);
+            for _ in 0..6 {
+                let Some(dir) = cur else { break };
+                let cand = dir.join("assets/icons").join(sub);
+                if cand.is_dir() && !out.contains(&cand) {
+                    out.push(cand);
+                }
+                cur = dir.parent();
+            }
+        }
+        out
+    }
+
+    /// Flat directories for one theme in priority order: installed
+    /// package data, user icons, then the repo assets (development).
+    /// The vendored WhiteSur/MacTahoe packs are flat; system packs
+    /// resolve through the freedesktop chain instead.
+    fn flat_dirs_for(&self, theme: &str) -> Vec<std::path::PathBuf> {
+        self.roots.flat_bases.iter().map(|b| b.join(theme)).collect()
+    }
+
+    /// Same glyph, different name across packs (vendored renames
+    /// and freedesktop-era names system packs actually ship).
+    /// Consulted for the raw name AND for alias targets, after
+    /// both. v0.0.226: generic preview names (trash/firefox) and
+    /// the pack_equivalent targets Humanity-era packs lack
+    /// (store/maps/podcasts/preview/music/photos/...) gained
+    /// alternates verified present in Humanity, so a system pack
+    /// re-skins first-party apps instead of falling back to the
+    /// custom markhor-* art. Alternates only fire when the primary
+    /// name resolves nowhere, so vendored behaviour is unchanged.
+    fn icon_alternates(name: &str) -> &'static [&'static str] {
+        match name {
+            "utilities-terminal" => &["terminal"],
+            "terminal" => &["utilities-terminal"],
+            "system-file-manager" => &["file-manager"],
+            "file-manager" => &["system-file-manager", "org.gnome.Nautilus"],
+            "launchpad" => &["view-app-grid"],
+            "image-viewer" => &[
+                "eog",
+                "org.gnome.Loupe",
+                "applications-photography",
+                "camera-photo",
+            ],
+            "eog" => &["image-viewer", "org.gnome.Loupe"],
+            "trash" => &["user-trash"],
+            "user-trash" => &["trash"],
+            "firefox" => &["web-browser"],
+            "web-browser" => &["firefox"],
+            "softwarecenter" => &[
+                "system-software-install",
+                "application-software",
+                "org.gnome.Software",
+            ],
+            "gnome-maps" => &["applications-geography", "maps"],
+            "accessories-podcast" => &["applications-multimedia", "audio-x-generic"],
+            "accessories-screenshot" => &[
+                "gnome-screenshot",
+                "applets-screenshooter",
+                "camera-photo",
+            ],
+            "accessories-document-viewer" => &[
+                "applications-viewers",
+                "evince",
+                "document-viewer",
+            ],
+            "accessories-text-editor" => &["text-editor"],
+            "gnome-todo" => &["evolution-tasks", "tasks"],
+            "rhythmbox" => &["music-player", "stock_music-library"],
+            "preferences-system-time" => &["clock", "time-admin", "gnome-panel-clock"],
+            "pcbcalculator" => &["accessories-calculator", "calculator"],
+            "calendar" => &["x-office-calendar"],
+            "addressbook" => &["address-book", "x-office-address-book"],
+            "multimedia-player" => &["applications-multimedia"],
+            _ => &[],
+        }
+    }
+
+    fn pixmaps_path(&self, file: &str) -> std::path::PathBuf {
+        self.roots.pixmaps.join(file)
+    }
+
+    /// All candidate files for ONE icon name (no alias applied),
+    /// in resolver order, tagged with their origin:
+    /// flat vendored pack (+ sibling cross-fill) -> freedesktop
+    /// chain (selected pack, Inherits recursively) -> markhor-extra
+    /// supplement -> hicolor custom -> pixmaps -> symbolic dirs.
+    /// Within a theme, declared directories are already sorted
+    /// scalable/largest/context first; extensions svg > png > xpm.
+    fn candidate_paths_tagged(
+        &self,
+        name: &str,
+    ) -> Vec<(std::path::PathBuf, IconOrigin)> {
+        let mut out: Vec<(std::path::PathBuf, IconOrigin)> = Vec::new();
+        let mut seen: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        fn push(
+            seen: &mut std::collections::HashSet<std::path::PathBuf>,
+            out: &mut Vec<(std::path::PathBuf, IconOrigin)>,
+            p: std::path::PathBuf,
+            origin: IconOrigin,
+        ) {
+            if seen.insert(p.clone()) {
+                out.push((p, origin));
+            }
+        }
+        // Direct path icon (from a .desktop Icon= with a path).
+        if name.starts_with('/') {
+            push(&mut seen, &mut out, std::path::PathBuf::from(name), IconOrigin::Pixmaps);
+            return out;
+        }
+        if name.ends_with(".png") || name.ends_with(".svg") || name.ends_with(".xpm") {
+            for dir in self.flat_dirs_for(&self.theme) {
+                push(&mut seen, &mut out, dir.join(name), IconOrigin::Pack);
+            }
+            if let Some(sibling) = Self::sibling_theme(&self.theme) {
+                for dir in self.flat_dirs_for(sibling) {
+                    push(&mut seen, &mut out, dir.join(name), IconOrigin::Pack);
+                }
+            }
+            push(&mut seen, &mut out, self.pixmaps_path(name), IconOrigin::Pixmaps);
+            return out;
+        }
+        let exts = ["svg", "png", "xpm"];
+        // Flat vendored pack, SVG before PNG across its dirs
+        // (the pre-v226 order, preserved exactly), then sibling.
+        for theme in std::iter::once(self.theme.as_str())
+            .chain(Self::sibling_theme(&self.theme))
+        {
+            for ext in exts {
+                for dir in self.flat_dirs_for(theme) {
+                    push(
+                        &mut seen,
+                        &mut out,
+                        dir.join(format!("{name}.{ext}")),
+                        IconOrigin::Pack,
+                    );
+                }
+            }
+        }
+        // Freedesktop chain. Symbolic directories are collected
+        // and appended after everything else (unless the caller
+        // explicitly asked for a -symbolic name): a monochrome
+        // glyph is a fallback, never pack identity.
+        let want_symbolic = name.ends_with("-symbolic");
+        let mut symbolic: Vec<(std::path::PathBuf, IconOrigin)> = Vec::new();
+        let chain_candidates = |hicolor: bool,
+                                seen: &mut std::collections::HashSet<std::path::PathBuf>,
+                                out: &mut Vec<(std::path::PathBuf, IconOrigin)>,
+                                symbolic: &mut Vec<(std::path::PathBuf, IconOrigin)>| {
+            for theme in self.chain.iter().filter(|t| t.hicolor == hicolor) {
+                for dir in &theme.dirs {
+                    let origin = if theme.hicolor {
+                        IconOrigin::Custom
+                    } else {
+                        IconOrigin::Pack
+                    };
+                    for ext in exts {
+                        let p = theme
+                            .root
+                            .join(&dir.rel)
+                            .join(format!("{name}.{ext}"));
+                        if dir.symbolic && !want_symbolic {
+                            push(seen, symbolic, p, IconOrigin::Symbolic);
+                        } else {
+                            push(seen, out, p, origin);
+                        }
+                    }
+                }
+            }
+        };
+        chain_candidates(false, &mut seen, &mut out, &mut symbolic);
+        // Original Markhor-drawn app icons for brands neither
+        // vendored theme ships (assets/icons/markhor-extra): after the
+        // selected pack + Inherits, before hicolor custom art.
+        for ext in exts {
+            for dir in self.flat_dirs_for("markhor-extra") {
+                push(
+                    &mut seen,
+                    &mut out,
+                    dir.join(format!("{name}.{ext}")),
+                    IconOrigin::Supplement,
+                );
+            }
+        }
+        chain_candidates(true, &mut seen, &mut out, &mut symbolic);
+        for ext in exts {
+            push(
+                &mut seen,
+                &mut out,
+                self.pixmaps_path(&format!("{name}.{ext}")),
+                IconOrigin::Pixmaps,
+            );
+        }
+        for (p, origin) in symbolic {
+            push(&mut seen, &mut out, p, origin);
+        }
+        out
+    }
+
+    fn candidate_paths(&self, name: &str) -> Vec<std::path::PathBuf> {
+        self.candidate_paths_tagged(name)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    /// Load one candidate file into a surface (rasterising SVGs).
+    fn load_icon_file(&self, path: &std::path::Path, name: &str) -> Option<ImageSurface> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("svg") => {
+                let png = rasterize_svg(path, &self.theme, name)?;
+                load_png_surface(&png)
+            }
+            Some("xpm") => load_xpm_surface(path),
+            _ => load_png_surface(path),
+        }
+    }
+
+    /// Names tried for one icon, in order: the name, its alias,
+    /// then cross-pack alternates of both.
+    fn name_chain(name: &str) -> Vec<String> {
+        let mut names = vec![name.to_string()];
+        if let Some(alias) = Self::icon_alias(name) {
+            if alias != name {
+                names.push(alias.to_string());
+            }
+        }
+        let extra: Vec<String> = names
+            .iter()
+            .flat_map(|n| Self::icon_alternates(n).iter().map(|s| s.to_string()))
+            .filter(|a| !names.contains(a))
+            .collect();
+        names.extend(extra);
+        names
+    }
+
+    fn resolve(&self, name: &str) -> Option<ImageSurface> {
+        // Candidate order already encodes pack > Inherits >
+        // supplement > custom > pixmaps and svg > png > xpm
+        // within a directory; symbolic-origin candidates are
+        // skipped here so a mono glyph never beats colour art
+        // (draw_icon consults them as the last resort).
+        for cand in Self::name_chain(name) {
+            for (p, origin) in self.candidate_paths_tagged(&cand) {
+                if origin == IconOrigin::Symbolic || !p.exists() {
+                    continue;
+                }
+                if let Some(s) = self.load_icon_file(&p, &cand) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    /// Symbolic last resort: `<name>-symbolic` (and alternates'
+    /// symbolic forms) plus exact-name files in symbolic dirs.
+    fn resolve_symbolic(&self, name: &str) -> Option<ImageSurface> {
+        for cand in Self::name_chain(name) {
+            if let Some(s) = self.resolve(&format!("{cand}-symbolic")) {
+                return Some(s);
+            }
+            for (p, origin) in self.candidate_paths_tagged(&cand) {
+                if origin == IconOrigin::Symbolic && p.exists() {
+                    if let Some(s) = self.load_icon_file(&p, &cand) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// First existing candidate for a name, with its origin —
+    /// path existence only, no rasterising. Mirrors resolve()
+    /// order; used by the Settings scan gate and audits.
+    pub fn resolve_origin(&self, name: &str) -> Option<(std::path::PathBuf, IconOrigin)> {
+        for cand in Self::name_chain(name) {
+            for (p, origin) in self.candidate_paths_tagged(&cand) {
+                if origin != IconOrigin::Symbolic && p.exists() {
+                    return Some((p, origin));
+                }
+            }
+        }
+        for cand in Self::name_chain(name) {
+            for (p, origin) in
+                self.candidate_paths_tagged(&format!("{cand}-symbolic"))
+            {
+                if origin != IconOrigin::Symbolic && p.exists() {
+                    return Some((p, IconOrigin::Symbolic));
+                }
+            }
+            for (p, origin) in self.candidate_paths_tagged(&cand) {
+                if origin == IconOrigin::Symbolic && p.exists() {
+                    return Some((p, IconOrigin::Symbolic));
+                }
+            }
+        }
+        None
+    }
+
+    /// Origin classification the way draw_icon resolves a
+    /// first-party app: a pack equivalent from the pack wins;
+    /// otherwise the app's own (custom) art; symbolic last.
+    pub fn app_icon_origin(
+        &self,
+        name: &str,
+    ) -> Option<(std::path::PathBuf, IconOrigin)> {
+        if let Some(eq) = Self::pack_equivalent(name) {
+            if let Some((p, IconOrigin::Pack)) = self.resolve_origin(eq) {
+                return Some((p, IconOrigin::Pack));
+            }
+            if let Some(hit) = self.resolve_origin(name) {
+                if hit.1 != IconOrigin::Symbolic {
+                    return Some(hit);
+                }
+            }
+            return self.resolve_origin(eq).or_else(|| self.resolve_origin(name));
+        }
+        self.resolve_origin(name)
+    }
+
+    pub fn lookup(&mut self, name: &str) -> Option<&ImageSurface> {
+        if !self.cache.contains_key(name) {
+            let found = self.resolve(name);
+            self.cache.insert(name.to_string(), found);
+        }
+        self.cache.get(name).and_then(|o| o.as_ref())
+    }
+
+    /// Freedesktop main category → the category glyph both vendored
+    /// themes ship (v0.0.9, item D). `categories` is the raw
+    /// ;-separated Categories= string from the app's .desktop file;
+    /// the FIRST recognised main category wins.
+    pub fn category_icon(categories: &str) -> Option<&'static str> {
+        // v0.0.15: specific additional categories win over the
+        // main category, so unknown third-party apps stop
+        // collapsing onto a handful of duplicated generic
+        // glyphs (every Utility app wore the same bag). Every
+        // target was checked against the vendored WhiteSur /
+        // MacTahoe sets. Two passes: additional first, then the
+        // freedesktop main categories.
+        for cat in categories.split(';') {
+            let hit = match cat.trim() {
+                "TextEditor" => Some("text-editor"),
+                "TerminalEmulator" => Some("utilities-terminal"),
+                "FileManager" => Some("file-manager"),
+                "WebBrowser" => Some("web-browser"),
+                "Email" => Some("internet-mail"),
+                "InstantMessaging" | "Chat" => Some("applications-internet"),
+                "Player" | "Recorder" => Some("multimedia-player"),
+                "Viewer" => Some("image-viewer"),
+                "Photography" => Some("camera-photo"),
+                "Archiving" | "Compression" => Some("applications-office"),
+                "PackageManager" => Some("softwarecenter"),
+                "Monitor" => Some("utilities-system-monitor"),
+                "Accessibility" => Some("preferences-desktop-accessibility"),
+                "Calculator" => Some("markhor-calculator"),
+                "Calendar" => Some("calendar"),
+                "ContactManagement" => Some("markhor-contacts"),
+                "Clock" => Some("markhor-clock"),
+                "Weather" => Some("markhor-weather"),
+                "Maps" => Some("markhor-maps"),
+                "Font" => Some("applications-fonts"),
+                "Printing" => Some("printer"),
+                "Scanning" => Some("scanner"),
+                "Bluetooth" => Some("bluetooth"),
+                "Dialup" | "HamRadio" => Some("applications-internet"),
+                "IDE" | "Debugger" | "GUIDesigner" | "Profiling" => {
+                    Some("applications-development")
+                }
+                "Database" => Some("applications-office"),
+                "Presentation" | "Spreadsheet" | "WordProcessor" => {
+                    Some("applications-office")
+                }
+                "Midi" | "Mixer" | "Sequencer" | "Tuner" => {
+                    Some("applications-multimedia")
+                }
+                "TV" | "VideoConference" => Some("camera-video"),
+                "ActionGame" | "AdventureGame" | "ArcadeGame" | "BoardGame"
+                | "BlocksGame" | "CardGame" | "KidsGame" | "LogicGame"
+                | "RolePlaying" | "Shooter" | "Simulation" | "SportsGame"
+                | "StrategyGame" => Some("applications-games"),
+                "Astronomy" | "Biology" | "Chemistry" | "Geology"
+                | "Geoscience" | "Math" | "Physics" | "Robotics" => {
+                    Some("applications-education-science")
+                }
+                "Art" | "Construction" | "Languages" | "Literature"
+                | "Music" | "Teaching" => Some("applications-education"),
+                "Electronics" | "Engineering" | "DataVisualization" => {
+                    Some("applications-engineering")
+                }
+                _ => None,
+            };
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        for cat in categories.split(';') {
+            let hit = match cat.trim() {
+                "Game" => Some("applications-games"),
+                "Development" => Some("applications-development"),
+                "Graphics" => Some("applications-graphics"),
+                "Office" => Some("applications-office"),
+                "AudioVideo" | "Audio" | "Video" => Some("applications-multimedia"),
+                "Network" => Some("applications-internet"),
+                "Utility" => Some("applications-utilities"),
+                "Settings" => Some("preferences-system"),
+                "System" => Some("applications-system"),
+                "Education" => Some("applications-education"),
+                "Science" => Some("applications-education-science"),
+                _ => None,
+            };
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        None
+    }
+
+    /// v0.0.212 (owner icon-mapping order): when the
+    /// selected icon pack provides an equivalent for a
+    /// first-party app, the PACK icon wins — our custom
+    /// markhor-* artwork is only the fallback where no pack
+    /// equivalent resolves (e.g. Sticky Notes). This is the
+    /// per-app mapping table; switching packs re-resolves
+    /// every app through it.
+    pub fn pack_equivalent(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "markhor-files" => "file-manager",
+            "markhor-settings" => "preferences-system",
+            "markhor-terminal" => "terminal",
+            "markhor-store" => "softwarecenter",
+            "markhor-calendar" => "calendar",
+            "markhor-maps" => "gnome-maps",
+            "markhor-podcasts" => "accessories-podcast",
+            "markhor-screenshot" => "accessories-screenshot",
+            "markhor-preview" => "accessories-document-viewer",
+            "markhor-notes" => "accessories-text-editor",
+            "markhor-reminders" => "gnome-todo",
+            "markhor-voicememos" => "gnome-sound-recorder",
+            "markhor-player" => "multimedia-player",
+            "markhor-music" => "rhythmbox",
+            "markhor-fonts" => "applications-fonts",
+            "markhor-clock" => "preferences-system-time",
+            "markhor-weather" => "weather-clear",
+            "markhor-photos" => "image-viewer",
+            "markhor-calculator" => "pcbcalculator",
+            "markhor-contacts" => "addressbook",
+            _ => return None,
+        })
+    }
+
+    /// App-icon resolution with the category step (v0.0.9): the
+    /// resolver chain for the icon name itself first (theme SVG →
+    /// PNG → alias → cross-theme → system), then — when the app's
+    /// own icon does not resolve anywhere — the CATEGORY glyph from
+    /// its .desktop Categories=. The letter tile remains only as
+    /// the final resort in draw_icon_app.
+    pub fn lookup_app(&mut self, name: &str, categories: &str) -> Option<&ImageSurface> {
+        // Item P6: the mac-style override wins over the app's own
+        // icon when the preference is on.
+        if let Some(target) = self.mac_remap(name).map(|s| s.to_string()) {
+            if self.lookup(&target).is_some() {
+                return self.cache.get(&target).and_then(|o| o.as_ref());
+            }
+        }
+        if self.lookup(name).is_some() {
+            return self.cache.get(name).and_then(|o| o.as_ref());
+        }
+        let cat = Self::category_icon(categories)?;
+        if self.lookup(cat).is_some() {
+            return self.cache.get(cat).and_then(|o| o.as_ref());
+        }
+        None
+    }
+
+    /// draw_icon for applications: category glyph before the letter
+    /// tile (see lookup_app).
+    pub fn draw_icon_app(&mut self, ctx: &Context, name: &str, label: &str, categories: &str, x: f64, y: f64, size: f64) {
+        // Item P6: mac-style override first (preference ON).
+        if let Some(target) = self.mac_remap(name).map(|s| s.to_string()) {
+            if self.lookup(&target).is_some() {
+                self.draw_icon(ctx, &target, label, x, y, size);
+                return;
+            }
+        }
+        if self.lookup(name).is_some() {
+            self.draw_icon(ctx, name, label, x, y, size);
+            return;
+        }
+        if let Some(cat) = Self::category_icon(categories) {
+            if self.lookup(cat).is_some() {
+                self.draw_icon(ctx, cat, label, x, y, size);
+                return;
+            }
+        }
+        self.draw_icon(ctx, name, label, x, y, size);
+    }
+
+    /// Draw a cached surface scaled into (x, y, size) with
+    /// optical (alpha-trim) normalisation. False when the cache
+    /// holds no surface for the key.
+    fn draw_cached(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        x: f64,
+        y: f64,
+        size: f64,
+    ) -> bool {
+        let Some((iw, ih)) = self
+            .cache
+            .get(key)
+            .and_then(|o| o.as_ref())
+            .map(|s| (s.width() as f64, s.height() as f64))
+        else {
+            return false;
+        };
+        // Item N2 optical normalisation: icons arrive with
+        // different amounts of transparent padding baked in,
+        // which made Dock/Markpad rows look uneven (the
+        // owner's "dock icons not aligned" report). Scale by
+        // the OPAQUE trim box instead of the raw canvas so
+        // every icon's visible content occupies the same box,
+        // on the same baseline.
+        let (tx, ty, tw, th) = self.trim_of(key).unwrap_or((0.0, 0.0, iw, ih));
+        let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
+        let s = (size / tw).min(size / th);
+        ctx.save().unwrap();
+        ctx.translate(x + (size - tw * s) / 2.0 - tx * s, y + (size - th * s) / 2.0 - ty * s);
+        ctx.scale(s, s);
+        let _ = ctx.set_source_surface(surf, 0.0, 0.0);
+        let _ = ctx.paint();
+        ctx.restore().unwrap();
+        true
+    }
+
+    /// Cache key for the symbolic last-resort surface of a name,
+    /// resolving and caching it on first use.
+    fn symbolic_key(&mut self, name: &str) -> Option<String> {
+        let key = format!("\0symbolic:{name}");
+        if !self.cache.contains_key(&key) {
+            let found = self.resolve_symbolic(name);
+            self.cache.insert(key.clone(), found);
+        }
+        if self.cache.get(&key).and_then(|o| o.as_ref()).is_some() {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Draw an icon scaled into (x, y, size). Resolution order:
+    /// pack equivalent (v0.0.212: pack wins over custom art) ->
+    /// the name itself -> symbolic glyph -> deterministic
+    /// coloured letter tile, never a blank square.
+    pub fn draw_icon(&mut self, ctx: &Context, name: &str, label: &str, x: f64, y: f64, size: f64) {
+        if let Some(eq) = Self::pack_equivalent(name) {
+            if self.lookup(eq).is_some() && self.draw_cached(ctx, eq, x, y, size) {
+                return;
+            }
+        }
+        if self.lookup(name).is_some() && self.draw_cached(ctx, name, x, y, size) {
+            return;
+        }
+        // Symbolic last resort (v0.0.226): Adwaita-class packs
+        // ship only mono glyphs for many names; that beats a
+        // letter tile but never beats colour/custom art above.
+        for cand in [Self::pack_equivalent(name), Some(name)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(key) = self.symbolic_key(cand) {
+                if self.draw_cached(ctx, &key, x, y, size) {
+                    return;
+                }
+            }
+        }
+        let hue = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360;
+        let (r, g, b) = hsl_to_rgb(hue as f64 / 360.0, 0.55, 0.55);
+        fill_rounded(ctx, x, y, size, size, size * 0.22, Rgba(r, g, b, 1.0));
+        let letter: String = label.chars().next().unwrap_or('?').to_uppercase().collect();
+        let (tw, th) = text_size(ctx, "Inter", size * 0.45, Weight::Semibold, &letter);
+        draw_text(
+            ctx,
+            x + (size - tw) / 2.0,
+            y + (size - th) / 2.0,
+            "Inter",
+            size * 0.45,
+            Weight::Semibold,
+            Rgba(1.0, 1.0, 1.0, 1.0),
+            &letter,
+        );
+    }
+
+    /// Draw an icon as a solid-colour silhouette (its alpha shape in
+    /// `color`). Used for glyph-style UI (Control Hub tiles,
+    /// status items) where macOS shows a white glyph on a coloured
+    /// disc. Returns false when the icon does not resolve at all.
+    pub fn draw_icon_tinted(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        x: f64,
+        y: f64,
+        size: f64,
+        color: Rgba,
+    ) -> bool {
+        let found = self.lookup(name).map(|s| (s.width() as f64, s.height() as f64));
+        let Some((iw, ih)) = found else { return false };
+        let surf = self.cache.get(name).and_then(|o| o.as_ref()).unwrap();
+        let mut tmp = new_surface(size.max(1.0) as i32, size.max(1.0) as i32);
+        {
+            let tctx = Context::new(&tmp).unwrap();
+            tctx.scale(size / iw, size / ih);
+            let _ = tctx.set_source_surface(surf, 0.0, 0.0);
+            let _ = tctx.paint();
+            // Keep only the glyph's alpha, recoloured.
+            tctx.set_operator(cairo::Operator::In);
+            set(&tctx, color);
+            let _ = tctx.paint();
+        }
+        tmp.flush();
+        ctx.save().unwrap();
+        let _ = ctx.set_source_surface(&tmp, x, y);
+        let _ = ctx.paint();
+        ctx.restore().unwrap();
+        true
+    }
+}
+
+/// UI glyphs from the curated Lucide (ISC) / Bootstrap Icons (MIT)
+/// sets vendored under assets/glyphs/ — see THIRD_PARTY.md (v0.0.9,
+/// item C). The mac-style themes ship APP icons; where a UI glyph is
+/// needed instead (Settings sidebar, toolbars, Control Hub
+/// fallback), these draw instead of emoji or hand-drawn substitutes.
+/// Both sets draw with `currentColor`: the caller's colour token is
+/// substituted into the SVG before rasterising, so glyphs always
+/// match the theme. Names are "lucide:<name>" / "bootstrap:<name>".
+pub struct GlyphCache {
+    cache: std::collections::HashMap<String, Option<ImageSurface>>,
+}
+
+impl GlyphCache {
+    pub fn new() -> GlyphCache {
+        GlyphCache { cache: std::collections::HashMap::new() }
+    }
+
+    fn glyph_dirs() -> Vec<std::path::PathBuf> {
+        let mut out = vec![std::path::PathBuf::from("/usr/share/markhor/glyphs")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                out.push(dir.join("assets/glyphs"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            out.push(cwd.join("assets/glyphs"));
+        }
+        out
+    }
+
+    fn hex_of(color: Rgba) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}",
+            (color.0.clamp(0.0, 1.0) * 255.0) as u8,
+            (color.1.clamp(0.0, 1.0) * 255.0) as u8,
+            (color.2.clamp(0.0, 1.0) * 255.0) as u8
+        )
+    }
+
+    fn load(&mut self, name: &str, color: Rgba) -> Option<&ImageSurface> {
+        let hex = Self::hex_of(color);
+        let key = format!("{}@{}", name, hex);
+        if !self.cache.contains_key(&key) {
+            let found = Self::rasterize(name, &hex);
+            self.cache.insert(key.clone(), found);
+        }
+        self.cache.get(&key).and_then(|o| o.as_ref())
+    }
+
+    fn rasterize(name: &str, hex: &str) -> Option<ImageSurface> {
+        let (provider, file) = name.split_once(':')?;
+        let mut svg_path = None;
+        for dir in Self::glyph_dirs() {
+            let p = dir.join(provider).join(format!("{}.svg", file));
+            if p.exists() {
+                svg_path = Some(p);
+                break;
+            }
+        }
+        let svg_path = svg_path?;
+        let text = std::fs::read_to_string(&svg_path).ok()?;
+        let tinted = text.replace("currentColor", &format!("#{}", hex));
+        // Rasterise through the same rsvg-convert path as app icons,
+        // cached on disk per (glyph, colour).
+        let dir = icon_raster_cache_dir("glyphs");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let svg_tmp = dir.join(format!("{}@{}.svg", safe, hex));
+        let png_out = dir.join(format!("{}@{}.png", safe, hex));
+        let fresh = match (std::fs::metadata(&png_out), std::fs::metadata(&svg_path)) {
+            (Ok(o), Ok(s)) => match (o.modified(), s.modified()) {
+                (Ok(om), Ok(sm)) => om >= sm,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !fresh {
+            std::fs::write(&svg_tmp, tinted).ok()?;
+            let status = std::process::Command::new("rsvg-convert")
+                .args(["-w", "96", "-h", "96"])
+                .arg(&svg_tmp)
+                .args(["-o"])
+                .arg(&png_out)
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                return None;
+            }
+        }
+        load_png_surface(&png_out)
+    }
+
+    /// Draw a glyph scaled into (x, y, size) in `color`. Returns
+    /// false when the glyph is not vendored — callers fall back to
+    /// their previous rendering, so a missing glyph never blanks UI.
+    pub fn draw(&mut self, ctx: &Context, name: &str, x: f64, y: f64, size: f64, color: Rgba) -> bool {
+        let key = format!("{}@{}", name, Self::hex_of(color));
+        let found = self.load(name, color).map(|s| (s.width() as f64, s.height() as f64));
+        let Some((iw, ih)) = found else { return false };
+        let surf = self.cache.get(&key).and_then(|o| o.as_ref()).unwrap();
+        ctx.save().unwrap();
+        ctx.translate(x, y);
+        ctx.scale(size / iw, size / ih);
+        let _ = ctx.set_source_surface(surf, 0.0, 0.0);
+        let _ = ctx.paint();
+        ctx.restore().unwrap();
+        true
+    }
+}
+
+pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h * 6.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r + m, g + m, b + m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_png_surface_handles_16bit_rgba() {
+        // Regression: a 16-bit RGBA icon panicked the launcher
+        // (destination row overrun) before normalize_to_color8.
+        let dir = std::env::temp_dir().join(format!("markhor-render-png16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("icon16.png");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().unwrap();
+            // 4x2 pixels, 8 bytes each (RGBA16), opaque red.
+            let mut data = Vec::new();
+            for _ in 0..8 {
+                data.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff]);
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+        let surf = load_png_surface(&path).expect("16-bit RGBA PNG must load");
+        assert_eq!((surf.width(), surf.height()), (4, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_row_layout_keeps_text_off_bubble_border() {
+        // v0.0.31 owner defect: text touching the selection
+        // bubble border / uneven centring. The layout must
+        // guarantee the token insets with and without an icon.
+        let m = markhor_theme::Metrics::default();
+        for (has_icon, icon) in [(false, 0.0), (true, 20.0), (true, 16.0)] {
+            let l = list_row_layout(&m, 0.0, 100.0, 232.0, m.list_row_height as f64, has_icon, icon);
+            assert!(l.text_x - l.bubble_x >= 8.0, "{l:?}");
+            assert!(l.text_x - l.bubble_x >= m.selection_padding_x as f64);
+            // Right inset reserved via text_max_w.
+            assert!(l.bubble_x + l.bubble_w - (l.text_x + l.text_max_w) >= 8.0 - 1e-9);
+            // Content keeps row_padding_x from the row edge.
+            let content_x = if has_icon { l.icon_x } else { l.text_x };
+            assert!(content_x >= m.row_padding_x as f64, "{l:?}");
+            // Icon and bubble centred on the row centre.
+            assert_eq!(l.center_y, 100.0 + m.list_row_height as f64 / 2.0);
+            assert!((l.bubble_y + l.bubble_h / 2.0 - l.center_y).abs() < 1e-9);
+            if has_icon {
+                assert!((l.icon_y + l.icon_size / 2.0 - l.center_y).abs() < 1e-9);
+                assert!(l.text_x >= l.icon_x + l.icon_size);
+            }
+        }
+        // Larger user padding tokens widen the insets, never shrink.
+        let mut m2 = m.clone();
+        m2.row_padding_x = 18;
+        m2.selection_padding_x = 12;
+        let l = list_row_layout(&m2, 10.0, 0.0, 300.0, 30.0, false, 0.0);
+        assert!(l.text_x - l.bubble_x >= 12.0);
+        assert!(l.text_x - 10.0 >= 18.0);
+    }
+
+    #[test]
+    fn line_height_uses_token_factor() {
+        let m = markhor_theme::Metrics::default();
+        assert!((line_height(&m, 11.0) - 14.85).abs() < 1e-9);
+        assert!((min_list_row_height(&m, m.font_size)
+            - (line_height(&m, m.font_size) + 2.0 * m.row_padding_y as f64)).abs() < 1e-9);
+        // The default list row fits one default-size line with
+        // selection_padding_y clearance around centred ink.
+        assert!(m.list_row_height as f64 >= min_list_row_height(&m, m.font_size));
+        assert_eq!(text_inset_x(&m), 8.0);
+    }
+
+    #[test]
+    fn vcenter_origin_centres_ink() {
+        // Ink-metric centring: the placed ink box is centred in
+        // the row box for ascender/descender mixes alike.
+        let surf = new_surface(200, 60);
+        let ctx = Context::new(&surf).unwrap();
+        for text in ["Settings", "Typography gy", "x"] {
+            let (_, ink_y, _, ink_h, _, _, _) =
+                text_ink(&ctx, "Inter", 11.0, Weight::Normal, text);
+            let oy = vcenter_origin_y(&ctx, "Inter", 11.0, Weight::Normal, text, 10.0, 28.0);
+            let ink_center = oy + ink_y + ink_h / 2.0;
+            assert!((ink_center - 24.0).abs() < 0.51, "{text}: {ink_center}");
+        }
+    }
+
+    #[test]
+    fn changed_rects_region_limits_repaint() {
+        // v0.0.29: identical surfaces present nothing; a change
+        // confined to one area yields only that area's blocks
+        // (the Markpad veil / Files sidebar case).
+        let paint = |rects: &[(f64, f64, f64, f64)]| {
+            let mut surf = new_surface(256, 192);
+            {
+                let ctx = Context::new(&surf).unwrap();
+                set(&ctx, Rgba(1.0, 1.0, 1.0, 1.0));
+                ctx.rectangle(0.0, 0.0, 256.0, 192.0);
+                let _ = ctx.fill();
+                set(&ctx, Rgba(0.0, 0.0, 0.0, 1.0));
+                for (x, y, w, h) in rects {
+                    ctx.rectangle(*x, *y, *w, *h);
+                    let _ = ctx.fill();
+                }
+            }
+            surf
+        };
+        let mut a = paint(&[(128.0, 64.0, 32.0, 32.0)]);
+        let mut b = paint(&[(128.0, 64.0, 32.0, 32.0)]);
+        assert!(changed_rects(&mut a, &mut b, 64).is_empty());
+        // Move the black square: old + new blocks only, left
+        // half (x < 128) untouched.
+        let mut c = paint(&[(192.0, 128.0, 32.0, 32.0)]);
+        let rects = changed_rects(&mut c, &mut a, 64);
+        assert!(!rects.is_empty());
+        assert!(rects.iter().all(|r| r.0 >= 128), "{rects:?}");
+        let area: i32 = rects.iter().map(|r| r.2 * r.3).sum();
+        assert!(area <= 3 * 64 * 64, "area {area} rects {rects:?}");
+        // v0.0.30 size change: identical overlap presents only
+        // the strips beyond the old size (Moonlight growing by
+        // one result row), never the whole surface.
+        let solid = |w: i32, h: i32| {
+            let mut surf = new_surface(w, h);
+            let ctx = Context::new(&surf).unwrap();
+            set(&ctx, Rgba(1.0, 1.0, 1.0, 1.0));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            drop(ctx);
+            surf
+        };
+        let mut tall = solid(256, 240);
+        let mut short = solid(256, 192);
+        assert_eq!(changed_rects(&mut tall, &mut short, 64), vec![(0, 192, 256, 48)]);
+        let mut wide = solid(320, 192);
+        let mut narrow = solid(256, 192);
+        assert_eq!(changed_rects(&mut wide, &mut narrow, 64), vec![(256, 0, 64, 192)]);
+        // Shrinking with identical overlap presents nothing.
+        let mut shrunk = solid(256, 144);
+        let mut before = solid(256, 192);
+        assert!(changed_rects(&mut shrunk, &mut before, 64).is_empty());
+    }
+
+    #[test]
+    fn remap_data_matches_builtin() {
+        // Item P6: the shipped data file and the compiled-in
+        // fallback must never drift — a target present in one
+        // and missing in the other would make installed and dev
+        // runs render different icons.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon-remap.json");
+        let text = std::fs::read_to_string(&path).expect("assets/icon-remap.json must exist");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("icon-remap.json parses");
+        let obj = v.as_object().expect("icon-remap.json is an object");
+        let file_map: std::collections::HashMap<String, String> = obj
+            .iter()
+            .filter(|(k, _)| !k.starts_with('_'))
+            .map(|(k, v)| (k.clone(), v.as_str().expect("remap values are strings").to_string()))
+            .collect();
+        let builtin: std::collections::HashMap<String, String> =
+            BUILTIN_REMAP.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(file_map, builtin, "assets/icon-remap.json and BUILTIN_REMAP differ");
+        // The owner's two named offenders are covered.
+        assert_eq!(builtin.get("htop").map(|s| s.as_str()), Some("utilities-system-monitor"));
+        assert_eq!(builtin.get("org.gnome.Software").map(|s| s.as_str()), Some("softwarecenter"));
+        // Preference OFF means no override at all.
+        let mut c = IconCache::new("WhiteSur");
+        assert_eq!(c.mac_remap("htop"), Some("utilities-system-monitor"));
+        c.set_mac_remap(false);
+        assert_eq!(c.mac_remap("htop"), None);
+    }
+
+    #[test]
+    fn blur_preserves_size_and_opacity() {
+        let mut src = new_surface(64, 48);
+        {
+            let ctx = Context::new(&src).unwrap();
+            set(&ctx, Rgba(0.2, 0.4, 0.9, 1.0));
+            ctx.rectangle(0.0, 0.0, 64.0, 48.0);
+            let _ = ctx.fill();
+        }
+        src.flush();
+        let mut out = blur_surface(&src, 64, 48, 16);
+        assert_eq!(out.width(), 64);
+        assert_eq!(out.height(), 48);
+        let stride = out.stride() as usize;
+        let data = out.data().unwrap();
+        // Centre pixel keeps the (premultiplied) colour, alpha opaque.
+        let off = 24 * stride + 32 * 4;
+        assert_eq!(data[off + 3], 0xff);
+        assert!((data[off + 2] as i32 - (0.2 * 255.0) as i32).abs() <= 2);
+    }
+
+    #[test]
+    fn crop_surface_copies_region() {
+        let mut src = new_surface(32, 32);
+        {
+            let ctx = Context::new(&src).unwrap();
+            set(&ctx, Rgba(1.0, 0.0, 0.0, 1.0));
+            ctx.rectangle(8.0, 8.0, 8.0, 8.0);
+            let _ = ctx.fill();
+        }
+        src.flush();
+        let mut out = crop_surface(&src, 8, 8, 8, 8).unwrap();
+        assert_eq!((out.width(), out.height()), (8, 8));
+        let data = out.data().unwrap();
+        assert_eq!(data[3], 0xff); // alpha
+        assert!(data[2] > 200); // red channel (BGRA memory order)
+    }
+
+    #[test]
+    fn hsl_primaries() {
+        let (r, g, b) = hsl_to_rgb(0.0, 1.0, 0.5);
+        assert!((r - 1.0).abs() < 0.01 && g.abs() < 0.01 && b.abs() < 0.01);
+    }
+
+    #[test]
+    fn glyph_cache_loads_vendored_lucide() {
+        // Skips outside the repo (no assets dir).
+        if !std::path::Path::new("assets/glyphs/lucide/wifi.svg").exists() {
+            return;
+        }
+        let mut g = GlyphCache::new();
+        let surf = g.load("lucide:wifi", Rgba(1.0, 1.0, 1.0, 1.0)).expect("lucide wifi glyph rasterises");
+        assert_eq!(surf.width(), 96);
+        let mut g2 = GlyphCache::new();
+        assert!(g2.load("bootstrap:gear", Rgba(0.0, 0.0, 0.0, 1.0)).is_some());
+        let mut g3 = GlyphCache::new();
+        assert!(g3.load("lucide:no-such-glyph-xyz", Rgba(1.0, 1.0, 1.0, 1.0)).is_none());
+    }
+
+    #[test]
+    fn icon_cache_missing_is_none() {
+        let mut c = IconCache::new("WhiteSur");
+        assert!(c.lookup("definitely-not-a-real-icon-name-xyz").is_none());
+    }
+
+    #[test]
+    fn icon_aliases_map_to_shipped_names() {
+        // Pure mapping check: every alias target is a bare icon name
+        // (no path, no extension) the resolver looks up in the theme
+        // directories. v0.0.8: targets verified against the vendored
+        // WhiteSur/MacTahoe SVG sets.
+        assert_eq!(IconCache::icon_alias("org.xfce.terminal"), Some("utilities-terminal"));
+        assert_eq!(IconCache::icon_alias("org.xfce.terminal-settings"), Some("preferences-system"));
+        assert_eq!(IconCache::icon_alias("gvim"), Some("vim"));
+        assert_eq!(IconCache::icon_alias("display-im6.q16"), Some("image-viewer"));
+        assert_eq!(IconCache::icon_alias("org.mozilla.firefox"), Some("firefox"));
+        assert_eq!(IconCache::icon_alias("libreoffice-startcenter"), Some("libreoffice"));
+        assert_eq!(IconCache::icon_alias("org.gnome.Software"), Some("application-software"));
+        // v0.0.16 empty-state + trash-variant fallbacks.
+        assert_eq!(IconCache::icon_alias("address-book"), Some("markhor-contacts"));
+        assert_eq!(IconCache::icon_alias("multimedia-video-player"), Some("markhor-player"));
+        assert_eq!(IconCache::icon_alias("podcasts"), Some("markhor-podcasts"));
+        assert_eq!(IconCache::icon_alias("user-trash-dark"), Some("user-trash"));
+        // No sensible match: honest fallback, not a wrong icon.
+        assert_eq!(IconCache::icon_alias("qemu"), None);
+        assert_eq!(IconCache::icon_alias("applications-system-symbolic"), None);
+        // Aliases never rewrite absolute paths or unrelated names.
+        assert_eq!(IconCache::icon_alias("/usr/share/pixmaps/obconf.png"), None);
+        assert_eq!(IconCache::icon_alias("firefox"), None);
+    }
+
+    #[test]
+    fn icon_coverage_named_third_party_set() {
+        // Icon-coverage round (2026-12-11): every Icon= name in the
+        // representative third-party set (scripts/icon-audit.py)
+        // must resolve to a brand tile in the vendored sets or
+        // markhor-extra — never a category glyph or the letter tile.
+        // Candidate-path based, so it needs no rsvg-convert.
+        if !std::path::Path::new("assets/icons/WhiteSur/firefox.svg").exists() {
+            return;
+        }
+        let c = IconCache::new("WhiteSur");
+        let exists = |name: &str| {
+            c.candidate_paths(name).iter().any(|p| p.exists())
+        };
+        // (Icon= name, must-not-be-generic target check via remap/alias)
+        let named = [
+            "google-chrome", "com.google.Chrome", "chromium",
+            "org.chromium.Chromium", "firefox", "org.mozilla.firefox",
+            "firefox-esr", "thunderbird", "org.mozilla.thunderbird",
+            "whatsapp", "com.rtosta.zapzap", "code",
+            "com.visualstudio.code", "codium", "vlc", "org.videolan.VLC",
+            "telegram-desktop", "org.telegram.desktop", "spotify",
+            "com.spotify.Client", "gimp", "org.gimp.GIMP",
+            "libreoffice-startcenter", "libreoffice-writer",
+            "libreoffice-calc", "libreoffice-impress", "libreoffice-draw",
+            "libreoffice-base", "libreoffice-math",
+            "org.libreoffice.LibreOffice.writer", "org.gnome.Nautilus",
+            "thunar", "org.gnome.Terminal", "org.xfce.terminal",
+            "org.gnome.Settings", "xfce4-settings-manager",
+            "org.gnome.Cheese", "org.gnome.Snapshot", "claude",
+            "claude-desktop", "discord", "com.discordapp.Discord",
+            "slack", "com.slack.Slack", "zoom", "us.zoom.Zoom",
+            "obs-studio", "org.obsproject.Studio", "blender",
+            "org.blender.Blender", "inkscape", "org.inkscape.Inkscape",
+            "krita", "org.kde.krita", "steam", "com.valvesoftware.Steam",
+            "signal-desktop", "org.signal.Signal", "element-desktop",
+            "im.riot.Riot", "obsidian", "md.obsidian.Obsidian",
+            "postman", "com.getpostman.Postman", "docker",
+            "com.docker.Docker", "gitkraken", "com.axosoft.GitKraken",
+            "user-trash", "user-trash-full", "byobu", "qemu",
+        ];
+        for name in named {
+            // lookup_app order: remap target, own name, alias target.
+            let mut targets: Vec<String> = Vec::new();
+            if let Some(t) = c.mac_remap(name) {
+                assert!(
+                    !t.starts_with("applications-"),
+                    "{name} remaps to generic glyph {t}"
+                );
+                targets.push(t.to_string());
+            }
+            targets.push(name.to_string());
+            if let Some(a) = IconCache::icon_alias(name) {
+                targets.push(a.to_string());
+            }
+            assert!(
+                targets.iter().any(|t| exists(t)),
+                "{name} resolves to nothing (tried {targets:?})"
+            );
+        }
+        // The drawn markhor-extra icons are found through candidate paths.
+        for drawn in ["claude-desktop", "byobu", "qemu"] {
+            assert!(
+                c.candidate_paths(drawn).iter().any(|p| {
+                    p.exists()
+                        && p.to_string_lossy().contains("assets/icons/markhor-extra/")
+                }),
+                "{drawn} must resolve from assets/icons/markhor-extra"
+            );
+        }
+        // Zoom's brand tile, not the 32px action glyph.
+        assert_eq!(c.mac_remap("zoom"), Some("Zoom"));
+        assert_eq!(c.mac_remap("org.signal.Signal"), Some("signal-desktop"));
+    }
+
+    #[test]
+    fn icon_candidates_prefer_svg_in_flat_dirs() {
+        // candidate_paths serves ONE name (aliases are resolve()'s
+        // job): the flat theme dirs come first, SVG before PNG.
+        let c = IconCache::new("WhiteSur");
+        // v0.0.15: first-party icons resolve from the dev tree's
+        // hicolor root (was assets/icons/scalable/apps — never
+        // existed, so dev Markpads showed category glyphs).
+        let nx = c.candidate_paths("markhor-calculator");
+        assert!(
+            nx.iter().any(|p| p.to_string_lossy().contains("assets/icons/hicolor/scalable/apps/markhor-calculator.svg") && p.exists()),
+            "markhor-calculator must resolve in the dev hicolor tree: {nx:?}"
+        );
+        let paths = c.candidate_paths("firefox");
+        let svg_pos = paths.iter().position(|p| p.ends_with("firefox.svg")).unwrap();
+        let png_pos = paths.iter().position(|p| p.ends_with("firefox.png")).unwrap();
+        assert!(svg_pos < png_pos, "SVG must be offered before PNG");
+        assert!(paths.iter().any(|p| p.to_string_lossy().contains("assets/icons/WhiteSur/firefox.svg")));
+    }
+
+    #[test]
+    fn icon_category_fallback_maps_and_resolves() {
+        // The mapping (pure): freedesktop main categories land on
+        // glyphs both vendored themes ship.
+        assert_eq!(IconCache::category_icon("Game;"), Some("applications-games"));
+        assert_eq!(IconCache::category_icon("Utility;Office;"), Some("applications-utilities"));
+        // v0.0.15: the specific additional category wins over the main one.
+        assert_eq!(IconCache::category_icon("AudioVideo;Player;"), Some("multimedia-player"));
+        assert_eq!(IconCache::category_icon("Utility;TextEditor;"), Some("text-editor"));
+        assert_eq!(IconCache::category_icon("Network;WebBrowser;"), Some("web-browser"));
+        assert_eq!(IconCache::category_icon("AudioVideo;"), Some("applications-multimedia"));
+        assert_eq!(IconCache::category_icon("Settings;"), Some("preferences-system"));
+        assert_eq!(IconCache::category_icon(""), None);
+        assert_eq!(IconCache::category_icon("SomeRandomCategory;"), None);
+        // The resolution (needs the vendored set): a synthetic app
+        // whose Icon= is bogus but whose Categories=Game must
+        // resolve to the category glyph, NOT fall to the letter tile.
+        if !std::path::Path::new("assets/icons/WhiteSur/applications-games.svg").exists() {
+            return;
+        }
+        let mut c = IconCache::new("WhiteSur");
+        assert!(c.lookup("definitely-bogus-icon-xyz").is_none());
+        let surf = c
+            .lookup_app("definitely-bogus-icon-xyz", "Game;")
+            .expect("category glyph must resolve for a Game app with a bogus icon");
+        assert_eq!(surf.width(), ICON_RASTER_PX as i32);
+        // No category → no rescue: the tile stays the last resort.
+        let mut c2 = IconCache::new("WhiteSur");
+        assert!(c2.lookup_app("definitely-bogus-icon-xyz", "").is_none());
+    }
+
+    #[test]
+    fn icon_resolve_finds_vendored_svg() {
+        // The vendored WhiteSur set ships firefox.svg; resolving from
+        // the repo root (dev layout) must find and rasterise it.
+        // Skips silently when run outside the repo (no assets dir).
+        if !std::path::Path::new("assets/icons/WhiteSur/firefox.svg").exists() {
+            return;
+        }
+        let mut c = IconCache::new("WhiteSur");
+        let surf = c.lookup("firefox").expect("firefox icon resolves");
+        assert_eq!(surf.width(), ICON_RASTER_PX as i32);
+        // The dotted id resolves through the alias map to the same glyph.
+        let mut c2 = IconCache::new("WhiteSur");
+        assert!(c2.lookup("org.mozilla.firefox").is_some());
+        // LibreOffice start center resolves via its alias (v0.0.7 gap).
+        let mut c3 = IconCache::new("WhiteSur");
+        assert!(c3.lookup("libreoffice-startcenter").is_some());
+    }
+
+    /// v0.0.226 fixture: context/size layout + Inherits chain
+    /// (with a cycle) + symbolic-only icon + xpm icon + hicolor
+    /// custom fallback. This is the layout class that broke
+    /// every non-mac pack (audit B); it must not regress.
+    #[test]
+    fn freedesktop_resolver_fixture_context_size_inherits_symbolic_xpm() {
+        let base = std::env::temp_dir().join(format!(
+            "nx226-fixture-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let write = |rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        };
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#3366cc'/></svg>";
+        // Child pack: context/size layout, inherits Parent, and
+        // Parent inherits Child back (cycle must terminate).
+        write(
+            "icons/Child/index.theme",
+            "[Icon Theme]\nName=Child\nInherits=Parent,hicolor\nDirectories=apps/48,apps/16,places/64,symbolic/apps\n\n[apps/48]\nSize=48\nContext=Applications\nType=Scalable\nMaxSize=512\n\n[apps/16]\nSize=16\nContext=Applications\nType=Fixed\n\n[places/64]\nSize=64\nContext=Places\nType=Scalable\nMaxSize=512\n\n[symbolic/apps]\nSize=16\nContext=Applications\nType=Scalable\nMaxSize=512\n",
+        );
+        write("icons/Child/apps/48/terminal.svg", svg);
+        write("icons/Child/apps/16/terminal.svg", svg);
+        write("icons/Child/places/64/user-trash.svg", svg);
+        // Symbolic icon as PNG, not SVG: this test asserts
+        // symbolic classification + last-resort decode, and PNG
+        // decodes in-process. An SVG here made the test depend
+        // on a host rsvg-convert binary (a hard .deb Depends,
+        // but not a Cargo dependency): on a sandbox without it
+        // resolve_symbolic returned None and the test failed at
+        // clean HEAD, while passing wherever the tool happened
+        // to be installed. Keep the fixture hermetic.
+        {
+            let p = base.join("icons/Child/symbolic/apps/web-browser-symbolic.png");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let file = std::fs::File::create(&p).unwrap();
+            let mut enc = png::Encoder::new(file, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[0x33, 0x66, 0xcc, 0xff].repeat(16 * 16))
+                .unwrap();
+        }
+        // Parent pack: size/context layout.
+        write(
+            "icons/Parent/index.theme",
+            "[Icon Theme]\nName=Parent\nInherits=Child,hicolor\nDirectories=scalable/apps,48x48/apps\n\n[scalable/apps]\nSize=48\nContext=Applications\nType=Scalable\nMaxSize=512\n\n[48x48/apps]\nSize=48\nContext=Applications\nType=Fixed\n",
+        );
+        write("icons/Parent/scalable/apps/system-file-manager.svg", svg);
+        write(
+            "icons/Parent/48x48/apps/legacy-app.xpm",
+            "/* XPM */\nstatic char *x[] = {\n\"2 2 2 1\",\n\". c None\",\n\"# c #ff0000\",\n\"#.\",\n\".#\"};\n",
+        );
+        // hicolor custom art + a flat vendored-style pack.
+        write(
+            "icons/hicolor/index.theme",
+            "[Icon Theme]\nName=Hicolor\nHidden=true\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=48\nContext=Applications\nType=Scalable\nMaxSize=512\n",
+        );
+        write("icons/hicolor/scalable/apps/markhor-stickies.svg", svg);
+        write("nxicons/FlatPack/firefox.svg", svg);
+
+        let roots = IconRoots {
+            bases: vec![base.join("icons")],
+            flat_bases: vec![base.join("nxicons")],
+            pixmaps: base.join("pixmaps"),
+        };
+        let c = IconCache::with_roots("Child", roots.clone());
+        // context/size in the selected pack, largest first.
+        let (p, o) = c.resolve_origin("terminal").expect("terminal resolves");
+        assert_eq!(o, IconOrigin::Pack);
+        assert!(p.ends_with("Child/apps/48/terminal.svg"), "{p:?}");
+        // Inherits chain into Parent's size/context layout,
+        // reached via the file-manager alternate.
+        let (p, o) = c.resolve_origin("file-manager").expect("file-manager");
+        assert_eq!(o, IconOrigin::Pack);
+        assert!(p.ends_with("Parent/scalable/apps/system-file-manager.svg"), "{p:?}");
+        // Preview generics through alternates.
+        let (p, o) = c.resolve_origin("trash").expect("trash");
+        assert_eq!(o, IconOrigin::Pack);
+        assert!(p.ends_with("Child/places/64/user-trash.svg"), "{p:?}");
+        // Symbolic-only: classified Symbolic, never Pack, and
+        // the plain resolver does not return it as colour art.
+        let (_, o) = c.resolve_origin("firefox").expect("firefox symbolic");
+        assert_eq!(o, IconOrigin::Symbolic);
+        assert!(c.resolve("firefox").is_none());
+        assert!(c.resolve_symbolic("firefox").is_some());
+        // XPM decodes through the chain.
+        let (p, o) = c.resolve_origin("legacy-app").expect("xpm resolves");
+        assert_eq!(o, IconOrigin::Pack);
+        assert!(p.ends_with("legacy-app.xpm"), "{p:?}");
+        assert!(c.resolve("legacy-app").is_some());
+        // Custom hicolor art is Custom, not Pack (Sticky Notes rule).
+        let (_, o) = c.app_icon_origin("markhor-stickies").expect("stickies");
+        assert_eq!(o, IconOrigin::Custom);
+        // Flat vendored layout still wins for a flat pack.
+        let flat = IconCache::with_roots("FlatPack", roots);
+        let (p, o) = flat.resolve_origin("firefox").expect("flat firefox");
+        assert_eq!(o, IconOrigin::Pack);
+        assert!(p.ends_with("nxicons/FlatPack/firefox.svg"), "{p:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn icon_alternates_cover_preview_and_humanity_misses() {
+        assert_eq!(IconCache::icon_alternates("trash"), &["user-trash"]);
+        assert_eq!(IconCache::icon_alternates("firefox"), &["web-browser"]);
+        assert!(IconCache::icon_alternates("softwarecenter")
+            .contains(&"system-software-install"));
+        assert!(IconCache::icon_alternates("gnome-maps")
+            .contains(&"applications-geography"));
+        assert!(IconCache::icon_alternates("accessories-podcast")
+            .contains(&"applications-multimedia"));
+        assert!(IconCache::icon_alternates("accessories-document-viewer")
+            .contains(&"applications-viewers"));
+        assert!(IconCache::icon_alternates("rhythmbox").contains(&"music-player"));
+        assert!(IconCache::icon_alternates("image-viewer")
+            .contains(&"applications-photography"));
+        assert!(IconCache::icon_alternates("file-manager")
+            .contains(&"system-file-manager"));
+    }
+}

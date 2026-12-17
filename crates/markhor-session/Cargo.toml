@@ -1,0 +1,12 @@
+[package]
+name = "markhor-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-ipc = { path = "../markhor-ipc" }
+markhor-x11 = { path = "../markhor-x11" }
+x11rb.workspace = true
+serde_json.workspace = true

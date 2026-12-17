@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sticky Notes
+Comment=Sticky notes on the desktop
+Exec=markhor-stickies --new
+Icon=markhor-stickies
+Terminal=false
+Categories=Utility;

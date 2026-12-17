@@ -1,0 +1,157 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# markhor-terminal — the Markhor Terminal launcher (v0.0.10). Opens
+# xfce4-terminal running a mac-styled shell, session-scoped:
+# zsh (macOS's own shell) when installed — styled via ZDOTDIR
+# pointing at the shipped .zshrc — otherwise bash with the
+# shipped rcfile. The user's global shell config is never
+# touched. The colour profile comes from the xfconf channel /
+# terminalrc that markhor-session / Settings applies (v0.0.54:
+# xfce4-terminal >= 1.1 reads xfconf, not terminalrc).
+#
+# v0.0.52 live-window split panes: the DEFAULT window runs its
+# shell inside tmux (xfce4-terminal itself has tabs, no splits;
+# macOS Terminal splits a live window with Cmd+D), so the open
+# window can be split at any time: Ctrl+Alt+D side by side,
+# Ctrl+Alt+E stacked (Ctrl+Shift+Right/Down also work;
+# also Ctrl+B then | or -; dividers drag with the mouse). New panes open the same styled shell in the
+# current pane's directory. tmux runs on a dedicated socket
+# (-L markhor) so the shipped config/bindings always apply and
+# the user's own tmux server/sessions are never touched;
+# destroy-unattached means closing the window ends its session
+# — no orphaned sessions or shells. `--split` /
+# `--split-vertical` (v0.0.34) still open pre-split.
+# `--plain` (or MARKHOR_TERMINAL_NO_TMUX=1) opens a plain single
+# pane with no tmux. Without tmux installed the window opens
+# as a normal single pane and says so honestly on stderr.
+#
+# v0.0.54 tabs + menubar: new tabs (Ctrl+Shift+T) run
+# `markhor-terminal --tab-shell` via xfce4-terminal's custom-command
+# preference (set by apply_terminal_profile), so a tab is the
+# same split-capable styled shell as the first tab, on the
+# same dedicated tmux socket; closing the tab/window ends its
+# session (destroy-unattached). --plain exports
+# MARKHOR_TERMINAL_NO_TMUX=1 into the window's environment so its
+# tabs stay plain too. The in-window menubar is hidden unless
+# terminal.toml sets show_menubar = true (macOS Terminal has
+# none; Settings -> Appearance -> "Show Terminal menu bar").
+# --disable-server keeps each window its own xfce4-terminal
+# process, so that per-window environment (plain opt-out,
+# ZDOTDIR) is never inherited from an earlier window.
+SPLIT=""
+PLAIN=""
+WORKDIR=""
+TAB_SHELL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --split|--split-horizontal) SPLIT="-h" ;;
+        --split-vertical) SPLIT="-v" ;;
+        --plain|--no-tmux) PLAIN=1 ;;
+        --tab-shell) TAB_SHELL=1 ;;
+        --working-directory=*) WORKDIR=${1#--working-directory=} ;;
+        --working-directory)
+            shift
+            [ $# -gt 0 ] || { echo "markhor-terminal: --working-directory needs a directory" >&2; exit 2; }
+            WORKDIR=$1
+            ;;
+        -h|--help)
+            echo "Usage: markhor-terminal [--split|--split-vertical] [--plain] [--working-directory=DIR]"
+            echo "  Default: split-capable window (Ctrl+Alt+D side by side, Ctrl+Alt+E stacked;"
+            echo "  Ctrl+Shift+T new tab, also split-capable; no in-window menubar)."
+            echo "  --plain: single pane, no tmux (also MARKHOR_TERMINAL_NO_TMUX=1); tabs stay plain."
+            exit 0
+            ;;
+        *)
+            echo "markhor-terminal: unknown option: $1 (try --help)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+[ -n "${MARKHOR_TERMINAL_NO_TMUX:-}" ] && PLAIN=1
+# A split request and --plain contradict; the explicit split wins.
+if [ -n "$SPLIT" ]; then PLAIN=""; unset MARKHOR_TERMINAL_NO_TMUX; fi
+# Plain windows export the opt-out so their new tabs (which run
+# --tab-shell in this window's environment) stay plain.
+[ -n "$PLAIN" ] && export MARKHOR_TERMINAL_NO_TMUX=1
+
+if command -v zsh >/dev/null 2>&1; then
+    ZDOTDIR=/usr/share/markhor/shell
+    # Development fallback (uninstalled tree).
+    [ -f "$ZDOTDIR/.zshrc" ] || ZDOTDIR="$(dirname "$0")/../../assets/shell"
+    export ZDOTDIR
+    SHELL_CMD="zsh -i"
+else
+    RC=/usr/share/markhor/shell/markhor.bashrc
+    [ -f "$RC" ] || RC="$(dirname "$0")/../../assets/shell/markhor.bashrc"
+    SHELL_CMD="bash --rcfile $RC -i"
+fi
+
+CONF=/usr/share/markhor/terminal/markhor.tmux.conf
+[ -f "$CONF" ] || CONF="$(dirname "$0")/markhor.tmux.conf"
+
+# --- New-tab shell (xfce4-terminal custom command) ---
+# Runs INSIDE the new tab: no window of its own. Same tmux
+# socket/config/destroy-unattached contract as the first tab.
+if [ -n "$TAB_SHELL" ]; then
+    if [ -z "$PLAIN" ] && command -v tmux >/dev/null 2>&1; then
+        STARTDIR=$PWD
+        # macOS opens a new tab in the current tab's folder.
+        # xfce4-terminal starts the tab command in the window's
+        # launch directory, so when exactly one Markhor Terminal
+        # session exists, adopt its active pane's directory.
+        SESSIONS=$(tmux -L markhor list-sessions -F '#{session_name}' 2>/dev/null)
+        COUNT=$(printf '%s\n' "$SESSIONS" | grep -c . || true)
+        if [ "$COUNT" = "1" ]; then
+            PANE_DIR=$(tmux -L markhor display-message -p -t "$SESSIONS" '#{pane_current_path}' 2>/dev/null)
+            [ -n "$PANE_DIR" ] && [ -d "$PANE_DIR" ] && STARTDIR=$PANE_DIR
+        fi
+        unset TMUX TMUX_PANE
+        # shellcheck disable=SC2086
+        exec tmux -L markhor -f "$CONF" new-session -s "markhor-term-$$" -c "$STARTDIR" $SHELL_CMD \; set-option -g default-command "$SHELL_CMD"
+    fi
+    # --plain window, or tmux absent (the window already said so
+    # on stderr at launch): a plain styled shell in the tab.
+    # shellcheck disable=SC2086
+    exec $SHELL_CMD
+fi
+
+# Menubar token (terminal.toml show_menubar, default hidden).
+MENUBAR_FLAG=--hide-menubar
+TCFG="${XDG_CONFIG_HOME:-$HOME/.config}/markhor/terminal.toml"
+if [ -f "$TCFG" ] && grep -Eq '^[[:space:]]*show_menubar[[:space:]]*=[[:space:]]*true' "$TCFG"; then
+    MENUBAR_FLAG=--show-menubar
+fi
+
+# xfce4-terminal arguments shared by every window path.
+set -- --disable-server "$MENUBAR_FLAG"
+[ -n "$WORKDIR" ] && set -- "$@" --working-directory="$WORKDIR"
+STARTDIR=${WORKDIR:-$PWD}
+# Single-quote STARTDIR for the tmux command string that
+# xfce4-terminal parses (paths with spaces must survive).
+QDIR=$(printf '%s' "$STARTDIR" | sed "s/'/'\\\\''/g")
+
+if [ -z "$PLAIN" ]; then
+    if command -v tmux >/dev/null 2>&1; then
+        SESSION="markhor-term-$$"
+        SPLIT_PART=""
+        if [ -n "$SPLIT" ]; then
+            echo "MARKHOR_TERMINAL_SPLIT session=$SESSION dir=$SPLIT"
+            SPLIT_PART=" \\; split-window $SPLIT -c '$QDIR' '$SHELL_CMD' \\; select-pane -t 0"
+        else
+            echo "MARKHOR_TERMINAL session=$SESSION mode=live-split keys=ctrl+alt+d,ctrl+alt+e"
+        fi
+        # Never nest inside a caller's tmux: this is a new GUI
+        # window on our own dedicated server.
+        unset TMUX TMUX_PANE
+        # default-command makes live splits (keybindings) open
+        # the same styled shell as the first pane.
+        exec xfce4-terminal "$@" --command="tmux -L markhor -f $CONF new-session -s $SESSION -c '$QDIR' '$SHELL_CMD' \\; set-option -g default-command '$SHELL_CMD'$SPLIT_PART"
+    fi
+    if [ -n "$SPLIT" ]; then
+        echo "markhor-terminal: split panes need tmux (not installed) — opening a single pane" >&2
+    else
+        echo "markhor-terminal: live split panes need tmux (not installed) — opening a single pane" >&2
+    fi
+fi
+exec xfce4-terminal "$@" --command="$SHELL_CMD"

@@ -1,0 +1,12 @@
+[package]
+name = "markhor-x11"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+x11rb.workspace = true
+
+[dev-dependencies]
+png.workspace = true

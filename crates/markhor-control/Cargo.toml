@@ -1,0 +1,20 @@
+[package]
+name = "markhor-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "markhor-control"
+path = "src/main.rs"
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-x11 = { path = "../markhor-x11" }
+markhor-ipc = { path = "../markhor-ipc" }
+markhor-theme = { path = "../markhor-theme" }
+markhor-appkit = { path = "../markhor-appkit" }
+markhor-render = { path = "../markhor-render" }
+x11rb.workspace = true
+cairo = { version = "0.20", package = "cairo-rs" }
+serde_json.workspace = true
