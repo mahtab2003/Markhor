@@ -225,6 +225,30 @@ No sounds, fonts or third-party source code are bundled; sounds and
 fonts come from your system packages, and Rust crates are fetched at
 build time.
 
+## The complete manual (PDF)
+
+One document, five books: **Getting Started Guide, Instruction Manual
+and Guide, Operating Instructions, Reference Manual** (every
+configuration file, all 220 metric tokens, `markhorctl`) and
+**Service and Repair Manual** — plus the licence and the no-liability
+terms. 43 pages, A4, for Markhor 0.1:
+
+**[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
+(2.2 MB, also linked from the website's Downloads and Guides pages).
+Read the notice on page 3 before installing.
+
+## No warranty and no liability
+
+**Markhor is a hobby project**, developed with AI-assisted coding under human direction by Mahtab Hassan (NXTSDEV). **Errors and issues are expected.** It is a first release, not a stable or commercially supported product, and no support, maintenance or fitness for any particular purpose is promised.
+
+Markhor, this manual and the Markhor website are provided **“AS IS”, without warranty of any kind, express or implied** — including, but not limited to, any implied warranties of merchantability, fitness for a particular purpose, title or non-infringement. The entire risk as to the quality and performance of the software is with you.
+
+**NXTSDEV, Mahtab Hassan and the contributors retain no liability whatsoever for damages of any sort arising from the use, installation, inability to use, or misuse of Markhor** — including data loss or corruption, system or hardware damage, loss of profits or any other financial loss, business interruption, loss of goodwill, and any indirect, incidental, special, exemplary or consequential damages — **even if advised of the possibility of such damages**. If the software proves defective, you assume the entire cost of any servicing, repair or correction.
+
+**Use it entirely at your own risk. Back up your data before installing**, keep your existing desktop session installed, and try Markhor in a virtual machine or a second session first if the machine matters to you.
+
+This notice is aligned with **sections 15 (Disclaimer of Warranty) and 16 (Limitation of Liability) of the GNU General Public License, version 3**, under which Markhor is licensed (GPL-3.0-or-later). The full licence text is in the repository. Where applicable law does not allow a limitation of liability in full, liability is limited to the greatest extent that law permits.
+
 ## Disclaimer
 
 Markhor is an independent open-source project by NXTSDEV. It is not
