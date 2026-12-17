@@ -148,10 +148,19 @@ check "charge-limit"  'charge_limit_commit'          crates/markhor-settings/src
 check "kb-delay"      'hslider:kb-delay'             crates/markhor-session/src/main.rs 'repeat_delay'
 check "accel-speed"   'hslider:accel-speed'          crates/markhor-session/src/main.rs 'accel_speed'
 
+# v0.0.248 Login Screen: every control writes login.toml,
+# markhor-lock is the consumer for each field group.
+check "login-set:"    'strip_prefix("login-set:")'    crates/markhor-lock/src/main.rs 'LoginCfg::load'
+check "login-toggle:" 'strip_prefix("login-toggle:")' crates/markhor-lock/src/main.rs 'show_power'
+check "login-step:"   'strip_prefix("login-step:")'   crates/markhor-core/src/login.rs 'offset_x'
+check "login-pick"    '"login-pick-avatar"'           crates/markhor-lock/src/main.rs 'avatar_image'
+check "login-greeting" '"login-greeting-save"'        crates/markhor-lock/src/main.rs 'greeting'
+check "login-reset"   '"login-reset"'                 crates/markhor-core/src/login.rs 'login.toml'
+
 # The sidebar page list itself: every PAGES id must have a renderer
 # (appearance/keyboard/about are dedicated; the rest go through
 # page_placeholder's match — assert each id appears there or in draw).
-for id in theme-editor accessibility login-items default-apps control-center appearance motion desktop-dock panel-items network bluetooth sound displays keyboard mouse scrolling battery privacy lockscreen notifications spotlight users about; do
+for id in theme-editor accessibility login-items default-apps control-center appearance motion desktop-dock panel-items network bluetooth sound displays keyboard mouse scrolling battery privacy lockscreen login-screen notifications spotlight users about; do
     if ! grep -q "\"$id\"" crates/markhor-settings/src/main.rs; then
         echo "WIRING_FAIL: settings page '$id' missing"
         FAIL=1
@@ -168,4 +177,4 @@ if ! sh "$(dirname "$0")/audit-text-scale.sh" >/dev/null; then
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1
-echo "SETTINGS_WIRING_OK controls=106 pages=23"
+echo "SETTINGS_WIRING_OK controls=112 pages=24"

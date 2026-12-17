@@ -208,6 +208,8 @@ struct Settings {
     printer_name_c: usize,
     printer_uri: String,
     printer_uri_c: usize,
+    login_greeting: String,
+    login_greeting_c: usize,
     user_sel: String,
     dt_sel: Option<(i32, u32, u32, u32, u32)>,
     dbl_last: Option<std::time::Instant>,
@@ -383,6 +385,7 @@ fn page_glyph(id: &str) -> Option<&'static str> {
         "battery" => "lucide:battery-medium",
         "privacy" => "lucide:shield",
         "lockscreen" => "lucide:lock",
+        "login-screen" => "lucide:eye",
         "notifications" => "lucide:bell",
         "spotlight" => "lucide:search",
         "users" => "lucide:users",
@@ -427,6 +430,7 @@ const PAGES: &[(&str, &str, &str)] = &[
     ("privacy", "Privacy & Security", "#ff9f0a"),
     ("accessibility", "Accessibility", "#0a84ff"),
     ("lockscreen", "Lock Screen", "#ffd60a"),
+    ("login-screen", "Login Screen", "#5e5ce6"),
     ("notifications", "Notifications", "#ff453a"),
     ("spotlight", "Moonlight", "#30d158"),
     ("users", "Users", "#bf5af2"),
@@ -461,6 +465,7 @@ fn page_keywords(id: &str) -> &'static str {
         "motion" => "animation speed reduce motion durations preview frame rate performance",
         "desktop-dock" => "dock magnification autohide reserve space overlay floating recents running minimise hot corners position",
         "lockscreen" => "lock idle sleep saver password wake",
+        "login-screen" => "login lock box position avatar picture clock greeting wallpaper logo power card customise customize",
         "screen-saver" => "saver idle sleep lock",
         _ => "",
     }
@@ -906,6 +911,226 @@ fn switch_wrap_layout(lines: i32, line_h: i32,
 /// and heading position for every Settings page,
 /// from the settings_page_top / settings_heading_gap
 /// tokens (was 52/60/64 by page). Pure.
+
+/// v0.0.248 Login Screen choices: (key, title,
+/// [(value, label, detail)]). One table for the
+/// page buttons and the preview modal.
+fn login_choices(key: &str) -> (&'static str, &'static [(&'static str, &'static str, &'static str)]) {
+    match key {
+        "position" => ("Login Box Position", &[
+            ("center", "Centre", "The login box sits in the middle of the screen."),
+            ("left", "Left", "The login box hugs the left edge."),
+            ("right", "Right", "The login box hugs the right edge."),
+            ("top", "Top", "The login box sits near the top."),
+            ("bottom", "Bottom", "The login box sits near the bottom."),
+        ]),
+        "style" => ("Login Box Style", &[
+            ("none", "No Box", "Picture and password float on the wallpaper, the classic look."),
+            ("card", "Card", "A frosted theme card behind the login controls."),
+            ("minimal", "Minimal", "A thin outline and a light scrim, nothing more."),
+        ]),
+        "avatar_shape" => ("User Picture Shape", &[
+            ("circle", "Circle", "A round user picture."),
+            ("squircle", "Squircle", "A rounded-square user picture."),
+        ]),
+        "clock_position" => ("Clock Position", &[
+            ("top", "Top Centre", "Date and clock at the top of the screen."),
+            ("above", "Above Login Box", "Date and clock travel with the login box."),
+            ("hidden", "Hidden", "No clock on the login screen."),
+        ]),
+        "clock_format" => ("Clock Format", &[
+            ("24", "24-Hour", "For example 17:45."),
+            ("12", "12-Hour", "For example 5:45 PM."),
+        ]),
+        "logo_position" => ("Logo Position", &[
+            ("below", "Below Login Box", "The Markhor logo under the password field."),
+            ("top-left", "Top Left", "The Markhor logo in the top-left corner."),
+            ("bottom", "Bottom Centre", "The Markhor logo centred at the bottom."),
+        ]),
+        _ => ("Login Accent", &[
+            ("theme", "Theme", "Follow the desktop accent colour."),
+            ("blue", "Blue", "Blue password ring."),
+            ("green", "Green", "Green password ring."),
+            ("orange", "Orange", "Orange password ring."),
+            ("pink", "Pink", "Pink password ring."),
+            ("graphite", "Graphite", "Graphite password ring."),
+        ]),
+    }
+}
+
+fn login_value_label(key: &str, value: &str) -> String {
+    login_choices(key).1.iter()
+        .find(|(v, _, _)| *v == value)
+        .map(|(_, l, _)| l.to_string())
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// v0.0.248: mini login screen, painted with the
+/// SAME pure layout markhor-lock uses (1280x720
+/// design space scaled into `rect`), so the
+/// Settings preview and the real lock screen can
+/// never disagree. Pure paint, writes nothing.
+fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32),
+                       c: &markhor_core::login::LoginCfg,
+                       m: &markhor_theme::Metrics, t: &Theme) {
+    use markhor_core::login::login_layout;
+    let (dw, dh) = (1280.0f64, 720.0f64);
+    let s = (rect.2 as f64 / dw).min(rect.3 as f64 / dh).max(0.01);
+    let ox = rect.0 as f64 + (rect.2 as f64 - dw * s) / 2.0;
+    let oy = rect.1 as f64 + (rect.3 as f64 - dh * s) / 2.0;
+    let _ = ctx.save();
+    markhor_render::rounded_rect(ctx, ox, oy, dw * s, dh * s, 12.0);
+    ctx.clip();
+    ctx.translate(ox, oy);
+    ctx.scale(s, s);
+    let mut spec = markhor_theme::wallpaper::Store::load().effective(0, t);
+    if !c.wallpaper_image.is_empty() {
+        spec.source = markhor_theme::wallpaper::Source::Image {
+            file: c.wallpaper_image.clone() };
+        spec.change_with_appearance = false;
+        spec.dark_file = None;
+    }
+    markhor_render::paint_wallpaper(ctx, &spec, t, 0.0, 0.0, dw, dh);
+    if c.wallpaper_blur || c.wallpaper_dim > 0.0 {
+        // The real screen frost-blurs; the preview
+        // shows the dim plus a light scrim so blur
+        // on/off still reads at this size.
+        let a = c.wallpaper_dim + if c.wallpaper_blur { 0.12 } else { 0.0 };
+        markhor_render::set(ctx, Rgba(0.0, 0.0, 0.0, a.min(0.9)));
+        ctx.rectangle(0.0, 0.0, dw, dh);
+        let _ = ctx.fill();
+    }
+    let l = login_layout(1280, 720, c);
+    let white = Rgba(1.0, 1.0, 1.0, 0.96);
+    let ink = if c.style == "card" { t.colors.c(&t.colors.text) } else { white };
+    let accent = c.accent_hex().map(|h| t.colors.c(h))
+        .unwrap_or_else(|| t.colors.c(&t.colors.accent));
+    let centred = |cx: f64, y: f64, size: f64, wgt: markhor_render::Weight,
+                   col: Rgba, text: &str| {
+        markhor_render::draw_text_box(ctx, cx - 400.0, y, 800.0,
+            &m.font_family, size, wgt, col, text, true);
+    };
+    if c.clock_position != "hidden" {
+        if c.show_date {
+            centred(l.clock_cx, l.date_y, 26.0,
+                markhor_render::Weight::Semibold, white, "Wednesday, December 17");
+        }
+        centred(l.clock_cx, l.clock_y, 82.0, markhor_render::Weight::Bold,
+            white, if c.clock_format == "12" { "5:45 PM" } else { "17:45" });
+    }
+    if c.style == "card" {
+        markhor_render::fill_rounded(ctx, l.box_x as f64, l.box_y as f64,
+            l.box_w as f64, l.box_h as f64, c.box_radius,
+            t.colors.c(&t.colors.surface).with_alpha(c.box_opacity));
+        markhor_render::stroke_rounded(ctx, l.box_x as f64, l.box_y as f64,
+            l.box_w as f64, l.box_h as f64, c.box_radius,
+            t.colors.c(&t.colors.border).with_alpha(0.7), 1.5);
+    } else if c.style == "minimal" {
+        markhor_render::fill_rounded(ctx, l.box_x as f64, l.box_y as f64,
+            l.box_w as f64, l.box_h as f64, c.box_radius,
+            Rgba(0.0, 0.0, 0.0, c.box_opacity * 0.35));
+        markhor_render::stroke_rounded(ctx, l.box_x as f64, l.box_y as f64,
+            l.box_w as f64, l.box_h as f64, c.box_radius,
+            Rgba(1.0, 1.0, 1.0, 0.55), 1.5);
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    if c.show_avatar {
+        let size = c.avatar_size as f64;
+        let (ax, ay) = (l.cx - size / 2.0, l.avatar_y as f64);
+        let radius = if c.avatar_shape == "squircle" { size * 0.28 } else { size / 2.0 };
+        let pic = if !c.avatar_image.is_empty() {
+            Some(std::path::PathBuf::from(&c.avatar_image))
+        } else {
+            let f = markhor_core::home_dir().join(".face");
+            f.exists().then_some(f)
+        }.and_then(|p| markhor_render::load_image_surface(&p));
+        if let Some(surf) = pic {
+            let _ = ctx.save();
+            markhor_render::rounded_rect(ctx, ax, ay, size, size, radius);
+            ctx.clip();
+            let (iw, ih) = (surf.width() as f64, surf.height() as f64);
+            let sc = (size / iw.max(1.0)).max(size / ih.max(1.0));
+            ctx.translate(ax + (size - iw * sc) / 2.0, ay + (size - ih * sc) / 2.0);
+            ctx.scale(sc, sc);
+            let _ = ctx.set_source_surface(&surf, 0.0, 0.0);
+            let _ = ctx.paint();
+            let _ = ctx.restore();
+        } else {
+            markhor_render::fill_rounded(ctx, ax, ay, size, size, radius,
+                t.colors.c(&t.colors.surface).with_alpha(0.92));
+            let initial: String = user.chars().next().unwrap_or('?')
+                .to_uppercase().collect();
+            markhor_render::draw_text_box_vcenter(ctx, ax, ay, size, size,
+                &m.font_family, size * 0.44, markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text), &initial, true);
+        }
+    }
+    if !c.greeting.is_empty() {
+        centred(l.cx, l.greeting_y as f64, 24.0,
+            markhor_render::Weight::Normal, ink, &c.greeting);
+    }
+    if c.show_username {
+        centred(l.cx, l.user_y as f64, 28.0,
+            markhor_render::Weight::Semibold, ink, &user);
+    }
+    markhor_render::fill_rounded(ctx, l.cx - l.pill_w / 2.0, l.pill_y as f64,
+        l.pill_w, 34.0, 17.0, Rgba(1.0, 1.0, 1.0, 0.92));
+    markhor_render::stroke_rounded(ctx, l.cx - l.pill_w / 2.0, l.pill_y as f64,
+        l.pill_w, 34.0, 17.0, accent, 2.5);
+    markhor_render::draw_text_box_vcenter(ctx, l.cx - l.pill_w / 2.0,
+        l.pill_y as f64, l.pill_w, 34.0, &m.font_family, m.font_size + 6.0,
+        markhor_render::Weight::Normal, Rgba(0.42, 0.42, 0.46, 1.0),
+        "Enter Password", true);
+    if c.show_logo {
+        let _ = markhor_render::draw_logo(ctx, l.logo_x as f64, l.logo_y as f64,
+            c.logo_size as f64, true);
+    }
+    if c.show_power {
+        for (i, label) in ["Sleep", "Restart", "Shut Down"].iter().enumerate() {
+            let x = 1280.0 - 28.0 - (3 - i) as f64 * 114.0 + 10.0;
+            markhor_render::fill_rounded(ctx, x, l.power_y as f64, 104.0, 36.0,
+                18.0, Rgba(0.0, 0.0, 0.0, 0.38));
+            markhor_render::stroke_rounded(ctx, x, l.power_y as f64, 104.0, 36.0,
+                18.0, Rgba(1.0, 1.0, 1.0, 0.5), 1.5);
+            markhor_render::draw_text_box_vcenter(ctx, x, l.power_y as f64,
+                104.0, 36.0, &m.font_family, m.font_size + 6.0,
+                markhor_render::Weight::Semibold, white, label, true);
+        }
+    }
+    let _ = ctx.restore();
+    markhor_render::stroke_rounded(ctx, ox, oy, dw * s, dh * s, 12.0,
+        t.colors.c(&t.colors.border), 1.0);
+}
+
+/// Cached wrapper: Settings repaints content in bands,
+/// and the preview decodes a wallpaper — render once
+/// per (config, rect, theme), then blit.
+fn paint_login_preview(ctx: &cairo::Context, rect: (i32, i32, i32, i32),
+                       c: &markhor_core::login::LoginCfg,
+                       m: &markhor_theme::Metrics, t: &Theme) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(String, cairo::ImageSurface)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let key = format!("{:?}|{}x{}|{}|{}|{}", c, rect.2, rect.3, t.mode,
+        t.colors.accent, t.colors.surface);
+    let surf = CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let surf = markhor_render::new_surface(rect.2.max(1), rect.3.max(1));
+            if let Ok(cctx) = cairo::Context::new(&surf) {
+                paint_login_preview_uncached(&cctx, (0, 0, rect.2, rect.3), c, m, t);
+            }
+            *slot = Some((key, surf));
+        }
+        slot.as_ref().unwrap().1.clone()
+    });
+    let _ = ctx.save();
+    let _ = ctx.set_source_surface(&surf, rect.0 as f64, rect.1 as f64);
+    let _ = ctx.paint();
+    let _ = ctx.restore();
+}
+
 fn page_top(m: &markhor_theme::Metrics) -> i32 {
     m.settings_page_top.max(0)
 }
@@ -1160,6 +1385,8 @@ enum ModalKind {
     UserType(String),
     ProxyMode,
     CapsRemap,
+    /// v0.0.248: login.toml string key.
+    Login(String),
 }
 
 impl ModalKind {
@@ -1195,6 +1422,7 @@ impl ModalKind {
             ModalKind::UserType(u) => format!("user-type:{}", u),
             ModalKind::ProxyMode => "proxy-mode".into(),
             ModalKind::CapsRemap => "caps-remap".into(),
+            ModalKind::Login(k) => format!("login:{}", k),
         }
     }
     // v0.0.229: no modal kind has a raw path field any
@@ -1340,6 +1568,7 @@ fn modal_dispatch_action(kind: &ModalKind, value: &str) -> String {
         ModalKind::UserType(u) => format!("host:user-type:{}:{}", u, value),
         ModalKind::ProxyMode => format!("host:proxy-mode:{}", value),
         ModalKind::CapsRemap => format!("host:caps-remap:{}", value),
+        ModalKind::Login(k) => format!("login-set:{}:{}", k, value),
     }
 }
 
@@ -6917,6 +7146,19 @@ let mut bx = x;
                             }
                         }
                     }
+                    4 | 5 => {
+                        if markhor_render::load_image_surface(&path).is_none() {
+                            self.status = "That file is not a readable image".into();
+                        } else {
+                            let key = if self.panel_purpose == 4 { "avatar_image" } else { "wallpaper_image" };
+                            self.cfg_set("login.toml", key,
+                                serde_json::json!(path.to_string_lossy().to_string()));
+                            self.status = if self.panel_purpose == 4 {
+                                "Login picture updated".into()
+                            } else { "Login wallpaper updated".into() };
+                            println!("SETTINGS_LOGIN_IMAGE key={} path={}", key, path.display());
+                        }
+                    }
                     _ => match std::fs::read_to_string(&path) {
                         Ok(text) => {
                             self.te_snapshot_take();
@@ -7441,6 +7683,7 @@ let mut bx = x;
                 self.button(ctx, x, ny, 200, "Lock Now", false,
                     "host:lock-now", m, t);
             }
+            "login-screen" => self.page_login_screen(ctx, x, cw, m, t),
             "battery" => self.page_battery(ctx, x, cw, m, t),
             "accessibility" => {
                 // v0.0.154 (owner video review item 5): the
@@ -7858,6 +8101,7 @@ let mut bx = x;
             "proxy-port" => (self.proxy_port.clone(), self.proxy_port_c),
             "printer-name" => (self.printer_name.clone(), self.printer_name_c),
             "printer-uri" => (self.printer_uri.clone(), self.printer_uri_c),
+            "login-greeting" => (self.login_greeting.clone(), self.login_greeting_c),
             _ => (self.manual_time.clone(), self.manual_time_c),
         };
         let focused = self.host_focus == Some(field);
@@ -9024,6 +9268,202 @@ let mut bx = x;
              seconds or they revert; kept settings and scaling are \
              saved to display.toml and re-applied at login.".into(),
         ], m, t);
+    }
+
+    /// v0.0.248 Login Screen (owner order): restructure
+    /// and customise the login screen — box position,
+    /// style, user picture, clock, wallpaper, logo,
+    /// power buttons, greeting, accent. Every control
+    /// writes login.toml, which markhor-lock reads on
+    /// every draw; multi-value fields open the preview
+    /// modal (Apply/Cancel, cancel writes nothing).
+    /// Honest scope, said on the page: this is
+    /// Markhor's own lock screen; the LightDM greeter
+    /// before login is LightDM's, Markhor ships no
+    /// greeter of its own yet.
+    fn page_login_screen(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
+                         m: &markhor_theme::Metrics, t: &Theme) {
+        let c = markhor_core::login::LoginCfg::load();
+        let pitch = m.form_row_height;
+        let mut y = page_top(m);
+        let pw = cw.min(440);
+        let ph = pw * 9 / 16;
+        paint_login_preview(ctx, (x, y, pw, ph), &c, m, t);
+        y += ph + m.spacing_md;
+        macro_rules! choice {
+            ($label:expr, $key:expr) => {{
+                self.row_label_w(ctx, x, y, 190.0, m, t, $label);
+                let text = format!("{} — change",
+                    login_value_label($key, c.get_str($key)));
+                self.button(ctx, x + 200, y, 220, &text, false,
+                    &format!("modal:login:{}", $key), m, t);
+                y += pitch;
+            }};
+        }
+        macro_rules! stepper {
+            ($label:expr, $key:expr, $value:expr) => {{
+                self.row_label_w(ctx, x, y, 190.0, m, t, $label);
+                self.button(ctx, x + 200, y, 30, "−", false,
+                    &format!("login-step:{}:-", $key), m, t);
+                markhor_render::draw_text_box_vcenter(ctx, (x + 238) as f64,
+                    y as f64, 90.0, m.settings_control_height as f64,
+                    &m.font_family, m.font_size, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), &$value, true);
+                self.button(ctx, x + 336, y, 30, "+", false,
+                    &format!("login-step:{}:+", $key), m, t);
+                y += pitch;
+            }};
+        }
+        macro_rules! switch {
+            ($label:expr, $key:expr, $on:expr) => {{
+                let extra = self.switch_row(ctx, x, y, $label, $on,
+                    &format!("login-toggle:{}", $key), m, t);
+                y += pitch + extra;
+            }};
+        }
+        choice!("Login box position", "position");
+        stepper!("Horizontal offset", "offset_x", format!("{} px", c.offset_x));
+        stepper!("Vertical offset", "offset_y", format!("{} px", c.offset_y));
+        choice!("Box style", "style");
+        stepper!("Box opacity", "box_opacity", format!("{}%", (c.box_opacity * 100.0).round() as i32));
+        stepper!("Box corner radius", "box_radius", format!("{} px", c.box_radius as i32));
+        switch!("Show user picture", "show_avatar", c.show_avatar);
+        stepper!("Picture size", "avatar_size", format!("{} px", c.avatar_size));
+        choice!("Picture shape", "avatar_shape");
+        self.row_label_w(ctx, x, y, 190.0, m, t, "Custom picture");
+        self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-avatar", m, t);
+        if !c.avatar_image.is_empty() {
+            self.button(ctx, x + 360, y, 80, "Clear", false, "login-clear-avatar", m, t);
+        }
+        y += pitch;
+        switch!("Show user name", "show_username", c.show_username);
+        self.row_label_w(ctx, x, y, 190.0, m, t, "Greeting");
+        self.host_field(ctx, x + 200, y, 190, "login-greeting",
+            "Optional greeting text", false, m, t);
+        self.button(ctx, x + 398, y, 70, "Save", false, "login-greeting-save", m, t);
+        y += pitch;
+        choice!("Clock position", "clock_position");
+        choice!("Clock format", "clock_format");
+        switch!("Show date", "show_date", c.show_date);
+        self.row_label_w(ctx, x, y, 190.0, m, t, "Own wallpaper");
+        self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-wallpaper", m, t);
+        if !c.wallpaper_image.is_empty() {
+            self.button(ctx, x + 360, y, 80, "Clear", false, "login-clear-wallpaper", m, t);
+        }
+        y += pitch;
+        switch!("Blur wallpaper", "wallpaper_blur", c.wallpaper_blur);
+        stepper!("Dim wallpaper", "wallpaper_dim", format!("{}%", (c.wallpaper_dim * 100.0).round() as i32));
+        switch!("Show Markhor logo", "show_logo", c.show_logo);
+        stepper!("Logo size", "logo_size", format!("{} px", c.logo_size));
+        choice!("Logo position", "logo_position");
+        switch!("Sleep / Restart / Shut Down buttons", "show_power", c.show_power);
+        choice!("Accent", "accent");
+        self.button(ctx, x, y, 200, "Lock Now to See It", false, "host:lock-now", m, t);
+        self.button(ctx, x + 212, y, 180, "Reset Defaults", false, "login-reset", m, t);
+        y += pitch;
+        let lines = [
+            "These settings shape Markhor's own lock screen,".to_string(),
+            "  applied live from login.toml. The LightDM".to_string(),
+            "  greeter shown before you log in is LightDM's —".to_string(),
+            "  Markhor does not ship a greeter of its own yet,".to_string(),
+            "  so that first screen is not restyled here.".to_string(),
+        ];
+        let end = self.info_lines(ctx, x, y, &lines, m, t);
+        self.content_bottom = self.content_bottom.max(end);
+    }
+
+    /// v0.0.248 login.toml dispatch. Returns true when
+    /// the action was a login action.
+    fn login_dispatch(&mut self, action: &str) -> bool {
+        let c = markhor_core::login::LoginCfg::load();
+        if let Some(rest) = action.strip_prefix("login-set:") {
+            if let Some((key, value)) = rest.split_once(':') {
+                let mut probe = c.clone();
+                if probe.set_str(key, value)
+                    && login_choices(key).1.iter().any(|(v, _, _)| *v == value) {
+                    self.cfg_set("login.toml", key, serde_json::json!(value));
+                    self.status = format!("{}: {}",
+                        login_choices(key).0, login_value_label(key, value));
+                    println!("SETTINGS_LOGIN set {}={}", key, value);
+                }
+            }
+        } else if let Some(key) = action.strip_prefix("login-toggle:") {
+            let cur = match key {
+                "show_avatar" => c.show_avatar,
+                "show_username" => c.show_username,
+                "show_date" => c.show_date,
+                "wallpaper_blur" => c.wallpaper_blur,
+                "show_logo" => c.show_logo,
+                "show_power" => c.show_power,
+                _ => return true,
+            };
+            self.cfg_set("login.toml", key, serde_json::json!(!cur));
+            self.status = format!("Login screen {} {}",
+                key.replace('_', " "), if !cur { "on" } else { "off" });
+            println!("SETTINGS_LOGIN toggle {}={}", key, !cur);
+        } else if let Some(rest) = action.strip_prefix("login-step:") {
+            let (key, dir) = rest.rsplit_once(':').unwrap_or((rest, "+"));
+            let d = if dir == "-" { -1.0 } else { 1.0 };
+            let (value, shown): (serde_json::Value, String) = match key {
+                "offset_x" => { let v = (c.offset_x + 20 * d as i32).clamp(-600, 600);
+                    (serde_json::json!(v), format!("{} px", v)) }
+                "offset_y" => { let v = (c.offset_y + 20 * d as i32).clamp(-400, 400);
+                    (serde_json::json!(v), format!("{} px", v)) }
+                "box_opacity" => { let v = ((c.box_opacity + 0.05 * d) * 100.0).round() / 100.0;
+                    let v = v.clamp(0.15, 1.0);
+                    (serde_json::json!(v), format!("{}%", (v * 100.0) as i32)) }
+                "box_radius" => { let v = (c.box_radius + 4.0 * d).clamp(0.0, 48.0);
+                    (serde_json::json!(v), format!("{} px", v as i32)) }
+                "avatar_size" => { let v = (c.avatar_size + 8 * d as i32).clamp(40, 160);
+                    (serde_json::json!(v), format!("{} px", v)) }
+                "wallpaper_dim" => { let v = ((c.wallpaper_dim + 0.05 * d) * 100.0).round() / 100.0;
+                    let v = v.clamp(0.0, 0.85);
+                    (serde_json::json!(v), format!("{}%", (v * 100.0) as i32)) }
+                "logo_size" => { let v = (c.logo_size + 8 * d as i32).clamp(24, 128);
+                    (serde_json::json!(v), format!("{} px", v)) }
+                _ => return true,
+            };
+            self.cfg_set("login.toml", key, value);
+            self.status = format!("Login screen {}: {}", key.replace('_', " "), shown);
+            println!("SETTINGS_LOGIN step {} {}", key, shown);
+        } else if action == "login-pick-avatar" || action == "login-pick-wallpaper" {
+            let home = markhor_core::home_dir();
+            let start = if home.join("Pictures").is_dir() {
+                home.join("Pictures") } else { home };
+            let mut spec = markhor_appkit::PanelSpec::open_file(
+                if action == "login-pick-avatar" { "Choose a Picture" }
+                else { "Choose a Login Wallpaper" }, start);
+            spec.extensions = markhor_theme::wallpaper::IMAGE_EXTS
+                .iter().map(|e| e.to_string()).collect();
+            spec.filter_label = "Images".into();
+            spec.choose_label = "Choose".into();
+            self.panel_purpose = if action == "login-pick-avatar" { 4 } else { 5 };
+            self.panel = Some(markhor_appkit::OpenPanel::new(spec));
+            self.log_panel();
+        } else if action == "login-clear-avatar" {
+            self.cfg_set("login.toml", "avatar_image", serde_json::json!(""));
+            self.status = "Login picture: account picture or initial".into();
+        } else if action == "login-clear-wallpaper" {
+            self.cfg_set("login.toml", "wallpaper_image", serde_json::json!(""));
+            self.status = "Login wallpaper: desktop wallpaper".into();
+        } else if action == "login-greeting-save" {
+            let text: String = self.login_greeting.trim().chars().take(80).collect();
+            self.cfg_set("login.toml", "greeting", serde_json::json!(text));
+            self.status = if text.is_empty() { "Greeting cleared".into() }
+                else { format!("Greeting: {}", text) };
+            println!("SETTINGS_LOGIN greeting={:?}", text);
+        } else if action == "login-reset" {
+            let path = markhor_core::config_file("login.toml");
+            let _ = markhor_core::write_toml_json(&path, &serde_json::json!({}));
+            self.login_greeting.clear();
+            self.login_greeting_c = 0;
+            self.status = "Login screen back to the classic look".into();
+            println!("SETTINGS_LOGIN reset");
+        } else {
+            return false;
+        }
+        self.draw();
+        true
     }
 
     fn page_battery(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
@@ -10411,6 +10851,14 @@ let mut bx = x;
                         "Caps Lock acts as Super/Command (xmodmap; re-applied at login).", ""),
                 ], cur)
             }
+            ModalKind::Login(key) => {
+                let (title, choices) = login_choices(key);
+                let cur = markhor_core::login::LoginCfg::load()
+                    .get_str(key).to_string();
+                (title.into(),
+                 choices.iter().map(|(v, l, d)| opt(v, l, d, "")).collect(),
+                 cur)
+            }
         };
         if options.is_empty() {
             self.status = format!("No choices available for {}", title);
@@ -11337,6 +11785,11 @@ let mut bx = x;
                         by += bar_step;
                     }
                 }
+                ModalKind::Login(key) => {
+                    let mut cfg = markhor_core::login::LoginCfg::load();
+                    cfg.set_str(key, &option.value);
+                    paint_login_preview(ctx, body, &cfg, m, t);
+                }
                 ModalKind::KeyboardLayout | ModalKind::KeyboardVariant(_)
                 | ModalKind::SoundSink | ModalKind::SoundSource
                 | ModalKind::SoundPort(_) | ModalKind::AlertSound
@@ -11652,6 +12105,7 @@ let mut bx = x;
                 "proxy-port" => Some("proxy-port"),
                 "printer-name" => Some("printer-name"),
                 "printer-uri" => Some("printer-uri"),
+                "login-greeting" => Some("login-greeting"),
                 _ => Some("manual-time"),
             };
             self.focus_search = false;
@@ -13774,6 +14228,9 @@ let mut bx = x;
                     } else if let Some(c) = rest.strip_prefix("corner:") {
                         self.open_modal(
                             ModalKind::HotEdge(c.to_string()), None, false);
+                    } else if let Some(k) = rest.strip_prefix("login:") {
+                        self.open_modal(
+                            ModalKind::Login(k.to_string()), None, false);
                     }
                 }
             }
@@ -13813,6 +14270,9 @@ let mut bx = x;
                 format!("{}\nDetails: {}", self.status, self.status_detail)
             };
             self.clip.set_text(&self.conn, &text);
+            return;
+        }
+        if action.starts_with("login-") && self.login_dispatch(action) {
             return;
         }
         if action.starts_with("wp:") {
@@ -15745,6 +16205,7 @@ fn main() {
         proxy_port: String::new(), proxy_port_c: 0,
         printer_name: String::new(), printer_name_c: 0,
         printer_uri: String::new(), printer_uri_c: 0,
+        login_greeting: markhor_core::login::LoginCfg::load().greeting, login_greeting_c: 0,
         user_sel: String::new(), dt_sel: None,
         dbl_last: None, dbl_result: String::new(), charge_pending: None,
         host_focus: None, host_drag: None,
@@ -15850,6 +16311,7 @@ fn main() {
                                 "hotspot-ssid" | "hotspot-pw" => settings.dispatch("host:hotspot-start"),
                                 "proxy-host" | "proxy-port" => settings.dispatch("host:proxy-apply"),
                                 "printer-name" | "printer-uri" => settings.dispatch("host:printer-add-lpadmin"),
+                                "login-greeting" => settings.dispatch("login-greeting-save"),
                                 _ => settings.dispatch("host:set-time"),
                             }
                         } else if key == markhor_appkit::Key::Escape {
@@ -15869,6 +16331,7 @@ fn main() {
                                 "proxy-port" => (&mut settings.proxy_port, &mut settings.proxy_port_c),
                                 "printer-name" => (&mut settings.printer_name, &mut settings.printer_name_c),
                                 "printer-uri" => (&mut settings.printer_uri, &mut settings.printer_uri_c),
+                                "login-greeting" => (&mut settings.login_greeting, &mut settings.login_greeting_c),
                                 _ => (&mut settings.manual_time, &mut settings.manual_time_c),
                             };
                             if markhor_appkit::edit_line(text, cursor, &key) {

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 pub mod calc;
+pub mod login;
 pub mod names;
 
 pub type MarkhorResult<T> = Result<T, String>;

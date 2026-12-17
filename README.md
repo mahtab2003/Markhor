@@ -52,7 +52,13 @@ live-reloaded TOML tokens instead of hard-coded numbers.
   Preview, Screenshot, Fonts, Sticky Notes, Widgets and the
   **Markhor Store** (apt/PackageKit-backed, never runs the GUI as
   root).
-- **Lock screen** (real PAM), polkit authentication sheet in
+- **Login / lock screen** (real PAM) you can restructure in
+  Settings -> Login Screen: login box position and offsets,
+  card / minimal / no box, user picture, clock, own wallpaper,
+  logo, greeting, accent and power buttons, with a live preview.
+  (Markhor ships no display-manager greeter yet, so the LightDM
+  greeter before login stays LightDM's.)
+- **Authentication**: polkit authentication sheet in
   Markhor's own style, xdg-desktop-portal backend, notifications
   service, screen saver, plugins, and `markhorctl` for scripting the
   session over IPC.

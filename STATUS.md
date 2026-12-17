@@ -21893,3 +21893,53 @@ remains the acceptance gate; not accepted. Known pre-existing
 visual: the floating Dock can draw above the lock screen in the
 local Xvfb proof (input is grabbed by the lock); recorded, not
 hidden.
+
+## v0.0.248 — Login screen customisation (2026-12-17)
+
+Owner order 2026-12-17: "add option to restructure and
+customize login screen like changing it's login box position,
+user icon and other things". Settings -> Login Screen, with a
+live preview at the top and preview modals (Apply/Cancel,
+cancel writes nothing) for every multi-value field. One
+config, `~/.config/markhor/login.toml`, one pure layout in
+markhor-core::login shared by the preview and markhor-lock, so
+they cannot disagree. Controls, all with real lock consumers:
+login box position (centre/left/right/top/bottom) + x/y
+offsets (clamped on screen), box style (card/minimal/no box),
+opacity, corner radius, user picture show/hide, size,
+circle/squircle, custom image picker (else ~/.face, else
+initial), user name show/hide, greeting text, clock position
+(top/above box/hidden), 12/24-hour, date show/hide, own login
+wallpaper picker, blur on/off, dim, Markhor logo show/hide,
+size, position (below/top-left/bottom), Sleep/Restart/Shut
+Down buttons (real logind via systemctl, off by default,
+never unlock), accent (theme/blue/green/orange/pink/graphite),
+Lock Now, Reset Defaults. Defaults are exactly the classic
+lock screen.
+
+Honest scope, said on the page itself: this shapes Markhor's
+own PAM lock screen, applied live (lock reloads login.toml on
+every draw). Markhor ships no display-manager greeter yet, so
+the LightDM greeter before login is LightDM's and is not
+restyled here. No log-out button on the lock screen (that
+would be an unauthenticated session action). Pre-existing
+visual remains: the floating Dock can draw above the lock
+screen in local Xvfb proofs even though the lock grabs all
+input and now re-raises on every draw; the WM restacks the
+Dock. Recorded, not claimed fixed.
+
+Gates: cargo test 582/582/0 (3 new login config/layout tests),
+explicit build + examples, audits green (hardcoded 146,
+wiring 112/24, text-scale, spacing, card-padding, glyphs 39,
+icons-per-pack 7, gtk-surfaces 15, guide 220),
+V248_PROOF_OK (Settings page light/dark, position preview
+modal with byte-exact cancel, real lock in centre-card light,
+left-minimal own-wallpaper, right no-box + power buttons dark
+comp-off, bottom-card dark; shots inspected — greeting/
+username overlap and slow band-repaint preview found and
+fixed), clean-root icons 21/21, DAILY_DRIVER_OK,
+CUSTOMIZE_PROOF_OK, V151 dropouts=0 (comp-on 1884 + comp-off
+2117 frames). .deb markhor_0.0.248_amd64.deb 25,086,014 B
+sha256 474ebdf5990c82b8dd3ba50a3d8f40290afa2f07facb85cc7ab8f7ed291c80af.
+Not installed on any VPS (not touched or probed); owner
+playtest remains the acceptance gate; not accepted.
