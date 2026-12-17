@@ -22253,3 +22253,113 @@ verified untouched before and after, and a compositor-off
 Xvfb smoke there showed the Highlands wallpaper, widgets and
 Dock correctly.
 Owner playtest remains the acceptance gate; not accepted.
+
+## 0.1.4 — Dock 60 fps, animations everything again (2026-12-17)
+
+In development, not a GitHub Release: 0.1.1 remains the
+published download, and this includes 0.1.2/0.1.3. Owner
+report: "Dock slow/stuttering, no transparency/animation
+options, animations everything again." Three stages, each
+measured before it was believed.
+
+**Was it the product or the capture? Both, product first.**
+In-app frame timing (MARKHOR_DOCK_PERF, 120 Hz evenly paced
+pointer sweep, magnification on) proved a real defect: one
+event per full-housekeeping loop pass, no motion coalescing,
+a 25 ms idle sleep, a shape-change Expose storm (8-9 exposes
+per motion, each a full-bar present, 41-45 MB/s PutImage),
+window move+resize per frame, and instant integer
+magnification with no interpolation. Debug compositor-off
+the pointer lag grew to a median 666 ms (max 902 ms, 64
+backlog draws after the pointer stopped); release hid the
+lag on a fast CPU but still had 26 ms frame gaps. The 24 fps
+proof capture, sped up under parallel load, then made a real
+defect look worse — a 24 fps recording of a ~60 fps
+interface manufactures steppy motion on its own. Stage 3's
+clip is captured properly (below) so the two are never
+confused again.
+
+**Dock.** Drained/coalesced events, housekeeping at most
+every 40 ms, Expose region damage, fixed-size window (the
+card re-centres inside transparent wings; only the Shape
+follows it), float icon sizes easing to targets, frame_fps
+pacing, pre-scaled icons. Same harness after: 59.7-60.2 fps
+in every profile, interval median 16.6-16.7 ms, pointer lag
+~0, 10.4-10.7 MB/s compositor-off, idle 2-4 jiffies/3 s. On
+the weak test server itself (956 MB, compositor-off Xvfb,
+release .deb): 56.8 motion fps over 9 s of sweeps, interval
+median 16.68 ms / p90 17.68 / p99 22.23, draw median
+0.66 ms, 9.9 MB/s. XRDP encoding on top of that is still
+the owner's playtest to judge.
+
+**Options.** Settings gains real sliders/toggles, every one
+wired to a token and read back by real clicks in the proof:
+animations on/off, animation speed (the old UI had the
+duration multiplier labelled backwards), intensity 0-1.5,
+Reduce Motion, frame fps, Dock opacity (true alpha
+compositor-on; compositor-off an honest blend toward the
+wallpaper average, never a wallpaper slice), magnification
+amount, Dock animation/autohide durations, launch bounce
+on/off + duration, plus window/Places/page animation
+steppers.
+
+**Animations everything again.** Root cause of "no
+animation": the reduced profile (compositor-off/XRDP auto)
+cut durations to 45% (a 120 ms menu became 54 ms, 1-2
+frames), Markpad/Mission Deck/genie were instant reduced,
+and every compositor-off popover was instant opaque. Full
+durations are back with frame fps as the cost control;
+compositor-off popovers slide their shaped window. New:
+WM window open (scale+rise, all apps), maximise/fullscreen
+ease-in-out, Places slide, wallpaper crossfade
+compositor-on, Notice Center in/out, banner full slide,
+Moonlight results height, Settings page fade+rise / switch
+knob / modal fade, lock entrance+shake+unlock fade, widgets
+slide, Dock tooltip rise, auto-hide slide. Frame counts,
+speed, intensity, off and Reduce Motion all asserted from
+ANIM_DONE/WM_ANIM logs, consecutive frames monotonic.
+Limits, plainly: window close is instant (X11 destroy;
+shrink-then-delete pops back if an app refuses), most
+overlay exits are instant except Notice/unlock, in-app
+sheets/segmented/wheel are instant, wallpaper change is a
+clean instant compositor-off, one WM window animation at a
+time, and the compositor-off product frame cap is ~30 fps
+for popovers (the Dock paces at frame_fps).
+
+**Black Dock slab (stage-3 flag, root-caused).** Not the
+fixed-size wings: a previous session in the same X server
+left _MARKHOR_COMPOSITOR=0 on the root (the server only
+resets when its last client leaves), so the Dock picked a
+depth-24 window from the stale decision and the new
+compositor-on session drew its shadow halo with no alpha —
+23,944 near-black pixels measured. Session clears the stale
+decision before spawning anything, the WM clears it at
+startup, and the Dock never takes a shadow margin on a
+depth-24 window. Proof: compositor-off depth 24 / 174
+near-black px (the Terminal icon), stale property planted,
+compositor-on depth 32 / 174 px, magnified 178 px.
+
+**Proof clip.** 60 fps x11grab, 1280x720, compositor-off,
+release binaries, default tokens, evenly paced 120 Hz
+pointer, crf 18, no speedup: 51.6 s, 3,095 frames, 4 dup /
+2 dropped. Dock sweeps, window open/maximise/minimise/
+restore, Places, Moonlight, Markpad, Mission Deck, menu,
+banner, Notice Center, lock+shake. 24 consecutive Dock
+frames inspected: every frame changed, no black/white
+flashes. Xvfb is not XRDP; network encoding is not in this
+clip.
+
+Gates: cargo test 605/605, V151 dropouts=0 (compositor-on
+1,834 + compositor-off 2,108 frames), DAILY_DRIVER_OK (its
+Dock clicks now use the published icon centres — the fixed
+window moved the origin), audits green (hardcoded 146,
+wiring 112/24, text-scale, spacing, card-padding, glyphs
+39, icons-per-pack 7, gtk-surfaces 15, privacy,
+broken-spaces 39), stage 1/2/3 proofs green. .deb
+markhor_0.1.4_amd64.deb 28,003,422 B sha256
+e809d8cc3d62b470e9f98109426883264b9289a6caca4a3756c142c2443ac970.
+Installed on the test server over 0.1.3 with no live RDP
+session; existing services verified identical before and
+after (same PIDs, WireGuard listening), compositor-off
+smoke + Dock perf above. Owner playtest remains the
+acceptance gate; not accepted.

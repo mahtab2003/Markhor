@@ -26,7 +26,7 @@ use markhor_appkit::Entrance;
 /// theme reload) settles the surface instantly.
 fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
     match e {
-        Some(e) if !m.reduce_motion => (e.alpha(), e.offset(m)),
+        Some(e) if m.animations_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
         _ => (1.0, 0.0),
     }
 }
@@ -230,7 +230,7 @@ fn spot_follow(sel: i32, off: i32, total: usize) -> i32 {
 }
 
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
-    !m.reduce_motion && e.map(|e| !e.done()).unwrap_or(false)
+    m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
 
 /// A Moonlight row's resolved icon (v0.0.36): resolved once per
@@ -385,6 +385,13 @@ struct Launcher {
     spot_x: i32,
     spot_y: i32,
     spot_h: i32,
+    /// v0.1.4 stage 2: results height easing (current px,
+    /// target, last frame, frames this run). 0 = snap (open).
+    spot_h_cur: f64,
+    spot_h_target: i32,
+    spot_h_at: Option<std::time::Instant>,
+    spot_h_frames: u32,
+    spot_h_start: Option<std::time::Instant>,
     /// Item P1: Moonlight's live margin (0 under comp-off), fixed
     /// at show time so draw/hit-test agree with the window size.
     spot_mg: i32,
@@ -815,6 +822,7 @@ impl Launcher {
         println!("ENTRANCE kind=launchpad dur_ms={}", entrance.duration_ms());
         self.entrance = Some(entrance);
         self.draw();
+        if let Some(e) = &mut self.entrance { e.restart(); }
         let _ = self.conn.flush();
     }
 
@@ -974,9 +982,15 @@ impl Launcher {
         let entrance = Entrance::new_perf(&self.theme.metrics, markhor_theme::MotionKind::Moonlight, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
         println!("ENTRANCE kind=spotlight dur_ms={}", entrance.duration_ms());
         self.spot_entrance = Some(entrance);
+        self.spot_h_cur = 0.0;
         self.spot_draw();
         let _ = self.conn.flush();
         println!("SPOTLIGHT_SHOWN");
+    }
+
+    fn spot_h_unsettled(&self) -> bool {
+        self.spot_h_cur > 0.0
+            && (self.spot_h_target as f64 - self.spot_h_cur).abs() >= 1.0
     }
 
     fn spot_hide(&mut self) {
@@ -1021,7 +1035,38 @@ impl Launcher {
         let spot_sb_shown = self.spot_scrollbar_shown(&m);
         let n = total.min(SPOT_VISIBLE as usize) as i32;
         let empty_note = self.spot_results.is_empty() && !self.spot_query.is_empty();
-        let ph = spot_panel_height(n, empty_note, &m);
+        let ph_target = spot_panel_height(n, empty_note, &m);
+        // v0.1.4 stage 2: the panel grows/shrinks smoothly
+        // as results change (Page settle, frame-rate
+        // independent) instead of snapping per keystroke.
+        // Open (cur 0) and motion-off snap.
+        self.spot_h_target = ph_target;
+        let ph = if self.spot_h_cur <= 0.0 || !m.animations_on() {
+            self.spot_h_cur = ph_target as f64;
+            self.spot_h_frames = 0;
+            ph_target
+        } else {
+            let now = std::time::Instant::now();
+            let dt = self.spot_h_at.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(16.0);
+            self.spot_h_at = Some(now);
+            let a = markhor_theme::smoothing_alpha(dt,
+                m.motion_ms(markhor_theme::MotionKind::Page));
+            self.spot_h_cur += (ph_target as f64 - self.spot_h_cur) * a;
+            if (ph_target as f64 - self.spot_h_cur).abs() < 1.0 {
+                if self.spot_h_frames > 0 {
+                    println!("ANIM_DONE kind=moonlight-height frames={} dur_ms={} measured_ms={}",
+                        self.spot_h_frames + 1,
+                        m.motion_ms(markhor_theme::MotionKind::Page),
+                        self.spot_h_start.map(|t| t.elapsed().as_millis()).unwrap_or(0));
+                    self.spot_h_frames = 0;
+                }
+                self.spot_h_cur = ph_target as f64;
+            } else {
+                if self.spot_h_frames == 0 { self.spot_h_start = Some(now); }
+                self.spot_h_frames += 1;
+            }
+            self.spot_h_cur.round() as i32
+        };
         let mg = self.spot_mg;
         if ph != self.spot_h {
             self.spot_h = ph;
@@ -1066,7 +1111,13 @@ impl Launcher {
             .collect();
         let query = self.spot_query.clone();
         let (alpha, dy) = entrance_frame(self.spot_entrance.as_ref(), &m);
-        let (alpha, dy) = if mg > 0 { (alpha, dy) } else { (1.0, 0.0) };
+        // v0.1.4 stage 2: comp-off slide the opaque window
+        // up into place instead of appearing instantly.
+        let (alpha, dy) = if mg > 0 { (alpha, dy) } else {
+            markhor_appkit::slide_window(&self.conn, self.spot_win,
+                self.spot_x, self.spot_y + dy.round() as i32);
+            (1.0, 0.0)
+        };
         if mg == 0 {
             markhor_render::shape_window_rounded(&self.conn, self.spot_win, 0, 0, pw, ph, m.radius_xl);
         }
@@ -1389,7 +1440,7 @@ fn main() {
         spot_bg: None,
         spot_x: 0,
         spot_y: 0,
-        spot_h: 460,
+        spot_h: 460, spot_h_cur: 0.0, spot_h_target: 0, spot_h_at: None, spot_h_frames: 0, spot_h_start: None,
         spot_mg: 0,
         epoch: 0,
         epoch_atom,
@@ -1461,12 +1512,11 @@ fn main() {
         if lp_animating && launcher.slide.is_none() {
             launcher.draw();
         }
-        // v0.0.53: comp-off Moonlight is instant opaque (no
-        // fade); entrance ticks would only re-present the
-        // same frame (perf gate spotlight-type).
+        // v0.1.4 stage 2: comp-off Moonlight slides its
+        // window; the results height eases too (spot_h_cur).
         let spot_animating = launcher.spot_visible
-            && launcher.spot_mg > 0
-            && entrance_active(launcher.spot_entrance.as_ref(), &launcher.theme.metrics);
+            && (entrance_active(launcher.spot_entrance.as_ref(), &launcher.theme.metrics)
+                || launcher.spot_h_unsettled());
         if spot_animating {
             launcher.spot_draw();
         }

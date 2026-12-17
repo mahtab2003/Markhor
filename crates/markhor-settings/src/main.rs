@@ -31,6 +31,13 @@ struct Settings {
     icons: markhor_render::IconCache,
     glyphs: markhor_render::GlyphCache,
     page: String,
+    /// v0.1.4 stage 2 motion: page fade+rise, modal/panel
+    /// fade, switch knob (action, new state, entrance,
+    /// content strip), last painted switch states.
+    page_anim: Option<markhor_appkit::Entrance>,
+    modal_anim: Option<markhor_appkit::Entrance>,
+    switch_anim: Option<(String, bool, markhor_appkit::Entrance, i32, i32)>,
+    switch_seen: std::collections::HashMap<String, bool>,
     hits: Vec<Hit>,
     sidebar_w: i32,
     drag_divider: Option<i32>,
@@ -463,7 +470,7 @@ fn page_keywords(id: &str) -> &'static str {
         "language" => "locale region language format date number lang",
         "printers" => "printer scanner cups default print queue add",
         "motion" => "animation speed reduce motion durations preview frame rate performance",
-        "desktop-dock" => "dock magnification autohide reserve space overlay floating recents running minimise hot corners position desktop widgets widget clock calendar weather reminders up next show hide enable disable cards",
+        "desktop-dock" => "dock magnification opacity transparency bounce animation speed autohide reserve space overlay floating recents running minimise hot corners position desktop widgets widget clock calendar weather reminders up next show hide enable disable cards",
         "lockscreen" => "lock idle sleep saver password wake",
         "login-screen" => "login lock box position avatar picture clock greeting wallpaper logo power card customise customize",
         "screen-saver" => "saver idle sleep lock",
@@ -821,7 +828,7 @@ struct MotionStepperLayout {
     end: i32,
 }
 
-fn motion_stepper_layout(cw: i32, label_w: i32, value_w: i32,
+fn motion_stepper_layout(count: i32, cw: i32, label_w: i32, value_w: i32,
                          spacing_xs: i32, spacing_sm: i32,
                          control_h: i32) -> MotionStepperLayout {
     let gap = spacing_xs.max(0);
@@ -864,7 +871,7 @@ fn motion_stepper_layout(cw: i32, label_w: i32, value_w: i32,
     let col_pitch = if cols == 2 { (cw / 2).max(cell) } else { cell };
     MotionStepperLayout {
         cols,
-        rows: 8 / cols,
+        rows: (count + cols - 1) / cols,
         cell,
         col_pitch,
         label_col,
@@ -4752,6 +4759,42 @@ impl Settings {
             }
             v.finish()
         };
+        // v0.1.4 stage 2: transitions detected from the
+        // snapshot diff, so every navigation path (sidebar,
+        // search, menu, modal Apply) animates the same way.
+        let mut page_just_started = false;
+        if let Some(prev) = &self.prev_snap {
+            if prev.page != self.page {
+                page_just_started = true;
+                self.page_anim = Some(markhor_appkit::Entrance::new(&m, MotionKind::Page));
+                self.switch_seen.clear();
+                self.switch_anim = None;
+            }
+            if !(prev.modal_open || prev.panel_open) && (self.modal.is_some() || self.panel.is_some()) {
+                self.modal_anim = Some(markhor_appkit::Entrance::named(
+                    m.motion_ms(MotionKind::Popover), "settings-modal"));
+            }
+        }
+        let (page_alpha, page_dy) = match &self.page_anim {
+            Some(e) if m.animations_on() => {
+                e.note_frame();
+                (e.alpha(), e.offset(&m).round() as i32)
+            }
+            _ => (1.0, 0),
+        };
+        if self.page_anim.as_ref().map(|e| !e.active()).unwrap_or(false) {
+            self.page_anim = None;
+        }
+        let modal_alpha = match &self.modal_anim {
+            Some(e) if m.animations_on() => { e.note_frame(); e.alpha() }
+            _ => 1.0,
+        };
+        if self.modal_anim.as_ref().map(|e| !e.active()).unwrap_or(false) {
+            self.modal_anim = None;
+        }
+        if let Some((_, _, e, _, _)) = &self.switch_anim {
+            if m.animations_on() { e.note_frame(); }
+        }
         let pending = self.pending_dirty.take();
         let content_all = match &self.prev_snap {
             None => true,
@@ -4788,6 +4831,20 @@ impl Settings {
             }
         }
 
+        // Switch knob: repaint only its band per frame.
+        if let Some((_, _, _, sy, sh2)) = self.switch_anim.clone() {
+            let wy = sy + vp.offset - self.content_scroll;
+            for i in 0..nbands {
+                let by = vp.card_y + i as i32 * band_h;
+                if by < wy + sh2 && wy < by + band_h {
+                    self.band_epochs[i] = self.band_epochs[i].wrapping_add(1);
+                }
+            }
+            if self.switch_anim.as_ref().map(|a| !a.2.active()).unwrap_or(false) {
+                // Settled frame already dirtied above.
+                self.switch_anim = None;
+            }
+        }
         // v0.0.212: modal open/closed is in every
         // node's version, so opening/closing the
         // overlay repaints the whole window once (no
@@ -4896,7 +4953,7 @@ impl Settings {
             let version = common(&move |v: &mut VersionBuilder| {
                 v.str(&page).u64(epoch).u64(band_epoch).i32(scroll).i32(off).i32(by);
             });
-            specs.push(NodeSpec::new(2000 + i as u64, Bounds::new(swd, by, w - swd, bh), version));
+            specs.push(NodeSpec::new(2000 + i as u64, Bounds::new(swd, by + page_dy, w - swd, bh), version).with_opacity(page_alpha));
         }
         // v0.0.153 content scrollbar thumb (node 13);
         // v0.0.224 drag/track wired + paint gated on
@@ -4977,7 +5034,7 @@ impl Settings {
             let version = common(&move |v: &mut VersionBuilder| {
                 v.str(&sig);
             });
-            specs.push(NodeSpec::new(30, Bounds::new(0, 0, w, h), version));
+            specs.push(NodeSpec::new(30, Bounds::new(0, 0, w, h), version).with_opacity(modal_alpha));
         }
         // v0.0.229 open panel overlay (node 31, painted
         // after the modal; only one overlay at a time).
@@ -4986,7 +5043,7 @@ impl Settings {
             let version = common(&move |v: &mut VersionBuilder| {
                 v.str(&sig);
             });
-            specs.push(NodeSpec::new(31, Bounds::new(0, 0, w, h), version));
+            specs.push(NodeSpec::new(31, Bounds::new(0, 0, w, h), version).with_opacity(modal_alpha));
         }
 
         self.content_painted = false;
@@ -4997,6 +5054,11 @@ impl Settings {
         });
         scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
         self.scene = scene;
+        // The new page's bands rasterise on this first frame;
+        // the transition clock starts when it lands.
+        if page_just_started {
+            if let Some(e) = &mut self.page_anim { e.restart(); }
+        }
         // Reassemble hits with any refreshed content hits.
         self.hits = side_hits;
         self.hits.extend(self.content_hits.iter().cloned());
@@ -6716,10 +6778,33 @@ let mut bx = x;
         // label's visual line at larger text.
         let ch = m.settings_control_height;
         let sy = y + (ch - 24).max(0) / 2;
-        let col = if on { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.text_secondary).with_alpha(0.4) };
+        // v0.1.4 stage 2: knob + track colour ease between
+        // states. A state change since the last paint of
+        // this action starts the run (any write path counts);
+        // first sight and motion-off are settled.
+        if let Some(was) = self.switch_seen.insert(action.to_string(), on) {
+            if was != on && m.animations_on() {
+                self.switch_anim = Some((action.to_string(), on,
+                    markhor_appkit::Entrance::named(
+                        m.motion_ms(MotionKind::Page), "switch"), y, ch));
+            }
+        }
+        let frac = match &self.switch_anim {
+            Some((a, to, e, _, _)) if a == action && *to == on => {
+                let p = e.progress();
+                if on { p } else { 1.0 - p }
+            }
+            _ => if on { 1.0 } else { 0.0 },
+        };
+        let off_c = t.colors.c(&t.colors.text_secondary).with_alpha(0.4);
+        let on_c = t.colors.c(&t.colors.accent);
+        let col = Rgba(off_c.0 + (on_c.0 - off_c.0) * frac,
+                       off_c.1 + (on_c.1 - off_c.1) * frac,
+                       off_c.2 + (on_c.2 - off_c.2) * frac,
+                       off_c.3 + (on_c.3 - off_c.3) * frac);
         markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 44.0, 24.0, 12.0, col);
-        let knob_x = if on { sx + 22 } else { sx + 2 };
-        markhor_render::fill_rounded(ctx, knob_x as f64, (sy + 2) as f64, 20.0, 20.0, 10.0, Rgba(1.0, 1.0, 1.0, 1.0));
+        let knob_x = sx as f64 + 2.0 + 20.0 * frac;
+        markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 20.0, 20.0, 10.0, Rgba(1.0, 1.0, 1.0, 1.0));
         self.hits.push(Hit { x: sx, y, w: 44, h: ch, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
@@ -7481,13 +7566,28 @@ let mut bx = x;
                 // motion_stepper_layout. Default
                 // geometry unchanged (dy 0, two
                 // columns, cell 260).
-                let mut dy = 0;
-                dy += self.segmented_row(ctx, x, page_top(m) + dy, cw,
-                    "Animation speed",
-                    &[("0.5\u{d7}", (m.animation_scale - 0.5).abs() < 0.01, "motion-scale:0.5", 56),
-                      ("1\u{d7}", (m.animation_scale - 1.0).abs() < 0.01, "motion-scale:1", 56),
-                      ("2\u{d7}", (m.animation_scale - 2.0).abs() < 0.01, "motion-scale:2", 56)],
-                    m, t);
+                // v0.1.4 (owner: "no option to set its
+                // transparency and animation scale and speed,
+                // add animations to everything again"): the
+                // global contract every component reads —
+                // animations_enabled, animation SPEED slider
+                // (1/animation_scale; the old segmented control
+                // labelled the raw duration multiplier "speed",
+                // so 2x made the shell SLOWER), and
+                // animation_intensity (travel/scale/bounce
+                // amount). Reduce Motion stays the accessibility
+                // choice below; either stops motion.
+                let pitch = m.form_row_height;
+                let mut yy = page_top(m);
+                let e = self.switch_row(ctx, x, yy, "Animations", m.animations_enabled, "motion-enabled", m, t);
+                yy += pitch + e;
+                self.te_slider(ctx, x, yy, cw, "Animation speed", m.animation_speed(),
+                    0.25, 3.0, &format!("{:.2}\u{d7}", m.animation_speed()), "hslider:anim-speed", m, t);
+                yy += pitch;
+                self.te_slider(ctx, x, yy, cw, "Animation intensity", m.animation_intensity,
+                    0.0, 1.5, &format!("{:.0}%", m.animation_intensity * 100.0), "hslider:anim-intensity", m, t);
+                yy += pitch;
+                let mut dy = yy - 108;
                 self.switch_row(ctx, x, 108 + dy, "Reduce Motion", m.reduce_motion, "motion-reduce", m, t);
                 // v0.0.28 Performance profile: Auto = reduced
                 // effects when software/remote-rendered (RDP),
@@ -7528,7 +7628,7 @@ let mut bx = x;
                 // metrics tokens directly (effective =
                 // base x animation_scale, 0 under Reduce
                 // Motion \u{2014} shown beside each stepper).
-                let kinds: [(&str, MotionKind, &str, u64); 8] = [
+                let kinds: [(&str, MotionKind, &str, u64); 11] = [
                     ("Minimise", MotionKind::Minimise, "minimise_animation_ms", m.minimise_animation_ms),
                     ("Markpad", MotionKind::Markpad, "launchpad_animation_ms", m.launchpad_animation_ms),
                     ("Popover", MotionKind::Popover, "popover_animation_ms", m.popover_animation_ms),
@@ -7537,6 +7637,9 @@ let mut bx = x;
                     ("Mission Deck", MotionKind::MissionDeck, "mission_control_animation_ms", m.mission_control_animation_ms),
                     ("Moonlight", MotionKind::Moonlight, "spotlight_animation_ms", m.spotlight_animation_ms),
                     ("Control Hub", MotionKind::ControlHub, "control_center_animation_ms", m.control_center_animation_ms),
+                    ("Window", MotionKind::Window, "window_animation_ms", m.window_animation_ms),
+                    ("Places", MotionKind::Workspace, "workspace_animation_ms", m.workspace_animation_ms),
+                    ("Page", MotionKind::Page, "page_animation_ms", m.page_animation_ms),
                 ];
                 let label_w = kinds.iter()
                     .map(|(label, _, _, _)| markhor_render::text_size(ctx,
@@ -7550,7 +7653,7 @@ let mut bx = x;
                         &format!("{}\u{2192}{} ms", base, m.motion_ms(*kind)))
                         .0.ceil() as i32)
                     .max().unwrap_or(0);
-                let lay = motion_stepper_layout(cw, label_w, value_w,
+                let lay = motion_stepper_layout(kinds.len() as i32, cw, label_w, value_w,
                     m.spacing_xs, m.spacing_sm, m.settings_control_height);
                 // Frame-rate row geometry for the proof
                 // log, recomputed with the same pure
@@ -7599,7 +7702,7 @@ let mut bx = x;
                 let note = if m.reduce_motion {
                     "Reduce Motion is on — every duration above is instant.".to_string()
                 } else {
-                    format!("Base duration → effective (× {} animation speed); steppers apply live.", m.animation_scale)
+                    format!("Base duration → effective at {:.2}× animation speed; steppers apply live.", m.animation_speed())
                 };
                 let mut py = self.info_lines(ctx, x, grid_top + lay.rows * lay.pitch + 8, &[note], m, t)
                     + m.spacing_sm;
@@ -7615,7 +7718,7 @@ let mut bx = x;
                 markhor_render::stroke_rounded(ctx, x as f64, py as f64, track_w as f64,
                     36.0, m.radius_sm, t.colors.c(&t.colors.border), 1.0);
                 let dur = m.motion_ms(MotionKind::Minimise).max(120) as f64;
-                let phase = if m.reduce_motion { 1.0 } else {
+                let phase = if !m.animations_on() { 1.0 } else {
                     let tms = self.motion_start.elapsed().as_millis() as f64;
                     let cyc = (tms % (2.0 * dur)) / dur;
                     if cyc <= 1.0 { cyc } else { 2.0 - cyc }
@@ -7624,7 +7727,7 @@ let mut bx = x;
                 let eased = phase * phase * (3.0 - 2.0 * phase);
                 let box_w = 44.0;
                 let bx = x as f64 + m.spacing_sm as f64
-                    + eased * (track_w as f64 - 2.0 * m.spacing_sm as f64 - box_w).max(0.0);
+                    + eased * m.effective_intensity().min(1.0) * (track_w as f64 - 2.0 * m.spacing_sm as f64 - box_w).max(0.0);
                 markhor_render::fill_rounded(ctx, bx, py as f64 + 6.0, box_w, 24.0,
                     m.control_radius, t.colors.c(&t.colors.accent));
                 ctx.arc(x as f64 + track_w as f64 - m.spacing_sm as f64 - 6.0,
@@ -7654,6 +7757,50 @@ let mut bx = x;
                 let mut extra = 0;
                 let e = self.switch_row(ctx, x, 108 + shift, "Magnification", magn, "dock:magnification", m, t);
                 extra += e; shift += pitch - 44 + e;
+                // v0.1.4 (owner: Dock "too slow and shuttering
+                // and no option to set its transparency and
+                // animation scale and speed"): opacity,
+                // magnification SIZE, Dock motion speed,
+                // auto-hide speed, launch bounce + its speed.
+                // All shared metrics tokens the Dock reads live
+                // (dock_alpha / dock_magnification /
+                // dock_animation_ms / dock_autohide_animation_ms
+                // / dock_bounce / dock_bounce_ms); speeds are
+                // shown as speeds (designed ms / token ms).
+                // Without a compositor X11 has no alpha, so
+                // opacity blends the card toward the wallpaper
+                // colour there — said plainly in the status.
+                {
+                    let mut sy = 152 + shift;
+                    let alpha = m.effective_dock_alpha(t.colors.surface_alpha);
+                    self.te_slider(ctx, x, sy, cw, "Dock opacity", alpha * 100.0,
+                        35.0, 100.0, &format!("{:.0}%", alpha * 100.0), "hslider:dock-opacity", m, t);
+                    sy += pitch;
+                    self.te_slider(ctx, x, sy, cw, "Magnification size", m.dock_magnification * 100.0,
+                        10.0, 100.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", m, t);
+                    sy += pitch;
+                    let ds = 120.0 / m.dock_animation_ms.max(1) as f64;
+                    self.te_slider(ctx, x, sy, cw, "Dock motion speed", ds,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", ds), "hslider:dock-speed", m, t);
+                    sy += pitch;
+                    let hs = 240.0 / m.dock_autohide_animation_ms.max(1) as f64;
+                    self.te_slider(ctx, x, sy, cw, "Auto-hide speed", hs,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", hs), "hslider:dock-hide-speed", m, t);
+                    sy += pitch;
+                    let e = self.switch_row(ctx, x, sy, "Launch bounce", m.dock_bounce, "dock-bounce", m, t);
+                    extra += e; sy += pitch + e;
+                    let bs = 600.0 / m.dock_bounce_ms.max(1) as f64;
+                    self.te_slider(ctx, x, sy, cw, "Bounce speed", bs,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", bs), "hslider:dock-bounce-speed", m, t);
+                    shift += 6 * pitch + e;
+                    let log = format!("SETTINGS_DOCK_MOTION alpha={:.2} mag={:.2} dock_ms={} hide_ms={} bounce={} bounce_ms={}",
+                        alpha, m.dock_magnification, m.dock_animation_ms,
+                        m.dock_autohide_animation_ms, m.dock_bounce, m.dock_bounce_ms);
+                    if !self.lines_log.contains(&log) {
+                        println!("{}", log);
+                        self.lines_log.push(log);
+                    }
+                }
                 let e = self.switch_row(ctx, x, 152 + shift, "Show running apps", showr, "dock:show_running", m, t);
                 extra += e; shift += pitch - 44 + e;
                 let e = self.switch_row(ctx, x, 196 + shift, "Automatically hide", hide, "dock:autohide", m, t);
@@ -13730,6 +13877,9 @@ let mut bx = x;
                     "spotlight_animation_ms" => Some(m.spotlight_animation_ms),
                     "control_center_animation_ms" =>
                         Some(m.control_center_animation_ms),
+                    "window_animation_ms" => Some(m.window_animation_ms),
+                    "workspace_animation_ms" => Some(m.workspace_animation_ms),
+                    "page_animation_ms" => Some(m.page_animation_ms),
                     _ => None,
                 };
                 match base {
@@ -13751,6 +13901,9 @@ let mut bx = x;
                             "spotlight_animation_ms" => "Moonlight animation",
                             "control_center_animation_ms" =>
                                 "Control Hub animation",
+                            "window_animation_ms" => "Window animation",
+                            "workspace_animation_ms" => "Places animation",
+                            "page_animation_ms" => "Page animation",
                             _ => "Animation",
                         };
                         self.status =
@@ -14225,12 +14378,71 @@ let mut bx = x;
         true
     }
 
+    /// v0.1.4: one animation/Dock slider tick. Returns false
+    /// for sliders that are not ours. Ranges mirror the
+    /// te_slider calls on Motion / Desktop & Dock.
+    fn motion_slider_apply(&mut self, action: &str, frac: f64) -> bool {
+        let lerp = |lo: f64, hi: f64| lo + frac * (hi - lo);
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        let (key, value, status): (&str, serde_json::Value, String) = match action {
+            "hslider:anim-speed" => {
+                let speed = round2(lerp(0.25, 3.0));
+                ("animation_scale", serde_json::json!(round2(1.0 / speed)),
+                 format!("Animation speed {:.2}\u{d7} (live)", speed))
+            }
+            "hslider:anim-intensity" => {
+                let v = round2(lerp(0.0, 1.5));
+                ("animation_intensity", serde_json::json!(v),
+                 format!("Animation intensity {:.0}% (live)", v * 100.0))
+            }
+            "hslider:dock-opacity" => {
+                let v = round2(lerp(0.35, 1.0));
+                ("dock_alpha", serde_json::json!(v),
+                 format!("Dock opacity {:.0}% (live; without a compositor the card blends toward the wallpaper colour)", v * 100.0))
+            }
+            "hslider:dock-mag" => {
+                let v = round2(lerp(0.10, 1.0));
+                ("dock_magnification", serde_json::json!(v),
+                 format!("Magnification size +{:.0}% (live)", v * 100.0))
+            }
+            "hslider:dock-speed" => {
+                let speed = lerp(0.25, 3.0);
+                ("dock_animation_ms", serde_json::json!((120.0 / speed).round() as u64),
+                 format!("Dock motion speed {:.2}\u{d7} (live)", speed))
+            }
+            "hslider:dock-hide-speed" => {
+                let speed = lerp(0.25, 3.0);
+                ("dock_autohide_animation_ms", serde_json::json!((240.0 / speed).round() as u64),
+                 format!("Auto-hide speed {:.2}\u{d7} (live)", speed))
+            }
+            "hslider:dock-bounce-speed" => {
+                let speed = lerp(0.25, 3.0);
+                ("dock_bounce_ms", serde_json::json!((600.0 / speed).round() as u64),
+                 format!("Bounce speed {:.2}\u{d7} (live)", speed))
+            }
+            _ => return false,
+        };
+        self.metrics_override_set(key, value.clone());
+        self.status = status;
+        println!("SETTINGS_MOTION_SLIDER action={} {}={}", action, key, value);
+        self.theme.poll();
+        self.draw();
+        true
+    }
+
     fn host_slider_apply(&mut self, action: &str, track_x: i32, track_w: i32, px: i32) {
         // v0.0.231: sliders apply on a worker thread
         // (silent completion, error surfaces) and
         // update the snap optimistically so the knob
         // tracks the pointer without subprocess paint.
         let frac = ((px - track_x) as f64 / track_w.max(1) as f64).clamp(0.0, 1.0);
+        // v0.1.4 animation/Dock sliders: shared metrics tokens,
+        // written live (the Dock and every shell component poll
+        // metrics.toml), no subprocess. Speeds invert into the
+        // duration tokens here, in one place.
+        if self.motion_slider_apply(action, frac) {
+            return;
+        }
         let pct = (frac * 100.0).round() as i32;
         let (what, value): (&str, i32) = if action == "hslider:kb-delay" {
             ("Key repeat delay", 100 + (frac * 900.0).round() as i32)
@@ -14667,7 +14879,7 @@ let mut bx = x;
             if let Ok(v) = val.parse::<f64>() {
                 let v = v.clamp(0.5, 2.0);
                 self.metrics_override_set("animation_scale", serde_json::json!(v));
-                self.status = format!("Animation speed {}×", v);
+                self.status = format!("Animation speed {:.2}×", 1.0 / v);
             }
         } else if let Some(val) = action.strip_prefix("frame-fps:") {
             if let Ok(fps) = val.parse::<u32>() {
@@ -14684,6 +14896,16 @@ let mut bx = x;
                 });
                 println!("SETTINGS_PERF_MODE {}", val);
             }
+        } else if action == "motion-enabled" {
+            let cur = Theme::load().metrics().animations_enabled;
+            self.metrics_override_set("animations_enabled", serde_json::json!(!cur));
+            self.status = format!("Animations {}", if !cur { "on" } else { "off \u{2014} transitions are instant" });
+            println!("SETTINGS_ANIMATIONS {}", !cur);
+        } else if action == "dock-bounce" {
+            let cur = Theme::load().metrics().dock_bounce;
+            self.metrics_override_set("dock_bounce", serde_json::json!(!cur));
+            self.status = format!("Launch bounce {}", if !cur { "on" } else { "off" });
+            println!("SETTINGS_DOCK_BOUNCE {}", !cur);
         } else if action == "motion-reduce" {
             let cur = Theme::load().metrics().reduce_motion;
             self.metrics_override_set("reduce_motion", serde_json::json!(!cur));
@@ -16585,7 +16807,7 @@ fn main() {
         sample_cache: std::collections::HashMap::new(),
         host_last_tick: std::time::Instant::now(),
         thumb_cache: std::collections::HashMap::new(),
-        modal_icons: None,
+        modal_icons: None, page_anim: None, modal_anim: None, switch_anim: None, switch_seen: std::collections::HashMap::new(),
     };
     settings.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![
@@ -16605,10 +16827,24 @@ fn main() {
         // v0.0.214: motion preview / display revert
         // countdown / Date & Time clock.
         settings.host_tick();
+        // v0.1.4 stage 2 animation tick: paced frames while
+        // a page/modal/switch run is owed, nothing at idle.
+        let animating = settings.theme.metrics.animations_on() && (
+            settings.page_anim.as_ref().map(|e| e.active()).unwrap_or(false)
+            || settings.modal_anim.as_ref().map(|e| e.active()).unwrap_or(false)
+            || settings.switch_anim.as_ref().map(|a| a.2.active()).unwrap_or(false));
+        if animating {
+            let iv = settings.theme.metrics.frame_interval_ms(false);
+            let due = settings.page_anim.as_ref().map(|e| e.due(iv)).unwrap_or(false)
+                || settings.modal_anim.as_ref().map(|e| e.due(iv)).unwrap_or(false)
+                || settings.switch_anim.as_ref().map(|a| a.2.due(iv)).unwrap_or(false);
+            if due { settings.draw(); }
+        }
         let event = match settings.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    if animating { settings.theme.metrics.frame_interval_ms(false) } else { 30 }));
                 continue;
             }
             Err(_) => break,
@@ -17146,7 +17382,7 @@ mod tests {
     fn motion_stepper_layout_geometry() {
         // Default cw 520, small labels/values under
         // the old boxes: exact pre-v238 geometry.
-        let g = motion_stepper_layout(520, 85, 70, 4, 8, 24);
+        let g = motion_stepper_layout(8, 520, 85, 70, 4, 8, 24);
         assert_eq!((g.cols, g.rows, g.cell, g.col_pitch), (2, 4, 260, 260));
         assert_eq!((g.label_col, g.minus_off, g.value_off, g.value_box, g.plus_off),
                    (110, 114, 144, 86, 234));
@@ -17155,23 +17391,23 @@ mod tests {
         // in the old 86 box): label column yields
         // 1 px of slack, still two columns, value
         // whole, plus buttons unmoved (+234).
-        let g = motion_stepper_layout(520, 98, 87, 4, 8, 24);
+        let g = motion_stepper_layout(8, 520, 98, 87, 4, 8, 24);
         assert_eq!((g.cols, g.cell, g.label_col, g.value_box, g.plus_off),
                    (2, 260, 109, 87, 234));
         // font17/800 widened sidebar: cw ~470,
         // measured label 120 / value 105 — one
         // column of eight, whole, inside cw.
-        let g = motion_stepper_layout(470, 120, 105, 4, 8, 30);
+        let g = motion_stepper_layout(8, 470, 120, 105, 4, 8, 30);
         assert_eq!((g.cols, g.rows), (1, 8));
         assert_eq!((g.label_col, g.value_box, g.cell, g.end, g.pitch),
                    (120, 105, 289, 289, 38));
         assert!(g.end <= 470);
         // Wide window: two measured columns return.
-        let g = motion_stepper_layout(700, 120, 105, 4, 8, 30);
+        let g = motion_stepper_layout(8, 700, 120, 105, 4, 8, 30);
         assert_eq!((g.cols, g.rows, g.col_pitch, g.end), (2, 4, 350, 639));
         // Degenerate narrow: still one column, no
         // negative geometry (labels ellipsise).
-        let g = motion_stepper_layout(200, 120, 105, 4, 8, 30);
+        let g = motion_stepper_layout(8, 200, 120, 105, 4, 8, 30);
         assert_eq!(g.cols, 1);
         assert!(g.cell > 0 && g.label_col >= 120 && g.value_box >= 105);
     }

@@ -32,11 +32,12 @@ for spec in \
     "mc_dim_alpha: 0.30" \
     "scroll_speed: 1.0" "pointer_speed: 1.0" "double_click_ms: 350" \
     "resize_border: 5" "resize_corner: 14" \
-    "minimise_animation_ms: 300" "launchpad_animation_ms: 220" \
-    "popover_animation_ms: 160" "menu_animation_ms: 120" \
-    "banner_animation_ms: 240" "mission_control_animation_ms: 300" \
-    "spotlight_animation_ms: 180" "control_center_animation_ms: 180" \
-    "popover_entrance_offset: 8" "popover_entrance_scale: 0.98" \
+    "minimise_animation_ms: 340" "launchpad_animation_ms: 260" \
+    "popover_animation_ms: 190" "menu_animation_ms: 160" \
+    "banner_animation_ms: 280" "mission_control_animation_ms: 320" \
+    "spotlight_animation_ms: 210" "control_center_animation_ms: 210" \
+    "popover_entrance_offset: 12" "popover_entrance_scale: 0.98" "window_animation_ms: 240" \
+    "workspace_animation_ms: 320" "page_animation_ms: 200" \
     "radius_xs: 4.0" "radius_sm: 6.0" "radius_md: 8.0" \
     "radius_lg: 10.0" "radius_xl: 14.0" "selection_radius: 7.0" \
     "control_radius: 7.0" "card_radius: 12.0" \

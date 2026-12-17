@@ -1314,9 +1314,18 @@ impl Panel {
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let mg = self.menu_mg;
-        // v0.0.53: comp-off instant opaque shaped card.
+        // v0.1.4 stage 2: comp-off the opaque menu window
+        // drops into place; comp-on fades in the margin.
         let (alpha, dy) = match &self.menu_entrance {
-            Some(e) if !m.reduce_motion && mg > 0 => (e.alpha(), -e.offset(&m)),
+            Some(e) if m.animations_on() => {
+                e.note_frame();
+                if mg > 0 { (e.alpha(), -e.offset(&m)) } else {
+                    markhor_appkit::slide_window(&self.conn, win,
+                        self.menu_rect.0,
+                        self.menu_rect.1 - e.offset(&m).round() as i32);
+                    (1.0, 0.0)
+                }
+            }
             _ => (1.0, 0.0),
         };
         if mg == 0 {
@@ -1961,8 +1970,8 @@ fn main() {
         // v0.0.19 entrance tick: redraw the dropdown each loop
         // pass while its entrance is unsettled.
         let menu_animating = panel.menu_win.is_some()
-            && !panel.theme.metrics.reduce_motion
-            && panel.menu_entrance.as_ref().map(|e| !e.done()).unwrap_or(false);
+            && panel.theme.metrics.animations_on()
+            && panel.menu_entrance.as_ref().map(|e| e.active() && e.due(panel.theme.metrics.frame_interval_ms(false))).unwrap_or(false);
         if menu_animating {
             panel.draw_dropdown();
         }

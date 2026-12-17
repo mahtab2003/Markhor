@@ -19,6 +19,9 @@ BEGIN = "<!-- BEGIN GENERATED METRICS TABLE -->"
 END = "<!-- END GENERATED METRICS TABLE -->"
 
 DESC = {
+"animations_enabled":"Global animation on/off (off = transitions instant)","animation_intensity":"Animation travel/scale/bounce amount 0-1.5 (1 = designed)",
+"dock_alpha":"Dock card opacity (0 = theme; comp-off blends toward wallpaper colour)","dock_animation_ms":"Dock magnification settle time (ms)",
+"dock_autohide_animation_ms":"Dock auto-hide slide duration (ms)","dock_bounce":"Dock launch bounce on/off","dock_bounce_ms":"Dock launch-bounce period (ms)","window_animation_ms":"Window open/maximise/fullscreen duration (ms)","workspace_animation_ms":"Places slide duration (ms)","page_animation_ms":"Page/control transition duration (ms)","window_open_scale_delta":"Window open scale delta at intensity 1","wallpaper_animation_ms":"Wallpaper crossfade duration, compositor-on (ms)",
 "panel_height":"Menu bar height (px)","panel_font_size":"Menu bar text size (pt; derives from font_size unless pinned)",
 "panel_padding":"Menu bar horizontal padding / right-cluster gap base (px)","dock_icon_size":"Dock icon size (px)",
 "dock_min_icon":"Smallest Dock icon size when shrinking to fit (px)","dock_max_icon":"Largest Dock icon size (px)",

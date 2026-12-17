@@ -2797,6 +2797,6 @@ mod version_tests {
         assert_eq!(crate::display_version("0.1.0"), "0.1");
         assert_eq!(crate::display_version("0.1.1"), "0.1.1");
         assert_eq!(crate::display_version("0.2.0"), "0.2");
-        assert_eq!(crate::version(), "0.1.3");
+        assert_eq!(crate::version(), "0.1.4");
     }
 }

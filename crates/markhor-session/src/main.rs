@@ -1200,6 +1200,16 @@ fn main() {
     // application, components) starts against a display that is
     // not accepting connections yet.
     wait_for_display();
+    // 0.1.4: a previous session in this same X server may
+    // have left its compositor decision on the root (the
+    // server does not reset while any client stays
+    // connected). Clear it BEFORE spawning anything, or
+    // shell surfaces pick their window depth from the stale
+    // decision — the comp-on black Dock slab.
+    if let Ok((conn, screen)) = markhor_x11::connect() {
+        let root = markhor_x11::root(&conn, screen);
+        markhor_x11::clear_comp_decision(&conn, root);
+    }
     // v0.0.233 (audit E2.4/E2.2): name the desktop so
     // OnlyShowIn/NotShowIn, portals.conf selection
     // (markhor-portals.conf) and GTK portal use all key

@@ -272,6 +272,10 @@ pub struct Scene {
     /// right + bottom strips); cleared in
     /// frame_present_changed_finish before re-arming.
     growth_from: Option<(i32, i32)>,
+    /// v0.1.4: externally reported damage (Expose rects) for
+    /// the next frame — recomposited and presented as exactly
+    /// those rects, never the whole window.
+    pending_damage: Vec<Bounds>,
 }
 
 impl Default for Scene {
@@ -292,6 +296,7 @@ impl Scene {
             prev_present: None,
             prev_window: 0,
             growth_from: None,
+            pending_damage: Vec::new(),
         }
     }
 
@@ -330,6 +335,22 @@ impl Scene {
             self.force_present = true;
         }
     }
+
+    /// v0.1.4 region damage: an Expose rect (or any lost
+    /// pixels) re-presents ONLY that rect next frame. The
+    /// Dock's shape changes generate ~8 Exposes per motion
+    /// event comp-off; answering each burst with
+    /// invalidate_present sent the whole bar (~74k px) every
+    /// time — 41-45 MB/s of PutImage and, on a debug/weak
+    /// CPU, pointer lag growing to 0.9 s (measured,
+    /// scripts/dock-perf.sh). Rects are merged with the
+    /// frame's own damage; call for every Expose in a burst.
+    pub fn damage_region(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if w > 0 && h > 0 && self.pending_damage.len() < 64 {
+            self.pending_damage.push(Bounds::new(x, y, w, h));
+        }
+    }
+    pub fn has_pending_damage(&self) -> bool { !self.pending_damage.is_empty() }
 
     /// Drop every cached raster: next frame repaints all nodes
     /// and re-presents the whole window. For changes the caller
@@ -469,6 +490,7 @@ impl Scene {
         if self.force_present {
             damage.push(Bounds::new(0, 0, win_w, win_h));
         }
+        damage.append(&mut self.pending_damage);
         self.force_present = false;
         self.force_repaint = false;
 
@@ -809,6 +831,24 @@ fn write_stats(window: u32, stats: &FrameStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_region_presents_only_that_rect() {
+        let mut scene = Scene::new();
+        let specs = [spec(1, 0, 0, 200, 100, 1)];
+        let mut painted = Vec::new();
+        run(&mut scene, &specs, &mut painted);
+        // Settled: nothing presented.
+        let st = run(&mut scene, &specs, &mut painted);
+        assert_eq!(st.presented_px, 0);
+        // An Expose rect re-presents exactly that rect, not
+        // the whole window (v0.1.4 Dock expose storm).
+        scene.damage_region(10, 20, 30, 5);
+        scene.damage_region(150, 0, 10, 10);
+        let st = run(&mut scene, &specs, &mut painted);
+        assert_eq!(st.presented_px, 30 * 5 + 10 * 10);
+        assert_eq!(run(&mut scene, &specs, &mut painted).presented_px, 0);
+    }
 
     fn spec(id: u64, x: i32, y: i32, w: i32, h: i32, version: u64) -> NodeSpec {
         NodeSpec::new(id, Bounds::new(x, y, w, h), version)

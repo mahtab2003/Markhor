@@ -152,6 +152,54 @@ fn icon_shape_radius(sz: i32) -> i32 {
     (sz / 4).max(4)
 }
 
+/// v0.1.4 pure: magnification target size for one icon.
+/// Cosine falloff (as before), but FLOAT: the display size
+/// eases toward this, so motion is interpolation, not the
+/// old instant integer step per motion event. `mag` is the
+/// dock_magnification token (0.5 = +50% at the pointer).
+fn magnification_target(base: i32, mag: f64, pointer_x: f64, centre_x: f64) -> f64 {
+    let base = base as f64;
+    let range = base * 2.2;
+    let dist = (pointer_x - centre_x).abs();
+    if dist >= range || mag <= 0.0 {
+        return base;
+    }
+    let t = 1.0 - dist / range;
+    let falloff = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+    base * (1.0 + mag.clamp(0.0, 1.5) * falloff)
+}
+
+/// v0.1.4 pure: one exponential-approach step; snaps inside
+/// `eps` so settled animation is exactly settled (zero idle
+/// frames). Returns (value, settled).
+fn approach(value: f64, target: f64, alpha: f64, eps: f64) -> (f64, bool) {
+    if (target - value).abs() <= eps || alpha >= 1.0 {
+        (target, true)
+    } else {
+        (value + (target - value) * alpha, false)
+    }
+}
+
+/// v0.1.4 pure: launch-bounce lift (px above resting) at
+/// `elapsed_ms`. One period = up and back (sin), amplitude
+/// decays gently per bounce; 0 when intensity/period is 0.
+fn bounce_lift(elapsed_ms: f64, period_ms: u64, base: i32, intensity: f64) -> f64 {
+    if period_ms == 0 || intensity <= 0.0 || elapsed_ms < 0.0 {
+        return 0.0;
+    }
+    let n = (elapsed_ms / period_ms as f64).floor();
+    let phase = (elapsed_ms / period_ms as f64).fract();
+    let amp = base as f64 * 0.5 * intensity * 0.85f64.powf(n.min(6.0));
+    amp * (std::f64::consts::PI * phase).sin().max(0.0)
+}
+
+/// v0.1.4 pure: opaque colour of `fg` at `alpha` over `bg`
+/// (the comp-off Dock opacity approximation).
+fn blend_over(fg: Rgba, bg: (f64, f64, f64), alpha: f64) -> Rgba {
+    let a = alpha.clamp(0.0, 1.0);
+    Rgba(fg.0 * a + bg.0 * (1.0 - a), fg.1 * a + bg.1 * (1.0 - a), fg.2 * a + bg.2 * (1.0 - a), 1.0)
+}
+
 fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
@@ -435,6 +483,8 @@ struct Dock {
     /// the reused label window.
     label_scene: markhor_render::scene::Scene,
     label_shown: bool,
+    /// v0.1.4 stage 2 tooltip rise (entrance, final x/y).
+    label_anim: Option<(markhor_appkit::Entrance, i32, i32)>,
     /// v0.0.19: pending hover label — (item index, hover start).
     /// The label shows only after dock_label_delay_ms of
     /// CONTINUOUS hover on the same icon (macOS-like); moving to
@@ -467,11 +517,11 @@ struct Dock {
     /// re-shapes exactly when the geometry moves, and the
     /// Expose that shaping generates re-draws to the same key
     /// — no expose loop).
-    shape_key: (i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>),
+    shape_key: (i32, i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>),
     /// (total_w, height, margin, headroom, hidden, radius,
     /// protruding icon rects) the BOUNDING shape was last
     /// set for.
-    shape_b_key: (i32, i32, i32, i32, bool, i32, Vec<(i32, i32, i32, i32)>),
+    shape_b_key: (i32, i32, i32, i32, i32, bool, i32, Vec<(i32, i32, i32, i32)>),
     /// v0.0.18 (D1): an opaque wallpaper backdrop was painted
     /// into the margin (comp-off or the startup race) and has
     /// not yet been cleared by a comp-on present with the
@@ -482,6 +532,41 @@ struct Dock {
     backdrop_stale: bool,
     /// Retained-mode Dock scene (v0.0.36).
     scene: markhor_render::scene::Scene,
+    /// v0.1.4 frame-time instrumentation: when
+    /// MARKHOR_DOCK_PERF=<file> is set, every draw appends
+    /// one line (t_us since start, draw_us, nodes painted,
+    /// presented px, bar width, pointer_x, motion/expose
+    /// event counters, last motion X timestamp) so Dock
+    /// smoothness is measured in-app, never judged from a
+    /// capture's frame rate. Buffered; zero cost unset
+    /// (one Option check per draw).
+    perf_start: std::time::Instant,
+    perf_out: Option<std::io::BufWriter<std::fs::File>>,
+    perf_lines: u64,
+    perf_motion: u64,
+    perf_expose: u64,
+    perf_motion_xtime: u32,
+    /// v0.1.4 animation state. `anim_sizes` = DISPLAYED icon
+    /// sizes (float, aligned with items), easing toward the
+    /// pointer targets; `slide` 0=shown..1=hidden; `bounce`
+    /// = (item id, launch instant); `dirty` = a frame is owed;
+    /// `pointer_root_x` keeps targets honest while the bar
+    /// re-centres under a still pointer.
+    anim_sizes: Vec<f64>,
+    slide: f64,
+    bounce: Option<(String, std::time::Instant)>,
+    dirty: bool,
+    pointer_root_x: i32,
+    /// Bar x inside the fixed-size window (v0.1.4), for
+    /// event -> bar coordinate conversion.
+    bar_bx: i32,
+    /// Last configure_window sent (v0.1.4: identical
+    /// geometry is not re-sent every animation frame).
+    last_configure: (i32, i32, i32, i32, bool),
+    /// 0.1.4: actual window depth. A depth-24 window has no
+    /// alpha whatever the compositor does later, so it must
+    /// never get a shadow margin (opaque black slab).
+    win_depth: u8,
 }
 
 /// Rectangles approximating a rounded rect, for X Shape bounding
@@ -596,6 +681,20 @@ fn item_matches(it: &DockItem, key: &str) -> bool {
 }
 
 impl Dock {
+    /// Shadow margin for this window: live comp margin only
+    /// when the window itself can carry alpha (depth 32).
+    /// Defence in depth behind the session/WM stale-decision
+    /// clear — any race that still lands a depth-24 Dock in a
+    /// comp-on session renders the clean shaped opaque card,
+    /// never a black halo.
+    fn margin(&self) -> i32 {
+        if self.win_depth == 32 {
+            markhor_render::popup_margin_live(&self.theme.metrics, markhor_x11::comp_off(&self.conn, self.root))
+        } else {
+            0
+        }
+    }
+
     fn base_icon(&self) -> i32 {
         self.cfg
             .icon_size
@@ -770,6 +869,14 @@ impl Dock {
             running: false,
             separator: false,
         });
+        // v0.1.4: displayed sizes survive a rebuild by item
+        // id (a running-dot flip must not snap magnification).
+        let base = self.base_icon() as f64;
+        self.anim_sizes = items.iter().map(|it| {
+            self.items.iter().position(|o| o.id == it.id)
+                .and_then(|i| self.anim_sizes.get(i).copied())
+                .unwrap_or(base)
+        }).collect();
         self.items = items;
     }
 
@@ -783,11 +890,111 @@ impl Dock {
     /// (4 px reveal strip), so headroom is 0 while hidden
     /// and the window grows upward on unhide.
     fn headroom(&self) -> i32 {
-        if self.hidden {
+        if self.hidden && self.slide >= 0.999 {
             return 0;
         }
         let m = &self.theme.metrics;
-        dock_headroom(self.base_icon(), self.cfg.magnification, m.dock_magnification, m.spacing_sm)
+        let mag = dock_headroom(self.base_icon(), self.cfg.magnification, m.dock_magnification, m.spacing_sm);
+        // v0.1.4: a bouncing icon needs the same sky even
+        // with magnification off (amplitude + spacing).
+        let bounce = if m.dock_bounce && m.animations_on() {
+            (self.base_icon() as f64 * 0.5 * m.effective_intensity()).ceil() as i32 + m.spacing_sm.max(0)
+        } else { 0 };
+        mag.max(bounce)
+    }
+
+    /// Displayed size of item i (rounded slot px).
+    fn display_size(&self, i: usize) -> i32 {
+        self.anim_sizes.get(i).map(|v| v.round() as i32)
+            .unwrap_or_else(|| self.base_icon())
+            .max(8)
+    }
+
+    /// Current launch-bounce lift for an item (0 = none).
+    fn bounce_offset(&self, item: &DockItem) -> i32 {
+        let m = &self.theme.metrics;
+        match &self.bounce {
+            Some((id, at)) if *id == item.id && m.dock_bounce => {
+                bounce_lift(at.elapsed().as_secs_f64() * 1000.0,
+                    m.scaled_ms(m.dock_bounce_ms), self.base_icon(),
+                    m.effective_intensity()).round() as i32
+            }
+            _ => 0,
+        }
+    }
+
+    /// v0.1.4: advance magnification/slide/bounce by dt.
+    /// True while anything is still moving (the loop paces
+    /// frames then, and sleeps settled otherwise — zero idle
+    /// animation CPU). All amounts/durations are the shared
+    /// tokens: MotionKind::Dock settle, dock_autohide_
+    /// animation_ms slide, dock_bounce_ms period,
+    /// animation_intensity bounce amplitude; motion off or
+    /// Reduce Motion snaps everything in one step.
+    fn step_animation(&mut self, dt_ms: f64) -> bool {
+        let m = self.theme.metrics.clone();
+        let mut moving = false;
+        // Magnification targets in RESTING bar coordinates:
+        // the pointer's root x against the resting origin, so
+        // the bar widening/re-centring under a still pointer
+        // cannot feed back into the targets.
+        let base = self.base_icon();
+        let widths: Vec<i32> = self.items.iter()
+            .map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
+        let (resting_w, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let pointer_rest = if self.pointer_root_x >= 0 {
+            Some((self.pointer_root_x - (sw as i32 - resting_w) / 2) as f64)
+        } else if self.pointer_x >= 0 { Some(self.pointer_x as f64) } else { None };
+        if self.anim_sizes.len() != self.items.len() {
+            self.anim_sizes = vec![base as f64; self.items.len()];
+        }
+        let alpha = markhor_theme::smoothing_alpha(dt_ms, m.motion_ms(markhor_theme::MotionKind::Dock));
+        for i in 0..self.items.len() {
+            let target = if self.items[i].separator {
+                base as f64
+            } else if self.cfg.magnification && !self.hidden {
+                match pointer_rest {
+                    Some(px) => {
+                        let (cx, w) = slots[i];
+                        magnification_target(base, m.dock_magnification, px, (cx + w / 2) as f64)
+                    }
+                    None => base as f64,
+                }
+            } else { base as f64 };
+            let (v, settled) = approach(self.anim_sizes[i], target, alpha, 0.3);
+            self.anim_sizes[i] = v;
+            moving |= !settled;
+        }
+        // Auto-hide / fullscreen slide (was an instant jump).
+        let slide_target = if self.hidden { 1.0 } else { 0.0 };
+        let salpha = markhor_theme::smoothing_alpha(dt_ms, m.scaled_ms(m.dock_autohide_animation_ms));
+        let (v, settled) = approach(self.slide, slide_target, salpha, 0.002);
+        self.slide = v;
+        moving |= !settled;
+        // Bounce ends when the app is running, or capped
+        // (6 periods / 5 s: a failed launch must not bounce
+        // forever).
+        if let Some((id, at)) = &self.bounce {
+            let running = self.items.iter().any(|i| &i.id == id && i.running);
+            let cap = (m.scaled_ms(m.dock_bounce_ms).max(1) * 6).min(5000);
+            if running || at.elapsed().as_millis() as u64 > cap || !m.animations_on() || !m.dock_bounce {
+                self.bounce = None;
+                self.dirty = true;
+            } else {
+                moving = true;
+            }
+        }
+        // v0.1.4 stage 2 tooltip rise, same paced loop.
+        if let Some((e, fx, fy)) = self.label_anim.clone() {
+            e.note_frame();
+            if let Some(win) = self.label_win {
+                markhor_appkit::slide_window(&self.conn, win, fx,
+                    fy + e.offset(&m).round() as i32);
+            }
+            if e.active() { moving = true; } else { self.label_anim = None; }
+        }
+        moving
     }
 
     /// Flip the auto-hide state, logging the reason
@@ -799,6 +1006,7 @@ impl Dock {
             return;
         }
         self.hidden = hidden;
+        self.dirty = true; // v0.1.4: the loop slides it
         println!("DOCK_AUTOHIDE hidden={} reason={}", hidden, reason);
         markhor_core::log("markhor-dock", &format!("DOCK_AUTOHIDE hidden={} reason={}", hidden, reason));
         self.draw();
@@ -930,32 +1138,12 @@ impl Dock {
         false
     }
 
-    fn item_size(&self, idx: usize, widths: &[i32]) -> i32 {
-        let base = self.base_icon();
-        // v0.0.211: magnification honours the owner's toggle
-        // in EVERY profile, comp-off/RDP included (it was
-        // silently disabled by the reduced profile, so the
-        // toggle read ON and did nothing). Hidden state
-        // stays at resting size so its geometry is unchanged.
-        if !self.cfg.magnification || self.pointer_x < 0 || self.hidden {
-            return base;
-        }
-        let m = &self.theme.metrics;
-        // Centre of this item in dock coords (same slot math
-        // as draw(); the old hand-rolled sum missed CARD_INSET).
-        let (_, slots) = dock_geometry(m.dock_padding, m.dock_gap, widths);
-        let cx = slots.get(idx).map(|(x, w)| x + w / 2).unwrap_or(0);
-        let dist = (self.pointer_x - cx).abs() as f64;
-        let range = base as f64 * 2.2;
-        if dist >= range {
-            return base;
-        }
-        let t = 1.0 - dist / range;
-        // Cosine falloff: exactly 1 + magnification at the pointer,
-        // exactly the base size at the edge of the affected range.
-        let falloff = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
-        let scale = 1.0 + m.dock_magnification * falloff;
-        ((base as f64) * scale) as i32
+    fn item_size(&self, idx: usize, _widths: &[i32]) -> i32 {
+        // v0.1.4: the DISPLAYED (interpolated) size. Targets
+        // live in step_animation; layout/draw never recompute
+        // magnification from the pointer (that was the instant
+        // integer step, and dock_geometry per item per draw).
+        self.display_size(idx)
     }
 
     fn layout(&self) -> (i32, i32, Vec<i32>) {
@@ -993,6 +1181,7 @@ impl Dock {
         if self.launchpad_hidden {
             return;
         }
+        let perf_t0 = std::time::Instant::now();
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
@@ -1006,7 +1195,7 @@ impl Dock {
         // slab over windows beneath (owner screenshot). Live
         // margin like every other popup: comp-off mg == 0,
         // shaped opaque card, no shadow/backdrop.
-        let mg = markhor_render::popup_margin_live(&m, markhor_x11::comp_off(&self.conn, self.root));
+        let mg = self.margin();
         // v0.0.211 magnification headroom: the window grows
         // UPWARD by `head` when magnification is enabled so a
         // magnified icon fits above the card in full; the
@@ -1029,7 +1218,7 @@ impl Dock {
         // Bar-relative rects of icons protruding above the
         // card; unioned into INPUT + BOUNDING below.
         let separators: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
-        let icon_rects = protruding_icon_rects(
+        let mut icon_rects = protruding_icon_rects(
             &slots,
             &separators,
             height,
@@ -1037,11 +1226,66 @@ impl Dock {
             base_icon,
             m.dock_dot_row_height,
         );
-        let x = (sw as i32 - total_w) / 2 - mg;
-        let y = if self.hidden {
+        // v0.1.4: launch-bounce lift per item; a bouncing
+        // icon protrudes exactly like a magnified one (shape
+        // + comp-off bump), so it is never clipped or black.
+        let bounce_offs: Vec<i32> = self.items.iter().map(|it| self.bounce_offset(it)).collect();
+        {
+            let (card_y, _) = dock_card_y_h(height, mg);
+            for (i, &off) in bounce_offs.iter().enumerate() {
+                if off <= 0 { continue; }
+                let (cx, sz) = slots[i];
+                let iy = dock_icon_top(height, mg, base_icon, sz, m.dock_dot_row_height) - off;
+                if iy < card_y && !icon_rects.iter().any(|r| r.0 == cx) {
+                    icon_rects.push((cx, iy, sz, sz));
+                } else if let Some(r) = icon_rects.iter_mut().find(|r| r.0 == cx) {
+                    r.1 = r.1.min(iy);
+                }
+            }
+        }
+        let settled_hidden = self.hidden && self.slide >= 0.999;
+        // v0.1.4 FIXED window: sized once for the widest the
+        // bar can magnify to (targets simulated at every icon
+        // centre + interpolation buffer), card re-centres
+        // INSIDE it. Magnification used to configure_window
+        // (move+resize) every frame — comp-off that exposes
+        // the whole bar and makes the server repaint what was
+        // under it, per frame, over RDP too. Now only the
+        // Shape follows the card. INPUT shape stays card+icons
+        // only, so the fixed transparent wings are
+        // click-through; BOUNDING likewise (nothing unpainted
+        // is ever shaped in).
+        let fixed_inner = {
+            let (resting_w, rslots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+            let mut widest = resting_w;
+            if self.cfg.magnification {
+                for (i, it) in self.items.iter().enumerate() {
+                    if it.separator { continue; }
+                    let px = (rslots[i].0 + rslots[i].1 / 2) as f64;
+                    let sizes: Vec<i32> = self.items.iter().enumerate().map(|(j, jt)| {
+                        if jt.separator { SEP_SLOT_W } else {
+                            magnification_target(base_icon, m.dock_magnification, px,
+                                (rslots[j].0 + rslots[j].1 / 2) as f64).round() as i32
+                        }
+                    }).collect();
+                    widest = widest.max(dock_geometry(m.dock_padding, m.dock_gap, &sizes).0);
+                }
+                widest += base_icon / 2; // interpolation overshoot buffer
+            }
+            widest.max(total_w)
+        };
+        let win_w = fixed_inner + 2 * mg;
+        let bx = mg + (fixed_inner - total_w) / 2;
+        self.bar_bx = bx;
+        let x = (sw as i32 - win_w) / 2;
+        // v0.1.4 slide: shown y + slide x (distance to the
+        // 4 px reveal strip, headroom included), so settled
+        // hidden lands exactly on the old hidden geometry.
+        let y = if settled_hidden {
             sh as i32 - 4 - mg
         } else {
-            sh as i32 - height - m.dock_bottom_margin - mg - head
+            let shown = sh as i32 - height - m.dock_bottom_margin - mg - head;
+            shown + (self.slide * (height + m.dock_bottom_margin - 4 + head) as f64).round() as i32
         };
         // v0.0.18 (D1): clamp the window to the screen bottom.
         // Bar + full margin extended ~62 px past the bottom
@@ -1050,20 +1294,29 @@ impl Dock {
         // The card and its visible shadow halo sit well above
         // the clamp. Headroom is above the card, so the clamp
         // never clips a magnified icon at the screen bottom.
-        let win_h = if self.hidden {
+        let win_h = if settled_hidden {
             height + 2 * mg
         } else {
             (height + 2 * mg + head).min((sh as i32 - y).max(1))
         };
-        let aux = ConfigureWindowAux::new().x(x).y(y).width((total_w + 2 * mg) as u32).height(win_h as u32);
+        let aux = ConfigureWindowAux::new().x(x).y(y).width(win_w as u32).height(win_h as u32);
         // Item P3: while shown, keep the Dock stacked above
         // client windows so the bottom-edge reveal is visible
         // (and clickable) over a maximised application. But
         // never while our own context menu is open: the raise
         // would bury the menu under the Dock window (its lower
         // rows vanished behind the bar in the v0.0.14 P7 shot).
-        let aux = if self.hidden || self.menu.is_open() { aux } else { aux.stack_mode(StackMode::ABOVE) };
-        let _ = self.conn.configure_window(self.win, &aux);
+        let raise = !settled_hidden && !self.menu.is_open();
+        let aux = if raise { aux.stack_mode(StackMode::ABOVE) } else { aux };
+        // v0.1.4: fixed window — most animation frames have
+        // identical geometry; do not re-configure/restack the
+        // server every frame (the 400 ms restack check still
+        // keeps us above clients that raise themselves).
+        let cfg_key = (x, y, win_w, win_h, raise);
+        if self.last_configure != cfg_key {
+            self.last_configure = cfg_key;
+            let _ = self.conn.configure_window(self.win, &aux);
+        }
         // Item P3 follow-through (v0.0.14 daily-driver find): the
         // window is bar + popup margin on every side, and P3 stacks
         // it ABOVE clients — without an INPUT shape the transparent
@@ -1076,7 +1329,7 @@ impl Dock {
         // click-through, and the hidden state's on-screen strip
         // remains inside the shape so the bottom-edge reveal
         // still triggers.
-        let shape_key = (total_w, height, mg, head, icon_rects.clone());
+        let shape_key = (total_w, height, mg, head, bx, icon_rects.clone());
         if self.shape_key != shape_key {
             self.shape_key = shape_key;
             // XFixes shape requests require the per-client version
@@ -1086,14 +1339,14 @@ impl Dock {
             let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
             if let Ok(region) = self.conn.generate_id() {
                 let mut rects = vec![Rectangle {
-                    x: mg as i16,
+                    x: bx as i16,
                     y: (mg + head) as i16,
                     width: total_w as u16,
                     height: (height + 6) as u16,
                 }];
                 for &(rx, ry, rw, rh) in &icon_rects {
                     rects.push(Rectangle {
-                        x: (mg + rx) as i16,
+                        x: (bx + rx) as i16,
                         y: (mg + head + ry) as i16,
                         width: rw as u16,
                         height: rh as u16,
@@ -1147,7 +1400,8 @@ impl Dock {
             height,
             mg,
             head,
-            self.hidden,
+            bx,
+            settled_hidden,
             m.dock_radius.round() as i32,
             icon_rects.clone(),
         );
@@ -1160,11 +1414,11 @@ impl Dock {
             None
         } else {
             let mut rects = if mg == 0 {
-                rounded_rects(mg, mg + head, total_w, height, m.dock_radius.round() as i32)
+                rounded_rects(bx, mg + head, total_w, height, m.dock_radius.round() as i32)
             } else {
                 let halo = 20;
                 rounded_rects(
-                    mg + 4 - halo,
+                    bx + 4 - halo,
                     mg + head + 2 - halo,
                     total_w - 8 + 2 * halo,
                     height - 8 + 2 * halo,
@@ -1173,7 +1427,7 @@ impl Dock {
             };
             for &(rx, ry, rw, rh) in &icon_rects {
                 rects.extend(rounded_rects(
-                    mg + rx,
+                    bx + rx,
                     mg + head + ry,
                     rw,
                     rh,
@@ -1211,7 +1465,7 @@ impl Dock {
                 markhor_render::shape_window_rounded_bounding(
                     &self.conn,
                     self.win,
-                    mg,
+                    bx,
                     mg + head,
                     total_w,
                     height,
@@ -1233,15 +1487,39 @@ impl Dock {
         // v0.0.53: no wallpaper backdrop comp-off (stale slab).
         let wallpaper: Option<std::path::PathBuf> = None;
 
+        // v0.1.4 Dock opacity (dock_alpha). Comp-on: true
+        // alpha. Comp-off with an explicit slider value: X11
+        // has no alpha without a compositor, so blend the
+        // card toward the wallpaper's average colour and stay
+        // opaque/shaped (no wallpaper slice over windows, no
+        // black corners). Comp-off default (dock_alpha 0)
+        // keeps the standing opaque card exactly.
+        let card_alpha = m.effective_dock_alpha(t.colors.surface_alpha);
+        let card_fill = if mg == 0 {
+            if m.dock_alpha <= 0.0 || card_alpha >= 0.999 {
+                t.colors.c(&t.colors.surface).with_alpha(1.0)
+            } else {
+                let bg = self.wallpaper_file(&t)
+                    .and_then(|p| markhor_render::image_average_rgb(&p))
+                    .unwrap_or_else(|| { let c = t.colors.c(&t.colors.background); (c.0, c.1, c.2) });
+                blend_over(t.colors.c(&t.colors.surface), bg, card_alpha)
+            }
+        } else {
+            t.colors.c(&t.colors.surface).with_alpha(card_alpha)
+        };
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let bg_version = {
             let mut v = VersionBuilder::new();
+            // v0.1.4: NOT x/y — the card's pixels do not depend
+            // on screen position (no backdrop), and including
+            // them re-rastered the card + shadow on every
+            // re-centre step of a magnification sweep.
             v.u64(self.theme.generation)
                 .bool(comp_off)
                 .bool(reduced)
-                .i32(x)
-                .i32(y)
+                .f64(card_fill.0).f64(card_fill.1).f64(card_fill.2).f64(card_fill.3)
                 .i32(total_w)
+                .i32(bx)
                 .i32(height)
                 .i32(mg)
                 .i32(head)
@@ -1250,12 +1528,12 @@ impl Dock {
         };
         let mut specs: Vec<NodeSpec> = vec![NodeSpec::new(
             1,
-            Bounds::new(0, 0, total_w + 2 * mg, win_h),
+            Bounds::new(0, 0, win_w, win_h),
             bg_version,
         )];
         for (i, item) in self.items.iter().enumerate() {
             let (cx, slot_w) = slots[i];
-            let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height);
+            let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height) - bounce_offs[i];
             // Node bounds grow upward with a protruding
             // magnified icon (bar-relative top may be
             // negative); the painter compensates so bar
@@ -1278,6 +1556,8 @@ impl Dock {
                     .bool(item.separator)
                     .bool(comp_off)
                     .i32(slot_w)
+                    .i32(bounce_offs[i])
+                    .f64(card_fill.0).f64(card_fill.1).f64(card_fill.2)
                     .i32(iy)
                     .i32(node_top)
                     .i32(height)
@@ -1286,7 +1566,7 @@ impl Dock {
             };
             specs.push(NodeSpec::new(
                 id,
-                Bounds::new(mg + cx, mg + head + node_top, slot_w, height - node_top),
+                Bounds::new(bx + cx, mg + head + node_top, slot_w, height - node_top),
                 version,
             ));
         }
@@ -1314,7 +1594,7 @@ impl Dock {
             let full = [x11rb::protocol::xproto::Rectangle {
                 x: 0,
                 y: 0,
-                width: (total_w + 2 * mg) as u16,
+                width: win_w as u16,
                 height: win_h as u16,
             }];
             let _ = shape::rectangles(
@@ -1339,10 +1619,10 @@ impl Dock {
         let icons = &mut self.icons;
         let conn = &self.conn;
         let win = self.win;
-        self.scene.frame(
+        let perf_stats = self.scene.frame(
             conn,
             win,
-            total_w + 2 * mg,
+            win_w,
             win_h,
             &specs,
             &mut |id, ctx, _node_w, _node_h| {
@@ -1354,7 +1634,7 @@ impl Dock {
                     if let Some(p) = &wallpaper {
                         markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, x, y, total_w + 2 * mg, height + 2 * mg + head);
                     }
-                    ctx.translate(mg as f64, (mg + head) as f64);
+                    ctx.translate(bx as f64, (mg + head) as f64);
                     // v0.0.53: comp-off the card fills the window
                     // opaque (height = icon + symmetric padding +
                     // dot row, icons centred); comp-on it insets
@@ -1367,11 +1647,7 @@ impl Dock {
                     if !reduced && mg > 0 {
                         markhor_render::draw_shadow(ctx, &m, cx0, cy0, cw0, ch0, m.dock_radius);
                     }
-                    let fill = if mg == 0 {
-                        t.colors.c(&t.colors.surface).with_alpha(1.0)
-                    } else {
-                        t.colors.surface_rgba()
-                    };
+                    let fill = card_fill;
                     markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, fill);
                     markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
                     return;
@@ -1387,7 +1663,7 @@ impl Dock {
                 };
                 let item = &items[i];
                 let (cx, slot_w) = slots[i];
-                let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height);
+                let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height) - bounce_offs[i];
                 let node_top = if item.separator { 0 } else { iy.min(0) };
                 ctx.translate(-cx as f64, -node_top as f64);
                 if item.separator {
@@ -1409,7 +1685,7 @@ impl Dock {
                 // pixel is left unpainted. Comp-on alpha
                 // blends, so the icon floats as before.
                 let (card_y, _) = dock_card_y_h(height, mg);
-                if mg == 0 && sz > base_icon && iy < card_y {
+                if mg == 0 && (sz > base_icon || bounce_offs[i] > 0) && iy < card_y {
                     ctx.save().unwrap();
                     ctx.rectangle(cx as f64, iy as f64, sz as f64, (card_y - iy) as f64);
                     ctx.clip();
@@ -1420,7 +1696,7 @@ impl Dock {
                         sz as f64,
                         sz as f64,
                         icon_shape_radius(sz) as f64,
-                        t.colors.c(&t.colors.surface).with_alpha(1.0),
+                        card_fill.with_alpha(1.0),
                     );
                     markhor_render::stroke_rounded(
                         ctx,
@@ -1470,7 +1746,7 @@ impl Dock {
                 markhor_render::shape_window_rounded_bounding(
                     &self.conn,
                     self.win,
-                    mg,
+                    bx,
                     mg + head,
                     total_w,
                     height,
@@ -1497,6 +1773,22 @@ impl Dock {
             }
         }
         self.publish_icon_centres();
+        if self.perf_out.is_some() {
+            use std::io::Write as _;
+            let line = format!(
+                "DOCK_FRAME t_us={} draw_us={} painted={}/{} presented_px={} total_w={} pointer_x={} motion={} expose={} motion_xtime={} slide={:.3}\n",
+                self.perf_start.elapsed().as_micros(),
+                perf_t0.elapsed().as_micros(),
+                perf_stats.nodes_painted, perf_stats.nodes_total,
+                perf_stats.presented_px, total_w, self.pointer_x,
+                self.perf_motion, self.perf_expose, self.perf_motion_xtime, self.slide);
+            self.perf_lines += 1;
+            let flush = self.perf_lines % 30 == 0;
+            if let Some(out) = self.perf_out.as_mut() {
+                let _ = out.write_all(line.as_bytes());
+                if flush { let _ = out.flush(); }
+            }
+        }
     }
 
     /// v0.0.19: publish resting (unmagnified) icon centres on the
@@ -1814,6 +2106,20 @@ impl Dock {
             }
         };
         self.label_scene.frame(&self.conn, win, w, h, &specs, painter);
+        // v0.1.4 stage 2: tooltip rises into place on first
+        // show (moving between icons stays 1:1, like macOS).
+        if !was_shown && m.animations_on() {
+            self.label_anim = Some((markhor_appkit::Entrance::named(
+                m.motion_ms(markhor_theme::MotionKind::Menu), "dock-tooltip"),
+                label_x, y));
+            self.dirty = true;
+            if let Some((e, fx, fy)) = &self.label_anim {
+                markhor_appkit::slide_window(&self.conn, win, *fx,
+                    fy + e.offset(&m).round() as i32);
+            }
+        } else if let Some((_, fx, fy)) = &mut self.label_anim {
+            *fx = label_x; *fy = y;
+        }
         let _ = self.conn.flush();
     }
 
@@ -1824,6 +2130,7 @@ impl Dock {
                 let _ = self.conn.flush();
             }
             self.label_shown = false;
+            self.label_anim = None;
         }
     }
 
@@ -1988,6 +2295,18 @@ impl Dock {
         }
     }
 
+    /// v0.1.4: macOS launch bounce — starts on a real launch
+    /// (not activation), ends when the app is running or at
+    /// the cap in step_animation.
+    fn start_bounce(&mut self, id: &str) {
+        let m = &self.theme.metrics;
+        if m.dock_bounce && m.animations_on() {
+            self.bounce = Some((id.to_string(), std::time::Instant::now()));
+            self.dirty = true;
+            println!("DOCK_BOUNCE id={} period_ms={}", id, m.scaled_ms(m.dock_bounce_ms));
+        }
+    }
+
     fn activate_or_launch(&mut self, idx: usize) {
         let Some(item) = self.items.get(idx).cloned() else { return };
         if let Some(path) = &item.file {
@@ -2010,11 +2329,13 @@ impl Dock {
         if let Some(w) = item.running_win {
             let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "activate", "window": w}));
         } else if let Some(entry) = &item.entry {
+            self.start_bounce(&item.id);
             // Item N3: full entry launch (Terminal=, TryExec=,
             // field codes, failure notification) — never silent.
             markhor_core::apps::record_recent(entry);
             let _ = markhor_core::apps::launch_entry(entry, &[], &[], "markhor-dock");
         } else if let Some(exec) = &item.exec {
+            self.start_bounce(&item.id);
             // Special pins carry a raw argv: record the launch
             // for the recents section and report failures too.
             markhor_core::apps::record_recent(&markhor_core::apps::AppEntry::simple(
@@ -2097,6 +2418,7 @@ fn main() {
         .unwrap_or(0);
     let cursor_name = theme.theme.cursor_theme.clone();
     let menu = markhor_appkit::context_menu(&conn, screen);
+    let win_depth = markhor_x11::geometry(&conn, win).map(|g| g.depth).unwrap_or(24);
     let mut dock = Dock {
         conn,
         screen,
@@ -2117,14 +2439,14 @@ fn main() {
         hover: -1,
         label_win: None,
         label_scene: markhor_render::scene::Scene::new(),
-        label_shown: false,
+        label_shown: false, label_anim: None,
         label_pending: None,
         published_centres: String::new(),
         centres_sig: String::new(),
         geom_log: String::new(),
         drag_resize: None,
-        shape_key: (0, 0, 0, 0, Vec::new()),
-        shape_b_key: (0, 0, 0, 0, false, 0, Vec::new()),
+        shape_key: (0, 0, 0, 0, 0, Vec::new()),
+        shape_b_key: (0, 0, 0, 0, 0, false, 0, Vec::new()),
         backdrop_stale: true,
         hidden: false,
         launchpad_hidden: false,
@@ -2133,6 +2455,23 @@ fn main() {
         launchpad_atom,
         lp_check_at: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),
+        perf_start: std::time::Instant::now(),
+        perf_out: std::env::var_os("MARKHOR_DOCK_PERF").and_then(|p| {
+            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+                .map(std::io::BufWriter::new)
+        }),
+        perf_lines: 0,
+        perf_motion: 0,
+        perf_expose: 0,
+        perf_motion_xtime: 0,
+        anim_sizes: Vec::new(),
+        slide: 0.0,
+        bounce: None,
+        dirty: false,
+        pointer_root_x: -1,
+        bar_bx: 0,
+        last_configure: (i32::MIN, 0, 0, 0, false),
+        win_depth,
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
@@ -2168,7 +2507,31 @@ fn main() {
     // reasoning as band_cache).
     let mut fs_cache: Option<(std::time::Instant, bool)> = None;
     let mut last_restack = std::time::Instant::now();
-    loop {
+    // v0.1.4 frame loop (measured root cause, scripts/
+    // dock-perf.sh): the old loop ran FULL housekeeping
+    // (launchpad/lock round-trips, theme poll, stat,
+    // query_pointer, layout) then ONE event, sleeping 25 ms
+    // when the queue was momentarily empty. Comp-off shape
+    // changes generate ~8 Exposes per motion event, so a
+    // 120 Hz sweep backlogged until the Dock drew pointer
+    // positions 0.7-0.9 s old (debug/weak CPU), answered
+    // every Expose burst with a full-bar present (41-45
+    // MB/s PutImage), and comp-on frame intervals quantised
+    // to the 25 ms sleep (burst, gap, burst). Now:
+    // housekeeping at most every 40 ms, events DRAINED with
+    // motion coalesced to the latest, Expose = region damage
+    // only, and frames paced at frame_fps while anything
+    // animates (small surface: frame_fps even comp-off/RDP;
+    // full-screen surfaces keep the reduced cap). Settled =
+    // no frames at all.
+    let mut last_housekeeping = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut last_step = std::time::Instant::now();
+    let mut next_frame = std::time::Instant::now();
+    let mut animating = false;
+    let mut last_icon_sig = (dock.theme.theme.icon_theme.clone(), dock.theme.theme.mode.clone(), dock.theme.metrics.mac_style_icons);
+    'main: loop {
+        if last_housekeeping.elapsed() >= std::time::Duration::from_millis(40) {
+        last_housekeeping = std::time::Instant::now();
         // v0.0.31: Markpad open/close (also on PropertyNotify
         // below; the poll makes it robust to a missed event).
         dock.sync_launchpad();
@@ -2218,8 +2581,16 @@ fn main() {
             }
             dock.icons.set_theme(&dock.theme.theme.icon_theme.clone());
             dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
-            dock.rebuild_items();
-            dock.draw();
+            // v0.1.4: a metrics slider drag (opacity, magnifi-
+            // cation size, speed) must not rescan every
+            // .desktop per tick — rebuild items only when the
+            // icon identity changed; tokens apply via dirty.
+            let sig = (dock.theme.theme.icon_theme.clone(), dock.theme.theme.mode.clone(), dock.theme.metrics.mac_style_icons);
+            if sig != last_icon_sig {
+                last_icon_sig = sig;
+                dock.rebuild_items();
+            }
+            dock.dirty = true;
         }
         {
             let co = markhor_x11::comp_off(&dock.conn, dock.root);
@@ -2233,8 +2604,8 @@ fn main() {
                 // comp-off. A compositor flip now forgets
                 // every shape cache, so the next draw
                 // re-shapes from scratch either way.
-                dock.shape_b_key = (0, 0, 0, 0, false, 0, Vec::new());
-                dock.shape_key = (0, 0, 0, 0, Vec::new());
+                dock.shape_b_key = (0, 0, 0, 0, 0, false, 0, Vec::new());
+                dock.shape_key = (0, 0, 0, 0, 0, Vec::new());
                 markhor_render::forget_shaped_cache(dock.win);
                 dock.scene.invalidate_present();
                 dock.draw();
@@ -2295,9 +2666,10 @@ fn main() {
                     && dock.drag_resize.is_none()
                 {
                     dock.pointer_x = -1;
+                    dock.pointer_root_x = -1;
                     dock.hover = -1;
                     dock.hide_label();
-                    dock.draw();
+                    dock.dirty = true;
                 }
                 let fs_active = match fs_cache {
                     Some((at, v)) if at.elapsed() < std::time::Duration::from_millis(200) => v,
@@ -2433,14 +2805,26 @@ fn main() {
                 }
             }
         }
-        let event = match dock.conn.poll_for_event() {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                continue;
+        } // housekeeping (<= every 40 ms)
+        // Drain everything pending; keep only the LATEST
+        // motion (older positions are history, drawing them
+        // is the lag). An open menu sees every event.
+        let mut events: Vec<Event> = Vec::new();
+        loop {
+            match dock.conn.poll_for_event() {
+                Ok(Some(e)) => { if matches!(e, Event::MotionNotify(_)) { dock.perf_motion += 1; } events.push(e); }
+                Ok(None) => break,
+                Err(_) => break 'main,
             }
-            Err(_) => break,
-        };
+            if events.len() >= 512 { break; }
+        }
+        if !dock.menu.is_open() {
+            if let Some(last) = events.iter().rposition(|e| matches!(e, Event::MotionNotify(_))) {
+                let mut i = 0;
+                events.retain(|e| { let keep = !matches!(e, Event::MotionNotify(_)) || i == last; i += 1; keep });
+            }
+        }
+        'events: for event in events {
         // Item I1: an open context menu gets first claim on
         // every event.
         if dock.menu.is_open() {
@@ -2448,26 +2832,31 @@ fn main() {
                 markhor_appkit::menu::Outcome::Action(a) => {
                     dock.menu_action(&a);
                     let _ = dock.conn.flush();
-                    continue;
+                    continue 'events;
                 }
                 markhor_appkit::menu::Outcome::Closed => {
                     dock.draw();
                     let _ = dock.conn.flush();
-                    continue;
+                    continue 'events;
                 }
                 markhor_appkit::menu::Outcome::Consumed => {
                     let _ = dock.conn.flush();
-                    continue;
+                    continue 'events;
                 }
                 markhor_appkit::menu::Outcome::Ignored => {}
             }
         }
         match event {
             Event::Expose(e) => {
-                if e.count > 0 { continue; } // coalesce shape-expose burst (v0.0.53)
+                dock.perf_expose += 1;
+                // v0.1.4: region damage, never a full present
+                // (the shape-change expose storm). Every rect
+                // in the burst is recorded; the paced frame
+                // below presents exactly those rects merged
+                // with its own damage.
                 if e.window == dock.win {
-                    dock.scene.invalidate_present();
-                    dock.draw();
+                    dock.scene.damage_region(e.x as i32, e.y as i32, e.width as i32, e.height as i32);
+                    dock.dirty = true;
                 }
             }
             Event::PropertyNotify(e) => {
@@ -2486,18 +2875,21 @@ fn main() {
             }
             Event::LeaveNotify(_) => {
                 dock.pointer_x = -1;
+                dock.pointer_root_x = -1;
                 dock.label_pending = None;
                 if dock.hover != -1 {
                     dock.hover = -1;
                     dock.hide_label();
                 }
-                dock.draw();
+                dock.dirty = true; // icons ease back down
             }
             Event::MotionNotify(e) => {
-                let mg = markhor_render::popup_margin_live(&dock.theme.metrics, markhor_x11::comp_off(&dock.conn, dock.root));
+                dock.perf_motion_xtime = e.time;
+                dock.pointer_root_x = e.root_x as i32;
+                let mg = dock.margin();
                 // Bar coords: window origin is margin+headroom
                 // up-left of the card (v0.0.211 headroom).
-                let (x, y) = (e.event_x as i32 - mg, e.event_y as i32 - mg - dock.headroom());
+                let (x, y) = (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom());
                 if let Some((start_y, start_size)) = dock.drag_resize {
                     // Root coords: card top and headroom both
                     // move as the icon size changes, so a
@@ -2510,7 +2902,7 @@ fn main() {
                     if dock.cfg.icon_size != Some(new_size) {
                         dock.cfg.icon_size = Some(new_size);
                         save_cfg(&dock.cfg);
-                        dock.draw();
+                        dock.dirty = true;
                     }
                 } else {
                     // Top-edge strip -> resize cursor; elsewhere hand
@@ -2558,14 +2950,14 @@ fn main() {
                     // v0.0.211: magnification tracks in every
                     // profile, comp-off/RDP included.
                     if hover_changed || dock.cfg.magnification {
-                        dock.draw();
+                        dock.dirty = true; // paced frame below
                     }
                 }
             }
             Event::ButtonPress(e) => {
                 dock.label_pending = None;
-                let mg = markhor_render::popup_margin_live(&dock.theme.metrics, markhor_x11::comp_off(&dock.conn, dock.root));
-                let (x, y) = (e.event_x as i32 - mg, e.event_y as i32 - mg - dock.headroom());
+                let mg = dock.margin();
+                let (x, y) = (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom());
                 if e.detail == 3 {
                     // Right-click: context menu for the item, or
                     // the Dock's own menu on empty area (item P7).
@@ -2588,7 +2980,31 @@ fn main() {
             }
             _ => {}
         }
+        } // events
         let _ = dock.conn.flush();
+        // Paced frame: step the animation by real dt and draw
+        // once per frame_fps interval while dirty/moving.
+        let now = std::time::Instant::now();
+        if (dock.dirty || animating) && now >= next_frame {
+            let fps = dock.theme.metrics.frame_fps.clamp(24, 120) as f64;
+            let dt_ms = (now.duration_since(last_step).as_secs_f64() * 1000.0).clamp(0.0, 100.0);
+            last_step = now;
+            animating = dock.step_animation(dt_ms);
+            dock.dirty = false;
+            dock.draw();
+            let _ = dock.conn.flush();
+            // Advance from the SCHEDULE, not from now, so
+            // sleep quantisation cannot drift 60 fps to 52.
+            let interval = std::time::Duration::from_secs_f64(1.0 / fps);
+            next_frame = if next_frame + interval > now { next_frame + interval } else { now + interval };
+        } else if dock.dirty || animating {
+            // Frame owed but not due: nap briefly so fresh
+            // motion still lands in the same frame.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else {
+            last_step = now;
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
     }
 }
 
@@ -2600,6 +3016,39 @@ mod tests {
     /// in its slot, equal card insets at both ends — for the
     /// default metrics and a spread of icon sizes/paddings,
     /// with and without pinned files right of the separator.
+    #[test]
+    fn v014_magnification_bounce_blend() {
+        // Target: +50% at the pointer, base far away, smooth
+        // in between (float, no integer step).
+        assert_eq!(magnification_target(48, 0.5, 100.0, 100.0), 72.0);
+        assert_eq!(magnification_target(48, 0.5, 400.0, 100.0), 48.0);
+        assert_eq!(magnification_target(48, 1.0, 100.0, 100.0), 96.0);
+        let mid = magnification_target(48, 0.5, 150.0, 100.0);
+        assert!(mid > 48.0 && mid < 72.0 && mid.fract() != 0.0, "{mid}");
+        // Approach settles exactly (zero idle frames) and
+        // snaps when motion is instant.
+        let mut v = 48.0;
+        let mut settled = false;
+        for _ in 0..60 {
+            let (nv, st) = approach(v, 72.0, markhor_theme::smoothing_alpha(16.7, 120), 0.3);
+            v = nv; settled = st;
+            if settled { break; }
+        }
+        assert!(settled && v == 72.0);
+        assert_eq!(approach(48.0, 72.0, 1.0, 0.3), (72.0, true));
+        // Bounce: rests at period edges, peaks mid-period,
+        // intensity scales it, 0 intensity/period = none.
+        assert_eq!(bounce_lift(0.0, 600, 48, 1.0), 0.0);
+        assert!((bounce_lift(300.0, 600, 48, 1.0) - 24.0).abs() < 0.01);
+        assert!(bounce_lift(300.0, 600, 48, 0.5) < bounce_lift(300.0, 600, 48, 1.0));
+        assert!(bounce_lift(900.0, 600, 48, 1.0) < bounce_lift(300.0, 600, 48, 1.0));
+        assert_eq!(bounce_lift(300.0, 0, 48, 1.0), 0.0);
+        // Comp-off opacity blend ends.
+        let fg = Rgba(1.0, 1.0, 1.0, 1.0);
+        assert_eq!(blend_over(fg, (0.0, 0.0, 0.0), 1.0), fg);
+        assert_eq!(blend_over(fg, (0.0, 0.0, 0.0), 0.5), Rgba(0.5, 0.5, 0.5, 1.0));
+    }
+
     #[test]
     fn dock_geometry_symmetric() {
         for &(base, padding, gap) in &[(48, 8, 4), (64, 8, 4), (36, 6, 3), (72, 10, 6), (48, 8, 0)] {

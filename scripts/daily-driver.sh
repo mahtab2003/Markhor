@@ -234,6 +234,17 @@ abs_y() { xwininfo -id "$1" | awk '/Absolute upper-left Y/ {print $4}'; }
 win_w() { xwininfo -id "$1" | awk '/^  Width/ {print $2}'; }
 win_h() { xwininfo -id "$1" | awk '/^  Height/ {print $2}'; }
 
+dock_centre() { # $1 = lowercase key substring; prints "x y"
+python3 -c "
+import subprocess, sys
+out = subprocess.check_output(['xprop','-root','_MARKHOR_DOCK_ICON_CENTERS'], text=True)
+bs = chr(92); out = out.replace(chr(9), bs+'t').replace(chr(10), bs+'n')
+for line in out.split(bs+'n'):
+    f = line.split(bs+'t')
+    if len(f) >= 3 and sys.argv[1] in f[0].lower().split(chr(34))[-1]:
+        print(f[1], ''.join(c for c in f[2] if c.isdigit())); break
+" "$1"
+}
 # --- 1. Terminal from the Dock ---
 DWIN=$(xwininfo -root -tree | grep "markhor-dock" | awk '{print $1}' | head -1)
 DX=$(abs_x "$DWIN"); DY=$(abs_y "$DWIN")
@@ -249,7 +260,13 @@ DIN=0; [ "$DMG" -gt 0 ] && DIN=4
 # default tokens) around the bar, so window-relative clicks add
 # it on both axes.
 echo "DOCK_CLICK DX=$DX DY=$DY DMG=$DMG DIN=$DIN"
-xdotool mousemove $((DX + 140 + DIN + DMG)) $((DY + 32 + DIN + DMG)) click 1
+# 0.1.4: fixed-size Dock window (transparent wings sized for
+# magnification) moved the window origin; click the centre
+# the Dock itself publishes, never window-relative arithmetic.
+TC=$(dock_centre terminal)
+[ -n "$TC" ] || fail "no published Terminal dock centre"
+echo "DOCK_TERMINAL_CENTRE $TC"
+xdotool mousemove $TC click 1
 TWID=$(wait_win "Terminal -" 12) || fail "terminal did not open from Dock"
 FRAME=$(frame_of "$TWID")
 ROOTID=$(xwininfo -root | sed -n 's/.*Window id: \(0x[0-9a-f]*\).*/\1/p')
@@ -376,7 +393,9 @@ DX=$(abs_x "$DWIN"); DY=$(abs_y "$DWIN")
 # hardcoding 68, which was the slab defect's geometry.
 DMG=0; xprop -root _MARKHOR_COMPOSITOR 2>/dev/null | grep -q "= 1" && DMG=68
 DIN=0; [ "$DMG" -gt 0 ] && DIN=4
-xdotool mousemove $((DX + 192 + DIN + DMG)) $((DY + 32 + DIN + DMG)) click 1
+FC=$(dock_centre firefox); [ -n "$FC" ] || fail "no published Firefox dock centre"
+echo "DOCK_FIREFOX_CENTRE $FC"
+xdotool mousemove $FC click 1
 sleep 2
 STATE=$(xwininfo -id "$FWID" | grep "Map State" || true)
 echo "firefox after dock restore: $STATE"
@@ -533,7 +552,8 @@ DWIN=$(xwininfo -root -tree | grep "markhor-dock" | awk '{print $1}' | head -1)
 [ -n "$DWIN" ] || fail "markhor-dock window not found"
 DX=$(xwininfo -id "$DWIN" | awk '/Absolute upper-left X/ {print $4}')
 DY=$(xwininfo -id "$DWIN" | awk '/Absolute upper-left Y/ {print $4}')
-RX=$((DX + 104)); RY=$((DY + 104))
+_C=$(dock_centre files); [ -n "$_C" ] || fail "no published Files dock centre"
+RX=$(echo $_C | cut -d' ' -f1); RY=$(echo $_C | cut -d' ' -f2)
 xdotool mousemove $RX $RY click 3
 sleep 1
 grep -q "DOCK_MENU_OPEN item=files" /tmp/markhor-dd-$RUN_ID-session.log || fail "Dock menu did not open for Files"

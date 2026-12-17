@@ -20,7 +20,7 @@ pub mod menu;
 pub mod open_panel;
 pub mod sheets;
 pub mod xdnd;
-pub use controls::{apply_cursor_name, caret_visible, monotonic_ms, ControlState, Entrance, FocusKey, HitKind, HoverTracker};
+pub use controls::{apply_cursor_name, caret_visible, monotonic_ms, ControlState, slide_window, Entrance, FocusKey, HitKind, HoverTracker};
 pub use markhor_theme::MotionKind;
 pub use clipboard::{Clipboard, TextEdit};
 pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
@@ -1561,7 +1561,7 @@ mod tests {
         // Fits: unchanged.
         assert_eq!(ellipsize_middle("/home/a.mkv", 200.0, &measure), "/home/a.mkv");
         // Overflow: head + … + tail, measured to fit, filename kept.
-        let out = ellipsize_middle("/home/hatch/Videos/fixture.mkv", 150.0, &measure);
+        let out = ellipsize_middle("/home/alex/Videos/fixture.mkv", 150.0, &measure);
         assert!(measure(&out) <= 150.0, "{out}");
         assert_eq!(out, "/home/h…ure.mkv");
         assert!(out.contains('…'), "{out}");

@@ -1277,6 +1277,11 @@ struct Widgets {
     last_size: (u16, u16),
     /// Retained-mode scene per widget window (v0.0.36).
     scenes: std::collections::HashMap<Window, markhor_render::scene::Scene>,
+    /// v0.1.4 stage 2: resting window positions + slide-in
+    /// entrance (startup, Settings change, show). Move-only.
+    positions: Vec<(Window, i32, i32)>,
+    entrance: Option<markhor_appkit::Entrance>,
+    animate_next: bool,
 }
 
 impl Widgets {
@@ -1318,8 +1323,30 @@ impl Widgets {
         sh as i32 - (dock_icon + m.dock_padding * 2 + m.dock_dot_row_height) - m.dock_bottom_margin
     }
 
+    fn start_entrance(&mut self) {
+        let dur = self.theme.metrics.motion_ms(markhor_theme::MotionKind::Banner);
+        self.entrance = (dur > 0 && !self.positions.is_empty())
+            .then(|| markhor_appkit::Entrance::named(dur, "widgets"));
+        self.entrance_tick();
+    }
+
+    fn entrance_tick(&mut self) -> bool {
+        let Some(e) = self.entrance.clone() else { return false };
+        if !e.due(self.theme.metrics.frame_interval_ms(false)) { return true; }
+        e.note_frame();
+        // Slide in from the right edge (card width x intensity).
+        let off = e.travel(264.0, &self.theme.metrics).round() as i32;
+        for (win, x, y) in &self.positions {
+            markhor_appkit::slide_window(&self.conn, *win, x + off, *y);
+        }
+        let _ = self.conn.flush();
+        if !e.active() { self.entrance = None; return false; }
+        true
+    }
+
     fn rebuild(&mut self) {
         self.scenes.clear();
+        self.positions.clear();
         for (_, win, _) in self.wins.drain(..) {
             let _ = self.conn.destroy_window(win);
         }
@@ -1354,9 +1381,15 @@ impl Widgets {
                 stack_on_desktop(&self.conn, self.root, win);
             }
             self.wins.push((kind, win, h));
+            self.positions.push((win, x - mg, y - mg));
         }
         let _ = self.conn.flush();
         self.draw_all();
+        if self.visible && (self.animate_next
+            || self.entrance.as_ref().map(|e| e.active()).unwrap_or(false)) {
+            self.start_entrance();
+        }
+        self.animate_next = false;
         println!(
             "WIDGETS_SET widgets={} enabled={} selected={} windows={}",
             self.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(","),
@@ -1799,6 +1832,7 @@ impl Widgets {
             self.invalidate_present_all();
         }
         self.draw_all();
+        if on { self.start_entrance(); } else { self.entrance = None; }
         let _ = self.conn.flush();
     }
 }
@@ -1904,7 +1938,7 @@ fn main() {
         last_reminders_geo: String::new(),
         last_calendar_geo: String::new(),
         last_size: (0, 0),
-        scenes: std::collections::HashMap::new(),
+        scenes: std::collections::HashMap::new(), positions: Vec::new(), entrance: None, animate_next: true,
     };
     widgets.rebuild();
     println!("WIDGETS_READY");
@@ -1960,6 +1994,7 @@ fn main() {
                 widgets.cfg = new_cfg;
                 widgets.kinds = effective_kinds(&widgets.cfg);
                 widgets.visible = true;
+                widgets.animate_next = true;
                 widgets.rebuild();
             }
         }
@@ -2004,10 +2039,12 @@ fn main() {
                 widgets.draw_all();
             }
         }
+        let animating = widgets.entrance_tick();
         let event = match widgets.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    if animating { widgets.theme.metrics.frame_interval_ms(false) } else { 200 }));
                 continue;
             }
             Err(_) => break,

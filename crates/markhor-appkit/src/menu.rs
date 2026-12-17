@@ -443,10 +443,19 @@ impl ContextMenu {
             // fade against — a translucent card over a bare
             // server renders dark/black, the stale-partial look.
             // Instant, opaque card; shape carries the corners.
-            let (alpha, dy) = if m.reduce_motion || level.mg == 0 {
+            // v0.1.4 stage 2: comp-off slide the opaque
+            // shaped window down into place (was instant).
+            let (alpha, dy) = if !m.animations_on() {
                 (1.0, 0.0)
             } else {
-                (level.entrance.alpha(), -level.entrance.offset(&m))
+                level.entrance.note_frame();
+                if level.mg == 0 {
+                    crate::slide_window(conn, level.win, level.card_x,
+                        level.card_y - level.entrance.offset(&m).round() as i32);
+                    (1.0, 0.0)
+                } else {
+                    (level.entrance.alpha(), -level.entrance.offset(&m))
+                }
             };
             (level.win, level.mg, level.card_w, level.card_h, level.card_x, level.card_y, level.hover, level.items.clone(), alpha, dy, level.scroll, level.view_h, level.max_scroll)
         };

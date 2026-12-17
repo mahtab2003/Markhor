@@ -207,6 +207,12 @@ struct Lock {
     keyboard_label: String,
     session_label: String,
     layout_key: String,
+    /// v0.1.4 stage 2: content entrance (backdrop is opaque
+    /// from frame 1 — security never waits on motion),
+    /// wrong-password shake, unlock fade override.
+    entrance: Option<markhor_appkit::Entrance>,
+    shake: Option<markhor_appkit::Entrance>,
+    alpha_override: Option<f64>,
 }
 
 /// Real keyboard layout from setxkbmap (v0.0.249 chip),
@@ -404,7 +410,7 @@ impl Lock {
             Vec::new()
         };
         let power_rects = self.power_rects.clone();
-        let specs = vec![
+        let mut specs = vec![
             NodeSpec::new(1, Bounds::new(0, 0, w, h), ver("lock-backdrop", &|v: &mut VersionBuilder| {
                 v.str(self.bg_for.as_deref().unwrap_or("")).bool(self.bg.is_some());
             })),
@@ -433,6 +439,46 @@ impl Lock {
             NodeSpec::new(12, if c.show_keyboard || c.show_session { Bounds::new(l.chips_x - pad, l.chips_y - pad, 340, l.power_h + 2 * pad) } else { hidden },
                 ver("lock-chips", &|v: &mut VersionBuilder| { v.str(&self.keyboard_label).str(&self.session_label); })),
         ];
+        // v0.1.4 stage 2 motion over the retained nodes:
+        // content fades/rises in (node 1 backdrop excluded),
+        // the pill shakes on a wrong password, unlock fades
+        // content out. Recomposite only, no repaint.
+        {
+            let (alpha, dy) = if let Some(a) = self.alpha_override {
+                (a, 0)
+            } else {
+                match &self.entrance {
+                    Some(e) if m.animations_on() => {
+                        e.note_frame();
+                        (e.alpha(), e.offset(&m).round() as i32)
+                    }
+                    _ => (1.0, 0),
+                }
+            };
+            if self.entrance.as_ref().map(|e| !e.active()).unwrap_or(false) {
+                self.entrance = None;
+            }
+            let shake_x = match &self.shake {
+                Some(e) if m.animations_on() => {
+                    e.note_frame();
+                    let t = e.raw();
+                    ((t * std::f64::consts::TAU * 3.0).sin()
+                        * (1.0 - t) * m.popover_entrance_offset as f64
+                        * m.effective_intensity()).round() as i32
+                }
+                _ => 0,
+            };
+            if self.shake.as_ref().map(|e| !e.active()).unwrap_or(false) {
+                self.shake = None;
+            }
+            for sp in specs.iter_mut() {
+                if sp.id != 1 {
+                    sp.opacity = alpha;
+                    sp.bounds.y += dy;
+                }
+                if sp.id == 6 { sp.bounds.x += shake_x; }
+            }
+        }
         let user = self.display.clone();
         let message = self.message.clone();
         let entry_empty = self.entry.is_empty();
@@ -725,7 +771,10 @@ fn main() {
             .map(|v| if v.eq_ignore_ascii_case("markhor") { "Markhor".into() } else { v })
             .unwrap_or_else(|| "Markhor".into()),
         layout_key: String::new(),
+        entrance: None, shake: None, alpha_override: None,
     };
+    lock.entrance = Some(markhor_appkit::Entrance::named(
+        lock.theme.metrics.motion_ms(markhor_theme::MotionKind::MissionDeck), "lock"));
     lock.draw();
     println!("LOCK_READY user={}", lock.user);
     markhor_core::log("markhor-lock", "LOCK_READY");
@@ -742,10 +791,21 @@ fn main() {
             lock.draw();
             let _ = lock.conn.flush();
         }
+        let animating = lock.entrance.as_ref().map(|e| e.active()).unwrap_or(false)
+            || lock.shake.as_ref().map(|e| e.active()).unwrap_or(false);
+        if animating {
+            let iv = lock.theme.metrics.frame_interval_ms(false);
+            if lock.entrance.as_ref().map(|e| e.due(iv)).unwrap_or(false)
+                || lock.shake.as_ref().map(|e| e.due(iv)).unwrap_or(false) {
+                lock.draw();
+                let _ = lock.conn.flush();
+            }
+        }
         let event = match lock.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    if animating { lock.theme.metrics.frame_interval_ms(false) } else { 30 }));
                 continue;
             }
             Err(_) => std::process::exit(1),
@@ -765,6 +825,21 @@ fn main() {
                         }
                         let pw = std::mem::take(&mut lock.entry);
                         if verify(&lock.user, &pw) {
+                            // Fade content out before the window
+                            // goes (Page duration; grabs held
+                            // throughout, motion-off skips).
+                            let dur = lock.theme.metrics.motion_ms(markhor_theme::MotionKind::Page);
+                            if dur > 0 {
+                                let e = markhor_appkit::Entrance::named(dur, "unlock");
+                                while e.active() {
+                                    e.note_frame();
+                                    lock.alpha_override = Some(1.0 - e.progress());
+                                    lock.draw();
+                                    let _ = lock.conn.flush();
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        lock.theme.metrics.frame_interval_ms(false)));
+                                }
+                            }
                             println!("UNLOCKED");
                             markhor_core::log("markhor-lock", "UNLOCKED");
                             let _ = lock.conn.ungrab_keyboard(Time::CURRENT_TIME);
@@ -774,6 +849,9 @@ fn main() {
                             std::process::exit(0);
                         } else {
                             lock.message = "Incorrect password — try again".into();
+                            lock.shake = Some(markhor_appkit::Entrance::named(
+                                lock.theme.metrics.motion_ms(markhor_theme::MotionKind::Banner),
+                                "lock-shake"));
                             lock.draw();
                         }
                     }

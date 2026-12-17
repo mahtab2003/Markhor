@@ -175,6 +175,69 @@ pub struct Metrics {
     /// Reduce Motion (accessibility): when true, shell animations
     /// are skipped (transitions are instant).
     pub reduce_motion: bool,
+    // ---- v0.1.4 animation contract (owner: "no option to set
+    // its transparency and animation scale and speed, add
+    // animations to everything again"). STAGE-2 CONSUMERS READ
+    // EXACTLY THESE, through the helpers on Metrics, never new
+    // per-component flags:
+    //   animations_enabled  global on/off (off = every
+    //     motion_ms() is 0, transitions instant; distinct from
+    //     reduce_motion, the accessibility choice — either one
+    //     stops motion, Settings shows both)
+    //   animation_scale     DURATION multiplier (existing):
+    //     0.5 = half the ms = 2x faster, 2.0 = slower. UI shows
+    //     SPEED = 1/animation_scale (Metrics::animation_speed);
+    //     never label the raw token "speed" (the old segmented
+    //     control did, so "2x" made the shell slower).
+    //   animation_intensity 0.0..=1.5, 1.0 = designed amount:
+    //     multiplies travel px, scale deltas and bounce
+    //     amplitude (NOT durations, NOT opacity). Read via
+    //     effective_intensity() (0 when motion is off).
+    //   reduce_motion       accessibility, as before.
+    //   frame_fps / remote_frame_fps  pacing caps; small
+    //     surfaces (Dock) pace at frame_fps even comp-off,
+    //     full-screen surfaces keep the reduced cap.
+    //   <surface>_animation_ms via MotionKind + motion_ms()
+    //     (already applies scale/off/reduce/remote).
+    /// Global animation on/off (Settings > Motion).
+    pub animations_enabled: bool,
+    /// Animation amount multiplier, 0.0..=1.5 (see above).
+    pub animation_intensity: f64,
+    /// Dock card opacity: 0.0 = the theme's surface_alpha
+    /// (standing look); 0.35..=1.0 = explicit. Comp-on this
+    /// is true alpha. Comp-off X11 has no alpha blending
+    /// (1-bit Shape only), so the Dock blends the card colour
+    /// toward the wallpaper's average colour by 1-alpha and
+    /// stays opaque/shaped — visible, honest, no stale slab
+    /// over windows. Settings > Desktop & Dock.
+    pub dock_alpha: f64,
+    /// Dock magnification settle time (ms at scale 1): icons
+    /// ease toward their pointer target with time constant
+    /// dock_animation_ms/3 (MotionKind::Dock).
+    pub dock_animation_ms: u64,
+    /// Dock auto-hide/fullscreen slide duration (ms).
+    pub dock_autohide_animation_ms: u64,
+    /// Launch bounce on/off (macOS: icon bounces until the
+    /// app is running, capped).
+    pub dock_bounce: bool,
+    /// One launch-bounce period (ms).
+    pub dock_bounce_ms: u64,
+    /// v0.1.4 stage 2: window open / maximise / fullscreen
+    /// geometry animation (MotionKind::Window, markhor-wm).
+    pub window_animation_ms: u64,
+    /// Places (workspace) slide (MotionKind::Workspace).
+    pub workspace_animation_ms: u64,
+    /// In-app page transition / control motion: Settings page
+    /// fade+rise, switch knob, modal fade (MotionKind::Page).
+    pub page_animation_ms: u64,
+    /// Window-open start scale delta at intensity 1.0 (0.04 =
+    /// opens at 96% and settles to full; geometry, so it works
+    /// compositor-off with no alpha and no broken margins).
+    pub window_open_scale_delta: f64,
+    /// Wallpaper crossfade (compositor-on only; comp-off is a
+    /// clean instant swap — a full-screen PutImage per frame
+    /// is what the weak remote box cannot afford).
+    pub wallpaper_animation_ms: u64,
     /// v0.0.154 Accessibility (owner video review item 5):
     /// Reduce Transparency — frosted surfaces (Control
     /// Center, Moonlight, Notice Center, Markpad
@@ -877,6 +940,34 @@ pub enum MotionKind {
     MissionDeck,
     Moonlight,
     ControlHub,
+    /// v0.1.4: Dock magnification settle (dock_animation_ms).
+    Dock,
+    /// v0.1.4 stage 2: window open/maximise/fullscreen.
+    Window,
+    /// Places slide.
+    Workspace,
+    /// In-app page/control transitions.
+    Page,
+}
+
+impl MotionKind {
+    /// Stable log label (ANIM_DONE / WM_ANIM proof lines).
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionKind::Minimise => "minimise",
+            MotionKind::Markpad => "markpad",
+            MotionKind::Popover => "popover",
+            MotionKind::Menu => "menu",
+            MotionKind::Banner => "banner",
+            MotionKind::MissionDeck => "mission-deck",
+            MotionKind::Moonlight => "moonlight",
+            MotionKind::ControlHub => "control-hub",
+            MotionKind::Dock => "dock",
+            MotionKind::Window => "window",
+            MotionKind::Workspace => "workspace",
+            MotionKind::Page => "page",
+        }
+    }
 }
 
 /// v0.0.36: is this process running inside an explicit remote
@@ -900,6 +991,30 @@ pub fn remote_session_env(get: impl Fn(&str) -> Option<String>) -> bool {
             !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
         }).unwrap_or(false)
     })
+}
+
+/// v0.1.4 shared easing (stage-2 consumers: use these, do not
+/// hand-roll curves). `ease_out_cubic`: entrances/settles.
+/// `ease_in_out`: slides that start and end at rest.
+/// `smoothing_alpha(dt_ms, settle_ms)`: frame-rate-independent
+/// exponential approach factor for target-tracking motion
+/// (Dock magnification, hover states): value += (target-value)
+/// * alpha, time constant settle_ms/3 so ~95% lands in
+/// settle_ms; settle_ms 0 = instant (alpha 1).
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+pub fn ease_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+pub fn smoothing_alpha(dt_ms: f64, settle_ms: u64) -> f64 {
+    if settle_ms == 0 {
+        return 1.0;
+    }
+    let tau = (settle_ms as f64 / 3.0).max(1.0);
+    (1.0 - (-dt_ms.max(0.0) / tau).exp()).clamp(0.0, 1.0)
 }
 
 impl Metrics {
@@ -950,7 +1065,7 @@ impl Metrics {
     /// the reduced profile (fewer full-surface frames for the
     /// RDP pipe to re-encode).
     pub fn motion_ms_perf(&self, kind: MotionKind, reduced: bool) -> u64 {
-        if self.reduce_motion {
+        if !self.animations_on() {
             return 0;
         }
         let base = match kind {
@@ -962,6 +1077,10 @@ impl Metrics {
             MotionKind::MissionDeck => self.mission_control_animation_ms,
             MotionKind::Moonlight => self.spotlight_animation_ms,
             MotionKind::ControlHub => self.control_center_animation_ms,
+            MotionKind::Dock => self.dock_animation_ms,
+            MotionKind::Window => self.window_animation_ms,
+            MotionKind::Workspace => self.workspace_animation_ms,
+            MotionKind::Page => self.page_animation_ms,
         };
         let scale = if reduced {
             self.animation_scale * self.remote_motion_scale.clamp(0.05, 1.0)
@@ -969,6 +1088,49 @@ impl Metrics {
             self.animation_scale
         };
         (base as f64 * scale).max(0.0) as u64
+    }
+
+    /// v0.1.4: is shell motion on at all? Global toggle AND
+    /// not Reduce Motion. Every animation consumer gates on
+    /// this (or on motion_ms() == 0), never on one flag alone.
+    pub fn animations_on(&self) -> bool {
+        self.animations_enabled && !self.reduce_motion
+    }
+
+    /// Animation SPEED as the user reads it (2.0 = twice as
+    /// fast): the reciprocal of the animation_scale duration
+    /// multiplier, clamped to the Settings slider range.
+    pub fn animation_speed(&self) -> f64 {
+        (1.0 / self.animation_scale.clamp(0.25, 4.0)).clamp(0.25, 4.0)
+    }
+
+    /// Travel/scale/bounce amount right now: the intensity
+    /// token clamped, 0 when motion is off (so a consumer
+    /// that multiplies its offset by this lands settled).
+    pub fn effective_intensity(&self) -> f64 {
+        if self.animations_on() { self.animation_intensity.clamp(0.0, 1.5) } else { 0.0 }
+    }
+
+    /// Effective Dock card alpha given the theme's own
+    /// surface_alpha (dock_alpha 0 = theme), honouring Reduce
+    /// Transparency.
+    pub fn effective_dock_alpha(&self, theme_alpha: f64) -> f64 {
+        if self.reduce_transparency {
+            1.0
+        } else if self.dock_alpha > 0.0 {
+            self.dock_alpha.clamp(0.35, 1.0)
+        } else {
+            theme_alpha.clamp(0.0, 1.0)
+        }
+    }
+
+    /// One named duration token through the same rules as
+    /// motion_ms (off/reduce = 0, x animation_scale) for
+    /// durations that are not a MotionKind (Dock slide,
+    /// bounce period — bounce keeps its period unscaled by
+    /// remote_motion_scale, it is a small surface).
+    pub fn scaled_ms(&self, base_ms: u64) -> u64 {
+        if !self.animations_on() { 0 } else { (base_ms as f64 * self.animation_scale.clamp(0.25, 4.0)).max(0.0) as u64 }
     }
 
     /// Frosted-panel tint alpha honouring Reduce
@@ -1038,6 +1200,18 @@ impl Default for Metrics {
             mc_dim_alpha: 0.30,
             animation_scale: 1.0,
             reduce_motion: false,
+            animations_enabled: true,
+            animation_intensity: 1.0,
+            dock_alpha: 0.0,
+            dock_animation_ms: 120,
+            dock_autohide_animation_ms: 240,
+            dock_bounce: true,
+            dock_bounce_ms: 600,
+            window_animation_ms: 240,
+            workspace_animation_ms: 320,
+            page_animation_ms: 200,
+            window_open_scale_delta: 0.04,
+            wallpaper_animation_ms: 420,
             reduce_transparency: false,
             increase_contrast: false,
             differentiate_without_colour: false,
@@ -1053,15 +1227,15 @@ impl Default for Metrics {
             panel_alpha: 0.0,
             resize_border: 5,
             resize_corner: 14,
-            minimise_animation_ms: 300,
-            launchpad_animation_ms: 220,
-            popover_animation_ms: 160,
-            menu_animation_ms: 120,
-            banner_animation_ms: 240,
-            mission_control_animation_ms: 300,
-            spotlight_animation_ms: 180,
-            control_center_animation_ms: 180,
-            popover_entrance_offset: 8,
+            minimise_animation_ms: 340,
+            launchpad_animation_ms: 260,
+            popover_animation_ms: 190,
+            menu_animation_ms: 160,
+            banner_animation_ms: 280,
+            mission_control_animation_ms: 320,
+            spotlight_animation_ms: 210,
+            control_center_animation_ms: 210,
+            popover_entrance_offset: 12,
             popover_entrance_scale: 0.98,
             radius_xs: 4.0,
             radius_sm: 6.0,
@@ -1175,7 +1349,13 @@ impl Default for Metrics {
             remote_frame_fps: 30,
             frame_fps: 60,
             compositor_settle_ms: 300,
-            remote_motion_scale: 0.45,
+            // v0.1.4 stage 2 (owner: "add animations to
+            // everything again"): 1.0 — the reduced/remote
+            // profile keeps FULL durations; remote_frame_fps
+            // is the cost control (fewer frames, same motion).
+            // 0.45 made a 120 ms menu 54 ms = 1-2 frames at
+            // 30 fps, i.e. no visible animation on XRDP.
+            remote_motion_scale: 1.0,
             repaint_block_px: 32,
             line_height_factor: 1.35,
             row_padding_x: 10,
@@ -1558,7 +1738,7 @@ impl LiveTheme {
     }
 
     pub fn animation_dur_ms(&self) -> u64 {
-        if self.metrics.reduce_motion {
+        if !self.metrics.animations_on() {
             0
         } else {
             (self.metrics.animation_ms as f64 * self.metrics.animation_scale) as u64
@@ -1833,13 +2013,54 @@ mod tests {
     }
 
     #[test]
+    fn v014_animation_contract() {
+        let mut m = Metrics::default();
+        assert!(m.animations_on() && m.dock_bounce);
+        assert_eq!(m.motion_ms(MotionKind::Dock), 120);
+        assert_eq!(m.animation_speed(), 1.0);
+        // Speed is the reciprocal of the duration multiplier:
+        // 2x speed = half the ms (the old UI said the opposite).
+        m.animation_scale = 0.5;
+        assert_eq!(m.animation_speed(), 2.0);
+        assert_eq!(m.motion_ms(MotionKind::Dock), 60);
+        assert_eq!(m.scaled_ms(m.dock_autohide_animation_ms), 120);
+        m.animation_scale = 1.0;
+        // Global off and Reduce Motion each stop everything.
+        m.animations_enabled = false;
+        assert_eq!(m.motion_ms(MotionKind::Menu), 0);
+        assert_eq!(m.scaled_ms(600), 0);
+        assert_eq!(m.effective_intensity(), 0.0);
+        m.animations_enabled = true;
+        m.reduce_motion = true;
+        assert!(!m.animations_on());
+        m.reduce_motion = false;
+        m.animation_intensity = 9.0;
+        assert_eq!(m.effective_intensity(), 1.5);
+        // Dock alpha: 0 = theme, explicit clamps, Reduce
+        // Transparency wins.
+        assert_eq!(m.effective_dock_alpha(0.72), 0.72);
+        m.dock_alpha = 0.1;
+        assert_eq!(m.effective_dock_alpha(0.72), 0.35);
+        m.reduce_transparency = true;
+        assert_eq!(m.effective_dock_alpha(0.72), 1.0);
+        // Easing: instant at 0, monotonic, ~95% in settle_ms.
+        assert_eq!(smoothing_alpha(16.0, 0), 1.0);
+        let mut v = 0.0;
+        for _ in 0..7 { v += (1.0 - v) * smoothing_alpha(16.7, 120); } // ~117 ms
+        assert!(v > 0.9 && v < 1.0, "{v}");
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_in_out(0.5) == 0.5);
+    }
+
+    #[test]
     fn split_motion_tokens_and_reduce_motion() {
         let mut m = Metrics::default();
-        assert_eq!(m.motion_ms(MotionKind::Menu), 120);
-        assert_eq!(m.motion_ms(MotionKind::Minimise), 300);
+        assert_eq!(m.motion_ms(MotionKind::Menu), 160);
+        assert_eq!(m.motion_ms(MotionKind::Minimise), 340);
         assert_ne!(m.motion_ms(MotionKind::Menu), m.motion_ms(MotionKind::Banner));
         m.animation_scale = 2.0;
-        assert_eq!(m.motion_ms(MotionKind::Moonlight), 360);
+        assert_eq!(m.motion_ms(MotionKind::Moonlight), 420);
         // v0.0.28 performance profile.
         assert!(m.reduced_performance(true));
         assert!(!m.reduced_performance(false));
@@ -1873,8 +2094,14 @@ mod tests {
         assert_eq!(Metrics::default().compositor_settle_ms, 300);
         assert_eq!(Theme::builtin("light").colors.surface_pixel(), 0xfcfcfd);
         assert_eq!(Theme::builtin("dark").colors.surface_pixel(), 0x2c2c2e);
-        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 162);
-        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, false), 360);
+        // v0.1.4 stage 2: reduced/remote keeps FULL
+        // durations (frame fps is the cost control); the
+        // token can still shorten when a user sets it.
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 420);
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, false), 420);
+        m.remote_motion_scale = 0.5;
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 210);
+        m.remote_motion_scale = 1.0;
         m.reduce_motion = true;
         for k in [MotionKind::Minimise, MotionKind::Markpad, MotionKind::Popover,
                   MotionKind::Menu, MotionKind::Banner, MotionKind::MissionDeck,

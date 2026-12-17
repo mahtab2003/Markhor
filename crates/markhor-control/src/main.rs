@@ -27,13 +27,13 @@ use markhor_appkit::Entrance;
 /// theme reload) settles the surface instantly.
 fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
     match e {
-        Some(e) if !m.reduce_motion => (e.alpha(), e.offset(m)),
+        Some(e) if m.animations_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
         _ => (1.0, 0.0),
     }
 }
 
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
-    !m.reduce_motion && e.map(|e| !e.done()).unwrap_or(false)
+    m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
 
 
@@ -734,9 +734,14 @@ impl Control {
             self.hit_pw_cancel = l.pw_cancel;
         }
         let (alpha, dy) = entrance_frame(self.entrance.as_ref(), &m);
-        // v0.0.53: comp-off instant opaque shaped card — no
-        // fade against a painted backdrop (stale strip defect).
-        let (alpha, dy) = if mg > 0 { (alpha, -dy) } else { (1.0, 0.0) };
+        // v0.1.4 stage 2: comp-off the opaque shaped window
+        // SLIDES down into place (no alpha, no backdrop);
+        // comp-on keeps fade+drop inside the shadow margin.
+        let (alpha, dy) = if mg > 0 { (alpha, -dy) } else {
+            markhor_appkit::slide_window(&self.conn, self.win,
+                self.win_x, self.win_y - dy.round() as i32);
+            (1.0, 0.0)
+        };
         if self.shaped_key != (mg, w, h) {
             self.shaped_key = (mg, w, h);
             if mg == 0 {

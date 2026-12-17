@@ -400,6 +400,29 @@ pub fn wait_comp_decision(conn: &Conn, root: Window) {
     }
 }
 
+/// 0.1.4: delete any compositor decision left on the root by
+/// a PREVIOUS session in the same X server. The server only
+/// resets when its last client leaves, so a session restart
+/// with an app still connected kept _MARKHOR_COMPOSITOR=0
+/// from a comp-off session: wait_comp_decision returned
+/// instantly, the Dock created a depth-24 window, and the
+/// new comp-on session then drew its shadow halo into a
+/// window with no alpha — an opaque black slab around the
+/// card (23,944 near-black px measured, stage-3 proof).
+/// Session calls this before spawning anything; the WM calls
+/// it at startup too, so a WM-only restart also re-decides
+/// cleanly. Components then genuinely wait for the new WM.
+pub fn clear_comp_decision(conn: &Conn, root: Window) {
+    for name in [&b"_MARKHOR_COMPOSITOR"[..], b"_MARKHOR_COMP_OFF", b"_MARKHOR_COMPOSITOR_OVERLAY"] {
+        if let Ok(c) = conn.intern_atom(false, name) {
+            if let Ok(r) = c.reply() {
+                let _ = conn.delete_property(root, r.atom);
+            }
+        }
+    }
+    let _ = conn.flush();
+}
+
 pub fn comp_off(conn: &Conn, root: Window) -> bool {
     // v0.0.28: atom + value cached (200 ms TTL). This was TWO
     // round-trips per call and shell loops/draws call it per

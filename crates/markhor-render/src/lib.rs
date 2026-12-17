@@ -1713,6 +1713,45 @@ pub fn paint_window_backdrop(
     // backdrop painting by accident.
 }
 
+/// v0.1.4: average RGB (0..1) of an image, cached per path —
+/// the comp-off Dock opacity blend target (X11 without a
+/// compositor has 1-bit Shape, no alpha; blending the card
+/// toward the wallpaper's average is the clean honest
+/// approximation, never a wallpaper slice over windows).
+/// Sampled on a coarse grid; decoded once per wallpaper.
+pub fn image_average_rgb(path: &std::path::Path) -> Option<(f64, f64, f64)> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(std::path::PathBuf, Option<(f64,f64,f64)>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some((p, v)) = slot.as_ref() {
+            if p == path { return *v; }
+        }
+        let v = (|| {
+            let mut surf = load_image_surface(path)?;
+            let (w, h) = (surf.width(), surf.height());
+            if w <= 0 || h <= 0 { return None; }
+            let stride = surf.stride() as usize;
+            let data = surf.data().ok()?;
+            let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+            let step = ((w.min(h)) / 48).max(1);
+            for sy in (0..h).step_by(step as usize) {
+                for sx in (0..w).step_by(step as usize) {
+                    let o = sy as usize * stride + sx as usize * 4;
+                    if o + 3 < data.len() {
+                        b += data[o] as u64; g += data[o+1] as u64; r += data[o+2] as u64; n += 1;
+                    }
+                }
+            }
+            (n > 0).then(|| (r as f64 / n as f64 / 255.0, g as f64 / n as f64 / 255.0, b as f64 / n as f64 / 255.0))
+        })();
+        *slot = Some((path.to_path_buf(), v));
+        v
+    })
+}
+
 pub fn paint_wallpaper_region(ctx: &Context, path: &std::path::Path, sw: i32, sh: i32, win_x: i32, win_y: i32, w: i32, h: i32) {
     if sw <= 0 || sh <= 0 {
         return;
@@ -1791,6 +1830,14 @@ pub struct IconCache {
     /// and the owner's preference flag (default ON).
     mac_remap_on: bool,
     remap: std::collections::HashMap<String, String>,
+    /// v0.1.4 scaled variants: "key@size" -> icon pre-rendered
+    /// at exactly that pixel size (optical trim applied), so
+    /// Dock magnification frames paint 1:1 instead of
+    /// cairo-scaling the 128 px source on every repaint.
+    /// Bounded: cleared whole past 384 entries (a magnification
+    /// sweep visits ~25 sizes x ~12 icons; weak hardware keeps
+    /// at most a few MB here).
+    scaled: std::collections::HashMap<String, ImageSurface>,
 }
 
 /// Item P6: the compiled-in copy of assets/icon-remap.json. The
@@ -2746,6 +2793,7 @@ impl IconCache {
             trims: std::collections::HashMap::new(),
             mac_remap_on: true,
             remap: load_remap(),
+            scaled: std::collections::HashMap::new(),
         }
     }
 
@@ -2758,6 +2806,7 @@ impl IconCache {
             self.mac_remap_on = on;
             self.cache.clear();
             self.trims.clear();
+            self.scaled.clear();
         }
     }
 
@@ -2776,6 +2825,7 @@ impl IconCache {
             self.chain = build_icon_chain(theme, &self.roots);
             self.cache.clear();
             self.trims.clear();
+            self.scaled.clear();
         }
     }
 
@@ -3491,6 +3541,32 @@ impl IconCache {
         // every icon's visible content occupies the same box,
         // on the same baseline.
         let (tx, ty, tw, th) = self.trim_of(key).unwrap_or((0.0, 0.0, iw, ih));
+        // v0.1.4: pre-scaled variant cache (integer sizes —
+        // the Dock's magnification slots). First visit to a
+        // size pays the scale once; every later frame at that
+        // size is a 1:1 blit.
+        let px = size.round() as i32;
+        if px >= 8 && (size - px as f64).abs() < 0.01 {
+            let skey = format!("{key}@{px}");
+            if !self.scaled.contains_key(&skey) {
+                if self.scaled.len() >= 384 { self.scaled.clear(); }
+                let variant = new_surface(px, px);
+                if let Ok(vctx) = Context::new(&variant) {
+                    let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
+                    let sc = (size / tw).min(size / th);
+                    vctx.translate((size - tw * sc) / 2.0 - tx * sc, (size - th * sc) / 2.0 - ty * sc);
+                    vctx.scale(sc, sc);
+                    let _ = vctx.set_source_surface(surf, 0.0, 0.0);
+                    let _ = vctx.paint();
+                }
+                variant.flush();
+                self.scaled.insert(skey.clone(), variant);
+            }
+            let variant = &self.scaled[&skey];
+            let _ = ctx.set_source_surface(variant, x, y);
+            let _ = ctx.paint();
+            return true;
+        }
         let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
         let s = (size / tw).min(size / th);
         ctx.save().unwrap();

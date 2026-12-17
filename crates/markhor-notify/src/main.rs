@@ -27,13 +27,13 @@ use markhor_appkit::Entrance;
 /// theme reload) settles the surface instantly.
 fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
     match e {
-        Some(e) if !m.reduce_motion => (e.alpha(), e.offset(m)),
+        Some(e) if m.animations_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
         _ => (1.0, 0.0),
     }
 }
 
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
-    !m.reduce_motion && e.map(|e| !e.done()).unwrap_or(false)
+    m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
 
 /// v0.0.67 Notice Center scrollbar geometry, shared by
@@ -336,6 +336,10 @@ struct Daemon {
     /// Item P8: popup epoch set when the Center opens + grab state.
     center_epoch: u32,
     center_grabbed: bool,
+    /// v0.1.4 stage 2: Notice Center slide (entrance,
+    /// closing, final x, y, width). Window move only —
+    /// works comp-off, rasters untouched.
+    center_anim: Option<(Entrance, bool, i32, i32, i32)>,
     epoch_atom: Atom,
     tx: Sender<Msg>,
 }
@@ -590,8 +594,14 @@ impl Daemon {
         let t = self.theme.theme.clone();
         let mg = self.mg();
         let (alpha, dx) = entrance_frame(Some(&entrance), &m);
-        // v0.0.53: comp-off instant opaque shaped card.
-        let (alpha, dx) = if mg > 0 { (alpha, dx) } else { (1.0, 0.0) };
+        // v0.1.4 stage 2: comp-off the banner window slides
+        // in from the right edge (its own width x intensity),
+        // macOS-style; comp-on keeps fade+offset in-margin.
+        let (alpha, dx) = if mg > 0 { (alpha, dx) } else {
+            let t = if m.animations_on() { entrance.travel(w as f64, &m) } else { 0.0 };
+            markhor_appkit::slide_window(&self.conn, win, bx + t.round() as i32, by);
+            (1.0, 0.0)
+        };
         if mg == 0 {
             markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h, m.banner_radius);
         }
@@ -690,15 +700,59 @@ impl Daemon {
         emit_closed(id, reason);
     }
 
+    /// v0.1.4 stage 2: one Notice Center slide frame.
+    /// Returns true while frames are owed; the closing
+    /// run destroys the window on its settled frame.
+    fn center_tick(&mut self) -> bool {
+        let Some((e, closing, fx, y, w)) = self.center_anim.clone() else { return false };
+        let Some(win) = self.center else { self.center_anim = None; return false };
+        if !e.due(self.theme.metrics.frame_interval_ms(false)) { return true; }
+        e.note_frame();
+        let m = &self.theme.metrics;
+        let off = if closing {
+            (e.progress() * w as f64 * m.effective_intensity()).round() as i32
+        } else {
+            e.travel(w as f64, m).round() as i32
+        };
+        markhor_appkit::slide_window(&self.conn, win, fx + off, y);
+        let _ = self.conn.flush();
+        if !e.active() {
+            self.center_anim = None;
+            if closing {
+                self.center = None;
+                self.center_bg = None;
+                let _ = self.conn.destroy_window(win);
+                let _ = self.conn.flush();
+            }
+            return false;
+        }
+        true
+    }
+
     fn toggle_center(&mut self) {
-        if let Some(w) = self.center.take() {
+        if let Some(w) = self.center {
             self.center_sb_drag = None;
-            self.center_bg = None;
             if self.center_grabbed {
                 self.center_grabbed = false;
                 markhor_x11::ungrab_popup_pointer(&self.conn);
                 let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
             }
+            // Slide out (grabs already released); a second
+            // toggle mid-close, or motion off, ends it now.
+            let closing = self.center_anim.as_ref().map(|a| a.1).unwrap_or(false);
+            let dur = self.theme.metrics.motion_ms_perf(
+                markhor_theme::MotionKind::Banner,
+                self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
+            if dur > 0 && !closing {
+                let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+                let cw = 380;
+                self.center_anim = Some((Entrance::named(dur, "notice-center-out"),
+                    true, sw as i32 - cw, self.theme.metrics.panel_height, cw));
+                return;
+            }
+            self.center = None;
+            self.center_anim = None;
+            self.center_bg = None;
             let _ = self.conn.destroy_window(w);
             let _ = self.conn.flush();
             return;
@@ -749,6 +803,14 @@ impl Daemon {
         };
         let _ = self.conn.map_window(win);
         self.center = Some(win);
+        // v0.1.4 stage 2: slide in from the right edge.
+        let dur = self.theme.metrics.motion_ms_perf(
+            markhor_theme::MotionKind::Banner,
+            self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
+        if dur > 0 {
+            self.center_anim = Some((Entrance::named(dur, "notice-center"), false, x, y, w));
+            self.center_tick();
+        }
         self.draw_center();
         // Item P8: opening closes other popups (epoch), and the
         // grabs make outside clicks + Esc dismiss us.
@@ -1179,7 +1241,7 @@ fn main() {
         center_bg_gen: 0,
         center_exposes: 0,
         center_epoch: 0,
-        center_grabbed: false,
+        center_grabbed: false, center_anim: None,
         epoch_atom,
         tx,
     };
@@ -1248,10 +1310,11 @@ fn main() {
         for id in &animating {
             daemon.draw_banner(*id);
         }
+        let center_animating = daemon.center_tick();
         let event = match daemon.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(if animating.is_empty() { 40 } else { daemon.theme.metrics.frame_interval_ms(daemon.theme.metrics.reduced_performance(markhor_x11::comp_off(&daemon.conn, daemon.root))) }));
+                std::thread::sleep(std::time::Duration::from_millis(if animating.is_empty() && !center_animating { 40 } else { daemon.theme.metrics.frame_interval_ms(daemon.theme.metrics.reduced_performance(markhor_x11::comp_off(&daemon.conn, daemon.root))) }));
                 continue;
             }
             Err(_) => break,
@@ -1274,7 +1337,11 @@ fn main() {
             }
             Event::Expose(e) => {
                 if e.count > 0 { continue; } // coalesce shape-expose burst (v0.0.53)
-                if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.window) {
+                if daemon.banners.iter().any(|b| b.win == e.window && b.entrance.active()) {
+                    // v0.1.4 stage 2: a sliding banner exposes
+                    // itself every frame; the paced tick owns
+                    // its draws (105 unpaced frames measured).
+                } else if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.window) {
                     // First expose is the map expose (already
                     // presented; scene sends 0). Later exposes
                     // mean uncover: re-present the composite.

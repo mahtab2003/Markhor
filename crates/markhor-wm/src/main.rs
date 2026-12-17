@@ -242,6 +242,12 @@ struct Wm {
     wallpaper_key: Option<String>,
     wallpaper_size: (u16, u16),
     anim: Option<Anim>,
+    /// v0.1.4 stage 2: Places slide + wallpaper crossfade
+    /// (comp-on) state; the wallpaper raster is kept so a
+    /// change can blend old -> new.
+    switch_anim: Option<SwitchAnim>,
+    wallpaper_surface: Option<cairo::ImageSurface>,
+    wp_fade: Option<(markhor_appkit::Entrance, cairo::ImageSurface)>,
     /// Settle window (compositor_settle_ms token): on Xvfb a
     /// window's backing pixmap is only finalised some time
     /// after the map/draw burst, and a picture named before
@@ -352,6 +358,25 @@ struct Anim {
     /// be done with real window geometry (this WM animates real
     /// frames, not textures); this is the closest rect model.
     genie: bool,
+    /// v0.1.4 stage 2: "minimise" | "restore" | "open" |
+    /// "maximise" | "fullscreen" (WM_ANIM proof line) and
+    /// the frames actually presented.
+    kind: &'static str,
+    frames: u32,
+}
+
+/// v0.1.4 stage 2 Places slide: incoming/outgoing frames
+/// (window, frame, resting x) move horizontally as one
+/// desktop; move-only, so no client reflow and clean
+/// compositor-off. Stored client geometry never changes.
+struct SwitchAnim {
+    start: std::time::Instant,
+    dur_ms: u64,
+    dir: i32,
+    dist: f64,
+    frames: u32,
+    incoming: Vec<(Window, Window, i32)>,
+    outgoing: Vec<(Window, Window, i32)>,
 }
 
 struct McState {
@@ -618,7 +643,7 @@ impl Wm {
     fn render_wallpaper(
         &self,
         spec: &markhor_theme::wallpaper::Spec,
-    ) -> Option<(Pixmap, render::Picture, bool)> {
+    ) -> Option<(Pixmap, render::Picture, bool, cairo::ImageSurface)> {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let mut target = markhor_render::new_surface(sw as i32, sh as i32);
         let decoded = {
@@ -646,7 +671,7 @@ impl Wm {
             &render::CreatePictureAux::new(),
         )
         .ok()?;
-        Some((pix, pic, decoded))
+        Some((pix, pic, decoded, target))
     }
 
     /// Rebuild the screen-sized wallpaper when the spec
@@ -674,7 +699,20 @@ impl Wm {
         }
         self.wallpaper_key = Some(key);
         self.wallpaper_size = size;
-        if let Some((pix, pic, decoded)) = self.render_wallpaper(&spec) {
+        if let Some((pix, pic, decoded, surface)) = self.render_wallpaper(&spec) {
+            // v0.1.4 stage 2: crossfade compositor-on (blend
+            // old -> new into the background pixmap per frame);
+            // comp-off is a clean instant swap — a full-screen
+            // PutImage per frame is what the weak remote box
+            // cannot afford, and the desktop window covers the
+            // root there anyway.
+            let fade_dur = self.theme.metrics.scaled_ms(self.theme.metrics.wallpaper_animation_ms);
+            let old = self.wallpaper_surface.replace(surface);
+            self.wp_fade = match (self.comp.is_some(), fade_dur > 0, old) {
+                (true, true, Some(o)) if o.width() == size.0 as i32 && o.height() == size.1 as i32 =>
+                    Some((markhor_appkit::Entrance::named(fade_dur, "wallpaper"), o)),
+                _ => None,
+            };
             self.wallpaper_pixmap = Some(pix);
             self.wallpaper_picture = Some(pic);
             if let Some(c) = &mut self.comp {
@@ -697,6 +735,7 @@ impl Wm {
         self.apply_root_background();
         // The decoded source + screen target surfaces are
         // dropped by now; return their arena pages (v0.0.15).
+        self.tick_wp_fade();
         markhor_render::trim_heap();
     }
 
@@ -1835,6 +1874,26 @@ impl Wm {
         // (Markpad/Moonlight): re-raise any window carrying
         // _NET_WM_STATE_ABOVE so the veil stays above normal windows.
         self.raise_above_windows();
+        // v0.1.4 stage 2 window open: scale+rise geometry
+        // (window_open_scale_delta x intensity, centred,
+        // plus the popover rise). Covers EVERY app — first-
+        // party and foreign — in the WM, comp-on and comp-off
+        // alike, no alpha and no broken margins. Small
+        // utility windows and off-Place maps stay instant.
+        if on_current && client.w >= 200 && client.h >= 140 {
+            let m = &self.theme.metrics;
+            let d = (m.window_open_scale_delta * m.effective_intensity()).clamp(0.0, 0.2);
+            if d > 0.001 {
+                let tb2 = self.titlebar();
+                let (fw, fh) = (client.w as f64, (client.h + tb2 as u32) as f64);
+                let (sw2, sh2) = ((fw * (1.0 - d)).max(1.0), (fh * (1.0 - d)).max(1.0));
+                let rise = (m.popover_entrance_offset as f64 * m.effective_intensity()).round() as i32;
+                let from = (client.x + ((fw - sw2) / 2.0).round() as i32,
+                            client.y - tb2 + ((fh - sh2) / 2.0).round() as i32 + rise,
+                            sw2.round() as u32, sh2.round() as u32);
+                self.start_geometry_anim(win, from, "open");
+            }
+        }
         let _ = self.conn.flush();
     }
 
@@ -2449,6 +2508,7 @@ impl Wm {
 
     fn set_maximised(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        let from = (c.x, c.y - self.titlebar(), c.w, c.h + self.titlebar() as u32);
         if on && !c.maximised {
             c.saved = Some((c.x, c.y, c.w, c.h));
             let (x, y, w, h) = self.workarea();
@@ -2470,11 +2530,16 @@ impl Wm {
         }
         self.set_wm_state(&c);
         self.clients.insert(win, c);
-        self.layout(win);
+        // v0.1.4 stage 2: animated geometry (instant when
+        // motion is off or another window is animating).
+        if !self.start_geometry_anim(win, from, "maximise") {
+            self.layout(win);
+        }
     }
 
     fn set_fullscreen(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
+        let from = (c.x, c.y - self.titlebar(), c.w, c.h + self.titlebar() as u32);
         if on && !c.fullscreen {
             c.saved = Some((c.x, c.y, c.w, c.h));
             let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
@@ -2496,7 +2561,11 @@ impl Wm {
         }
         self.set_wm_state(&c);
         self.clients.insert(win, c);
-        self.layout(win);
+        // v0.1.4 stage 2: animated geometry (instant when
+        // motion is off or another window is animating).
+        if !self.start_geometry_anim(win, from, "fullscreen") {
+            self.layout(win);
+        }
     }
 
     /// Effective minimise/restore duration: the v0.0.19 split
@@ -2626,9 +2695,11 @@ impl Wm {
                 source
             ),
         );
-        // v0.0.28: genie -> plain scale in the reduced profile
-        // (per-frame geometry churn is what RDP chokes on).
-        let genie = effect == "genie" && !self.reduced();
+        // v0.1.4 stage 2: Magic Lamp runs in the reduced
+        // profile too — same frame count and geometry churn
+        // as scale (only the easing differs); the frame cap
+        // is the cost control.
+        let genie = effect == "genie";
         let frame_rect = (c.x, c.y - tb, c.w, c.h + tb as u32);
         if on {
             self.anim = Some(Anim {
@@ -2638,7 +2709,7 @@ impl Wm {
                 start: std::time::Instant::now(),
                 dur_ms: dur,
                 minimise: true,
-                genie,
+                genie, kind: "minimise", frames: 0,
             });
         } else {
             // Restore: apply the state change + map at full geometry
@@ -2654,7 +2725,7 @@ impl Wm {
                 start: std::time::Instant::now(),
                 dur_ms: dur,
                 minimise: false,
-                genie,
+                genie, kind: "restore", frames: 0,
             });
         }
         if let Some(comp) = &mut self.comp {
@@ -2804,7 +2875,110 @@ impl Wm {
     }
 
     /// Advance the running animation (called every loop iteration).
+    /// v0.1.4 stage 2: start a window geometry animation
+    /// (open/maximise/fullscreen) when motion is on and no
+    /// other window animation runs. Returns false = caller
+    /// applies final geometry instantly. The bounding shape
+    /// is cleared for the run (a smaller old shape would
+    /// clip a growing window comp-off); layout() on the
+    /// settled frame reapplies corners/grips/titlebar.
+    fn start_geometry_anim(&mut self, win: Window, from: (i32, i32, u32, u32),
+                           kind: &'static str) -> bool {
+        let dur = self.theme.metrics.motion_ms_perf(MotionKind::Window, self.reduced());
+        if dur == 0 || self.anim.is_some() || self.switch_anim.is_some() {
+            return false;
+        }
+        let Some(c) = self.clients.get(&win).cloned() else { return false };
+        let tb = self.titlebar();
+        let to = (c.x, c.y - tb, c.w, c.h + tb as u32);
+        if from == to { return false; }
+        {
+            use x11rb::protocol::shape::{self, SK, SO};
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, 0u32);
+        }
+        self.apply_frame_rect(&c, from);
+        self.anim = Some(Anim { win, from, to,
+            start: std::time::Instant::now(), dur_ms: dur,
+            minimise: false, genie: false, kind, frames: 0 });
+        self.last_anim_tick = std::time::Instant::now()
+            - std::time::Duration::from_millis(1000);
+        if let Some(comp) = &mut self.comp { comp.dirty = true; }
+        let _ = self.conn.flush();
+        true
+    }
+
+    fn tick_switch(&mut self) {
+        let interval = self.theme.metrics.frame_interval_ms(self.reduced());
+        let Some(a) = &mut self.switch_anim else { return };
+        if a.frames > 0 && self.last_anim_tick.elapsed()
+            < std::time::Duration::from_millis(interval) { return; }
+        self.last_anim_tick = std::time::Instant::now();
+        a.frames += 1;
+        let t = (a.start.elapsed().as_millis() as f64 / a.dur_ms.max(1) as f64).min(1.0);
+        let e = markhor_theme::ease_in_out(t);
+        let (dir, dist) = (a.dir as f64, a.dist);
+        let incoming = a.incoming.clone();
+        let outgoing = a.outgoing.clone();
+        for (_, frame, x) in &incoming {
+            let _ = self.conn.configure_window(*frame, &ConfigureWindowAux::new()
+                .x(x + (dir * dist * (1.0 - e)).round() as i32));
+        }
+        for (_, frame, x) in &outgoing {
+            let _ = self.conn.configure_window(*frame, &ConfigureWindowAux::new()
+                .x(x - (dir * dist * e).round() as i32));
+        }
+        if let Some(comp) = &mut self.comp { comp.request_full(); comp.dirty = true; }
+        if t >= 1.0 {
+            let a = self.switch_anim.take().unwrap();
+            println!("WM_ANIM kind=workspace frames={} dur_ms={} measured_ms={}",
+                a.frames, a.dur_ms, a.start.elapsed().as_millis());
+            for (w, frame, _) in &a.outgoing {
+                self.ignore_unmap.insert(*w);
+                let _ = self.conn.unmap_window(*frame);
+            }
+            for (w, _, _) in &a.incoming { self.layout(*w); }
+            self.sync_all_grips();
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn tick_wp_fade(&mut self) {
+        let Some((e, old)) = self.wp_fade.clone() else { return };
+        if !e.due(self.theme.metrics.frame_interval_ms(self.reduced())) { return; }
+        e.note_frame();
+        if let (Some(pix), Some(new)) = (self.wallpaper_pixmap, self.wallpaper_surface.clone()) {
+            let (sw, sh) = self.wallpaper_size;
+            let mut mix = markhor_render::new_surface(sw as i32, sh as i32);
+            if let Ok(ctx) = cairo::Context::new(&mix) {
+                let _ = ctx.set_source_surface(&old, 0.0, 0.0);
+                let _ = ctx.paint();
+                let _ = ctx.set_source_surface(&new, 0.0, 0.0);
+                let _ = ctx.paint_with_alpha(e.progress());
+            }
+            markhor_render::present(&self.conn, pix, &mut mix, 0, 0);
+            if let Some(c) = &mut self.comp { c.request_full(); c.dirty = true; }
+        }
+        if !e.active() { self.wp_fade = None; }
+        let _ = self.conn.flush();
+    }
+
     fn tick_anim(&mut self) {
+        // v0.1.4 stage 2: Mission Deck entrance ticks here,
+        // every loop pass. It used to sit after event handling,
+        // and the idle path (no event -> sleep -> continue)
+        // never reached it: the entrance only advanced when
+        // unrelated X events arrived.
+        if self.mc.as_ref().map(|s| s.entrance.active()).unwrap_or(false)
+            && self.theme.metrics.animations_on()
+            && self.last_mc_draw.elapsed()
+                >= std::time::Duration::from_millis(
+                    self.theme.metrics.frame_interval_ms(self.reduced()))
+        {
+            self.last_mc_draw = std::time::Instant::now();
+            self.draw_mission_control();
+        }
+        self.tick_switch();
+        self.tick_wp_fade();
         if self.anim.is_none() {
             return;
         }
@@ -2816,6 +2990,7 @@ impl Wm {
             return;
         }
         self.last_anim_tick = std::time::Instant::now();
+        if let Some(a) = &mut self.anim { a.frames += 1; }
         let Some(a) = &self.anim else { return };
         let (win, minimise) = (a.win, a.minimise);
         let elapsed = a.start.elapsed().as_millis() as u64;
@@ -2824,8 +2999,13 @@ impl Wm {
         } else {
             (elapsed as f64 / a.dur_ms as f64).min(1.0)
         };
-        // Ease-out cubic.
-        let e = 1.0 - (1.0 - t).powi(3);
+        // Maximise/fullscreen ease in-out (both ends are
+        // resting states); open/minimise/restore ease out.
+        let e = if matches!(a.kind, "maximise" | "fullscreen") {
+            markhor_theme::ease_in_out(t)
+        } else {
+            markhor_theme::ease_out_cubic(t)
+        };
         let li = |f: i32, t2: i32| f + ((t2 - f) as f64 * e) as i32;
         let lu = |f: u32, t2: u32| (f as f64 + (t2 as f64 - f as f64) * e).max(1.0) as u32;
         let rect = if a.genie {
@@ -2865,7 +3045,12 @@ impl Wm {
             comp.dirty = true;
         }
         if t >= 1.0 {
-            let measured = self.anim.take().map(|a| a.start.elapsed().as_millis() as u32).unwrap_or(0);
+            let done = self.anim.take();
+            if let Some(a) = &done {
+                println!("WM_ANIM kind={} frames={} dur_ms={} measured_ms={}",
+                    a.kind, a.frames, a.dur_ms, a.start.elapsed().as_millis());
+            }
+            let measured = done.map(|a| a.start.elapsed().as_millis() as u32).unwrap_or(0);
             markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.markhor_last_anim_ms, &[measured]);
             if minimise {
                 self.set_minimised_now(win, true);
@@ -3182,9 +3367,26 @@ impl Wm {
         if n >= self.desktops || n == self.current_desktop {
             return;
         }
+        // v0.1.4 stage 2 Places slide: direction from the
+        // Place order; a switch mid-slide finishes the old
+        // one first (settled geometry is the invariant).
+        if self.switch_anim.is_some() {
+            if let Some(a) = self.switch_anim.take() {
+                for (w, frame, _) in &a.outgoing {
+                    self.ignore_unmap.insert(*w);
+                    let _ = self.conn.unmap_window(*frame);
+                }
+                for (w, _, _) in &a.incoming { self.layout(*w); }
+            }
+        }
+        let dir = if n > self.current_desktop { 1 } else { -1 };
+        let old_desktop = self.current_desktop;
         self.current_desktop = n;
         markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_current_desktop, &[n]);
         self.refresh_wallpaper(false);
+        let dur = self.theme.metrics.motion_ms_perf(MotionKind::Workspace, self.reduced());
+        let mut incoming: Vec<(Window, Window, i32)> = Vec::new();
+        let mut outgoing: Vec<(Window, Window, i32)> = Vec::new();
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         for w in wins {
             let c = match self.clients.get(&w) {
@@ -3196,10 +3398,21 @@ impl Wm {
                 if !c.minimised {
                     let _ = self.conn.map_window(c.frame);
                     let _ = self.conn.map_window(c.win);
+                    incoming.push((w, c.frame, c.x));
                 }
+            } else if dur > 0 && c.desktop == old_desktop && !c.minimised {
+                outgoing.push((w, c.frame, c.x)); // slides out, unmapped at settle
             } else {
                 let _ = self.conn.unmap_window(c.frame);
             }
+        }
+        if dur > 0 && (!incoming.is_empty() || !outgoing.is_empty()) {
+            let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+            let dist = sw as f64 * self.theme.metrics.effective_intensity().clamp(0.0, 1.0);
+            self.switch_anim = Some(SwitchAnim {
+                start: std::time::Instant::now(), dur_ms: dur,
+                dir, dist, frames: 0, incoming, outgoing });
+            self.tick_switch(); // first frame: incoming off-screen, no flash
         }
         // Focus the topmost window of the new desktop.
         let target = self
@@ -3473,6 +3686,7 @@ impl Wm {
             exposes: 0,
         });
         self.draw_mission_control();
+        if let Some(mc) = &mut self.mc { mc.entrance.restart(); mc.prev_alpha = 0.0; }
         if let Some(c) = &mut self.comp {
             c.request_full();
         }
@@ -3548,7 +3762,7 @@ impl Wm {
         // backdrop is full-strength from frame 1, geometry/hits
         // are final throughout, Reduce Motion = settled instantly.
         let (mc_alpha, mc_offset) = match self.mc.as_ref() {
-            Some(s) if !m.reduce_motion => (s.entrance.alpha(), s.entrance.offset(&m)),
+            Some(s) if m.animations_on() => { s.entrance.note_frame(); (s.entrance.alpha(), s.entrance.offset(&m)) }
             _ => (1.0, 0.0),
         };
         // Snap the ease-out tail to settled: alpha 0.999x ->
@@ -4196,6 +4410,9 @@ fn main() {
         }
     };
     let root = markhor_x11::root(&conn, screen);
+    // 0.1.4: never let a previous WM's decision stand while
+    // this one decides (see clear_comp_decision).
+    markhor_x11::clear_comp_decision(&conn, root);
     let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
     let aux = ChangeWindowAttributesAux::new().event_mask(
         EventMask::SUBSTRUCTURE_REDIRECT
@@ -4283,7 +4500,7 @@ fn main() {
         settle_until: None,
         settle_windows: Vec::new(),
         last_comp_paint: None,
-        anim: None,
+        anim: None, switch_anim: None, wallpaper_surface: None, wp_fade: None,
         menu,
         kb_grabs: Vec::new(),
         kb_grabbed: Vec::new(),
@@ -5401,7 +5618,7 @@ fn main() {
         // fade step is presented by the entrance, not charged
         // to the first hover.
         if wm.mc.as_ref().map(|s| !s.entrance.done() || s.prev_alpha < 1.0).unwrap_or(false)
-            && !wm.theme.metrics.reduce_motion
+            && wm.theme.metrics.animations_on()
             && wm.last_mc_draw.elapsed()
                 >= std::time::Duration::from_millis(
                     wm.theme.metrics.frame_interval_ms(wm.reduced()),

@@ -68,28 +68,91 @@ pub struct ControlState {
 pub struct Entrance {
     start: Instant,
     dur_ms: u64,
+    label: &'static str,
+    /// Frames actually presented (note_frame) + whether the
+    /// settled frame already ran. `active()` stays true until
+    /// one draw lands AFTER the duration, so a slide always
+    /// ends at exact final geometry and ANIM_DONE carries the
+    /// real frame count (v0.1.4 stage 2 proof line).
+    frames: std::rc::Rc<std::cell::Cell<u32>>,
+    settled: std::rc::Rc<std::cell::Cell<bool>>,
+    last: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 impl Entrance {
     pub fn new(m: &Metrics, kind: MotionKind) -> Entrance {
-        Entrance { start: Instant::now(), dur_ms: m.motion_ms(kind) }
+        Entrance::make(m.motion_ms(kind), kind.label())
     }
     /// v0.0.28: entrance honouring the performance profile —
     /// shortened by remote_motion_scale when reduced.
     pub fn new_perf(m: &Metrics, kind: MotionKind, reduced: bool) -> Entrance {
-        // Full-screen surfaces (Markpad, Mission Deck) are
-        // instant in the reduced profile: every entrance frame
-        // is a 1920x1080 repaint for the RDP pipe. Popovers keep
-        // the shortened fade.
-        let dur_ms = if reduced && matches!(kind, MotionKind::Markpad | MotionKind::MissionDeck) {
-            0
-        } else {
-            m.motion_ms_perf(kind, reduced)
-        };
-        Entrance { start: Instant::now(), dur_ms }
+        // v0.1.4 stage 2 (owner: "add animations to
+        // everything again"): full-screen surfaces are NOT
+        // instant in the reduced profile any more, and the
+        // reduced durations are full length (remote_motion_
+        // scale 1.0). Cost control is the frame cap
+        // (remote_frame_fps) + changed-block presents over
+        // cached rasters, not deleting the motion the owner
+        // asked for. Comp-off popovers slide their opaque
+        // window instead of fading (see slide_window).
+        Entrance::make(m.motion_ms_perf(kind, reduced), kind.label())
     }
     pub fn with_duration(dur_ms: u64) -> Entrance {
-        Entrance { start: Instant::now(), dur_ms }
+        Entrance::make(dur_ms, "custom")
+    }
+    /// Named duration token (scaled_ms) with a proof label.
+    pub fn named(dur_ms: u64, label: &'static str) -> Entrance {
+        Entrance::make(dur_ms, label)
+    }
+    fn make(dur_ms: u64, label: &'static str) -> Entrance {
+        Entrance { start: Instant::now(), dur_ms, label,
+            frames: std::rc::Rc::new(std::cell::Cell::new(0)),
+            settled: std::rc::Rc::new(std::cell::Cell::new(dur_ms == 0)),
+            last: std::rc::Rc::new(std::cell::Cell::new(None)) }
+    }
+    pub fn label(&self) -> &'static str { self.label }
+    /// Restart the clock after an expensive first paint
+    /// (full-screen surfaces rasterise icons/tiles on frame
+    /// 1; without this the duration is spent before the
+    /// second frame and the entrance is 2 frames).
+    pub fn restart(&mut self) {
+        self.start = Instant::now();
+        self.last.set(None);
+        if self.dur_ms > 0 { self.settled.set(false); }
+    }
+    pub fn frames(&self) -> u32 { self.frames.get() }
+    /// Still needs frames: running, or finished but the
+    /// settled draw has not landed yet.
+    pub fn active(&self) -> bool { !self.settled.get() }
+    /// Call once per presented frame. On the first frame at
+    /// or past the duration, logs ANIM_DONE with the real
+    /// frame count and measured wall time, then goes quiet
+    /// (no idle redraws).
+    pub fn note_frame(&self) {
+        if self.dur_ms == 0 || self.settled.get() { return; }
+        self.frames.set(self.frames.get() + 1);
+        self.last.set(Some(Instant::now()));
+        if self.done() {
+            self.settled.set(true);
+            println!("ANIM_DONE kind={} frames={} dur_ms={} measured_ms={}",
+                self.label, self.frames.get(), self.dur_ms,
+                self.start.elapsed().as_millis());
+        }
+    }
+    /// Frame pacing: true when the next frame is due (or
+    /// the settled frame is owed). Event floods must not
+    /// turn one animation into hundreds of presents
+    /// (stage-1 Dock lesson).
+    pub fn due(&self, interval_ms: u64) -> bool {
+        self.done() || self.last.get()
+            .map(|t| t.elapsed().as_millis() as u64 >= interval_ms)
+            .unwrap_or(true)
+    }
+    /// Remaining travel (px) for a slide of `px` at intensity
+    /// 1.0 (banners/Notice Center slide their own width, not
+    /// the popover offset).
+    pub fn travel(&self, px: f64, m: &Metrics) -> f64 {
+        (1.0 - self.progress()) * px * m.effective_intensity()
     }
     pub fn duration_ms(&self) -> u64 {
         self.dur_ms
@@ -117,12 +180,30 @@ impl Entrance {
     /// Remaining slide offset (px) for a slide+fade entrance:
     /// starts `popover_entrance_offset` px away, settles to 0.
     pub fn offset(&self, m: &Metrics) -> f64 {
-        (1.0 - self.progress()) * m.popover_entrance_offset as f64
+        // v0.1.4: animation_intensity scales the travel
+        // (1.0 = designed, 0 = fade only, 1.5 = bigger).
+        (1.0 - self.progress()) * m.popover_entrance_offset as f64 * m.effective_intensity()
     }
     /// Current scale for a scale+fade entrance.
     pub fn scale(&self, m: &Metrics) -> f64 {
-        m.popover_entrance_scale + (1.0 - m.popover_entrance_scale) * self.progress()
+        let start = 1.0 - (1.0 - m.popover_entrance_scale) * m.effective_intensity();
+        start + (1.0 - start) * self.progress()
     }
+}
+
+/// v0.1.4 stage 2 comp-off motion: X11 without a compositor
+/// has no alpha, so a fading card renders black — the old
+/// code therefore made every popover INSTANT comp-off, which
+/// is the owner's XRDP path ("add animations to everything
+/// again"). The clean alternative is moving the opaque,
+/// shaped window itself: no margins, no stale backdrop, one
+/// configure per frame, content rasters untouched. Callers
+/// pass final position + remaining offset; the settled frame
+/// (offset 0) restores exact geometry.
+pub fn slide_window(conn: &Conn, win: u32, x: i32, y: i32) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+    let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(x).y(y));
 }
 
 /// Pointer state for one window's hit regions. Feed it motion /
@@ -406,7 +487,7 @@ mod tests {
     fn entrance_reduce_motion_is_instant() {
         let mut m = Metrics::default();
         let e = Entrance::new(&m, MotionKind::Menu);
-        assert_eq!(e.duration_ms(), 120);
+        assert_eq!(e.duration_ms(), 160);
         assert!(!e.done() || e.progress() >= 0.0);
         m.reduce_motion = true;
         let e = Entrance::new(&m, MotionKind::Moonlight);
@@ -414,6 +495,42 @@ mod tests {
         assert!(e.done());
         assert_eq!(e.progress(), 1.0);
         assert_eq!(e.offset(&m), 0.0);
+    }
+
+    #[test]
+    fn entrance_reduced_profile_keeps_full_motion() {
+        // v0.1.4 stage 2: comp-off/XRDP must animate too —
+        // full durations, Markpad/Mission Deck included;
+        // off/reduce stay instant; slow speed lengthens.
+        let mut m = Metrics::default();
+        for k in [MotionKind::Menu, MotionKind::Markpad,
+                  MotionKind::MissionDeck, MotionKind::Window,
+                  MotionKind::Workspace, MotionKind::Page] {
+            assert_eq!(Entrance::new_perf(&m, k, true).duration_ms(),
+                       m.motion_ms(k), "{k:?}");
+            assert!(m.motion_ms(k) > 0);
+        }
+        m.animation_scale = 2.0; // half speed
+        assert_eq!(Entrance::new_perf(&m, MotionKind::Menu, true).duration_ms(), 320);
+        m.animation_scale = 1.0;
+        m.animations_enabled = false;
+        let e = Entrance::new_perf(&m, MotionKind::Markpad, true);
+        assert_eq!(e.duration_ms(), 0);
+        assert!(!e.active());
+        // Frame accounting: active until settled draw.
+        m.animations_enabled = true;
+        let e = Entrance::named(1, "test");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(e.active());
+        e.note_frame();
+        assert!(!e.active());
+        assert_eq!(e.frames(), 1);
+        // Intensity scales travel, not duration.
+        let e = Entrance::named(10_000, "test");
+        m.animation_intensity = 0.5;
+        let lo = e.travel(100.0, &m);
+        m.animation_intensity = 1.5;
+        assert!(e.travel(100.0, &m) > lo * 2.5);
     }
 
     #[test]

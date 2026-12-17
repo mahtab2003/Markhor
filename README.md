@@ -23,11 +23,15 @@ live-reloaded TOML tokens instead of hard-coded numbers.
 > **Markhor 0.1.1** (2026-12-17) — the current release, fixing the
 > fresh-install bugs a real server caught in 0.1 (a dependency that
 > blocked Ubuntu, black Dock corners on older Xorg, hidden desktop
-> widgets). **0.1.3 is in development** on `dev` (the 0.1.2 Minimal
-> login redesign, desktop-widget switches in Settings, Notice
-> Center and Weather spacing fixes, six new Markhor logo
-> wallpapers), not a published download yet.
-> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.1.3, 0.2, …**
+> widgets). **0.1.4 is in development** on `dev`: the Dock rebuilt
+> to a measured 60 fps (pointer lag ~0, was up to 0.9 s in debug),
+> animations back everywhere including compositor-off/RDP (window
+> open/maximise, Places, Notice Center, lock, Settings pages), and
+> real Settings sliders for animation speed/intensity, Dock opacity,
+> magnification and bounce — on top of 0.1.2/0.1.3 (Minimal login,
+> widget switches, spacing fixes, six logo wallpapers). Not a
+> published download yet; 0.1.1 below is the release.
+> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.1.3, 0.1.4, 0.2, …**
 > Website: https://markhor.nxtsdev.com/
 > The long 0.0.x series before it is development history,
 > recorded version by version in `STATUS.md`, known limits
