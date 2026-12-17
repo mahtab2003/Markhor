@@ -56,6 +56,17 @@ are fixes: see [`CONTRIBUTING.md`](CONTRIBUTING.md). If you need
 a desktop that never surprises you, use a mature one and try
 Markhor in a VM or a second session first.
 
+## Watch the elements
+
+[![Markhor Desktop — Elements: 85-second animated tour of the design system (click to play)](docs/video/markhor-elements-poster.jpg)](https://github.com/mahtab2003/Markhor/blob/dev/docs/video/markhor-elements-720p.mp4)
+
+**[Markhor Desktop — Elements](https://github.com/mahtab2003/Markhor/blob/dev/docs/video/markhor-elements-720p.mp4)**
+(1:25, 720p, 5.2 MB, voiceover with captions burned in) — tokens,
+the glass Dock assembling, Settings, wallpapers and apps, animated
+from Markhor's real tokens, logo, icons and wallpapers. Honestly a
+motion-graphics explainer, not a live screen recording. Also on the
+[website](https://markhor.nxtsdev.com/#video).
+
 ## Screenshots
 
 | Light | Dark (compositor off, as in a remote session) |
