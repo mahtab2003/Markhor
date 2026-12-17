@@ -20,13 +20,18 @@ compositor, a menu bar, a Dock, and a full set of first-party apps —
 with every size, colour, radius, duration and spacing value living in
 live-reloaded TOML tokens instead of hard-coded numbers.
 
-> **Markhor 0.1** (2026-12-17) — the first tagged release.
-> Versioning continues upward from here: **0.1, 0.1.1, 0.2, …**
+> **Markhor 0.1.1** (2026-12-17) — the current release, fixing the
+> fresh-install bugs a real server caught in 0.1 (a dependency that
+> blocked Ubuntu, black Dock corners on older Xorg, hidden desktop
+> widgets). **0.1.2 is in development** on `dev` (redesigned Minimal
+> login screens), not a published download yet.
+> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.2, …**
+> Website: https://mahtab2003.github.io/markhor-website/
 > The long 0.0.x series before it is development history,
 > recorded version by version in `STATUS.md`, known limits
 > included. Markhor is usable and heavily proof-tested (hundreds
 > of unit tests plus scripted screenshot/interaction gates in
-> `scripts/`), but 0.1 is a first release, not a stable one.
+> `scripts/`), but this is a first release series, not a stable one.
 > Expect rough edges.
 
 ## A note before you install
@@ -113,13 +118,16 @@ familiar, ours enough to be honest: **Minder** (files), **Moonlight**
 
 ## Install (Debian / Ubuntu, .deb)
 
-Download `markhor_0.1_amd64.deb` and `SHA256SUMS` from the
-[0.1 release](https://github.com/mahtab2003/Markhor/releases),
-verify, and install:
+Download `markhor_0.1.1_amd64.deb` (25,029,046 bytes, SHA-256
+`92d43fcc4d111d862dc341fec3aa88afcccd62d66d9dbc5e21339889efe20fa9`)
+and `SHA256SUMS-0.1.1` from the
+[v0.1.1 release](https://github.com/mahtab2003/Markhor/releases/tag/v0.1.1)
+— do not use a 0.1 package; its dependency bug made it not
+installable on Ubuntu — verify, and install:
 
 ```sh
-sha256sum -c SHA256SUMS
-sudo apt install ./markhor_0.1_amd64.deb
+sha256sum -c SHA256SUMS-0.1.1
+sudo apt install ./markhor_0.1.1_amd64.deb
 ```
 
 `apt install ./…` pulls the dependencies (fonts-inter, libpam,
@@ -165,7 +173,7 @@ presets, positioning, the login screen, recipes), the
 [user guide](docs/USER-GUIDE.md) and
 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 
-## Known issues in 0.1
+## Known issues in 0.1.1
 
 Honest list, not exhaustive — `STATUS.md` has the full record.
 
@@ -231,10 +239,11 @@ One document, five books: **Getting Started Guide, Instruction Manual
 and Guide, Operating Instructions, Reference Manual** (every
 configuration file, all 220 metric tokens, `markhorctl`) and
 **Service and Repair Manual** — plus the licence and the no-liability
-terms. 43 pages, A4, for Markhor 0.1:
+terms. 41 pages, A4, for Markhor 0.1 (login screenshots refreshed):
 
 **[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
-(2.2 MB, also linked from the website's Downloads and Guides pages).
+(2.0 MB, the same clean PDF attached to the v0.1.1 release and
+linked from the website's Downloads and Guides pages).
 Read the notice on page 3 before installing.
 
 ## No warranty and no liability
