@@ -1315,8 +1315,14 @@ impl Maps {
                 println!("MAPS_STATUS {}", status_log);
                 self.status_log.push(status_log);
             }
-            markhor_render::fill_rounded(&ctx, 8.0, (h - 6 - (m.small_font_size.ceil() as i32 + 2 * m.spacing_sm)) as f64, stw.min(status_max) + 16.0, (m.small_font_size.ceil() as i32 + 2 * m.spacing_sm) as f64, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
-            markhor_render::draw_text_box(&ctx, 16.0, (h - 6 - m.spacing_sm - m.small_font_size.ceil() as i32) as f64, status_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &status_text, false);
+            // 2026-12-17 (Weather spacing sweep): the pill
+            // sized its line as points-as-pixels (10) and
+            // top-anchored the text, so ink sat ~10 px
+            // from the top and ~6 from the bottom. Real
+            // pixel line + ink-centred = balanced.
+            let pill_h = markhor_appkit::text_line_px(m.small_font_size, m.line_height_factor) + 2 * m.spacing_xs;
+            markhor_render::fill_rounded(&ctx, 8.0, (h - 6 - pill_h) as f64, stw.min(status_max) + 16.0, pill_h as f64, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
+            markhor_render::draw_text_box_vcenter(&ctx, 16.0, (h - 6 - pill_h) as f64, status_max, pill_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &status_text, false);
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
     }

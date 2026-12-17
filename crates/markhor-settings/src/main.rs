@@ -463,7 +463,7 @@ fn page_keywords(id: &str) -> &'static str {
         "language" => "locale region language format date number lang",
         "printers" => "printer scanner cups default print queue add",
         "motion" => "animation speed reduce motion durations preview frame rate performance",
-        "desktop-dock" => "dock magnification autohide reserve space overlay floating recents running minimise hot corners position",
+        "desktop-dock" => "dock magnification autohide reserve space overlay floating recents running minimise hot corners position desktop widgets widget clock calendar weather reminders up next show hide enable disable cards",
         "lockscreen" => "lock idle sleep saver password wake",
         "login-screen" => "login lock box position avatar picture clock greeting wallpaper logo power card customise customize",
         "screen-saver" => "saver idle sleep lock",
@@ -605,15 +605,21 @@ struct SettingsLines {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn settings_lines_geometry(w: i32, sidebar_w: i32, spacing_sm: i32, spacing_lg: i32,
+fn settings_lines_geometry(content_w: i32, sidebar_w: i32, spacing_sm: i32, spacing_lg: i32,
                            spacing_xl: i32, label_control_gap: i32,
                            switch_label_w: i32, slider_label_w: i32,
                            shortcut_label_w: i32, shortcut_btn_need: i32,
                            duration_label_w: i32, footer_w: i32, font_size: f64,
                            line_height_factor: f64) -> SettingsLines {
-    // Content x is sidebar_w + 24, cw ends spacing_xl
-    // before the window edge (520 at 800x232 default).
-    let cw = (w - sidebar_w - 24 - spacing_xl).max(0);
+    // The caller passes content_column's real width.
+    // Re-deriving it here (w - sidebar - 24 - spacing_xl)
+    // went stale when grouped_card_inset began growing
+    // with text size: at font20 / 640 the bounds thought
+    // the column was 362 wide, the painters had 352, and
+    // every switch sat 10 px into the card's right inset
+    // (found by the desktop-widgets proof). Default text
+    // is exact either way (520 at 800x232).
+    let cw = content_w.max(0);
     let switch_cap = (cw - 44).max(0);
     let switch_off = 300.max(switch_label_w + label_control_gap).min(switch_cap.max(300.min(switch_cap)));
     let slider_cap = cw - 130;
@@ -2661,7 +2667,7 @@ fn parse_lspci_gpu(text: &str) -> Option<String> {
             let name = name.split(" (rev").next().unwrap_or(&name);
             let name = name.split_whitespace()
                 .collect::<Vec<_>>().join(" ");
-            // v0.0.249 (server VM): unknown PCI ids parse to
+            // v0.0.249 (.67 VM): unknown PCI ids parse to
             // a bare "Device" - omit the row, never show it.
             if !name.is_empty() && name != "Device"
                 && !name.starts_with("Device ") {
@@ -2732,7 +2738,7 @@ fn about_snapshot() -> AboutInfo {
     let chip = if cpu_model.is_empty() {
         format!("{} cores", cores.max(1))
     } else if cores > 0 {
-        // v0.0.249 (server: 2 vCPU read "1 core"): name the
+        // v0.0.249 (.67: 2 vCPU read "1 core"): name the
         // threads too when they differ from physical cores.
         if logical > cores {
             format!("{} · {} core{} · {} threads", cpu_model, cores,
@@ -4290,22 +4296,31 @@ fn valid_volume_label(fs: &str, label: &str) -> bool {
 
 
 
-/// v0.0.229 Wallpaper grid tiles in section order:
-/// Recents, Built-in (Aurora Light/Dark), Your
-/// Pictures, Colours & Gradients. Shared by paint and
-/// dispatch so wp:sel:<idx> can never drift.
+/// Wallpaper grid tiles in section order: Recents,
+/// Built-in, Your Pictures, Colours & Gradients. Shared
+/// by paint and dispatch so wp:sel:<idx> can never drift.
+/// 0.1.3: classified by provenance, not by name — files
+/// in config_dir/wallpapers are Your Pictures, shipped
+/// (/usr/share/markhor/wallpapers) and repo-asset files
+/// are Built-in with the Aurora pair first when present.
+/// Before this, every non-Aurora file was labelled Your
+/// Pictures (so the six shipped logo wallpapers would
+/// have claimed to be the user's) and the Aurora pair
+/// was pushed unconditionally, a ghost tile if missing.
+/// A user file shadowing a built-in name appears once,
+/// under Your Pictures, and is never touched.
 fn wp_tiles(store: &markhor_theme::wallpaper::Store) -> Vec<(&'static str, markhor_theme::wallpaper::Spec)> {
     use markhor_theme::wallpaper::Spec;
     let mut out: Vec<(&'static str, Spec)> = Vec::new();
     for spec in &store.recents {
         out.push(("Recents", spec.clone()));
     }
-    out.push(("Built-in", Spec::image("aurora-light.png")));
-    out.push(("Built-in", Spec::image("aurora-dark.png")));
-    for f in markhor_theme::wallpaper::wallpaper_files() {
-        if f != "aurora-light.png" && f != "aurora-dark.png" {
-            out.push(("Your Pictures", Spec::image(&f)));
-        }
+    let (yours, builtin) = markhor_theme::wallpaper::wallpaper_files_by_provenance();
+    for f in &builtin {
+        out.push(("Built-in", Spec::image(f)));
+    }
+    for f in &yours {
+        out.push(("Your Pictures", Spec::image(f)));
     }
     for (_, hex) in markhor_theme::wallpaper::SOLIDS {
         out.push(("Colours & Gradients", Spec::solid(hex)));
@@ -4540,6 +4555,81 @@ impl Settings {
             .unwrap_or(default);
         self.cfg_set(file, key, serde_json::json!(!cur));
         !cur
+    }
+
+    /// Desktop widgets (owner order 2026-12-17): Desktop &
+    /// Dock switches and the Theme Editor chips both go
+    /// through the shared markhor_core::widgets model, so the
+    /// master switch, the selection and the defaults are the
+    /// same ones markhor-widgets applies live from
+    /// widgets.toml. A failed save says so instead of
+    /// claiming a change the desktop never saw.
+    fn widgets_save(&mut self, cfg: &markhor_core::widgets::WidgetsConfig) -> bool {
+        match cfg.save() {
+            Ok(()) => {
+                println!(
+                    "SETTINGS_WIDGETS enabled={} selected={} effective={}",
+                    cfg.enabled,
+                    cfg.selected.join(","),
+                    cfg.effective().join(",")
+                );
+                true
+            }
+            Err(e) => {
+                let e = e.to_string();
+                self.status = markhor_core::names::error_friendly(
+                    "Saving the desktop widget settings", &e);
+                self.status_detail = e;
+                false
+            }
+        }
+    }
+
+    fn widgets_toggle_enabled(&mut self) {
+        let mut cfg = markhor_core::widgets::WidgetsConfig::load();
+        let on = cfg.toggle_enabled();
+        if !self.widgets_save(&cfg) {
+            return;
+        }
+        self.status = if !on {
+            "Desktop widgets off — your widget choices are kept".into()
+        } else if cfg.selected.is_empty() {
+            "Desktop widgets on — no widgets are selected yet".into()
+        } else {
+            format!(
+                "Desktop widgets on ({})",
+                cfg.selected
+                    .iter()
+                    .map(|k| markhor_core::widgets::label(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+    }
+
+    fn widgets_toggle_kind(
+        &mut self,
+        kind: &str,
+    ) -> Option<markhor_core::widgets::WidgetsConfig> {
+        let mut cfg = markhor_core::widgets::WidgetsConfig::load();
+        let on = cfg.toggle_kind(kind)?;
+        if !self.widgets_save(&cfg) {
+            return None;
+        }
+        let label = markhor_core::widgets::label(kind);
+        self.status = if !on {
+            format!("{} widget off", label)
+        } else if cfg.enabled {
+            format!("{} widget on", label)
+        } else {
+            // The choice is real and saved; say why no card
+            // appeared instead of letting it read as dead.
+            format!(
+                "{} widget selected — turn on Show desktop widgets to see it",
+                label
+            )
+        };
+        Some(cfg)
     }
 
     fn lock_toml_set(&mut self, key: &str, value: serde_json::Value) {
@@ -5193,7 +5283,8 @@ impl Settings {
         let meas = |text: &str| -> i32 {
             markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, text).0.ceil() as i32
         };
-        settings_lines_geometry(self.w, self.eff_sidebar_w(m), m.spacing_sm, m.spacing_lg,
+        settings_lines_geometry(content_column(self.w, self.eff_sidebar_w(m), m).1,
+            self.eff_sidebar_w(m), m.spacing_sm, m.spacing_lg,
             m.spacing_xl, m.label_control_gap,
             meas("Mac-style icons for Linux apps")
                 .max(meas("GTK apps follow Markhor theme")),
@@ -5222,7 +5313,7 @@ impl Settings {
         // v0.0.162: Auto-hide stepper + Scrolling
         // segmented rows, recomputed with the same
         // pure layout painting uses (paint cw).
-        let pcw = self.w - self.eff_sidebar_w(m) - 48;
+        let pcw = cw; // the real paint column, as above
         let ink = |text: &str| -> i32 {
             markhor_render::text_size(ctx, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal, text).0.ceil() as i32
@@ -5654,25 +5745,15 @@ impl Settings {
         } else if action == "te-import" {
             self.open_theme_panel(false);
         } else if let Some(kind) = action.strip_prefix("te-widget:") {
-            // Widget stack set (widgets.toml, watched live by
-            // markhor-widgets): toggle one kind in the list.
-            let path = markhor_core::config_file("widgets.toml");
-            let mut wv = markhor_core::read_toml_json(&path);
-            let mut kinds: Vec<String> = wv.get("widgets")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_else(|| vec!["clock".into(), "calendar".into(), "weather".into(), "reminders".into(), "upnext".into()]);
-            if kinds.iter().any(|k| k == kind) {
-                kinds.retain(|k| k != kind);
-            } else {
-                kinds.push(kind.to_string());
+            // Widget choices (widgets.toml, watched live by
+            // markhor-widgets) through the shared model the
+            // Desktop & Dock switches use: a missing file is
+            // Clock + Calendar (these chips used to claim all
+            // five), an empty set stays empty, and the master
+            // switch in the same file is preserved.
+            if let Some(cfg) = self.widgets_toggle_kind(kind) {
+                println!("SETTINGS_TE_WIDGET {} {}", kind, cfg.selected.join(","));
             }
-            if let Some(obj) = wv.as_object_mut() {
-                obj.insert("widgets".into(), serde_json::json!(kinds));
-            }
-            let _ = markhor_core::write_toml_json(&path, &wv);
-            self.status = format!("Widgets: {}", kinds.join(", "));
-            println!("SETTINGS_TE_WIDGET {} {}", kind, kinds.join(","));
         } else if let Some(page) = action.strip_prefix("te-goto:") {
             self.page = page.to_string();
             self.content_scroll = 0;
@@ -5865,15 +5946,13 @@ let mut bx = x;
         // v0.0.246: same dock.toml key as Desktop & Dock.
         let reserve = dv.get("reserve_space").and_then(|v| v.as_bool()).unwrap_or(false);
         y += m.form_row_height + self.switch_row(ctx, x, y, "Reserve space for Dock", reserve, "dock:reserve_space", m, t);
-        self.row_label(ctx, x, y, m, t, "Widgets shown");
+        self.row_label(ctx, x, y, m, t, "Desktop widget choices");
         y += m.sidebar_row_height;
-        let wv = markhor_core::read_toml_json(&markhor_core::config_file("widgets.toml"));
-        let kinds: Vec<String> = wv.get("widgets")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_else(|| vec!["clock".into(), "calendar".into(), "weather".into(), "reminders".into(), "upnext".into()]);
+        // Shared model: same defaults/selection as the
+        // Desktop & Dock switches and markhor-widgets.
+        let kinds = markhor_core::widgets::WidgetsConfig::load().selected;
         let mut wx = x;
-        for (kind, label) in [("clock", "Clock"), ("calendar", "Calendar"), ("weather", "Weather"), ("reminders", "Reminders"), ("upnext", "Up Next")] {
+        for (kind, label) in markhor_core::widgets::KINDS {
             let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, label);
             let bw = (tw as i32 + 28).max(76);
             if wx + bw > x + cw && wx > x {
@@ -6965,6 +7044,7 @@ let mut bx = x;
         let tile_h = (tile_w * rh / rw).clamp(48, 140);
         let label_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32 + m.spacing_xs;
         let mut tile_xy: Vec<String> = Vec::new();
+        let mut tile_sections: Vec<String> = Vec::new();
         let mut section = "";
         let mut col = 0;
         let mut row_y = y;
@@ -6989,6 +7069,13 @@ let mut bx = x;
             if matches!(tile_spec.source, Source::Image { .. }) {
                 tile_spec.mode = sel.mode;
                 tile_spec.bg = sel.bg.clone();
+                // 0.1.3: a tile shows its OWN file. Resolving
+                // the light/dark pair here painted the Aurora
+                // Dark tile with the light image (and ticked
+                // both), caught in the gallery capture; the
+                // big preview still resolves, as the desktop
+                // will.
+                tile_spec.change_with_appearance = false;
             }
             if let Some(surf) = self.wp_surface(&tile_spec, tile_w, tile_h, t) {
                 let _ = ctx.save();
@@ -6999,9 +7086,10 @@ let mut bx = x;
                 let _ = ctx.paint();
                 let _ = ctx.restore();
             }
-            let selected = spec.key() == sel.key()
-                || spec.resolved_for_mode(&t.mode).key() == resolved.key();
-            let is_live = spec.resolved_for_mode(&t.mode).key() == live.key();
+            // Exact tile only (0.1.3): resolved-pair matching
+            // ringed and ticked both Aurora tiles at once.
+            let selected = spec.key() == sel.key();
+            let is_live = spec.key() == live.key();
             markhor_render::stroke_rounded(ctx, tx as f64, row_y as f64,
                 tile_w as f64, tile_h as f64, m.radius_sm,
                 if selected { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
@@ -7022,6 +7110,9 @@ let mut bx = x;
                 &spec.label(), false);
             self.hits.push(Hit { x: tx, y: row_y, w: tile_w, h: tile_h + label_h,
                 action: format!("wp:sel:{}", idx) });
+            tile_sections.push(format!(
+                "{}:{}:{}", idx, sec.replace(' ', "_"),
+                spec.label().replace(' ', "_")));
             tile_xy.push(format!(
                 "{}:{}@{},{},{},{}",
                 idx,
@@ -7059,13 +7150,13 @@ let mut bx = x;
             }
         }
         let line = format!(
-            "SETTINGS_WALLPAPER_PAGE preview={},{},{},{} root={}x{} space={} scope={} sel={} mode={} live={} dirty={} set_xy={},{} cancel_xy={},{} add_xy={},{} modes=[{}] ctrls=[{}] tiles=[{}]",
+            "SETTINGS_WALLPAPER_PAGE preview={},{},{},{} root={}x{} space={} scope={} sel={} mode={} live={} dirty={} set_xy={},{} cancel_xy={},{} add_xy={},{} modes=[{}] ctrls=[{}] tiles=[{}] sections=[{}]",
             preview_rect.0, preview_rect.1, preview_rect.2, preview_rect.3,
             rw, rh, self.wp_space,
             if self.wp_scope_all { "all" } else { "this" },
             resolved.key(), sel.mode.as_str(), live.key(), dirty,
             set_xy.0, set_xy.1, cancel_xy.0, cancel_xy.1, add_xy.0, add_xy.1,
-            mode_xy.join(";"), ctrl_xy.join(";"), tile_xy.join(";")
+            mode_xy.join(";"), ctrl_xy.join(";"), tile_xy.join(";"), tile_sections.join(";")
         );
         if line != self.wp_log {
             self.wp_log = line.clone();
@@ -7628,9 +7719,66 @@ let mut bx = x;
                 };
                 self.button(ctx, x, 432 + pos_extra + hot_extra + shift, 200, &format!("Top-left: {}", corner_label("top_left")), false, "modal:corner:tl", m, t);
                 self.button(ctx, x + 212, 432 + pos_extra + hot_extra + shift, 200, &format!("Top-right: {}", corner_label("top_right")), false, "modal:corner:tr", m, t);
-                self.button(ctx, x, 470 + pos_extra + hot_extra + shift, 200, &format!("Bottom-left: {}", corner_label("bottom_left")), false, "modal:corner:bl", m, t);
-                self.button(ctx, x + 212, 470 + pos_extra + hot_extra + shift, 200, &format!("Bottom-right: {}", corner_label("bottom_right")), false, "modal:corner:br", m, t);
-                self.log_fixed_switch(ctx, "desktop-dock", pitch, extra, m);
+                let hot_y = 470 + pos_extra + hot_extra + shift;
+                self.button(ctx, x, hot_y, 200, &format!("Bottom-left: {}", corner_label("bottom_left")), false, "modal:corner:bl", m, t);
+                self.button(ctx, x + 212, hot_y, 200, &format!("Bottom-right: {}", corner_label("bottom_right")), false, "modal:corner:br", m, t);
+                // Desktop Widgets (owner order 2026-12-17:
+                // "add options in settings to disable /
+                // enable desktop widgets"), where macOS puts
+                // them. One master switch plus one switch per
+                // card, all writing widgets.toml through the
+                // shared model markhor-widgets polls live —
+                // cards appear or disappear on the click, and
+                // the selection survives the master switch
+                // and the next login. Appended below Hot
+                // Edges so every existing row keeps its y;
+                // the page scrolls to it (content_bottom /
+                // hits grow with the rows). Same switch_row
+                // and token pitch as the Dock switches above:
+                // labels wrap and rows below shift by the
+                // wrap extra at large text / narrow widths,
+                // the switch column never leaves the card.
+                // Choices stay editable while the master is
+                // off (the status line says why no card
+                // appeared) rather than painting dead rows.
+                let wcfg = markhor_core::widgets::WidgetsConfig::load();
+                let mut wy = hot_y + m.settings_control_height + m.section_gap;
+                let heading_y = wy;
+                let mut wextra = self.standalone_row(ctx, x, wy, cw, m, t, "Desktop Widgets");
+                wy += m.sidebar_row_height + wextra;
+                let master_y = wy;
+                let e = self.switch_row(ctx, x, wy, "Show desktop widgets", wcfg.enabled, "widgets:enabled", m, t);
+                wextra += e;
+                wy += pitch + e;
+                let first_y = wy;
+                let mut last_y = wy;
+                for (kind, label) in markhor_core::widgets::KINDS {
+                    last_y = wy;
+                    let e = self.switch_row(ctx, x, wy, label, wcfg.is_selected(kind), &format!("widgets:kind:{}", kind), m, t);
+                    wextra += e;
+                    wy += pitch + e;
+                }
+                // Note one spacing_md under the last control,
+                // not a whole empty form row below it.
+                let note_y = wy - (pitch - m.settings_control_height).max(0) + m.spacing_md;
+                self.note_line(ctx, x, note_y as f64, cw, m.small_font_size,
+                    t.colors.c(&t.colors.text_secondary), m,
+                    "Changes apply immediately and are kept for your next login. Turning desktop widgets off keeps these choices.");
+                {
+                    let lines = self.lines_geometry(ctx, m);
+                    let log = format!(
+                        "SETTINGS_WIDGETS_GEOM w={} cw={} pitch={} heading_y={} master_y={} first_y={} last_y={} note_y={} extra={} switch_off={} switch_end={} label_max={} enabled={} selected={}",
+                        self.w, cw, pitch, heading_y, master_y, first_y,
+                        last_y, note_y, wextra, lines.switch_off,
+                        lines.switch_off + 44,
+                        lines.switch_label_max.round() as i32,
+                        wcfg.enabled, wcfg.selected.join(","));
+                    if !self.lines_log.contains(&log) {
+                        println!("{}", log);
+                        self.lines_log.push(log);
+                    }
+                }
+                self.log_fixed_switch(ctx, "desktop-dock", pitch, extra + wextra, m);
             }
             "notifications" => {
                 // Per-app notification switches (v0.0.9): DND plus
@@ -14862,6 +15010,13 @@ let mut bx = x;
             let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "reload-wallpaper"}));
             self.status = format!("Wallpaper {}",
                 markhor_core::names::wallpaper_friendly(next));
+        } else if action == "widgets:enabled" {
+            // Desktop widgets master switch (widgets.toml
+            // `enabled`; markhor-widgets rebuilds live).
+            self.widgets_toggle_enabled();
+        } else if let Some(kind) = action.strip_prefix("widgets:kind:") {
+            // One card in the widgets.toml selection.
+            let _ = self.widgets_toggle_kind(kind);
         } else if let Some(key) = action.strip_prefix("dock:") {
             let path = markhor_core::config_file("dock.toml");
             let mut dv = markhor_core::read_toml_json(&path);
@@ -15342,7 +15497,7 @@ fn parse_edid_name(edid: &[u8]) -> Option<String> {
                 .map(|b| *b as char)
                 .collect();
             let name = name.trim().to_string();
-            // v0.0.249 (server VM): unknown PCI ids parse to
+            // v0.0.249 (.67 VM): unknown PCI ids parse to
             // a bare "Device" - omit the row, never show it.
             if !name.is_empty() && name != "Device"
                 && !name.starts_with("Device ") {
@@ -17104,7 +17259,7 @@ mod tests {
         // +150 — all unchanged. Only the shortcut rows
         // go single-column: 159 + 12 + 128 > 256, the
         // label already painted under its button.
-        let g = settings_lines_geometry(800, 232, 8, 16, 24, 12,
+        let g = settings_lines_geometry(520, 232, 8, 16, 24, 12,
             209, 165, 159, 96, 109, 285, 11.0, 1.35);
         assert_eq!(g.sidebar_max, 200.0);
         assert_eq!(g.content_max, 520.0);
@@ -17121,7 +17276,7 @@ mod tests {
         // slider 255, shortcut 250 + button need 156,
         // duration 168): neighbours yield, labels fit
         // whole, everything inside cw=520.
-        let g = settings_lines_geometry(800, 232, 8, 16, 24, 12,
+        let g = settings_lines_geometry(520, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!((g.switch_off, g.switch_label_max), (335, 323.0));
         assert!(g.switch_off + 44 <= 520);
@@ -17134,22 +17289,29 @@ mod tests {
                    (180, 168.0, 80.0));
         // Wide window: two shortcut columns return
         // when label + gap + button fit the cell.
-        let g = settings_lines_geometry(1400, 232, 8, 16, 24, 12,
+        let g = settings_lines_geometry(1120, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.shortcut_cols, 2);
         assert!(250.0 <= g.shortcut_label_max);
         // Narrow 640 at font_size 17: cw=360, bounds
         // cap inside, switch/slider yield as far as
         // the window allows then ellipsise.
-        let g = settings_lines_geometry(640, 232, 8, 16, 24, 12,
+        let g = settings_lines_geometry(360, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.content_max, 360.0);
         assert_eq!(g.switch_off, 316);
         assert_eq!(g.slider_track_off, 230);
         assert_eq!(g.shortcut_btn_off, 204);
         assert!(g.shortcut_label_max < 250.0);
+        // font20 / 640 real paint column (352, not the
+        // 362 the stale derivation claimed): the switch
+        // ends exactly at the column edge, never past it.
+        let g = settings_lines_geometry(352, 240, 8, 16, 24, 12,
+            380, 300, 300, 180, 200, 520, 20.0, 1.35);
+        assert_eq!(g.content_max, 352.0);
+        assert!(g.switch_off + 44 <= 352, "switch_off={}", g.switch_off);
         // Degenerate 320 wide: no negative bounds.
-        let g = settings_lines_geometry(320, 232, 8, 16, 24, 12,
+        let g = settings_lines_geometry(40, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.content_max, 40.0);
         assert!(g.sidebar_max >= 0.0 && g.switch_label_max >= 0.0
@@ -17764,6 +17926,12 @@ mod tests {
         assert!(page_matches("keyboard", "Keyboard", "layout"));
         assert!(page_matches("users", "Users", "password"));
         assert!(!page_matches("sound", "Sound", "wifi"));
+        // Desktop widgets live on Desktop & Dock; searching
+        // the feature or any card name must find that page.
+        for q in ["widgets", "widget", "clock", "calendar",
+                  "weather", "reminders", "up next", "disable"] {
+            assert!(page_matches("desktop-dock", "Desktop & Dock", q), "{q}");
+        }
     }
 
     #[test]

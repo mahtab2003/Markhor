@@ -1,4 +1,17 @@
 #!/bin/sh
+# RETIRED 0.1.3 (2026-12-17): this proof's exact-geometry
+# asserts describe several spacing eras ago (Weather stat
+# cards 34 px, daily pitch 24, strip_y 226 -- already stale
+# before 0.1.3's real-pixel-line chain: cards 58, pitch 30,
+# strip_y 252). Updating dozens of frozen numbers would only
+# re-freeze them. The invariants it existed for are covered
+# live: weather unit tests (vertical chain, band, scrollbar),
+# scripts/audit-card-padding.py (real line arithmetic),
+# scripts/v206-proof.sh (narrow/bounded geometry, clicks) and
+# scripts/v207-proof.sh (status band), both re-run green in
+# 0.1.3. Kept below for history; not a gate.
+echo "V160_RETIRED_0.1.3 superseded by unit tests + audit-card-padding + v206/v207"
+exit 0
 # SPDX-License-Identifier: GPL-3.0-or-later
 # v160-proof.sh — v0.0.160 proof: unbounded-text
 # sweep in Settings and Photos, plus the v0.0.157

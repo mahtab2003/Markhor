@@ -629,11 +629,61 @@ pub fn is_image_name(name: &str) -> bool {
 /// dir first, then the shipped dir, then repo assets
 /// (development), de-duplicated by name, sorted.
 pub fn wallpaper_files() -> Vec<String> {
-    let mut files: Vec<String> = Vec::new();
-    let mut dirs = vec![
-        markhor_core::config_dir().join("wallpapers"),
-        PathBuf::from("/usr/share/markhor/wallpapers"),
-    ];
+    let (user, builtin) = wallpaper_files_by_provenance();
+    let mut files: Vec<String> = user.into_iter().chain(builtin).collect();
+    files.sort();
+    files
+}
+
+/// 0.1.3: classify wallpaper names by provenance (pure).
+/// `user` = files in config_dir/wallpapers, `system` =
+/// shipped /usr/share/markhor/wallpapers plus repo assets
+/// in development. A user file shadows a same-named
+/// built-in exactly once (wallpaper_path resolves
+/// user-first, so listing it as Built-in would lie, and
+/// listing it twice would duplicate the tile); the user
+/// file itself is never touched. Only names actually
+/// present are returned, so there are no ghost tiles for
+/// a missing Aurora. The Aurora pair leads Built-in when
+/// present; the rest sort by name.
+pub fn classify_wallpaper_names(
+    user: Vec<String>,
+    system: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut user: Vec<String> = user.into_iter().filter(|n| is_image_name(n)).collect();
+    user.sort();
+    user.dedup();
+    let mut builtin: Vec<String> = system
+        .into_iter()
+        .filter(|n| is_image_name(n) && !user.contains(n))
+        .collect();
+    builtin.sort();
+    builtin.dedup();
+    let mut ordered: Vec<String> = Vec::new();
+    for aurora in ["aurora-light.png", "aurora-dark.png"] {
+        if let Some(i) = builtin.iter().position(|n| n == aurora) {
+            ordered.push(builtin.remove(i));
+        }
+    }
+    ordered.extend(builtin);
+    (user, ordered)
+}
+
+/// (Your Pictures, Built-in) wallpaper file names, by
+/// where each file actually lives. See
+/// [`classify_wallpaper_names`].
+pub fn wallpaper_files_by_provenance() -> (Vec<String>, Vec<String>) {
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let user = names_in(&markhor_core::config_dir().join("wallpapers"));
+    let mut dirs = vec![PathBuf::from("/usr/share/markhor/wallpapers")];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             dirs.push(d.join("assets/wallpapers"));
@@ -642,18 +692,8 @@ pub fn wallpaper_files() -> Vec<String> {
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd.join("assets/wallpapers"));
     }
-    for d in &dirs {
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                if is_image_name(&n) && !files.contains(&n) {
-                    files.push(n);
-                }
-            }
-        }
-    }
-    files.sort();
-    files
+    let system: Vec<String> = dirs.iter().flat_map(|d| names_in(d)).collect();
+    classify_wallpaper_names(user, system)
 }
 
 fn magic_ok(ext: &str, bytes: &[u8]) -> bool {
@@ -850,5 +890,32 @@ mod tests {
         paired.change_with_appearance = true;
         assert_eq!(paired.resolved_for_mode("dark").image_file(), Some("night.jpg"));
         assert_eq!(paired.resolved_for_mode("light").image_file(), Some("day.jpg"));
+    }
+    #[test]
+    fn wallpaper_provenance_no_ghosts_user_shadows_once() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Shipped set is Built-in (Aurora pair first, then
+        // sorted logo wallpapers); nothing leaks into Your
+        // Pictures, non-images dropped, duplicates gone.
+        let (user, builtin) = classify_wallpaper_names(
+            vec![],
+            v(&["markhor-onyx.png", "aurora-dark.png", "notes.txt",
+                "aurora-light.png", "markhor-onyx.png", "markhor-crimson.png"]),
+        );
+        assert!(user.is_empty());
+        assert_eq!(builtin, v(&["aurora-light.png", "aurora-dark.png",
+            "markhor-crimson.png", "markhor-onyx.png"]));
+        // No ghost tiles when Aurora is absent.
+        let (_, builtin) = classify_wallpaper_names(vec![], v(&["markhor-onyx.png"]));
+        assert_eq!(builtin, v(&["markhor-onyx.png"]));
+        // A user file with a built-in name shadows it
+        // exactly once, under Your Pictures (wallpaper_path
+        // resolves user-first); own pictures stay theirs.
+        let (user, builtin) = classify_wallpaper_names(
+            v(&["markhor-onyx.png", "holiday.jpg"]),
+            v(&["aurora-light.png", "markhor-onyx.png"]),
+        );
+        assert_eq!(user, v(&["holiday.jpg", "markhor-onyx.png"]));
+        assert_eq!(builtin, v(&["aurora-light.png"]));
     }
 }

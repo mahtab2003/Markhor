@@ -234,7 +234,14 @@ fn save_surface(surf: &cairo::ImageSurface, cfg: &ShotCfg) -> Option<PathBuf> {
 fn show_thumbnail(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, img: cairo::ImageSurface, path: &PathBuf) {
     let (sw, sh) = markhor_x11::screen_size(conn, screen);
     let tw = 220;
-    let th = 112 + 2 * theme.metrics.small_font_size.ceil() as i32 + theme.metrics.spacing_xs + 2 * theme.metrics.spacing_sm;
+    // 2026-12-17 (Weather spacing sweep, same defect):
+    // the two caption lines were sized points-as-pixels
+    // (10+10, 14 px advance, ~5 px under the last ink).
+    // Real pixel lines under the 8+96 image, spacing_sm
+    // above and below: 152 -> 160 at default.
+    let cap_line = markhor_appkit::text_line_px(theme.metrics.small_font_size, theme.metrics.line_height_factor);
+    let cap_h = theme.metrics.spacing_sm + cap_line + theme.metrics.spacing_xs + cap_line + theme.metrics.spacing_sm;
+    let th = 104 + cap_h;
     let x = sw as i32 - tw - 18;
     let y = sh as i32 - th - 60;
     let root = markhor_x11::root(conn, screen);
@@ -256,7 +263,7 @@ fn show_thumbnail(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, im
         let specs = vec![
             node_spec(theme.generation, &t.mode, 1, Bounds::new(0, 0, tw, th), &|v| { v.str(&path_s); }),
             node_spec(theme.generation, &t.mode, 2, Bounds::new(8, 8, tw - 16, 104), &|v| { v.str(&path_s); }),
-            node_spec(theme.generation, &t.mode, 3, Bounds::new(0, th - 40, tw, 40), &|v| { v.str(&path_s); }),
+            node_spec(theme.generation, &t.mode, 3, Bounds::new(0, th - cap_h, tw, cap_h), &|v| { v.str(&path_s); }),
         ];
         scene_frame(scene, conn, win, tw, th, &specs, &m, None,
             &mut Hits::default(), hits_painted, &mut |id, ctx, _hits| {
@@ -277,8 +284,8 @@ fn show_thumbnail(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, im
         let _ = ctx.set_source_surface(&img, 0.0, 0.0);
         let _ = ctx.paint();
         ctx.restore().unwrap();
-        markhor_render::draw_text(ctx, 10.0, (th - m.spacing_sm - 2 * m.small_font_size.ceil() as i32 - m.spacing_xs) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Screenshot saved");
-        markhor_render::draw_text(ctx, 10.0, (th - m.spacing_sm - m.small_font_size.ceil() as i32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Click to annotate");
+        markhor_render::draw_text(ctx, 10.0, (th - m.spacing_sm - 2 * cap_line - m.spacing_xs) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Screenshot saved");
+        markhor_render::draw_text(ctx, 10.0, (th - m.spacing_sm - cap_line) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Click to annotate");
         });
     };
     render(&mut scene, &mut hits_painted);

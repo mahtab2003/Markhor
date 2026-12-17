@@ -108,8 +108,11 @@ install -m 0644 packaging/markhor-portals.conf \
     "$STAGE/usr/share/xdg-desktop-portal/markhor-portals.conf"
 install -m 0644 packaging/org.freedesktop.impl.portal.desktop.markhor.service \
     "$STAGE/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.markhor.service"
-install -m 0644 assets/wallpapers/aurora-light.png "$STAGE/usr/share/markhor/wallpapers/"
-install -m 0644 assets/wallpapers/aurora-dark.png "$STAGE/usr/share/markhor/wallpapers/"
+# All bundled wallpapers (Aurora pair + the 0.1.3 logo set from
+# tools/make_logo_wallpapers.py).  The gallery auto-discovers this
+# directory (markhor_theme::wallpaper::wallpaper_files), so a glob
+# keeps packaging and the gallery from ever drifting apart.
+install -m 0644 assets/wallpapers/*.png "$STAGE/usr/share/markhor/wallpapers/"
 mkdir -p "$STAGE/usr/share/markhor/logo"
 cp assets/logo/*.svg assets/logo/*.png "$STAGE/usr/share/markhor/logo/"
 # v0.0.249 opt-in LightDM/xrdp login styling (never auto-applied).

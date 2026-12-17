@@ -4,10 +4,18 @@
 //! windows. Toggle via IPC ("widgets" socket: show / hide / toggle)
 //! or the panel clock menu.
 //!
-//! The widget SET is configurable in ~/.config/markhor/widgets.toml
-//! (`widgets = ["clock", "calendar", "weather", "reminders",
-//! "upnext"]`); the file is watched and the stack rebuilds live
-//! when it changes. Ecosystem widgets read the SAME stores as their
+//! Desktop widgets are configurable in
+//! ~/.config/markhor/widgets.toml — Settings -> Desktop & Dock
+//! writes it, hand-editing works too: `enabled` (default true)
+//! is the master switch and `widgets = ["clock", "calendar",
+//! "weather", "reminders", "upnext"]` is the selection in stack
+//! order (missing = Clock + Calendar, `[]` = none). The model
+//! is markhor_core::widgets, shared with Settings; the file is
+//! watched and the stack rebuilds live when it changes, so a
+//! switch flip shows or hides cards without a relogin. Master
+//! off means no card windows at all, and a config change clears
+//! any transient IPC hide so the Settings choice is what the
+//! user sees. Ecosystem widgets read the SAME stores as their
 //! apps: weather reads markhor-weather's last-good cache, reminders
 //! reads reminders.json (due today), upnext reads calendar.json
 //! (the next event). Dates use a civil-date algorithm (no date
@@ -134,15 +142,16 @@ impl Kind {
     }
 }
 
-fn load_kinds() -> Vec<Kind> {
-    let v = markhor_core::read_toml_json(&markhor_core::config_file("widgets.toml"));
-    if let Some(arr) = v.get("widgets").and_then(|w| w.as_array()) {
-        let kinds: Vec<Kind> = arr.iter().filter_map(|k| k.as_str().and_then(Kind::from_name)).collect();
-        if !kinds.is_empty() {
-            return kinds;
-        }
-    }
-    vec![Kind::Clock, Kind::Calendar]
+/// Cards the config puts on the desktop: the shared model's
+/// effective selection (empty while the master switch is off,
+/// empty for an explicit `widgets = []` — the old loader here
+/// fell back to Clock + Calendar for `[]`, so the widgets
+/// could not be turned off at all).
+fn effective_kinds(cfg: &markhor_core::widgets::WidgetsConfig) -> Vec<Kind> {
+    cfg.effective()
+        .iter()
+        .filter_map(|name| Kind::from_name(name))
+        .collect()
 }
 
 fn cfg_mtime() -> Option<std::time::SystemTime> {
@@ -1243,6 +1252,9 @@ struct Widgets {
     icons: markhor_render::IconCache,
     visible: bool,
     last_minute: i64,
+    /// Last widgets.toml model applied (master switch +
+    /// selection); `kinds` is its effective card list.
+    cfg: markhor_core::widgets::WidgetsConfig,
     kinds: Vec<Kind>,
     wins: Vec<(Kind, Window, u16)>,
     cfg_stamp: Option<std::time::SystemTime>,
@@ -1346,8 +1358,11 @@ impl Widgets {
         let _ = self.conn.flush();
         self.draw_all();
         println!(
-            "WIDGETS_SET widgets={}",
-            self.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(",")
+            "WIDGETS_SET widgets={} enabled={} selected={} windows={}",
+            self.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(","),
+            self.cfg.enabled,
+            self.cfg.selected.join(","),
+            self.wins.len()
         );
         markhor_core::log("markhor-widgets", "WIDGETS_SET");
     }
@@ -1868,7 +1883,8 @@ fn main() {
     }
 
     let theme = LiveTheme::new();
-    let kinds = load_kinds();
+    let cfg = markhor_core::widgets::WidgetsConfig::load();
+    let kinds = effective_kinds(&cfg);
     let mut widgets = Widgets {
         conn,
         screen,
@@ -1877,6 +1893,7 @@ fn main() {
         theme,
         visible: true,
         last_minute: -1,
+        cfg,
         kinds,
         wins: Vec::new(),
         cfg_stamp: cfg_mtime(),
@@ -1927,13 +1944,22 @@ fn main() {
                 _ => {}
             }
         }
-        // Live-reload the widget set when widgets.toml changes.
+        // Live-reload when widgets.toml changes (Settings
+        // switches, Theme Editor chips, a hand edit): checked
+        // every loop pass, so cards appear or disappear within
+        // a poll interval, no relogin. The whole model is
+        // compared, not just the card list, and a real change
+        // clears any transient IPC hide — the persistent
+        // Settings choice wins, or switching widgets back on
+        // after an IPC hide would appear to do nothing.
         let stamp = cfg_mtime();
         if stamp != widgets.cfg_stamp {
             widgets.cfg_stamp = stamp;
-            let new_kinds = load_kinds();
-            if new_kinds != widgets.kinds {
-                widgets.kinds = new_kinds;
+            let new_cfg = markhor_core::widgets::WidgetsConfig::load();
+            if new_cfg != widgets.cfg {
+                widgets.cfg = new_cfg;
+                widgets.kinds = effective_kinds(&widgets.cfg);
+                widgets.visible = true;
                 widgets.rebuild();
             }
         }
@@ -2399,9 +2425,38 @@ mod tests {
 
     #[test]
     fn kind_names_roundtrip() {
-        for name in ["clock", "calendar", "weather", "reminders", "upnext"] {
+        // Every name the shared config model can select maps
+        // to a card here (a widget added to one side only
+        // fails this, not the user's desktop).
+        for (name, _) in markhor_core::widgets::KINDS {
             assert_eq!(Kind::from_name(name).map(|k| k.name()), Some(name));
         }
         assert_eq!(Kind::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn master_off_and_empty_selection_make_no_cards() {
+        use markhor_core::widgets::WidgetsConfig;
+        let on = WidgetsConfig::from_value(&serde_json::json!({
+            "enabled": true, "widgets": ["clock", "weather"]
+        }));
+        assert_eq!(effective_kinds(&on), [Kind::Clock, Kind::Weather]);
+        // Master off: no windows, selection kept for the
+        // switch back on.
+        let off = WidgetsConfig::from_value(&serde_json::json!({
+            "enabled": false, "widgets": ["clock", "weather"]
+        }));
+        assert!(effective_kinds(&off).is_empty());
+        assert_eq!(off.selected, ["clock", "weather"]);
+        // Explicit empty selection stays empty (was Clock +
+        // Calendar before the Settings switches).
+        let none = WidgetsConfig::from_value(&serde_json::json!({"widgets": []}));
+        assert!(effective_kinds(&none).is_empty());
+        // Missing file keeps the historical default stack.
+        let fresh = WidgetsConfig::from_value(&serde_json::json!({}));
+        assert_eq!(effective_kinds(&fresh), [Kind::Clock, Kind::Calendar]);
+        // The empty stack lays out without panicking.
+        assert!(stack_shown(&[], &[], 36, 1000).is_empty());
+        assert!(widget_stack_ys(&[], 36, 1000).is_empty());
     }
 }

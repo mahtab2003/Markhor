@@ -97,6 +97,192 @@ struct Notif {
     time: String,
 }
 
+/// Notice Center geometry (owner screenshot, 2026-12-17).
+/// Cards used to be one fixed 76 px box on an 84 px pitch with
+/// the app/time line pinned at y+54 whatever the body did, so
+/// a one-line body left a measured 16.5 px ink gap above the
+/// meta line (a blank line) while a two-line body's ink
+/// actually overlapped the meta ink by 0.5 px — and at large
+/// text the card (88 px) was taller than its pitch (84 px).
+/// A card is now sized from its own wrapped body: line boxes
+/// measured from the real font (Pango layout height, so the
+/// leading is inside the box and heights depend only on the
+/// line count, never on which letters have descenders),
+/// row_padding_y above/below, and one spacing_xs of extra
+/// separation before the meta line. At the defaults (small
+/// 10, line box 17) that is a 65 px one-line card with an
+/// 8 px body-ink-to-meta-ink gap, 82 px for two lines and
+/// 48 px with no body; cards keep spacing_sm between them.
+const CENTER_W: i32 = 380;
+const CENTER_TOP: i32 = 74;
+const CENTER_ICON: f64 = 32.0;
+
+#[derive(Clone, Copy, Debug)]
+struct CenterCard {
+    /// Card height in px (the pitch adds spacing_sm).
+    h: i32,
+    card_x: f64,
+    card_w: f64,
+    icon_x: f64,
+    /// Icon top, card-local: the icon is centred on the card
+    /// whatever its height (it was pinned at y+22, the centre
+    /// of the old fixed card only).
+    icon_y: f64,
+    text_x: f64,
+    text_w: f64,
+    /// One measured line box at small_font_size.
+    line_h: f64,
+    title_y: f64,
+    /// Body layout origin, card-local; None when the body is
+    /// empty, so no blank line is reserved for it.
+    body_y: Option<f64>,
+    meta_y: f64,
+}
+
+fn center_card_layout(ctx: &cairo::Context, m: &markhor_theme::Metrics, body: &str) -> CenterCard {
+    // Horizontal: spacing_md card inset from the panel, the
+    // same spacing_md inside the card before the icon and
+    // after the text, spacing_sm between icon and text.
+    // Defaults: card 12..368, icon 24, text 64..356 (the old
+    // text left edge, with the right inset now equal to the
+    // left instead of 8 against 10).
+    let inset = m.spacing_md.max(0) as f64;
+    let card_x = inset;
+    let card_w = (CENTER_W as f64 - 2.0 * inset).max(0.0);
+    let icon_x = card_x + inset;
+    let text_x = icon_x + CENTER_ICON + m.spacing_sm.max(0) as f64;
+    let text_w = (card_x + card_w - inset - text_x).max(40.0);
+    let line_h = markhor_render::text_size(
+        ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, "Ag").1.max(1.0);
+    let pad = m.row_padding_y.max(0) as f64;
+    let title_y = pad;
+    // Title and body boxes touch: each box already carries
+    // the font's leading, which is the ~5 px ink gap the old
+    // card had there. The meta line gets spacing_xs more so
+    // it reads as its own line without floating away.
+    let (body_y, after_body) = if body.trim().is_empty() {
+        (None, title_y + line_h)
+    } else {
+        let (body_h, _, _) = markhor_render::wrapped_text_height(
+            ctx, text_w, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Normal, body, 2);
+        let y = title_y + line_h;
+        (Some(y), y + body_h.max(line_h))
+    };
+    let meta_y = after_body + m.spacing_xs.max(0) as f64;
+    let h = (meta_y + line_h + pad).ceil() as i32;
+    CenterCard {
+        h,
+        card_x,
+        card_w,
+        icon_x,
+        icon_y: (h as f64 - CENTER_ICON) / 2.0,
+        text_x,
+        text_w,
+        line_h,
+        title_y,
+        body_y,
+        meta_y,
+    }
+}
+
+/// Rows the scrollbar should treat as one screen, from the
+/// real card heights (newest first): the largest scroll
+/// offset is the first one whose remaining cards fit the
+/// viewport, and `total - that offset` is what the shared
+/// row-unit scrollbar math needs for its thumb and its max
+/// to both be right. Pure.
+fn center_visible_rows(heights: &[i32], viewport_h: i32, gap: i32) -> usize {
+    let total = heights.len();
+    if total == 0 {
+        return 1;
+    }
+    let mut remaining: i32 = heights.iter().sum::<i32>() + gap * (total as i32 - 1).max(0);
+    let mut max_off = total - 1;
+    for (off, h) in heights.iter().enumerate() {
+        if remaining <= viewport_h {
+            max_off = off;
+            break;
+        }
+        remaining -= h + gap;
+    }
+    (total - max_off).max(1)
+}
+
+/// Card tops for the rows that fit from `off`, panel-local.
+/// A row is shown whole or not at all (as before), except
+/// the first, so a very short screen still shows one card.
+/// Pure.
+fn center_row_tops(heights: &[i32], off: usize, panel_h: i32, gap: i32) -> Vec<(usize, i32)> {
+    let bottom = panel_h - gap;
+    let mut tops = Vec::new();
+    let mut y = CENTER_TOP;
+    for (i, h) in heights.iter().enumerate().skip(off) {
+        if !tops.is_empty() && y + h > bottom {
+            break;
+        }
+        tops.push((i, y));
+        y += h + gap;
+    }
+    tops
+}
+
+/// Clear All rect, shared by painting and the press hit-test
+/// (they disagreed before: painted 27 px tall, hit 24, and
+/// neither grew with large text, so the label ellipsised at
+/// font 17). Width from the measured label plus the appkit
+/// button's row_padding_x insets — exactly the old 80 px at
+/// the defaults — height the button_height token, floored so
+/// the ink always keeps selection_padding_y above and below.
+fn clear_all_rect(ctx: &cairo::Context, m: &markhor_theme::Metrics) -> (i32, i32, i32, i32) {
+    let size = m.small_font_size + 1.0;
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, "Clear All");
+    let (_, _, _, ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, size, markhor_render::Weight::Normal, "Clear All");
+    let w = tw.ceil() as i32 + 2 * m.row_padding_x.max(0);
+    let h = m.button_height.max(ink_h.ceil() as i32 + 2 * m.selection_padding_y.max(0));
+    (CENTER_W - m.spacing_lg.max(0) - w, 12, w, h)
+}
+
+fn gray_aa(ctx: &cairo::Context) {
+    let mut fo = cairo::FontOptions::new().unwrap();
+    fo.set_antialias(cairo::Antialias::Gray);
+    ctx.set_font_options(&fo);
+}
+
+/// Notice Center header, panel-local. The Clear All label is
+/// ink-centred in its rect with the shared
+/// draw_text_box_vcenter — it used to be the one hand-rolled
+/// button in the shell that placed the Pango layout origin
+/// spacing_sm below the rect top, which put the ink 12 px
+/// from the top edge and 3 px from the bottom (owner: "text
+/// is too down"). The shared appkit button was never wrong;
+/// this call site bypassed it.
+fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, dnd_on: bool) {
+    gray_aa(ctx);
+    markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
+    let (bx, by, bw, bh) = clear_all_rect(ctx, m);
+    markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.8));
+    markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, bh as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Clear All", true);
+    if dnd_on {
+        markhor_render::draw_text(ctx, 18.0, 44.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.accent), "Do Not Disturb is on — banners are held");
+    }
+}
+
+/// One notification card, card-local (y = 0 is the card top),
+/// laid out by [`center_card_layout`].
+fn paint_center_card(ctx: &cairo::Context, icons: &mut markhor_render::IconCache, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, n: &Notif, c: &CenterCard) {
+    gray_aa(ctx);
+    markhor_render::fill_rounded(ctx, c.card_x, 0.0, c.card_w, c.h as f64, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.75));
+    icons.draw_icon_app(ctx, &n.icon, &n.app, "", c.icon_x, c.icon_y, CENTER_ICON);
+    markhor_render::draw_text_box_vcenter(ctx, c.text_x, c.title_y, c.text_w, c.line_h, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
+    if let Some(body_y) = c.body_y {
+        markhor_render::draw_text_multiline(ctx, c.text_x, body_y, c.text_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &n.body, 2, false);
+    }
+    // Boxed (ellipsised) so a long app name cannot run past
+    // the card's right inset.
+    markhor_render::draw_text_box_vcenter(ctx, c.text_x, c.meta_y, c.text_w, c.line_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} · {}", n.app, n.time), false);
+}
+
 enum Msg {
     New(Notif, i32), // notif, expire ms (-1 default)
     Close(u32),
@@ -574,6 +760,29 @@ impl Daemon {
         let _ = self.conn.flush();
     }
 
+    /// Every history card, newest first, with its measured
+    /// layout. History is capped at 50 and the measure is one
+    /// Pango wrap each, so painting, the scrollbar and its
+    /// hit-tests can all afford the real heights instead of
+    /// sharing a guessed pitch (the banner_height pattern).
+    fn center_cards(&self) -> Vec<(Notif, CenterCard)> {
+        let surf = markhor_render::new_surface(4, 4);
+        let ctx = cairo::Context::new(&surf).unwrap();
+        self.history
+            .iter()
+            .rev()
+            .map(|n| (n.clone(), center_card_layout(&ctx, &self.theme.metrics, &n.body)))
+            .collect()
+    }
+
+    /// Screenful of rows for a Center `h` px tall, from the
+    /// real card heights (see center_visible_rows).
+    fn center_visible(&self, h: i32) -> usize {
+        let gap = self.theme.metrics.spacing_sm.max(0);
+        let heights: Vec<i32> = self.center_cards().iter().map(|(_, c)| c.h).collect();
+        center_visible_rows(&heights, h - CENTER_TOP - gap, gap)
+    }
+
     /// v0.0.67 Center scrollbar press: a press on the thumb
     /// starts a drag (grab offset preserved, no jump); a
     /// press on the track pages/jumps per the scrollbar_click
@@ -587,7 +796,7 @@ impl Daemon {
         let m = self.theme.metrics.clone();
         let h = sh as i32 - m.panel_height;
         let total = self.history.len();
-        let visible_rows = (((h as f64 - 74.0) / 84.0).floor() as usize).max(1);
+        let visible_rows = self.center_visible(h);
         let shown = match m.scrollbar_visibility.as_str() {
             "when-scrolling" => self.center_last_scroll.elapsed().as_millis() < 1200,
             _ => true,
@@ -598,7 +807,7 @@ impl Daemon {
         let Some(sb) = center_scrollbar(h, total, visible_rows, self.center_scroll) else {
             return false;
         };
-        if x < sb.track_x - m.spacing_xs || x >= 380
+        if x < sb.track_x - m.spacing_xs || x >= CENTER_W
             || y < sb.track_y || y >= sb.track_y + sb.track_h {
             return false;
         }
@@ -632,25 +841,26 @@ impl Daemon {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let w = 380;
+        let w = CENTER_W;
         let h = sh as i32 - m.panel_height;
         let total = self.history.len();
-        let visible_rows = (((h as f64 - 74.0) / 84.0).floor() as usize).max(1);
+        // Real measured cards (owner screenshot round): the
+        // scroll range, the rows on screen and each node
+        // height all come from these, never a fixed pitch.
+        let gap = m.spacing_sm.max(0);
+        let cards = self.center_cards();
+        let heights: Vec<i32> = cards.iter().map(|(_, c)| c.h).collect();
+        let visible_rows = center_visible_rows(&heights, h - CENTER_TOP - gap, gap);
         let max_off = total.saturating_sub(visible_rows);
         if self.center_scroll > max_off {
             self.center_scroll = max_off;
         }
         let off = self.center_scroll;
         let dnd_on = dnd();
-        // Rows actually on screen (same cut as the old draw).
-        let rows: Vec<(usize, Notif)> = self
-            .history
-            .iter()
-            .rev()
-            .skip(off)
-            .enumerate()
-            .take_while(|(slot, _)| 74.0 + *slot as f64 * 84.0 <= h as f64 - 82.0)
-            .map(|(slot, n)| (slot, n.clone()))
+        // Rows actually on screen, whole cards only.
+        let rows: Vec<(i32, Notif, CenterCard)> = center_row_tops(&heights, off, h, gap)
+            .into_iter()
+            .map(|(i, y)| (y, cards[i].0.clone(), cards[i].1))
             .collect();
         let show_scrollbar = max_off > 0
             && match m.scrollbar_visibility.as_str() {
@@ -675,7 +885,7 @@ impl Daemon {
         };
         let mut specs: Vec<NodeSpec> = vec![
             NodeSpec::new(1, Bounds::new(0, 0, w, h), bg_version),
-            NodeSpec::new(2, Bounds::new(0, 0, w, 74), header_version),
+            NodeSpec::new(2, Bounds::new(0, 0, w, CENTER_TOP), header_version),
         ];
         if total == 0 {
             let version = {
@@ -683,10 +893,10 @@ impl Daemon {
                 v.u64(self.theme.generation).str(&t.icon_theme).bool(m.mac_style_icons);
                 v.finish()
             };
-            specs.push(NodeSpec::new(3, Bounds::new(0, 74, w, (h - 74).max(0)), version));
+            specs.push(NodeSpec::new(3, Bounds::new(0, CENTER_TOP, w, (h - CENTER_TOP).max(0)), version));
         }
-        for (slot, n) in &rows {
-            let y = 74 + *slot as i32 * 84;
+        for (y, n, card) in &rows {
+            let y = *y;
             let id = VersionBuilder::new().str("center-row").u64(n.id as u64).finish();
             let version = {
                 let mut v = VersionBuilder::new();
@@ -697,10 +907,11 @@ impl Daemon {
                     .str(&n.summary)
                     .str(&n.body)
                     .str(&n.icon)
-                    .str(&n.time);
+                    .str(&n.time)
+                    .i32(card.h);
                 v.finish()
             };
-            specs.push(NodeSpec::new(id, Bounds::new(0, y, w, 84), version));
+            specs.push(NodeSpec::new(id, Bounds::new(0, y, w, card.h), version));
         }
         // v0.0.67: one geometry helper for the painted thumb
         // and the press hit-test.
@@ -744,22 +955,11 @@ impl Daemon {
                     ctx.rectangle(0.0, 0.0, 1.0, h as f64);
                     let _ = ctx.fill();
                 }
-                2 => {
-                    let mut fo = cairo::FontOptions::new().unwrap();
-                    fo.set_antialias(cairo::Antialias::Gray);
-                    ctx.set_font_options(&fo);
-                    markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
-                    // Clear All button (top right).
-                    markhor_render::fill_rounded(ctx, (w - 96) as f64, 12.0, 80.0, (m.small_font_size.ceil() as i32 + 1 + 2 * m.spacing_sm) as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.8));
-                    markhor_render::draw_text_box(ctx, (w - 96) as f64, (12 + m.spacing_sm) as f64, 80.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Clear All", true);
-                    if dnd_on {
-                        markhor_render::draw_text(ctx, 18.0, 44.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.accent), "Do Not Disturb is on — banners are held");
-                    }
-                }
+                2 => paint_center_header(ctx, &m, &t, dnd_on),
                 3 => {
                     // Designed empty state, node-local (origin
                     // y=74): centred glyph + caption.
-                    let ccy = (h as f64) / 2.0 - 60.0 - 74.0;
+                    let ccy = (h as f64) / 2.0 - 60.0 - CENTER_TOP as f64;
                     icons.draw_icon(ctx, "notification-empty", "", (w as f64 - 56.0) / 2.0, ccy, 56.0);
                     let mut fo = cairo::FontOptions::new().unwrap();
                     fo.set_antialias(cairo::Antialias::Gray);
@@ -775,21 +975,13 @@ impl Daemon {
                     }
                 }
                 _ => {
-                    let Some((slot, n)) = rows.iter().find(|(_, n)| {
+                    let Some((_, n, card)) = rows.iter().find(|(_, n, _)| {
                         VersionBuilder::new().str("center-row").u64(n.id as u64).finish() == id
                     }) else {
                         return;
                     };
-                    let y = 74.0 + *slot as f64 * 84.0;
-                    ctx.translate(0.0, -y);
-                    let mut fo = cairo::FontOptions::new().unwrap();
-                    fo.set_antialias(cairo::Antialias::Gray);
-                    ctx.set_font_options(&fo);
-                    markhor_render::fill_rounded(ctx, 12.0, y, (w - 24) as f64, (m.card_row_height + 12) as f64, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.75));
-                    icons.draw_icon_app(ctx, &n.icon, &n.app, "", 22.0, y + 22.0, 32.0);
-                    markhor_render::draw_text_box_vcenter(ctx, 64.0, y + 4.0, (w - 84) as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
-                    markhor_render::draw_text_multiline(ctx, 64.0, y + 25.0, (w - 84) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &n.body, 2, false);
-                    markhor_render::draw_text_vcenter(ctx, 64.0, y + 54.0, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} · {}", n.app, n.time));
+                    // Node-local: the node is the card itself.
+                    paint_center_card(ctx, &mut *icons, &m, &t, n, card);
                 }
             }
         });
@@ -1107,7 +1299,7 @@ fn main() {
                     if let Some((grab, track_y, track_h, thumb_h)) = daemon.center_sb_drag {
                         let (_, sh) = markhor_x11::screen_size(&daemon.conn, daemon.screen);
                         let h = sh as i32 - daemon.theme.metrics.panel_height;
-                        let visible_rows = (((h as f64 - 74.0) / 84.0).floor() as usize).max(1);
+                        let visible_rows = daemon.center_visible(h);
                         let max_off = daemon.history.len().saturating_sub(visible_rows);
                         let next = center_sb_drag_offset(e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
                         daemon.center_last_scroll = std::time::Instant::now();
@@ -1126,7 +1318,7 @@ fn main() {
                 if e.detail == 1 && daemon.center_sb_drag.take().is_some() {
                     let (_, sh) = markhor_x11::screen_size(&daemon.conn, daemon.screen);
                     let h = sh as i32 - daemon.theme.metrics.panel_height;
-                    let visible_rows = (((h as f64 - 74.0) / 84.0).floor() as usize).max(1);
+                    let visible_rows = daemon.center_visible(h);
                     let max_off = daemon.history.len().saturating_sub(visible_rows);
                     println!("NOTIFY_SB_DRAG_END offset={} max={}", daemon.center_scroll, max_off);
                     daemon.draw_center();
@@ -1174,7 +1366,15 @@ fn main() {
                     } else if e.detail == 1
                         && daemon.center_scrollbar_press(e.event_x as i32, e.event_y as i32) {
                         // v0.0.67 thumb drag / track click handled.
-                    } else if e.event_x >= 380 - 96 && e.event_x < 380 - 16 && e.event_y >= 12 && e.event_y < 36 {
+                    } else if {
+                        // The rect painting used, measured the
+                        // same way (label width, button_height).
+                        let surf = markhor_render::new_surface(4, 4);
+                        let ctx = cairo::Context::new(&surf).unwrap();
+                        let (bx, by, bw, bh) = clear_all_rect(&ctx, &daemon.theme.metrics);
+                        (e.event_x as i32) >= bx && (e.event_x as i32) < bx + bw
+                            && (e.event_y as i32) >= by && (e.event_y as i32) < by + bh
+                    } {
                         // Clear All button zone.
                         daemon.history.clear();
                         save_history(&daemon.history);
@@ -1244,5 +1444,218 @@ mod tests {
         assert_eq!(center_sb_click_offset(100, 74, 682, 11, 22, 8, false), 3);
         assert_eq!(center_sb_click_offset(415, 74, 682, 0, 22, 8, true), 11);
         assert_eq!(center_sb_click_offset(400, 74, 682, 0, 0, 8, false), 0);
+    }
+    fn test_ctx() -> (cairo::ImageSurface, cairo::Context) {
+        let surf = markhor_render::new_surface(600, 200);
+        let ctx = cairo::Context::new(&surf).unwrap();
+        (surf, ctx)
+    }
+
+    /// Ink top of a line ink-centred in its line box, the way
+    /// draw_text_box_vcenter places the title and meta lines.
+    fn centred_ink(ctx: &cairo::Context, m: &markhor_theme::Metrics, box_y: f64, line_h: f64, weight: markhor_render::Weight, text: &str) -> (f64, f64) {
+        let (_, _, _, ink_h, _, _, _) =
+            markhor_render::text_ink(ctx, &m.font_family, m.small_font_size, weight, text);
+        let top = box_y + (line_h - ink_h) / 2.0;
+        (top, top + ink_h)
+    }
+
+    #[test]
+    fn center_card_height_follows_the_body() {
+        // Owner screenshot (2026-12-17): the fixed card left a
+        // 16.5 px ink gap above app/time for a one-line body
+        // and overlapped it by 0.5 px for two lines.
+        let (_s, ctx) = test_ctx();
+        let m = markhor_theme::Metrics::default();
+        let one = center_card_layout(&ctx, &m, "Sunny all afternoon, cold after sunset.");
+        let two = center_card_layout(&ctx, &m,
+            "A much longer notification body that definitely wraps onto a second line in the card and then keeps going well past it too.");
+        let none = center_card_layout(&ctx, &m, "");
+        // Heights depend on the line count only: one line box
+        // apart, and a descender-free body is the same card as
+        // a descender-heavy one.
+        assert_eq!(two.h - one.h, one.line_h.round() as i32);
+        assert_eq!(one.h - none.h, one.line_h.round() as i32);
+        assert_eq!(one.h, center_card_layout(&ctx, &m, "No rain in town").h);
+        assert!(none.body_y.is_none());
+        // Icon centred on the card at every height; text inset
+        // from the card's right edge equals the icon's from
+        // the left.
+        for c in [one, two, none] {
+            assert!((c.icon_y + CENTER_ICON / 2.0 - c.h as f64 / 2.0).abs() < 0.01);
+            assert!((c.card_x + c.card_w - (c.text_x + c.text_w) - (c.icon_x - c.card_x)).abs() < 0.01);
+        }
+        // The gap the owner saw, in ink, for one and two lines:
+        // clearly there, nowhere near a blank line, and the
+        // same for both.
+        let mut gaps = Vec::new();
+        for (c, body) in [
+            (one, "Sunny all afternoon, cold after sunset."),
+            (two, "A much longer notification body that definitely wraps onto a second line in the card and then keeps going well past it too."),
+        ] {
+            let (_, _, _, _, ink_bottom) = markhor_render::wrapped_text_geometry(
+                &ctx, c.text_w, &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal, body, 2);
+            let body_ink_bottom = c.body_y.unwrap() + ink_bottom;
+            let (meta_top, meta_bottom) = centred_ink(&ctx, &m, c.meta_y, c.line_h,
+                markhor_render::Weight::Normal, "Weather · 12:21");
+            let gap = meta_top - body_ink_bottom;
+            println!("card h={} body_ink_bottom={body_ink_bottom:.1} meta_ink={meta_top:.1}..{meta_bottom:.1} gap={gap:.1}", c.h);
+            assert!((4.0..=12.0).contains(&gap), "body-to-meta ink gap {gap}");
+            gaps.push(gap);
+            // Bottom ink pad matches the top one within 2 px.
+            let (title_top, _) = centred_ink(&ctx, &m, c.title_y, c.line_h,
+                markhor_render::Weight::Semibold, "Clear skies in Hunza");
+            assert!((title_top - (c.h as f64 - meta_bottom)).abs() <= 2.0,
+                "top ink pad {title_top}, bottom {}", c.h as f64 - meta_bottom);
+        }
+        assert!((gaps[0] - gaps[1]).abs() <= 2.0, "one/two line gaps {gaps:?}");
+        // Large text: the card grows with the font instead of
+        // outgrowing a fixed pitch (88 px card on 84 before).
+        let mut big = markhor_theme::Metrics::default();
+        big.font_size = 17.0;
+        markhor_theme::derive_text_roles(&mut big, &[]);
+        let big_one = center_card_layout(&ctx, &big, "Due later today.");
+        let big_two = center_card_layout(&ctx, &big,
+            "A much longer notification body that wraps onto a second line here and beyond it as well.");
+        println!("font17 cards one={} two={} line={}", big_one.h, big_two.h, big_one.line_h);
+        assert!(big_one.h > one.h && big_two.h > big_one.h);
+    }
+
+    #[test]
+    fn center_scroll_range_uses_real_card_heights() {
+        // Ten 65 px cards, 8 px gaps, 300 px viewport: four
+        // whole cards fit (4*65 + 3*8 = 284), so the max
+        // offset is 6 and a screenful is 4.
+        let heights = vec![65; 10];
+        assert_eq!(center_visible_rows(&heights, 300, 8), 4);
+        // Everything fits: no scroll range at all.
+        assert_eq!(center_visible_rows(&heights[..4], 300, 8), 4);
+        assert_eq!(center_visible_rows(&[], 300, 8), 1);
+        // Mixed heights: the end of the list is what decides.
+        let mixed = [82, 82, 65, 65, 65, 65];
+        assert_eq!(center_visible_rows(&mixed, 300, 8), 4);
+        // Whole cards only, spacing_sm apart, first card shown
+        // even when the panel is shorter than it is.
+        let tops = center_row_tops(&heights, 6, CENTER_TOP + 308, 8);
+        assert_eq!(tops, vec![(6, 74), (7, 147), (8, 220), (9, 293)]);
+        assert_eq!(center_row_tops(&[82, 65], 0, 120, 8), vec![(0, 74)]);
+        assert!(center_row_tops(&heights, 10, 700, 8).is_empty());
+    }
+
+    #[test]
+    fn clear_all_label_is_ink_centred_and_never_ellipsised() {
+        let (_s, ctx) = test_ctx();
+        for font in [11.0, 17.0] {
+            let mut m = markhor_theme::Metrics::default();
+            m.font_size = font;
+            markhor_theme::derive_text_roles(&mut m, &[]);
+            let (bx, by, bw, bh) = clear_all_rect(&ctx, &m);
+            let size = m.small_font_size + 1.0;
+            let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, size, markhor_render::Weight::Normal, "Clear All");
+            assert!(bw as f64 >= tw + 2.0 * m.row_padding_x as f64, "font {font}: rect {bw} label {tw}");
+            assert_eq!(bx + bw, CENTER_W - m.spacing_lg);
+            // The ink draw_text_box_vcenter places: equal above
+            // and below (12 / 3 before the fix).
+            let (_, ink_y, _, ink_h, _, _, _) =
+                markhor_render::text_ink(&ctx, &m.font_family, size, markhor_render::Weight::Normal, "Clear All");
+            let oy = markhor_render::vcenter_origin_y(&ctx, &m.font_family, size,
+                markhor_render::Weight::Normal, "Clear All", by as f64, bh as f64);
+            let above = oy + ink_y - by as f64;
+            let below = bh as f64 - above - ink_h;
+            println!("font {font}: Clear All rect {bx},{by} {bw}x{bh} ink {above:.1} above / {below:.1} below");
+            assert!((above - below).abs() < 0.01);
+            assert!(above >= m.selection_padding_y as f64);
+        }
+    }
+
+    #[test]
+    fn center_cards_paint_with_balanced_ink() {
+        // The real painters on a headless surface, measured in
+        // pixels: title / body / meta ink bands per card and
+        // the Clear All ink inside its rect. Writes the proof
+        // PNG when MARKHOR_NOTIFY_PROOF names a path.
+        let m = markhor_theme::Metrics::default();
+        let t = markhor_theme::Theme::builtin("light");
+        let notifs = [
+            ("Weather", "Clear skies in Hunza", "Sunny all afternoon, cold after sunset.", "weather-clear", "12:21"),
+            ("Reminders", "Send the proposal", "Due later today.", "reminders", "11:47"),
+            ("Markhor Store", "Updates available", "Three packages can be updated, including a security fix for the browser and new icon themes.", "markhor-store", "11:04"),
+            ("Calendar", "Release review at 16:00", "", "calendar", "10:19"),
+        ];
+        let (w, h) = (CENTER_W, 480);
+        let mut surf = markhor_render::new_surface(w, h);
+        let mut tops = Vec::new();
+        let button;
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            // The frosted backdrop the cards sit on live,
+            // stood in for by the wallpaper fallback colour
+            // (flat menu_background would hide the cards).
+            markhor_render::set(&ctx, t.colors.c(&t.colors.wallpaper_fallback));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            paint_center_header(&ctx, &m, &t, true);
+            button = clear_all_rect(&ctx, &m);
+            let mut icons = markhor_render::IconCache::new(&t.icon_theme);
+            let mut y = CENTER_TOP;
+            for (i, (app, summary, body, icon, time)) in notifs.iter().enumerate() {
+                let n = Notif { id: i as u32 + 1, app: (*app).into(), summary: (*summary).into(),
+                    body: (*body).into(), icon: (*icon).into(), time: (*time).into() };
+                let c = center_card_layout(&ctx, &m, body);
+                ctx.save().unwrap();
+                ctx.translate(0.0, y as f64);
+                paint_center_card(&ctx, &mut icons, &m, &t, &n, &c);
+                ctx.restore().unwrap();
+                tops.push((y, c));
+                y += c.h + m.spacing_sm.max(0);
+            }
+        }
+        if let Ok(path) = std::env::var("MARKHOR_NOTIFY_PROOF") {
+            let mut f = std::fs::File::create(&path).unwrap();
+            surf.write_to_png(&mut f).unwrap();
+            println!("proof written to {path}");
+        }
+        // Dark-ink row bands in a zone (ARGB32, little-endian).
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let bands = |x0: i32, x1: i32, y0: i32, y1: i32| -> Vec<(i32, i32)> {
+            let mut out: Vec<(i32, i32)> = Vec::new();
+            for y in y0..y1 {
+                let dark = (x0..x1).any(|x| {
+                    let i = y as usize * stride + x as usize * 4;
+                    data[i].max(data[i + 1]).max(data[i + 2]) < 200
+                });
+                if dark {
+                    match out.last_mut() {
+                        Some(last) if y <= last.1 + 1 => last.1 = y,
+                        _ => out.push((y, y)),
+                    }
+                }
+            }
+            out
+        };
+        let (bx, by, bw, bh) = button;
+        let ink = bands(bx, bx + bw, by, by + bh);
+        assert_eq!(ink.len(), 1, "Clear All ink bands {ink:?}");
+        let (above, below) = (ink[0].0 - by, by + bh - 1 - ink[0].1);
+        println!("Clear All painted ink {ink:?} in rect y={by} h={bh}: {above} above / {below} below");
+        assert!((above - below).abs() <= 1, "Clear All ink {above} above, {below} below");
+        for (i, (y, c)) in tops.iter().enumerate() {
+            let bands = bands(c.text_x as i32, (c.text_x + c.text_w) as i32, *y, y + c.h);
+            let rel: Vec<(i32, i32)> = bands.iter().map(|(a, b)| (a - y, b - y)).collect();
+            println!("card {i} y={y} h={} ink bands {rel:?}", c.h);
+            // Title, body line(s), meta — the empty-body card
+            // has two bands, the two-line card four.
+            assert_eq!(rel.len(), [3, 3, 4, 2][i], "card {i} bands {rel:?}");
+            let gap = rel[rel.len() - 1].0 - rel[rel.len() - 2].1 - 1;
+            if i < 3 {
+                assert!((4..=12).contains(&gap), "card {i} painted body-to-meta gap {gap}");
+            }
+            // Ink pads: present, and top/bottom within 3 px.
+            let (top, bottom) = (rel[0].0, c.h - 1 - rel[rel.len() - 1].1);
+            assert!(top >= 4 && bottom >= 4 && (top - bottom).abs() <= 3,
+                "card {i} ink pads {top}/{bottom}");
+        }
     }
 }

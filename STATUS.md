@@ -22166,3 +22166,90 @@ shots inspected), DAILY_DRIVER_OK, V151 dropouts=0 (comp-on 1826
 sha256 5b8997a6d3bd8e8a5cd22ff4bd014352b3a68ecb3ffeb06bc3b5064c586692d0.
 Not a GitHub Release yet — 0.1.1 remains the published download.
 Owner playtest remains the acceptance gate.
+
+## 0.1.3 — widget switches, spacing fixes, logo wallpapers (2026-12-17)
+
+In development, not a GitHub Release: 0.1.1 remains the
+published download, and this includes 0.1.2. Four owner-driven
+slices, integrated with fresh demo-Alex captures in
+`docs/screenshots/v0.1.3/` (script `scripts/v013-shots.sh`).
+
+**Desktop widget switches.** Settings -> Desktop & Dock ->
+Desktop Widgets: a master switch plus one per card (Clock,
+Calendar, Weather, Reminders, Up Next). One shared model
+(`markhor_core::widgets`) for writer and consumer: `enabled`
++ `widgets` in widgets.toml, missing file = the historical
+Clock + Calendar, explicit `[]` = none (the old loader fell
+back to Clock + Calendar, so widgets could not be turned off
+at all), master off keeps the selection, unknown keys carried
+through. Live: cards appear/disappear without relogin, and
+master-off survives a session restart
+(WIDGETS_TOGGLE_PROOF_OK, real clicks on logged switch
+centres, card windows counted on the X tree, dark comp-off +
+light font20 at 640). Caveats: the section sits below the
+fold on Desktop & Dock (scroll to it), and on a short screen
+the stack still clamps cards that would reach the Dock
+(WIDGETS_CLAMPED), so a switch can be on while its card has
+no room.
+
+**Notice Center.** Cards are sized by their body instead of a
+fixed pitch: 65 px one line, 82 two lines, 48 no body;
+body-ink to meta-ink 8 px (was 17); Clear All ink centred
+7/7 px (was 12/3); Mission Deck Space and "+" pills
+ink-centred too, the same hand-rolled defect. Measured in
+painted pixels by the notify proof test
+(`MARKHOR_NOTIFY_PROOF`), and in the live capture.
+
+**Weather spacing.** Root cause: point sizes read as pixels
+while Inter 11 pt paints a 19 px logical line. Real pixel
+lines now (`markhor_appkit::text_line_px`, shared two-line
+card): stat cards 41 -> 58 px, bottom ink padding 4 -> 13,
+line gap 2 -> 10; the hourly strip reflows under the card
+grid instead of painting through it; daily list 6 -> 5 rows
+at 900x600, the rest scroll. Same-defect fixes in Screenshot,
+Maps and Photos; `audit-card-padding.py` now asserts the real
+arithmetic instead of requiring the broken formula.
+Caveats, plainly: at font 17 in a short window (h=560) the
+daily list shows no rows until the window grows (0, never a
+half-clipped row over the status band; 1-2 rows at default
+heights), and `markhor_render::line_height` still
+under-reserves by ~25% (size x factor, no 96/72) everywhere
+else — a named future round, deliberately not changed here
+because it would move every surface at once. Old proofs:
+v206/v207 updated and re-run green (v207 daily 3 default / 0
+font17 at h=560, band invariant intact); v157/v160/v161
+retired with the reason in their headers — their exact
+numbers predated several spacing eras, and the invariants
+live in unit tests, the card-padding audit and v206/v207.
+
+**Six logo wallpapers.** Original vector art around the
+shipped circle logo (`tools/make_logo_wallpapers.py`, no
+stock, no third-party assets): Markhor Onyx, Porcelain,
+Highlands, Aurora, Topography, Crimson, packaged by glob.
+The gallery now classifies by provenance, not name: files in
+the config wallpapers dir are Your Pictures, shipped/repo
+files are Built-in with the Aurora pair first when present,
+no ghost tiles for a missing file, and a user file shadowing
+a built-in name appears once under Your Pictures and is never
+touched (unit-tested; capture asserts Built-in = Aurora pair
++ six, Your Pictures empty on a fresh home). Caught in that
+capture and fixed: tiles resolved the light/dark pair, so
+Aurora Dark painted the light image and both tiles were
+ticked; a tile now shows its own file, the big preview still
+resolves.
+
+Gates: cargo test 601/601/0, explicit build + examples,
+audits green (hardcoded 146, wiring 112/24, text-scale,
+spacing, card-padding, glyphs 39, icons-per-pack 7,
+gtk-surfaces 15, guide 220, privacy, broken-spaces 6),
+WIDGETS_TOGGLE_PROOF_OK, V206/V207 green, DAILY_DRIVER_OK
+(two fixed-sleep steps made to poll after load flakes; same
+asserts), V151 dropouts=0 (comp-on 772 + comp-off 665
+frames), shots inspected. .deb markhor_0.1.3_amd64.deb 27,482,202 B
+sha256 67a8ed03d480a7b5ed54f8dee450ab493077cb1f6572daeff2cc106c4fc5c4ec
+(all eight wallpapers in the package). Installed on the test
+server over 0.1.2 with no live RDP session; existing services
+verified untouched before and after, and a compositor-off
+Xvfb smoke there showed the Highlands wallpaper, widgets and
+Dock correctly.
+Owner playtest remains the acceptance gate; not accepted.

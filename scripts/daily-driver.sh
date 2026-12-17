@@ -169,6 +169,16 @@ PYEOF
 shot daily-desktop.png
 
 fail() { echo "DD_FAIL: $1"; exit 1; }
+wait_ready() { # wait_ready <log> <pattern> -- poll, not a fixed sleep
+    # 0.1.3: fixed 2 s ready checks flaked under build load
+    # (markhor-music printed MUSIC_READY just after the grep).
+    _i=0
+    while [ $_i -lt 40 ]; do
+        grep -q "$2" "$1" 2>/dev/null && return 0
+        sleep 0.5; _i=$((_i + 1))
+    done
+    return 1
+}
 wait_win() { # wait_win <name-regex> <tries>
     # The window must be VIEWABLE, not merely existing: GTK apps in a
     # pristine HOME spend ~15s building the fontconfig cache before
@@ -277,11 +287,19 @@ fi
 [ -n "$LWIN" ] || fail "Markpad window never appeared"
 xdotool windowfocus "$LWIN" 2>/dev/null || true
 sleep 0.5
-xdotool type "terminal"
-sleep 0.8
+# 0.1.3: this step flaked twice in a row under build load
+# (typed at full speed into a still-settling launcher, fixed
+# 3 s wait). Type at human speed and poll for the window --
+# same assert, no retry of the launch itself.
+xdotool type --delay 60 "terminal"
+sleep 1.5
 xdotool key Return
-sleep 3
-AFTER=$(xdotool search --name "Terminal -" | wc -l)
+AFTER=$BEFORE; _i=0
+while [ $_i -lt 24 ]; do
+    AFTER=$(xdotool search --name "Terminal -" | wc -l)
+    [ "$AFTER" -gt "$BEFORE" ] && break
+    sleep 0.5; _i=$((_i + 1))
+done
 [ "$AFTER" -gt "$BEFORE" ] || fail "Markpad did not launch a second terminal ($BEFORE -> $AFTER)"
 echo "DD_TERMINAL_LAUNCHPAD_OK"
 
@@ -392,7 +410,7 @@ pkill -x mousepad 2>/dev/null || true
 sleep 1
 MARKHOR_FILES_GEOMETRY=140,90,900,560 MARKHOR_FILES_DEBUG=1 markhor-files "$HOME/dd" >/tmp/markhor-dd-$RUN_ID-files.log 2>&1 &
 sleep 3
-grep -q "FILES_READY" /tmp/markhor-dd-$RUN_ID-files.log || fail "markhor-files did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-files.log "FILES_READY" || fail "markhor-files did not start"
 FLID=$(xdotool search --class Markhor-files | head -1)
 FLX=$(abs_x "$FLID"); FLY=$(abs_y "$FLID")
 dclick() { xdotool mousemove $((FLX + $1)) $((FLY + $2)) click --repeat 2 1; sleep 1; }
@@ -411,7 +429,7 @@ grep -q "FILES_NAV" /tmp/markhor-dd-$RUN_ID-files.log || true
 dclick 270 210   # first cell (clip.txt) - any real file proves open;
 sleep 2
 # The editor or viewer for the first cell must have appeared.
-xdotool search --name "clip.txt" >/dev/null || fail "Files double-click did not open the text file in an editor"
+wait_win "clip.txt" 30 >/dev/null || fail "Files double-click did not open the text file in an editor"
 echo "DD_FILES_OPEN_TEXT_OK"
 # Open the image: with clip.txt present pic.png is the 4th cell
 # (580,102); without it, the 3rd (472,102). Raise Files before
@@ -427,7 +445,7 @@ if ! xdotool search --name "pic.png" >/dev/null 2>&1; then
     dclick 526 210   # pic.png (3rd cell when clip.txt is absent)
     sleep 2
 fi
-xdotool search --name "pic.png" >/dev/null || fail "Files double-click did not open the image in a viewer"
+wait_win "pic.png" 30 >/dev/null || fail "Files double-click did not open the image in a viewer"
 shot daily-files.png
 echo "DD_FILES_OPEN_IMAGE_OK"
 # Trash pic.png from Files (select its cell, Delete key).
@@ -469,7 +487,7 @@ pkill -x markhor-files 2>/dev/null || true
 sleep 1
 MARKHOR_FILES_GEOMETRY=140,90,900,560 MARKHOR_FILES_DEBUG=1 markhor-files "$HOME/dd" >/tmp/markhor-dd-$RUN_ID-files.log 2>&1 &
 sleep 3
-grep -q "FILES_READY" /tmp/markhor-dd-$RUN_ID-files.log || fail "markhor-files did not restart for the context-menu step"
+wait_ready /tmp/markhor-dd-$RUN_ID-files.log "FILES_READY" || fail "markhor-files did not restart for the context-menu step"
 FLID=$(xdotool search --class Markhor-files | head -1)
 FLX=$(abs_x "$FLID"); FLY=$(abs_y "$FLID")
 # First cell, whatever it is; the name comes from the log.
@@ -615,7 +633,7 @@ eco_click() { # eco_click <win-id> <rel-x> <rel-y>
 # 10a. Note in markhor-notes -> found by Moonlight.
 MARKHOR_NOTES_GEOMETRY=200,120,880,600 markhor-notes >/tmp/markhor-dd-$RUN_ID-notes.log 2>&1 &
 sleep 2
-grep -q "NOTES_READY" /tmp/markhor-dd-$RUN_ID-notes.log || fail "markhor-notes did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-notes.log "NOTES_READY" || fail "markhor-notes did not start"
 NWID=$(wait_win_class "markhor-notes" 10) || fail "markhor-notes window missing"
 xdotool windowactivate "$NWID" 2>/dev/null || true
 eco_click "$NWID" 69 575   # New Note (bottom of the sidebar)
@@ -648,7 +666,7 @@ sleep 0.5
 # 10b. Reminder in markhor-reminders -> real notification fires.
 MARKHOR_REMINDERS_GEOMETRY=200,110,860,600 markhor-reminders >/tmp/markhor-dd-$RUN_ID-reminders.log 2>&1 &
 sleep 2
-grep -q "REMINDERS_READY" /tmp/markhor-dd-$RUN_ID-reminders.log || fail "markhor-reminders did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-reminders.log "REMINDERS_READY" || fail "markhor-reminders did not start"
 RWID=$(wait_win_class "markhor-reminders" 10) || fail "markhor-reminders window missing"
 xdotool windowactivate "$RWID" 2>/dev/null || true
 eco_click "$RWID" 560 370   # title field (v0.0.22 form)
@@ -680,14 +698,14 @@ sleep 0.5
 # 10c. Photo opens in markhor-photos AND markhor-preview.
 MARKHOR_PHOTOS_GEOMETRY=220,120,900,600 markhor-photos >/tmp/markhor-dd-$RUN_ID-photos.log 2>&1 &
 sleep 2
-grep -q "PHOTOS_READY" /tmp/markhor-dd-$RUN_ID-photos.log || fail "markhor-photos did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-photos.log "PHOTOS_READY" || fail "markhor-photos did not start"
 wait_win_class "markhor-photos" 10 >/dev/null || fail "markhor-photos window missing"
 shot eco-photos.png
 pkill -x markhor-photos || true
 sleep 0.5
 MARKHOR_PREVIEW_GEOMETRY=240,140,860,600 markhor-preview "$HOME/Pictures/dd-pic.png" >/tmp/markhor-dd-$RUN_ID-preview.log 2>&1 &
 sleep 2
-grep -q "PREVIEW_READY" /tmp/markhor-dd-$RUN_ID-preview.log || fail "markhor-preview did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-preview.log "PREVIEW_READY" || fail "markhor-preview did not start"
 wait_win_class "markhor-preview" 10 >/dev/null || fail "markhor-preview window missing"
 shot eco-preview.png
 pkill -x markhor-preview || true
@@ -700,7 +718,7 @@ echo "DD_ECO_PHOTO_OK"
 # uses the real device and this variable is unset.
 MARKHOR_MUSIC_GEOMETRY=240,130,900,580 SDL_AUDIODRIVER=dummy markhor-music >/tmp/markhor-dd-$RUN_ID-music.log 2>&1 &
 sleep 2
-grep -q "MUSIC_READY" /tmp/markhor-dd-$RUN_ID-music.log || fail "markhor-music did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-music.log "MUSIC_READY" || fail "markhor-music did not start"
 grep -q "backend=ffplay" /tmp/markhor-dd-$RUN_ID-music.log || fail "markhor-music has no player backend"
 grep -q 'MUSIC_TAGS title="Daily Driver Tone" artist="Markhor Test Ensemble" album="Gate Fixtures"' /tmp/markhor-dd-$RUN_ID-music.log || fail "markhor-music did not read the fixture's ID3 tags"
 echo "DD_ECO_MUSIC_TAGS_OK"
@@ -722,7 +740,7 @@ sleep 0.5
 MARKHOR_STORE_GEOMETRY=200,110,980,620 markhor-store >/tmp/markhor-dd-$RUN_ID-store.log 2>&1 &
 _i=0
 while [ $_i -lt 20 ]; do grep -q "STORE_READY" /tmp/markhor-dd-$RUN_ID-store.log 2>/dev/null && break; sleep 1; _i=$((_i+1)); done
-grep -q "STORE_READY" /tmp/markhor-dd-$RUN_ID-store.log || fail "markhor-store did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-store.log "STORE_READY" || fail "markhor-store did not start"
 PKGS=$(sed 's/.*packages=\([0-9]*\).*/\1/' /tmp/markhor-dd-$RUN_ID-store.log | grep -E "^[0-9]+$" | head -1)
 [ -n "$PKGS" ] && [ "$PKGS" -gt 1000 ] || fail "markhor-store catalogue too small ($PKGS)"
 if grep -q "pk=unavailable" /tmp/markhor-dd-$RUN_ID-store.log; then
@@ -736,7 +754,7 @@ sleep 0.5
 # 10f. Calendar event -> appears in the Up Next widget.
 MARKHOR_CALENDAR_GEOMETRY=200,110,860,600 markhor-calendar >/tmp/markhor-dd-$RUN_ID-calendar.log 2>&1 &
 sleep 2
-grep -q "CALENDAR_READY" /tmp/markhor-dd-$RUN_ID-calendar.log || fail "markhor-calendar did not start"
+wait_ready /tmp/markhor-dd-$RUN_ID-calendar.log "CALENDAR_READY" || fail "markhor-calendar did not start"
 CWID=$(wait_win_class "markhor-calendar" 10) || fail "markhor-calendar window missing"
 xdotool windowactivate "$CWID" 2>/dev/null || true
 eco_click "$CWID" 118 570   # New Event (v0.0.17 editor dialog)
@@ -787,7 +805,7 @@ echo "DD_ECO_CONTACTS_OK"
 
 # 10h. markhor-stickies (v0.0.10): the session component runs; --new
 # adds a note; typed text lands in the persisted store.
-grep -q "STICKIES_READY" /tmp/markhor-dd-$RUN_ID-session.log || fail "stickies component did not start with the session"
+wait_ready /tmp/markhor-dd-$RUN_ID-session.log "STICKIES_READY" || fail "stickies component did not start with the session"
 # Backgrounded: with an empty store the session's stickies
 # daemon exits at startup (STICKIES_IDLE_EXIT), so --new BECOMES
 # the daemon and never returns; with a live daemon it appends

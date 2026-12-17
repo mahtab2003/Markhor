@@ -40,8 +40,12 @@ built-in default set) and restarts any that crash.
 - **Notifications**: banners appear top-right and are recorded in
   Notice Center (clock click), which has Clear All. Do Not
   Disturb silences banners but keeps history.
-- **Widgets**: clock and calendar widgets sit at the top-right of the
-  desktop.
+- **Widgets**: Clock and Calendar sit at the top-right of the desktop
+  by default. Settings → Desktop & Dock → **Desktop Widgets** turns
+  the whole stack off or on and has a switch for each card (Clock,
+  Calendar, Weather, Reminders, Up Next); changes apply immediately,
+  are kept for your next login, and turning widgets off keeps your
+  choices.
 - **Lock screen**: full-screen, verifies your real password via PAM.
 - **Authentication sheet**: when a system action needs administrator
   authentication (installing apps, changing the time zone, …), Markhor

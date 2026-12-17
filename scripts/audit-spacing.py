@@ -142,7 +142,14 @@ for path in sorted(ROOT.glob("crates/markhor-*/src/*.rs")):
     for m in re.finditer(r"fn (\w+_pitch|\w+_row_h)\(m: &markhor_theme::Metrics\) -> i32 \{ ([^}]+) \}", src):
         pitch_fns += 1
         expr = m.group(2)
-        if not any(f"m.{t}" in expr for t in TOKENS):
+        # 0.1.3: a row height derived from its sibling
+        # _pitch(m) (itself audited by this same loop and
+        # required to name a row token) is token-driven
+        # transitively; duplicating the pitch formula in
+        # daily_row_h is exactly the drift the Weather
+        # spacing fix removed.
+        if not any(f"m.{t}" in expr for t in TOKENS) \
+                and "_pitch(m)" not in expr:
             bad.append(f"{app}: {m.group(1)} returns non-token expr: {expr}")
     for m in re.finditer(r"fn (\w+)\s*\(", src):
         if app not in GEOMETRY_FNS.get(m.group(1), set()):

@@ -79,7 +79,7 @@ Resolution order for metrics: **built-in defaults ← theme.toml
 | `dock.toml` | `icon_size`, `magnification`, `autohide`, `reserve_space` (default `false` = floating overlay), `autohide_delay_ms`, `show_running`, `show_recents`, `minimise_effect` (`scale`/`slide`/`genie`), `pinned` | markhor-dock, markhor-wm |
 | `panel.toml` | `show_battery`, `show_wifi`, `show_sound`, `show_spotlight`, `show_control_center`, `clock_seconds`, `clock_24h` | markhor-panel |
 | `control.toml` | `show_wifi`, `show_bluetooth`, `show_sound`, `show_brightness`, `show_dark_mode`, `show_focus`, `show_night_mode` | markhor-control |
-| `widgets.toml` | `widgets = ["clock", "calendar", "weather", "reminders", "upnext"]` (set + order) | markhor-widgets |
+| `widgets.toml` | `enabled` (default `true`, the desktop-widgets master switch), `widgets = ["clock", "calendar", "weather", "reminders", "upnext"]` (selection + stack order; missing = Clock + Calendar, `[]` = none) | markhor-widgets |
 | `corners.toml` | `top_left`, `top_right`, `bottom_left`, `bottom_right` → `none`, `mission-control`, `launchpad`, `notification-center`, `lock-screen`, `show-desktop` | markhor-wm |
 | `notify.toml` | `dnd`, `disabled_apps` (array) | markhor-notify |
 | `lock.toml` | `lock_idle_minutes`, `saver_idle_minutes`, `require_password` | markhor-session, markhor-saver |
@@ -501,7 +501,7 @@ What you can move/resize, and how:
 |---|---|---|
 | Dock | Icon size, gap, padding, bottom margin, magnification, autohide + delay, **Reserve space for Dock** (off by default: the Dock is a floating overlay and windows use the full area below the menu bar; on reserves a band above the Dock, live), recents, minimise effect. **Position is bottom-only** (macOS-style side Docks are not implemented). Drag its top edge to resize. | Theme Editor, Desktop & Dock, `dock.toml`, metrics `dock_*` |
 | Menu bar | Height, padding, opacity, which items show, clock format/seconds | Theme Editor, Menu Bar, `panel.toml`, `panel_*` metrics |
-| Widgets | Which widgets, in what order (stack is right-anchored, clamped above the Dock) | Theme Editor, `widgets.toml` |
+| Widgets | **Show desktop widgets** master switch plus one switch per card (Clock, Calendar, Weather, Reminders, Up Next), live; turning the master off keeps your choices, and hand-edited order is honoured (stack is right-anchored, clamped above the Dock) | Desktop & Dock, Theme Editor choices, `widgets.toml` |
 | Control Hub | Panel width, tile radius, which modules show | Theme Editor, Control Hub, `control.toml` |
 | Sidebars | Per-app widths (metrics `*_sidebar_width`); drag dividers in apps and Settings | Theme Editor sliders, drag |
 | Windows | Corner radius, titlebar height, traffic-light size/gap/margin, resize grab thickness, shadow | metrics `window_*`, `traffic_*`, `resize_*`, `shadow_*` |
@@ -520,6 +520,25 @@ width. Turn on **Reserve space for Dock** (Desktop & Dock, or
 windows stop above the Dock band; maximised windows re-lay out
 immediately either way.
 
+### Desktop widgets
+
+Settings → **Desktop & Dock** → **Desktop Widgets** has a
+**Show desktop widgets** master switch and one switch per card:
+Clock, Calendar, Weather, Reminders and Up Next. Every switch
+applies immediately — cards appear or disappear without logging
+out — and is kept for your next login. Turning the master switch
+off hides the whole stack but keeps your choices, so turning it
+back on restores the same cards; you can also change the choices
+while it is off. A card switched back on returns to its usual
+place in the stack.
+
+The same state is `widgets.toml`: `enabled = true|false` plus
+`widgets = [...]` in stack order. No file (or no `widgets` key)
+means Clock + Calendar; `widgets = []` really means none.
+Unknown names are ignored and duplicates collapse. The Theme
+Editor's **Desktop widget choices** chips edit the same
+selection; the master switch lives in Desktop & Dock.
+
 ---
 
 ## Settings GUI map
@@ -534,7 +553,7 @@ immediately either way.
 | Login Screen | Presets, live preview, box position/style/spacing density, picture, greeting, clock/date, background, logo, password field, power buttons, chips, accent; preview modals with Apply/Cancel |
 | Focus | Do Not Disturb |
 | Motion & Animation | Animation speed, Reduce Motion, performance profile, frame rate |
-| Desktop & Dock | Dock size/magnification/autohide/reserve space (overlay default)/recents/minimise effect/hot corners |
+| Desktop & Dock | Dock size/magnification/autohide/reserve space (overlay default)/recents/minimise effect/hot corners, desktop widgets (master switch + Clock/Calendar/Weather/Reminders/Up Next) |
 | Menu Bar | Panel items, clock, opacity |
 | Control Hub | Module visibility |
 | Network / Bluetooth / Battery / Storage / Printers & Scanners / Language & Region / Users | Status (honest info pages) |

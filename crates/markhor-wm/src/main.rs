@@ -3751,7 +3751,11 @@ impl Wm {
                 2 => {
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, add_w as f64, pill_h as f64, pill_h as f64 / 2.0, t.colors.c(&t.colors.surface).with_alpha(0.7));
                     gray(ctx);
-                    markhor_render::draw_text_box(ctx, 0.0, 3.0, add_w as f64, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "+", true);
+                    // Ink-centred in the pill (owner screenshot
+                    // round audit): the layout origin at y+3 put
+                    // the glyph ink 12 px from the top of the
+                    // 30 px pill and 8 from the bottom.
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, add_w as f64, pill_h as f64, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "+", true);
                 }
                 3 => {
                     if let Some((dw_win, _, _, _, _)) = mc_drag {
@@ -3855,7 +3859,11 @@ impl Wm {
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, pill_h as f64 / 2.0, col);
                     let fg = if active { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
                     gray(ctx);
-                    markhor_render::draw_text_box(ctx, 0.0, 7.0, pill_w as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &format!("Space {}", d + 1), true);
+                    // Ink-centred, same audit: origin y+7 left the
+                    // label ink 11 px from the pill top, 5 from
+                    // the bottom (the Notice Center Clear All
+                    // defect, hand-rolled here too).
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &format!("Space {}", d + 1), true);
                 }
             }
         };

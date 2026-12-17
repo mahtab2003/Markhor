@@ -103,6 +103,11 @@ check "te-import"      '"te-import"'                    crates/markhor-settings/
 check "te-revert"      '"te-revert"'                    crates/markhor-settings/src/main.rs 'te_snapshot'
 check "te-reset"       '"te-reset"'                     crates/markhor-theme/src/lib.rs 'fn builtin'
 check "te-widget:"     'strip_prefix("te-widget:")'     crates/markhor-widgets/src/main.rs 'widgets.toml'
+# Desktop widgets (2026-12-17): master + per-card switches write
+# the shared markhor_core::widgets model; markhor-widgets applies
+# its effective selection live (master off = no card windows).
+check "widgets:enabled" '"widgets:enabled"'            crates/markhor-widgets/src/main.rs 'effective_kinds'
+check "widgets:kind:"  'strip_prefix("widgets:kind:")'  crates/markhor-core/src/widgets.rs 'fn toggle_kind'
 check "ccmod:"            'strip_prefix("ccmod:")'        crates/markhor-control/src/main.rs 'control.toml'
 
 # v0.0.231 Settings depth (Storage/Bluetooth/Displays/Sound):

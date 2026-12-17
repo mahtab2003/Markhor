@@ -1299,33 +1299,80 @@ pub fn text_field_state(
     }
 }
 
+/// Real pixel line height for a theme font size.
+///
+/// ROOT CAUSE of the tight-lines / card-bottom-padding
+/// defect (owner Weather screenshot, 2026-12-17): theme
+/// font sizes are POINTS. `markhor_render::make_layout`
+/// passes them to Pango `set_size` (points, never
+/// `set_absolute_size`), and pangocairo renders at its
+/// 96 dpi default (nothing calls set_resolution), so
+/// 11 pt is a 14.7 px em — measured Inter logical line
+/// 19 px, ink 15-16 px; 10 pt logical 17, ink 14.
+/// Geometry that used `font_size.ceil()` (11) or even
+/// `size * line_height_factor` (14.85) as a PIXEL line
+/// box therefore under-reserved every line by ~5 px:
+/// the Weather stat card was "balanced" on paper
+/// (spacing_sm 8 top/bottom) but measured 10 px ink
+/// padding on top, 4 px under the value, 2 px between
+/// the Humidity descender and the 64% ink.
+/// This converts points to pixels first, then applies
+/// the line-height factor: 11 pt -> 20, 10 pt -> 18,
+/// 17 pt -> 31. Use for stacked-line advances and card
+/// line boxes; ink-centred boxes (draw_text_box_vcenter)
+/// do not need it.
+pub fn text_line_px(size: f64, line_height_factor: f64) -> i32 {
+    // 1e-9: 10 pt is exactly 18.0, not 19 by float dust.
+    (size.max(0.0) * 96.0 / 72.0 * line_height_factor.max(1.0) - 1e-9).ceil() as i32
+}
+
 /// v0.0.211 (owner card-padding defect, all apps): shared
 /// two-line label/value card geometry. Balanced token
 /// padding (spacing_sm) top AND bottom, label/value line
 /// boxes from the font sizes, height grows with text —
 /// never the old 3px-top/3px-bottom Weather card where
 /// the value ink sat on the card edge.
+/// 2026-12-17: line boxes are real pixel lines
+/// (text_line_px), not point sizes read as pixels, so
+/// the balance holds for INK, not just on paper:
+/// default card 41 -> 58 px (label at +8, value at +30).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TwoLineCard {
     pub pad_x: i32,
     pub pad_y: i32,
     pub label_off: i32,
     pub value_off: i32,
+    pub label_h: i32,
+    pub value_h: i32,
     pub height: i32,
 }
 
-pub fn two_line_card_geom(m: &Metrics) -> TwoLineCard {
-    let pad_y = m.spacing_sm.max(0);
-    let label_h = m.small_font_size.ceil() as i32;
-    let value_h = m.font_size.ceil() as i32;
-    let gap = m.spacing_xs.max(0);
+/// Scalar form, for geometry fns that take tokens rather
+/// than a whole Metrics (Weather's vertical chain) — one
+/// formula, so a copy can never drift tight again.
+#[allow(clippy::too_many_arguments)]
+pub fn two_line_card_geom_for(font_size: f64, small_font_size: f64,
+                              line_height_factor: f64, spacing_xs: i32,
+                              spacing_sm: i32, pad_x: i32) -> TwoLineCard {
+    let pad_y = spacing_sm.max(0);
+    let label_h = text_line_px(small_font_size, line_height_factor);
+    let value_h = text_line_px(font_size, line_height_factor);
+    let gap = spacing_xs.max(0);
     TwoLineCard {
-        pad_x: m.row_padding_x.max(0),
+        pad_x: pad_x.max(0),
         pad_y,
         label_off: pad_y,
         value_off: pad_y + label_h + gap,
+        label_h,
+        value_h,
         height: pad_y + label_h + gap + value_h + pad_y,
     }
+}
+
+pub fn two_line_card_geom(m: &Metrics) -> TwoLineCard {
+    two_line_card_geom_for(m.font_size, m.small_font_size,
+        m.line_height_factor, m.spacing_xs, m.spacing_sm,
+        m.row_padding_x)
 }
 
 /// Paint a two-line label/value card (Weather detail
@@ -1407,10 +1454,20 @@ mod tests {
         assert_eq!(g.pad_y, m.spacing_sm);
         assert_eq!(g.label_off, g.pad_y);
         // bottom padding equals top padding exactly
-        assert_eq!(g.height - (g.value_off + m.font_size.ceil() as i32), g.pad_y);
+        assert_eq!(g.height - (g.value_off + g.value_h), g.pad_y);
+        // 2026-12-17: line boxes are PIXELS, not points.
+        // Inter measured logical lines 17 (10 pt) / 19
+        // (11 pt); the boxes must cover them, where the
+        // old 10/11 boxes left 4 px under the value ink.
+        assert_eq!((g.label_h, g.value_h), (18, 20));
+        assert!(g.label_h >= 17 && g.value_h >= 19);
+        assert_eq!((g.value_off, g.height), (30, 58));
+        assert_eq!(text_line_px(11.0, 1.35), 20);
+        assert_eq!(text_line_px(10.0, 1.35), 18);
         m.font_size = 17.0; m.small_font_size = 15.0;
         let g = two_line_card_geom(&m);
-        assert_eq!(g.height - (g.value_off + 17), g.pad_y);
+        assert_eq!((g.label_h, g.value_h), (27, 31));
+        assert_eq!(g.height - (g.value_off + g.value_h), g.pad_y);
         assert!(g.height > 40);
     }
 

@@ -23,10 +23,12 @@ live-reloaded TOML tokens instead of hard-coded numbers.
 > **Markhor 0.1.1** (2026-12-17) — the current release, fixing the
 > fresh-install bugs a real server caught in 0.1 (a dependency that
 > blocked Ubuntu, black Dock corners on older Xorg, hidden desktop
-> widgets). **0.1.2 is in development** on `dev` (redesigned Minimal
-> login screens), not a published download yet.
-> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.2, …**
-> Website: https://mahtab2003.github.io/markhor-website/
+> widgets). **0.1.3 is in development** on `dev` (the 0.1.2 Minimal
+> login redesign, desktop-widget switches in Settings, Notice
+> Center and Weather spacing fixes, six new Markhor logo
+> wallpapers), not a published download yet.
+> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.1.3, 0.2, …**
+> Website: https://markhor.nxtsdev.com/
 > The long 0.0.x series before it is development history,
 > recorded version by version in `STATUS.md`, known limits
 > included. Markhor is usable and heavily proof-tested (hundreds

@@ -169,11 +169,29 @@ need('m.settings_control_height' in settings
      'settings h24 literal controls back')
 appkit = read('crates/markhor-appkit/src/lib.rs')
 need('pub fn two_line_card_geom' in appkit
-     and 'let pad_y = m.spacing_sm' in appkit,
+     and 'let pad_y = spacing_sm.max(0)' in appkit
+     and 'pub fn text_line_px' in appkit
+     and '96.0 / 72.0' in appkit,
      'appkit two_line_card_geom balanced padding missing')
+# 2026-12-17: this gate used to REQUIRE the points-as-
+# pixels formula (spacing_sm + small_ceil + spacing_xs)
+# that shipped 4 px under the Weather value ink. Assert
+# the real arithmetic instead: line boxes cover the
+# measured Inter logical lines (17 @10pt, 19 @11pt),
+# card 58 at default, strip below the card grid.
+def text_line_px(size, lhf=1.35):
+    return math.ceil(size * 96 / 72 * lhf - 1e-9)
+need((text_line_px(10), text_line_px(11)) == (18, 20),
+     'text_line_px default lines changed')
+need(text_line_px(10) >= 17 and text_line_px(11) >= 19,
+     'line boxes no longer cover measured Inter lines')
+_card = 8 + text_line_px(10) + 4 + text_line_px(11) + 8
+need(_card == 58, f'two-line card {_card} != 58')
 weather = read('crates/markhor-weather/src/main.rs')
-need('card_value_off = spacing_sm + small_ceil + spacing_xs' in weather,
-     'weather card value offset')
+need('two_line_card_geom_for' in weather
+     and 'let small_ceil' not in weather
+     and 'let font_ceil' not in weather,
+     'weather must use the shared real-line card, no points-as-pixels')
 need('(gy + 3)' not in weather,
      'weather label 3px top padding regressed')
 for path, bad in [

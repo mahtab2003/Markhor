@@ -872,7 +872,14 @@ fn edit_summary(rotate: i32, crop_dims: Option<(u32, u32)>, brightness: i32, con
 // v0.0.160: two small lines (summary + timestamp)
 // must fit the pitch at font_size 17; the token
 // pitch (30) still wins at the default size.
-fn hist_pitch(m: &markhor_theme::Metrics) -> i32 { m.list_row_height.max(2 * (m.small_font_size * m.line_height_factor).ceil() as i32 + 2) }
+// 2026-12-17 (Weather spacing sweep, same defect):
+// two small lines on a 30 pitch with a 14 px advance —
+// points read as pixels (Inter 10 pt logical line 17).
+// Real line boxes: timestamp at line+xs, pitch 44 at
+// default; fewer rows fit and the rest scroll, which
+// this list already does correctly.
+fn hist_ts_off(m: &markhor_theme::Metrics) -> i32 { markhor_appkit::text_line_px(m.small_font_size, m.line_height_factor) + m.spacing_xs }
+fn hist_pitch(m: &markhor_theme::Metrics) -> i32 { m.list_row_height.max(hist_ts_off(m) + markhor_appkit::text_line_px(m.small_font_size, m.line_height_factor) + m.spacing_xs) }
 
 fn hist_max(total: usize, visible: i32) -> i32 {
     if visible <= 0 {
@@ -3872,7 +3879,7 @@ impl Photos {
                 .skip(off).take(visible.max(0) as usize).cloned().collect();
             for e in &entries {
                 markhor_render::draw_text_box(ctx, px as f64, cy as f64, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.summary, false);
-                markhor_render::draw_text_box(ctx, px as f64, (cy + 14.max((m.small_font_size * m.line_height_factor).ceil() as i32)) as f64, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_ts(e.ts), false);
+                markhor_render::draw_text_box(ctx, px as f64, (cy + hist_ts_off(&m)) as f64, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_ts(e.ts), false);
                 cy += hist_pitch(&m);
             }
             if self.hist_scrollbar_shown(m) {
@@ -5784,10 +5791,10 @@ mod tests {
         assert!(hist_scrollbar(736, 228, 462, 3, 3, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = hist_scrollbar(736, 228, 462, 3, 8, 0, &markhor_theme::Metrics::default()).expect("scrollbar");
         assert_eq!((sb.track_x, sb.track_y, sb.track_h, sb.max_off, sb.page),
-                   (969, 462, 86, 5, 3));
+                   (969, 462, 128, 5, 3)); // 2026-12-17 pitch 44
         assert_eq!(sb.thumb_y, 462);
         let end = hist_scrollbar(736, 228, 462, 3, 8, 5, &markhor_theme::Metrics::default()).expect("scrollbar");
-        assert_eq!(end.thumb_y + end.thumb_h, 462 + 86);
+        assert_eq!(end.thumb_y + end.thumb_h, 462 + 128);
         // Offsets clamp at both ends in the geometry.
         let over = hist_scrollbar(736, 228, 462, 3, 8, 99, &markhor_theme::Metrics::default()).expect("scrollbar");
         assert_eq!(over.thumb_y, end.thumb_y);
