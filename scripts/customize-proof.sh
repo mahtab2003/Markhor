@@ -5,7 +5,9 @@
 # docs/screenshots/v0.0.6/:
 #   panel_height token  -> the panel window really becomes 40px
 #   dock icon_size      -> the Dock window really grows
-#   wallpaper (dark)    -> desktop pixels really darken (WM log line)
+#   wallpaper           -> fresh profile is Markhor Highlands, an
+#                          explicitly chosen Aurora pair then really
+#                          darkens the desktop in Dark (WM log lines)
 #   accent token        -> the calendar widget's today-circle turns red
 #   font_size token     -> Settings re-renders with different pixels
 set -e
@@ -71,12 +73,29 @@ echo "dock icon_size 64 -> dock window height $DH0 -> $DH1"
 [ "$DH1" -gt "$DH0" ] || { echo "CUSTOMIZE_FAIL: dock did not grow"; exit 1; }
 echo "CUSTOMIZE_DOCK_OK"
 
-# 3. Wallpaper: dark mode selects aurora-dark; WM must render it and
-#    the desktop must actually get darker.
-MEAN0=$(convert docs/screenshots/v0.0.6/customize-before.png -crop 300x200+40+500 +repage -colorspace Gray -format "%[fx:mean]" info:)
+# 3. Wallpaper. A fresh profile (nothing stored) starts on
+#    Markhor's own Highlands, Light and Dark alike -- a single
+#    wallpaper, not a pair, so Dark must NOT swap it away.
+grep "WALLPAPER_OK" /tmp/markhor-cust-session.log | tail -1 | grep -q "image:markhor-highlands.png" || { echo "CUSTOMIZE_FAIL: fresh profile is not Highlands"; grep WALLPAPER /tmp/markhor-cust-session.log | tail -5; exit 1; }
 markhorctl theme set-mode dark >/dev/null
 sleep 3
-grep -q "WALLPAPER_OK image:aurora-dark.png" /tmp/markhor-cust-session.log || { echo "CUSTOMIZE_FAIL: dark wallpaper not rendered"; tail -5 /tmp/markhor-cust-session.log; exit 1; }
+grep "WALLPAPER_OK" /tmp/markhor-cust-session.log | tail -1 | grep -q "image:markhor-highlands.png" || { echo "CUSTOMIZE_FAIL: Dark swapped the single default away"; grep WALLPAPER /tmp/markhor-cust-session.log | tail -5; exit 1; }
+shot customize-highlands-dark.png
+markhorctl theme set-mode light >/dev/null
+sleep 3
+echo "CUSTOMIZE_DEFAULT_WALLPAPER_OK markhor-highlands.png light+dark"
+#    Then an EXPLICIT choice still works live: pick the Aurora
+#    pair the way Settings writes it (wallpapers.toml [default]),
+#    the WM must render Aurora Light, Dark must swap the pair to
+#    Aurora Dark, and the desktop must actually get darker.
+printf '[default]\nsource = "image"\nfile = "aurora-light.png"\nmode = "fill"\n' > "$HOME/.config/markhor/wallpapers.toml"
+sleep 3
+grep "WALLPAPER_OK" /tmp/markhor-cust-session.log | tail -1 | grep -q "image:aurora-light.png" || { echo "CUSTOMIZE_FAIL: chosen Aurora Light not rendered"; grep WALLPAPER /tmp/markhor-cust-session.log | tail -5; exit 1; }
+shot customize-aurora-light.png
+MEAN0=$(convert docs/screenshots/v0.0.6/customize-aurora-light.png -crop 300x200+40+500 +repage -colorspace Gray -format "%[fx:mean]" info:)
+markhorctl theme set-mode dark >/dev/null
+sleep 3
+grep "WALLPAPER_OK" /tmp/markhor-cust-session.log | tail -1 | grep -q "image:aurora-dark.png" || { echo "CUSTOMIZE_FAIL: dark wallpaper not rendered"; tail -5 /tmp/markhor-cust-session.log; exit 1; }
 shot customize-dark.png
 MEAN1=$(convert docs/screenshots/v0.0.6/customize-dark.png -crop 300x200+40+500 +repage -colorspace Gray -format "%[fx:mean]" info:)
 echo "desktop mean brightness $MEAN0 -> $MEAN1"

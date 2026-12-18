@@ -1524,7 +1524,9 @@ impl Theme {
                 icon_theme: "WhiteSur".into(),
                 cursor_theme: "WhiteSur".into(),
                 cursor_size: 24,
-                wallpaper: "aurora-dark.png".into(),
+                // One own default for Light and Dark
+                // (wallpaper::DEFAULT_WALLPAPER).
+                wallpaper: wallpaper::DEFAULT_WALLPAPER.into(),
                 gtk_theme: "Markhor".into(),
                 colors: Colors {
                     background: "#1e1e1e".into(),
@@ -1540,7 +1542,10 @@ impl Theme {
                     selection: "#0a84ff".into(),
                     shadow: "#000000".into(),
                     menu_background: "#2c2c2e".into(),
-                    wallpaper_fallback: "#0b1026".into(),
+                    // Highlands dusk indigo (sampled
+                    // sky/ridge), same in Light: Fit
+                    // bars and loading match the image.
+                    wallpaper_fallback: "#14122e".into(),
                 },
                 metrics: None,
             },
@@ -1550,7 +1555,11 @@ impl Theme {
                 icon_theme: "WhiteSur".into(),
                 cursor_theme: "WhiteSur".into(),
                 cursor_size: 32,
-                wallpaper: "aurora-dark.png".into(),
+                // Onyx, not Highlands: near-black with a
+                // quiet mark, so white desktop text and
+                // icons keep maximum contrast and nothing
+                // bright sits behind them.
+                wallpaper: "markhor-onyx.png".into(),
                 gtk_theme: "HighContrast".into(),
                 colors: Colors {
                     background: "#000000".into(),
@@ -1576,7 +1585,7 @@ impl Theme {
                 icon_theme: "WhiteSur".into(),
                 cursor_theme: "WhiteSur".into(),
                 cursor_size: 24,
-                wallpaper: "aurora-light.png".into(),
+                wallpaper: wallpaper::DEFAULT_WALLPAPER.into(),
                 gtk_theme: "Markhor".into(),
                 colors: Colors {
                     background: "#f5f5f7".into(),
@@ -1596,7 +1605,7 @@ impl Theme {
                     selection: "#0071e3".into(),
                     shadow: "#000000".into(),
                     menu_background: "#fcfcfd".into(),
-                    wallpaper_fallback: "#dfe8f5".into(),
+                    wallpaper_fallback: "#14122e".into(),
                 },
                 metrics: None,
             },
@@ -1649,32 +1658,44 @@ impl Theme {
     pub fn load() -> Theme {
         let path = markhor_core::config_file("theme.toml");
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(mut t) = text.parse::<toml::Table>() {
-                let mode = t
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("light")
-                    .to_string();
-                let mut base = Theme::builtin(&mode);
-                // Merge known scalar fields.
-                let merged = serde_json::to_value(&base).unwrap_or_default();
-                let file_json = serde_json::to_value(&t.clone()).unwrap_or_default();
-                let mut obj = merged.as_object().cloned().unwrap_or_default();
-                if let Some(fo) = file_json.as_object() {
-                    for (k, v) in fo {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
-                if let Ok(theme) =
-                    serde_json::from_value::<Theme>(serde_json::Value::Object(obj))
-                {
-                    base = theme;
-                }
-                let _ = &mut t;
-                return base;
+            if let Some(theme) = Theme::from_file_text(&text) {
+                return theme;
             }
         }
         Theme::builtin("light")
+    }
+
+    /// theme.toml text merged over the builtin for its
+    /// mode (pure half of [`Theme::load`], so precedence is
+    /// testable without touching a real config dir). Every
+    /// field the file stores wins over the builtin — in
+    /// particular a stored `wallpaper`, so changing the
+    /// builtin default never overwrites a choice an
+    /// existing profile already has on disk. None only
+    /// when the text is not TOML at all.
+    pub fn from_file_text(text: &str) -> Option<Theme> {
+        let t = text.parse::<toml::Table>().ok()?;
+        let mode = t
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("light")
+            .to_string();
+        let mut base = Theme::builtin(&mode);
+        // Merge known scalar fields.
+        let merged = serde_json::to_value(&base).unwrap_or_default();
+        let file_json = serde_json::to_value(&t).unwrap_or_default();
+        let mut obj = merged.as_object().cloned().unwrap_or_default();
+        if let Some(fo) = file_json.as_object() {
+            for (k, v) in fo {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        if let Ok(theme) =
+            serde_json::from_value::<Theme>(serde_json::Value::Object(obj))
+        {
+            base = theme;
+        }
+        Some(base)
     }
 
     pub fn save(&self) -> std::io::Result<()> {

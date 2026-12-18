@@ -6,7 +6,7 @@ mode = "light"
 icon_theme = "WhiteSur"
 cursor_theme = "WhiteSur"
 cursor_size = 24
-wallpaper = "aurora-light.png"
+wallpaper = "markhor-highlands.png"
 gtk_theme = "Markhor"
 
 [colors]
@@ -23,7 +23,7 @@ traffic_max = "#28c840"
 selection = "#0071e3"
 shadow = "#000000"
 menu_background = "#fcfcfd"
-wallpaper_fallback = "#dfe8f5"
+wallpaper_fallback = "#14122e"
 
 [metrics]
 animation_ms = 160

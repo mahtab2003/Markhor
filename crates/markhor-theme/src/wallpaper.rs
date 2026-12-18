@@ -291,6 +291,20 @@ impl Spec {
     }
 }
 
+/// The wallpaper a fresh profile starts with (owner,
+/// 2026-12-18: one of Markhor's own wallpapers by default,
+/// in the release and on Markhor OS). Highlands — mountain
+/// dusk, the markhor mark as the moon — for BOTH Light and
+/// Dark: one consistent identity, no light/dark pair swap.
+/// It is not a paired spec, so an appearance switch leaves
+/// it exactly as it is. High Contrast starts on Onyx
+/// instead (near-black, quiet mark) so white desktop text
+/// keeps maximum contrast; see Theme::builtin.
+/// Only a profile with nothing stored sees this: a
+/// wallpapers.toml default/Place override, or a wallpaper
+/// field stored in theme.toml, always wins.
+pub const DEFAULT_WALLPAPER: &str = "markhor-highlands.png";
+
 pub fn is_aurora_pair(file: &str) -> bool {
     let base = Path::new(file)
         .file_name()
@@ -644,8 +658,9 @@ pub fn wallpaper_files() -> Vec<String> {
 /// listing it twice would duplicate the tile); the user
 /// file itself is never touched. Only names actually
 /// present are returned, so there are no ghost tiles for
-/// a missing Aurora. The Aurora pair leads Built-in when
-/// present; the rest sort by name.
+/// a missing file. The default wallpaper (Highlands)
+/// leads Built-in when present, then the Aurora pair;
+/// the rest sort by name.
 pub fn classify_wallpaper_names(
     user: Vec<String>,
     system: Vec<String>,
@@ -660,7 +675,7 @@ pub fn classify_wallpaper_names(
     builtin.sort();
     builtin.dedup();
     let mut ordered: Vec<String> = Vec::new();
-    for aurora in ["aurora-light.png", "aurora-dark.png"] {
+    for aurora in [DEFAULT_WALLPAPER, "aurora-light.png", "aurora-dark.png"] {
         if let Some(i) = builtin.iter().position(|n| n == aurora) {
             ordered.push(builtin.remove(i));
         }
@@ -894,17 +909,19 @@ mod tests {
     #[test]
     fn wallpaper_provenance_no_ghosts_user_shadows_once() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // Shipped set is Built-in (Aurora pair first, then
-        // sorted logo wallpapers); nothing leaks into Your
+        // Shipped set is Built-in (the Highlands default
+        // first, then the Aurora pair, then sorted logo
+        // wallpapers); nothing leaks into Your
         // Pictures, non-images dropped, duplicates gone.
         let (user, builtin) = classify_wallpaper_names(
             vec![],
             v(&["markhor-onyx.png", "aurora-dark.png", "notes.txt",
-                "aurora-light.png", "markhor-onyx.png", "markhor-crimson.png"]),
+                "aurora-light.png", "markhor-onyx.png", "markhor-crimson.png",
+                "markhor-highlands.png"]),
         );
         assert!(user.is_empty());
-        assert_eq!(builtin, v(&["aurora-light.png", "aurora-dark.png",
-            "markhor-crimson.png", "markhor-onyx.png"]));
+        assert_eq!(builtin, v(&["markhor-highlands.png", "aurora-light.png",
+            "aurora-dark.png", "markhor-crimson.png", "markhor-onyx.png"]));
         // No ghost tiles when Aurora is absent.
         let (_, builtin) = classify_wallpaper_names(vec![], v(&["markhor-onyx.png"]));
         assert_eq!(builtin, v(&["markhor-onyx.png"]));
@@ -917,5 +934,88 @@ mod tests {
         );
         assert_eq!(user, v(&["holiday.jpg", "markhor-onyx.png"]));
         assert_eq!(builtin, v(&["aurora-light.png"]));
+    }
+
+    #[test]
+    fn fresh_profile_defaults_to_highlands_light_and_dark() {
+        // Nothing stored anywhere: empty store over the
+        // builtin theme is exactly a fresh profile.
+        let store = Store::default();
+        for mode in ["light", "dark"] {
+            let theme = crate::Theme::builtin(mode);
+            assert_eq!(theme.wallpaper, DEFAULT_WALLPAPER, "{}", mode);
+            assert_eq!(store.effective(0, &theme).image_file(),
+                Some("markhor-highlands.png"), "{}", mode);
+            assert_eq!(store.effective_default(&theme).image_file(),
+                Some("markhor-highlands.png"), "{}", mode);
+        }
+        // Single wallpaper, not a pair: an appearance
+        // switch never swaps it for something else.
+        let spec = Spec::image(DEFAULT_WALLPAPER);
+        assert!(!spec.change_with_appearance);
+        assert_eq!(spec.resolved_for_mode("dark").image_file(),
+            Some("markhor-highlands.png"));
+        assert_eq!(spec.resolved_for_mode("light").image_file(),
+            Some("markhor-highlands.png"));
+        // Fit/Centre surround and the undecodable-image
+        // colour match the dusk image in both modes, not
+        // the old pale Aurora blue.
+        assert_eq!(crate::Theme::builtin("light").colors.wallpaper_fallback,
+            crate::Theme::builtin("dark").colors.wallpaper_fallback);
+        assert_ne!(crate::Theme::builtin("light").colors.wallpaper_fallback,
+            "#dfe8f5");
+        // High Contrast: Onyx on black, for maximum
+        // contrast under white desktop text.
+        let hc = crate::Theme::builtin("high-contrast");
+        assert_eq!(hc.wallpaper, "markhor-onyx.png");
+        assert_eq!(hc.colors.wallpaper_fallback, "#000000");
+        assert_eq!(store.effective(0, &hc).image_file(),
+            Some("markhor-onyx.png"));
+    }
+
+    #[test]
+    fn stored_wallpaper_choices_beat_the_new_default() {
+        let light = crate::Theme::builtin("light");
+        let dark = crate::Theme::builtin("dark");
+        // wallpapers.toml [default] wins, in both modes,
+        // for the desktop and for lock/saver
+        // (effective_default).
+        let s = Store::parse(
+            "[default]\nsource = \"image\"\nfile = \"my-photo.jpg\"\nmode = \"fit\"\n");
+        for theme in [&light, &dark] {
+            assert_eq!(s.effective(0, theme).image_file(), Some("my-photo.jpg"));
+            assert_eq!(s.effective(3, theme).image_file(), Some("my-photo.jpg"));
+            assert_eq!(s.effective_default(theme).image_file(), Some("my-photo.jpg"));
+        }
+        assert_eq!(s.effective(0, &light).mode, Mode::Fit);
+        // A per-Place override wins on its Place only; a
+        // Place with nothing stored gets the new default.
+        let s = Store::parse(
+            "[space.1]\nsource = \"image\"\nfile = \"aurora-light.png\"\nmode = \"fill\"\n");
+        assert_eq!(s.effective(1, &light).image_file(), Some("aurora-light.png"));
+        assert_eq!(s.effective(0, &light).image_file(),
+            Some("markhor-highlands.png"));
+        // An explicit Aurora choice still pairs with
+        // appearance, exactly as before.
+        assert_eq!(s.effective(1, &dark).image_file(), Some("aurora-dark.png"));
+        // Solid/gradient defaults are choices too.
+        let s = Store::parse(
+            "[default]\nsource = \"solid\"\ncolor = \"#0a4d8c\"\nmode = \"fill\"\n");
+        assert_eq!(s.effective(0, &light).image_file(), None);
+        // A wallpaper stored in theme.toml (including one
+        // an older build saved) wins over the new builtin.
+        let stored = crate::Theme::from_file_text(
+            "mode = \"light\"\nwallpaper = \"aurora-light.png\"\n").unwrap();
+        assert_eq!(stored.wallpaper, "aurora-light.png");
+        assert_eq!(Store::default().effective(0, &stored).image_file(),
+            Some("aurora-light.png"));
+        let stored = crate::Theme::from_file_text(
+            "mode = \"dark\"\nwallpaper = \"holiday.jpg\"\n").unwrap();
+        assert_eq!(Store::default().effective(0, &stored).image_file(),
+            Some("holiday.jpg"));
+        // A theme.toml with no wallpaper field at all is a
+        // profile that never chose one: new default.
+        let bare = crate::Theme::from_file_text("mode = \"dark\"\n").unwrap();
+        assert_eq!(bare.wallpaper, "markhor-highlands.png");
     }
 }

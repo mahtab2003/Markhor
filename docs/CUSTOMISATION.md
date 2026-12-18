@@ -123,7 +123,7 @@ All colours are `#rrggbb` hex strings.
 | `traffic_min` | `#febc2e` | `#febc2e` | Minimise button |
 | `traffic_max` | `#28c840` | `#28c840` | Maximise button |
 | `shadow` | `#000000` | `#000000` | Window shadow colour |
-| `wallpaper_fallback` | `#dfe8f5` | `#0b1026` | Surround colour for Fit/Centre wallpapers (when the spec has no `bg`) and the desktop colour if a wallpaper cannot decode |
+| `wallpaper_fallback` | `#14122e` | `#14122e` | Surround colour for Fit/Centre wallpapers (when the spec has no `bg`) and the desktop colour if a wallpaper cannot decode |
 
 Other `theme.toml` fields: `name`, `mode` (`light`, `dark`,
 `high-contrast`), `icon_theme`, `cursor_theme`, `cursor_size`,
@@ -148,6 +148,18 @@ happens only when you press Set, so Cancel changes nothing.
 Photos → Set as Wallpaper registers the photo the same way and
 applies it to all Places. The lock screen and screen saver show
 the same spec (blurred).
+
+A fresh profile starts on **Markhor Highlands**
+(`markhor-highlands.png`, one of Markhor's own wallpapers) in
+both Light and Dark — a single wallpaper, not a light/dark
+pair, so switching appearance does not swap it. High Contrast
+starts on Markhor Onyx for maximum contrast under desktop
+text. This is only the starting point for a profile with
+nothing stored: a `wallpapers.toml` default or Place override,
+or a `wallpaper` already stored in `theme.toml`, always wins,
+so an existing choice is never overwritten by an update. The
+Aurora Light/Dark pair is still built in and still swaps with
+appearance when you pick it.
 
 ```toml
 [default]

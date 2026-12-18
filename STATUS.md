@@ -22476,3 +22476,96 @@ especially from Arch testing — would be genuinely useful.**
   a genuinely big milestone, his call. 1.0 is far away. Verified
   2026-12-18 with `dpkg --compare-versions`: 0.1.4 < 0.1.4.1 <
   0.1.4.2 < 0.1.5, so apt upgrades sort correctly.
+
+## Default wallpaper is Markhor Highlands — unversioned dev batch (2026-12-18)
+
+Mehtab (2026-12-18): *"desktop shall use one of our own
+wallpapers as default in release and on os"*. Desktop half
+done here; no version bump, no release, not installed
+anywhere — it rides the next release batch.
+
+- **Choice: Markhor Highlands** (`markhor-highlands.png`,
+  mountain dusk, the markhor mark as the moon), one single
+  wallpaper for **both Light and Dark** — consistent
+  identity, no light/dark pair swap, so switching appearance
+  never changes the desktop picture. In Light the opaque
+  white menu bar, widgets and Dock read cleanly over the dark
+  sky (inspected screenshots, not assumed). **High Contrast
+  starts on Markhor Onyx** instead: near-black, quiet mark,
+  maximum contrast under white desktop text, nothing bright
+  behind it.
+- **One constant:** `wallpaper::DEFAULT_WALLPAPER`, used by
+  the Light/Dark builtins and by the Built-in gallery order
+  (Highlands first, then the Aurora pair, then the rest).
+  `wallpaper_fallback` is now Highlands dusk indigo
+  `#14122e` in Light and Dark (sampled sky/ridge; was pale
+  `#dfe8f5` / `#0b1026`), so Fit/Centre bars, loading and an
+  undecodable image match the picture. High Contrast keeps
+  `#000000`. The Markhor Light/Dark theme presets and the
+  opt-in LightDM greeter config follow; Sahara, Midnight
+  Teal and the explicit Settings appearance presets
+  (Aurora Light/Dark, Graphite, Rose, Forest, Midnight) are
+  deliberate choices and are unchanged.
+- **Existing choices are never overwritten.** Only a profile
+  with nothing stored sees the new default — that is the
+  point of a default. Unit-tested precedence
+  (`stored_wallpaper_choices_beat_the_new_default`):
+  `wallpapers.toml` `[default]` wins in both modes for
+  desktop and lock/saver, a per-Place override wins on its
+  Place, an explicit Aurora choice still pairs with
+  appearance, solid defaults stay, and a `wallpaper` stored
+  in `theme.toml` (including one an older build saved) wins
+  over the new builtin. `Theme::load`'s merge was extracted
+  as pure `Theme::from_file_text` so that is testable without
+  touching a real config dir. Honest consequence: a profile
+  whose `theme.toml` already stores `aurora-light.png` from
+  an older build keeps Aurora until its owner picks
+  Highlands in Settings — an update does not repaint
+  anyone's desktop unasked.
+- **Lock, saver and login follow automatically**, verified in
+  code and on screen: lock/saver render the effective spec,
+  login `background = "wallpaper"` is the desktop's, and the
+  shipped LightDM greeter config now names Highlands.
+- **A real test defect found by the dark default:**
+  `center_cards_paint_with_balanced_ink` stood the Notice
+  Center backdrop in as bare `wallpaper_fallback` and counted
+  anything under 200 as ink — with a dark dusk fallback it
+  counted the backdrop itself. Live, node 1 paints the
+  frosted wallpaper under a `menu_background` translucency
+  veil (0.72), so the test now paints that real backdrop and
+  thresholds ink at 160. The rendered Light cards over dusk
+  were inspected: header, DND line and cards all legible.
+- **Proofs.** New `scripts/default-wallpaper-proof.sh`
+  (fresh profile, no `theme.toml`/`wallpapers.toml` seeded,
+  demo Alex, 1280x800): `DEFAULT_WALLPAPER_PROOF_OK` — WM log
+  `WALLPAPER_OK image:markhor-highlands.png|fill||fixed` in
+  Light and again in Dark, desktop region pixels exactly
+  Highlands (36,29,69) vs Aurora Light (152,207,201), lock
+  backdrop dusk, then an explicit Aurora choice renders and
+  pairs to Aurora Dark. Screenshots inspected:
+  `docs/screenshots/dev-default-wallpaper/` (desktop light,
+  desktop dark, lock, notice cards). Caveat, stated: at
+  1280x800 the default clock/calendar widgets overlap the
+  right edge of the moon — the mark still reads, but it is
+  not a clean hero shot at that size.
+  `scripts/customize-proof.sh` step 3 no longer assumes a
+  fresh profile darkens into Aurora: it asserts fresh
+  Highlands in Light and Dark, then chooses the Aurora pair
+  the way Settings writes it and keeps the original live
+  darken measurement. It was not run end-to-end here (its
+  later steps need a terminal/ImageMagick gate box); the
+  same sequence is run live by the new proof. v228-v233
+  proofs seed `wallpaper = "aurora-*.png"` explicitly and
+  v229 clicks Aurora by name, so they are not broken by the
+  default change and were left alone.
+- **Tests: 607 passed / 0 failed** (`cargo test --workspace`,
+  605 + 2 new).
+- **Markhor OS (not edited here):** its skel seeds no Markhor
+  theme/wallpaper config, so a fresh OS user inherits this
+  desktop default, and its LightDM greeter config is copied
+  from the Markhor .deb, so login follows too — once the OS
+  is rebuilt with a .deb containing this batch. Two OS-side
+  spots still name Aurora explicitly and need the OS task's
+  decision: the GRUB background copy in `build.sh` and the
+  Calamares welcome image in `config/calamares/apply.py`
+  (both `aurora-dark.png`).

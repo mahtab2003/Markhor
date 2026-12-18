@@ -1656,10 +1656,19 @@ mod tests {
         let button;
         {
             let ctx = cairo::Context::new(&surf).unwrap();
-            // The frosted backdrop the cards sit on live,
-            // stood in for by the wallpaper fallback colour
-            // (flat menu_background would hide the cards).
+            // The backdrop the cards sit on live, painted
+            // the way draw_center node 1 paints it: the
+            // wallpaper (stood in for by its fallback
+            // colour) under the menu_background translucency
+            // veil. The veil matters since the default
+            // wallpaper became dark Highlands dusk in Light
+            // too — bare fallback is ink-dark and is NOT
+            // what a user sees behind the header.
             markhor_render::set(&ctx, t.colors.c(&t.colors.wallpaper_fallback));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            markhor_render::set(&ctx, t.colors.c(&t.colors.menu_background)
+                .with_alpha(m.effective_translucency_alpha()));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
             paint_center_header(&ctx, &m, &t, true);
@@ -1684,6 +1693,11 @@ mod tests {
             println!("proof written to {path}");
         }
         // Dark-ink row bands in a zone (ARGB32, little-endian).
+        // Threshold 160: text/text_secondary ink cores sit
+        // well below it, while the veiled dusk backdrop
+        // (~187-195) and the light cards above it do not
+        // count as ink (200 counted the backdrop itself
+        // once the default wallpaper went dark).
         let stride = surf.stride() as usize;
         let data = surf.data().unwrap();
         let bands = |x0: i32, x1: i32, y0: i32, y1: i32| -> Vec<(i32, i32)> {
@@ -1691,7 +1705,7 @@ mod tests {
             for y in y0..y1 {
                 let dark = (x0..x1).any(|x| {
                     let i = y as usize * stride + x as usize * 4;
-                    data[i].max(data[i + 1]).max(data[i + 2]) < 200
+                    data[i].max(data[i + 1]).max(data[i + 2]) < 160
                 });
                 if dark {
                     match out.last_mut() {
