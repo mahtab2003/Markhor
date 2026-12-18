@@ -22,6 +22,11 @@ unchecked box plainly instead.
   README, downloads page and manual (GPL-3.0 §§15–16 aligned).
 - **Hobby + AI-assisted coding, human-directed** note stays visible.
 - Versioning upward from 0.1 (0.1, 0.1.1, 0.1.2, 0.2, …).
+- **Batch changes, version only on release** (Mehtab, 2026-12-18):
+  work stays unversioned in dev, no bump per fix round; the version
+  bumps only when publishing a release, with one real changelog for
+  the whole batch. Next public release is 0.1.4 after Mehtab's RDP
+  playtest; after that, changes batch in dev toward 0.2.
 - Local full history is never copied
   public blind: scrub IPs/server details first.
 
