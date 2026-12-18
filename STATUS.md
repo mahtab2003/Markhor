@@ -22363,3 +22363,98 @@ session; existing services verified identical before and
 after (same PIDs, WireGuard listening), compositor-off
 smoke + Dock perf above. Owner playtest remains the
 acceptance gate; not accepted.
+
+## X.Org Server 26.1.0 compatibility — tested, no code change (2026-12-18)
+
+X.Org Server 26.1.0 was released on 16 December 2026. We tested
+Markhor 0.1.4 (the `dev` build; the downloadable release is still
+0.1.1) against it the same week, before distributions ship it —
+most still ship the 21.1 series, which remains our daily tested
+server; Arch has 26.1 in testing. **Result: no Markhor breakage
+found, and no code change or version bump was needed.** Read the
+limits below before quoting that: this was Xvfb, not real hardware.
+
+**What was tested.** The official `xorg-server-26.1.0.tar.xz`
+tarball from xorg.freedesktop.org, SHA-256 verified
+(`c6733ccc…f1c`), built from source as Xvfb only (meson, release;
+no GLX/DRI/glamor — this build box has no GPU stack). The wire
+release number was confirmed in every stage: **12601000**, against
+12101011 for the system 21.1 Xvfb used for parity checks. The
+existing 0.1.4 release binaries ran unmodified; nothing was
+rebuilt for the new server. Screenshots were inspected visually,
+and every stage's logs were grepped for X protocol errors and
+panics: **zero**, in every stage.
+
+- **Full session, compositor off — pass.** Nine components up in
+  about a second at 1280×720; menu bar, Dock, widgets, wallpaper,
+  rounded SHAPE corners, no black or square spaces, correct
+  `_NET_WORKAREA`, no supervisor restarts.
+- **Compositor on — pass.** Forced on (auto correctly detects no
+  DRI3 on Xvfb and stays off, exactly as on 21.1). Composite,
+  DAMAGE, XFixes and RENDER exercised for real: live damage from a
+  redrawing core X client, last paint area 48,400 px of 1,024,000
+  (region-scoped, not full-screen), soft shadows, framed native
+  and core-X clients, no black slab.
+- **Dock performance — no regression visible.** The usual
+  magnification sweep held its 60 Hz cadence: median frame
+  interval 16.71 ms, **58.5 fps overall while the box was under
+  heavy parallel load** (load 2.64), no pointer backlog growth.
+  That is not a claim that 26.1 is faster — the 21.1 comparison
+  run minutes later hit a load spike, so a clean A/B still needs
+  a quiet machine.
+- **Idle lock — pass, real cycle.** MIT-SCREEN-SAVER is Markhor's
+  only idle source, so this was the audit's top risk. It is present
+  on 26.1, idle time tracked exactly, and an unattended session
+  locked itself on schedule. Lock screen and System Settings both
+  rendered complete.
+- **Cursors, BIG-REQUESTS, input — pass.** Themed cursor really
+  changes shape on a resize grip (checked by image, not by
+  property); the core `cursor` font fallback still opens. Every
+  full-width present already exceeds the core request limit, so
+  BIG-REQUESTS was exercised throughout. XTEST pointer sweeps and
+  clicks, XC-MISC present, `-ac` still accepted.
+
+**Why no code change was needed.** A grep audit of the whole tree
+found nothing that relies on what 26.1 changed: Markhor is a
+native-endian pure-Rust x11rb client (no byte-swapped clients), all
+text is client-side Pango/Cairo/fontconfig (no font server, no core
+text fonts — the `cursor` font is a last-resort fallback only), it
+does no DPMS, reads no X server log path, sets no server flags,
+never launches or configures an X server, and makes **no exact
+extension version equality check anywhere** — it asks for old
+versions (XFixes 4.0/5.0, RENDER 0.11, DAMAGE 1.1) and discards
+the replies. The package does not even depend on a server package,
+let alone pin a version. The extensions it does need (BIG-REQUESTS,
+SHAPE, XFixes, RENDER, Composite, DAMAGE, MIT-SCREEN-SAVER, RandR,
+XC-MISC) are all present in 26.1. So there is nothing to bump a
+version for; a bump would imply a fix that does not exist.
+
+**One real 26.1 quirk, Xvfb only.** The new Xvfb CRTC code
+publishes a fixed **1280×1024 RandR mode/CRTC regardless of the
+requested screen** — checked at 800×600, 1280×720, 1280×800,
+1280×1024 and 1920×1080. The root window is always exactly the
+size requested, and Markhor sizes the WM, menu bar, Dock,
+wallpaper and lock off the root, so the desktop is unaffected and
+every screenshot is correct. The residual risk is narrower: on
+26.1 Xvfb, Settings → Displays may show that phantom 1280×1024
+mode for a differently sized desktop, and a saved `xrandr` mode
+could act on it. That could not be exercised here (no
+`xrandr`/`xinput` CLI on the test box), so it is flagged, not
+proven either way. Real Xorg is a different DDX and is not
+implicated by this finding. Smaller notes: default Xvfb topology
+is still a single CRTC/output named `screen`; the pointer now
+reports 13 buttons instead of 10, with no Markhor effect observed.
+
+**Not proven.** Real Xorg 26.1 on hardware — GPU/DRI3 advertising
+(and therefore compositor auto mode on a real GPU), DPMS (absent
+on Xvfb by upstream design, both servers), drivers, input devices.
+The full daily-driver gate under 26.1: Firefox/GTK/Qt clients,
+clipboard, notifications, Places/Mission Deck and logout were not
+run (a reduced equivalent — full session plus Settings, Calculator
+and Notes together, compositor on and off, lock cycle — passed).
+Explicitly configured multi-CRTC. Settings Displays/Mouse/Keyboard
+CLI parsing against 26.1. PAM unlock (not server-dependent). A
+quiet-machine Dock A/B. None of these touch a path the audit found
+26.1-sensitive, but unproven is unproven: **21.1 is the server
+Markhor is daily tested on, and a real-hardware 26.1 report —
+especially from Arch testing — would be genuinely useful.**
