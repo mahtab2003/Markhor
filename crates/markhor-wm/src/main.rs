@@ -3848,7 +3848,9 @@ impl Wm {
                     0x1000_0000 + *w as u64,
                     Bounds::new(*cx, cy + off_i, tile_w, tile_h + 30),
                     ver("mc-tile", &|v: &mut VersionBuilder| {
-                        v.str(title).str(class).bool(reduced);
+                        v.str(title).str(class).bool(reduced)
+                            // Live Calendar icon tile (no thumbnail).
+                            .str(&markhor_render::dynamic_icon_version(class, ""));
                         match thumb_dims {
                             Some((tw, th)) => {
                                 v.bool(true).i32(tw).i32(th);

@@ -615,7 +615,11 @@ impl Launcher {
                     .bool(m.mac_style_icons)
                     .str(&app.name)
                     .str(&app.icon)
-                    .str(&app.categories);
+                    .str(&app.categories)
+                    // Live Calendar icon: painted date, so a
+                    // Markpad left running across midnight
+                    // repaints that cell on its next open.
+                    .str(&markhor_render::dynamic_icon_version(&app.icon, &app.categories));
                 v.finish()
             };
             let ix = cell.cx + (LP_CELL_W - LP_ICON_SLOT) / 2 + (LP_ICON_SLOT - LP_ICON) / 2;
@@ -1154,10 +1158,13 @@ impl Launcher {
                 .str(&r.kind).str(&r.title).str(&r.subtitle).str(&r.action);
             match icon {
                 SpotRowIcon::App(a, b, c) => {
-                    v.str(a).str(b).str(c);
+                    // Live Calendar date too (see Markpad cells).
+                    v.str(a).str(b).str(c)
+                        .str(&markhor_render::dynamic_icon_version(a, c));
                 }
                 SpotRowIcon::Icon(a, b) => {
-                    v.str(a).str(b);
+                    v.str(a).str(b)
+                        .str(&markhor_render::dynamic_icon_version(a, ""));
                 }
             }
             v.finish()

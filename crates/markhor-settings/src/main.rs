@@ -176,6 +176,26 @@ struct Settings {
     /// modal preview, cursor glyphs), keyed by
     /// path+size. Surfaces are refcounted clones.
     thumb_cache: std::collections::HashMap<String, Option<cairo::ImageSurface>>,
+    /// Dev wallpaper-scroll fix: decoded wallpaper
+    /// SOURCES, downscaled once per file (LRU, newest
+    /// last; mtime-checked), with the original pixel
+    /// size Centre/Tile layout needs. The exact-size
+    /// thumb_cache above re-decoded every full-res
+    /// gallery image on every size change — harmless
+    /// when maximise was instant (0.1.3), but the
+    /// 0.1.4 animated open/maximise geometry steps
+    /// the client through many sizes, so Settings
+    /// froze for tens of seconds on Wallpaper with
+    /// wheel/scrollbar events queued behind the
+    /// ConfigureNotify draws (measured: 27 s for one
+    /// maximise in Xvfb, other pages unaffected).
+    wp_sources: Vec<(std::path::PathBuf, Option<std::time::SystemTime>,
+                     Option<(i32, i32, cairo::ImageSurface)>)>,
+    /// Content-y range of the band being painted, so
+    /// the Wallpaper painter can skip surfaces and
+    /// labels no band pixel can show (layout and hits
+    /// still run whole, so scroll height is exact).
+    paint_band: Option<(i32, i32)>,
     /// Icon-theme preview cache: an IconCache built
     /// for the highlighted pack (never the live one),
     /// rebuilt when the highlight changes pack.
@@ -1326,6 +1346,60 @@ fn content_viewport(w: i32, h: i32, swd: i32, m: &markhor_theme::Metrics) -> Con
 fn content_scroll_max(h: i32, m: &markhor_theme::Metrics, content_h: i32) -> i32 {
     let vp = content_viewport(0, h, 0, m);
     (content_h + vp.offset - vp.card_y - vp.card_h + m.card_padding).max(0)
+}
+
+/// Is content rect (y, h) visible in the band being
+/// painted? No band (non-band paint) = everything
+/// visible. Pure.
+fn band_visible(band: Option<(i32, i32)>, y: i32, h: i32) -> bool {
+    match band {
+        None => true,
+        Some((top, bottom)) => y < bottom && top < y + h.max(1),
+    }
+}
+
+/// Keyboard content scroll (dev wallpaper-scroll fix:
+/// PageDown/PageUp/Home/End did nothing on ANY
+/// Settings page — only the About-app dialog had
+/// them). One page is the card viewport less one
+/// form row of overlap, so a row of context survives
+/// the jump; clamped at both ends like wheel/drag.
+/// Pure.
+fn content_key_scroll(key: &markhor_appkit::Key, current: i32,
+                      max_off: i32, h: i32,
+                      m: &markhor_theme::Metrics) -> Option<i32> {
+    let page = (content_viewport(0, h, 0, m).card_h
+                - m.form_row_height.max(1)).max(1);
+    let next = match key {
+        markhor_appkit::Key::PageDown => current + page,
+        markhor_appkit::Key::PageUp => current - page,
+        markhor_appkit::Key::Home => 0,
+        markhor_appkit::Key::End => max_off,
+        _ => return None,
+    };
+    Some(next.clamp(0, max_off.max(0)))
+}
+
+/// Decoded wallpaper-source bound: previews and tiles
+/// never show more than this many pixels on the long
+/// side (preview height is capped well under it), so
+/// a 2560x1440 gallery image is held at preview
+/// scale, not full-res, and 48 cached sources stay
+/// in the tens of MB. A performance bound, like the
+/// icon scaled-variant cache — not a design token.
+const WP_SOURCE_MAX_PX: i32 = 768;
+const WP_SOURCE_CACHE: usize = 48;
+
+/// Downscaled source size for an original of (w, h):
+/// long side capped, aspect kept, never upscaled. Pure.
+fn wp_source_size(w: i32, h: i32) -> (i32, i32) {
+    let long = w.max(h).max(1);
+    if long <= WP_SOURCE_MAX_PX {
+        return (w.max(1), h.max(1));
+    }
+    let s = WP_SOURCE_MAX_PX as f64 / long as f64;
+    (((w as f64 * s).round() as i32).max(1),
+     ((h as f64 * s).round() as i32).max(1))
 }
 
 /// v0.0.224 Settings main content scrollbar geometry —
@@ -5263,6 +5337,11 @@ impl Settings {
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
+                // This band in content coords (the translate
+                // above, inverted): painters may skip work
+                // wholly outside it.
+                self.paint_band = Some((by + self.content_scroll - vp.offset,
+                                        by + self.content_scroll - vp.offset + nh));
                 let first = !self.content_painted;
                 self.content_painted = true;
                 if first {
@@ -5281,6 +5360,7 @@ impl Settings {
                         self.page_placeholder(ctx, cx, cw, m, t, &other)
                     }
                 }
+                self.paint_band = None;
                 if first {
                     // v0.0.231: host-control geometry log
                     // (proof clicks; unclamped window
@@ -6878,9 +6958,58 @@ let mut bx = x;
         store.stored(self.wp_space, &self.theme.theme)
     }
 
+    /// One decoded wallpaper source, downscaled to
+    /// WP_SOURCE_MAX_PX, LRU-cached per file+mtime
+    /// (see wp_sources). Returns the ORIGINAL size
+    /// too: Centre/Tile layout is 1:1 against the
+    /// real image, only the pixels are preview-scale.
+    fn wp_source(&mut self, path: &std::path::Path)
+        -> Option<(i32, i32, cairo::ImageSurface)>
+    {
+        let mtime = std::fs::metadata(path).and_then(|md| md.modified()).ok();
+        if let Some(i) = self.wp_sources.iter()
+            .position(|(p, mt, _)| p == path && *mt == mtime)
+        {
+            let entry = self.wp_sources.remove(i);
+            let hit = entry.2.clone();
+            self.wp_sources.push(entry);
+            return hit;
+        }
+        self.wp_sources.retain(|(p, _, _)| p != path);
+        let decoded = markhor_render::load_image_surface(path).map(|full| {
+            let (ow, oh) = (full.width(), full.height());
+            let (sw, sh) = wp_source_size(ow, oh);
+            if (sw, sh) == (ow, oh) {
+                return (ow, oh, full);
+            }
+            let surf = markhor_render::new_surface(sw, sh);
+            if let Ok(ctx) = cairo::Context::new(&surf) {
+                ctx.scale(sw as f64 / ow.max(1) as f64,
+                          sh as f64 / oh.max(1) as f64);
+                let _ = ctx.set_source_surface(&full, 0.0, 0.0);
+                ctx.source().set_filter(cairo::Filter::Good);
+                let _ = ctx.paint();
+            }
+            surf.flush();
+            (ow, oh, surf)
+        });
+        println!("SETTINGS_WP_DECODE path={} sources={}",
+                 path.file_name().map(|n| n.to_string_lossy().to_string())
+                     .unwrap_or_default(),
+                 self.wp_sources.len() + 1);
+        self.wp_sources.push((path.to_path_buf(), mtime, decoded.clone()));
+        while self.wp_sources.len() > WP_SOURCE_CACHE {
+            self.wp_sources.remove(0);
+        }
+        decoded
+    }
+
     /// Cached exact-layout surface for preview/tiles:
-    /// the shared geometry at the rect size, decoded
-    /// once per spec+size (band paints reuse it).
+    /// the shared geometry at the rect size (band
+    /// paints reuse it). Image sources come from the
+    /// downscaled wp_sources cache, so a new rect size
+    /// — every step of an animated maximise — is one
+    /// cairo scale, never a full-res re-decode.
     fn wp_surface(
         &mut self,
         spec: &markhor_theme::wallpaper::Spec,
@@ -6907,17 +7036,68 @@ let mut bx = x;
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w.max(1), h.max(1)).ok()?;
         {
             let ctx = cairo::Context::new(&surf).ok()?;
-            markhor_render::paint_wallpaper_preview(
-                &ctx,
-                &resolved,
-                t,
-                0.0,
-                0.0,
-                w as f64,
-                h as f64,
-                self.wp_root.0 as f64,
-                self.wp_root.1 as f64,
-            );
+            // Solids/gradients keep the shared renderer;
+            // images lay out through the same shared
+            // markhor_theme::wallpaper::layout (rect for
+            // Fill/Fit/Stretch, root for Centre/Tile —
+            // exactly paint_wallpaper_preview's split)
+            // but paint the cached downscaled source.
+            match &resolved.source {
+                markhor_theme::wallpaper::Source::Image { file } => {
+                    use markhor_theme::wallpaper::Mode;
+                    let fallback = resolved.bg.as_deref()
+                        .unwrap_or(&t.colors.wallpaper_fallback);
+                    markhor_render::set(&ctx, Rgba::rgb(fallback));
+                    ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+                    let _ = ctx.fill();
+                    let source = markhor_theme::wallpaper_path(file)
+                        .and_then(|p| self.wp_source(&p));
+                    if let Some((ow, oh, src)) = source {
+                        let (tw, th) = if matches!(resolved.mode,
+                            Mode::Fill | Mode::Fit | Mode::Stretch)
+                        {
+                            (w as f64, h as f64)
+                        } else {
+                            (self.wp_root.0.max(1) as f64,
+                             self.wp_root.1.max(1) as f64)
+                        };
+                        let l = markhor_theme::wallpaper::layout(
+                            resolved.mode, ow as f64, oh as f64, tw, th);
+                        let (iw, ih) = (src.width() as f64, src.height() as f64);
+                        let (dw, dh) = (l.w * w as f64, l.h * h as f64);
+                        if iw >= 1.0 && ih >= 1.0 && dw >= 0.5 && dh >= 0.5 {
+                            let _ = ctx.save();
+                            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+                            ctx.clip();
+                            ctx.translate(l.x * w as f64, l.y * h as f64);
+                            ctx.scale(dw / iw, dh / ih);
+                            if l.tile {
+                                let pattern = cairo::SurfacePattern::create(&src);
+                                pattern.set_extend(cairo::Extend::Repeat);
+                                pattern.set_filter(cairo::Filter::Good);
+                                let _ = ctx.set_source(&pattern);
+                                ctx.rectangle(-l.x * w as f64 * iw / dw,
+                                              -l.y * h as f64 * ih / dh,
+                                              w as f64 * iw / dw,
+                                              h as f64 * ih / dh);
+                                let _ = ctx.fill();
+                            } else {
+                                let _ = ctx.set_source_surface(&src, 0.0, 0.0);
+                                ctx.source().set_filter(cairo::Filter::Good);
+                                let _ = ctx.paint();
+                            }
+                            let _ = ctx.restore();
+                        }
+                    }
+                }
+                _ => {
+                    markhor_render::paint_wallpaper_preview(
+                        &ctx, &resolved, t, 0.0, 0.0,
+                        w as f64, h as f64,
+                        self.wp_root.0 as f64, self.wp_root.1 as f64,
+                    );
+                }
+            }
         }
         self.thumb_cache.insert(key, Some(surf.clone()));
         Some(surf)
@@ -6944,7 +7124,8 @@ let mut bx = x;
             pw = (ph * rw / rh).min(cw);
         }
         let px = x + (cw - pw) / 2;
-        if let Some(surf) = self.wp_surface(&sel, pw, ph, t) {
+        if let Some(surf) = band_visible(self.paint_band, y, ph)
+            .then(|| self.wp_surface(&sel, pw, ph, t)).flatten() {
             let _ = ctx.save();
             markhor_render::rounded_rect(ctx, px as f64, y as f64, pw as f64, ph as f64, m.radius_md);
             ctx.clip();
@@ -7162,6 +7343,14 @@ let mut bx = x;
                 // will.
                 tile_spec.change_with_appearance = false;
             }
+            // Band culling: a tile no band pixel can show
+            // is laid out and hit-tested below, but its
+            // surface/ring/label are not painted (and its
+            // image not decoded) until it scrolls in.
+            // Every band runs this whole painter, so the
+            // unculled grid cost ~14x the gallery per
+            // wheel notch.
+            if band_visible(self.paint_band, row_y, tile_h + label_h) {
             if let Some(surf) = self.wp_surface(&tile_spec, tile_w, tile_h, t) {
                 let _ = ctx.save();
                 markhor_render::rounded_rect(ctx, tx as f64, row_y as f64,
@@ -7193,6 +7382,7 @@ let mut bx = x;
                 tile_w as f64, &m.font_family, m.small_font_size,
                 markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
                 &spec.label(), false);
+            }
             self.hits.push(Hit { x: tx, y: row_y, w: tile_w, h: tile_h + label_h,
                 action: format!("wp:sel:{}", idx) });
             tile_sections.push(format!(
@@ -16807,6 +16997,7 @@ fn main() {
         sample_cache: std::collections::HashMap::new(),
         host_last_tick: std::time::Instant::now(),
         thumb_cache: std::collections::HashMap::new(),
+        wp_sources: Vec::new(), paint_band: None,
         modal_icons: None, page_anim: None, modal_anim: None, switch_anim: None, switch_seen: std::collections::HashMap::new(),
     };
     settings.draw();
@@ -16997,6 +17188,31 @@ fn main() {
                     let action = settings.focused.clone().unwrap();
                     println!("CONTROL_ACTIVATE app=settings action={}", action);
                     settings.dispatch(&action);
+                } else if u16::from(e.state) & (64 | 4) == 0
+                    && matches!(markhor_appkit::decode_key(e.detail, 0),
+                        Some(markhor_appkit::Key::PageDown | markhor_appkit::Key::PageUp))
+                    || (u16::from(e.state) & (64 | 4) == 0 && !settings.focus_search
+                        && matches!(markhor_appkit::decode_key(e.detail, 0),
+                            Some(markhor_appkit::Key::Home | markhor_appkit::Key::End)))
+                {
+                    // Dev wallpaper-scroll fix: keyboard
+                    // content scroll on every page (was
+                    // wheel/scrollbar only; Home/End stay
+                    // text keys while search is focused).
+                    if let Some(key) = markhor_appkit::decode_key(e.detail, 0) {
+                        let max_off = content_scroll_max(
+                            settings.h, &settings.theme.metrics, settings.content_h);
+                        if let Some(next) = content_key_scroll(
+                            &key, settings.content_scroll, max_off,
+                            settings.h, &settings.theme.metrics)
+                        {
+                            settings.content_scroll = next;
+                            settings.last_content_scroll = std::time::Instant::now();
+                            println!("SETTINGS_CONTENT_SCROLL offset={} max={} content_h={} via=key",
+                                settings.content_scroll, max_off, settings.content_h);
+                            settings.draw();
+                        }
+                    }
                 } else if u16::from(e.state) & (64 | 4) != 0 {
                     match markhor_appkit::decode_key(e.detail, 0) {
                         Some(markhor_appkit::Key::Char('f')) => { settings.focus_search = true; settings.draw(); }
@@ -17653,6 +17869,39 @@ mod tests {
         assert_eq!(content_h - max + vp.offset,
                    vp.card_y + vp.card_h - m.card_padding);
         assert_eq!(content_scroll_max(720, &m, 300), 0);
+    }
+
+    #[test]
+    fn wallpaper_scroll_fix_keys_bands_and_source_bound() {
+        // Dev fix: animated maximise froze Wallpaper
+        // (full-res gallery re-decode per geometry
+        // step) and PageDown did nothing anywhere.
+        let m = markhor_theme::Metrics::default();
+        let max = content_scroll_max(620, &m, 1803);
+        assert!(max > 0);
+        let page = content_viewport(0, 620, 0, &m).card_h - m.form_row_height;
+        use markhor_appkit::Key;
+        assert_eq!(content_key_scroll(&Key::PageDown, 0, max, 620, &m), Some(page));
+        assert_eq!(content_key_scroll(&Key::PageDown, max - 1, max, 620, &m), Some(max));
+        assert_eq!(content_key_scroll(&Key::PageUp, page, max, 620, &m), Some(0));
+        assert_eq!(content_key_scroll(&Key::PageUp, 10, max, 620, &m), Some(0));
+        assert_eq!(content_key_scroll(&Key::Home, max, max, 620, &m), Some(0));
+        assert_eq!(content_key_scroll(&Key::End, 0, max, 620, &m), Some(max));
+        assert_eq!(content_key_scroll(&Key::Char('x'), 0, max, 620, &m), None);
+        // A page that fits stays put.
+        assert_eq!(content_key_scroll(&Key::PageDown, 0, 0, 620, &m), Some(0));
+        // Band culling: exact edges, no band = visible.
+        assert!(band_visible(None, 5000, 100));
+        assert!(band_visible(Some((100, 142)), 50, 100));
+        assert!(!band_visible(Some((100, 142)), 142, 100));
+        assert!(!band_visible(Some((100, 142)), 0, 100));
+        assert!(band_visible(Some((100, 142)), 141, 100));
+        // Source bound: long side capped, aspect kept,
+        // small images never upscaled.
+        assert_eq!(wp_source_size(2560, 1440), (768, 432));
+        assert_eq!(wp_source_size(1440, 2560), (432, 768));
+        assert_eq!(wp_source_size(640, 360), (640, 360));
+        assert_eq!(wp_source_size(0, 0), (1, 1));
     }
 
     #[test]

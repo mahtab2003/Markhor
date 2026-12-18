@@ -22569,3 +22569,39 @@ anywhere — it rides the next release batch.
   decision: the GRUB background copy in `build.sh` and the
   Calamares welcome image in `config/calamares/apply.py`
   (both `aurora-dark.png`).
+
+## Wallpaper scroll freeze + live Calendar icon — unversioned dev batch (2026-12-18)
+
+Two owner-reported fixes; no version bump, no release, not
+installed anywhere — they ride the next release batch.
+
+- **Settings Wallpaper no longer freezes on scroll.** Root
+  cause measured: the exact-size thumbnail cache re-decoded
+  every full-res gallery image on every size change, so the
+  animated open/maximise geometry froze Wallpaper for ~27 s
+  in Xvfb with wheel/scrollbar events queued behind the
+  draws, and PageDown was never wired on any Settings page.
+  Fix: an LRU cache of downscaled sources (no gallery file
+  decoded twice), off-screen thumbnail culling,
+  PageDown/PageUp/Home/End scrolling, and dev-profile
+  opt-level 3 for the image-decoder crates only (Markhor
+  code stays debuggable). Entry + animated maximise now
+  answer in ~1.4 s. Proof `scripts/wallpaper-scroll-proof.sh`
+  (real comp-OFF session, demo Alex) → `WPSCROLL_PROOF_OK`:
+  wheel, keys and scrollbar drag all scroll Wallpaper with
+  pixels actually moving, Appearance still scrolls.
+- **Calendar icon shows the real date.** The Dock showed the
+  icon pack's baked "26" on the 18th. The shared IconCache
+  now draws a live Calendar tile (weekday + day number,
+  e.g. Fri 18) for every surface — Dock, Markpad, Moonlight
+  search, notifications, window frames — refreshing at
+  midnight, with `MARKHOR_CALENDAR_ICON_DATE` as the
+  documented proof hook (the system clock never moves).
+  Proof `scripts/calendar-icon-proof.sh` →
+  `CALENDAR_ICON_PROOF_OK`: today and a forced 2027-03-31,
+  the Dock band changes only inside the one icon slot.
+- Screenshots: `docs/screenshots/dev-fixes/` (demo Alex).
+- **Tests: 611 passed / 0 failed** (`cargo test --workspace`,
+  as reported by the fix rounds; the four touched crates
+  re-run at integration: render 35, settings 34, dock 9,
+  launcher 4 — all green, `git diff --check` clean).

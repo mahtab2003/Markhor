@@ -29,3 +29,24 @@ zbus = { version = "5", features = ["blocking-api"] }
 [profile.release]
 opt-level = 2
 debug = false
+# Image decoders are 5-10x slower unoptimised: in a dev
+# build the Settings Wallpaper gallery (2560x1440 PNGs)
+# took seconds per first paint and, before the source
+# cache, per animated-resize step. Optimise only the
+# decoder crates; Markhor code stays debuggable.
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3

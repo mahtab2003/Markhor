@@ -1552,6 +1552,11 @@ impl Dock {
                     .str(&item.label)
                     .str(&item.icon)
                     .str(&item.categories)
+                    // Live Calendar icon: the painted date, so
+                    // the retained raster can never carry
+                    // yesterday (or the pack's baked 26) across
+                    // midnight. "" for every other item.
+                    .str(&markhor_render::dynamic_icon_version(&item.icon, &item.categories))
                     .bool(item.running)
                     .bool(item.separator)
                     .bool(comp_off)
@@ -2529,9 +2534,27 @@ fn main() {
     let mut next_frame = std::time::Instant::now();
     let mut animating = false;
     let mut last_icon_sig = (dock.theme.theme.icon_theme.clone(), dock.theme.theme.mode.clone(), dock.theme.metrics.mac_style_icons);
+    let mut last_calendar_date = markhor_render::calendar_icon_date();
     'main: loop {
         if last_housekeeping.elapsed() >= std::time::Duration::from_millis(40) {
         last_housekeeping = std::time::Instant::now();
+        // Live Calendar icon at midnight: calendar_icon_date
+        // is cached in markhor-render (re-read at most once a
+        // minute and once just past local midnight), so this
+        // poll is a lock + compare. The date is in the item's
+        // node version, so one dirty frame repaints exactly
+        // that icon — settled Dock included, no restart, no
+        // pointer movement needed.
+        {
+            let today = markhor_render::calendar_icon_date();
+            if today != last_calendar_date {
+                last_calendar_date = today;
+                dock.dirty = true;
+                let msg = format!("DOCK_CALENDAR_DATE {:04}-{:02}-{:02}", today.0, today.1, today.2);
+                println!("{msg}");
+                markhor_core::log("markhor-dock", &msg);
+            }
+        }
         // v0.0.31: Markpad open/close (also on PropertyNotify
         // below; the poll makes it robust to a missed event).
         dock.sync_launchpad();

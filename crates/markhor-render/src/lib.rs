@@ -1813,6 +1813,289 @@ pub fn paint_wallpaper_region(ctx: &Context, path: &std::path::Path, sw: i32, sh
     }
 }
 
+// --- Dynamic Calendar icon -------------------------------------
+//
+// Owner report 2026-12-18: the Dock Calendar icon showed "26" on
+// 18 December. That number is baked into the vendored pack art
+// (WhiteSur calendar.svg paints a red 26; MacTahoe paints
+// "Tue 1"), so no file the resolver can pick is ever right for
+// more than a day. macOS solves this by drawing the Calendar
+// icon live, and so does Markhor: IconCache paints a white
+// squircle with the red weekday over the real day number, in
+// this crate so every surface that draws app icons through the
+// cache (Dock, Markpad, Moonlight search, notifications,
+// Mission Deck) agrees. Rasters are cached per date + pixel
+// size in the scaled-variant cache; retained-mode callers put
+// dynamic_icon_version() in their node version, and the Dock
+// polls calendar_icon_date() in its housekeeping so the icon
+// flips at local midnight without a restart.
+//
+// Pack policy: the live icon replaces the BUNDLED mac packs
+// (WhiteSur / MacTahoe and their variants — the art known to
+// bake a wrong date) and the no-pack-equivalent fallback (our
+// neutral hicolor dots). An explicitly chosen third-party pack
+// that ships its own calendar keeps it, per the owner's
+// v0.0.212 "pack icon wins over custom renders" rule — we do
+// not second-guess a pack the user picked, and a neutral
+// third-party calendar is not wrong the way a baked 26 is.
+//
+// Colours are icon ART, not UI chrome: like the letter tile
+// below (and the SVG tiles beside it) they do not follow theme
+// tokens — a Calendar that turned blue with the accent, or
+// dark with the mode, would stop looking like the macOS icon.
+// The red is our own calendar SVG's #fc3c44; IconCache carries
+// no Theme, so tokens are not reachable here in any case.
+//
+// Test/proof hook: MARKHOR_CALENDAR_ICON_DATE=YYYY-MM-DD forces
+// the painted date for the whole process (invalid values are
+// ignored). Used by scripts/calendar-icon-proof.sh to prove a
+// second date without moving the system clock; never set in a
+// real session.
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant).
+/// Duplicated in miniature from markhor-appkit, which depends
+/// on this crate and so cannot be called from here.
+fn calendar_days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as i64;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era as i64 * 146097 + doe - 719468
+}
+
+fn calendar_civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((if m <= 2 { y + 1 } else { y }) as i32, m as u32, d as u32)
+}
+
+fn calendar_days_in_month(y: i32, m: u32) -> u32 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (calendar_days_from_civil(ny, nm, 1) - calendar_days_from_civil(y, m, 1)) as u32
+}
+
+/// "Fri" for a civil date. 1970-01-01 was a Thursday.
+fn calendar_weekday_abbrev(y: i32, m: u32, d: u32) -> &'static str {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let days = calendar_days_from_civil(y, m, d);
+    DAYS[(((days + 3) % 7 + 7) % 7) as usize]
+}
+
+/// Strict YYYY-MM-DD (the proof hook); a date that does not
+/// exist (2026-02-30) is rejected, never painted.
+fn parse_calendar_icon_date(s: &str) -> Option<(i32, u32, u32)> {
+    let mut it = s.trim().split('-');
+    let (y, m, d) = (
+        it.next()?.parse::<i32>().ok()?,
+        it.next()?.parse::<u32>().ok()?,
+        it.next()?.parse::<u32>().ok()?,
+    );
+    if it.next().is_some()
+        || !(1900..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || d < 1
+        || d > calendar_days_in_month(y, m)
+    {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// Seconds until the cached date must be re-read: just past
+/// local midnight, but never more than a minute away, so a
+/// clock / timezone change (or a DST day, where wall-clock
+/// arithmetic to midnight is an hour off) is picked up within
+/// the minute. Pure.
+fn calendar_recheck_secs(h: u32, mi: u32, s: u32) -> u64 {
+    let to_midnight = 86_400u64.saturating_sub(h as u64 * 3600 + mi as u64 * 60 + s as u64);
+    (to_midnight + 1).min(60)
+}
+
+/// The local date the Calendar icon paints, (year, month, day).
+/// Read from the system `date` like markhor-appkit's now_local
+/// (honours TZ; no chrono in the tree), UTC civil as the
+/// fallback — but CACHED, because the Dock asks in its 40 ms
+/// housekeeping and magnification repaints ask per frame: the
+/// subprocess runs at most once a minute and once just past
+/// midnight (calendar_recheck_secs), never per frame.
+pub fn calendar_icon_date() -> (i32, u32, u32) {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<((i32, u32, u32), std::time::Instant)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some((date, recheck)) = *guard {
+        if now < recheck {
+            return date;
+        }
+    }
+    if let Ok(forced) = std::env::var("MARKHOR_CALENDAR_ICON_DATE") {
+        if let Some(date) = parse_calendar_icon_date(&forced) {
+            // Proof hook: fixed for the process.
+            *guard = Some((date, now + std::time::Duration::from_secs(86_400)));
+            return date;
+        }
+    }
+    let mut found = None;
+    if let Ok(out) = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let p: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        if p.len() == 6 && (1..=12).contains(&p[1]) && (1..=31).contains(&p[2]) {
+            found = Some((
+                (p[0] as i32, p[1] as u32, p[2] as u32),
+                calendar_recheck_secs(p[3] as u32, p[4] as u32, p[5] as u32),
+            ));
+        }
+    }
+    let (date, secs) = found.unwrap_or_else(|| {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        (calendar_civil_from_days(unix.div_euclid(86_400)), 60)
+    });
+    *guard = Some((date, now + std::time::Duration::from_secs(secs)));
+    date
+}
+
+fn is_calendar_icon_name(name: &str) -> bool {
+    matches!(name, "markhor-calendar" | "calendar")
+}
+
+/// Node-version fragment for retained-mode surfaces: the
+/// painted date when this app can draw the live Calendar icon
+/// (by name, by the gnome-calendar remap, or by its Calendar
+/// category), "" otherwise. Without it a scene node keeps its
+/// cached raster across midnight — the same stale date, one
+/// layer down. Including it for an app that ends up keeping
+/// pack art costs one repaint a day.
+pub fn dynamic_icon_version(name: &str, categories: &str) -> String {
+    let live = is_calendar_icon_name(name)
+        || matches!(name, "org.gnome.Calendar" | "gnome-calendar")
+        || IconCache::category_icon(categories) == Some("calendar");
+    if !live {
+        return String::new();
+    }
+    let (y, m, d) = calendar_icon_date();
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Text whose INK is `ink_h` tall (capped at `max_w` wide),
+/// centred on `cx` with its ink top at `ink_top`. Measured at
+/// a large size, then re-measured at the real one so pango
+/// hints the glyphs that actually land — "1", "18" and "31"
+/// all paint the same height on the same line.
+fn paint_icon_text(
+    ctx: &Context,
+    cx: f64,
+    ink_top: f64,
+    ink_h: f64,
+    max_w: f64,
+    weight: Weight,
+    color: Rgba,
+    text: &str,
+) {
+    let (_, _, iw, ih, _, _, _) = text_ink(ctx, "Inter", 100.0, weight, text);
+    if iw <= 0.0 || ih <= 0.0 {
+        return;
+    }
+    let size = 100.0 * (ink_h / ih).min(max_w / iw);
+    let (ix, iy, iw, _, _, _, _) = text_ink(ctx, "Inter", size, weight, text);
+    draw_text(ctx, cx - ix - iw / 2.0, ink_top - iy, "Inter", size, weight, color, text);
+}
+
+/// The live Calendar tile in a `size` box at the origin.
+/// Geometry is measured against the neighbours it sits beside:
+/// after the cache's alpha-trim normalisation the WhiteSur
+/// tiles land at ~94-96% of the slot with a ~22% corner, so
+/// this tile is 94% / 22.5% — same optical box, same baseline,
+/// no jump when the pack changes.
+fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
+    // Grayscale AA: subpixel fringes show on a transparent raster.
+    if let Ok(mut fo) = cairo::FontOptions::new() {
+        fo.set_antialias(cairo::Antialias::Gray);
+        ctx.set_font_options(&fo);
+    }
+    let tile = size * 0.94;
+    let (tx, ty) = ((size - tile) / 2.0, (size - tile) / 2.0);
+    let radius = tile * 0.225;
+    // Soft ground shadow, kept inside the slot (a Dock node
+    // clips at its slot edge) and subtle enough that the
+    // clip never reads as a line.
+    {
+        let px = size.round().max(1.0) as i32;
+        let mut sil = new_surface(px, px);
+        if let Ok(sctx) = Context::new(&sil) {
+            fill_rounded(&sctx, tx, ty, tile, tile, radius, Rgba(0.0, 0.0, 0.0, 1.0));
+        }
+        sil.flush();
+        let blurred = blur_surface(&sil, px, px, ((size / 12.0) as i32).clamp(2, 8));
+        let _ = ctx.save();
+        ctx.translate(0.0, size * 0.02);
+        let _ = ctx.set_source_surface(&blurred, 0.0, 0.0);
+        let _ = ctx.paint_with_alpha(0.20);
+        let _ = ctx.restore();
+    }
+    // White page, light grey toward the foot, hairline edge so
+    // it keeps its shape on the light Dock card.
+    let _ = ctx.save();
+    rounded_rect(ctx, tx, ty, tile, tile, radius);
+    ctx.clip();
+    vertical_gradient(
+        ctx,
+        tx,
+        ty,
+        tile,
+        tile,
+        Rgba(1.0, 1.0, 1.0, 1.0),
+        Rgba(0.925, 0.925, 0.945, 1.0),
+    );
+    let _ = ctx.restore();
+    stroke_rounded(
+        ctx,
+        tx,
+        ty,
+        tile,
+        tile,
+        radius,
+        Rgba(0.0, 0.0, 0.0, 0.13),
+        (size / 64.0).clamp(0.75, 2.0),
+    );
+    // Current-macOS layout: red weekday over the day number.
+    // No month — macOS does not show one, and at Dock size a
+    // third line would shrink the number that matters.
+    paint_icon_text(
+        ctx,
+        size / 2.0,
+        ty + tile * 0.125,
+        tile * 0.165,
+        tile * 0.72,
+        Weight::Semibold,
+        Rgba(0.988, 0.235, 0.267, 1.0),
+        calendar_weekday_abbrev(y, m, d),
+    );
+    paint_icon_text(
+        ctx,
+        size / 2.0,
+        ty + tile * 0.375,
+        tile * 0.42,
+        tile * 0.78,
+        Weight::Medium,
+        Rgba(0.11, 0.11, 0.12, 1.0),
+        &d.to_string(),
+    );
+}
+
 pub struct IconCache {
     theme: String,
     /// v0.0.226: freedesktop roots + parsed Inherits chain for
@@ -1838,6 +2121,11 @@ pub struct IconCache {
     /// sweep visits ~25 sizes x ~12 icons; weak hardware keeps
     /// at most a few MB here).
     scaled: std::collections::HashMap<String, ImageSurface>,
+    /// Live-Calendar decision for the selected pack (see the
+    /// dynamic Calendar icon note above), resolved once —
+    /// resolve_origin stats the filesystem and must never run
+    /// per magnification frame. Dropped on set_theme.
+    dynamic_calendar: Option<bool>,
 }
 
 /// Item P6: the compiled-in copy of assets/icon-remap.json. The
@@ -2794,6 +3082,7 @@ impl IconCache {
             mac_remap_on: true,
             remap: load_remap(),
             scaled: std::collections::HashMap::new(),
+            dynamic_calendar: None,
         }
     }
 
@@ -2826,6 +3115,7 @@ impl IconCache {
             self.cache.clear();
             self.trims.clear();
             self.scaled.clear();
+            self.dynamic_calendar = None;
         }
     }
 
@@ -3501,12 +3791,17 @@ impl IconCache {
                 return;
             }
         }
+        // Live Calendar: drawn, so it needs no file to resolve.
+        if self.wants_dynamic_calendar(name) {
+            self.draw_icon(ctx, name, label, x, y, size);
+            return;
+        }
         if self.lookup(name).is_some() {
             self.draw_icon(ctx, name, label, x, y, size);
             return;
         }
         if let Some(cat) = Self::category_icon(categories) {
-            if self.lookup(cat).is_some() {
+            if self.wants_dynamic_calendar(cat) || self.lookup(cat).is_some() {
                 self.draw_icon(ctx, cat, label, x, y, size);
                 return;
             }
@@ -3593,11 +3888,67 @@ impl IconCache {
         }
     }
 
+    /// Does `name` paint the live Calendar tile under the
+    /// selected pack? Bundled mac packs (and their variants)
+    /// bake a wrong date, and a pack with no calendar of its
+    /// own would fall back to our neutral dots; both draw
+    /// live. A third-party pack that ships a calendar keeps
+    /// it (v0.0.212 pack-wins). Decided once per theme.
+    fn wants_dynamic_calendar(&mut self, name: &str) -> bool {
+        if !is_calendar_icon_name(name) {
+            return false;
+        }
+        if let Some(v) = self.dynamic_calendar {
+            return v;
+        }
+        let v = self.theme.starts_with("WhiteSur")
+            || self.theme.starts_with("MacTahoe")
+            || !matches!(self.resolve_origin("calendar"), Some((_, IconOrigin::Pack)));
+        self.dynamic_calendar = Some(v);
+        v
+    }
+
+    /// The live Calendar tile, rastered once per date + pixel
+    /// size into the scaled-variant cache, so a magnification
+    /// sweep blits 1:1 exactly like a pack icon and midnight
+    /// simply misses the cache under the new date's key.
+    fn draw_dynamic_calendar(&mut self, ctx: &Context, x: f64, y: f64, size: f64) {
+        let (yy, mm, dd) = calendar_icon_date();
+        let px = size.round().max(8.0) as i32;
+        let key = format!("\0calendar:{yy:04}-{mm:02}-{dd:02}@{px}");
+        if !self.scaled.contains_key(&key) {
+            if self.scaled.len() >= 384 { self.scaled.clear(); }
+            let variant = new_surface(px, px);
+            if let Ok(vctx) = Context::new(&variant) {
+                paint_calendar_icon(&vctx, px as f64, (yy, mm, dd));
+            }
+            variant.flush();
+            self.scaled.insert(key.clone(), variant);
+        }
+        let variant = &self.scaled[&key];
+        if (size - px as f64).abs() < 0.01 {
+            let _ = ctx.set_source_surface(variant, x, y);
+            let _ = ctx.paint();
+        } else {
+            let _ = ctx.save();
+            ctx.translate(x, y);
+            ctx.scale(size / px as f64, size / px as f64);
+            let _ = ctx.set_source_surface(variant, 0.0, 0.0);
+            let _ = ctx.paint();
+            let _ = ctx.restore();
+        }
+    }
+
     /// Draw an icon scaled into (x, y, size). Resolution order:
+    /// live Calendar tile (bundled packs / no pack calendar) ->
     /// pack equivalent (v0.0.212: pack wins over custom art) ->
     /// the name itself -> symbolic glyph -> deterministic
     /// coloured letter tile, never a blank square.
     pub fn draw_icon(&mut self, ctx: &Context, name: &str, label: &str, x: f64, y: f64, size: f64) {
+        if self.wants_dynamic_calendar(name) {
+            self.draw_dynamic_calendar(ctx, x, y, size);
+            return;
+        }
         if let Some(eq) = Self::pack_equivalent(name) {
             if self.lookup(eq).is_some() && self.draw_cached(ctx, eq, x, y, size) {
                 return;
@@ -4330,5 +4681,132 @@ mod tests {
             .contains(&"applications-photography"));
         assert!(IconCache::icon_alternates("file-manager")
             .contains(&"system-file-manager"));
+    }
+
+    /// Live Calendar icon (owner 2026-12-18: Dock showed the
+    /// pack's baked "26" on the 18th). Date maths first: the
+    /// weekday must be right or the icon lies in a new way.
+    #[test]
+    fn calendar_icon_date_maths_and_midnight_recheck() {
+        assert_eq!(calendar_weekday_abbrev(1970, 1, 1), "Thu");
+        assert_eq!(calendar_weekday_abbrev(2000, 1, 1), "Sat");
+        assert_eq!(calendar_weekday_abbrev(2024, 2, 29), "Thu");
+        assert_eq!(calendar_weekday_abbrev(2026, 12, 18), "Fri");
+        assert_eq!(calendar_weekday_abbrev(2026, 12, 31), "Thu");
+        assert_eq!(calendar_weekday_abbrev(2027, 1, 1), "Fri");
+        for date in [(1970, 1, 1), (2024, 2, 29), (2026, 12, 18), (2099, 12, 31)] {
+            assert_eq!(
+                calendar_civil_from_days(calendar_days_from_civil(date.0, date.1, date.2)),
+                date
+            );
+        }
+        // Proof hook: real dates only.
+        assert_eq!(parse_calendar_icon_date("2026-12-18"), Some((2026, 12, 18)));
+        assert_eq!(parse_calendar_icon_date("2024-02-29"), Some((2024, 2, 29)));
+        for bad in ["2026-02-30", "2025-02-29", "2026-13-01", "2026-12-32", "18-12-2026", "x", ""] {
+            assert_eq!(parse_calendar_icon_date(bad), None, "{bad}");
+        }
+        // Re-read just past midnight, never more than a minute
+        // out (clock/TZ changes, DST), never per frame.
+        assert_eq!(calendar_recheck_secs(23, 59, 59), 2);
+        assert_eq!(calendar_recheck_secs(23, 59, 30), 31);
+        assert_eq!(calendar_recheck_secs(23, 58, 0), 60);
+        assert_eq!(calendar_recheck_secs(12, 0, 0), 60);
+        assert_eq!(calendar_recheck_secs(0, 0, 0), 60);
+        // Node version: date for Calendar however it arrives,
+        // empty for everything else (no daily repaint storm).
+        assert_eq!(dynamic_icon_version("markhor-calendar", "").len(), 10);
+        assert_eq!(dynamic_icon_version("calendar", "").len(), 10);
+        assert_eq!(dynamic_icon_version("org.gnome.Calendar", "").len(), 10);
+        assert_eq!(dynamic_icon_version("some-cal", "Office;Calendar;").len(), 10);
+        assert_eq!(dynamic_icon_version("firefox", "Network;WebBrowser;"), "");
+        assert_eq!(dynamic_icon_version("markhor-clock", ""), "");
+    }
+
+    /// The painted tile really carries the date: two dates
+    /// differ, the weekday is red ink in the top band, the day
+    /// is dark ink below it, corners stay transparent, and a
+    /// one-digit day is not stretched to two-digit width.
+    #[test]
+    fn calendar_icon_paints_the_real_date() {
+        let paint = |date: (i32, u32, u32), px: i32| -> Vec<u8> {
+            let mut s = new_surface(px, px);
+            {
+                let ctx = Context::new(&s).unwrap();
+                paint_calendar_icon(&ctx, px as f64, date);
+            }
+            s.flush();
+            let stride = s.stride() as usize;
+            let data = s.data().unwrap();
+            (0..px as usize)
+                .flat_map(|y| data[y * stride..y * stride + px as usize * 4].to_vec())
+                .collect()
+        };
+        // BGRA bytes.
+        let count = |d: &[u8], px: i32, y0: i32, y1: i32, f: &dyn Fn(u8, u8, u8, u8) -> bool| {
+            let mut n = 0;
+            for y in y0..y1 {
+                for x in 0..px {
+                    let o = (y * px + x) as usize * 4;
+                    if f(d[o + 2], d[o + 1], d[o], d[o + 3]) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let red = |r: u8, g: u8, b: u8, a: u8| a > 200 && r > 170 && (r as i32 - g as i32) > 80 && (r as i32 - b as i32) > 80;
+        let dark = |r: u8, g: u8, b: u8, a: u8| a > 200 && r < 90 && g < 90 && b < 100;
+        let fri18 = paint((2026, 12, 18), 96);
+        let sat19 = paint((2026, 12, 19), 96);
+        let tue1 = paint((2026, 12, 1), 96);
+        assert_ne!(fri18, sat19, "adjacent dates must not paint alike");
+        assert_ne!(fri18, tue1);
+        assert!(count(&fri18, 96, 0, 36, &red) > 60, "red weekday ink");
+        assert_eq!(count(&fri18, 96, 44, 96, &red), 0, "no red in the day band");
+        assert!(count(&fri18, 96, 36, 84, &dark) > 200, "dark day number");
+        assert_eq!(fri18[3], 0, "corner transparent");
+        // One digit carries less ink than two at the same height.
+        assert!(count(&tue1, 96, 36, 84, &dark) < count(&fri18, 96, 36, 84, &dark));
+        // Dock / search sizes still paint both lines.
+        for px in [34, 48, 60] {
+            let d = paint((2026, 12, 18), px);
+            assert!(count(&d, px, 0, px * 2 / 5, &red) > 0, "weekday at {px}px");
+            assert!(count(&d, px, px / 3, px, &dark) > 0, "day at {px}px");
+        }
+    }
+
+    /// Pack policy: bundled mac packs and a pack with no
+    /// calendar draw live; an explicitly chosen third-party
+    /// pack that ships one keeps its art (v0.0.212).
+    #[test]
+    fn calendar_icon_pack_policy() {
+        let base = std::env::temp_dir().join(format!("markhor-calicon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#3366cc'/></svg>";
+        for rel in ["nxicons/ThirdParty/calendar.svg", "nxicons/NoCalendar/firefox.svg"] {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, svg).unwrap();
+        }
+        let roots = IconRoots {
+            bases: vec![base.join("icons")],
+            flat_bases: vec![base.join("nxicons")],
+            pixmaps: base.join("pixmaps"),
+        };
+        let mut third = IconCache::with_roots("ThirdParty", roots.clone());
+        assert!(!third.wants_dynamic_calendar("markhor-calendar"));
+        assert!(!third.wants_dynamic_calendar("firefox"));
+        let mut none = IconCache::with_roots("NoCalendar", roots.clone());
+        assert!(none.wants_dynamic_calendar("markhor-calendar"));
+        assert!(none.wants_dynamic_calendar("calendar"));
+        for bundled in ["WhiteSur", "WhiteSur-dark", "MacTahoe"] {
+            let mut c = IconCache::with_roots(bundled, roots.clone());
+            assert!(c.wants_dynamic_calendar("markhor-calendar"), "{bundled}");
+        }
+        // Switching packs re-decides.
+        third.set_theme("WhiteSur");
+        assert!(third.wants_dynamic_calendar("markhor-calendar"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

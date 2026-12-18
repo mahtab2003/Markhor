@@ -624,7 +624,8 @@ impl Daemon {
                 .str(&n.app)
                 .str(&n.summary)
                 .str(&n.body)
-                .str(&n.icon);
+                .str(&n.icon)
+                .str(&markhor_render::dynamic_icon_version(&n.icon, ""));
             v.finish()
         };
         let specs = [
@@ -969,6 +970,7 @@ impl Daemon {
                     .str(&n.summary)
                     .str(&n.body)
                     .str(&n.icon)
+                    .str(&markhor_render::dynamic_icon_version(&n.icon, ""))
                     .str(&n.time)
                     .i32(card.h);
                 v.finish()
