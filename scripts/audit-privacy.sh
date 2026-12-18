@@ -14,7 +14,7 @@ bad=$(grep -rnE '(^|[^A-Z_])USER=[A-Za-z0-9_-]+' scripts/*.sh \
   | grep -vE 'USER=(alex|markhorlocktest|proofuser)([ ";&]|$)' \
   | grep -v 'audit-privacy' || true)
 [ -z "$bad" ] || { echo "PRIVACY_FAIL non-demo USER:"; echo "$bad"; FAIL=1; }
-bad=$(grep -rniE 'mahtab:|/home/mahtab|mahtab-pc|USER=mahtab|"mahtab"' \
+bad=$(grep -rniE 'm[ae]htab:|/home/m[ae]htab|m[ae]htab-pc|USER=m[ae]htab|"m[ae]htab"' \
   scripts/ crates/ --include='*.sh' --include='*.rs' --include='*.py' \
   | grep -v 'audit-privacy' || true)
 [ -z "$bad" ] || { echo "PRIVACY_FAIL real-identity fixture:"; echo "$bad"; FAIL=1; }

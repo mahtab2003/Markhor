@@ -2,7 +2,7 @@
 
 Thank you for looking. Markhor started as a hobby project, and it is
 developed using AI-assisted coding, directed and tested by a human
-(Mahtab / NXTSDEV). That means errors and issues are expected —
+(Mehtab / NXTSDEV). That means errors and issues are expected —
 finding one and reporting it clearly is a real contribution, not an
 annoyance. Issues, fixes, themes, docs and screenshots are all
 welcome.

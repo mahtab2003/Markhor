@@ -514,7 +514,7 @@ fn frame_title_geometry(
 }
 
 /// Dock-band reserve for the work area. v0.0.246 (owner
-/// Mahtab, 2026-12-17: "the issue with dock not acting as
+/// Mehtab, 2026-12-17: "the issue with dock not acting as
 /// overlaying area if auto hide is off instead of taking
 /// full area"): the DEFAULT is now a floating OVERLAY —
 /// the Dock reserves NOTHING in either auto-hide mode, so

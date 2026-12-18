@@ -21727,7 +21727,7 @@ paths fixture-proved only.
 
 ## v0.0.246 — Dock is a floating overlay by default (owner order, 2026-12-17)
 
-Owner Mahtab, verbatim: "ok, so the issue with dock not
+Owner Mehtab, verbatim: "ok, so the issue with dock not
 acting as overlaying area if auto hide is off instead of
 taking full area". Supersedes the v0.0.153/v0.0.211/
 v0.0.225 reserved-band DEFAULT. nx-wm dock_band_reserve
@@ -22043,7 +22043,7 @@ docs in this round; 0.1 is v0.0.249's desktop, released.
 README: GitHub `<picture>` with prefers-color-scheme — white logo
 (assets/logo/markhor-circle-white.svg) on dark, dark logo
 (markhor-circle.svg) on light, dark as the fallback img; hobby /
-errors-expected / AI-assisted-coding / human-directed by Mahtab
+errors-expected / AI-assisted-coding / human-directed by Mehtab
 (NXTSDEV) note in the owner's spirit; what Markhor is, features,
 real proof screenshots (docs/screenshots/v0.1), Debian/Ubuntu .deb
 install with checksum verification, known issues (no own greeter,

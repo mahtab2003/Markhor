@@ -1,6 +1,6 @@
 # Markhor release checklist — every release, every surface
 
-Standing owner expectation (Mahtab, 2026-12-17): *"so you are gonna
+Standing owner expectation (Mehtab, 2026-12-17): *"so you are gonna
 update news, downloads, release, and other areas of the website,
 readme and other areas required, right?"* Yes — a release is not done
 when the .deb builds. It is done when every surface below agrees.
@@ -106,5 +106,5 @@ light/dark, zero overflow.
       and release notes; every remaining hit is intentional history.
 - [ ] Version, .deb name, size and SHA-256 identical on release,
       downloads, releases page and README.
-- [ ] Report to Mahtab: links, what was updated, what is still
+- [ ] Report to Mehtab: links, what was updated, what is still
       unproven (playtest, hardware), any owner decision left.

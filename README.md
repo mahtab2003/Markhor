@@ -44,7 +44,7 @@ live-reloaded TOML tokens instead of hard-coded numbers.
 
 This project was started as a **hobby**, so **errors and issues
 are expected**. It is being done using **AI-assisted coding**,
-human-directed by **Mahtab (NXTSDEV)** — the design decisions,
+human-directed by **Mehtab (NXTSDEV)** — the design decisions,
 the testing, the screenshots that get sent back with "fix the
 spacing", and the final say are human; a lot of the code is
 written with AI assistance, then built, tested and proof-gated
@@ -260,16 +260,16 @@ configuration file, all 220 metric tokens, `markhorctl`) and
 terms. 46 pages, A4, for Markhor 0.1.1 (screenshots from 0.1.2 development builds):
 
 **[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
-(2.6 MB, linked from the website's Downloads and Guides pages).
+(2.5 MB, linked from the website's Downloads and Guides pages).
 Read the notice on page 3 before installing.
 
 ## No warranty and no liability
 
-**Markhor is a hobby project**, developed with AI-assisted coding under human direction by Mahtab Hassan (NXTSDEV). **Errors and issues are expected.** It is a first release, not a stable or commercially supported product, and no support, maintenance or fitness for any particular purpose is promised.
+**Markhor is a hobby project**, developed with AI-assisted coding under human direction by Mehtab Hassan (NXTSDEV). **Errors and issues are expected.** It is a first release, not a stable or commercially supported product, and no support, maintenance or fitness for any particular purpose is promised.
 
 Markhor, this manual and the Markhor website are provided **“AS IS”, without warranty of any kind, express or implied** — including, but not limited to, any implied warranties of merchantability, fitness for a particular purpose, title or non-infringement. The entire risk as to the quality and performance of the software is with you.
 
-**NXTSDEV, Mahtab Hassan and the contributors retain no liability whatsoever for damages of any sort arising from the use, installation, inability to use, or misuse of Markhor** — including data loss or corruption, system or hardware damage, loss of profits or any other financial loss, business interruption, loss of goodwill, and any indirect, incidental, special, exemplary or consequential damages — **even if advised of the possibility of such damages**. If the software proves defective, you assume the entire cost of any servicing, repair or correction.
+**NXTSDEV, Mehtab Hassan and the contributors retain no liability whatsoever for damages of any sort arising from the use, installation, inability to use, or misuse of Markhor** — including data loss or corruption, system or hardware damage, loss of profits or any other financial loss, business interruption, loss of goodwill, and any indirect, incidental, special, exemplary or consequential damages — **even if advised of the possibility of such damages**. If the software proves defective, you assume the entire cost of any servicing, repair or correction.
 
 **Use it entirely at your own risk. Back up your data before installing**, keep your existing desktop session installed, and try Markhor in a virtual machine or a second session first if the machine matters to you.
 
