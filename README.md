@@ -75,12 +75,14 @@ motion-graphics explainer, not a live screen recording. Also on the
 
 | Light | Dark (compositor off, as in a remote session) |
 |---|---|
-| ![Markhor desktop, light](docs/screenshots/v0.1.2-website/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/v0.1.2-website/desktop-dark-comp-off.png) |
-| ![Settings — About (0.1.2 development build)](docs/screenshots/v0.1.2-website/about-light.png) | ![Lock screen, dark](docs/screenshots/v0.1.2-website/lock-dark.png) |
+| ![Markhor desktop, light](docs/screenshots/dev-highlands-website/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/dev-highlands-website/desktop-dark-comp-off.png) |
+| ![Settings — About (current development build)](docs/screenshots/dev-highlands-website/about-light.png) | ![Lock screen, dark](docs/screenshots/dev-highlands-website/lock-dark.png) |
 
-Screenshots above are 0.1.2 development builds (demo user Alex);
-0.1.1 is the current release. More, including the customisable
-login screen, in `docs/screenshots/v0.1.2-website/` (historical sets kept alongside). These are scripted proof screenshots of the
+Screenshots above were re-captured on 18 December 2026 from the
+current development build (0.1.4 in development, Markhor Highlands
+default wallpaper, demo user Alex); 0.1.1 is the current release
+and still opens on Aurora. More, including the customisable login
+screen, in `docs/screenshots/dev-highlands-website/` (historical sets kept alongside). These are scripted proof screenshots of the
 real session, not mock-ups.
 
 
@@ -257,7 +259,7 @@ One document, five books: **Getting Started Guide, Instruction Manual
 and Guide, Operating Instructions, Reference Manual** (every
 configuration file, all 220 metric tokens, `markhorctl`) and
 **Service and Repair Manual** — plus the licence and the no-liability
-terms. 46 pages, A4, for Markhor 0.1.1 (screenshots from 0.1.2 development builds):
+terms. 46 pages, A4, for Markhor 0.1.1 (screenshots refreshed 18 December 2026 from current development):
 
 **[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
 (2.5 MB, linked from the website's Downloads and Guides pages).
