@@ -32,17 +32,12 @@ unchecked box plainly instead.
   updates"): releases go 0.1.4, 0.1.5, 0.1.6, … Do not jump to
   0.2 for a few updates — 0.2 is only for a genuinely big
   milestone, and it is Mehtab's call. 1.0 is far away.
-- **Extra digit for small steps** (Mehtab, 2026-12-18: "it shall go
-  like 0.1.4, 0.1.41 and so on"): after 0.1.4, small releases go
-  0.1.41, 0.1.42, 0.1.43, ...; 0.1.5 only for a bigger batch; 0.2
-  only a big milestone, his call.
-  **Sorting warning, measured 2026-12-18:** `dpkg --compare-versions`
-  says 0.1.41 > 0.1.4 (good) but ALSO 0.1.41 > 0.1.5, because 41 > 5
-  as a number. So apt/dpkg would treat a later 0.1.5 as a downgrade
-  and refuse it as an upgrade. Same for git/semver tooling. If small
-  steps are wanted without breaking upgrades, 0.1.4.1, 0.1.4.2 sort
-  correctly between 0.1.4 and 0.1.5 (verified). Scheme recorded as
-  Mehtab said it; final choice is his before the first small release.
+- **Extra digit for small steps, 0.1.4.1 style** (Mehtab chose
+  this 2026-12-18): after 0.1.4, small releases go 0.1.4.1,
+  0.1.4.2, 0.1.4.3, ...; 0.1.5 only for a bigger batch; 0.2 only
+  a genuinely big milestone, his call. 1.0 is far away. Verified
+  2026-12-18 with `dpkg --compare-versions`: 0.1.4 < 0.1.4.1 <
+  0.1.4.2 < 0.1.5, so apt upgrades sort correctly.
 - Local full history is never copied
   public blind: scrub IPs/server details first.
 
