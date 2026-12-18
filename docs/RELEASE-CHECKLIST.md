@@ -21,12 +21,17 @@ unchecked box plainly instead.
 - **No-warranty / no-liability notice** stays on the release notes,
   README, downloads page and manual (GPL-3.0 §§15–16 aligned).
 - **Hobby + AI-assisted coding, human-directed** note stays visible.
-- Versioning upward from 0.1 (0.1, 0.1.1, 0.1.2, 0.2, …).
+- Versioning upward from 0.1, slowly, in 0.x.x steps.
 - **Batch changes, version only on release** (Mehtab, 2026-12-18):
   work stays unversioned in dev, no bump per fix round; the version
   bumps only when publishing a release, with one real changelog for
   the whole batch. Next public release is 0.1.4 after Mehtab's RDP
-  playtest; after that, changes batch in dev toward 0.2.
+  playtest.
+- **Slow 0.x.x** (Mehtab, 2026-12-18: "it shall go slow with
+  0.x.x, don't directly jump a major number because of a few
+  updates"): releases go 0.1.4, 0.1.5, 0.1.6, … Do not jump to
+  0.2 for a few updates — 0.2 is only for a genuinely big
+  milestone, and it is Mehtab's call. 1.0 is far away.
 - Local full history is never copied
   public blind: scrub IPs/server details first.
 

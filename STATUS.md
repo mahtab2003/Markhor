@@ -22458,3 +22458,15 @@ quiet-machine Dock A/B. None of these touch a path the audit found
 26.1-sensitive, but unproven is unproven: **21.1 is the server
 Markhor is daily tested on, and a real-hardware 26.1 report —
 especially from Arch testing — would be genuinely useful.**
+
+## Versioning policy — batch changes, version only on release, slow 0.x.x (2026-12-18)
+
+- Work stays **unversioned in dev** — no version bump per fix round.
+- The version bumps **only when publishing a release**, with one real
+  changelog covering the whole batch.
+- Next public release is **0.1.4**, after Mehtab's playtest.
+- **Slow 0.x.x** (Mehtab, 2026-12-18: *"it shall go slow with
+  0.x.x, don't directly jump a major number because of a few
+  updates"*): releases go 0.1.4, 0.1.5, 0.1.6, … Do **not** jump
+  to 0.2 for a few updates — 0.2 is only for a genuinely big
+  milestone, and it is Mehtab's call. 1.0 is far away.
