@@ -564,6 +564,22 @@ pub fn geometry(conn: &Conn, win: Window) -> Option<GetGeometryReply> {
 /// Find the Render pictformat for a given depth (preferring a direct-alpha
 /// format when `alpha` is set).
 pub fn find_pict_format(conn: &Conn, depth: u8, alpha: bool) -> Option<render::Pictformat> {
+    // 2026-12-19: cached — pict formats never change for a
+    // server, and this was a synchronous QueryPictFormats
+    // (a large reply) on EVERY picture creation.
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(u8, bool), Option<render::Pictformat>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(v) = CACHE.with(|c| c.borrow().get(&(depth, alpha)).copied()) {
+        return v;
+    }
+    let found = find_pict_format_uncached(conn, depth, alpha);
+    CACHE.with(|c| c.borrow_mut().insert((depth, alpha), found));
+    found
+}
+
+fn find_pict_format_uncached(conn: &Conn, depth: u8, alpha: bool) -> Option<render::Pictformat> {
     let formats = render::query_pict_formats(conn).ok()?.reply().ok()?;
     for f in &formats.formats {
         if f.depth == depth && f.type_ == PictType::DIRECT {

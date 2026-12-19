@@ -1008,6 +1008,7 @@ fn annotate(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, path: Pa
         Err(_) => return,
     };
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Annotate Screenshot");
+    markhor_appkit::set_size_hints(conn, win, markhor_appkit::WindowSize::new(520, 380));
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot\0markhor-screenshot\0");
     let _ = conn.map_window(win);
     let _ = conn.flush();
@@ -1578,8 +1579,12 @@ fn window_at(conn: &markhor_x11::Conn, screen: usize, x: i32, y: i32) -> Option<
 
 fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
     let root = markhor_x11::root(conn, screen);
-    let win = markhor_x11::create_window(conn, root, 200, 120, 560, 430, EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY, false).expect("chooser window");
-    let (w, h) = (560, 430);
+    // Content ends ~350: 380 tall, not 430 with an empty
+    // band; capped so maximising cannot slab it either.
+    let win = markhor_x11::create_window(conn, root, 220, 120, 560, 380, EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY, false).expect("chooser window");
+    let (w, h) = (560, 380);
+    markhor_appkit::set_size_hints(conn, win,
+        markhor_appkit::WindowSize::capped(500, 360, 760, 480));
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Screenshot");
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot\0markhor-screenshot\0");
     let _ = conn.map_window(win);
@@ -1599,6 +1604,10 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
     // status line); an unchanged frame paints/presents 0.
     let mut scene = markhor_render::scene::Scene::new();
     let mut hits_painted = false;
+    // One cache for the chooser's life: it was rebuilt
+    // inside the painter, re-resolving and re-decoding
+    // every mode icon on every repaint.
+    let mut icons = markhor_render::IconCache::new(&theme.theme.icon_theme.clone());
     let mut draw = |theme: &LiveTheme, hits: &mut Hits, cfg: &ShotCfg, folder: &str, folder_c: usize, focus: bool, last: &str, w: i32, h: i32, invalidate: bool| {
         if invalidate { scene.invalidate_present(); }
         let m = theme.metrics.clone();
@@ -1633,15 +1642,17 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                 ("region", "Select Region", "Drag to select", "edit-select"),
                 ("window", "Select Window", "Click a window", "preferences-system-windows"),
             ];
-            let mut icons = markhor_render::IconCache::new(&t.icon_theme);
+            icons.set_theme(&t.icon_theme);
+            // Three mode cards fill the width at any size.
+            let card_w = ((w - 48 - 24) / 3).max(1);
             let mut x = 24;
             for (act, label, sub, icon) in modes {
-                markhor_render::fill_rounded(&ctx, x as f64, 84.0, 148.0, 92.0, m.card_radius, t.colors.c(&t.colors.surface).with_alpha(0.85));
+                markhor_render::fill_rounded(&ctx, x as f64, 84.0, card_w as f64, 92.0, m.card_radius, t.colors.c(&t.colors.surface).with_alpha(0.85));
                 icons.draw_icon(&ctx, icon, "", (x + 12) as f64, 96.0, 30.0);
-                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 134.0, 124.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, false);
-                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 154.0, 124.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), sub, false);
-                hits.push(x, 84, 148, 92, act);
-                x += 160;
+                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 134.0, (card_w - 24) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, false);
+                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 154.0, (card_w - 24) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), sub, false);
+                hits.push(x, 84, card_w, 92, act);
+                x += card_w + 12;
             }
             markhor_render::draw_text(&ctx, 24.0, 196.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "OPTIONS");
             markhor_render::draw_text(&ctx, 24.0, 224.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Timer");

@@ -540,58 +540,51 @@ impl Compositor {
         }
         let (wi, hi) = (w as i32, h as i32);
         let r = (self.corner_radius as f64).min(w as f64 / 2.0).min(h as f64 / 2.0).max(0.0);
-        let mut surf = markhor_render::new_surface(wi, hi);
-        {
-            let ctx = cairo::Context::new(&surf).unwrap();
-            ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-            if full {
-                markhor_render::rounded_rect(&ctx, 0.0, 0.0, w as f64, h as f64, r);
-            } else {
-                // Square top, rounded bottom corners.
-                let (w, h) = (w as f64, h as f64);
-                ctx.move_to(0.0, 0.0);
-                ctx.line_to(w, 0.0);
-                ctx.line_to(w, h - r);
-                ctx.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-                ctx.line_to(r, h);
-                ctx.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-                ctx.close_path();
-            }
-            let _ = ctx.fill();
-        }
-        surf.flush();
         let pix = conn.generate_id().ok()?;
         conn.create_pixmap(32, pix, root, w, h).ok()?;
-        // v0.0.58: the mask is opaque white everywhere except
-        // the rounded corners (transparent + AA edge). Fill
-        // white server-side with a GC and present only the
-        // corner squares — the old full-surface present cost
-        // a whole window of PutImage per mask, and a resize
-        // drag misses this cache at every step for both the
-        // frame and the client mask (~1.5 Mpx/step for a
-        // 1100x700 window, the bulk of the comp-on resize
-        // presented-Mpx variance). Exact same pixels: the
-        // corner squares carry the AA edge, everything else
-        // is the white the surface held there.
+        // Opaque white server-side; only the corner squares
+        // carry alpha. 2026-12-19: the corner squares are
+        // rendered in ONE small (4r x r) surface — the old code
+        // Cairo-filled a whole window-sized surface per cache
+        // miss, and an animation/resize misses every step.
         let gc = conn.generate_id().ok()?;
         conn.create_gc(gc, pix, &CreateGCAux::new().foreground(0xffff_ffff)).ok()?;
-        let _ = conn.poly_fill_rectangle(
-            pix,
-            gc,
-            &[Rectangle { x: 0, y: 0, width: w, height: h }],
-        );
+        let _ = conn.poly_fill_rectangle(pix, gc, &[Rectangle { x: 0, y: 0, width: w, height: h }]);
         let _ = conn.free_gc(gc);
         let cs = (r.ceil() as i32).clamp(0, wi.min(hi));
         if cs > 0 {
             // (dst x, dst y) of each rounded corner square.
             let mut corners: Vec<(i32, i32)> = vec![(0, hi - cs), (wi - cs, hi - cs)];
-            if full {
-                corners.push((0, 0));
-                corners.push((wi - cs, 0));
+            if full { corners.push((0, 0)); corners.push((wi - cs, 0)); }
+            let mut surf = markhor_render::new_surface(cs * corners.len() as i32, cs);
+            {
+                let ctx = cairo::Context::new(&surf).unwrap();
+                ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                for (i, (cx, cy)) in corners.iter().enumerate() {
+                    ctx.save().unwrap();
+                    ctx.translate(i as f64 * cs as f64 - *cx as f64, -*cy as f64);
+                    ctx.rectangle(*cx as f64, *cy as f64, cs as f64, cs as f64);
+                    let _ = ctx.clip();
+                    if full {
+                        markhor_render::rounded_rect(&ctx, 0.0, 0.0, w as f64, h as f64, r);
+                    } else {
+                        let (w, h) = (w as f64, h as f64);
+                        ctx.move_to(0.0, 0.0);
+                        ctx.line_to(w, 0.0);
+                        ctx.line_to(w, h - r);
+                        ctx.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+                        ctx.line_to(r, h);
+                        ctx.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+                        ctx.close_path();
+                    }
+                    let _ = ctx.fill();
+                    ctx.restore().unwrap();
+                }
             }
-            for (cx, cy) in corners {
+            surf.flush();
+            for (i, (cx, cy)) in corners.iter().enumerate() {
                 markhor_render::present_region(
-                    conn, pix, &mut surf, cx as i16, cy as i16, cx, cy, cs, cs,
+                    conn, pix, &mut surf, *cx as i16, *cy as i16, i as i32 * cs, 0, cs, cs,
                 );
             }
         }
@@ -884,9 +877,14 @@ impl Compositor {
                     );
                 }
             }
-            // Re-name the window's pixmap (see the v0.0.3 note in
-            // STATUS.md: cached pictures go stale on this server).
-            self.invalidate(conn, win);
+            // 2026-12-19: cached picture, NOT re-named per paint.
+            // The v0.0.3 staleness was pixmap replacement on
+            // configure/reparent, and ConfigureNotify/Unmap/
+            // Destroy all invalidate explicitly; picture_for
+            // also re-names on any size/depth change. Re-naming
+            // everything every frame cost a synchronous
+            // GetGeometry round trip per window per frame —
+            // on the owner's QEMU guest, the frame budget.
             if let Some((pic, is_first)) = self.picture_for(conn, win, w, h, depth) {
                 if is_first {
                     fresh.push(win);
@@ -1004,48 +1002,21 @@ fn collect_tree(
     overlay: Window,
     out: &mut Vec<(Window, i32, i32, u16, u16, u8)>,
 ) {
-    let children = match conn.query_tree(parent) {
-        Ok(c) => match c.reply() {
-            Ok(r) => r.children,
-            Err(e) => {
-                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
-                    markhor_core::log("markhor-wm", &format!("COLLECT query_tree reply err: {:?}", e));
-                }
-                return;
-            }
-        },
-        Err(e) => {
-            if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
-                markhor_core::log("markhor-wm", &format!("COLLECT query_tree send err: {:?}", e));
-            }
-            return;
-        }
+    let children = match conn.query_tree(parent).ok().and_then(|c| c.reply().ok()) {
+        Some(r) => r.children,
+        None => return,
     };
-    if parent == 0x21f || std::env::var("MARKHOR_WM_DEBUG").is_ok() {
-        // (root id varies; log every level-0 call via a thread-local-free
-        // heuristic: only the caller passes ox=oy=0 for the root itself)
-    }
-    for child in children {
-        if child == overlay {
-            continue;
-        }
-        let (geo, attrs) = match (markhor_x11::geometry(conn, child), conn.get_window_attributes(child)) {
-            (Some(g), Ok(a)) => match a.reply() {
-                Ok(at) => (g, at),
-                Err(e) => {
-                    if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
-                        markhor_core::log("markhor-wm", &format!("COLLECT attrs reply err child {:#x}: {:?}", child, e));
-                    }
-                    continue;
-                }
-            },
-            _ => {
-                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
-                    markhor_core::log("markhor-wm", &format!("COLLECT skip child {:#x} (geo/attrs failed)", child));
-                }
-                continue;
-            }
-        };
+    // 2026-12-19: BATCHED. This ran a synchronous GetGeometry
+    // AND GetWindowAttributes round trip per window, serially,
+    // on every compositor paint — dozens of round trips before
+    // a pixel moved. Send every request first, then read the
+    // replies (one pipeline, same data, same order).
+    let pending: Vec<_> = children.iter().filter(|c| **c != overlay).map(|c| {
+        (*c, conn.get_geometry(*c), conn.get_window_attributes(*c))
+    }).collect();
+    for (child, geo, attrs) in pending {
+        let (Ok(geo), Ok(attrs)) = (geo, attrs) else { continue };
+        let (Ok(geo), Ok(attrs)) = (geo.reply(), attrs.reply()) else { continue };
         let ax = ox + geo.x as i32;
         let ay = oy + geo.y as i32;
         if attrs.map_state == MapState::VIEWABLE {

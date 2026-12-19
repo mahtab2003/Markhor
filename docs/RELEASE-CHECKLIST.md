@@ -56,6 +56,91 @@ unchecked box plainly instead.
       forward. Owner playtest remains the acceptance gate — a
       release never claims acceptance.
 
+## 1A. MANDATORY GATE — full one-by-one audit before any release
+
+Owner order (Mehtab, 2026-12-19): *"test all apps and features one
+by one before publishing a release."* No exceptions, no "only what
+changed", no sampling. Sections 2–6 do not start until every box
+here is checked. Unit tests, proof scripts and screenshot gates are
+necessary but **not** a substitute: a person/agent must launch and
+actually use everything, the way the owner will re-test it.
+
+The inventory is **`docs/FULL-AUDIT-CHECKLIST.md`** (885 rows when
+written 2026-12-19, derived from code: 21 `.desktop` apps, 41
+crates, 33 Settings pages, 18 keybinding actions, shell menus/IPC/
+sheets). Item | Test steps | Pass/Fail | Evidence, per row.
+
+- [ ] **Inventory re-derived from current code** before the run:
+      new/removed `.desktop` files, crates, Settings `PAGES` and
+      controls, keybinding `ACTIONS`, menu items, shell surfaces.
+      A shipped feature with no audit row is itself a defect.
+- [ ] **Exact artifact:** the audit runs on the precise .deb (and
+      ISO, when in scope) that will be published — filename,
+      version, byte size, SHA-256 and commit recorded. Any rebuild
+      is a new artifact (see retest rule below).
+- [ ] **Low-spec QEMU conditions:** 2 vCPU / 4 GB RAM, software
+      rendering, no GPU passthrough; fresh demo profile
+      (Alex / markhor-demo) with seeded demo data, plus an
+      upgraded-profile smoke path; compositor-off for the full
+      run, compositor-on spot-check; Light, Dark and High
+      Contrast; 1280×720 and 1920×1080; text-size extremes;
+      network present **and** absent; missing hardware shown
+      honestly, never faked. Full QEMU command recorded.
+- [ ] **Every app launched and used, one by one:** cold launch
+      timed, then real work — create, edit, delete, save, reopen,
+      import/export, search, context menus, keyboard shortcuts —
+      for Minder, Settings, Store, Terminal, Notes, Calendar,
+      Reminders, Clock, Calculator, Contacts, Music, Photos,
+      Preview, Weather, Maps, Podcasts, Voice Notes, Fonts,
+      Player, Sticky Notes, Screenshot. Opened-and-screenshotted
+      is not tested.
+- [ ] **Every feature exercised:** WM and windows, Mission Deck,
+      Places, Dock, menu bar and every menu item, Markpad,
+      Moonlight, Control Hub, Notice Center, widgets, lock screen,
+      screen saver, screenshot and annotation, hot edges, desktop
+      icons/menus, shared sheets (open/save/print/colour/password),
+      portals, polkit, clipboard/XDND, foreign GTK/Qt/browser
+      apps, session crash-restart, login/logout, `markhorctl`.
+- [ ] **Every Settings page and control area:** all 33 pages;
+      every toggle, slider, segmented control, stepper and
+      selection modal flipped/dragged both ways, with the **real
+      effect verified** (not just the control moving) and
+      persistence after relogin. A dead toggle is a release
+      blocker. Host/destructive actions (format, LUKS, remove
+      user, update all) only in QEMU on throwaway
+      disks/users/snapshots — never on a real server, laptop or
+      home directory.
+- [ ] **Every shortcut pressed:** all global keybindings on the
+      desktop, in a Markhor app and in a foreign app; rebinding
+      live and Restore Defaults; in-app shortcuts too.
+- [ ] **Pass/fail recorded per row, with screenshots:** a filled
+      copy of the checklist (`FULL-AUDIT-<version>.md` in the
+      release record) plus screenshots actually looked at (broken
+      spaces, contrast, spacing, icons, truncation), timings and
+      logs. Blank is not a result; `N/A` needs a written reason
+      (e.g. no Bluetooth adapter in QEMU). A clean screenshot with
+      a crash in the log is a FAIL. Demo identity only — no real
+      names, IPs, home paths or typed passwords in evidence.
+- [ ] **Performance on the low-spec profile measured:** boot,
+      login, idle CPU/RAM, app cold launches, Dock magnification,
+      drag/resize, Markpad/Moonlight/Deck, heavy pages and large
+      libraries, 10 apps at once on 4 GB, soak. Numbers recorded,
+      freezes named — never "feels fast".
+- [ ] **Every failure fixed and retested:** root cause and fix
+      commit per FAIL; the same row and its neighbours re-run on
+      the rebuilt artifact. If shell, session or WM changed, the
+      audit **restarts in full**. No known FAIL ships silently;
+      a failure the owner accepts is recorded as his decision,
+      with the known-issues text to match.
+- [ ] **Owner test after the audit:** Mehtab tests the audited
+      artifact himself (RDP, QEMU or hardware, his choice); his
+      verdict recorded verbatim. Publishing waits for it — the
+      audit passing is not acceptance, and praise is not
+      acceptance either.
+- [ ] Audit record filed with the release: filled checklist,
+      screenshots, logs, timings, failures/fixes/retests, owner
+      verdict. Release notes claim nothing the audit did not prove.
+
 ## 2. GitHub repository (mahtab2003/Markhor, public scrubbed tree)
 
 - [ ] Scrubbed tree pushed to `dev`; tag `v<version>` pushed;

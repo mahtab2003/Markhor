@@ -4944,7 +4944,8 @@ impl Files {
                 "when-scrolling" => self.last_scroll.elapsed().as_millis() < 1200,
                 _ => true,
             }
-            || (m.scrollbar_visibility == "always" && max_scroll == 0);
+            ; // "always" = always while scrollable, never
+              // a bar down a list that fits (2026-12-19)
         self.sb_track = None;
         let mut sb = None;
         if show_sb {
@@ -5005,7 +5006,7 @@ impl Files {
                 "when-scrolling" => self.last_scroll.elapsed().as_millis() < 1200,
                 _ => true,
             }
-            || (m.scrollbar_visibility == "always" && self.sb_max == 0);
+            ;
         if show_sb {
             let track_x = w - 12;
             let track_y = gy0 + 25;
@@ -8949,16 +8950,27 @@ fn main() {
     };
     let root = markhor_x11::root(&conn, screen);
     let arg_dir = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
+    // Default fitted to the usable screen (appkit);
+    // explicit proof geometry honoured exactly.
+    let fitted = {
+        let m = markhor_theme::Theme::load().metrics();
+        let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+        markhor_appkit::fit_default_geometry(
+            (sw as i32, sh as i32), (120, 80, 900, 560),
+            m.panel_height + m.titlebar_height,
+            m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
+            m.spacing_md)
+    };
     let (gx, gy, gw, gh) = match std::env::var("MARKHOR_FILES_GEOMETRY") {
         Ok(g) => {
             let parts: Vec<i32> = g.split(',').filter_map(|s| s.parse().ok()).collect();
             if parts.len() == 4 {
                 (parts[0], parts[1], parts[2], parts[3])
             } else {
-                (120, 80, 900, 560)
+                fitted
             }
         }
-        Err(_) => (120, 80, 900, 560),
+        Err(_) => fitted,
     };
     // v0.0.151: theme-surface background pixel (no expose flash).
     let win = markhor_x11::create_window_bg(
@@ -8979,6 +8991,7 @@ fn main() {
     xdnd::set_aware(&conn, win, &xdnd_atoms);
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-files");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-files\0Markhor-files\0");
+    markhor_appkit::set_size_hints(&conn, win, markhor_appkit::WindowSize::new(520, 360));
     let theme = LiveTheme::new();
     let ui = markhor_core::read_toml_json(&markhor_core::config_file("files-ui.toml"));
     let sidebar_w = (ui.get("sidebar_width").and_then(|v| v.as_i64()).unwrap_or(theme.metrics.files_sidebar_width as i64) as i32).clamp(theme.metrics.sidebar_min_width, theme.metrics.sidebar_max_width);

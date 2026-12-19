@@ -31,7 +31,7 @@ fn probe_device() -> Option<(&'static str, &'static str)> {
     let parec_ok = Command::new("pactl").args(["list", "short", "sources"]).output().map(|o| {
         o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| !l.contains(".monitor"))
     }).unwrap_or(false);
-    for (fmt, src, label) in [("pulse", "default", "PulseAudio default source"), ("alsa", "default", "ALSA default source")] {
+    for (fmt, src, label) in [("pulse", "default", "Default microphone"), ("alsa", "default", "Default microphone")] {
         let ok = Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-f", fmt, "-i", src, "-t", "0.2", "-f", "null", "-"])
             .stdin(Stdio::null())
@@ -46,7 +46,7 @@ fn probe_device() -> Option<(&'static str, &'static str)> {
         let _ = src;
     }
     if parec_ok && Command::new("parec").arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
-        return Some(("parec", "PulseAudio source (parec)"));
+        return Some(("parec", "Default microphone"));
     }
     None
 }
@@ -354,6 +354,10 @@ struct Memos {
     sb_drag: Option<(i32, i32, i32, i32, i32)>,
     last_scroll: std::time::Instant,
     device: Option<(&'static str, &'static str)>,
+    // 2026-12-19: the probe runs two real 0.2 s ffmpeg
+    // captures plus pactl — it ran before the first
+    // draw, so the window sat blank for it. Threaded.
+    device_rx: Option<std::sync::mpsc::Receiver<Option<(&'static str, &'static str)>>>,
     memos: Vec<Memo>,
     recording: Option<Child>,
     rec_started: std::time::Instant,
@@ -806,7 +810,7 @@ impl Memos {
         {
             let b = Bounds::new(0, 0, w, head_h.min(h));
             let ctl = self.ctl_fp(b);
-            let head = (self.device.map(|d| d.1).unwrap_or(""),
+            let head = (if self.device_rx.is_some() { "probing" } else { self.device.map(|d| d.1).unwrap_or("") },
                 self.recording.is_some(),
                 if self.recording.is_some() { fmt_dur(self.rec_started.elapsed().as_secs_f64()) } else { String::new() },
                 self.memos.is_empty(), self.selected.map(|i| i as i64).unwrap_or(-1),
@@ -831,7 +835,8 @@ impl Memos {
                 .map(|(i, mm)| format!("{}|{:.1}|{}", mm.name, mm.dur, self.selected == Some(i)))
                 .collect();
             let list = (rows.join(";"), self.scroll, self.trim_mode,
-                self.memos.is_empty(), self.device.is_none(),
+                self.memos.is_empty(),
+                self.device.is_none() && self.device_rx.is_none(),
                 self.scrollbar_shown(&m));
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&list.0).i32(list.1).bool(list.2).bool(list.3).bool(list.4)
@@ -844,7 +849,7 @@ impl Memos {
             let peaks: Vec<String> = self.peaks.iter().map(|p| format!("{:.3}", p)).collect();
             let wave = (sel.map(|mm| format!("{}|{:.1}", mm.name, mm.dur)).unwrap_or_default(),
                 peaks.join(","), self.trim_mode, self.trim_start, self.trim_end,
-                self.status.clone(), self.memos.is_empty(), self.device.is_none());
+                self.status.clone(), self.memos.is_empty(), self.device.is_none() && self.device_rx.is_none());
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&wave.0).str(&wave.1).bool(wave.2)
                     .f64(wave.3).f64(wave.4).str(&wave.5).bool(wave.6).bool(wave.7);
@@ -961,7 +966,7 @@ impl Memos {
                 measure(m.font_size, markhor_render::Weight::Normal,
                     "No microphone found — playback only"),
                 measure(m.font_size, markhor_render::Weight::Normal,
-                    "PulseAudio default source"),
+                    "Default microphone"),
                 measure(m.font_size, markhor_render::Weight::Semibold,
                     "59:59 – 59:59 of 59:59"),
                 measure(m.small_font_size, markhor_render::Weight::Normal,
@@ -975,6 +980,8 @@ impl Memos {
                 let el = self.rec_started.elapsed().as_secs_f64();
                 markhor_render::draw_text_box(&ctx, 24.0, 64.0, line_max, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), &format!("● Recording {}", fmt_dur(el)), false);
                 markhor_appkit::button(&ctx, &mut self.hits, 24, 100, hg.stop_w, "Stop", false, "stop", &m, &t);
+            } else if self.device_rx.is_some() {
+                markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Looking for a microphone…", false);
             } else if self.device.is_none() && !self.memos.is_empty() {
                 markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No microphone found — playback only", false);
             } else if let Some((_, label)) = self.device {
@@ -1004,7 +1011,7 @@ impl Memos {
             // first memo row painted over the Trim button's
             // bottom edge. Trim mode keeps its taller header.
             let list_y = self.list_top(&m);
-            if self.memos.is_empty() && self.device.is_none() {
+            if self.memos.is_empty() && self.device.is_none() && self.device_rx.is_none() {
                 markhor_appkit::empty_state_w(&ctx, &mut self.icons, "audio-input-microphone", "No microphone found", "Connect a microphone and reopen Voice Notes to record.", eg.cx as f64, h as f64 / 2.0 + 30.0, eg.w as f64, &m, &t);
             } else if self.memos.is_empty() {
                 markhor_appkit::empty_state_w(&ctx, &mut self.icons, "audio-input-microphone", "No Recordings Yet", "Press Record to capture your first voice memo.", eg.cx as f64, h as f64 / 2.0 + 30.0, eg.w as f64, &m, &t);
@@ -1558,9 +1565,10 @@ fn main() {
         println!("VOICEMEMOS_WAVEFORM bars={} peak={:.3}", peaks.len(), max);
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-voicememos", "Voice Notes", "MARKHOR_VOICEMEMOS_GEOMETRY", (170, 110, 760, 540));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-voicememos", "Voice Notes", "MARKHOR_VOICEMEMOS_GEOMETRY", (190, 100, 700, 520), markhor_appkit::WindowSize::capped(440, 360, 1120, 880));
     let theme = LiveTheme::new();
-    let device = probe_device();
+    let (device_tx, device_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = device_tx.send(probe_device()); });
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let mut app = Memos {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
@@ -1574,7 +1582,8 @@ fn main() {
         scroll: 0,
         sb_drag: None,
         last_scroll: std::time::Instant::now(),
-        device,
+        device: None,
+        device_rx: Some(device_rx),
         memos: list_memos(),
         recording: None,
         rec_started: std::time::Instant::now(),
@@ -1629,13 +1638,22 @@ fn main() {
         ("Help".into(), vec![("About Voice Notes".into(), "about".into())]),
     ];
     markhor_appkit::appmenu::publish(&app.conn, app.win, &menubar);
-    println!("VOICEMEMOS_READY device={}", if app.device.is_some() { "found" } else { "none" });
+    println!("VOICEMEMOS_READY device=probing");
     markhor_core::log("markhor-voicememos", "VOICEMEMOS_READY");
     let mut last_tick = std::time::Instant::now();
     loop {
         if app.theme.poll() {
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
+        }
+        if let Some(rx) = &app.device_rx {
+            if let Ok(device) = rx.try_recv() {
+                app.device = device;
+                app.device_rx = None;
+                println!("VOICEMEMOS_DEVICE device={}",
+                    if app.device.is_some() { "found" } else { "none" });
+                app.draw();
+            }
         }
         // 1 Hz redraw while recording (elapsed clock).
         if app.recording.is_some() && last_tick.elapsed().as_secs() >= 1 {

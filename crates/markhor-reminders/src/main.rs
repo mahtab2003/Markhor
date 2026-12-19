@@ -3632,8 +3632,15 @@ fn main() {
     // work area (see default_geometry); an explicit
     // MARKHOR_REMINDERS_GEOMETRY override still wins inside
     // open_window.
-    let default_geo = match markhor_x11::connect() {
-        Ok((probe, screen)) => {
+    // Hold the probe connection until the real window
+    // is open: dropping the server's only client makes
+    // X reset, and the reconnect racing that reset
+    // panicked ("failed to read whole buffer",
+    // reproduced 2026-12-19).
+    let probe_conn = markhor_x11::connect().ok();
+    let default_geo = match &probe_conn {
+        Some((probe, screen)) => {
+            let screen = *screen;
             let (sw, sh) = markhor_x11::screen_size(&probe, screen);
             let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
             default_geometry(
@@ -3644,14 +3651,16 @@ fn main() {
                 cfg.get("autohide").and_then(|b| b.as_bool()).unwrap_or(false),
             )
         }
-        Err(_) => (110, 70, 900, 620),
+        None => (110, 70, 900, 620),
     };
-    let (conn, win, w, h) = markhor_appkit::open_window(
+    let (conn, win, w, h) = markhor_appkit::open_window_sized(
         "markhor-reminders",
         "Reminders",
         "MARKHOR_REMINDERS_GEOMETRY",
         default_geo,
+        markhor_appkit::WindowSize::new(520, 400),
     );
+    drop(probe_conn);
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let (lists, items) = load_store();
     let count = items.len();

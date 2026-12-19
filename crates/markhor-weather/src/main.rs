@@ -2674,7 +2674,7 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (140, 80, 900, 600));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (140, 80, 860, 600), markhor_appkit::WindowSize::new(520, 380));
     let theme = LiveTheme::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let (rtx, rrx) = std::sync::mpsc::channel();

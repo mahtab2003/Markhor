@@ -28,7 +28,6 @@ struct Pkg {
     section: String,
     size: u64,
     desc: String,
-    long_desc: String,
 }
 
 /// v0.0.96: catalogue search shared by the --search CLI.
@@ -45,15 +44,15 @@ fn search_catalogue<'a>(catalogue: &'a [Pkg], query: &str) -> Vec<&'a Pkg> {
         .collect()
 }
 
-fn load_catalogue() -> Vec<Pkg> {
-    let out = match std::process::Command::new("apt-cache").arg("dumpavail").output() {
-        Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out);
+/// Parse `apt-cache dumpavail` stanzas. Short fields
+/// only: the long description of ~90k packages was
+/// kept in RAM (up to 600 chars each) for a detail
+/// page that shows one package — that one is fetched
+/// on demand now (long_description).
+fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
     let mut pkgs = Vec::new();
     let mut cur: Option<Pkg> = None;
-    for line in text.lines() {
+    for line in lines {
         if line.is_empty() {
             if let Some(p) = cur.take() {
                 if !p.name.is_empty() {
@@ -63,11 +62,7 @@ fn load_catalogue() -> Vec<Pkg> {
             continue;
         }
         if line.starts_with(' ') {
-            // Long description continuation.
-            if let Some(p) = &mut cur {
-                if p.long_desc.len() < 600 { p.long_desc.push_str(line.trim()); p.long_desc.push(' '); }
-            }
-            continue;
+            continue; // long-description continuation
         }
         let Some((k, v)) = line.split_once(':') else { continue };
         let v = v.trim();
@@ -78,32 +73,16 @@ fn load_catalogue() -> Vec<Pkg> {
                         pkgs.push(p);
                     }
                 }
-                cur = Some(Pkg { name: v.to_string(), version: String::new(), section: String::new(), size: 0, desc: String::new(), long_desc: String::new() });
+                cur = Some(Pkg { name: v.to_string(), version: String::new(), section: String::new(), size: 0, desc: String::new() });
             }
-            "Version" => {
-                if let Some(p) = &mut cur {
-                    if p.version.is_empty() {
-                        p.version = v.to_string();
-                    }
-                }
-            }
-            "Section" => {
-                if let Some(p) = &mut cur {
-                    p.section = v.to_string();
-                }
-            }
-            "Size" => {
-                if let Some(p) = &mut cur {
-                    p.size = v.parse().unwrap_or(0);
-                }
-            }
-            "Description" => {
-                if let Some(p) = &mut cur {
-                    if p.desc.is_empty() {
-                        p.desc = v.to_string();
-                    }
-                }
-            }
+            "Version" => if let Some(p) = &mut cur {
+                if p.version.is_empty() { p.version = v.to_string(); }
+            },
+            "Section" => if let Some(p) = &mut cur { p.section = v.to_string(); },
+            "Size" => if let Some(p) = &mut cur { p.size = v.parse().unwrap_or(0); },
+            "Description" => if let Some(p) = &mut cur {
+                if p.desc.is_empty() { p.desc = v.to_string(); }
+            },
             _ => {}
         }
     }
@@ -116,6 +95,141 @@ fn load_catalogue() -> Vec<Pkg> {
     let mut seen = HashSet::new();
     pkgs.retain(|p| seen.insert(p.name.clone()));
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+    pkgs
+}
+
+/// One package's long description, on demand.
+fn long_description(name: &str) -> String {
+    let out = std::process::Command::new("apt-cache")
+        .args(["show", name]).output();
+    let Ok(o) = out else { return String::new() };
+    let mut desc = String::new();
+    let mut in_desc = false;
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        if line.starts_with("Description:") || line.starts_with("Description-en:") {
+            if in_desc { break; }
+            in_desc = true;
+            continue;
+        }
+        if in_desc {
+            if let Some(rest) = line.strip_prefix(' ') {
+                let rest = rest.trim();
+                if rest != "." && desc.len() < 1200 {
+                    if !desc.is_empty() { desc.push(' '); }
+                    desc.push_str(rest);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    desc
+}
+
+/// Stamp of everything dumpavail reads: every apt list
+/// file plus dpkg's status/available (name, size,
+/// mtime). `apt update` or an install changes it, so
+/// the disk cache can never serve a stale catalogue.
+fn catalogue_stamp() -> String {
+    let mut h: u64 = 1469598103934665603;
+    let mut mix = |h: &mut u64, bytes: &[u8]| {
+        for b in bytes {
+            *h ^= *b as u64;
+            *h = h.wrapping_mul(1099511628211);
+        }
+    };
+    let mut paths: Vec<PathBuf> = std::fs::read_dir("/var/lib/apt/lists")
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    paths.sort();
+    paths.push(PathBuf::from("/var/lib/dpkg/status"));
+    paths.push(PathBuf::from("/var/lib/dpkg/available"));
+    for p in paths {
+        mix(&mut h, p.to_string_lossy().as_bytes());
+        if let Ok(md) = std::fs::metadata(&p) {
+            mix(&mut h, &md.len().to_le_bytes());
+            if let Ok(t) = md.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    mix(&mut h, &d.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn catalogue_cache_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from).filter(|p| p.is_absolute())
+        .unwrap_or_else(|| markhor_core::home_dir().join(".cache"));
+    base.join("markhor").join("store-catalogue.tsv")
+}
+
+fn catalogue_to_tsv(pkgs: &[Pkg], stamp: &str) -> String {
+    let mut out = format!("markhor-store-catalogue\t1\t{stamp}\n");
+    for p in pkgs {
+        let clean = |v: &str| v.replace(['\t', '\n', '\r'], " ");
+        out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n",
+            clean(&p.name), clean(&p.version), clean(&p.section),
+            p.size, clean(&p.desc)));
+    }
+    out
+}
+
+fn catalogue_from_tsv(text: &str, stamp: &str) -> Option<Vec<Pkg>> {
+    let mut lines = text.lines();
+    if lines.next()? != format!("markhor-store-catalogue\t1\t{stamp}") {
+        return None;
+    }
+    let pkgs: Vec<Pkg> = lines.filter_map(|l| {
+        let mut f = l.split('\t');
+        Some(Pkg {
+            name: f.next()?.to_string(),
+            version: f.next()?.to_string(),
+            section: f.next()?.to_string(),
+            size: f.next()?.parse().unwrap_or(0),
+            desc: f.next().unwrap_or_default().to_string(),
+        })
+    }).filter(|p| !p.name.is_empty()).collect();
+    (!pkgs.is_empty()).then_some(pkgs)
+}
+
+fn load_catalogue() -> Vec<Pkg> {
+    // 2026-12-19 low-spec launch: dumpavail is ~97 MB
+    // here and was read whole, lossy-copied and parsed
+    // with long descriptions on every open. Now a
+    // stamp-checked disk cache, and the cold path
+    // streams the pipe line by line.
+    let stamp = catalogue_stamp();
+    let cache = catalogue_cache_path();
+    if let Ok(text) = std::fs::read_to_string(&cache) {
+        if let Some(pkgs) = catalogue_from_tsv(&text, &stamp) {
+            println!("STORE_CATALOGUE_CACHE hit packages={}", pkgs.len());
+            return pkgs;
+        }
+    }
+    use std::io::BufRead;
+    let child = std::process::Command::new("apt-cache")
+        .arg("dumpavail")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return Vec::new() };
+    let Some(stdout) = child.stdout.take() else { return Vec::new() };
+    let pkgs = parse_catalogue(
+        std::io::BufReader::new(stdout).lines().map_while(Result::ok));
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    if !ok || pkgs.is_empty() {
+        return pkgs;
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = cache.with_extension("tsv.tmp");
+    if std::fs::write(&tmp, catalogue_to_tsv(&pkgs, &stamp)).is_ok() {
+        let _ = std::fs::rename(&tmp, &cache);
+    }
+    println!("STORE_CATALOGUE_CACHE cold packages={}", pkgs.len());
     pkgs
 }
 
@@ -672,6 +786,8 @@ struct Store {
     load_rx: Option<std::sync::mpsc::Receiver<(Vec<Pkg>, HashSet<String>, Vec<InstalledApp>)>>,
     sort: u8, // 0 name, 1 size, 2 installed first
     detail: Option<String>,
+    detail_desc: std::collections::HashMap<String, String>,
+    detail_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
     progress_pct: Option<u32>,
     last_failed: Option<(String, String)>,
     vis_cache: Vec<usize>,
@@ -1431,7 +1547,7 @@ impl Store {
                 .map(|u| format!("{}|{}|{}", u.name, u.old, u.new)).collect();
             let detail = self.detail.as_ref().map(|name| {
                 let pkg = self.catalogue.iter().find(|p| &p.name == name)
-                    .map(|p| format!("{}|{}|{}|{}|{}", p.version, p.section, p.size, p.desc, p.long_desc))
+                    .map(|p| format!("{}|{}|{}|{}|{}", p.version, p.section, p.size, p.desc, self.detail_desc.get(name).cloned().unwrap_or_default()))
                     .unwrap_or_default();
                 let app = self.installed_apps.iter().find(|a| &a.pkg == name)
                     .map(|a| format!("{}|{}|{}", a.name, a.icon, a.version)).unwrap_or_default();
@@ -1818,7 +1934,8 @@ impl Store {
             if pct > 0.0 { markhor_render::fill_rounded(ctx, px as f64, 162.0, pane_text_w(pw, 130) as f64 * pct, 8.0, m.radius_xs, t.colors.c(&t.colors.accent)); }
             btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 110, 152, 110, "Cancel", false, "pk:cancel", m, t);
         }
-        let desc = pkg.as_ref().map(|p| if p.long_desc.trim().is_empty() { p.desc.clone() } else { format!("{}. {}", p.desc, p.long_desc.trim()) }).unwrap_or_else(|| "No catalogue description on this machine.".into());
+        let long = self.detail_desc.get(&name).cloned().unwrap_or_default();
+        let desc = pkg.as_ref().map(|p| if long.trim().is_empty() { p.desc.clone() } else { format!("{}. {}", p.desc, long.trim()) }).unwrap_or_else(|| "No catalogue description on this machine.".into());
         markhor_render::draw_text(ctx, px as f64, 192.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "About");
         markhor_render::draw_text_multiline(ctx, px as f64, 218.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &desc, 6, false);
         // Screenshots: apt/AppStream here carries none — honest placeholder.
@@ -2066,14 +2183,17 @@ impl Store {
             self.sort = (self.sort + 1) % 3; self.scroll = 0;
             println!("STORE_SORT mode={}", self.sort);
         } else if action == "refresh-cache" {
-            self.status = "Refreshing package catalogue…".into(); self.draw();
-            self.catalogue = load_catalogue();
-            self.installed = installed_set();
-            self.installed_apps = load_installed_apps();
-            self.categories = Vec::new(); self.categories = self.categories();
+            // Same threaded load as startup: the window
+            // froze for the whole dump before.
+            self.status = "Refreshing package catalogue…".into();
+            self.loading = true;
             self.vis_key.clear();
-            self.status = format!("Catalogue refreshed: {} packages", self.catalogue.len());
-            println!("STORE_REFRESH packages={}", self.catalogue.len());
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.load_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send((load_catalogue(), installed_set(), load_installed_apps()));
+            });
+            println!("STORE_REFRESH started");
         } else if action == "pk:cancel" {
             pk_cancel_current();
             self.status = "Cancelling transaction…".into();
@@ -2132,6 +2252,15 @@ impl Store {
             self.selected = Some(n.to_string());
             self.detail = Some(n.to_string());
             self.preview = None;
+            if !self.detail_desc.contains_key(n) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.detail_rx = Some(rx);
+                let name = n.to_string();
+                std::thread::spawn(move || {
+                    let d = long_description(&name);
+                    let _ = tx.send((name, d));
+                });
+            }
             println!("STORE_DETAIL pkg={}", n);
         } else if let Some(n) = action.strip_prefix("install:") {
             let n = n.to_string();
@@ -2256,7 +2385,7 @@ fn main() {
         }
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-store", "Markhor Store", "MARKHOR_STORE_GEOMETRY", (110, 70, 980, 620));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-store", "Markhor Store", "MARKHOR_STORE_GEOMETRY", (110, 70, 940, 620), markhor_appkit::WindowSize::new(560, 400));
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
@@ -2317,6 +2446,8 @@ fn main() {
         load_rx: None,
         sort: 0,
         detail: None,
+        detail_desc: std::collections::HashMap::new(),
+        detail_rx: None,
         progress_pct: None,
         last_failed: None,
         vis_cache: Vec::new(),
@@ -2363,6 +2494,13 @@ fn main() {
                     markhor_core::log("markhor-store", "STORE_READY");
                     app.draw();
                 }
+            }
+        }
+        if let Some(rx) = &app.detail_rx {
+            if let Ok((name, desc)) = rx.try_recv() {
+                app.detail_desc.insert(name, desc);
+                app.detail_rx = None;
+                app.draw();
             }
         }
         if app.theme.poll() {
@@ -2643,6 +2781,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalogue_parse_and_stamp_cache_roundtrip() {
+        let dump = "Package: beta\nVersion: 2.0\nSection: net\nSize: 2048\nDescription: Beta tool\n long text that must not be kept\n .\n more\n\nPackage: alpha\nVersion: 1.0\nSection: utils\nSize: 1024\nDescription: Alpha\ttabbed\n\nPackage: beta\nVersion: 9.9\nDescription: duplicate archive\n";
+        let pkgs = parse_catalogue(dump.lines().map(|l| l.to_string()));
+        assert_eq!(pkgs.len(), 2, "duplicate archive stanza dropped");
+        assert_eq!(pkgs[0].name, "alpha");
+        assert_eq!((pkgs[1].version.as_str(), pkgs[1].size), ("2.0", 2048));
+        let tsv = catalogue_to_tsv(&pkgs, "abc123");
+        let back = catalogue_from_tsv(&tsv, "abc123").unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].desc, "Alpha tabbed", "tabs cannot break rows");
+        assert_eq!(back[1].section, "net");
+        // apt update / install changes the stamp: stale
+        // cache is refused, never served.
+        assert!(catalogue_from_tsv(&tsv, "different").is_none());
+        assert!(catalogue_from_tsv("", "abc123").is_none());
+        assert!(catalogue_from_tsv("markhor-store-catalogue\t1\tabc123\n", "abc123").is_none());
+    }
+
+    #[test]
     fn list_scrollbar_geometry_and_drag_math() {
         // 980x620 window. Browse: list_y 58, 7 whole
         // rows above the detail pane, track x=966 y=58
@@ -2727,7 +2884,7 @@ mod tests {
         // first 10 name matches and reported matches=10.
         let mk = |name: &str, desc: &str| Pkg {
             name: name.into(), version: "1.0".into(), section: "misc".into(),
-            size: 0, desc: desc.into(), long_desc: String::new(),
+            size: 0, desc: desc.into(),
         };
         let mut catalogue: Vec<Pkg> = (1..=25)
             .map(|i| mk(&format!("firefox-addon-{i:02}"), "add-on"))

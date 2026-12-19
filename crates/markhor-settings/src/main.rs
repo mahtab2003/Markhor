@@ -16198,6 +16198,10 @@ fn run_about_app(id: &str) {
     }
     let wm_class: &[u8] = b"markhor-settings\0Settings\0";
     let _ = conn.change_property(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 8, wm_class.len() as u32, wm_class);
+    // Measured fixed dialog: neither crushable nor an
+    // empty slab when maximised.
+    markhor_appkit::set_size_hints(&conn, win,
+        markhor_appkit::WindowSize::capped(w, h, w, h));
     let _ = conn.map_window(win);
     conn.flush().unwrap();
     let mut icons = markhor_render::IconCache::new(&t.icon_theme);
@@ -16849,13 +16853,25 @@ fn main() {
         .and_then(|v| v.as_i64())
         .map(|v| v as i32)
         .unwrap_or(theme.metrics.sidebar_width);
+    // Default fitted to the usable screen (appkit):
+    // 800x620 at (120,90) ran under the Dock on 720p and
+    // QEMU-class displays.
+    let (win_x, win_y, win_w, win_h) = {
+        let m = &theme.metrics;
+        let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+        markhor_appkit::fit_default_geometry(
+            (sw as i32, sh as i32), (120, 80, 800, 620),
+            m.panel_height + m.titlebar_height,
+            m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
+            m.spacing_md)
+    };
     let win = markhor_x11::create_window_bg(
         &conn,
         root,
-        120,
-        90,
-        800,
-        620,
+        win_x as i16,
+        win_y as i16,
+        win_w as u16,
+        win_h as u16,
         EventMask::EXPOSURE
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -16877,6 +16893,7 @@ fn main() {
     // markhor-settings died before mapping (found by drag-proof).
     let wm_class: &[u8] = b"markhor-settings\0Settings\0";
     let _ = conn.change_property(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 8, wm_class.len() as u32, wm_class);
+    markhor_appkit::set_size_hints(&conn, win, markhor_appkit::WindowSize::new(520, 400));
     let _ = conn.map_window(win);
     conn.flush().unwrap();
 
@@ -16887,14 +16904,14 @@ fn main() {
     let mut settings = Settings {
         conn,
         win,
-        // Must match the created window size (800x620 above): a
+        // Must match the created window size (fitted above): a
         // stale 780x540 here painted an L-shaped unpainted band
         // whenever no ConfigureNotify ever corrected it (found
         // in the v0.0.11 comp-off session capture — under the
         // compositor the band blended into the wallpaper and
         // hid; without one it renders black).
-        w: 800,
-        h: 620,
+        w: win_w,
+        h: win_h,
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         glyphs: markhor_render::GlyphCache::new(),
         theme,

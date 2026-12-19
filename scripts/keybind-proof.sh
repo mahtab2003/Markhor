@@ -43,7 +43,7 @@ export DBUS_SESSION_BUS_ADDRESS DBUS_PID
 markhor-session >/tmp/markhor-keybind-session.log 2>&1 &
 sleep 6
 grep -q "SESSION_STARTED" /tmp/markhor-keybind-session.log || { echo "KEYBIND_FAIL: session did not start"; tail -5 /tmp/markhor-keybind-session.log; exit 1; }
-grep -q "KEYBINDS_LOADED count=16" /tmp/markhor-keybind-session.log || { echo "KEYBIND_FAIL: WM did not load 16 bindings"; grep KEYBIND /tmp/markhor-keybind-session.log | tail -3; exit 1; }
+grep -q "KEYBINDS_LOADED count=20" /tmp/markhor-keybind-session.log || { echo "KEYBIND_FAIL: WM did not load 20 bindings"; grep KEYBIND /tmp/markhor-keybind-session.log | tail -3; exit 1; }
 echo "KEYBINDS_LOADED_OK"
 
 markhor-settings --page keyboard >/tmp/markhor-keybind-settings.log 2>&1 &

@@ -530,6 +530,11 @@ struct Preview {
     // v0.0.233: own CUPS print sheet overlay (was
     // blind lp to the default queue).
     print_sheet: Option<markhor_appkit::PrintSheet>,
+    // 2026-12-19: launched from the apps grid with no
+    // file (Exec=markhor-preview %F) it printed a usage
+    // line and exited — "some applications not working".
+    // It now opens on a real empty state with this panel.
+    panel: Option<markhor_appkit::OpenPanel>,
 }
 
 impl Preview {
@@ -647,6 +652,12 @@ impl Preview {
                 v.u64(ctl).str(&status);
             }));
         }
+        if let Some(panel) = &self.panel {
+            let sig = panel.log_line(w, h, &m);
+            specs.push(base(9, Bounds::new(0, 0, w, h), &move |v: &mut VersionBuilder| {
+                v.str(&sig);
+            }));
+        }
         self.hits_painted = false;
         let bounds: std::collections::HashMap<u64, Bounds> =
             specs.iter().map(|s| (s.id, s.bounds)).collect();
@@ -670,6 +681,13 @@ impl Preview {
     /// node and keeps the previous hits. Named delta: text
     /// grayscale AA on transparent retained rasters.
     fn paint_node(&mut self, id: u64, ctx: &cairo::Context, b: markhor_render::scene::Bounds, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        if id == 9 {
+            if let Some(panel) = &mut self.panel {
+                let (w, h) = (self.w, self.h);
+                panel.paint(ctx, w, h, m, t);
+            }
+            return;
+        }
         if id == 1 {
             markhor_render::set(ctx, t.colors.c(&t.colors.background));
             ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
@@ -721,6 +739,22 @@ impl Preview {
             markhor_render::set(&ctx, t.colors.c(&t.colors.background));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
+            if self.source.as_os_str().is_empty() {
+                // No document: a real start screen, not a
+                // dead toolbar over "1 of 0".
+                markhor_render::draw_text_box(&ctx, 16.0, 16.0, (w - 32).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Preview", false);
+                empty_state_w(&ctx, &mut self.icons, "eog", "No document open",
+                    "Open an image or a PDF to view, annotate and print it.",
+                    w as f64 / 2.0, h as f64 / 2.0 - 24.0,
+                    (w - 64).clamp(0, 600) as f64, &m, &t);
+                let bw = markhor_appkit::button_width(&ctx, "Open…", &m).max(120);
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                    (w - bw) / 2, h / 2 + 96, bw, "Open…", true, "open-file", &m, &t);
+                if !self.status.is_empty() {
+                    markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+                }
+                return;
+            }
             // Toolbar row 1: name, page field, zoom, nav.
             // v0.0.49: toolbar title follows the current
             // page/file (it stayed on the opened file while
@@ -1091,9 +1125,96 @@ impl Preview {
         }
     }
 
+    fn open_panel(&mut self) {
+        let home = markhor_core::home_dir();
+        let start = ["Documents", "Pictures"].iter()
+            .map(|d| home.join(d)).find(|d| d.is_dir())
+            .unwrap_or(home);
+        let mut spec = markhor_appkit::PanelSpec::open_file("Open", start);
+        spec.extensions = IMG_EXTS.iter().map(|e| e.to_string())
+            .chain(std::iter::once("pdf".to_string())).collect();
+        spec.filter_label = "Images and PDFs".into();
+        spec.choose_label = "Open".into();
+        self.panel = Some(markhor_appkit::OpenPanel::new(spec));
+        println!("PREVIEW_PANEL_OPEN");
+        self.draw();
+    }
+
+    fn panel_outcome(&mut self, outcome: Option<markhor_appkit::PanelOutcome>) {
+        match outcome {
+            None => {}
+            Some(markhor_appkit::PanelOutcome::Cancelled) => {
+                self.panel = None;
+                println!("PREVIEW_PANEL_CANCEL");
+            }
+            Some(markhor_appkit::PanelOutcome::Chosen(path)) => {
+                self.panel = None;
+                self.load_document(path);
+            }
+        }
+        self.draw();
+    }
+
+    /// Swap the whole document in place (panel open);
+    /// per-document state never leaks across files.
+    fn load_document(&mut self, path: PathBuf) {
+        let (files, is_pdf_doc, idx) = if is_pdf(&path) {
+            (pdf_pages(&path), true, 0)
+        } else {
+            let sibs = siblings(&path);
+            let idx = sibs.iter().position(|p| p == &path).unwrap_or(0);
+            (sibs, false, idx)
+        };
+        self.files = files;
+        self.is_pdf_doc = is_pdf_doc;
+        self.idx = idx;
+        self.source = path.clone();
+        self.sidebar = true;
+        self.zoom = 0.0;
+        self.pan = (0.0, 0.0);
+        self.tool = 0;
+        self.ops.clear();
+        self.current_op = None;
+        self.crop_rect = None;
+        self.surface_cache.clear();
+        self.search_hits.clear();
+        self.f_search.clear();
+        self.f_search_c = 0;
+        self.f_page.clear();
+        self.f_page_c = 0;
+        self.focus = 0;
+        self.status.clear();
+        self.side_scroll = thumb_reveal(self.idx, self.files.len(),
+            (self.h - 88 - 34).max(0), 0);
+        let title = path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Preview".into());
+        markhor_x11::set_str_property(&self.conn, self.win,
+            AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), &title);
+        if let Ok(atoms) = markhor_x11::Atoms::load(&self.conn) {
+            markhor_x11::set_str_property(&self.conn, self.win,
+                atoms.net_wm_name, atoms.utf8_string, &title);
+        }
+        println!("PREVIEW_OPENED file={} kind={} items={}",
+            path.display(), if is_pdf_doc { "pdf" } else { "image" },
+            self.files.len());
+    }
+
     fn act(&mut self, action: &str) {
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-preview".into()]);
+            return;
+        }
+        if action == "open-file" {
+            self.open_panel();
+            return;
+        }
+        if self.source.as_os_str().is_empty() {
+            // Menu actions with no document open the
+            // panel instead of acting on nothing.
+            if !action.starts_with("edit:") {
+                self.open_panel();
+            }
             return;
         }
         if action.starts_with("edit:") {
@@ -1364,6 +1485,15 @@ impl Preview {
     fn key(&mut self, detail: u8, state: u16) {
         let cmd = state & 64 != 0 && state & 4 != 0; // Cmd = Super+Ctrl
         let Some(key) = markhor_appkit::decode_key(detail, state) else { return };
+        if self.panel.is_some() {
+            let cmd = state & 64 != 0 && state & 4 != 0;
+            let m = self.theme.metrics.clone();
+            let (w, h) = (self.w, self.h);
+            let outcome = self.panel.as_mut()
+                .and_then(|p| p.key(&key, cmd, w, h, &m));
+            self.panel_outcome(outcome);
+            return;
+        }
         if self.print_sheet.is_some() {
             let outcome = self.print_sheet.as_mut().unwrap().key(&key);
             self.print_sheet_outcome(outcome);
@@ -1556,11 +1686,13 @@ fn main() {
         return;
     }
     let arg = args.get(1).map(PathBuf::from);
-    let Some(path) = arg.filter(|p| p.exists()) else {
-        println!("PREVIEW_ERROR usage: markhor-preview <image-or-pdf>");
-        return;
-    };
-    let (files, is_pdf_doc, idx) = if is_pdf(&path) {
+    // No file (apps grid) or a vanished file: open the
+    // start screen, never exit silently.
+    let missing = arg.as_ref().filter(|p| !p.exists()).cloned();
+    let path = arg.filter(|p| p.exists()).unwrap_or_default();
+    let (files, is_pdf_doc, idx) = if path.as_os_str().is_empty() {
+        (Vec::new(), false, 0)
+    } else if is_pdf(&path) {
         (pdf_pages(&path), true, 0)
     } else {
         let sibs = siblings(&path);
@@ -1568,7 +1700,7 @@ fn main() {
         (sibs, false, idx)
     };
     let doc_title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Preview".into());
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (180, 100, 860, 600));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (160, 80, 860, 600), markhor_appkit::WindowSize::new(480, 360));
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
@@ -1595,7 +1727,7 @@ fn main() {
         pan: (0.0, 0.0),
         dragging: None,
         surface_cache: std::collections::HashMap::new(),
-        sidebar: true,
+        sidebar: !path.as_os_str().is_empty(),
         tool: 0,
         ops: std::collections::HashMap::new(),
         current_op: None,
@@ -1609,7 +1741,8 @@ fn main() {
         edit_anchor: None,
         search_hits: Vec::new(),
         search_hits_log: Vec::new(),
-        status: String::new(),
+        status: missing.map(|p| format!(
+            "{} could not be found", p.display())).unwrap_or_default(),
         menu,
         clip,
         scene: markhor_render::scene::Scene::new(),
@@ -1620,6 +1753,7 @@ fn main() {
         side_log: String::new(),
         empty_log: String::new(),
         print_sheet: None,
+        panel: None,
     };
     // v0.0.168: an image opened deep in its sibling
     // list starts with its thumbnail revealed.
@@ -1628,6 +1762,8 @@ fn main() {
     // Item N5: publish the global-menu tree to the panel.
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![
+            ("Open…".into(), "open-file".into()),
+            ("-".into(), "-".into()),
             ("Save Annotated Copy".into(), "save-annotated".into()),
             ("Export as PDF".into(), "export-pdf".into()),
             ("Print".into(), "print".into()),
@@ -1725,6 +1861,15 @@ fn main() {
                 }
             }
             Event::ButtonPress(e) => {
+                if app.panel.is_some() && e.detail != 1 {
+                    let m = app.theme.metrics.clone();
+                    let (w, h) = (app.w, app.h);
+                    let outcome = app.panel.as_mut().and_then(|p| p.press(
+                        e.event_x as i32, e.event_y as i32, e.detail, w, h, &m));
+                    app.panel_outcome(outcome);
+                    let _ = app.conn.flush();
+                    continue;
+                }
                 if e.detail == 4 || e.detail == 5 {
                     // v0.0.168: wheel over the sidebar
                     // scrolls the thumbnail strip only
@@ -1747,6 +1892,15 @@ fn main() {
                     }
                 } else if e.detail == 1 {
                     let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    if app.panel.is_some() {
+                        let m = app.theme.metrics.clone();
+                        let (w, h) = (app.w, app.h);
+                        let outcome = app.panel.as_mut()
+                            .and_then(|p| p.press(x, y, e.detail, w, h, &m));
+                        app.panel_outcome(outcome);
+                        let _ = app.conn.flush();
+                        continue;
+                    }
                     if app.print_sheet.is_some() {
                         let outcome = app.print_sheet.as_mut()
                             .unwrap().press(x, y);

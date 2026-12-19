@@ -3861,11 +3861,12 @@ fn main() {
         }
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window(
+    let (conn, win, w, h) = markhor_appkit::open_window_sized(
         "markhor-contacts",
         "Contacts",
         "MARKHOR_CONTACTS_GEOMETRY",
-        (110, 60, 980, 620),
+        (120, 70, 880, 600),
+        markhor_appkit::WindowSize::new(520, 380),
     );
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);

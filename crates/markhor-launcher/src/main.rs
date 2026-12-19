@@ -66,6 +66,62 @@ const LP_ICON_SLOT: i32 = 68;
 const LP_ICON: i32 = 60;
 const LP_LABEL_GAP: i32 = 8;
 const LP_LABEL_PAD: i32 = 8;
+/// Widest a cell grows on a large screen. The icon stays
+/// LP_ICON (one cached raster per app at every resolution);
+/// only the breathing room and the label width grow, the
+/// way macOS spreads its 7 columns instead of leaving a
+/// 896 px grid stranded in the middle of a 1920 screen.
+const LP_CELL_W_MAX: i32 = 192;
+/// Grid band: below the search pill (y 46, h 30) and above
+/// the page-dot band, so neither can be covered by a cell.
+const LP_GRID_TOP: i32 = 104;
+const LP_GRID_BOTTOM: i32 = 56;
+
+/// Markpad grid for one screen size (2026-12-19 owner QEMU
+/// test: "not full screen, clipped bar, stray panel").
+/// Pure, so every resolution the owner uses is asserted in
+/// tests instead of eyeballed once at 1280.
+///
+/// The old layout was `cols = launcher_columns` at a fixed
+/// 128 px cell whatever the screen was: at 1024 the 896 px
+/// grid nearly touched both edges, below ~900 px it ran
+/// off them, and at 1920 it was a small island. Now the
+/// token is the MOST columns, the screen decides how many
+/// minimum cells fit inside a tenth-of-the-screen margin,
+/// and the cell widens to use the room that is left. Rows
+/// are whatever fits the band, centred in it; pages (and
+/// their dots) exist only when the apps overflow one page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LpLayout {
+    cols: i32,
+    rows: i32,
+    cell_w: i32,
+    gx: i32,
+    gy: i32,
+    per_page: usize,
+    pages: usize,
+}
+
+fn lp_layout(sw: i32, sh: i32, token_cols: i32, count: usize) -> LpLayout {
+    let sw = sw.max(1);
+    let sh = sh.max(1);
+    let side = (sw / 10).clamp(24, 220).min(sw / 4);
+    let avail_w = (sw - 2 * side).max(LP_CELL_W.min(sw));
+    let cols = token_cols.max(1).min((avail_w / LP_CELL_W).max(1));
+    let cell_w = (avail_w / cols).clamp(1, LP_CELL_W_MAX).min(sw / cols).max(1);
+    let avail_h = (sh - LP_GRID_TOP - LP_GRID_BOTTOM).max(LP_CELL_H.min(sh));
+    let rows = (avail_h / LP_CELL_H).max(1);
+    let per_page = (cols * rows).max(1) as usize;
+    LpLayout {
+        cols,
+        rows,
+        cell_w,
+        gx: (sw - cols * cell_w) / 2,
+        gy: LP_GRID_TOP + ((avail_h - rows * LP_CELL_H) / 2).max(0),
+        per_page,
+        pages: count.div_ceil(per_page),
+    }
+}
 
 /// Moonlight result-row geometry (v0.0.31, owner defect
 /// "uneven alignment on spotlight items and text"). Built on
@@ -435,12 +491,77 @@ struct Launcher {
     /// every show (RDP layout is not evdev: hardcoded
     /// 111/116 made Moonlight arrows dead there).
     keymap: Option<markhor_appkit::Keymap>,
+    /// Size the Markpad window was last CONFIGURED to.
+    /// The window used to be created once at the
+    /// connect-time screen size and never resized, while
+    /// draw() laid out for the live size — so any display
+    /// that changed after login (QEMU auto-resize to the
+    /// host window, xrandr, an RDP client resize, a
+    /// monitor hotplug) got a Markpad clipped to the old
+    /// rectangle with the menu bar clock and the desktop
+    /// widgets showing in the uncovered strip. The panel,
+    /// Dock and desktop all followed resizes; this was the
+    /// one shell window that did not, and resize-proof.sh
+    /// never started the launcher. Owner QEMU screenshot
+    /// 2026-12-19, reproduced on Xvnc (1024x768 session ->
+    /// 1280x720: launcher still 1024x768).
+    lp_size: (i32, i32),
+    /// Cached blurred wallpaper veil (key, surface) for
+    /// when no desktop snapshot is available at all.
+    /// Decoded once per wallpaper/size, never per frame.
+    wp_veil: Option<(String, cairo::ImageSurface)>,
+    /// Idle icon prewarm: next app to rasterise, and when
+    /// the process started (session start is busy enough).
+    prewarm_idx: usize,
+    /// (icon theme, mac remap) the prewarm ran under; a
+    /// Light/Dark switch does not clear the icon cache and
+    /// must not restart the warm-up either.
+    prewarm_sig: (String, bool),
+    started: std::time::Instant,
 }
 
 /// (v0.0.7: the blur implementation moved to markhor_render::blur_surface so
 /// every frosted surface — Markpad, Moonlight, Control Hub,
 /// Notice Center, Mission Deck — shares one implementation,
 /// parameterised by the blur_divisor token.)
+
+/// Full-screen veil blur: downscale by the blur_divisor
+/// token, then come back up in doublings. The shared
+/// one-step blur_surface is right for a card, but at full
+/// screen a single 16x bilinear upscale shows its 80x45
+/// source as visible blocks (2026-12-19 proof shot: the
+/// Highlands ridge was a staircase of squares behind the
+/// grid). Doubling steps are the standard cheap gaussian
+/// approximation; the intermediate surfaces sum to less
+/// than the final one, and this runs once per open.
+fn veil_blur(src: &cairo::ImageSurface, sw: i32, sh: i32, divisor: i32) -> cairo::ImageSurface {
+    let divisor = divisor.max(1);
+    let mut cur = markhor_render::new_surface((sw / divisor).max(1), (sh / divisor).max(1));
+    {
+        if let Ok(ctx) = cairo::Context::new(&cur) {
+            ctx.scale(cur.width() as f64 / sw.max(1) as f64,
+                      cur.height() as f64 / sh.max(1) as f64);
+            let pat = cairo::SurfacePattern::create(src);
+            pat.set_filter(cairo::Filter::Good);
+            let _ = ctx.set_source(&pat);
+            let _ = ctx.paint();
+        }
+    }
+    while cur.width() < sw || cur.height() < sh {
+        let (nw, nh) = ((cur.width() * 2).min(sw).max(1), (cur.height() * 2).min(sh).max(1));
+        let next = markhor_render::new_surface(nw, nh);
+        if let Ok(ctx) = cairo::Context::new(&next) {
+            ctx.scale(nw as f64 / cur.width().max(1) as f64,
+                      nh as f64 / cur.height().max(1) as f64);
+            let pat = cairo::SurfacePattern::create(&cur);
+            pat.set_filter(cairo::Filter::Bilinear);
+            let _ = ctx.set_source(&pat);
+            let _ = ctx.paint();
+        }
+        cur = next;
+    }
+    cur
+}
 
 impl Launcher {
     /// Frosted-glass veil, the macOS Markpad look (PLAN §1: "full-screen
@@ -457,13 +578,155 @@ impl Launcher {
     /// and draw() falls back to the flat veil — Markpad never fails
     /// to open because the snapshot did.
     fn snapshot_veil(&self) -> Option<cairo::ImageSurface> {
-        markhor_render::frosted_background(
-            &self.conn,
-            self.screen,
-            self.root,
-            &self.atoms,
-            self.theme.metrics.blur_divisor,
-        )
+        let ov = markhor_render::overlay_window(&self.conn, self.root, &self.atoms);
+        let snap = markhor_render::snapshot_overlay(&self.conn, self.screen, ov)?;
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        Some(veil_blur(&snap, sw as i32, sh as i32, self.theme.metrics.blur_divisor))
+    }
+
+    /// The Markpad backdrop, and where it came from
+    /// (2026-12-19: "opaque black, no transparency").
+    ///
+    /// `frosted_background` only ever read the compositor
+    /// OVERLAY, so with the compositor off — QEMU, software
+    /// rendering, XRDP, i.e. most of the machines the owner
+    /// actually tests on — it returned None and draw()
+    /// filled the veil at alpha 1.0: a flat (30,30,30) slab,
+    /// exactly the screenshot. Three sources, best first:
+    ///
+    /// 1. overlay — compositor on, the real composited
+    ///    desktop, blurred (unchanged);
+    /// 2. root — compositor off, GetImage on the root IS
+    ///    the screen: X has already painted every window
+    ///    into the framebuffer. One GetImage plus the
+    ///    downscale/upscale blur, once per open. This is a
+    ///    static snapshot, not live alpha (X11 without a
+    ///    compositor has none), and it is the honest
+    ///    equivalent macOS itself fakes: the desktop you
+    ///    were just looking at, blurred and dimmed. It is
+    ///    also why this is not a wallpaper slice — a slice
+    ///    over an open window shows wallpaper where the
+    ///    window is, the stale-partial-render defect
+    ///    v0.0.53 removed from every card. It doubles as
+    ///    the compositor-on rescue when the overlay is
+    ///    still the pre-resize size and its GetImage fails;
+    /// 3. wallpaper — no snapshot readable at all: the
+    ///    current Space's wallpaper through the shared
+    ///    renderer, blurred, CACHED by spec+size so the
+    ///    2560x1440 decode happens once, not per open and
+    ///    never per frame.
+    ///
+    /// None only if all three fail, and then the flat veil.
+    /// Callers must take this BEFORE Markpad maps.
+    fn veil_backdrop(&mut self) -> (Option<cairo::ImageSurface>, &'static str) {
+        if let Some(bg) = self.snapshot_veil() {
+            return (Some(bg), "overlay");
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = (sw as i32, sh as i32);
+        if let Some(snap) = markhor_render::snapshot_overlay(&self.conn, self.screen, self.root) {
+            return (
+                Some(veil_blur(&snap, sw, sh, self.theme.metrics.blur_divisor)),
+                "root",
+            );
+        }
+        let spec = markhor_theme::wallpaper::Store::load()
+            .effective(markhor_x11::current_desktop(&self.conn, self.screen), &self.theme.theme);
+        let key = format!("{}|{}x{}|{}", spec.key(), sw, sh, self.theme.metrics.blur_divisor);
+        if let Some((k, surf)) = &self.wp_veil {
+            if *k == key {
+                return (Some(surf.clone()), "wallpaper-cached");
+            }
+        }
+        let target = markhor_render::new_surface(sw, sh);
+        let painted = cairo::Context::new(&target)
+            .map(|ctx| {
+                markhor_render::paint_wallpaper(
+                    &ctx, &spec, &self.theme.theme, 0.0, 0.0, sw as f64, sh as f64)
+            })
+            .unwrap_or(false);
+        if !painted {
+            return (None, "none");
+        }
+        let blurred = veil_blur(&target, sw, sh, self.theme.metrics.blur_divisor);
+        self.wp_veil = Some((key, blurred.clone()));
+        (Some(blurred), "wallpaper")
+    }
+
+    /// Configure the Markpad window to the live screen.
+    /// Called on every open and whenever draw() sees the
+    /// size move, so the window can never again be the
+    /// rectangle the display had at login. Returns whether
+    /// it changed (the retained present is then void).
+    fn ensure_lp_window(&mut self, sw: i32, sh: i32) -> bool {
+        if self.lp_size == (sw, sh) {
+            return false;
+        }
+        let _ = self.conn.configure_window(
+            self.win,
+            &ConfigureWindowAux::new()
+                .x(0)
+                .y(0)
+                .width(sw.max(1) as u32)
+                .height(sh.max(1) as u32),
+        );
+        println!("MARKPAD_RESIZE from={}x{} to={}x{}", self.lp_size.0, self.lp_size.1, sw, sh);
+        self.lp_size = (sw, sh);
+        self.lp_scene.invalidate_present();
+        true
+    }
+
+    /// Rasterise one more app icon while nothing is on
+    /// screen (2026-12-19 low-spec audit). Icons were
+    /// already cached three ways — retained scene rasters,
+    /// IconCache surfaces, the on-disk SVG raster cache —
+    /// but every cache was COLD on a fresh profile, and a
+    /// cold SVG icon is an `rsvg-convert` subprocess. The
+    /// first Markpad open therefore spawned one subprocess
+    /// per icon on the first page, in series, inside the
+    /// first draw, on a 2-core QEMU guest: the veil mapped
+    /// and then nothing moved. The launcher process runs
+    /// for the whole session and is idle almost all of it,
+    /// so it warms one icon per loop tick (25 ms) starting
+    /// a few seconds in, in grid order, and stops for good
+    /// when the list is done. One icon is the unit so an
+    /// open request is never stuck behind more than a
+    /// single rasterisation.
+    fn prewarm_one_icon(&mut self) {
+        if self.visible || self.spot_visible {
+            return;
+        }
+        if self.started.elapsed() < std::time::Duration::from_millis(1500) {
+            return;
+        }
+        let sig = (self.theme.theme.icon_theme.clone(), self.theme.metrics.mac_style_icons);
+        if sig != self.prewarm_sig {
+            self.prewarm_sig = sig;
+            self.prewarm_idx = 0;
+        }
+        if self.prewarm_idx >= self.apps.len() {
+            return;
+        }
+        // Time-boxed, not count-boxed: disk-cached icons
+        // warm in a handful of ticks, a cold rsvg-convert
+        // is still never joined by a second one.
+        let t0 = std::time::Instant::now();
+        let scratch = markhor_render::new_surface(LP_ICON, LP_ICON);
+        while self.prewarm_idx < self.apps.len() {
+            let app = self.apps[self.prewarm_idx].clone();
+            self.prewarm_idx += 1;
+            if let Ok(ctx) = cairo::Context::new(&scratch) {
+                self.icons.draw_icon_app(
+                    &ctx, &app.icon, &app.name, &app.categories, 0.0, 0.0, LP_ICON as f64);
+            }
+            if t0.elapsed() >= std::time::Duration::from_millis(30) {
+                break;
+            }
+        }
+        if self.prewarm_idx == self.apps.len() {
+            println!("MARKPAD_ICONS_PREWARMED apps={}", self.apps.len());
+            self.prewarm_idx += 1; // say it once
+        }
     }
 
     fn refilter(&mut self) {
@@ -503,6 +766,10 @@ impl Launcher {
         }
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let (sw, sh) = (sw as i32, sh as i32);
+        // The window follows the screen even while Markpad
+        // is open (a QEMU/RDP resize mid-open), not only at
+        // show time.
+        self.ensure_lp_window(sw, sh);
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let (alpha, dy) = entrance_frame(self.entrance.as_ref(), &m);
@@ -511,11 +778,18 @@ impl Launcher {
         // slide frame also presents via block diff.
         let animating = alpha < 0.999 || self.slide.is_some();
 
-        let cols = m.launcher_columns.max(1);
-        let rows = ((sh - 120 - 60) / LP_CELL_H).max(1);
-        let per_page = (cols * rows) as usize;
+        let lp = lp_layout(sw, sh, m.launcher_columns, self.filtered.len());
+        let (cols, cell_w, per_page, pages) = (lp.cols, lp.cell_w, lp.per_page, lp.pages);
         self.per_page = per_page;
-        let pages = (self.filtered.len() + per_page - 1) / per_page.max(1);
+        // A bigger screen means fewer pages: without this
+        // clamp a resize (or a search that shrank the list
+        // under a later page) left Markpad showing an
+        // empty veil with dots for pages that no longer
+        // exist.
+        if self.page >= pages {
+            self.page = pages.saturating_sub(1);
+            self.slide = None;
+        }
 
         // Which pages are on screen (slide shows two).
         let slide_ease = self.slide.map(|(from, dir, start)| {
@@ -550,15 +824,14 @@ impl Launcher {
         let mut cells: Vec<Cell> = Vec::new();
         self.hits.clear();
         for (page, x_off, record) in &page_offsets {
-            let gx = (sw - cols * LP_CELL_W) / 2 + x_off;
-            let gy = 120;
+            let gx = lp.gx + x_off;
             let start = page * per_page;
             for (slot, app_idx) in self.filtered.iter().skip(start).take(per_page).enumerate() {
-                let cx = gx + (slot as i32 % cols) * LP_CELL_W;
-                let cy = gy + (slot as i32 / cols) * LP_CELL_H;
+                let cx = gx + (slot as i32 % cols) * cell_w;
+                let cy = lp.gy + (slot as i32 / cols) * LP_CELL_H;
                 cells.push(Cell { app_idx: *app_idx, cx, cy });
                 if *record {
-                    self.hits.push((cx, cy, LP_CELL_W, LP_CELL_H, *app_idx));
+                    self.hits.push((cx, cy, cell_w, LP_CELL_H, *app_idx));
                 }
             }
         }
@@ -586,7 +859,7 @@ impl Launcher {
             v.u64(self.theme.generation).str(&self.query).i32(sw);
             v.finish()
         };
-        let pill_w = 280;
+        let pill_w = 280.min((sw - 32).max(80));
         let pill_x = (sw - pill_w) / 2;
         let mut specs: Vec<NodeSpec> = vec![
             NodeSpec::new(1, Bounds::new(0, 0, sw, sh), veil_version),
@@ -622,19 +895,24 @@ impl Launcher {
                     .str(&markhor_render::dynamic_icon_version(&app.icon, &app.categories));
                 v.finish()
             };
-            let ix = cell.cx + (LP_CELL_W - LP_ICON_SLOT) / 2 + (LP_ICON_SLOT - LP_ICON) / 2;
+            let ix = cell.cx + (cell_w - LP_ICON_SLOT) / 2 + (LP_ICON_SLOT - LP_ICON) / 2;
             let iy = cell.cy + (LP_ICON_SLOT - LP_ICON) / 2;
-            for (kind, bounds, is_icon) in [
-                ("lp-icon", Bounds::new(ix, iy + dy_i, LP_ICON, LP_ICON), true),
+            // The icon raster is LP_ICON at every resolution,
+            // so a resize repaints only the labels (whose
+            // width really changed), never the icons.
+            let label_version = VersionBuilder::new().u64(version).i32(cell_w).finish();
+            for (kind, bounds, is_icon, version) in [
+                ("lp-icon", Bounds::new(ix, iy + dy_i, LP_ICON, LP_ICON), true, version),
                 (
                     "lp-label",
                     Bounds::new(
                         cell.cx + LP_LABEL_PAD,
                         cell.cy + LP_ICON_SLOT + LP_LABEL_GAP + dy_i,
-                        LP_CELL_W - 2 * LP_LABEL_PAD,
+                        cell_w - 2 * LP_LABEL_PAD,
                         LP_CELL_H - LP_ICON_SLOT - LP_LABEL_GAP,
                     ),
                     false,
+                    label_version,
                 ),
             ] {
                 let id = VersionBuilder::new()
@@ -682,8 +960,18 @@ impl Launcher {
                     // Frosted veil: blurred snapshot + translucent
                     // overlay; flat overlay alone is the fallback.
                     if let Some(bg) = veil_bg {
+                        // Scaled to the live screen: the
+                        // snapshot is blurred past recognition,
+                        // so a resize while open stretches it
+                        // instead of leaving an unpainted strip
+                        // (re-snapshotting is impossible here —
+                        // Markpad itself is what the root shows).
+                        let (bw, bh) = (bg.width().max(1) as f64, bg.height().max(1) as f64);
+                        let _ = ctx.save();
+                        ctx.scale(sw as f64 / bw, sh as f64 / bh);
                         let _ = ctx.set_source_surface(bg, 0.0, 0.0);
                         let _ = ctx.paint();
+                        let _ = ctx.restore();
                     }
                     markhor_render::set(ctx, t.colors.c(&t.colors.background).with_alpha(if veil_bg.is_some() { m.effective_veil_alpha() } else { 1.0 }));
                     ctx.rectangle(0.0, 0.0, sw as f64, sh as f64);
@@ -741,7 +1029,7 @@ impl Launcher {
                         fo.set_antialias(cairo::Antialias::Gray);
                         ctx.set_font_options(&fo);
                         // Two-line macOS label, pango-enforced cap.
-                        markhor_render::draw_text_multiline(ctx, 0.0, 0.0, (LP_CELL_W - 2 * LP_LABEL_PAD) as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &app.name, 2, true);
+                        markhor_render::draw_text_multiline(ctx, 0.0, 0.0, (cell_w - 2 * LP_LABEL_PAD) as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &app.name, 2, true);
                     }
                     let _ = (cx, cy);
                 }
@@ -781,16 +1069,31 @@ impl Launcher {
             self.apps = markhor_core::apps::scan();
             self.apps_stamp = stamp;
             self.spot_cache.clear();
+            self.prewarm_idx = 0; // new/changed apps warm again
             println!("APPS_RESCAN count={}", self.apps.len());
         }
     }
 
     fn show(&mut self) {
+        let open_t0 = std::time::Instant::now();
         self.visible = true;
         self.lp_exposes = 0;
         self.query.clear();
         self.rescan_apps();
         self.refilter();
+        // Live geometry first (2026-12-19): the display may
+        // have changed since login, and the window must be
+        // the screen, not the login-time rectangle.
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = (sw as i32, sh as i32);
+        self.ensure_lp_window(sw, sh);
+        // Item P8, moved before the snapshot: opening closes
+        // every other shell popup, so Control Hub / Notice
+        // Center are gone from the blurred backdrop too,
+        // not just from the stacking order. Still before
+        // grabbing, so the grab holder has released
+        // (v0.0.224).
+        self.epoch = markhor_x11::bump_popup_epoch(&self.conn, self.root, &self.atoms);
         // v0.0.31: tell the Dock to unmap BEFORE the snapshot,
         // so neither the crisp Dock nor its blurred ghost is in
         // Markpad. The short settle lets the Dock process the
@@ -800,7 +1103,10 @@ impl Launcher {
         std::thread::sleep(std::time::Duration::from_millis(80));
         // Snapshot the desktop BEFORE mapping: the unmapped launcher is
         // not in the composited image yet.
-        self.veil_bg = self.snapshot_veil();
+        let snap_t0 = std::time::Instant::now();
+        let (backdrop, backdrop_src) = self.veil_backdrop();
+        self.veil_bg = backdrop;
+        let snapshot_ms = snap_t0.elapsed().as_millis();
         self.veil_gen = self.veil_gen.wrapping_add(1);
         self.lp_scene.invalidate_present();
         // v0.0.151: comp-off the fullscreen veil maps over a
@@ -817,17 +1123,22 @@ impl Launcher {
         let _ = self.conn.map_window(self.win);
         let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = self.conn.set_input_focus(InputFocus::PARENT, self.win, Time::CURRENT_TIME);
-        // Item P8: opening closes every other shell
-        // popup — bump BEFORE grabbing so the holder
-        // releases (v0.0.224).
-        self.epoch = markhor_x11::bump_popup_epoch(&self.conn, self.root, &self.atoms);
         self.grab_keys(self.win, "LAUNCHPAD");
         let entrance = Entrance::new_perf(&self.theme.metrics, markhor_theme::MotionKind::Markpad, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
         println!("ENTRANCE kind=launchpad dur_ms={}", entrance.duration_ms());
         self.entrance = Some(entrance);
+        let draw_t0 = std::time::Instant::now();
         self.draw();
+        let draw_ms = draw_t0.elapsed().as_millis();
         if let Some(e) = &mut self.entrance { e.restart(); }
         let _ = self.conn.flush();
+        // One line that answers "Markpad is slow / black /
+        // the wrong size" from a user's log alone.
+        println!(
+            "MARKPAD_OPEN size={}x{} comp_off={} backdrop={} apps={} per_page={} snapshot_ms={} draw_ms={} total_ms={}",
+            sw, sh, markhor_x11::comp_off(&self.conn, self.root), backdrop_src,
+            self.filtered.len(), self.per_page, snapshot_ms, draw_ms,
+            open_t0.elapsed().as_millis());
     }
 
     fn hide(&mut self) {
@@ -946,8 +1257,16 @@ impl Launcher {
         self.spot_query.clear();
         self.rescan_apps();
         self.spot_refilter();
-        // Frosted backdrop: snapshot BEFORE mapping, like Markpad.
-        self.spot_bg = self.snapshot_veil();
+        // Frosted backdrop: snapshot BEFORE mapping, like
+        // Markpad, through the same chain (an overlay left
+        // at the pre-resize size used to mean a flat card).
+        // Comp-off the card is opaque and shaped, so the
+        // snapshot would be taken and thrown away.
+        self.spot_bg = if markhor_x11::comp_off(&self.conn, self.root) {
+            None
+        } else {
+            self.veil_backdrop().0
+        };
         self.spot_bg_gen = self.spot_bg_gen.wrapping_add(1);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let pw = self.theme.metrics.spotlight_width.clamp(320, sw as i32);
@@ -1466,6 +1785,11 @@ fn main() {
         spot_self_expose: false,
         spot_cache: std::collections::HashMap::new(),
         keymap: None,
+        lp_size: (sw as i32, sh as i32),
+        wp_veil: None,
+        prewarm_idx: 0,
+        prewarm_sig: (String::new(), false),
+        started: std::time::Instant::now(),
     };
     // Clear any stale Markpad-open flag from a crashed
     // previous launcher so the Dock is never stranded hidden.
@@ -1509,6 +1833,17 @@ fn main() {
                 launcher.spot_draw();
             }
         }
+        // Display changed while Markpad is open: relayout
+        // now. screen_size is cached for 200 ms, so this is
+        // not a round-trip per tick, and no event has to
+        // arrive for the veil to cover the new screen.
+        if launcher.visible {
+            let (sw, sh) = markhor_x11::screen_size(&launcher.conn, launcher.screen);
+            if launcher.lp_size != (sw as i32, sh as i32) {
+                launcher.draw();
+            }
+        }
+        launcher.prewarm_one_icon();
         // Page-slide animation tick (smooth scrolling token).
         if launcher.visible && launcher.slide.is_some() {
             launcher.draw();
@@ -1778,6 +2113,24 @@ fn main() {
                             markhor_core::apps::record_recent(&app);
                             let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
                         }
+                    }
+                    // Paging from the keyboard (2026-12-19:
+                    // wheel, drag and dots worked, arrows did
+                    // nothing at all — on a laptop with no
+                    // wheel the second page was drag-only).
+                    // set_page is a no-op when everything fits
+                    // on one page, like the dots.
+                    Some(markhor_appkit::Key::Right | markhor_appkit::Key::PageDown) => {
+                        launcher.set_page(launcher.page + 1);
+                    }
+                    Some(markhor_appkit::Key::Left | markhor_appkit::Key::PageUp) => {
+                        launcher.set_page(launcher.page.saturating_sub(1));
+                    }
+                    Some(markhor_appkit::Key::Home) => launcher.set_page(0),
+                    Some(markhor_appkit::Key::End) => {
+                        let pages = launcher.filtered.len()
+                            .div_ceil(launcher.per_page.max(1));
+                        launcher.set_page(pages.saturating_sub(1));
                     }
                     Some(markhor_appkit::Key::Backspace) => {
                         launcher.query.pop();
@@ -2207,6 +2560,54 @@ mod tests {
         // spacing clamps at zero.
         assert_eq!(editor_status_max_w(16), 210.0);
         assert_eq!(editor_status_max_w(300), 0.0);
+    }
+
+    /// 2026-12-19 owner QEMU test. The grid must fit the
+    /// screen it is on at every size he uses, clear of the
+    /// search pill and the dot band, with pages only when
+    /// the apps overflow.
+    #[test]
+    fn markpad_layout_fits_every_screen() {
+        for &(sw, sh) in &[
+            (800, 600), (1024, 600), (1024, 768), (1152, 648),
+            (1280, 720), (1280, 800), (1366, 768), (1600, 900),
+            (1920, 1080), (2560, 1440), (640, 480),
+        ] {
+            for count in [0usize, 1, 12, 32, 60, 200] {
+                let l = lp_layout(sw, sh, 7, count);
+                assert!(l.cols >= 1 && l.cols <= 7, "{}x{} cols {}", sw, sh, l.cols);
+                assert!(l.gx >= 0 && l.gx + l.cols * l.cell_w <= sw,
+                    "{}x{} grid {}..{} runs off the screen",
+                    sw, sh, l.gx, l.gx + l.cols * l.cell_w);
+                // Centred to within a pixel.
+                assert!((l.gx - (sw - (l.gx + l.cols * l.cell_w))).abs() <= 1);
+                assert!(l.gy >= LP_GRID_TOP, "{}x{} grid under the pill", sw, sh);
+                assert!(l.gy + l.rows * LP_CELL_H <= sh - LP_GRID_BOTTOM + LP_CELL_H,
+                    "{}x{} grid past the dot band", sw, sh);
+                if sh >= 600 {
+                    assert!(l.gy + l.rows * LP_CELL_H <= sh - 40,
+                        "{}x{} cells cover the page dots", sw, sh);
+                }
+                assert!(l.cell_w >= LP_ICON + 16, "{}x{} cell {} too tight", sw, sh, l.cell_w);
+                assert_eq!(l.per_page, (l.cols * l.rows) as usize);
+                assert_eq!(l.pages, count.div_ceil(l.per_page));
+                // Dots/paging only on overflow.
+                assert_eq!(l.pages > 1, count > l.per_page);
+            }
+        }
+        // The sizes in the report, spelled out.
+        let l = lp_layout(1280, 720, 7, 60);
+        assert_eq!((l.cols, l.rows, l.cell_w, l.per_page, l.pages), (7, 4, 146, 28, 3));
+        let l = lp_layout(1024, 768, 7, 60);
+        assert_eq!((l.cols, l.rows, l.per_page), (6, 4, 24));
+        let l = lp_layout(1920, 1080, 7, 60);
+        assert_eq!((l.cols, l.rows, l.cell_w, l.per_page, l.pages), (7, 7, 192, 49, 2));
+        // A small install is one page: no dots, no paging.
+        assert_eq!(lp_layout(1280, 720, 7, 20).pages, 1);
+        // The token is a ceiling, not a promise: a user who
+        // asks for 10 columns on a 1024 screen gets what fits.
+        assert!(lp_layout(1024, 768, 10, 60).cols < 10);
+        assert_eq!(lp_layout(1920, 1080, 4, 60).cols, 4);
     }
 
     #[test]

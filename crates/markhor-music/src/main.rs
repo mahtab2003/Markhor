@@ -2994,7 +2994,7 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-music", "Music", "MARKHOR_MUSIC_GEOMETRY", (130, 90, 900, 580));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-music", "Music", "MARKHOR_MUSIC_GEOMETRY", (130, 80, 880, 580), markhor_appkit::WindowSize::new(520, 380));
     let theme = LiveTheme::new();
     let library = scan_library();
     let store = load_store();

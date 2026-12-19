@@ -2101,7 +2101,23 @@ pub struct IconCache {
     /// v0.0.226: freedesktop roots + parsed Inherits chain for
     /// the selected theme, rebuilt on set_theme.
     roots: IconRoots,
-    chain: Vec<ChainTheme>,
+    /// Built on first lookup, not in new(): every app
+    /// constructs an IconCache at startup, several
+    /// (Calculator, Clock…) draw no theme icon at all, and
+    /// parsing index.theme across every base + Inherits
+    /// chain was paid before their first paint
+    /// (2026-12-19 low-spec launch audit).
+    chain: std::cell::OnceCell<Vec<ChainTheme>>,
+    /// Directory -> file names present, listed once per
+    /// directory. Candidate resolution used to exists()-
+    /// stat every (theme dir x extension x name alternate)
+    /// path per icon — ~1,200 statx, 894 of them misses, in
+    /// one Calculator startup (strace). One read_dir per
+    /// directory answers every later icon. A name was
+    /// already negative-cached per process, so an icon
+    /// installed mid-run behaved the same before.
+    dir_index: std::cell::RefCell<
+        std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>>>,
     cache: std::collections::HashMap<String, Option<ImageSurface>>,
     /// Alpha-trim boxes (item N2): icon name -> (left, top, width,
     /// height) of the opaque content inside the rasterised
@@ -3072,11 +3088,11 @@ impl IconCache {
     }
 
     fn with_roots(theme: &str, roots: IconRoots) -> IconCache {
-        let chain = build_icon_chain(theme, &roots);
         IconCache {
             theme: theme.to_string(),
             roots,
-            chain,
+            chain: std::cell::OnceCell::new(),
+            dir_index: std::cell::RefCell::new(Default::default()),
             cache: std::collections::HashMap::new(),
             trims: std::collections::HashMap::new(),
             mac_remap_on: true,
@@ -3111,7 +3127,7 @@ impl IconCache {
     pub fn set_theme(&mut self, theme: &str) {
         if self.theme != theme {
             self.theme = theme.to_string();
-            self.chain = build_icon_chain(theme, &self.roots);
+            self.chain = std::cell::OnceCell::new();
             self.cache.clear();
             self.trims.clear();
             self.scaled.clear();
@@ -3320,6 +3336,33 @@ impl IconCache {
     /// package data, user icons, then the repo assets (development).
     /// The vendored WhiteSur/MacTahoe packs are flat; system packs
     /// resolve through the freedesktop chain instead.
+    fn chain(&self) -> &[ChainTheme] {
+        self.chain.get_or_init(|| build_icon_chain(&self.theme, &self.roots))
+    }
+
+    /// Existence through the per-directory listing index
+    /// (see dir_index): misses — nearly every probe in a
+    /// theme walk — cost no syscall at all. A hit is
+    /// confirmed with one stat so a broken symlink the
+    /// listing still names is not reported as an icon.
+    fn icon_exists(&self, p: &std::path::Path) -> bool {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            return p.exists();
+        };
+        let name = name.to_string_lossy();
+        let mut index = self.dir_index.borrow_mut();
+        let files = index.entry(dir.to_path_buf()).or_insert_with(|| {
+            std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        files.contains(name.as_ref()) && p.is_file()
+    }
+
     fn flat_dirs_for(&self, theme: &str) -> Vec<std::path::PathBuf> {
         self.roots.flat_bases.iter().map(|b| b.join(theme)).collect()
     }
@@ -3453,7 +3496,7 @@ impl IconCache {
                                 seen: &mut std::collections::HashSet<std::path::PathBuf>,
                                 out: &mut Vec<(std::path::PathBuf, IconOrigin)>,
                                 symbolic: &mut Vec<(std::path::PathBuf, IconOrigin)>| {
-            for theme in self.chain.iter().filter(|t| t.hicolor == hicolor) {
+            for theme in self.chain().iter().filter(|t| t.hicolor == hicolor) {
                 for dir in &theme.dirs {
                     let origin = if theme.hicolor {
                         IconOrigin::Custom
@@ -3548,7 +3591,7 @@ impl IconCache {
         // (draw_icon consults them as the last resort).
         for cand in Self::name_chain(name) {
             for (p, origin) in self.candidate_paths_tagged(&cand) {
-                if origin == IconOrigin::Symbolic || !p.exists() {
+                if origin == IconOrigin::Symbolic || !self.icon_exists(&p) {
                     continue;
                 }
                 if let Some(s) = self.load_icon_file(&p, &cand) {
@@ -3567,7 +3610,7 @@ impl IconCache {
                 return Some(s);
             }
             for (p, origin) in self.candidate_paths_tagged(&cand) {
-                if origin == IconOrigin::Symbolic && p.exists() {
+                if origin == IconOrigin::Symbolic && self.icon_exists(&p) {
                     if let Some(s) = self.load_icon_file(&p, &cand) {
                         return Some(s);
                     }
@@ -3583,7 +3626,7 @@ impl IconCache {
     pub fn resolve_origin(&self, name: &str) -> Option<(std::path::PathBuf, IconOrigin)> {
         for cand in Self::name_chain(name) {
             for (p, origin) in self.candidate_paths_tagged(&cand) {
-                if origin != IconOrigin::Symbolic && p.exists() {
+                if origin != IconOrigin::Symbolic && self.icon_exists(&p) {
                     return Some((p, origin));
                 }
             }
@@ -3592,12 +3635,12 @@ impl IconCache {
             for (p, origin) in
                 self.candidate_paths_tagged(&format!("{cand}-symbolic"))
             {
-                if origin != IconOrigin::Symbolic && p.exists() {
+                if origin != IconOrigin::Symbolic && self.icon_exists(&p) {
                     return Some((p, IconOrigin::Symbolic));
                 }
             }
             for (p, origin) in self.candidate_paths_tagged(&cand) {
-                if origin == IconOrigin::Symbolic && p.exists() {
+                if origin == IconOrigin::Symbolic && self.icon_exists(&p) {
                     return Some((p, IconOrigin::Symbolic));
                 }
             }

@@ -44,9 +44,33 @@ pub fn config_dir() -> PathBuf {
     let old = base.join(LEGACY_NAME);
     let mut d = base;
     d.push("markhor");
-    let _ = std::fs::create_dir_all(&d);
-    migrate_legacy_dir(&old, &d, true);
+    ensure_dir_once(&d, Some((&old, true)));
     d
+}
+
+/// Create a Markhor directory (and run its one-time legacy
+/// migration) at most once per process per path.
+/// config_dir()/data_dir() sit under every config read and
+/// under LiveTheme::poll, which every app and shell surface
+/// calls each loop iteration: measured 296 mkdir + marker
+/// stats in 3 s of an idle Calculator (strace,
+/// 2026-12-19), a syscall storm on exactly the low-spec
+/// machines that feel it. Keyed by path, so a changed
+/// $HOME/$XDG_* (tests, proofs) still gets its own setup.
+fn ensure_dir_once(dir: &std::path::Path, legacy: Option<(&std::path::Path, bool)>) {
+    static DONE: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::Mutex::new(None);
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let set = done.get_or_insert_with(Default::default);
+        if !set.insert(dir.to_path_buf()) {
+            return;
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Some((old, rewrite)) = legacy {
+        migrate_legacy_dir(old, dir, rewrite);
+    }
 }
 
 pub fn config_file(name: &str) -> PathBuf {
@@ -66,7 +90,7 @@ pub fn runtime_dir() -> PathBuf {
             ))
         });
     d.push("markhor");
-    let _ = std::fs::create_dir_all(&d);
+    ensure_dir_once(&d, None);
     d
 }
 
@@ -75,8 +99,7 @@ pub fn data_dir() -> PathBuf {
     let old = home.join(".local/share").join(LEGACY_NAME);
     let mut h = home;
     h.push(".local/share/markhor");
-    let _ = std::fs::create_dir_all(&h);
-    migrate_legacy_dir(&old, &h, false);
+    ensure_dir_once(&h, Some((&old, false)));
     h
 }
 
@@ -1164,7 +1187,7 @@ pub mod hw {
                 let f: Vec<&str> = l.split('\t').collect();
                 if f.len() >= 2 {
                     out.push((f[1].to_string(),
-                        crate::names::sink_friendly_name(f[1]),
+                        crate::names::audio_desc_friendly(&crate::names::sink_friendly_name(f[1])),
                         f[1] == default));
                 }
             }
@@ -1219,7 +1242,7 @@ pub mod hw {
                 d.is_default = d.name == default_name;
                 in_ports = false;
             } else if let Some(v) = t.strip_prefix("Description: ") {
-                d.desc = v.trim().to_string();
+                d.desc = crate::names::audio_desc_friendly(v.trim());
                 in_ports = false;
             } else if let Some(v) = t.strip_prefix("Mute: ") {
                 d.muted = v.trim() == "yes";
@@ -1240,9 +1263,9 @@ pub mod hw {
                 //  (priority: 10000, available)" /
                 // "(priority: 9000, not available)"
                 if let Some((port, rest)) = t.split_once(": ") {
-                    let desc = rest.split(" (priority").next()
-                        .unwrap_or(rest).trim().to_string();
-                    let avail = !rest.contains("not available");
+                    // PulseAudio AND PipeWire metadata forms
+                    // (names::pactl_port_label).
+                    let (desc, avail) = crate::names::pactl_port_label(rest);
                     d.ports.push((port.trim().to_string(), desc, avail));
                 }
             }
@@ -1451,6 +1474,18 @@ pub mod apps {
         /// candidates; Files Open With already read these
         /// from the raw file).
         pub mime_types: Vec<String>,
+        /// OnlyShowIn= / NotShowIn= desktop names. Parsed
+        /// since the 2026-12-19 Markpad audit: autostart
+        /// honoured these (v0.0.233) but the app scanner
+        /// never did, so a `OnlyShowIn=KDE;` System
+        /// Settings and every `OnlyShowIn=XFCE;` settings
+        /// dialog showed up in Markpad/Moonlight/Dock
+        /// search on a Markhor session. Filtering happens
+        /// in `scan`, not in the parser, so Files Open
+        /// With (parse_desktop_pub) still sees a handler
+        /// the user explicitly picks a file for.
+        pub only_show_in: Vec<String>,
+        pub not_show_in: Vec<String>,
     }
 
     impl AppEntry {
@@ -1471,8 +1506,52 @@ pub mod apps {
                 desktop_file: String::new(),
                 startup_wm_class: None,
                 mime_types: Vec::new(),
+                only_show_in: Vec::new(),
+                not_show_in: Vec::new(),
             }
         }
+
+        /// Desktop Entry spec visibility for a session
+        /// whose $XDG_CURRENT_DESKTOP is `desktops`
+        /// (colon list, in order): the first name that
+        /// appears in either list decides — in
+        /// OnlyShowIn shows, in NotShowIn hides — and
+        /// with no match the default is shown unless
+        /// OnlyShowIn is present. Note the entry the
+        /// owner photographed, "KDE System Settings"
+        /// (kdesystemsettings.desktop), is
+        /// `NotShowIn=KDE;` — deliberately shown on
+        /// every desktop EXCEPT KDE — so no correct
+        /// spec filter hides it; keeping it out of
+        /// Markhor OS is an image/package choice.
+        pub fn shown_in(&self, desktops: &[String]) -> bool {
+            for d in desktops {
+                if self.only_show_in.iter().any(|x| x == d) {
+                    return true;
+                }
+                if self.not_show_in.iter().any(|x| x == d) {
+                    return false;
+                }
+            }
+            self.only_show_in.is_empty()
+        }
+    }
+
+    /// $XDG_CURRENT_DESKTOP as its colon-separated list
+    /// (markhor-session sets it to "Markhor"). Unset or
+    /// empty — a component started outside the session —
+    /// still answers as Markhor: this scanner only ever
+    /// feeds Markhor surfaces, and treating "unknown" as
+    /// "show everything" is what put foreign settings
+    /// dialogs in Markpad.
+    pub fn current_desktops() -> Vec<String> {
+        let list: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .split(':')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if list.is_empty() { vec!["Markhor".to_string()] } else { list }
     }
 
     /// Tokenise an Exec= line per the Desktop Entry spec:
@@ -1602,14 +1681,28 @@ pub mod apps {
 
     /// Wrap an argv in the session's terminal emulator for a
     /// Terminal=true entry: the first available of
-    /// xfce4-terminal / kgx / xterm with `-e`, gnome-terminal
-    /// with `--`. The terminal's own profile (applied by
-    /// markhor-session / Settings) styles the window either way.
+    /// xfce4-terminal / kgx / xterm / gnome-terminal. The
+    /// terminal's own profile (applied by markhor-session /
+    /// Settings) styles the window either way.
+    ///
+    /// xfce4-terminal takes `-x`, never `-e` (2026-12-19
+    /// Markpad audit, proved live): its `-e/--command`
+    /// consumes ONE string, so the rest of the argv is
+    /// parsed as xfce4-terminal's own options and the
+    /// launch dies (`xfce4-terminal -e sh -c ...` ->
+    /// `Unknown option "-c"`, exit 1, no window). Bare
+    /// `htop` happened to work, which hid it; every
+    /// Terminal=true entry with a flag (`vim %F` style,
+    /// `htop --delay=5`, Settings' admin tools) failed
+    /// silently. `-x/--execute` runs the remainder of
+    /// the command line as argv, which is what an Exec
+    /// line is. xterm's `-e` and gnome-terminal's `--`
+    /// already take argv.
     pub fn terminal_wrap(argv: &[String]) -> Option<Vec<String>> {
         if argv.is_empty() {
             return None;
         }
-        for (term, flag) in [("xfce4-terminal", "-e"), ("kgx", "-e"), ("xterm", "-e"), ("gnome-terminal", "--")] {
+        for (term, flag) in [("xfce4-terminal", "-x"), ("kgx", "-e"), ("xterm", "-e"), ("gnome-terminal", "--")] {
             if exe_exists(term) {
                 let mut out = vec![term.to_string(), flag.to_string()];
                 out.extend(argv.iter().cloned());
@@ -1704,6 +1797,11 @@ pub mod apps {
             (String::new(), false, None, None);
         let mut startup_wm_class = None;
         let mut mime_types: Vec<String> = Vec::new();
+        let (mut only_show_in, mut not_show_in) = (Vec::new(), Vec::new());
+        let list = |v: &str| -> Vec<String> {
+            v.split(';').map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty()).collect()
+        };
         let mut in_entry = false;
         for line in text.lines() {
             let line = line.trim();
@@ -1711,48 +1809,39 @@ pub mod apps {
                 in_entry = line == "[Desktop Entry]";
                 continue;
             }
-            if !in_entry {
+            if !in_entry || line.starts_with('#') {
                 continue;
             }
-            if let Some(v) = line.strip_prefix("Name=") {
-                if name.is_none() {
-                    name = Some(v.to_string());
+            // 2026-12-19 Markpad audit: split key/value
+            // properly instead of matching whole lines.
+            // The old parser only recognised the exact
+            // strings "Terminal=true" / "NoDisplay=true" /
+            // "Hidden=true", so the spec-legal (and
+            // hand-edited-file common) "NoDisplay = true"
+            // or "Terminal = true" was silently ignored —
+            // a hidden entry shown, a TUI launched with no
+            // terminal. Localised keys (Name[ur]=) keep
+            // their bracket and never match the plain key.
+            let Some((key, v)) = line.split_once('=') else { continue };
+            let (key, v) = (key.trim(), v.trim());
+            match key {
+                "Name" if name.is_none() => name = Some(v.to_string()),
+                "Exec" if exec.is_none() => exec = Some(v.to_string()),
+                "Icon" if icon.is_none() => icon = Some(v.to_string()),
+                "Categories" => cats = v.to_string(),
+                "Comment" if comment.is_empty() => comment = v.to_string(),
+                "Terminal" => terminal = v == "true",
+                "TryExec" if try_exec.is_none() => try_exec = Some(v.to_string()),
+                "Path" if workdir.is_none() => workdir = Some(v.to_string()),
+                "StartupWMClass" if startup_wm_class.is_none() => {
+                    startup_wm_class = Some(v.to_string())
                 }
-            } else if let Some(v) = line.strip_prefix("Exec=") {
-                if exec.is_none() {
-                    exec = Some(v.to_string());
-                }
-            } else if let Some(v) = line.strip_prefix("Icon=") {
-                if icon.is_none() {
-                    icon = Some(v.to_string());
-                }
-            } else if let Some(v) = line.strip_prefix("Categories=") {
-                cats = v.to_string();
-            } else if let Some(v) = line.strip_prefix("Comment=") {
-                if comment.is_empty() {
-                    comment = v.to_string();
-                }
-            } else if line == "Terminal=true" {
-                terminal = true;
-            } else if let Some(v) = line.strip_prefix("TryExec=") {
-                if try_exec.is_none() {
-                    try_exec = Some(v.to_string());
-                }
-            } else if let Some(v) = line.strip_prefix("Path=") {
-                if workdir.is_none() {
-                    workdir = Some(v.to_string());
-                }
-            } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
-                if startup_wm_class.is_none() {
-                    startup_wm_class = Some(v.to_string());
-                }
-            } else if let Some(v) = line.strip_prefix("MimeType=") {
-                mime_types = v.split(';').map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty()).collect();
-            } else if line == "Hidden=true" || line == "NoDisplay=true" {
-                return None;
-            } else if line.starts_with("Type=") && line != "Type=Application" {
-                return None;
+                "MimeType" => mime_types = list(v),
+                "OnlyShowIn" => only_show_in = list(v),
+                "NotShowIn" => not_show_in = list(v),
+                "Hidden" | "NoDisplay" if v == "true" => return None,
+                "Type" if v != "Application" => return None,
+                _ => {}
             }
         }
         // v0.0.12 item N3: the Exec line is tokenised per spec
@@ -1777,6 +1866,8 @@ pub mod apps {
             desktop_file: path.to_string_lossy().to_string(),
             startup_wm_class,
             mime_types,
+            only_show_in,
+            not_show_in,
         })
     }
 
@@ -1955,21 +2046,55 @@ pub mod apps {
         h.finish()
     }
 
-    /// All launchable applications, user dir first, de-duplicated by id.
+    /// All applications this session should show, user dir
+    /// first, de-duplicated by id.
     pub fn scan() -> Vec<AppEntry> {
-        let dirs = scan_dirs();
+        scan_in(&scan_dirs(), &current_desktops())
+    }
+
+    /// `scan` over explicit dirs/desktops (unit tests).
+    ///
+    /// 2026-12-19 Markpad audit, three filters the scanner
+    /// was missing while autostart had them:
+    ///   * OnlyShowIn/NotShowIn against the session desktop
+    ///     (a `OnlyShowIn=KDE;` System Settings and the
+    ///     `OnlyShowIn=XFCE;` settings dialogs were listed
+    ///     in Markpad on Markhor);
+    ///   * TryExec: the spec's own "this entry cannot run
+    ///     here" declaration. It was checked only at launch,
+    ///     so the grid offered apps whose binary is gone
+    ///     and the click produced an error notification.
+    ///     A missing Exec with NO TryExec still shows, as in
+    ///     GNOME/KDE: the package did not declare a probe,
+    ///     the binary may be on a path this process does not
+    ///     see, and launch_entry already fails loudly;
+    ///   * shadowing: the id is claimed BEFORE parsing, so
+    ///     a user copy that is Hidden/NoDisplay/malformed
+    ///     actually hides the system entry it overrides
+    ///     (XDG precedence). Before, parse returned None,
+    ///     the id stayed unclaimed, and the system copy
+    ///     the user had just hidden came straight back.
+    pub(crate) fn scan_in(dirs: &[std::path::PathBuf], desktops: &[String]) -> Vec<AppEntry> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for dir in dirs {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
                 let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
                 paths.sort();
                 for p in paths {
-                    if p.extension().map(|e| e == "desktop").unwrap_or(false) {
-                        if let Some(app) = parse_desktop(&p) {
-                            if seen.insert(app.id.clone()) {
-                                out.push(app);
-                            }
+                    if !p.extension().map(|e| e == "desktop").unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(id) = p.file_stem().map(|x| x.to_string_lossy().to_string())
+                    else { continue };
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some(app) = parse_desktop(&p) {
+                        if app.shown_in(desktops)
+                            && app.try_exec.as_deref().map(exe_exists).unwrap_or(true)
+                        {
+                            out.push(app);
                         }
                     }
                 }
@@ -2334,6 +2459,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 2026-12-19 Markpad audit: OnlyShowIn/NotShowIn,
+    /// TryExec and user shadowing, against the real
+    /// entries from the owner's QEMU screenshot.
+    #[test]
+    fn scan_filters_foreign_and_unlaunchable_entries() {
+        let base = std::env::temp_dir().join(format!("markhor-scan-test-{}", std::process::id()));
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&sys).unwrap();
+        let put = |dir: &std::path::Path, f: &str, body: &str| {
+            std::fs::write(dir.join(f), body).unwrap();
+        };
+        let app = |name: &str, extra: &str| format!(
+            "[Desktop Entry]\nType=Application\nName={}\nExec=/bin/true\nIcon=x\n{}\n", name, extra);
+        // systemsettings.desktop (KDE) and an XFCE settings dialog.
+        put(&sys, "org.kde.systemsettings.desktop", &app("System Settings", "OnlyShowIn=KDE;"));
+        put(&sys, "xfce4-settings.desktop", &app("Xfce Settings", "OnlyShowIn=XFCE;"));
+        // kdesystemsettings.desktop is NotShowIn=KDE; — shown
+        // everywhere else BY DESIGN. The filter must not
+        // pretend otherwise (that is an OS image choice).
+        put(&sys, "kdesystemsettings.desktop", &app("KDE System Settings", "NotShowIn=KDE;"));
+        put(&sys, "markhor-only.desktop", &app("Markhor Only", "OnlyShowIn=Markhor;"));
+        put(&sys, "not-markhor.desktop", &app("Not Markhor", "NotShowIn=Markhor;"));
+        put(&sys, "gone.desktop", &app("Gone", "TryExec=markhor-no-such-binary-xyz"));
+        put(&sys, "here.desktop", &app("Here", "TryExec=/bin/true"));
+        // ImageMagick's display-im6.q16: a plain visible
+        // Application, no NoDisplay. Shown, honestly.
+        put(&sys, "display.desktop", &app("ImageMagick (color depth=q16)", "Categories=Graphics;"));
+        // Spacing the old whole-line parser missed.
+        put(&sys, "spaced-hidden.desktop", &app("Spaced Hidden", "NoDisplay = true"));
+        put(&sys, "spaced-tui.desktop", &app("Spaced TUI", "Terminal = true"));
+        // User Hidden copy shadows the system entry.
+        put(&sys, "shadowed.desktop", &app("Shadowed", ""));
+        put(&user, "shadowed.desktop", &app("Shadowed", "Hidden=true"));
+        // A missing Exec with no TryExec still shows (GNOME/KDE
+        // behaviour; launch_entry fails loudly).
+        put(&sys, "broken.desktop",
+            "[Desktop Entry]\nType=Application\nName=Broken\nExec=/nonexistent/binary-xyz\n");
+        let got = apps::scan_in(&[user, sys], &["Markhor".to_string()]);
+        let names: Vec<&str> = got.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec![
+            "Broken", "Here", "ImageMagick (color depth=q16)",
+            "KDE System Settings", "Markhor Only", "Spaced TUI",
+        ], "scan kept {:?}", names);
+        assert!(got.iter().find(|a| a.name == "Spaced TUI").unwrap().terminal);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shown_in_follows_the_spec_order() {
+        let mut e = apps::AppEntry::simple("x", "X", vec!["true".into()], "", "");
+        assert!(e.shown_in(&["Markhor".into()]));
+        e.only_show_in = vec!["KDE".into()];
+        assert!(!e.shown_in(&["Markhor".into()]));
+        assert!(e.shown_in(&["KDE".into()]));
+        // First matching name in the colon list decides.
+        e.not_show_in = vec!["Markhor".into()];
+        assert!(!e.shown_in(&["Markhor".into(), "KDE".into()]));
+        assert!(e.shown_in(&["KDE".into(), "Markhor".into()]));
+        e.only_show_in.clear();
+        assert!(e.shown_in(&["KDE".into()]));
+    }
+
+    #[test]
+    fn terminal_wrap_keeps_the_whole_argv() {
+        // xfce4-terminal -e eats one string and rejects the
+        // rest as its own options (proved live 2026-12-19);
+        // whatever emulator this machine has, the argv must
+        // survive intact at the end of the wrapped command.
+        if let Some(w) = apps::terminal_wrap(&["htop".into(), "--delay=5".into()]) {
+            assert_eq!(&w[w.len() - 2..], ["htop", "--delay=5"]);
+            if w[0] == "xfce4-terminal" {
+                assert_eq!(w[1], "-x");
+            }
+        }
+        assert!(apps::terminal_wrap(&[]).is_none());
+    }
+
     #[test]
     fn prettify_class_names() {
         assert_eq!(apps::prettify_class("xfce4-terminal"), "Xfce4 Terminal");
@@ -2372,6 +2576,8 @@ pub mod keybinds {
         ("space-3", "Switch to Space 3", "ctrl+3"),
         ("space-4", "Switch to Space 4", "ctrl+4"),
         ("close-window", "Close Window", "alt+f4"),
+        ("switch-window", "Switch Window", "alt+tab"),
+        ("switch-window-back", "Switch Window (reverse)", "alt+shift+tab"),
     ];
 
     pub const MOD_SHIFT: u16 = 1;

@@ -4847,11 +4847,12 @@ fn main() {
         return;
     }
 
-    let (conn, win, w, h) = markhor_appkit::open_window(
+    let (conn, win, w, h) = markhor_appkit::open_window_sized(
         "markhor-calendar",
         "Calendar",
         "MARKHOR_CALENDAR_GEOMETRY",
-        (90, 60, 1120, 660),
+        (90, 60, 1040, 650),
+        markhor_appkit::WindowSize::new(560, 400),
     );
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);

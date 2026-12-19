@@ -277,6 +277,21 @@ impl ContextMenu {
         !self.stack.is_empty()
     }
 
+    /// Exact card size `open` will use for `items` on this
+    /// screen (same live-theme poll, text measurement and
+    /// screen cap), so a host can anchor the menu by its real
+    /// bottom or centre instead of guessing a height — the
+    /// Dock's fixed `click_y - 190` guess floated a 62 px menu
+    /// 93 px above the bar (owner QEMU test 2026-12-19).
+    pub fn card_size(&mut self, conn: &Conn, items: &[MenuItem]) -> (i32, i32) {
+        self.theme.poll();
+        let m = self.theme.metrics.clone();
+        let (w, content_h) = menu_size(items, &m, &self.theme.theme);
+        let (_, sh) = markhor_x11::screen_size(conn, self.screen);
+        let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
+        (w, view.card_h)
+    }
+
     /// Open the root menu with its card's top-left at (x, y) in
     /// root coordinates (clamped to the screen).
     pub fn open(&mut self, conn: &Conn, x: i32, y: i32, items: Vec<MenuItem>) {

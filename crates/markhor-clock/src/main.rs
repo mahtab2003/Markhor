@@ -1585,7 +1585,7 @@ impl Clock {
                 // under the time box at w-190 and past
                 // the edge).
                 let dn = if (6..18).contains(&ch) { "Day" } else { "Night" };
-                let tz_line = format!("{} \u{00b7} {}", c.tz, dn);
+                let tz_line = format!("{} \u{00b7} {}", markhor_core::names::timezone_friendly(&c.tz), dn);
                 let (name_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, &c.name);
                 let (tz_w, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &tz_line);
                 let label_max = city_label_max_w(w, m.spacing_lg);
@@ -1636,7 +1636,7 @@ impl Clock {
         // ink overlapped the field at h-54 and its width
         // ran past narrow edges).
         let fy = self.h - 76;
-        let add_label = "Add city (IANA zone, e.g. Asia/Karachi)";
+        let add_label = "Add city — type a city or region";
         let (add_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, add_label);
         let (_, add_ink_y, _, add_ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, add_label);
         let add_ink_top = add_ink_y.floor() as i32;
@@ -1653,7 +1653,7 @@ impl Clock {
             self.add_city_log.push(add_log);
         }
         markhor_render::draw_text_box(ctx, 24.0, label_y as f64, add_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), add_label, false);
-        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, field_y, 280, &self.f_city, self.f_city_c, self.focus == 1, "Europe/Paris", "field:city", m, t);
+        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, field_y, 280, &self.f_city, self.f_city_c, self.focus == 1, "City name", "field:city", m, t);
         btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 312, field_y, 80, "Add", false, "city:add", m, t);
         // Zone search suggestions (system tz database).
         // v0.0.91: scroll in row units past the 4-row
@@ -1666,7 +1666,7 @@ impl Clock {
         for (slot, z) in hits.iter().skip(self.suggest_scroll as usize)
             .take(SUGGEST_VISIBLE as usize).enumerate() {
             let sy = fy - 34 - slot as i32 * suggest_pitch(&m);
-            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, SUGGEST_X, sy, SUGGEST_W, z, false, &format!("city:pick:{}", z), m, t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, SUGGEST_X, sy, SUGGEST_W, &markhor_core::names::timezone_friendly(z), false, &format!("city:pick:{}", z), m, t);
         }
         self.paint_suggest_scrollbar(ctx, m, t, hits.len());
         self.paint_city_scrollbar(ctx, m, t);
@@ -2307,7 +2307,7 @@ fn main() {
         println!("CLOCK_CHECK fired={}", fired);
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-clock", "Clock", "MARKHOR_CLOCK_GEOMETRY", (160, 90, 720, 560));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-clock", "Clock", "MARKHOR_CLOCK_GEOMETRY", (180, 90, 680, 540), markhor_appkit::WindowSize::capped(420, 380, 1120, 880));
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY

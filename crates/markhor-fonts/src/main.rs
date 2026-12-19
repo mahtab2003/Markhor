@@ -1323,7 +1323,7 @@ fn main() {
     if let Some(code) = cli(&args) {
         std::process::exit(code);
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-fonts", "Fonts", "MARKHOR_FONTS_GEOMETRY", (150, 100, 940, 600));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-fonts", "Fonts", "MARKHOR_FONTS_GEOMETRY", (140, 80, 880, 600), markhor_appkit::WindowSize::new(520, 380));
     let theme = LiveTheme::new();
     let families = load_fonts();
     let count = families.len();

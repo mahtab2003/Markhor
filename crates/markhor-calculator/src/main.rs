@@ -223,38 +223,84 @@ struct CalcGeom {
     sci_key_w: i32,
     hx: i32,
     base_pad_w: i32,
+    /// History column width, 0 when the window is too
+    /// narrow to carry it beside the pads.
+    hist_w: i32,
+    key_h: i32,
+    key_pitch: i32,
+    sci_key_h: i32,
+    sci_pitch: i32,
 }
 
-fn calc_geom(w: i32, scientific: bool, m: &markhor_theme::Metrics) -> CalcGeom {
+/// Pad top (display + memory row above it) and the status
+/// band kept clear below the last key row.
+const PAD_TOP: i32 = 150;
+const SCI_TOP: i32 = 48;
+const CALC_BOTTOM: i32 = 36;
+
+fn calc_geom(w: i32, h: i32, scientific: bool, m: &markhor_theme::Metrics) -> CalcGeom {
+    // 2026-12-19 (owner QEMU test): the pads were FIXED at
+    // the token widths (320 + 186, keys 48 tall at y=150)
+    // inside a 700x560 / 920x560 default, so most of the
+    // window — and nearly all of a maximised one — was
+    // empty dark space with a tiny keypad in the corner.
+    // The token widths are now the PROPORTIONS only: the
+    // pads fill the window at every size, keys grow and
+    // shrink with it (GNOME/macOS Calculator behaviour),
+    // and the history column joins only when there is
+    // real room for it beside full-size pads, at a bounded
+    // width so it never becomes the empty half either.
     let margin = m.spacing_lg.max(0);
     let gap = (m.spacing_lg + m.spacing_xs).max(0);
-    let base_key = ((m.calculator_pad_width - 20) / 5).max(1);
-    let base_pad = 5 * base_key + 20;
-    let base_sci_key = ((m.calculator_scientific_width - 12) / 3).max(1);
-    let base_sci = 3 * base_sci_key + 12;
-    let exact_sx = margin + base_pad + gap;
-    if !scientific || w >= 2 * margin + base_pad + gap + base_sci {
-        return CalcGeom {
-            margin, pad_w: base_pad, key_w: base_key, sx: exact_sx,
-            sci_w: base_sci, sci_key_w: base_sci_key,
-            hx: if scientific { exact_sx + base_sci + 18 } else { exact_sx },
-            base_pad_w: base_pad,
-        };
-    }
-    // Room for both pads between the margins and
-    // the inter-pad gap; shrink proportionally to
-    // the token widths.
-    let avail = (w - 2 * margin - gap).max(1);
-    let key_w = ((base_key as i64 * avail as i64) / (base_pad + base_sci) as i64)
-        .clamp(1, base_key as i64) as i32;
+    let base_pad = m.calculator_pad_width.max(1);
+    let base_sci = m.calculator_scientific_width.max(1);
+    let hist_w = if w >= if scientific { 860 } else { 640 } {
+        (w / 4).clamp(200, 300)
+    } else {
+        0
+    };
+    let hist_band = if hist_w > 0 { hist_w + 18 } else { 0 };
+    let avail = (w - 2 * margin - hist_band).max(1);
+    let (pad_target, sci_target) = if scientific {
+        let pads = (avail - gap).max(1);
+        let pad = (pads as i64 * base_pad as i64 / (base_pad + base_sci) as i64) as i32;
+        (pad.max(1), (pads - pad).max(1))
+    } else {
+        (avail, base_sci)
+    };
+    let key_w = ((pad_target - 20) / 5).max(1);
     let pad_w = 5 * key_w + 20;
-    let sci_key_w = (((avail - pad_w - 12) / 3).max(1)).min(base_sci_key);
+    let sci_key_w = ((sci_target - 12) / 3).max(1);
     let sci_w = 3 * sci_key_w + 12;
-    let sx = w - margin - sci_w;
+    let sx = margin + pad_w + gap;
+    // Six key rows fill from the pad top to the status
+    // band; the scientific rows end on the same line.
+    let key_pitch = ((h - CALC_BOTTOM - PAD_TOP) / 6).max(1);
+    let sci_pitch = ((h - CALC_BOTTOM - SCI_TOP) / 6).max(1);
     CalcGeom {
-        margin, pad_w, key_w, sx, sci_w, sci_key_w,
-        hx: sx + sci_w + 18, base_pad_w: base_pad,
+        margin,
+        pad_w,
+        key_w,
+        sx,
+        sci_w,
+        sci_key_w,
+        // No history column: hx at the edge, so every
+        // `w > hx + 140` history gate stays closed.
+        hx: if hist_w > 0 { w - margin - hist_w } else { w },
+        base_pad_w: base_pad,
+        hist_w,
+        key_h: (key_pitch - 5).max(1),
+        key_pitch,
+        sci_key_h: (sci_pitch - 8).max(1),
+        sci_pitch,
     }
+}
+
+/// Key label size for a key height: labels grow with the
+/// keys, bounded so a maximised pad stays a calculator
+/// and not a billboard. Pure.
+fn key_font(base: f64, key_h: i32) -> f64 {
+    base * (key_h as f64 / 48.0).clamp(0.8, 1.7)
 }
 
 /// Scale an x/width inside the main pad (display,
@@ -279,17 +325,17 @@ fn tint(c: markhor_theme::Rgba, ink: markhor_theme::Rgba, a: f64) -> markhor_the
 const HIST_TOP: i32 = 48;
 fn hist_pitch(m: &markhor_theme::Metrics) -> i32 { m.dense_row_height }
 fn hist_row_h(m: &markhor_theme::Metrics) -> i32 { m.dense_row_height - m.spacing_xs }
-const HIST_MAX_VISIBLE: i32 = 18;
 
 fn hist_hx(w: i32, scientific: bool, m: &markhor_theme::Metrics) -> i32 {
-    calc_geom(w, scientific, m).hx
+    calc_geom(w, 0, scientific, m).hx
 }
 
 fn hist_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
-    // Painted rows: y = 48, 72, ... while the next row top
-    // stays <= h-30 (the old draw loop's break), capped at
-    // the long-standing 18-row column.
-    (((h - 30 - HIST_TOP).max(0) / hist_pitch(&m) + 1).max(1)).min(HIST_MAX_VISIBLE)
+    // Whole rows from HIST_TOP to above the Clear History
+    // button (h-64). The old 18-row cap left a tall
+    // window's history column half empty; the column now
+    // fills the height it is given.
+    ((h - 72 - HIST_TOP).max(0) / hist_pitch(m).max(1)).max(1)
 }
 
 struct HistScrollbar {
@@ -689,7 +735,15 @@ impl Calc {
                 }
             } }
             "sci:toggle" => { self.scientific = !self.scientific; self.save();
-                let nw = if self.scientific { 920 } else { 700 };
+                // Grow/shrink by the scientific pad's share,
+                // keeping whatever width (and history column)
+                // the user had — never jump to a fixed huge
+                // window.
+                let nw = if self.scientific {
+                    (self.w + 240).clamp(600, 1152)
+                } else {
+                    (self.w - 240).clamp(360, 1152)
+                };
                 let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().width(nw as u32));
                 self.w = nw; println!("CALCULATOR_SCIENTIFIC on={}", self.scientific); }
             "deg:toggle" => { self.deg = !self.deg; self.save(); }
@@ -872,9 +926,10 @@ impl Calc {
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let (w, h) = (self.w, self.h);
-        let g = calc_geom(w, self.scientific, &m);
-        let geo = format!("CALC_GEOM w={} sci={} pad={} key={} sx={} sci_key={} sci_end={} hx={}",
-            w, self.scientific, g.pad_w, g.key_w, g.sx, g.sci_key_w, g.sx + g.sci_w, g.hx);
+        let g = calc_geom(w, h, self.scientific, &m);
+        let geo = format!("CALC_GEOM w={} h={} sci={} pad={} key={}x{} sx={} sci_key={} sci_end={} hx={} hist_w={} pad_bottom={}",
+            w, h, self.scientific, g.pad_w, g.key_w, g.key_h, g.sx, g.sci_key_w, g.sx + g.sci_w, g.hx, g.hist_w,
+            PAD_TOP + 5 * g.key_pitch + g.key_h);
         if geo != self.last_geom {
             println!("{}", geo);
             self.last_geom = geo;
@@ -921,7 +976,7 @@ impl Calc {
             for (label, kind, span) in row.iter() {
                 if *kind == 9 { continue; }
                 let cellw = g.key_w * span + 5 * (span - 1);
-                let b = Bounds::new(g.margin + c * (g.key_w + 5), 150 + r as i32 * 53, cellw, 48);
+                let b = Bounds::new(g.margin + c * (g.key_w + 5), PAD_TOP + r as i32 * g.key_pitch, cellw, g.key_h);
                 let ctl = self.ctl_fp(b);
                 let (label, convert) = (label.to_string(), self.convert_mode);
                 specs.push(base(kid, b, &move |v: &mut VersionBuilder| {
@@ -939,7 +994,7 @@ impl Calc {
             let actions = ["sin(","cos(","tan(","asin(","acos(","atan(","log(","ln(",
                 "\u{221a}","x\u{b2}","^","10^x","exp(","1/x","x!","\u{3c0}","e","deg:toggle"];
             for (i, action) in actions.iter().enumerate() {
-                let b = Bounds::new(sx + (i % 3) as i32 * (g.sci_key_w + 6), 48 + (i / 3) as i32 * 56, g.sci_key_w, 48);
+                let b = Bounds::new(sx + (i % 3) as i32 * (g.sci_key_w + 6), SCI_TOP + (i / 3) as i32 * g.sci_pitch, g.sci_key_w, g.sci_key_h);
                 let ctl = self.ctl_fp(b);
                 let (action, convert, deg) = (action.to_string(), self.convert_mode, self.deg);
                 specs.push(base(201 + i as u64, b, &move |v: &mut VersionBuilder| {
@@ -1047,7 +1102,7 @@ impl Calc {
 
     fn draw_body(&mut self, ctx: cairo::Context, m: Metrics, t: Theme) {
         let (w, h) = (self.w, self.h);
-        let g = calc_geom(w, self.scientific, &m);
+        let g = calc_geom(w, h, self.scientific, &m);
         {
             markhor_render::set(&ctx, t.colors.c(&t.colors.background));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
@@ -1181,9 +1236,9 @@ impl Calc {
                 [("0", 0, 2), (".", 0, 1), ("=", 3, 2), ("", 9, 0), ("", 9, 0)],
             ];
             let bw = g.key_w;
-            let bh = 48;
+            let bh = g.key_h;
             let gx = g.margin;
-            let gy = 150;
+            let gy = PAD_TOP;
             for (r, row) in rows.iter().enumerate() {
                 let mut c = 0i32;
                 for (label, kind, span) in row.iter() {
@@ -1192,7 +1247,7 @@ impl Calc {
                     }
                     let cellw = bw * span + 5 * (span - 1);
                     let x = gx + c * (bw + 5);
-                    let y = gy + r as i32 * (bh + 5);
+                    let y = gy + r as i32 * g.key_pitch;
                     let (mut bg, fg) = match kind {
                         2 => (markhor_theme::Rgba::rgb("#ff9f0a"), markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)),
                         3 => (t.colors.c(&t.colors.accent), markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)),
@@ -1218,7 +1273,8 @@ impl Calc {
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, bg);
                     if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }
                     let fg = if live { fg } else { fg.with_alpha(0.35) };
-                    markhor_render::draw_text_box(&ctx, x as f64, (y + 12) as f64, cellw as f64, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, fg, label, true);
+                    let kf = key_font(m.font_size + 4.0, bh);
+                    markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (bh as f64 - kf * 1.35) / 2.0, cellw as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
                         self.hits.push(x, y, cellw, bh, &format!("key:{}", action));
                     }
@@ -1232,19 +1288,20 @@ impl Calc {
                 let keys: [(&str,&str); 18] = [("sin","sin("),("cos","cos("),("tan","tan("),("sin⁻¹","asin("),("cos⁻¹","acos("),("tan⁻¹","atan("),("log","log("),("ln","ln("),("√","√"),("x²","x²"),("x^y","^"),("10^x","10^x"),("e^x","exp("),("1/x","1/x"),("x!","x!"),("π","π"),("e","e"),(if self.deg {"Deg"} else {"Rad"},"deg:toggle")];
                 for (i,(label,action)) in keys.iter().enumerate() {
                     let x = sx + (i % 3) as i32 * (g.sci_key_w + 6);
-                    let y = 48 + (i / 3) as i32 * 56;
+                    let y = SCI_TOP + (i / 3) as i32 * g.sci_pitch;
                     let full = if *action == "deg:toggle" { "deg:toggle".to_string() } else { format!("key:{}", action) };
                     let live = !self.convert_mode;
                     let st = self.tracker.state(&self.prev_hits, &full);
                     let mut bg = t.colors.c(&t.colors.border).with_alpha(if live { 0.55 } else { 0.2 });
                     if live && st.pressed { bg = tint(bg, t.colors.c(&t.colors.text), m.pressed_tint_alpha); }
                     else if live && st.hovered { bg = tint(bg, t.colors.c(&t.colors.text), m.hover_tint_alpha); }
-                    markhor_render::fill_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, 48.0, m.radius_xl, bg);
-                    if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, 48.0, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                    markhor_render::fill_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, bg);
+                    if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }
                     let fg = t.colors.c(&t.colors.text).with_alpha(if live { 1.0 } else { 0.35 });
-                    markhor_render::draw_text_box(&ctx, x as f64, (y + 12) as f64, g.sci_key_w as f64, &m.font_family, m.font_size + 1.0, markhor_render::Weight::Semibold, fg, label, true);
+                    let kf = key_font(m.font_size + 1.0, g.sci_key_h);
+                    markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (g.sci_key_h as f64 - kf * 1.35) / 2.0, g.sci_key_w as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
-                        self.hits.push(x, y, g.sci_key_w, 48, &full);
+                        self.hits.push(x, y, g.sci_key_w, g.sci_key_h, &full);
                     }
                 }
             }
@@ -1270,7 +1327,7 @@ impl Calc {
                     markhor_render::draw_text_box(&ctx, hx as f64, y as f64, (w - hx - 16) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), line, false);
                     self.hits.push_kind(hx, y, w - hx - 16, 24, &row_action, HitKind::Plain);
                     y += hist_pitch(&m);
-                    if y > h - 30 {
+                    if y > h - 72 {
                         break;
                     }
                 }
@@ -1447,7 +1504,13 @@ impl Calc {
 fn main() {
     let saved = markhor_core::read_toml_json(&state_path());
     let scientific = saved.get("scientific").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (200, 120, if scientific { 920 } else { 700 }, 560));
+    // Compact like macOS Calculator (was 700/920 wide
+    // with a fixed 320 px keypad — owner QEMU test).
+    // Widening past 640 (860 scientific) brings the
+    // history column in; the cap stops a drag turning it
+    // back into an empty slab, and the layout fills
+    // whatever a maximised window gives it.
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (240, 110, if scientific { 608 } else { 368 }, 512), markhor_appkit::WindowSize::capped(320, 420, 1152, 880));
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
@@ -1713,7 +1776,8 @@ mod tests {
 
     #[test]
     fn hist_scrollbar_geometry_and_drag_math() {
-        // Default 700x560 window: 18 visible rows, track
+        // 700x560 window (history shown): 18 whole rows
+        // above Clear History, track
         // x=686 y=48 h=428 (dense pitch 24, row 20), page = 18
         // rows. 50 entries (the history cap) -> max offset
         // 32, thumb 428*18/50 = 154 px.
@@ -1785,58 +1849,80 @@ mod tests {
     }
 
     #[test]
-    fn calc_geom_wide_exact_narrow_bounded() {
-        // v0.0.205: scientific pad third column was
-        // x=484..542 fixed, off-window at narrow 480.
+    fn calc_geom_fills_the_window_at_every_size() {
+        // 2026-12-19 (owner QEMU test): fixed 320 px pad in
+        // a 700/920 default left most of the window empty.
+        // Now the pads fill the width and the six rows fill
+        // the height; history joins only with real room.
         let m = markhor_theme::Metrics::default();
-        // Wide 920 scientific: old geometry exact.
-        let g = calc_geom(920, true, &m);
-        assert_eq!((g.pad_w, g.key_w, g.sx, g.sci_w, g.sci_key_w, g.hx),
-                   (320, 60, 356, 186, 58, 560));
-        assert_eq!(g.sx + g.sci_w, 542);
-        // Full-size threshold 558 exact, 557 bounded.
-        assert_eq!(calc_geom(558, true, &m), g);
-        let g557 = calc_geom(557, true, &m);
-        assert!(g557.sx + g557.sci_w <= 557 - 16);
-        assert!(g557.sx >= 16 + g557.pad_w);
-        // Narrow 480: pad 270 keys 50, scientific
-        // x=308 keys 48, third column 416..464 —
-        // every key visible, flush right margin.
-        let g = calc_geom(480, true, &m);
-        assert_eq!((g.pad_w, g.key_w, g.sx, g.sci_w, g.sci_key_w),
-                   (270, 50, 308, 156, 48));
-        assert_eq!(g.sx + 2 * (g.sci_key_w + 6), 416);
-        assert_eq!(g.sx + g.sci_w, 464);
-        assert!(g.sx >= 16 + g.pad_w + 20);
-        // Scientific off at 480: main pad exact.
-        let g = calc_geom(480, false, &m);
-        assert_eq!((g.pad_w, g.key_w, g.hx), (320, 60, 356));
-        // Sweep: no overlap, nothing past the right
-        // margin, keys keep a real hit width.
-        for w in 320..=920 {
-            let g = calc_geom(w, true, &m);
-            assert!(g.sx + g.sci_w <= w - 16, "sci past edge w={w}");
-            assert!(g.sx >= 16 + g.pad_w, "overlap w={w}");
-            assert!(g.key_w >= 20 && g.sci_key_w >= 20, "tiny keys w={w}");
-            assert_eq!(g.pad_w, 5 * g.key_w + 20);
-            assert_eq!(g.sci_w, 3 * g.sci_key_w + 12);
+        // Compact basic default 368x512: pad flush to both
+        // margins, no history column, keys 63x49.
+        let g = calc_geom(368, 512, false, &m);
+        assert_eq!((g.pad_w, g.key_w, g.key_h, g.hist_w, g.hx), (335, 63, 49, 0, 368));
+        assert!(16 + g.pad_w >= 368 - 20, "pad must reach the right margin");
+        assert_eq!(PAD_TOP + 5 * g.key_pitch + g.key_h, 469);
+        // Scientific default 608: both pads, still no
+        // history, scientific pad flush right.
+        let g = calc_geom(608, 512, true, &m);
+        assert_eq!((g.pad_w, g.key_w, g.sx, g.sci_w, g.sci_key_w, g.hist_w),
+                   (350, 66, 386, 204, 64, 0));
+        assert!(g.sx + g.sci_w >= 608 - 20 && g.sx + g.sci_w <= 608 - 16);
+        // Narrow 480 scientific (the v0.0.205 defect): every
+        // key still visible, third column inside.
+        let g = calc_geom(480, 512, true, &m);
+        assert_eq!((g.pad_w, g.key_w, g.sx, g.sci_w, g.sci_key_w), (270, 50, 306, 156, 48));
+        assert_eq!(g.sx + g.sci_w, 462);
+        // Wide basic: history column bounded at 200..300,
+        // pad takes the rest instead of sitting at 320.
+        let g = calc_geom(700, 560, false, &m);
+        assert_eq!((g.pad_w, g.hist_w, g.hx), (450, 200, 484));
+        // Maximised 1280x760: no vast empty space in either
+        // mode — content reaches both margins and the
+        // status band.
+        for sci in [false, true] {
+            let g = calc_geom(1280, 760, sci, &m);
+            assert_eq!(g.hist_w, 300);
+            assert_eq!(g.hx + g.hist_w, 1280 - 16);
+            let pads_end = if sci { g.sx + g.sci_w } else { 16 + g.pad_w };
+            assert!(g.hx - pads_end <= 24, "empty band sci={sci}: {}..{}", pads_end, g.hx);
+            assert!(760 - (PAD_TOP + 5 * g.key_pitch + g.key_h) <= 48);
+            assert!(g.key_h >= 80, "keys grow with the window");
         }
-        // Tokens drive it: wider pads at wide,
-        // still bounded at narrow.
+        // Sweep: no overlap, nothing past the right margin,
+        // keys keep a real hit size, history never overlaps.
+        for w in 320..=1280 {
+            for sci in [false, true] {
+                let g = calc_geom(w, 512, sci, &m);
+                assert_eq!(g.pad_w, 5 * g.key_w + 20);
+                assert_eq!(g.sci_w, 3 * g.sci_key_w + 12);
+                assert!(g.key_w >= 20 && g.sci_key_w >= 20, "tiny keys w={w}");
+                let pads_end = if sci { g.sx + g.sci_w } else { 16 + g.pad_w };
+                assert!(pads_end <= w - 16 + 4, "past edge w={w} sci={sci}");
+                if g.hist_w > 0 {
+                    assert!(pads_end <= g.hx, "history overlap w={w} sci={sci}");
+                    assert!((200..=300).contains(&g.hist_w));
+                } else {
+                    assert_eq!(g.hx, w);
+                    assert!(w - 16 - pads_end <= 8, "empty right band w={w} sci={sci}");
+                }
+                if sci {
+                    assert!(g.sx >= 16 + g.pad_w, "pad overlap w={w}");
+                }
+            }
+        }
+        // Token widths are proportions: a wider scientific
+        // token claims more of the same window.
         let mut m2 = markhor_theme::Metrics::default();
-        m2.calculator_pad_width = 370;
-        m2.calculator_scientific_width = 216;
-        let g = calc_geom(920, true, &m2);
-        assert_eq!((g.pad_w, g.key_w, g.sx, g.sci_key_w), (370, 70, 406, 68));
-        let g = calc_geom(480, true, &m2);
-        assert!(g.sx + g.sci_w <= 464 && g.sx >= 16 + g.pad_w);
-        // pad_scale identity wide, bounded narrow.
-        let wide = calc_geom(920, true, &m);
-        assert_eq!(pad_scale(272, &wide), 272);
-        assert_eq!(pad_scale_w(124, &wide), 124);
-        let narrow = calc_geom(480, true, &m);
-        assert_eq!(pad_scale(272, &narrow), 232);
-        assert!(pad_scale(328, &narrow) <= 16 + narrow.pad_w);
+        m2.calculator_scientific_width = 300;
+        assert!(calc_geom(608, 512, true, &m2).sci_w
+                > calc_geom(608, 512, true, &m).sci_w);
+        // pad_scale stays inside the pad it scales into.
+        let g = calc_geom(368, 512, false, &m);
+        assert!(pad_scale(328, &g) <= 16 + g.pad_w + 8);
+        // Key labels grow with keys, bounded.
+        assert_eq!(key_font(15.0, 48), 15.0);
+        assert!(key_font(15.0, 96) > 20.0 && key_font(15.0, 400) <= 15.0 * 1.7);
+        assert!(key_font(15.0, 10) >= 15.0 * 0.8);
     }
 
     #[test]

@@ -22605,3 +22605,70 @@ installed anywhere — they ride the next release batch.
   as reported by the fix rounds; the four touched crates
   re-run at integration: render 35, settings 34, dock 9,
   launcher 4 — all green, `git diff --check` clean).
+
+## QEMU defect batch — unversioned dev, test build only (2026-12-19)
+
+Owner QEMU test defects, fixed in parallel rounds (Markpad, Dock,
+WM, apps) and integrated the same day. No version bump (still
+0.1.4), no release; test .deb labelled test20261219.
+
+- **Markpad clipped / not full screen:** its window was created
+  once at the connect-time screen size and never resized, while
+  draw() used the live size — any post-login resize (QEMU
+  auto-resize, RDP, xrandr) clipped it to the old rectangle with
+  panel/widgets showing in the strip. It now follows live
+  geometry (including resize while open); the fixed 128 px /
+  fixed-column grid became a pure, tested layout (token = max
+  columns, screen decides, pages only on overflow, keyboard
+  paging, blurred veil instead of opaque black, icon prewarm).
+  App scanner: OnlyShowIn/NotShowIn/Hidden/NoDisplay (incl.
+  `NoDisplay = true`), user-copy shadowing, and Terminal=true
+  entries with flags (xfce4-terminal `-x`, never `-e`; `htop`
+  alone happened to hide it).
+- **Dock:** menus opened at a fixed `click_y - 190`, floating a
+  62 px menu 93 px above the Dock and 98 px off-centre — now
+  measured and anchored directly above the icon, clamped on
+  screen. Scroll flicker: the WM republished _NET_CLIENT_LIST
+  same-value on every focus (wheel ticks included), X notified,
+  and the Dock rescanned .desktop files and repainted per tick
+  (60 draws / 40 ticks) — now rebuilds only on a real set
+  change, wheel/back/forward buttons no longer activate apps.
+  Left-click toggle (focused minimises, minimised restores,
+  other-Place goes there first); idle housekeeping relaxed on
+  low-spec guests.
+- **WM:** Alt/Super+Tab switcher simply did not exist — now real,
+  with Alt/Super/NumLock masks read from the server modifier map
+  (guests put them elsewhere), committing on modifier release
+  (16 -> 20 keybinds). Animations cleared the corner shape
+  (black square corners), repainted full-screen, re-named
+  pixmaps per paint and ran synchronous GetGeometry per step —
+  now shape follows every step, region paint, cached pictures,
+  batched geometry, client size held for the animation, measured
+  slowness degrades motion. Real ICCCM size hints, saved
+  size/position per app, input-only grips. Integration residual:
+  focus() re-raises _NET_WM_STATE_ABOVE overlays immediately
+  after the frame configure, so a raised frame never presents
+  over Markpad/Moonlight even briefly.
+- **Apps:** per-app window size contract + real WM_NORMAL_HINTS
+  (apps could be crushed to a sliver or run off a QEMU edge);
+  Calculator pads were fixed 320 px whatever the window;
+  scrollbar thumbs painted down lists that fit; Preview opened
+  empty from the grid; Store re-parsed ~97 MB apt dumpavail per
+  launch; Voice Memos ffmpeg probe, raw PipeWire/connector names
+  in menus (Virtual-1, jack metadata) replaced with human names;
+  low-spec launch syscall storms cached.
+- **Release gate:** docs/FULL-AUDIT-CHECKLIST.md (885 rows, 20
+  sections, derived from code) made mandatory in
+  docs/RELEASE-CHECKLIST.md — every app and feature one by one,
+  exact artifact, low-spec QEMU (2 vCPU / 4 GB), compositor-off
+  first, before any release is published.
+- **Tests: 623 passed / 0 failed** (`cargo test --workspace`,
+  integration run); PRIVACY_AUDIT_OK (demo Alex only),
+  AUDIT_HARDCODED_OK, `git diff --check` clean, release build +
+  .deb OK (28,351,644 bytes). Proof screenshots under
+  docs/screenshots/{dev-markpad,dev-apps,dock-qemu}-20261219 and
+  wm-qemu-2026-12-19; proof scripts markpad-proof.py,
+  dock-scroll-toggle-proof.py, wm-qemu-proof.sh.
+- Not installed on the test server: an owner Markhor session was
+  running there (disconnected RDP, apps open) and we never
+  install over a live session. His retest is the gate.

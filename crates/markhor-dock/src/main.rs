@@ -200,6 +200,67 @@ fn blend_over(fg: Rgba, bg: (f64, f64, f64), alpha: f64) -> Rgba {
     Rgba(fg.0 * a + bg.0 * (1.0 - a), fg.1 * a + bg.1 * (1.0 - a), fg.2 * a + bg.2 * (1.0 - a), 1.0)
 }
 
+/// Owner QEMU test 2026-12-19, icon click toggle (pure):
+/// what a LEFT click on a running app's icon does. Minimised
+/// restores, the focused app on this desktop minimises, and
+/// everything else (inactive, or active on another desktop)
+/// activates. The context menu's Open never toggles — the
+/// caller only consults this for a direct icon click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockClick {
+    Activate,
+    Minimise,
+    Restore,
+}
+fn dock_click_action(active: bool, minimised: bool, on_current_desktop: bool) -> DockClick {
+    if minimised {
+        DockClick::Restore
+    } else if active && on_current_desktop {
+        DockClick::Minimise
+    } else {
+        DockClick::Activate
+    }
+}
+
+/// Owner QEMU test 2026-12-19, floating Dock menu (pure):
+/// top-left for a menu card of `card_w`x`card_h` anchored
+/// directly above the clicked icon — centred on the icon,
+/// its bottom exactly `gap` px above `anchor_top` (the Dock
+/// card top, or the protruding magnified icon's top), and
+/// clamped inside the screen by `edge`. The old code opened
+/// at a fixed `click_y - 190` whatever the menu height was,
+/// so a 62 px menu floated 93 px above the Dock and 98 px
+/// off the icon's centre (measured, scripts/
+/// dock-scroll-toggle-proof.py baseline).
+fn dock_menu_origin(
+    icon_cx: i32,
+    anchor_top: i32,
+    card_w: i32,
+    card_h: i32,
+    gap: i32,
+    screen_w: i32,
+    screen_h: i32,
+    edge: i32,
+) -> (i32, i32) {
+    let x = (icon_cx - card_w / 2)
+        .clamp(edge, (screen_w - card_w - edge).max(edge));
+    let y = (anchor_top - gap.max(0) - card_h)
+        .clamp(edge, (screen_h - card_h - edge).max(edge));
+    (x, y)
+}
+
+/// Owner QEMU test 2026-12-19, Dock flicker while scrolling
+/// (pure): has the EWMH client list actually changed?
+/// markhor-wm's focus() rewrote _NET_CLIENT_LIST with the
+/// same value on every client press — wheel ticks included —
+/// and X fires PropertyNotify for a same-value rewrite, so
+/// the Dock rescanned every .desktop file and repainted per
+/// scroll tick (measured 60 draws for 40 ticks). Order does
+/// not matter to the Dock's items, so compare as sets.
+fn client_list_changed(old: &[u32], new: &[u32]) -> bool {
+    old.len() != new.len() || old.iter().any(|w| !new.contains(w))
+}
+
 fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
@@ -567,6 +628,11 @@ struct Dock {
     /// alpha whatever the compositor does later, so it must
     /// never get a shadow margin (opaque black slab).
     win_depth: u8,
+    /// 2026-12-19 scroll flicker: the client list the items
+    /// were last rebuilt from. A PropertyNotify whose list
+    /// is unchanged (the WM republishing on focus) owes no
+    /// rebuild and no frame.
+    last_client_list: Vec<Window>,
 }
 
 /// Rectangles approximating a rounded rect, for X Shape bounding
@@ -714,6 +780,7 @@ impl Dock {
         }
         // Running apps from the EWMH client list.
         let clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
+        self.last_client_list = clients.clone();
         let apps = markhor_core::apps::scan();
         let mut seen_classes: Vec<String> = Vec::new();
         for w in clients {
@@ -2151,12 +2218,52 @@ impl Dock {
         dock_x + total_w / 2
     }
 
+    /// 2026-12-19: open a Dock menu anchored directly above
+    /// `icon` (None = the empty-bar menu, centred on the
+    /// click). The card is measured exactly (appkit
+    /// card_size), centred on the icon's live centre, and its
+    /// bottom sits spacing_sm above the Dock card — or above
+    /// the icon itself when magnification/bounce protrudes it
+    /// past the card top, so the menu never covers the icon
+    /// it belongs to and never floats. Clamped on screen for
+    /// the first/last icons.
+    fn open_menu_above(&mut self, icon: Option<usize>, click_x: i32, items: Vec<markhor_appkit::MenuItem>) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = self.theme.metrics.clone();
+        let (_, height, _) = self.layout();
+        let card_top = sh as i32 - height - m.dock_bottom_margin;
+        let mut anchor_top = card_top;
+        let icon_cx = match icon {
+            Some(idx) => {
+                let mg = self.margin();
+                let sz = self.display_size(idx);
+                let bounce = self.items.get(idx).map(|it| self.bounce_offset(it)).unwrap_or(0);
+                let icon_top = card_top
+                    + dock_icon_top(height, mg, self.base_icon(), sz, m.dock_dot_row_height)
+                    - bounce;
+                anchor_top = anchor_top.min(icon_top);
+                self.item_center_root(idx)
+            }
+            None => click_x,
+        };
+        let (card_w, card_h) = self.menu.card_size(&self.conn, &items);
+        let (x, y) = dock_menu_origin(
+            icon_cx, anchor_top, card_w, card_h, m.spacing_sm,
+            sw as i32, sh as i32, m.spacing_xs,
+        );
+        println!(
+            "DOCK_MENU_ANCHOR icon_cx={} card_top={} anchor_top={} menu={}x{}+{}+{} gap={}",
+            icon_cx, card_top, anchor_top, card_w, card_h, x, y, anchor_top - (y + card_h)
+        );
+        self.menu.open(&self.conn, x, y, items);
+    }
+
     /// Item I1: right-click menu for a Dock item. Every entry
     /// acts: Open launches/activates; Options ▸ Keep in Dock
     /// toggles the pin in dock.toml (persisted via save_cfg);
     /// Quit terminates the running app's process (its
     /// _NET_WM_PID), falling back to a WM close.
-    fn open_item_menu(&mut self, idx: usize, root_x: i32, root_y: i32) {
+    fn open_item_menu(&mut self, idx: usize, root_x: i32, _root_y: i32) {
         let Some(item) = self.items.get(idx).cloned() else { return };
         if item.separator {
             return;
@@ -2164,7 +2271,7 @@ impl Dock {
         if let Some(path) = &item.file {
             let _ = path;
             self.menu_item = Some(idx);
-            self.menu.open(&self.conn, root_x - 12, root_y - 120, vec![
+            self.open_menu_above(Some(idx), root_x, vec![
                 markhor_appkit::MenuItem::new("Open", "open"),
                 markhor_appkit::MenuItem::new("Remove from Dock", "remove-file"),
             ]);
@@ -2193,17 +2300,16 @@ impl Dock {
             items.push(markhor_appkit::MenuItem::new("Quit", "quit"));
         }
         self.menu_item = Some(idx);
-        // The menu opens ABOVE the Dock: anchor its bottom-left
-        // near the click by opening at (x, y - estimated height)
-        // — the menu clamps to the screen itself; a small offset
-        // keeps it off the bar.
-        self.menu.open(&self.conn, root_x - 12, root_y - 190, items);
+        // Anchored directly above the icon (2026-12-19: the
+        // fixed click_y-190 estimate floated short menus
+        // ~100 px above the Dock, owner screenshot).
+        self.open_menu_above(Some(idx), root_x, items);
         println!("DOCK_MENU_OPEN item={}", item.id);
     }
 
     /// Item P7: the Dock's own menu (right-click on empty Dock
     /// area): settings + the two toggles owners reach for.
-    fn open_dock_menu(&mut self, root_x: i32, root_y: i32) {
+    fn open_dock_menu(&mut self, root_x: i32, _root_y: i32) {
         self.menu_item = None;
         let items = vec![
             markhor_appkit::MenuItem::new("Dock Settings…", "dock-settings"),
@@ -2211,7 +2317,7 @@ impl Dock {
             markhor_appkit::MenuItem::checked("Magnification", "toggle-magnification", self.cfg.magnification),
             markhor_appkit::MenuItem::checked("Auto-hide", "toggle-autohide", self.cfg.autohide),
         ];
-        self.menu.open(&self.conn, root_x - 12, root_y - 150, items);
+        self.open_menu_above(None, root_x, items);
         println!("DOCK_MENU_OPEN dock");
     }
 
@@ -2259,7 +2365,7 @@ impl Dock {
         let Some(idx) = self.menu_item else { return };
         let Some(item) = self.items.get(idx).cloned() else { return };
         match action {
-            "open" => self.activate_or_launch(idx),
+            "open" => self.activate_or_launch(idx, false),
             "pin" => {
                 if !self.cfg.pinned.iter().any(|p| p == &item.id) {
                     self.cfg.pinned.push(item.id.clone());
@@ -2312,7 +2418,11 @@ impl Dock {
         }
     }
 
-    fn activate_or_launch(&mut self, idx: usize) {
+    /// `toggle` = a direct left click on the icon (2026-12-19:
+    /// focused app minimises, minimised restores, inactive
+    /// focuses). The context menu's Open passes false and
+    /// always activates.
+    fn activate_or_launch(&mut self, idx: usize, toggle: bool) {
         let Some(item) = self.items.get(idx).cloned() else { return };
         if let Some(path) = &item.file {
             // Item P5b: pinned files open with the system handler.
@@ -2332,7 +2442,52 @@ impl Dock {
             _ => {}
         }
         if let Some(w) = item.running_win {
-            let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "activate", "window": w}));
+            // Live EWMH state at click time, never a cached
+            // flag: focus/minimise also change from the
+            // titlebar, Mission Deck and the app itself.
+            let active = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_active_window)
+                .first().copied() == Some(w);
+            let minimised = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state)
+                .contains(&self.atoms.net_wm_state_hidden);
+            let current = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_current_desktop)
+                .first().copied();
+            let desktop = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_desktop)
+                .first().copied();
+            let on_current = match (current, desktop) {
+                (Some(c), Some(d)) => d == c || d == 0xFFFF_FFFF,
+                _ => true,
+            };
+            let action = if toggle {
+                dock_click_action(active, minimised, on_current)
+            } else if minimised {
+                DockClick::Restore
+            } else {
+                DockClick::Activate
+            };
+            println!(
+                "DOCK_TOGGLE item={} win={:#x} action={:?} active={} minimised={} on_current={}",
+                item.id, w, action, active, minimised, on_current
+            );
+            markhor_core::log("markhor-dock", &format!("DOCK_TOGGLE item={} action={:?}", item.id, action));
+            match action {
+                DockClick::Minimise => {
+                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "minimise", "window": w}));
+                }
+                DockClick::Activate | DockClick::Restore => {
+                    // An app on another Place: go to it first,
+                    // or focus() raises an unmapped frame and
+                    // the click looks dead.
+                    if !on_current {
+                        if let Some(d) = desktop {
+                            let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "space", "index": d}));
+                        }
+                    }
+                    // WM activate = focus(), which un-minimises
+                    // (with its restore animation), raises and
+                    // takes input focus.
+                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "activate", "window": w}));
+                }
+            }
         } else if let Some(entry) = &item.entry {
             self.start_bounce(&item.id);
             // Item N3: full entry launch (Terminal=, TryExec=,
@@ -2477,6 +2632,7 @@ fn main() {
         bar_bx: 0,
         last_configure: (i32::MIN, 0, 0, 0, false),
         win_depth,
+        last_client_list: Vec::new(),
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
@@ -2536,7 +2692,31 @@ fn main() {
     let mut last_icon_sig = (dock.theme.theme.icon_theme.clone(), dock.theme.theme.mode.clone(), dock.theme.metrics.mac_style_icons);
     let mut last_calendar_date = markhor_render::calendar_icon_date();
     'main: loop {
-        if last_housekeeping.elapsed() >= std::time::Duration::from_millis(40) {
+        // 2026-12-19 low-spec idle: housekeeping is several X
+        // round-trips + config stats (launchpad, theme/cfg
+        // mtimes, query_pointer, fullscreen/band/lock/restack
+        // scans on their own cadences). At 40 ms forever that
+        // measured 1.4% of a core doing nothing (debug, 2-CPU
+        // proof) on the owner's 2-core QEMU. 40 ms only while
+        // something can be waiting on it — pointer on the
+        // Dock, a label/menu/animation/drag live, a hide flip
+        // pending, or hidden (the bottom-edge reveal must
+        // answer fast); settled and shown, 120 ms still lands
+        // theme/config/fullscreen changes imperceptibly.
+        let housekeeping_ms = if dock.pointer_x >= 0
+            || dock.label_pending.is_some()
+            || dock.menu.is_open()
+            || dock.drag_resize.is_some()
+            || dock.hidden
+            || dock.dirty
+            || animating
+            || hide_pending.is_some()
+        {
+            40
+        } else {
+            120
+        };
+        if last_housekeeping.elapsed() >= std::time::Duration::from_millis(housekeeping_ms) {
         last_housekeeping = std::time::Instant::now();
         // Live Calendar icon at midnight: calendar_icon_date
         // is cached in markhor-render (re-read at most once a
@@ -2883,13 +3063,31 @@ fn main() {
                 }
             }
             Event::PropertyNotify(e) => {
-                dock.sync_launchpad();
-        dock.sync_lock();
+                // 2026-12-19 scroll flicker: root properties
+                // change constantly (active window, stacking,
+                // our own icon centres) and every one used to
+                // cost a launchpad round-trip; worse, the WM
+                // republishes _NET_CLIENT_LIST on every focus
+                // — wheel ticks included — and a same-value
+                // rewrite still notifies, so scrolling an app
+                // rescanned every .desktop and repainted the
+                // Dock per tick (60 draws / 40 ticks measured).
+                // Sync only what the atom names, and rebuild
+                // only when the list really changed. The 40/
+                // 160 ms housekeeping poll still covers a
+                // missed launchpad/lock transition.
+                if e.atom == dock.launchpad_atom {
+                    dock.sync_launchpad();
+                }
                 if e.atom == dock.atoms.net_client_list {
-                    band_cache = None;
-                    fs_cache = None;
-                    dock.rebuild_items();
-                    dock.draw();
+                    let clients = markhor_x11::get_cardinals(
+                        &dock.conn, dock.root, dock.atoms.net_client_list);
+                    if client_list_changed(&dock.last_client_list, &clients) {
+                        band_cache = None;
+                        fs_cache = None;
+                        dock.rebuild_items();
+                        dock.draw();
+                    }
                 }
             }
             Event::EnterNotify(_) => {
@@ -2990,12 +3188,19 @@ fn main() {
                     } else {
                         dock.open_dock_menu(e.root_x as i32, e.root_y as i32);
                     }
+                } else if e.detail != 1 {
+                    // 2026-12-19: wheel (4-7) and back/forward
+                    // (8/9) are ButtonPress too — every one of
+                    // them used to fall through to activate, so
+                    // scrolling over the Dock launched/raised
+                    // the app under the pointer per tick (and
+                    // would now toggle it). Only left acts.
                 } else if (0..=4).contains(&y) {
                     // y < 0 is a protruding magnified icon:
                     // activate it, never start a resize.
                     dock.drag_resize = Some((e.root_y as i32, dock.base_icon()));
                 } else if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
-                    dock.activate_or_launch(idx);
+                    dock.activate_or_launch(idx, true);
                 }
             }
             Event::ButtonRelease(_) => {
@@ -3290,5 +3495,42 @@ mod tests {
         let files = pin_spec("files").unwrap();
         assert!(!item_matches(&files, "markhor-music"));
         assert!(item_matches(&files, "Markhor-files")); // WM_CLASS form
+    }
+
+    #[test]
+    fn qemu_20261219_click_toggle_menu_anchor_client_list() {
+        // Toggle: focused here minimises, minimised restores
+        // (even if EWMH still calls it active), inactive and
+        // other-desktop clicks activate.
+        assert_eq!(dock_click_action(true, false, true), DockClick::Minimise);
+        assert_eq!(dock_click_action(true, true, true), DockClick::Restore);
+        assert_eq!(dock_click_action(false, true, false), DockClick::Restore);
+        assert_eq!(dock_click_action(false, false, true), DockClick::Activate);
+        assert_eq!(dock_click_action(true, false, false), DockClick::Activate);
+        // Menu anchor, the measured baseline geometry: 1280x720,
+        // Dock card top 640, 220x62 menu, gap 8, edge 4. The old
+        // fixed click_y-190 put the Calendar menu at (533,485) —
+        // 93 px above the Dock, centre 98 px off the icon.
+        let (x, y) = dock_menu_origin(545, 640, 220, 62, 8, 1280, 720, 4);
+        assert_eq!((x, y), (435, 570));
+        assert_eq!(640 - (y + 62), 8, "bottom exactly gap above the Dock");
+        assert_eq!(x + 110, 545, "centred on the icon");
+        // Short Trash menu (36 px) anchors just as tightly.
+        let (x, y) = dock_menu_origin(902, 640, 220, 36, 8, 1280, 720, 4);
+        assert_eq!(640 - (y + 36), 8);
+        assert_eq!(x + 110, 902);
+        // Icons at the screen edges clamp on screen, never off.
+        assert_eq!(dock_menu_origin(30, 640, 220, 62, 8, 1280, 720, 4).0, 4);
+        assert_eq!(dock_menu_origin(1250, 640, 220, 62, 8, 1280, 720, 4).0, 1280 - 220 - 4);
+        // A menu taller than the space above clamps to the top
+        // edge instead of going negative.
+        assert_eq!(dock_menu_origin(640, 640, 220, 700, 8, 1280, 720, 4).1, 4);
+        // Client list: same set in any order is not a change
+        // (the WM's focus republish), real arrivals are.
+        assert!(!client_list_changed(&[1, 2, 3], &[3, 1, 2]));
+        assert!(!client_list_changed(&[], &[]));
+        assert!(client_list_changed(&[1, 2], &[1, 2, 3]));
+        assert!(client_list_changed(&[1, 2], &[1, 3]));
+        assert!(client_list_changed(&[1, 2], &[1]));
     }
 }

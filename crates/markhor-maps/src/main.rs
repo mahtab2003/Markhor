@@ -1671,7 +1671,7 @@ fn main() {
         }
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-maps", "Maps", "MARKHOR_MAPS_GEOMETRY", (120, 80, 980, 640));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-maps", "Maps", "MARKHOR_MAPS_GEOMETRY", (120, 70, 940, 620), markhor_appkit::WindowSize::new(520, 380));
     let theme = LiveTheme::new();
     let state = markhor_appkit::load_json(&markhor_core::data_dir().join("maps.json"));
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);

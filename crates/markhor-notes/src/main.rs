@@ -4275,11 +4275,12 @@ fn main() {
         return;
     }
 
-    let (conn, win, w, h) = markhor_appkit::open_window(
+    let (conn, win, w, h) = markhor_appkit::open_window_sized(
         "markhor-notes",
         "Notes",
         "MARKHOR_NOTES_GEOMETRY",
-        (120, 70, 980, 600),
+        (120, 70, 900, 600),
+        markhor_appkit::WindowSize::new(480, 360),
     );
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);

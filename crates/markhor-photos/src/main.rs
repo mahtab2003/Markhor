@@ -4628,7 +4628,7 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-photos", "Photos", "MARKHOR_PHOTOS_GEOMETRY", (110, 70, 980, 620));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-photos", "Photos", "MARKHOR_PHOTOS_GEOMETRY", (110, 70, 940, 620), markhor_appkit::WindowSize::new(520, 380));
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let (albums, favourites) = load_store();

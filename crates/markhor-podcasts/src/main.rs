@@ -2709,7 +2709,7 @@ fn main() {
     // v0.0.164 first-paint clock: window open + first
     // draw must not wait on any feed fetch.
     let paint_t0 = std::time::Instant::now();
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-podcasts", "Podcasts", "MARKHOR_PODCASTS_GEOMETRY", (130, 85, 920, 600));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-podcasts", "Podcasts", "MARKHOR_PODCASTS_GEOMETRY", (130, 80, 880, 600), markhor_appkit::WindowSize::new(520, 380));
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel::<FetchMsg>();
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);

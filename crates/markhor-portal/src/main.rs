@@ -166,8 +166,8 @@ impl PasswordSheet {
 /// Run one sheet in its own window; returns the outcome
 /// string for SHEET_RESULT (None = cancelled).
 fn run_host(mut host: Host, title: &str) -> Option<String> {
-    let (conn, win, mut w, mut h) = markhor_appkit::open_window(
-        "markhor-portal", title, "MARKHOR_PORTAL_GEOMETRY", (240, 120, 900, 620));
+    let (conn, win, mut w, mut h) = markhor_appkit::open_window_sized(
+        "markhor-portal", title, "MARKHOR_PORTAL_GEOMETRY", (200, 90, 860, 600), markhor_appkit::WindowSize::new(560, 400));
     let mut theme = LiveTheme::new();
     let draw = |host: &mut Host, theme: &LiveTheme, w: i32, h: i32| {
         let mut surf = markhor_render::new_surface(w, h);

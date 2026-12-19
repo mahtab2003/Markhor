@@ -1732,6 +1732,7 @@ pub struct LiveTheme {
     pub generation: u64,
     theme_mtime: Option<std::time::SystemTime>,
     metrics_mtime: Option<std::time::SystemTime>,
+    last_poll: std::time::Instant,
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -1749,6 +1750,7 @@ impl LiveTheme {
             theme,
             metrics,
             generation: 0,
+            last_poll: std::time::Instant::now(),
         }
     }
 
@@ -1769,6 +1771,15 @@ impl LiveTheme {
     /// Returns true when the theme changed and the component should redraw
     /// (and re-apply geometry where the changed token affects it).
     pub fn poll(&mut self) -> bool {
+        // Every app/shell loop calls this per iteration
+        // (20-30 ms, faster while animating); two stat
+        // round-trips each time is pure idle cost on
+        // low-spec machines (2026-12-19 strace audit).
+        // 200 ms is far inside a human theme change.
+        if self.last_poll.elapsed() < std::time::Duration::from_millis(200) {
+            return false;
+        }
+        self.last_poll = std::time::Instant::now();
         let tm = mtime(&markhor_core::config_file("theme.toml"));
         let mm = mtime(&markhor_core::config_file("metrics.toml"));
         if tm != self.theme_mtime || mm != self.metrics_mtime {

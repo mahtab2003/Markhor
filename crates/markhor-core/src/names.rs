@@ -714,13 +714,32 @@ pub fn connector_friendly(output: &str) -> String {
     if o.starts_with("eDP") || o.starts_with("LVDS") || o.starts_with("DSI") {
         return "Built-in display".into();
     }
-    if o.starts_with("Virtual") {
-        return format!("Virtual display ({})", o);
+    // QEMU/virtio outputs are Virtual-1, Virtual-2…: the
+    // number only matters past the first, and the raw
+    // connector id is never the label (2026-12-19 raw-
+    // string sweep: "Virtual display (Virtual-1)").
+    if let Some(n) = o.strip_prefix("Virtual") {
+        let n = n.trim_start_matches('-');
+        return if n.is_empty() || n == "1" {
+            "Virtual display".into()
+        } else {
+            format!("Virtual display {n}")
+        };
     }
-    if o.starts_with("HDMI") || o.starts_with("DP") || o.starts_with("DVI")
-        || o.starts_with("VGA")
+    for (prefix, label) in
+        [("HDMI", "HDMI display"), ("DP", "DisplayPort display"),
+         ("DVI", "DVI display"), ("VGA", "VGA display")]
     {
-        return format!("External display ({})", o);
+        if let Some(rest) = o.strip_prefix(prefix) {
+            // "HDMI-A-1" / "DP-2": keep only a port number
+            // past the first so two externals stay distinct.
+            let n: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return if n.is_empty() || n == "1" {
+                label.into()
+            } else {
+                format!("{label} {n}")
+            };
+        }
     }
     o.to_string()
 }
@@ -918,6 +937,67 @@ pub fn sink_friendly_name(raw: &str) -> String {
     prettify_name(&r.replace('.', "-"))
 }
 
+/// A pactl Description without the profile jargon:
+/// "Built-in Audio Analog Stereo" -> "Built-in Audio"
+/// (the port — Speakers / Line Out / Headphones — is
+/// what tells outputs apart), "… Digital Stereo
+/// (IEC958)" -> "… Digital Output", HDMI kept because
+/// it is the connector a person looks for. Pure.
+pub fn audio_desc_friendly(desc: &str) -> String {
+    let d = desc.trim();
+    for (suffix, repl) in [
+        (" Digital Stereo (IEC958)", " Digital Output"),
+        (" Digital Surround 5.1 (IEC958/AC3)", " Digital Output"),
+        (" Analog Stereo", ""),
+        (" Analog Mono", ""),
+        (" Analog Surround 5.1", " Surround"),
+        (" Analog Surround 7.1", " Surround"),
+        (" HDMI Stereo", " HDMI"),
+        (" HDMI Surround 5.1", " HDMI"),
+        (" HDMI Surround 7.1", " HDMI"),
+    ] {
+        if let Some(base) = d.strip_suffix(suffix) {
+            return format!("{}{}", base.trim(), repl);
+        }
+    }
+    d.to_string()
+}
+
+/// One `pactl list` port value -> (human label,
+/// available). PulseAudio writes
+/// "Speakers (priority: 10000, latency offset: 0 usec,
+/// available)"; PipeWire writes "Line Out (type: Line,
+/// priority: 9000, availability group: Legacy 2,
+/// availability unknown)". The parsers only split on
+/// " (priority", so the PipeWire form reached the owner's
+/// volume menu verbatim (QEMU test, 2026-12-19):
+/// "Built-in Audio Analog Stereo · Line Out (type: Line,
+/// priority: 9000, availability group: Legacy 2,
+/// availability unknown)". Strip the trailing metadata
+/// parenthetical — identified by its keys, so a real
+/// parenthetical in the label ("Digital Output (S/PDIF)")
+/// survives. "availability unknown" is PipeWire for a
+/// jack it cannot sense (QEMU Line Out is the actual
+/// output), so only an explicit not-available disables.
+/// Pure.
+pub fn pactl_port_label(rest: &str) -> (String, bool) {
+    let rest = rest.trim();
+    let lower = rest.to_ascii_lowercase();
+    let available = !lower.contains("not available")
+        && !lower.contains("availability: no")
+        && !lower.contains("unavailable");
+    let mut label = rest;
+    if let Some(open) = rest.rfind(" (") {
+        let meta = &lower[open..];
+        if meta.contains("priority:") || meta.contains("availability")
+            || meta.contains("latency offset") || meta.starts_with(" (type:")
+        {
+            label = rest[..open].trim();
+        }
+    }
+    (label.to_string(), available)
+}
+
 /// Parse `pactl list sinks` (long form) into
 /// (name, description, active port description).
 /// Pure.
@@ -942,9 +1022,9 @@ pub fn parse_pactl_sinks(text: &str) -> Vec<(String, String, String)> {
             out.push((
                 name.to_string(),
                 if desc.is_empty() {
-                    sink_friendly_name(name)
+                    audio_desc_friendly(&sink_friendly_name(name))
                 } else {
-                    desc.to_string()
+                    audio_desc_friendly(desc)
                 },
                 port_desc,
             ));
@@ -972,13 +1052,9 @@ pub fn parse_pactl_sinks(text: &str) -> Vec<(String, String, String)> {
             in_ports = false;
         } else if in_ports {
             // "analog-output-speaker: Speakers (priority: …)"
+            // or PipeWire's "(type: Line, priority: …)".
             if let Some((port, rest)) = t.split_once(": ") {
-                let d = rest
-                    .split(" (priority")
-                    .next()
-                    .unwrap_or(rest)
-                    .trim()
-                    .to_string();
+                let (d, _) = pactl_port_label(rest);
                 ports.push((port.trim().to_string(), d));
             }
         }
@@ -1100,8 +1176,11 @@ mod tests {
         assert_eq!(wifi_security_friendly("WPA1 WPA2"), "WPA/WPA2");
         assert_eq!(wifi_security_friendly("WPA2"), "WPA2");
         assert_eq!(connector_friendly("eDP-1"), "Built-in display");
-        assert_eq!(connector_friendly("HDMI-1"), "External display (HDMI-1)");
-        assert_eq!(connector_friendly("Virtual-1"), "Virtual display (Virtual-1)");
+        assert_eq!(connector_friendly("HDMI-1"), "HDMI display");
+        assert_eq!(connector_friendly("HDMI-A-2"), "HDMI display 2");
+        assert_eq!(connector_friendly("DP-1"), "DisplayPort display");
+        assert_eq!(connector_friendly("Virtual-1"), "Virtual display");
+        assert_eq!(connector_friendly("Virtual-2"), "Virtual display 2");
         assert_eq!(resolution_friendly("1920x1080", Some(60.0)),
                    "1920 × 1080 (Full HD) — 60 Hz");
         assert_eq!(resolution_friendly("1280x720", None), "1280 × 720 (HD)");
@@ -1137,9 +1216,36 @@ mod tests {
             \tDescription: WH-1000XM4\n";
         let sinks = parse_pactl_sinks(text);
         assert_eq!(sinks.len(), 2);
-        assert_eq!(sinks[0].1, "Built-in Audio Analog Stereo");
+        assert_eq!(sinks[0].1, "Built-in Audio");
+        assert_eq!(audio_desc_friendly("Built-in Audio Digital Stereo (IEC958)"), "Built-in Audio Digital Output");
+        assert_eq!(audio_desc_friendly("HDA Intel PCH HDMI Stereo"), "HDA Intel PCH HDMI");
+        assert_eq!(audio_desc_friendly("Jabra Evolve2 65"), "Jabra Evolve2 65");
         assert_eq!(sinks[0].2, "Headphones");
         assert_eq!(sinks[1].1, "WH-1000XM4");
+        // PipeWire port metadata (owner QEMU screenshot,
+        // 2026-12-19) must never reach a menu.
+        assert_eq!(
+            pactl_port_label("Line Out (type: Line, priority: 9000, availability group: Legacy 2, availability unknown)"),
+            ("Line Out".to_string(), true));
+        assert_eq!(
+            pactl_port_label("Speakers (priority: 10000, latency offset: 0 usec, available)"),
+            ("Speakers".to_string(), true));
+        assert_eq!(
+            pactl_port_label("Headphones (type: Headphones, priority: 9900, availability group: Legacy 2, not available)"),
+            ("Headphones".to_string(), false));
+        // A real parenthetical is not metadata.
+        assert_eq!(pactl_port_label("Digital Output (S/PDIF)").0,
+                   "Digital Output (S/PDIF)");
+        assert_eq!(
+            pactl_port_label("Digital Output (S/PDIF) (type: SPDIF, priority: 500, availability unknown)").0,
+            "Digital Output (S/PDIF)");
+        let qemu = "Sink #55\n\tName: alsa_output.pci-0000_00_1f.3.analog-stereo\n\
+            \tDescription: Built-in Audio Analog Stereo\n\tPorts:\n\
+            \t\tanalog-output-lineout: Line Out (type: Line, priority: 9000, availability group: Legacy 2, availability unknown)\n\
+            \tActive Port: analog-output-lineout\n";
+        let sinks = parse_pactl_sinks(qemu);
+        assert_eq!(sinks[0].1, "Built-in Audio");
+        assert_eq!(sinks[0].2, "Line Out");
     }
 
     #[test]

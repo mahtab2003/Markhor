@@ -45,6 +45,104 @@ pub fn menu_and_clipboard(conn: &Conn) -> (ContextMenu, Clipboard) {
 
 // --- Windows ---------------------------------------------------------------
 
+/// Per-app window size contract (2026-12-19 owner QEMU
+/// test: Calculator opened huge with a tiny fixed keypad,
+/// and no first-party app declared any size at all).
+/// `min` is the smallest size the app's layout is
+/// engineered for; `max` is set only where the content
+/// genuinely stops growing (Calculator, Screenshot
+/// chooser) — list/canvas apps leave it None so maximise
+/// fills the work area. The WM owns saved-size restore;
+/// these hints are what it clamps restore/resize against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSize {
+    pub min: (i32, i32),
+    pub max: Option<(i32, i32)>,
+}
+
+impl WindowSize {
+    pub const fn new(min_w: i32, min_h: i32) -> WindowSize {
+        WindowSize { min: (min_w, min_h), max: None }
+    }
+    pub const fn capped(min_w: i32, min_h: i32, max_w: i32, max_h: i32) -> WindowSize {
+        WindowSize { min: (min_w, min_h), max: Some((max_w, max_h)) }
+    }
+    /// Fallback for callers that do not declare a size: a
+    /// bounded fraction of their own default.
+    fn from_default(default: (i32, i32, i32, i32)) -> WindowSize {
+        WindowSize {
+            min: (
+                ((default.2 as f64 * 0.55) as i32).clamp(360, 560).min(default.2),
+                ((default.3 as f64 * 0.55) as i32).clamp(280, 420).min(default.3),
+            ),
+            max: None,
+        }
+    }
+}
+
+/// Publish ICCCM WM_NORMAL_HINTS (PMinSize, plus PMaxSize
+/// when capped) for a window created outside
+/// [`open_window_sized`] (Files, Settings, Screenshot,
+/// Stickies) or when an app's contract changes at
+/// runtime. Must run before mapping for the WM's first
+/// framing read; a later call still updates other WMs.
+pub fn set_size_hints(conn: &Conn, win: Window, size: WindowSize) {
+    use x11rb::wrapper::ConnectionExt as _;
+    let mut hints = [0u32; 18];
+    hints[0] = 16; // PMinSize
+    hints[5] = size.min.0.max(1) as u32;
+    hints[6] = size.min.1.max(1) as u32;
+    if let Some((max_w, max_h)) = size.max {
+        hints[0] |= 32; // PMaxSize
+        hints[7] = max_w.max(size.min.0).max(1) as u32;
+        hints[8] = max_h.max(size.min.1).max(1) as u32;
+    }
+    let _ = conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS, &hints);
+}
+
+/// Fit a preferred default geometry inside the usable
+/// screen: below the panel + titlebar, above the Dock
+/// band, inside side margins. Defaults were authored on
+/// 1280x800+ and several (Calendar 1120x660, every 980
+/// list app at y=60..90) ran under the Dock or off the
+/// edge on the owner's QEMU display, where the WM then
+/// clamped the frame but the app had already laid out
+/// for the larger size. Pure. A screen too small even
+/// for the margins degrades to the screen itself.
+pub fn fit_default_geometry(
+    screen: (i32, i32),
+    default: (i32, i32, i32, i32),
+    top: i32,
+    dock_reserve: i32,
+    margin: i32,
+) -> (i32, i32, i32, i32) {
+    let (sw, sh) = (screen.0.max(1), screen.1.max(1));
+    let margin = margin.max(0).min(sw / 4);
+    let top = top.max(0).min(sh / 2);
+    let dock = dock_reserve.max(0).min((sh - top) / 2);
+    let w = default.2.min(sw - 2 * margin).max(1);
+    let h = default.3.min(sh - top - dock).max(1);
+    let x = default.0.clamp(margin, (sw - margin - w).max(margin));
+    let y = default.1.clamp(top, (sh - dock - h).max(top));
+    (x, y, w, h)
+}
+
+/// Dock band a default window should clear, from the
+/// same tokens + dock.toml Reminders' v0.0.164 geometry
+/// used (now shared by every app). Autohide reserves
+/// nothing.
+fn dock_reserve(m: &Metrics) -> i32 {
+    let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+    if cfg.get("autohide").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return 0;
+    }
+    cfg.get("icon_size").and_then(|i| i.as_i64()).map(|i| i as i32)
+        .unwrap_or(m.dock_icon_size)
+        .clamp(m.dock_min_icon, m.dock_max_icon)
+        + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md
+}
+
 /// Open a normal app window (framed by markhor-wm): geometry from the
 /// `MARKHOR_<APP>_GEOMETRY` env var when set ("x,y,w,h", used by the
 /// proof scripts), else the given default. Returns
@@ -55,18 +153,44 @@ pub fn open_window(
     geo_env: &str,
     default: (i32, i32, i32, i32),
 ) -> (Conn, Window, i32, i32) {
+    open_window_sized(class, title, geo_env, default, WindowSize::from_default(default))
+}
+
+/// [`open_window`] with the app's declared [`WindowSize`].
+/// An explicit `MARKHOR_<APP>_GEOMETRY` is honoured
+/// exactly (proof scripts measure named sizes); the
+/// preferred default is fitted to the usable screen.
+pub fn open_window_sized(
+    class: &str,
+    title: &str,
+    geo_env: &str,
+    default: (i32, i32, i32, i32),
+    size: WindowSize,
+) -> (Conn, Window, i32, i32) {
     let (conn, screen) = markhor_x11::connect().expect("connect to X server");
     let root = markhor_x11::root(&conn, screen);
+    let theme = Theme::load();
+    let fitted = {
+        let m = theme.metrics();
+        let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+        fit_default_geometry(
+            (sw as i32, sh as i32),
+            default,
+            m.panel_height + m.titlebar_height,
+            dock_reserve(&m),
+            m.spacing_md,
+        )
+    };
     let (gx, gy, gw, gh) = match std::env::var(geo_env) {
         Ok(g) => {
             let parts: Vec<i32> = g.split(',').filter_map(|s| s.parse().ok()).collect();
             if parts.len() == 4 {
                 (parts[0], parts[1], parts[2], parts[3])
             } else {
-                default
+                fitted
             }
         }
-        Err(_) => default,
+        Err(_) => fitted,
     };
     // v0.0.151: theme-surface background pixel — the window
     // maps before the app's first present, and resize growth
@@ -74,7 +198,7 @@ pub fn open_window(
     // fills both with the surface colour instead of undefined
     // white/black (the comp-off/RDP expose flash). The WM
     // re-applies it on theme change for framed clients.
-    let surface_px = Theme::load().colors.surface_pixel();
+    let surface_px = theme.colors.surface_pixel();
     let win = markhor_x11::create_window_bg(
         &conn,
         root,
@@ -96,6 +220,21 @@ pub fn open_window(
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), title);
     let class_inst = format!("{}\0{}\0", class, class);
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), &class_inst);
+    // 2026-12-19: real ICCCM hints. First-party apps set
+    // NONE, so the WM's only floor was 40 px and every app
+    // could be crushed into a broken sliver (owner QEMU
+    // test). The declared WindowSize (or the bounded
+    // fallback) is published before mapping.
+    set_size_hints(&conn, win, size);
+    if std::env::var(geo_env).is_ok() {
+        // Explicit geometry (proofs): the WM must not replace
+        // it with the saved per-app size.
+        if let Ok(c) = conn.intern_atom(false, b"_MARKHOR_EXPLICIT_GEOMETRY") {
+            if let Ok(r) = c.reply() {
+                markhor_x11::set_cardinal(&conn, win, r.atom, &[1]);
+            }
+        }
+    }
     let _ = conn.map_window(win);
     let _ = conn.flush();
     (conn, win, gw, gh)
@@ -1086,12 +1225,18 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
 /// `max_scroll` of hidden content at offset `scroll`. The
 /// thumb is the visible fraction of the track (28 px floor,
 /// the long-standing Files/Photos value), positioned
-/// proportionally; no overflow means a full-track thumb.
+/// proportionally; NO overflow means NO thumb (height
+/// 0) — it used to return a full-track thumb, so any
+/// caller that painted without its own overflow guard
+/// (Files "always" visibility, owner QEMU test:
+/// scrollbars where nothing scrolls) showed a solid bar
+/// down an empty list. Height 0 paints and hits nothing,
+/// which makes the shared helper safe by construction.
 /// Pure; shared by Files (icon + list) and Photos so the
 /// painted thumb and the drag hit-test can never disagree.
 pub fn scrollbar_thumb(track_y: i32, track_h: i32, view_h: i32, max_scroll: i32, scroll: i32) -> (i32, i32) {
     if max_scroll <= 0 || track_h <= 0 {
-        return (track_y, track_h.max(0));
+        return (track_y, 0);
     }
     let content_h = (view_h.max(0) + max_scroll) as f64;
     let thumb_h = ((track_h as f64 * view_h.max(0) as f64 / content_h) as i32).clamp(28.min(track_h), track_h);
@@ -1492,12 +1637,46 @@ mod tests {
     }
 
     #[test]
+    fn default_geometry_fits_the_usable_screen() {
+        // Panel 28 + titlebar 28, Dock reserve 92, margin 12
+        // (the default tokens). Roomy screen: the preferred
+        // default is untouched.
+        assert_eq!(fit_default_geometry((1920, 1080), (110, 70, 940, 620), 56, 92, 12),
+                   (110, 70, 940, 620));
+        // Owner-class QEMU 1024x768: Calendar's old
+        // 1120x660 at (90,60) is capped inside the margins,
+        // below the panel and above the Dock band.
+        let (x, y, w, h) = fit_default_geometry((1024, 768), (90, 60, 1120, 660), 56, 92, 12);
+        assert_eq!((w, h), (1000, 620));
+        assert!(x >= 12 && x + w <= 1024 - 12, "{x}+{w}");
+        assert!(y >= 56 && y + h <= 768 - 92, "{y}+{h}");
+        // 1280x720: a 620-tall list app at y=90 shrinks to
+        // clear the Dock instead of sliding under it.
+        let (_, y, _, h) = fit_default_geometry((1280, 720), (110, 90, 940, 620), 56, 92, 12);
+        assert_eq!(h, 572);
+        assert!(y + h <= 720 - 92);
+        // Autohide Dock (reserve 0) keeps the height.
+        assert_eq!(fit_default_geometry((1280, 720), (110, 60, 940, 620), 56, 0, 12).3, 620);
+        // A window authored partly off-screen is pulled in,
+        // size preserved when it fits.
+        assert_eq!(fit_default_geometry((1280, 800), (1100, 700, 360, 300), 56, 92, 12),
+                   (908, 408, 360, 300));
+        // Degenerate screens never produce a 0/negative size.
+        let (_, _, w, h) = fit_default_geometry((200, 150), (90, 60, 940, 620), 56, 92, 12);
+        assert!(w >= 1 && h >= 1 && w <= 200 && h <= 150);
+    }
+
+    #[test]
     fn scrollbar_thumb_drag_and_click_math() {
         // Thumb: visible fraction of the track, proportional
         // position, 28 px floor, full track when no overflow.
         assert_eq!(scrollbar_thumb(112, 440, 440, 1096, 0), (112, 126));
         assert_eq!(scrollbar_thumb(112, 440, 440, 1096, 1096), (426, 126));
-        assert_eq!(scrollbar_thumb(112, 440, 440, 0, 0), (112, 440));
+        // No overflow, no thumb (2026-12-19): a full-track
+        // thumb here painted a scrollbar down empty lists.
+        assert_eq!(scrollbar_thumb(112, 440, 440, 0, 0), (112, 0));
+        assert_eq!(scrollbar_thumb(112, 440, 440, -30, 0), (112, 0));
+        assert_eq!(scrollbar_thumb(112, 0, 440, 100, 0), (112, 0));
         assert_eq!(scrollbar_thumb(0, 400, 100, 100_000, 0).1, 28);
         // Drag: grab offset preserved (no jump on grab or on
         // a plain click), 1:1 along the travel, clamped.

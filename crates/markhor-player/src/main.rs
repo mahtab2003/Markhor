@@ -1795,7 +1795,7 @@ fn main() {
     let src_arg = args.get(1).cloned().filter(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.starts_with("file://") || std::path::Path::new(a).is_file()
     });
-    let (conn, win, w, h) = markhor_appkit::open_window("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (140, 80, 860, 560));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (140, 80, 820, 540), markhor_appkit::WindowSize::new(480, 360));
     let theme = LiveTheme::new();
     let backend = backend_name();
     let store = load_store();
