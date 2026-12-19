@@ -22710,3 +22710,58 @@ rebuilt test .deb (Xvfb session, compositor off):
 - **626 tests passed / 0 failed.** Test .deb rebuilt, same
   test20261219 name, new checksum. Not a release; the QEMU
   full-audit gate and the owner's retest still stand.
+
+## Dev, unversioned — toolkit blockers (2026-12-19, no bump, no release)
+
+Real Mousepad, gedit, GNOME Text Editor, FeatherPad, qBittorrent,
+KCalc and Firefox 162 in a compositor-off Xvfb session
+(`scripts/toolkit-proof.py`, 39 checks ALL_OK, 22 demo shots;
+Ubuntu host, so KF5 not Debian 13's KF6):
+
+- **_NET_WM_STATE actions were wrong** (0 REMOVE toggled, 2 TOGGLE
+  cleared): GTK4 removing fullscreen at map put GNOME Text Editor
+  fullscreen every launch. Now 0/1/2 exact, maximised HORZ+VERT
+  handled once (toggle no longer flips twice), HIDDEN remove
+  restores. Proven: Text Editor opens 700x520 normal; wmctrl
+  remove stays normal, add fullscreen, toggle off.
+- **WM_CHANGE_STATE**: app-requested minimise/restore (CSD yellow,
+  Qt showMinimized, xdotool) works, with the genie.
+- **Portal globs**: `[hH][tT][mM][lL]`, braces and plain globs parse;
+  ranges/`*.*` yield nothing, never garbage. Proven end to end:
+  Firefox Ctrl+O -> Markhor chooser -> page.html Choose -> page
+  loaded.
+- **CSD single titlebar**: _MOTIF_WM_HINTS decorations=none gets no
+  WM strip (per-client titlebar height through layout, animations,
+  maximise/fullscreen, tiling, grips, shapes; transparent frame so
+  GTK shadow alpha survives compositor-on; app silhouette never
+  re-shaped). _NET_WM_MOVERESIZE implemented and advertised, so the
+  gedit headerbar drag is a real WM drag (+100/+50 measured);
+  north-edge resize inside CSD clients. Own apps unchanged (SSD,
+  extents 28). _NET_CLOSE_WINDOW and _NET_REQUEST_FRAME_EXTENTS
+  handled and advertised too.
+- **Dark foreign apps**: standard Adwaita named colours
+  (theme_bg_color & friends — Firefox's black hamburger menu is
+  readable again, and Qt's gtk3 platform theme builds its palette
+  from them), textview/view backgrounds at USER priority so
+  GtkSourceView's light scheme no longer leaves white-on-white
+  (Mousepad, gedit, GNOME Text Editor editors measured dark
+  44,44,46 with light text), libadwaita traffic lights, popover
+  shadow margin removed, placessidebar padding. Session sets
+  QT_QPA_PLATFORMTHEME=gtk3 (qt5/qt6-gtk-platformtheme in
+  Recommends); qBittorrent (Qt6) is fully dark with Inter.
+  **Honest limits**: FeatherPad forces its own style/scheme and
+  KF5 KCalc applies KColorScheme over the platform theme, so both
+  stay light in dark mode (measured, shots kept); a generated
+  kdeglobals was tried and rejected — white text on light Fusion
+  buttons. Debian 13 KDE is KF6 and is untested here. Syntax
+  colours remain the app scheme's. GTK2/Electron/tray/clipboard
+  manager unchanged from the audit.
+- **The "28 px creep" was the measurement, not the WM**: wmctrl -lG
+  adds _NET_FRAME_EXTENTS to the client position (client 148
+  reported 176). A GTK probe proves ICCCM NW gravity: move(80,120)
+  sends y=120 and get_position() must read 120, i.e. frame top.
+  Removing the titlebar put restoring apps 28 px too high, so the
+  gravity rule stands, now per-client (CSD exact, SSD frame-exact).
+- **630 tests passed / 0 failed.** Test .deb rebuilt, same
+  test20261219 name, new checksum. Not a release; the owner's
+  retest is the gate.

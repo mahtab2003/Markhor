@@ -58,6 +58,37 @@ struct Client {
     grips: [Window; 4],
     /// WM_CLASS (class, else instance): saved-geometry key.
     class: String,
+    /// 2026-12-19 toolkit round: client-side decorations.
+    /// _MOTIF_WM_HINTS decorations=none (gedit, GNOME Text
+    /// Editor, Firefox, Qt frameless) means the app draws
+    /// its own titlebar; the WM frame is then exactly the
+    /// client (no titlebar strip, no traffic lights, no
+    /// WM corner shape — the app owns its silhouette).
+    /// Before this every CSD app showed TWO titlebars.
+    csd: bool,
+}
+
+/// EWMH _NET_WM_STATE action: 0=REMOVE, 1=ADD, 2=TOGGLE.
+/// The handler used to read 2 as "off" and everything else
+/// as toggle, so GTK4 politely REMOVING fullscreen while
+/// mapping put GNOME Text Editor INTO fullscreen, every
+/// launch (toolkit audit 2026-12-19, blocker 1).
+fn ewmh_state_on(action: u32, cur: bool) -> bool {
+    match action {
+        0 => false,
+        1 => true,
+        2 => !cur,
+        _ => cur,
+    }
+}
+
+/// _MOTIF_WM_HINTS decorations=none? Fields: flags,
+/// functions, decorations, input_mode, status; flags bit
+/// 1 (2) says decorations is meaningful. decorations 0 =
+/// none; 1 = all (with the other bits naming exceptions,
+/// which we deliberately do not half-honour).
+fn motif_no_decorations(vals: &[u32]) -> bool {
+    vals.len() >= 3 && vals[0] & 2 != 0 && vals[2] == 0
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -664,6 +695,23 @@ impl Wm {
         self.theme.metrics.titlebar_height
     }
 
+    /// Titlebar strip for ONE client: 0 for CSD windows
+    /// (the app's own headerbar is the only titlebar).
+    fn tb_for(&self, c: &Client) -> i32 {
+        if c.csd { 0 } else { self.titlebar() }
+    }
+
+    /// _MOTIF_WM_HINTS decorations=none on a (possibly
+    /// unmapped) window.
+    fn window_csd(&self, win: Window) -> bool {
+        self.conn.get_property(false, win, self.atoms.motif_wm_hints,
+                self.atoms.motif_wm_hints, 0, 5).ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
+            .map(|v| motif_no_decorations(&v))
+            .unwrap_or(false)
+    }
+
     /// Effective frame interval: theme token, slowed to what
     /// this machine can actually paint (wmcore::Governor).
     fn frame_interval(&self) -> u64 {
@@ -674,7 +722,7 @@ impl Wm {
     fn clamp_for(&self, c: &Client, w: i64, h: i64) -> (u32, u32) {
         let (_, _, waw, wah) = self.workarea();
         wmcore::clamp_size(w, h, c.min_w, c.min_h, c.max_w, c.max_h, waw,
-            wah.saturating_sub(self.titlebar().max(0) as u32).max(1))
+            wah.saturating_sub(self.tb_for(c).max(0) as u32).max(1))
     }
 
     /// Maximised client rect: the work area, never beyond it,
@@ -683,7 +731,7 @@ impl Wm {
     /// being stretched past the size it can draw).
     fn maximised_rect(&self, c: &Client) -> (i32, i32, u32, u32) {
         let (x, y, w, h) = self.workarea();
-        let tb = self.titlebar();
+        let tb = self.tb_for(c);
         let (cw, ch) = self.clamp_for(c, w as i64, h.saturating_sub(tb.max(0) as u32) as i64);
         (x + (w as i32 - cw as i32) / 2, y + tb, cw, ch)
     }
@@ -1650,13 +1698,12 @@ impl Wm {
     fn enforce_maximised_fullscreen(&mut self, relayout_log: bool) -> usize {
         let (x, y, w, h) = self.workarea();
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let tb = self.titlebar();
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         let mut repaired = 0;
         for win in wins {
             let target = match self.clients.get(&win) {
-                Some(cl) if cl.fullscreen => Some((
-                    0, tb, sw.max(1) as u32, (sh as i32 - tb).max(1) as u32, true)),
+                Some(cl) if cl.fullscreen => { let tb = self.tb_for(cl); Some((
+                    0, tb, sw.max(1) as u32, (sh as i32 - tb).max(1) as u32, true)) }
                 Some(cl) if cl.maximised => { let r = self.maximised_rect(cl); Some((r.0, r.1, r.2, r.3, false)) }
                 _ => None,
             };
@@ -1763,7 +1810,14 @@ impl Wm {
         if dbg {
             markhor_core::log("markhor-wm", &format!("FRAME_OK win={:#x} geo={}x{}+{}+{}", win, geo.width, geo.height, geo.x, geo.y));
         }
-        let tb = self.titlebar();
+        // CSD? Read _MOTIF_WM_HINTS before any geometry:
+        // decorations=none -> no WM titlebar at all.
+        let csd = self.window_csd(win);
+        if csd {
+            println!("WM_CSD win={:#x} motif-decorations-none (app titlebar only)", win);
+            markhor_core::log("markhor-wm", &format!("WM_CSD win={:#x}", win));
+        }
+        let tb = if csd { 0 } else { self.titlebar() };
         let (mut x, mut y, mut w, mut h) = (
             geo.x as i32,
             geo.y as i32,
@@ -1860,7 +1914,11 @@ impl Wm {
                 | EventMask::ENTER_WINDOW
                 | EventMask::LEAVE_WINDOW,
             false,
-            0xff00_0000 | self.theme.theme.colors.surface_pixel(),
+            // CSD: transparent — GTK's own shadow/rounded
+            // corners are alpha in the client, and an opaque
+            // frame behind them would be a surface-coloured
+            // rectangle (compositor on).
+            if csd { 0 } else { 0xff00_0000 | self.theme.theme.colors.surface_pixel() },
         ) {
             Ok(f) => f,
             Err(_) => return,
@@ -2016,6 +2074,7 @@ impl Wm {
             max_h,
             grips,
             class,
+            csd,
         };
         self.set_wm_state(&client);
         self.frame_of.insert(frame, win);
@@ -2053,7 +2112,7 @@ impl Wm {
             let m = &self.theme.metrics;
             let d = (m.window_open_scale_delta * m.effective_intensity()).clamp(0.0, 0.2);
             if d > 0.001 {
-                let tb2 = self.titlebar();
+                let tb2 = self.tb_for(&client);
                 let (fw, fh) = (client.w as f64, (client.h + tb2 as u32) as f64);
                 let (sw2, sh2) = ((fw * (1.0 - d)).max(1.0), (fh * (1.0 - d)).max(1.0));
                 let rise = (m.popover_entrance_offset as f64 * m.effective_intensity()).round() as i32;
@@ -2233,6 +2292,7 @@ impl Wm {
     fn draw_frame_inner(&mut self, win: Window, force_present: bool) {
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let Some(c) = self.clients.get(&win).cloned() else { return };
+        if c.csd { return; } // app draws its own titlebar
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let gen = self.theme.generation;
@@ -2496,7 +2556,7 @@ impl Wm {
 
     fn layout(&mut self, win: Window) {
         if let Some(c) = self.clients.get(&win).cloned() {
-            let tb = self.titlebar();
+            let tb = self.tb_for(&c);
             let _ = self.conn.configure_window(
                 c.frame,
                 &ConfigureWindowAux::new()
@@ -2538,7 +2598,7 @@ impl Wm {
     /// shapes/grips are refreshed once on release (full layout).
     fn layout_drag(&self, win: Window) {
         if let Some(c) = self.clients.get(&win).cloned() {
-            let tb = self.titlebar();
+            let tb = self.tb_for(&c);
             let _ = self.conn.configure_window(
                 c.frame,
                 &ConfigureWindowAux::new()
@@ -2555,7 +2615,7 @@ impl Wm {
             // It used to keep the pre-drag size, so shrinking
             // exposed square black corners and growing was
             // clipped to the old silhouette until release.
-            if !c.maximised && !c.fullscreen {
+            if !c.maximised && !c.fullscreen && !c.csd {
                 self.shape_frame_rect(c.frame, c.w, c.h + tb as u32);
             }
             let _ = self.conn.flush();
@@ -2603,12 +2663,13 @@ impl Wm {
             && !animating
             && r >= 2
             && c.w as i32 > 2 * r
-            && c.h as i32 + self.titlebar() > 2 * r;
+            && !c.csd
+            && c.h as i32 + self.tb_for(&c) > 2 * r;
         if !visible {
             let _ = self.conn.flush();
             return;
         }
-        let tb = self.titlebar();
+        let tb = self.tb_for(&c);
         let (fx, fy, fw, fh) = (c.x, c.y - tb, c.w as i32, c.h as i32 + tb);
         // Triangle rows: complement of rounded_rects' inset for
         // this corner, so grip + frame bounding tile the corner
@@ -2692,7 +2753,15 @@ impl Wm {
     /// Maximised/fullscreen windows are square: shapes reset.
     fn apply_corner_shapes(&self, c: &Client) {
         use x11rb::protocol::shape::{self, SK, SO};
-        let tb = self.titlebar();
+        let tb = self.tb_for(c);
+        if c.csd {
+            // The app owns its silhouette (GTK shape/alpha);
+            // never round it ourselves and never clear a
+            // shape the client set.
+            let _ = shape::mask(&self.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, 0u32);
+            let _ = shape::mask(&self.conn, SO::SET, SK::INPUT, c.frame, 0, 0, 0u32);
+            return;
+        }
         // Shapes exist ONLY for the bare-server path. With the
         // compositor running, it masks the corners itself, and a
         // bounding shape would do active harm: a point outside
@@ -2737,7 +2806,7 @@ impl Wm {
 
     fn set_maximised(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
-        let from = (c.x, c.y - self.titlebar(), c.w, c.h + self.titlebar() as u32);
+        let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.maximised {
             c.saved = Some((c.x, c.y, c.w, c.h));
             (c.x, c.y, c.w, c.h) = self.maximised_rect(&c);
@@ -2764,14 +2833,14 @@ impl Wm {
 
     fn set_fullscreen(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
-        let from = (c.x, c.y - self.titlebar(), c.w, c.h + self.titlebar() as u32);
+        let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.fullscreen {
             c.saved = Some((c.x, c.y, c.w, c.h));
             let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
             c.x = 0;
-            c.y = self.titlebar();
+            c.y = self.tb_for(&c);
             c.w = sw as u32;
-            c.h = (sh as i32 - self.titlebar()).max(1) as u32;
+            c.h = (sh as i32 - self.tb_for(&c)).max(1) as u32;
             c.fullscreen = true;
         } else if !on && c.fullscreen {
             if let Some((x, y, w, h)) = c.saved.take() {
@@ -2877,7 +2946,7 @@ impl Wm {
             return;
         }
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let tb = self.titlebar();
+        let tb = self.tb_for(&c);
         // Minimise effect (dock.toml, Settings → Desktop & Dock):
         // "scale" shrinks the frame toward a small rect at the Dock
         // (the default); "slide" keeps the window's x/width and
@@ -2971,7 +3040,7 @@ impl Wm {
     /// frame rect (animation steps; layout() remains the authority
     /// for the stored geometry).
     fn apply_frame_rect(&self, c: &Client, r: (i32, i32, u32, u32), client: (u32, u32)) {
-        let tb = self.titlebar();
+        let tb = self.tb_for(c);
         let _ = self.conn.configure_window(
             c.frame,
             &ConfigureWindowAux::new().x(r.0).y(r.1).width(r.2.max(1)).height(r.3.max(1)),
@@ -2985,7 +3054,8 @@ impl Wm {
         );
         // Corners stay rounded for every step, maximised
         // target included (layout() squares it on settle).
-        self.shape_frame_rect(c.frame, r.2, r.3);
+        // CSD keeps the app's own silhouette.
+        if !c.csd { self.shape_frame_rect(c.frame, r.2, r.3); }
     }
 
     /// Arm/extend the settle window for a window whose backing
@@ -3154,7 +3224,7 @@ impl Wm {
             return false;
         }
         let Some(c) = self.clients.get(&win).cloned() else { return false };
-        let tb = self.titlebar();
+        let tb = self.tb_for(&c);
         let to = (c.x, c.y - tb, c.w, c.h + tb as u32);
         if from == to { return false; }
         // Frozen client: the larger end, clipped by the frame.
@@ -3298,7 +3368,7 @@ impl Wm {
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
         if let Some(c) = self.clients.get(&win).cloned() {
             self.apply_frame_rect(&c, rect, client);
-            if rect.3 > self.titlebar() as u32 + 8 {
+            if rect.3 > self.tb_for(&c) as u32 + 8 {
                 self.frame_draw_size = Some((win, rect.2, rect.3));
                 self.draw_frame_forced(win);
                 self.frame_draw_size = None;
@@ -3389,7 +3459,7 @@ impl Wm {
     }
 
     fn zone_at(&self, c: &Client, fx: i32, fy: i32) -> Zone {
-        let tb = self.titlebar();
+        let tb = self.tb_for(c);
         let border = self.theme.metrics.resize_border.max(1);
         let corner = self.theme.metrics.resize_corner.max(1);
         let fw = c.w as i32;
@@ -3441,6 +3511,16 @@ impl Wm {
         let west = ex <= border;
         let east = ex >= c.w as i32 - border;
         let south = ey >= c.h as i32 - border;
+        // CSD has no WM titlebar strip to own the north
+        // edge, so the client's top border is it. Apps
+        // that ask via _NET_WM_MOVERESIZE get the same drag.
+        if c.csd && ey <= border {
+            return match (west, east) {
+                (true, _) => Zone::NW,
+                (_, true) => Zone::NE,
+                _ => Zone::N,
+            };
+        }
         match (west, east, south) {
             (true, _, true) => Zone::SW,
             (_, true, true) => Zone::SE,
@@ -3462,6 +3542,7 @@ impl Wm {
     }
 
     fn traffic_hit(&self, c: &Client, fx: i32, fy: i32) -> Option<usize> {
+        if c.csd { return None; }
         let m = &self.theme.metrics;
         if fy < 0 || fy >= m.titlebar_height {
             return None;
@@ -3557,9 +3638,12 @@ impl Wm {
                                 start_x: root_x,
                             };
                             c.x = root_x - new_dx;
-                            c.y = root_y - dy + self.titlebar();
-                            // dy was measured from client y; keep simple:
-                            c.y = root_y - (self.titlebar() / 2);
+                            // dy is pointer-minus-client-y, so
+                            // this keeps the pointer exactly
+                            // where it grabbed (WM titlebar:
+                            // dy negative; CSD headerbar: dy
+                            // inside the client).
+                            c.y = (root_y - dy).max(self.workarea().1 + self.tb_for(&c));
                             self.clients.insert(win, c);
                             self.layout(win);
                             return;
@@ -3573,7 +3657,7 @@ impl Wm {
                         // grabbable strip stays on every side.
                         let (wax, way, waw, wah) = self.workarea();
                         c.x = c.x.clamp(wax - c.w as i32 + 80, wax + waw as i32 - 80);
-                        c.y = c.y.clamp(way + self.titlebar(), way + wah as i32 - 12);
+                        c.y = c.y.clamp(way + self.tb_for(&c), way + wah as i32 - 12);
                         self.clients.insert(win, c);
                         self.layout_drag(win);
                     }
@@ -3902,7 +3986,7 @@ impl Wm {
                             // decorations + client): the window's own
                             // pixels, correct under overlap — a
                             // snapshot crop is not.
-                            let fh = c.h + self.titlebar() as u32;
+                            let fh = c.h + self.tb_for(c) as u32;
                             if let Some(t) = markhor_render::capture_window(&self.conn, c.frame, c.w, fh) {
                                 thumbs.insert(*w, t);
                             }
@@ -4749,9 +4833,9 @@ impl Wm {
                         }
                         let half = aw / 2;
                         c.x = if side == "left" { ax } else { ax + half as i32 };
-                        c.y = ay + self.titlebar();
+                        c.y = ay + self.tb_for(&c);
                         (c.w, c.h) = self.clamp_for(&c, half as i64,
-                            ah.saturating_sub(self.titlebar() as u32) as i64);
+                            ah.saturating_sub(self.tb_for(&c) as u32) as i64);
                         if side != "left" { c.x = ax + aw as i32 - c.w as i32; }
                         c.maximised = false;
                         self.clients.insert(w, c);
@@ -4913,6 +4997,21 @@ fn main() {
         atoms.net_frame_extents,
         atoms.net_moveresize_window,
         atoms.wm_protocols,
+        // 2026-12-19 toolkit round: handled, so advertised
+        // (GTK only sends _NET_WM_MOVERESIZE when listed).
+        atoms.net_wm_state_maximized_horz,
+        atoms.net_wm_state_maximized_vert,
+        atoms.net_wm_state_fullscreen,
+        atoms.net_wm_state_hidden,
+        atoms.net_wm_moveresize,
+        atoms.net_close_window,
+        atoms.net_request_frame_extents,
+        atoms.net_wm_window_type,
+        atoms.net_wm_window_type_dock,
+        atoms.net_wm_window_type_desktop,
+        atoms.net_wm_window_type_notification,
+        atoms.net_wm_window_type_dialog,
+        atoms.net_desktop_names,
     ];
     let _ = conn.change_property(
         PropMode::REPLACE,
@@ -5284,24 +5383,24 @@ fn main() {
                         // window got workarea geometry).
                         if cl.fullscreen {
                             cl.x = 0;
-                            cl.y = wm.titlebar();
+                            cl.y = wm.tb_for(&cl);
                             cl.w = sw.max(1) as u32;
-                            cl.h = (sh - wm.titlebar()).max(1) as u32;
+                            cl.h = (sh - wm.tb_for(&cl)).max(1) as u32;
                             wm.clients.insert(w, cl);
                         } else if cl.maximised {
                             let (x, y, ww, hh) = wm.workarea();
                             cl.x = x;
-                            cl.y = y + wm.titlebar();
+                            cl.y = y + wm.tb_for(&cl);
                             cl.w = ww;
-                            cl.h = hh.saturating_sub(wm.titlebar() as u32);
+                            cl.h = hh.saturating_sub(wm.tb_for(&cl) as u32);
                             wm.clients.insert(w, cl);
                         } else {
                             // Clamp: never wider/taller than the
                             // screen, never fully off-screen.
                             cl.w = cl.w.min(sw.max(1) as u32);
-                            cl.h = cl.h.min((sh - wm.titlebar()).max(1) as u32);
+                            cl.h = cl.h.min((sh - wm.tb_for(&cl)).max(1) as u32);
                             cl.x = cl.x.clamp(0, (sw - cl.w as i32).max(0));
-                            cl.y = cl.y.clamp(wm.titlebar(), (sh - cl.h as i32).max(wm.titlebar()));
+                            cl.y = cl.y.clamp(wm.tb_for(&cl), (sh - cl.h as i32).max(wm.tb_for(&cl)));
                             wm.clients.insert(w, cl);
                         }
                     }
@@ -5664,11 +5763,26 @@ fn main() {
                     wm.layout(e.window);
                 } else if let Some(c) = wm.clients.get(&e.window).cloned() {
                     let mut c = c;
+                    if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                        println!("CONFIGURE_REQUEST win={:#x} mask={:?} x={} y={} w={} h={} cur={},{} csd={}",
+                            e.window, e.value_mask, e.x, e.y, e.width, e.height, c.x, c.y, c.csd);
+                    }
                     if e.value_mask.contains(ConfigWindow::X) {
                         c.x = e.x as i32;
                     }
                     if e.value_mask.contains(ConfigWindow::Y) {
-                        c.y = e.y as i32 + wm.titlebar();
+                        // ICCCM NW gravity: y is the FRAME
+                        // top, not the client. Proved with a
+                        // GTK probe (2026-12-19): gtk_window_move
+                        // (80,120) sends y=120 and expects
+                        // get_position()=120, so the client sits
+                        // one titlebar below it. Dropping the
+                        // titlebar (the audit's "creep" reading,
+                        // which trusted wmctrl -lG's extents-
+                        // adjusted report) put every restoring
+                        // app 28 px too high. CSD tb is 0, so
+                        // CSD windows get exactly what they ask.
+                        c.y = e.y as i32 + wm.tb_for(&c);
                     }
                     let rw = if e.value_mask.contains(ConfigWindow::WIDTH) { e.width as i64 } else { c.w as i64 };
                     let rh = if e.value_mask.contains(ConfigWindow::HEIGHT) { e.height as i64 } else { c.h as i64 };
@@ -5693,30 +5807,98 @@ fn main() {
                         wm.focus(e.window);
                     }
                 } else if e.type_ == wm.atoms.net_wm_state {
+                    // EWMH actions 0=REMOVE 1=ADD 2=TOGGLE
+                    // (ewmh_state_on). Maximised is handled
+                    // ONCE even when HORZ+VERT arrive together:
+                    // per-atom handling made TOGGLE flip twice
+                    // and land back where it started.
                     let action = data[0];
-                    for atom in [data[1], data[2]] {
-                        if atom == wm.atoms.net_wm_state_maximized_horz
-                            || atom == wm.atoms.net_wm_state_maximized_vert
-                        {
-                            let cur = wm.clients.get(&e.window).map(|c| c.maximised).unwrap_or(false);
-                            let on = match action {
-                                1 => true,
-                                2 => false,
-                                _ => !cur,
-                            };
-                            wm.set_maximised(e.window, on);
-                        } else if atom == wm.atoms.net_wm_state_fullscreen {
-                            let cur = wm.clients.get(&e.window).map(|c| c.fullscreen).unwrap_or(false);
-                            let on = match action {
-                                1 => true,
-                                2 => false,
-                                _ => !cur,
-                            };
-                            wm.set_fullscreen(e.window, on);
-                        } else if atom == wm.atoms.net_wm_state_hidden {
-                            if action == 1 {
-                                wm.set_minimised(e.window, true);
+                    let atoms = [data[1], data[2]];
+                    if atoms.iter().any(|a| *a == wm.atoms.net_wm_state_maximized_horz
+                        || *a == wm.atoms.net_wm_state_maximized_vert)
+                    {
+                        let cur = wm.clients.get(&e.window).map(|c| c.maximised).unwrap_or(false);
+                        wm.set_maximised(e.window, ewmh_state_on(action, cur));
+                    }
+                    if atoms.contains(&wm.atoms.net_wm_state_fullscreen) {
+                        let cur = wm.clients.get(&e.window).map(|c| c.fullscreen).unwrap_or(false);
+                        wm.set_fullscreen(e.window, ewmh_state_on(action, cur));
+                    }
+                    if atoms.contains(&wm.atoms.net_wm_state_hidden) {
+                        let cur = wm.clients.get(&e.window).map(|c| c.minimised).unwrap_or(false);
+                        wm.set_minimised(e.window, ewmh_state_on(action, cur));
+                    }
+                    if atoms.contains(&wm.atoms.net_wm_state_above) && action != 0 {
+                        if let Some(c) = wm.clients.get(&e.window).cloned() {
+                            let _ = wm.conn.configure_window(c.frame,
+                                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                            wm.raise_above_windows();
+                        }
+                    }
+                } else if e.type_ == wm.atoms.wm_change_state {
+                    // ICCCM app-requested minimise/restore:
+                    // gtk_window_iconify, Qt showMinimized,
+                    // Firefox, xdotool windowminimize. Never
+                    // handled before, so every CSD yellow
+                    // button was dead (toolkit audit #2).
+                    match data[0] {
+                        3 => wm.set_minimised(e.window, true),  // IconicState
+                        1 => { wm.set_minimised(e.window, false); wm.focus(e.window); }
+                        _ => {}
+                    }
+                } else if e.type_ == wm.atoms.net_close_window {
+                    if wm.clients.contains_key(&e.window) {
+                        wm.close_client(e.window);
+                    }
+                } else if e.type_ == wm.atoms.net_request_frame_extents {
+                    let tb = match wm.clients.get(&e.window) {
+                        Some(c) => wm.tb_for(c),
+                        None if wm.window_csd(e.window) => 0,
+                        None => wm.titlebar(),
+                    };
+                    let _ = wm.conn.change_property32(PropMode::REPLACE, e.window,
+                        wm.atoms.net_frame_extents, AtomEnum::CARDINAL,
+                        &[0, 0, tb.max(0) as u32, 0]);
+                } else if e.type_ == wm.atoms.net_wm_moveresize {
+                    // _NET_WM_MOVERESIZE (CSD headerbar drag /
+                    // edge resize, Qt frameless): data = x_root,
+                    // y_root, direction, button, source. The
+                    // client has ungrabbed; we take the pointer
+                    // grab and run the SAME drag a titlebar
+                    // press runs (motion coalescing, clamps,
+                    // un-maximise-on-drag included).
+                    let (rx, ry, dir) = (data[0] as i32, data[1] as i32, data[2]);
+                    if dir == 11 {
+                        wm.drag = Drag::None;
+                        let _ = wm.conn.ungrab_pointer(Time::CURRENT_TIME);
+                    } else if let Some(c) = wm.clients.get(&e.window).cloned() {
+                        let zone = match dir {
+                            0 => Some(Zone::NW), 1 => Some(Zone::N),
+                            2 => Some(Zone::NE), 3 => Some(Zone::E),
+                            4 => Some(Zone::SE), 5 => Some(Zone::S),
+                            6 => Some(Zone::SW), 7 => Some(Zone::W),
+                            _ => None, // 8 move; 9/10 keyboard: not offered
+                        };
+                        let started = if dir == 8 && !c.fullscreen {
+                            wm.drag = Drag::Move { win: e.window,
+                                dx: rx - c.x, dy: ry - c.y,
+                                was_max: c.maximised, start_x: rx };
+                            true
+                        } else if let Some(z) = zone {
+                            if c.maximised || c.fullscreen { false } else {
+                                wm.drag = Drag::Resize { win: e.window, zone: z,
+                                    sx: rx, sy: ry, geo: (c.x, c.y, c.w, c.h) };
+                                true
                             }
+                        } else { false };
+                        if started {
+                            wm.focus(e.window);
+                            let _ = wm.conn.grab_pointer(false, wm.root,
+                                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE
+                                    | EventMask::POINTER_MOTION,
+                                GrabMode::ASYNC, GrabMode::ASYNC,
+                                0u32, 0u32, Time::CURRENT_TIME);
+                            println!("WM_MOVERESIZE win={:#x} dir={} at=({}, {})", e.window, dir, rx, ry);
                         }
                     }
                 } else if e.type_ == wm.atoms.net_current_desktop {
@@ -5733,12 +5915,17 @@ fn main() {
                         wm.enforce_maximised_fullscreen(false);
                         wm.layout(e.window);
                     } else if let Some(mut c) = wm.clients.get(&e.window).cloned() {
+                        if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                            println!("NET_MOVERESIZE_WINDOW win={:#x} flags={:#x} x={} y={} w={} h={} cur={},{} csd={}",
+                                e.window, data[0], data[1] as i32, data[2] as i32, data[3], data[4], c.x, c.y, c.csd);
+                        }
                         let flags = data[0];
                         if flags & (1 << 8) != 0 {
                             c.x = data[1] as i32;
                         }
                         if flags & (1 << 9) != 0 {
-                            c.y = data[2] as i32 + wm.titlebar();
+                            // Same gravity rule as ConfigureRequest.
+                            c.y = data[2] as i32 + wm.tb_for(&c);
                         }
                         let rw = if flags & (1 << 10) != 0 { data[3] as i64 } else { c.w as i64 };
                         let rh = if flags & (1 << 11) != 0 { data[4] as i64 } else { c.h as i64 };
@@ -6101,6 +6288,9 @@ fn main() {
                         wm.drag_pacer.reset();
                     }
                     wm.drag = Drag::None;
+                    // Ends a _NET_WM_MOVERESIZE grab; a no-op
+                    // for ordinary implicit-grab drags.
+                    let _ = wm.conn.ungrab_pointer(Time::CURRENT_TIME);
                     if let Some(w) = dragged {
                         // Final geometry: full layout once on
                         // release (v0.0.28 drag fast path skipped
@@ -6347,6 +6537,31 @@ mod frame_title_tests {
 
 #[cfg(test)]
 mod place_name_tests {
+    use super::{ewmh_state_on, motif_no_decorations};
+    #[test]
+    fn ewmh_state_actions_are_remove_add_toggle() {
+        // 0 REMOVE never turns a state on (the GTK4
+        // fullscreen blocker), 1 ADD, 2 TOGGLE.
+        assert!(!ewmh_state_on(0, false));
+        assert!(!ewmh_state_on(0, true));
+        assert!(ewmh_state_on(1, false));
+        assert!(ewmh_state_on(1, true));
+        assert!(ewmh_state_on(2, false));
+        assert!(!ewmh_state_on(2, true));
+        assert!(ewmh_state_on(9, true));
+        assert!(!ewmh_state_on(9, false));
+    }
+
+    #[test]
+    fn motif_decorations_none_is_csd() {
+        assert!(motif_no_decorations(&[2, 0, 0, 0, 0])); // gedit/Firefox
+        assert!(motif_no_decorations(&[3, 0, 0, 0, 0]));
+        assert!(!motif_no_decorations(&[2, 0, 1, 0, 0])); // all
+        assert!(!motif_no_decorations(&[0, 0, 0, 0, 0])); // field meaningless
+        assert!(!motif_no_decorations(&[]));
+        assert!(!motif_no_decorations(&[2, 0, 0x7e, 0, 0]));
+    }
+
     #[test]
     fn places_are_never_spaces() {
         assert_eq!(super::place_name(0), "Place 1");

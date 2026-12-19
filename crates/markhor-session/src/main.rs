@@ -1220,6 +1220,16 @@ fn main() {
     if std::env::var("GTK_USE_PORTAL").is_err() {
         std::env::set_var("GTK_USE_PORTAL", "1");
     }
+    // 2026-12-19 toolkit audit #4: Qt apps were unthemed
+    // Fusion, light even in Markhor Dark, wrong font. The
+    // gtk3 platform theme (qt5/qt6-gtk-platformtheme,
+    // Recommends) builds the Qt palette + font from the
+    // generated Markhor GTK theme's named colours. If the
+    // plugin is absent Qt warns and falls back to Fusion —
+    // no worse than before. A user's own choice wins.
+    if std::env::var("QT_QPA_PLATFORMTHEME").is_err() {
+        std::env::set_var("QT_QPA_PLATFORMTHEME", "gtk3");
+    }
     markhor_core::log("markhor-session",
         "SESSION_ENV XDG_CURRENT_DESKTOP=Markhor GTK_USE_PORTAL=1");
     // v0.0.216: saved language first (env, inherited by every

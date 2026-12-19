@@ -84,15 +84,82 @@ fn palette(t: &Theme) -> Palette {
 }
 
 fn defines(p: &Palette) -> String {
+    // 2026-12-19 toolkit audit #4: the standard Adwaita
+    // named colours, not just markhor_*. Firefox builds
+    // its menus from theme_bg_color & friends (absent =
+    // black hamburger menu with dark text), and Qt's gtk3
+    // platform theme builds the whole Qt palette from
+    // them, so this one block themes Firefox AND Qt.
     format!(
         "@define-color markhor_bg {bg};\n@define-color markhor_surface {surface};\n\
          @define-color markhor_text {text};\n@define-color markhor_secondary {secondary};\n\
          @define-color markhor_accent {accent};\n@define-color markhor_border {border};\n\
-         @define-color markhor_selection {selection};\n@define-color markhor_menu {menu};\n",
+         @define-color markhor_selection {selection};\n@define-color markhor_menu {menu};\n\
+         @define-color theme_bg_color {bg};\n@define-color theme_fg_color {text};\n\
+         @define-color theme_base_color {surface};\n@define-color theme_text_color {text};\n\
+         @define-color theme_selected_bg_color {selection};\n\
+         @define-color theme_selected_fg_color #ffffff;\n\
+         @define-color insensitive_bg_color {bg};\n@define-color insensitive_fg_color {secondary};\n\
+         @define-color insensitive_base_color {bg};\n\
+         @define-color theme_unfocused_bg_color {bg};\n@define-color theme_unfocused_fg_color {secondary};\n\
+         @define-color theme_unfocused_base_color {surface};\n\
+         @define-color theme_unfocused_text_color {text};\n\
+         @define-color theme_unfocused_selected_bg_color {border};\n\
+         @define-color theme_unfocused_selected_fg_color {text};\n\
+         @define-color borders {border};\n@define-color unfocused_borders {border};\n\
+         @define-color warning_color #ff9500;\n@define-color error_color #ff3b30;\n\
+         @define-color success_color #28c840;\n@define-color destructive_color #ff3b30;\n\
+         @define-color link_color {accent};\n@define-color link_visited_color {accent};\n\
+         @define-color content_view_bg {surface};\n@define-color text_view_bg {surface};\n\
+         @define-color wm_bg {surface};\n@define-color wm_title {text};\n\
+         @define-color wm_unfocused_title {secondary};\n@define-color wm_border {border};\n\
+         @define-color wm_button_hover_color {border};\n\
+         @define-color wm_button_active_color {accent};\n",
         bg = p.bg, surface = p.surface, text = p.text,
         secondary = p.secondary, accent = p.accent,
         border = p.border, selection = p.selection, menu = p.menu,
     )
+}
+
+/// Rules that must outrank an app's own CSS provider, so
+/// they go in the marked block of ~/.config/gtk-*/gtk.css
+/// (USER priority), not the theme (THEME priority).
+/// GtkSourceView applies its style scheme above the theme:
+/// in Markhor Dark that left Mousepad with the scheme's
+/// white editor under our light text — white on white
+/// (toolkit audit #4). Plain-text foreground/background
+/// follow Markhor here; a scheme's syntax colours are
+/// still the scheme's, so a light scheme in dark mode can
+/// have pale keywords — the app's own scheme picker is
+/// the fix for that, and we do not rewrite user prefs.
+pub fn user_overrides(theme: &Theme, gtk4: bool) -> String {
+    let p = palette(theme);
+    let mut out = format!(
+        "textview, textview text, .view {{ background-color: {surface}; color: {text}; }}\n\
+         textview text selection {{ background-color: {selection}; color: #ffffff; }}\n\
+         textview border {{ background-color: {bg}; color: {secondary}; }}\n",
+        surface = p.surface, text = p.text, bg = p.bg,
+        secondary = p.secondary, selection = p.selection);
+    if gtk4 {
+        // Compositor-off GTK4 popovers showed a black slab:
+        // the shadow margin of an ARGB window with nothing
+        // compositing it. No shadow, no margin, our border.
+        out.push_str(
+            "popover > contents { box-shadow: none; margin: 0; }\n\
+             popover > arrow { box-shadow: none; }\n");
+        // libadwaita ignores Gtk/ThemeName, so its window
+        // buttons stayed grey discs; at USER priority they
+        // become the same traffic lights as everything else.
+        out.push_str(&format!(
+            "windowcontrols button {{ min-width: 12px; min-height: 12px; \
+               border-radius: 50%; padding: 0; margin: 0 3px; }}\n\
+             windowcontrols button image {{ opacity: 0; }}\n\
+             windowcontrols button.close {{ background-color: {}; }}\n\
+             windowcontrols button.minimize {{ background-color: {}; }}\n\
+             windowcontrols button.maximize {{ background-color: {}; }}\n",
+            p.close, p.min, p.max));
+    }
+    out
 }
 
 /// GTK3 dialect (Mousepad/Ristretto/xfce4-terminal and
@@ -157,7 +224,21 @@ infobar, .app-notification {{ background-color: @markhor_surface; color: @markho
 label.dim-label, .dim-label {{ color: @markhor_secondary; }}\n\
 separator {{ background-color: @markhor_border; }}\n\
 tooltip {{ background-color: @markhor_menu; color: @markhor_text; \
-  border: 1px solid @markhor_border; border-radius: {sr}px; }}\n",
+  border: 1px solid @markhor_border; border-radius: {sr}px; }}\n\
+textview, textview text, .view, calendar, viewport {{ \
+  background-color: @markhor_surface; color: @markhor_text; }}\n\
+textview border {{ background-color: @markhor_bg; color: @markhor_secondary; }}\n\
+sidebar, placessidebar, .sidebar {{ background-color: @markhor_bg; color: @markhor_text; }}\n\
+placessidebar row, sidebar row {{ padding: 4px 8px; min-height: {mh}px; }}\n\
+placessidebar image, sidebar image {{ margin-right: 6px; }}\n\
+filechooser, filechooserwidget {{ background-color: @markhor_bg; color: @markhor_text; }}\n\
+toolbar, .toolbar, actionbar, statusbar {{ background-color: @markhor_surface; \
+  color: @markhor_text; border-color: @markhor_border; padding: 4px; }}\n\
+menubar {{ background-color: @markhor_surface; color: @markhor_text; }}\n\
+paned > separator {{ background-color: @markhor_border; }}\n\
+frame > border, .frame {{ border: 1px solid @markhor_border; border-radius: {r}px; }}\n\
+*:disabled {{ color: @markhor_secondary; }}\n\
+link, *:link {{ color: @markhor_accent; }}\n",
         defines = defines(&p),
         wr = wr, tb = m.titlebar_height.max(24),
         close = p.close, min = p.min, max = p.max,
@@ -198,7 +279,7 @@ popover > contents, menu {{ background-color: @popover_bg_color; \
   border-radius: {mr}px; padding: 4px; }}\n\
 modelbutton {{ border-radius: {sr}px; padding: 4px 10px; min-height: {mh}px; }}\n\
 modelbutton:hover {{ background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
-listview, columnview, gridview, textview {{ background-color: @view_bg_color; color: @view_fg_color; }}\n\
+listview, columnview, gridview, textview, textview text, .view {{ background-color: @view_bg_color; color: @view_fg_color; }}\n\
 listview row:selected, columnview row:selected, gridview child:selected {{ \
   background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
 scrollbar slider {{ background-color: alpha(@markhor_secondary, 0.55); \
@@ -457,14 +538,17 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
     -> Result<String, String>
 {
     let cfg4 = home.join(".config/gtk-4.0/gtk.css");
+    let cfg3 = home.join(".config/gtk-3.0/gtk.css");
     if !m.gtk_follow_theme || theme.mode == "high-contrast" {
-        let existing = std::fs::read_to_string(&cfg4).unwrap_or_default();
-        let merged = merge_marked_block(&existing, None);
-        if merged != existing {
-            if let Some(d) = cfg4.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        for cfg in [&cfg4, &cfg3] {
+            let existing = std::fs::read_to_string(cfg).unwrap_or_default();
+            let merged = merge_marked_block(&existing, None);
+            if merged != existing {
+                if let Some(d) = cfg.parent() {
+                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(cfg, merged).map_err(|e| e.to_string())?;
             }
-            std::fs::write(&cfg4, merged).map_err(|e| e.to_string())?;
         }
         write_settings_ini(home, theme, m)?;
         return Ok(format!(
@@ -506,13 +590,19 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
             std::fs::write(path, css).map_err(|e| e.to_string())?;
         }
     }
-    let existing = std::fs::read_to_string(&cfg4).unwrap_or_default();
-    let merged = merge_marked_block(&existing, Some(&libadwaita_defines(theme)));
-    if merged != existing {
-        if let Some(d) = cfg4.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    for (cfg, block) in [
+        (&cfg4, format!("{}{}", libadwaita_defines(theme),
+            user_overrides(theme, true))),
+        (&cfg3, user_overrides(theme, false)),
+    ] {
+        let existing = std::fs::read_to_string(cfg).unwrap_or_default();
+        let merged = merge_marked_block(&existing, Some(&block));
+        if merged != existing {
+            if let Some(d) = cfg.parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(cfg, merged).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&cfg4, merged).map_err(|e| e.to_string())?;
     }
     write_settings_ini(home, theme, m)?;
     Ok(format!(
@@ -536,6 +626,34 @@ mod tests {
             assert!(gtk4_css(&t, &m).contains("windowcontrols button.close"));
             assert!(gtk4_css(&t, &m).contains("@define-color window_bg_color"));
         }
+    }
+
+    #[test]
+    fn standard_named_colours_and_textview_present() {
+        let m = Metrics::default();
+        for mode in ["light", "dark"] {
+            let t = Theme::builtin(mode);
+            let css = gtk3_css(&t, &m);
+            // Firefox menus + Qt gtk3 palette read these.
+            for n in ["theme_bg_color", "theme_fg_color",
+                      "theme_base_color", "theme_text_color",
+                      "theme_selected_bg_color", "insensitive_fg_color",
+                      "borders", "link_color", "content_view_bg"] {
+                assert!(css.contains(&format!("@define-color {} #", n)),
+                    "{} {}", mode, n);
+            }
+            assert!(css.contains("textview, textview text"));
+            assert!(css.contains("placessidebar row"));
+            let u = user_overrides(&t, false);
+            assert!(u.contains("textview text"));
+            // Dark editor must be dark, light editor light.
+            let surface = palette(&t).surface;
+            assert!(u.contains(&surface));
+            let v = u32::from_str_radix(&surface[1..3], 16).unwrap();
+            assert_eq!(v < 128, mode == "dark", "{} {}", mode, surface);
+        }
+        assert!(user_overrides(&Theme::builtin("dark"), true)
+            .contains("popover > contents { box-shadow: none; margin: 0; }"));
     }
 
     #[test]

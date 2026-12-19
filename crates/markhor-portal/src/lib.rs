@@ -21,6 +21,70 @@ pub fn path_to_uri(path: &std::path::Path) -> String {
     out
 }
 
+/// Extensions one glob names, or nothing when the glob
+/// is not a plain extension list ("*", "*.*", "README*",
+/// ranges) — nothing means the panel greys nothing for
+/// that rule, never that it refuses a file.
+///
+/// 2026-12-19 toolkit audit #5: Firefox sends
+/// "*.[hH][tT][mM][lL]" and the old parser took the text
+/// after the last dot verbatim, so the chooser looked for
+/// extension "[hh][tt][mm][ll]" and Choose stayed dead
+/// for page.html. Character classes (case pairs), braces
+/// ("*.{png,jpg}") and plain globs all parse here.
+pub fn glob_extensions(pat: &str) -> Vec<String> {
+    let pat = pat.trim();
+    // One brace group: *.{png,jpg} / *.{[pP][nN][gG],jpg}
+    if let (Some(o), Some(c)) = (pat.find('{'), pat.rfind('}')) {
+        if o < c {
+            let mut out = Vec::new();
+            for alt in pat[o + 1..c].split(',') {
+                let expanded = format!("{}{}{}", &pat[..o], alt.trim(), &pat[c + 1..]);
+                for e in glob_extensions(&expanded) {
+                    if !out.contains(&e) { out.push(e); }
+                }
+            }
+            return out;
+        }
+    }
+    let Some((_, suffix)) = pat.rsplit_once('.') else { return Vec::new() };
+    if suffix.is_empty() || suffix.contains(['*', '?', '/']) {
+        return Vec::new();
+    }
+    // Decode [hH] -> h. A class only counts when every
+    // member is the same letter (case pair) or a single
+    // char; [a-z], [^x], [jp] are real alternatives an
+    // extension list cannot say, so the rule yields
+    // nothing instead of a wrong extension.
+    let mut ext = String::new();
+    let mut chars = suffix.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let mut cls = String::new();
+            let mut closed = false;
+            for d in chars.by_ref() {
+                if d == ']' { closed = true; break; }
+                cls.push(d);
+            }
+            if !closed || cls.is_empty() || cls.starts_with(['^', '!'])
+                || cls.contains('-') {
+                return Vec::new();
+            }
+            let lower: Vec<char> = cls.chars()
+                .flat_map(|c| c.to_lowercase()).collect();
+            if lower.iter().any(|c| *c != lower[0]) {
+                return Vec::new();
+            }
+            ext.push(lower[0]);
+        } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '+' {
+            ext.extend(ch.to_lowercase());
+        } else {
+            return Vec::new();
+        }
+    }
+    if ext.is_empty() { Vec::new() } else { vec![ext] }
+}
+
 /// Extensions from portal filters a(sa(us)): type 0 is a
 /// glob ("*.png"), type 1 a MIME type ("image/png").
 /// MIME families map to the common extensions the open
@@ -41,10 +105,8 @@ pub fn filter_extensions(
         for (kind, pat) in rules {
             match kind {
                 0 => {
-                    if let Some(ext) = pat.rsplit('.').next() {
-                        if pat.contains('.') {
-                            push(ext, &mut exts);
-                        }
+                    for ext in glob_extensions(pat) {
+                        push(&ext, &mut exts);
                     }
                 }
                 1 => {
@@ -158,6 +220,32 @@ mod tests {
             ("All".to_string(), vec![(0, "*".to_string())]),
         ];
         assert_eq!(filter_extensions(&f), vec!["png", "jpg", "jpeg"]);
+    }
+
+    #[test]
+    fn firefox_globs_parse_to_real_extensions() {
+        // The exact shapes Firefox 162 sent in the audit.
+        assert_eq!(glob_extensions("*.[hH][tT][mM][lL]"), vec!["html"]);
+        assert_eq!(glob_extensions("*.[hH][tT][mM]"), vec!["htm"]);
+        assert_eq!(glob_extensions("*.[pP][nN][gG]"), vec!["png"]);
+        assert_eq!(glob_extensions("*.[jJ][pP][eE][gG]"), vec!["jpeg"]);
+        assert_eq!(glob_extensions("*.[sS][vV][gG]"), vec!["svg"]);
+        assert_eq!(glob_extensions("*.PDF"), vec!["pdf"]);
+        assert_eq!(glob_extensions("*.{png,jpg,[gG][iI][fF]}"),
+            vec!["png", "jpg", "gif"]);
+        assert_eq!(glob_extensions("*.tar.gz"), vec!["gz"]);
+        // Not extension lists: yield nothing, never garbage.
+        for g in ["*", "*.*", "README*", "*.[a-z]ng", "*.p?g",
+                  "*.[jp]ng", "*.[^p]ng", "", "*."] {
+            assert!(glob_extensions(g).is_empty(), "{}", g);
+        }
+        let f = vec![
+            ("Web Pages".to_string(), vec![
+                (0, "*.[hH][tT][mM][lL]".to_string()),
+                (0, "*.[hH][tT][mM]".to_string())]),
+            ("All Files".to_string(), vec![(0, "*.*".to_string())]),
+        ];
+        assert_eq!(filter_extensions(&f), vec!["html", "htm"]);
     }
 
     #[test]
