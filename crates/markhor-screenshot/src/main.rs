@@ -1007,6 +1007,8 @@ fn annotate(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, path: Pa
         Ok(w_) => w_,
         Err(_) => return,
     };
+    markhor_appkit::advertise_wm_delete(conn, win);
+    markhor_appkit::manual_close();
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Annotate Screenshot");
     markhor_appkit::set_size_hints(conn, win, markhor_appkit::WindowSize::new(520, 380));
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot\0markhor-screenshot\0");
@@ -1192,7 +1194,19 @@ fn annotate(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, path: Pa
         if theme.poll() {
             draw(&theme, &mut hits, &st, w, h, false);
         }
-        let Some(event) = markhor_appkit::poll_event(conn) else { continue };
+        let Some(event) = markhor_appkit::poll_event(conn) else {
+            if markhor_appkit::take_close_request().is_some() {
+                // Same contract as Done: save the marks, stay
+                // open if the save fails.
+                if annot_action("done", &mut st, &img, &path, &theme, conn, &clip) {
+                    let _ = conn.destroy_window(win);
+                    let _ = conn.flush();
+                    return;
+                }
+                draw(&theme, &mut hits, &st, w, h, false);
+            }
+            continue;
+        };
         clip.handle_event(conn, &event);
         // Context menu + panel menu-bar dispatch (same actions
         // as the toolbar buttons).
@@ -1585,6 +1599,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
     let (w, h) = (560, 380);
     markhor_appkit::set_size_hints(conn, win,
         markhor_appkit::WindowSize::capped(500, 360, 760, 480));
+    markhor_appkit::advertise_wm_delete(conn, win);
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Screenshot");
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot\0markhor-screenshot\0");
     let _ = conn.map_window(win);

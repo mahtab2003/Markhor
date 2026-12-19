@@ -3297,6 +3297,7 @@ impl Files {
             .expect("info window");
             markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Get Info");
             markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-files-info\0Markhor-files-info\0");
+            markhor_appkit::advertise_wm_delete(&self.conn, win);
             self.info_win = Some(win);
         }
         let win = self.info_win.unwrap();
@@ -8992,6 +8993,7 @@ fn main() {
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-files");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-files\0Markhor-files\0");
     markhor_appkit::set_size_hints(&conn, win, markhor_appkit::WindowSize::new(520, 360));
+    markhor_appkit::advertise_wm_delete(&conn, win);
     let theme = LiveTheme::new();
     let ui = markhor_core::read_toml_json(&markhor_core::config_file("files-ui.toml"));
     let sidebar_w = (ui.get("sidebar_width").and_then(|v| v.as_i64()).unwrap_or(theme.metrics.files_sidebar_width as i64) as i32).clamp(theme.metrics.sidebar_min_width, theme.metrics.sidebar_max_width);
@@ -9322,6 +9324,18 @@ fn main() {
         // Item I1/I2 services: the shared clipboard answers
         // selection requests; an open context menu claims
         // events first; the Get Info window routes its own.
+        // WM_DELETE: Get Info closes alone (it used to take the
+        // whole app down via kill_client); the main window quits.
+        if let Some(target) = markhor_appkit::wm_delete_window_of(&files.conn, &event) {
+            if files.info_win == Some(target) {
+                let _ = files.conn.unmap_window(target);
+                let _ = files.conn.flush();
+                println!("WM_DELETE_CLOSE app=files window=info");
+                continue;
+            }
+            println!("WM_DELETE_CLOSE app=files");
+            break;
+        }
         files.clip.handle_event(&files.conn, &event);
         // XDND protocol events (Enter/Position/Drop/Status/
         // Finished + XdndSelection conversion) are consumed

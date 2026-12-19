@@ -7182,7 +7182,7 @@ let mut bx = x;
             Source::Gradient { .. } => "Gradient".to_string(),
         };
         let scope_note = if store.has_override(self.wp_space) {
-            format!("Space {} has its own wallpaper", self.wp_space + 1)
+            format!("Place {} has its own wallpaper", self.wp_space + 1)
         } else {
             "Same on all Places".to_string()
         };
@@ -11190,7 +11190,7 @@ let mut bx = x;
                     .unwrap_or("none").to_string();
                 (format!("Hot Edge — {}", label), vec![
                     opt("none", "Off", "This corner does nothing.", ""),
-                    opt("mission-control", "Mission Deck", "Show every window and Space.", ""),
+                    opt("mission-control", "Mission Deck", "Show every window and Place.", ""),
                     opt("launchpad", "Markpad", "Open the app launcher grid.", ""),
                     opt("notification-center", "Notice Center", "Open notifications and widgets.", ""),
                     opt("lock-screen", "Lock Screen", "Lock the session immediately.", ""),
@@ -16202,6 +16202,7 @@ fn run_about_app(id: &str) {
     // empty slab when maximised.
     markhor_appkit::set_size_hints(&conn, win,
         markhor_appkit::WindowSize::capped(w, h, w, h));
+    markhor_appkit::advertise_wm_delete(&conn, win);
     let _ = conn.map_window(win);
     conn.flush().unwrap();
     let mut icons = markhor_render::IconCache::new(&t.icon_theme);
@@ -16290,6 +16291,10 @@ fn run_about_app(id: &str) {
             }
             Err(_) => break,
         };
+        if markhor_appkit::wm_delete_window_of(&conn, &event).is_some() {
+            println!("WM_DELETE_CLOSE app=settings-about");
+            break;
+        }
         match event {
             Event::Expose(e) if e.count == 0 => draw(&conn, win, &mut icons),
             Event::ButtonPress(e) => {
@@ -16894,6 +16899,7 @@ fn main() {
     let wm_class: &[u8] = b"markhor-settings\0Settings\0";
     let _ = conn.change_property(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 8, wm_class.len() as u32, wm_class);
     markhor_appkit::set_size_hints(&conn, win, markhor_appkit::WindowSize::new(520, 400));
+    markhor_appkit::advertise_wm_delete(&conn, win);
     let _ = conn.map_window(win);
     conn.flush().unwrap();
 
@@ -17057,6 +17063,10 @@ fn main() {
             }
             Err(_) => break,
         };
+        if markhor_appkit::wm_delete_window_of(&settings.conn, &event).is_some() {
+            println!("WM_DELETE_CLOSE app=settings");
+            break;
+        }
         settings.clip.handle_event(&settings.conn, &event);
         // v0.0.212: while the selection modal is up
         // it owns input — context menu / app menu

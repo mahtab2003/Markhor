@@ -520,6 +520,14 @@ fn rounded_rects(w: i32, h: i32, r: i32, top: bool, bottom: bool) -> Vec<Rectang
     out
 }
 
+/// User-visible name of Place `d` (0-based). Markhor calls
+/// them Places everywhere — Mission Deck pills used to say
+/// "Space 1..4" and _NET_DESKTOP_NAMES agreed with the wrong
+/// name (2026-12-19 audit).
+fn place_name(d: u32) -> String {
+    format!("Place {}", d + 1)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2104,14 +2112,48 @@ impl Wm {
             self.stacking.retain(|w| *w != win);
             let _ = self.conn.destroy_window(c.frame);
             if self.active == Some(win) {
-                self.active = self.stacking.last().copied();
-                if let Some(a) = self.active {
-                    self.focus(a);
-                } else {
-                    markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[0]);
-                }
+                self.active = None;
+                self.focus_fallback("last-client-closed");
             }
             self.publish_clients();
+        }
+    }
+
+    /// 2026-12-19 audit blocker: shortcuts dead at fresh
+    /// login. Root cause, proven live: when input focus is
+    /// None (what a dead greeter window, a torn-down previous
+    /// session, or the last client dying leaves behind), the
+    /// X server never activates passive key grabs on the
+    /// root — Super+Space simply does not exist until some
+    /// window takes focus, and a left click on the desktop
+    /// did not take it either. The WM therefore OWNS the
+    /// no-client focus: the desktop window is focused at
+    /// startup and whenever the last client goes away, and a
+    /// 1 s heal reclaims focus if it is ever None again
+    /// (any shell surface dying while focused).
+    fn focus_desktop(&self, why: &str) {
+        let win = if self.desktop_win != 0 { self.desktop_win } else { self.root };
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        println!("FOCUS_DESKTOP why={} win={:#x}", why, win);
+        let _ = self.conn.flush();
+    }
+
+    /// Focus the topmost usable client of the current Place,
+    /// else the desktop. Never leaves focus None, never
+    /// un-minimises or yanks in a window from another Place
+    /// just because it was last in the stacking order.
+    fn focus_fallback(&mut self, why: &str) {
+        let n = self.current_desktop;
+        let target = self.stacking.iter().rev().find(|w| {
+            self.clients.get(w).map(|c| c.desktop == n && !c.minimised).unwrap_or(false)
+        }).copied();
+        match target {
+            Some(t) => self.focus(t),
+            None => {
+                self.active = None;
+                markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[0]);
+                self.focus_desktop(why);
+            }
         }
     }
 
@@ -3317,8 +3359,11 @@ impl Wm {
                 .rev()
                 .find(|w| **w != win && !self.clients.get(w).map(|c| c.minimised).unwrap_or(true))
                 .copied();
-            if let Some(a) = self.active {
-                let _ = self.conn.set_input_focus(InputFocus::PARENT, a, Time::CURRENT_TIME);
+            match self.active {
+                Some(a) => {
+                    let _ = self.conn.set_input_focus(InputFocus::PARENT, a, Time::CURRENT_TIME);
+                }
+                None => self.focus_desktop("last-client-minimised"),
             }
         }
         self.publish_clients();
@@ -3670,6 +3715,7 @@ impl Wm {
         } else {
             self.active = None;
             markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[0]);
+            self.focus_desktop("empty-place");
             self.publish_clients();
         }
         if let Some(c) = &mut self.comp {
@@ -3681,12 +3727,20 @@ impl Wm {
     /// Item N6: Mission Deck "+" — grow the Space count
     /// (cap 16, the macOS practical limit) and republish
     /// _NET_NUMBER_OF_DESKTOPS.
+    fn publish_desktop_names(&self) {
+        let names = (0..self.desktops).map(place_name).collect::<Vec<_>>().join("\0");
+        let _ = self.conn.change_property(
+            PropMode::REPLACE, self.root, self.atoms.net_desktop_names,
+            self.atoms.utf8_string, 8, names.len() as u32, names.as_bytes());
+    }
+
     fn add_desktop(&mut self) {
         if self.desktops >= 16 {
             return;
         }
         self.desktops += 1;
         markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.net_number_of_desktops, &[self.desktops]);
+        self.publish_desktop_names();
         println!("MC_SPACE_ADDED count={}", self.desktops);
         markhor_core::log("markhor-wm", &format!("MC_SPACE_ADDED count={}", self.desktops));
         let _ = self.conn.flush();
@@ -3730,6 +3784,7 @@ impl Wm {
         }
         self.refresh_wallpaper(false);
         self.publish_clients();
+        self.publish_desktop_names();
         println!("MC_SPACE_REMOVED index={} count={}", d, self.desktops);
         markhor_core::log("markhor-wm", &format!("MC_SPACE_REMOVED index={} count={}", d, self.desktops));
         let _ = self.conn.flush();
@@ -3941,6 +3996,12 @@ impl Wm {
             // The veil covered the corner triangles; refresh the
             // grips' retained pixels now it is gone.
             self.sync_all_grips();
+            // The MC window held focus; destroying it left
+            // focus on the root and the active app deaf.
+            match self.active.filter(|a| self.clients.contains_key(a)) {
+                Some(a) => self.focus(a),
+                None => self.focus_fallback("mission-deck-closed"),
+            }
             let _ = self.conn.flush();
         }
     }
@@ -4317,7 +4378,7 @@ impl Wm {
                     // label ink 11 px from the pill top, 5 from
                     // the bottom (the Notice Center Clear All
                     // defect, hand-rolled here too).
-                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &format!("Space {}", d + 1), true);
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &place_name(d), true);
                 }
             }
         };
@@ -4967,8 +5028,8 @@ fn main() {
     }
     markhor_x11::set_cardinal(&wm.conn, root, wm.atoms.net_number_of_desktops, &[wm.desktops]);
     {
-        let names = (1..=wm.desktops)
-            .map(|i| format!("Space {}", i))
+        let names = (0..wm.desktops)
+            .map(place_name)
             .collect::<Vec<_>>()
             .join("\0");
         let _ = wm.conn.change_property(
@@ -5085,6 +5146,10 @@ fn main() {
     // was labelled F3 but is not F3 on evdev layouts — bindings
     // are resolved by keysym now).
     wm.grab_bindings();
+    // Fresh login must have a focus window before the user
+    // touches anything (see focus_desktop): a pre-existing
+    // client if one was adopted, else the desktop.
+    wm.focus_fallback("startup");
     let (sw, sh) = markhor_x11::screen_size(&wm.conn, screen);
     println!("WM_READY screen={}x{}", sw, sh);
     markhor_core::log("markhor-wm", &format!("WM_READY screen={}x{}", sw, sh));
@@ -5257,6 +5322,17 @@ fn main() {
         // died mid-capture) and grabs return.
         if wm.kb_poll.elapsed() >= std::time::Duration::from_millis(1000) {
             wm.kb_poll = std::time::Instant::now();
+            // Focus heal (see focus_desktop): None focus means
+            // no passive grab can ever fire. Only None is
+            // reclaimed — a real window (app, menu, lock,
+            // desktop) is never stolen from.
+            if wm.conn.get_input_focus().ok().and_then(|c| c.reply().ok())
+                .map(|r| r.focus == 0).unwrap_or(false) {
+                match wm.active.filter(|a| wm.clients.contains_key(a)) {
+                    Some(a) => wm.focus(a),
+                    None => wm.focus_fallback("focus-none-heal"),
+                }
+            }
             let capture_since: u32 = (|| {
                 let atom = wm.conn.intern_atom(false, b"_MARKHOR_KB_CAPTURE").ok()?.reply().ok()?.atom;
                 let rep = wm.conn.get_property(false, wm.root, atom, x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
@@ -5727,6 +5803,11 @@ fn main() {
                         continue;
                     }
                     wm.close_mission_control();
+                } else if (e.event == wm.root || e.event == wm.desktop_win) && e.detail == 1 {
+                    // Clicking the desktop takes keyboard focus
+                    // (it used to do nothing, so focus could stay
+                    // None and every shortcut stayed dead).
+                    wm.focus_desktop("desktop-click");
                 } else if (e.event == wm.root || e.event == wm.desktop_win) && e.detail == 3 {
                     // Item I1: right-click on the desktop itself
                     // (the desktop drop window covers it since
@@ -6261,5 +6342,14 @@ mod frame_title_tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(super::dock_cfg_fingerprint(&path), None);
         let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+#[cfg(test)]
+mod place_name_tests {
+    #[test]
+    fn places_are_never_spaces() {
+        assert_eq!(super::place_name(0), "Place 1");
+        assert_eq!(super::place_name(3), "Place 4");
     }
 }

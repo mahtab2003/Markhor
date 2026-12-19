@@ -166,6 +166,8 @@ impl PasswordSheet {
 /// Run one sheet in its own window; returns the outcome
 /// string for SHEET_RESULT (None = cancelled).
 fn run_host(mut host: Host, title: &str) -> Option<String> {
+    // WM_DELETE cancels the sheet properly (SHEET_RESULT still prints).
+    markhor_appkit::manual_close();
     let (conn, win, mut w, mut h) = markhor_appkit::open_window_sized(
         "markhor-portal", title, "MARKHOR_PORTAL_GEOMETRY", (200, 90, 860, 600), markhor_appkit::WindowSize::new(560, 400));
     let mut theme = LiveTheme::new();
@@ -201,7 +203,13 @@ fn run_host(mut host: Host, title: &str) -> Option<String> {
         if theme.poll() {
             draw(&mut host, &theme, w, h);
         }
-        let Some(event) = markhor_appkit::poll_event(&conn) else { continue };
+        let Some(event) = markhor_appkit::poll_event(&conn) else {
+            if markhor_appkit::take_close_request().is_some() {
+                println!("WM_DELETE_CLOSE app=portal-sheet cancelled=true");
+                return None;
+            }
+            continue;
+        };
         match event {
             Event::Expose(e) if e.window == win && e.count == 0 => {
                 draw(&mut host, &theme, w, h);

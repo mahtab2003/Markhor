@@ -1788,6 +1788,8 @@ fn cli(args: &[String]) -> bool {
 }
 
 fn main() {
+    // Stop the media child on WM_DELETE (appkit).
+    markhor_appkit::manual_close();
     let args: Vec<String> = std::env::args().collect();
     if cli(&args) {
         return;
@@ -1915,7 +1917,14 @@ fn main() {
                 app.draw();
             }
         }
-        let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
+        let Some(event) = markhor_appkit::poll_event(&app.conn) else {
+            if markhor_appkit::take_close_request().is_some() {
+                app.stop_child();
+                println!("WM_DELETE_CLOSE app=player");
+                std::process::exit(0);
+            }
+            continue;
+        };
         app.clip.handle_event(&app.conn, &event);
         if app.menu.is_open() {
             match app.menu.handle_event(&app.conn, &event) {

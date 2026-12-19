@@ -4245,6 +4245,8 @@ impl Notes {
 }
 
 fn main() {
+    // Debounced save must flush on WM_DELETE (appkit).
+    markhor_appkit::manual_close();
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "--list" {
         let meta = load_meta();
@@ -4346,6 +4348,11 @@ fn main() {
             }
         }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else {
+            if markhor_appkit::take_close_request().is_some() {
+                app.save_now();
+                println!("WM_DELETE_CLOSE app=notes saved=true");
+                std::process::exit(0);
+            }
             continue;
         };
         app.clip.handle_event(&app.conn, &event);

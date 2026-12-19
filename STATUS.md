@@ -22672,3 +22672,41 @@ WM, apps) and integrated the same day. No version bump (still
 - Not installed on the test server: an owner Markhor session was
   running there (disconnected RDP, apps open) and we never
   install over a live session. His retest is the gate.
+
+## Dev, unversioned — audit blockers (2026-12-19, no bump, no release)
+
+The one-by-one audit's two blockers, fixed and live-proven on the
+rebuilt test .deb (Xvfb session, compositor off):
+
+- **Shortcuts dead at fresh login.** Root cause proven, not
+  guessed: with input focus None (dead greeter / torn-down session
+  / last client dying) the X server never activates passive root
+  key grabs, the WM established no initial focus, and a desktop
+  left click took none either. The WM now owns no-client focus:
+  desktop focused at startup, on empty Place, last close/minimise,
+  Mission Deck exit and desktop click, plus a 1 s heal that only
+  reclaims None. Proof: focus preset to None, zero clicks —
+  Super+Space, Ctrl+Space and Mission Deck all fired; still alive
+  after the last app closed and on an empty Place. Fallback focus
+  also stops un-minimising / cross-Place yanking.
+- **Own apps ignored WM_DELETE_WINDOW** (none advertised it; the
+  red dot was kill_client). Appkit contract: WM_PROTOCOLS on every
+  normal window, clean exit by default (apps save on edit), manual
+  teardown where real — Notes flushes the 500 ms debounce (proven:
+  typed text survived an immediate close), Player/Music/Podcasts
+  stop the media child, annotate saves marks, portal sheets cancel
+  properly, Get Info closes alone instead of taking Minder down.
+  All 20 own apps tested closed exit 0 in the proof session.
+- Quick wins: Weather hard-coded city removed ("No location yet",
+  IP geolocation rejected on privacy/VPN grounds; widget too);
+  Maps settled partial tile failure was silent white gaps — now
+  muted "Tile unavailable" tiles + "12 of 15 tiles couldn't load"
+  pill with Retry; Places everywhere (Mission Deck pills,
+  _NET_DESKTOP_NAMES, panel, Settings labels). Contacts Ctrl+N
+  proven creating+saving with no click once focus is right
+  (editor scroll reset + log added); Zoom traffic lights were in
+  the audit shot (96 red-dot px measured in the re-proof) — no
+  change needed.
+- **626 tests passed / 0 failed.** Test .deb rebuilt, same
+  test20261219 name, new checksum. Not a release; the QEMU
+  full-audit gate and the owner's retest still stand.

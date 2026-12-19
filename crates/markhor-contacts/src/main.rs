@@ -3139,6 +3139,8 @@ impl Contacts {
                 self.load_editor();
                 self.focus = Some(0);
                 self.status = "New contact — fill in and Save".into();
+                self.editor_scroll = 0;
+                println!("CONTACTS_NEW focus=0");
             }
             "group:new" => {
                 self.dialog = Some(Dialog::prompt("New Group", "Group name:", "", "group:new"));

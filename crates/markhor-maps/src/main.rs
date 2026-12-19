@@ -583,6 +583,27 @@ fn loading_pill_w(w: i32, label_w: f64) -> f64 {
     (label_w + 52.0).min((w - 32).max(0) as f64).max(0.0)
 }
 
+/// What the partial-tile pill must say, if anything
+/// (2026-12-19 audit: 3 of 12 tiles loaded, the rest a
+/// white grid, and once the fetches settled NO message at
+/// all — the pill only existed while loading). Returns
+/// (label, offer_retry). No tiles at all is the full veil's
+/// job, not the pill's.
+fn tile_notice(loaded: usize, total: usize, loading: usize, failed: usize) -> Option<(String, bool)> {
+    if loaded == 0 || total == 0 {
+        return None;
+    }
+    if loading > 0 && failed > 0 {
+        Some((format!("Loading tiles… {loaded} of {total} · {failed} couldn't load"), false))
+    } else if loading > 0 {
+        Some((format!("Loading tiles… {loaded} of {total}"), false))
+    } else if failed > 0 {
+        Some((format!("{failed} of {total} tiles couldn't load — check your connection"), true))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 struct Pin {
     lat: f64,
@@ -1077,6 +1098,7 @@ impl Maps {
             ctx.save().unwrap();
             ctx.rectangle(0.0, map_y as f64, w as f64, map_h as f64);
             ctx.clip();
+            let failed_tiles = self.failed.lock().unwrap().clone();
             let mut any_tile = false;
             for ty in y0..=y1 {
                 for tx in x0..=x1 {
@@ -1097,12 +1119,16 @@ impl Maps {
                             // the old white placeholder grid.
                         }
                         _ => {
-                            // Offline / loading placeholder tile
-                            // (some tiles present — honest gaps).
-                            markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
+                            // Missing tile: a muted wash, never
+                            // blank white (which reads as a broken
+                            // window), and a failed tile says so.
+                            markhor_render::set(&ctx, t.colors.c(&t.colors.text_secondary).with_alpha(0.14));
                             ctx.rectangle(dx, dy, TILE, TILE);
                             let _ = ctx.fill();
                             markhor_render::stroke_rounded(&ctx, dx + 0.5, dy + 0.5, TILE - 1.0, TILE - 1.0, 0.0, t.colors.c(&t.colors.border), 1.0);
+                            if failed_tiles.contains(&(self.zoom, tx, ty)) {
+                                markhor_render::draw_text_box(&ctx, dx + 8.0, dy + TILE / 2.0 - 8.0, TILE - 16.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Tile unavailable", true);
+                            }
                         }
                     }
                 }
@@ -1213,19 +1239,26 @@ impl Maps {
                         markhor_render::fill_rounded(&ctx, bar_x, bar_y, bar_w * tiles_loaded as f64 / tiles_total as f64, 4.0, m.radius_xs / 2.0, t.colors.c(&t.colors.accent));
                     }
                 }
-            } else if tiles_loading > 0 {
-                // Partial load: small pill only — loaded tiles
-                // underneath stay fully visible.
-                let label = format!("Loading tiles… {} of {}", tiles_loaded, tiles_total);
+            } else if let Some((label, retry)) = tile_notice(tiles_loaded, tiles_total, tiles_loading, tiles_failed) {
+                // Partial load or partial failure: small pill
+                // only — loaded tiles underneath stay fully
+                // visible, and a settled failure offers Retry
+                // instead of silently leaving gaps.
                 let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &label);
-                let pill_w = loading_pill_w(w, tw);
-                let pill_h = 32.0;
+                let retry_w = if retry { markhor_appkit::button_width(&ctx, "Retry", &m) } else { 0 };
+                let pill_w = loading_pill_w(w, tw + if retry { retry_w as f64 + 12.0 } else { 0.0 });
+                let pill_h = 36.0;
                 let pill_x = (w as f64 - pill_w) / 2.0;
                 let pill_y = h as f64 - pill_h - m.spacing_lg as f64 - 18.0;
-                markhor_render::fill_rounded(&ctx, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, t.colors.c(&t.colors.background).with_alpha(0.94));
+                markhor_render::fill_rounded(&ctx, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, t.colors.c(&t.colors.background).with_alpha(0.96));
                 markhor_render::stroke_rounded(&ctx, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
-                draw_spinner(&ctx, pill_x + 18.0, pill_y + pill_h / 2.0, 7.0);
-                markhor_render::draw_text_box_vcenter(&ctx, pill_x + 32.0, pill_y, (pill_w - 40.0).max(0.0), pill_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                if tiles_loading > 0 {
+                    draw_spinner(&ctx, pill_x + 18.0, pill_y + pill_h / 2.0, 7.0);
+                }
+                markhor_render::draw_text_box_vcenter(&ctx, pill_x + 32.0, pill_y, (pill_w - 40.0 - if retry { retry_w as f64 + 8.0 } else { 0.0 }).max(0.0), pill_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                if retry {
+                    markhor_appkit::button(&ctx, &mut self.hits, (pill_x + pill_w - retry_w as f64 - 6.0) as i32, (pill_y + 4.0) as i32, retry_w, "Retry", false, "tiles:retry", &m, &t);
+                }
             }
             ctx.restore().unwrap();
             // Toolbar (v0.0.196 bounded: exact at
@@ -2243,5 +2276,20 @@ mod tests {
         assert_eq!(parse_transitous(&v).unwrap_err(), "no-coverage");
         assert_eq!(iso_hhmm("2026-12-11T17:21:00Z"), "17:21Z");
         assert_eq!(transit_cache_key(52.525, 13.369, 52.52, 13.405), "52.5250,13.3690->52.5200,13.4050");
+    }
+}
+
+#[cfg(test)]
+mod tile_notice_tests {
+    #[test]
+    fn settled_partial_failure_is_never_silent() {
+        // The audit shot: 3 of 12, rest failed, nothing loading.
+        let (label, retry) = super::tile_notice(3, 12, 0, 9).unwrap();
+        assert!(label.contains("9 of 12"), "{label}");
+        assert!(retry);
+        assert_eq!(super::tile_notice(3, 12, 9, 0).unwrap().1, false);
+        assert!(super::tile_notice(3, 12, 5, 4).unwrap().0.contains("couldn't load"));
+        assert_eq!(super::tile_notice(12, 12, 0, 0), None);
+        assert_eq!(super::tile_notice(0, 12, 0, 12), None); // full veil
     }
 }

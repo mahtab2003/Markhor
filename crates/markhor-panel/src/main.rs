@@ -644,7 +644,7 @@ impl Panel {
             for d in 0..n_desktops {
                 if d != cur_desktop {
                     win_items.push(Item {
-                        label: format!("Move to Space {}", d + 1),
+                        label: format!("Move to Place {}", d + 1),
                         action: format!("win-move-space:{}", d),
                         enabled: true,
                     });

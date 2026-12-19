@@ -2542,6 +2542,8 @@ impl Pods {
 }
 
 fn main() {
+    // Stop the media child on WM_DELETE (appkit).
+    markhor_appkit::manual_close();
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--add-feed" {
         match fetch_feed(&args[2]) {
@@ -2850,7 +2852,14 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                 }
             }
         }
-        let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
+        let Some(event) = markhor_appkit::poll_event(&app.conn) else {
+            if markhor_appkit::take_close_request().is_some() {
+                app.save_progress_now(); app.player.stop();
+                println!("WM_DELETE_CLOSE app=podcasts");
+                std::process::exit(0);
+            }
+            continue;
+        };
         app.clip.handle_event(&app.conn, &event);
         if app.menu.is_open() {
             match app.menu.handle_event(&app.conn, &event) {

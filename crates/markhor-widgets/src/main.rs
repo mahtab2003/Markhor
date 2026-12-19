@@ -240,7 +240,7 @@ fn weather_for(name: &str) -> Option<(String, f64, String, String, i64)> {
 
 /// ALL configured locations with cache data, in configured order
 /// (v0.0.9 item 4 — the widget used to show only the first). Falls
-/// back to the default location when nothing is configured.
+/// Empty when nothing is configured.
 fn weather_all() -> Vec<(String, f64, String, String, i64)> {
     let cfg = markhor_core::read_toml_json(&markhor_core::config_file("weather.toml"));
     let names: Vec<String> = cfg
@@ -252,7 +252,7 @@ fn weather_all() -> Vec<(String, f64, String, String, i64)> {
                 .collect()
         })
         .unwrap_or_default();
-    let names = if names.is_empty() { vec!["Lahore".to_string()] } else { names };
+    // No hard-coded city: unconfigured shows the widget empty state.
     names.iter().filter_map(|n| weather_for(n)).collect()
 }
 

@@ -51,9 +51,11 @@ fn load_places() -> (Vec<Place>, bool) {
             }
         }
     }
-    if out.is_empty() {
-        out.push(Place { name: "Lahore".into(), lat: 31.558, lon: 74.35071 });
-    }
+    // No hard-coded home city (2026-12-19 audit: every fresh
+    // profile opened on the same baked-in city). No location
+    // until the user adds one — the empty state says so. IP
+    // geolocation was rejected: it phones a third party with
+    // the user's address and is wrong on VPNs.
     let fahrenheit = v.get("fahrenheit").and_then(|x| x.as_bool()).unwrap_or(false);
     (out, fahrenheit)
 }
@@ -1495,6 +1497,11 @@ impl Weather {
     }
 
     fn start_fetch(&mut self) {
+        if self.places.get(self.selected).is_none() {
+            self.loading = false;
+            self.data = None;
+            return;
+        }
         // A fetch (incl. place change, which clears data first)
         // restarts the hourly strip at Now. The print flag is
         // cleared here when there is no data to print yet, and by
@@ -1529,6 +1536,7 @@ impl Weather {
     }
 
     fn load_cache(&mut self) {
+        if self.places.get(self.selected).is_none() { self.data = None; return; }
         let place = &self.places[self.selected];
         let v = markhor_appkit::load_json(&cache_path(place));
         if let Some(d) = v.get("data") {
@@ -1549,6 +1557,7 @@ impl Weather {
     /// index and (for US places) NWS alerts on worker threads;
     /// offline, fall back to the cached index/alerts and say so.
     fn start_radar(&mut self) {
+        if self.places.get(self.selected).is_none() { return; }
         // v0.0.88: a place change / refresh restarts the
         // alerts strip at the first alert.
         self.alerts_scroll = 0;
@@ -1683,7 +1692,7 @@ impl Weather {
         if self.radar_zoom == 0 {
             self.radar_zoom = m.weather_radar_zoom.clamp(3, 12);
         }
-        let place = self.places[self.selected].clone();
+        let Some(place) = self.places.get(self.selected).cloned() else { return };
         let map_y = 58;
         let map_h = (self.h - map_y - 150).max(120);
         // Map frame.
@@ -2109,7 +2118,27 @@ impl Weather {
             // Main.
             let px = sw + 28;
             let pw = w - px - 24;
-            let place = self.places[self.selected].clone();
+            let Some(place) = self.places.get(self.selected).cloned() else {
+                // Fresh profile: no location yet, honestly.
+                let g = weather_empty_geom(px, pw, 0,
+                    markhor_render::text_size(&ctx, &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal,
+                        "Search for your city under Add location and click a result.").0.ceil() as i32,
+                    h, &m);
+                if self.empty_log != "no-location" {
+                    println!("WEATHER_NO_LOCATION places=0");
+                    self.empty_log = "no-location".into();
+                }
+                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "markhor-weather",
+                    "No location yet",
+                    "Search for your city under Add location and click a result. Markhor does not guess where you live.",
+                    g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
+                if !self.status.is_empty() {
+                    markhor_render::draw_text_box_vcenter(&ctx, px as f64, status_band_top(h, &m) as f64, status_max_w(w, px, m.spacing_lg), m.weather_status_band_height.clamp(0, h.max(0)) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+                }
+                markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
+                return;
+            };
             // v0.0.160: header buttons sized to their
             // measured canonical labels, right-anchored;
             // the place title bounds before them.
@@ -2149,7 +2178,7 @@ impl Weather {
                     println!("WEATHER_EMPTY {}", log);
                     self.empty_log = log;
                 }
-                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "weather-few-clouds", "No forecast available", hint, g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
+                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "markhor-weather", "No forecast available", hint, g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, g.retry_x, g.retry_y, g.retry_w, "Retry", true, "refresh", &m, &t);
             }
             if !self.status.is_empty() {
@@ -2459,7 +2488,8 @@ impl Weather {
             save_places(&self.places, self.fahrenheit);
             println!("WEATHER_UNITS fahrenheit={}", self.fahrenheit);
         } else if action == "copy-summary" {
-            let text = format!("{} {}", self.places[self.selected].name, self.data.as_ref().map(|d| self.temp(d["current"]["temperature_2m"].as_f64().unwrap_or(0.0))).unwrap_or_default());
+            let Some(place) = self.places.get(self.selected) else { self.draw(); return };
+            let text = format!("{} {}", place.name, self.data.as_ref().map(|d| self.temp(d["current"]["temperature_2m"].as_f64().unwrap_or(0.0))).unwrap_or_default());
             self.clip.set_text(&self.conn, &text);
             self.status = "Summary copied".into();
         } else if let Some(i) = action.strip_prefix("result:").and_then(|s| s.parse::<usize>().ok()) {

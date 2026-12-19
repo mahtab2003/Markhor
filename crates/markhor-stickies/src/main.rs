@@ -358,6 +358,9 @@ impl StickyNotes {
             AtomEnum::STRING.into(),
             class,
         );
+        // WM_DELETE quits Stickies cleanly; notes are already
+        // persisted on every edit and return on next launch.
+        markhor_appkit::advertise_wm_delete(&self.conn, win);
         let _ = self.conn.map_window(win);
         markhor_appkit::appmenu::publish(&self.conn, win, &stickies_menus(Some(note)));
         self.wins.insert(

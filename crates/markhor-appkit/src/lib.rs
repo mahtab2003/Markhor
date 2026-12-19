@@ -226,6 +226,7 @@ pub fn open_window_sized(
     // test). The declared WindowSize (or the bounded
     // fallback) is published before mapping.
     set_size_hints(&conn, win, size);
+    advertise_wm_delete(&conn, win);
     if std::env::var(geo_env).is_ok() {
         // Explicit geometry (proofs): the WM must not replace
         // it with the saved per-app size.
@@ -238,6 +239,74 @@ pub fn open_window_sized(
     let _ = conn.map_window(win);
     let _ = conn.flush();
     (conn, win, gw, gh)
+}
+
+
+// --- WM_DELETE_WINDOW --------------------------------------------------------
+//
+// 2026-12-19 audit blocker: every first-party app ignored
+// WM_DELETE_WINDOW (xdotool windowclose closed 0 of 21).
+// None advertised WM_PROTOCOLS and none handled the
+// ClientMessage, so markhor-wm's red dot fell back to
+// kill_client — the app died by X disconnect, and logout /
+// another WM / any polite tool could not close it at all.
+//
+// Contract: every normal window advertises WM_DELETE_WINDOW
+// (open_window does it; the own-window apps call
+// advertise_wm_delete). poll_event intercepts the message:
+// by default the process exits 0 (apps here save on edit,
+// so there is nothing to flush). An app with real teardown
+// — Notes' debounced save, a media child to stop, annotate
+// marks to write — calls manual_close() once and checks
+// take_close_request() when poll_event returns None.
+
+thread_local! {
+    static CLOSE_MANUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLOSE_REQUESTED: std::cell::Cell<Option<Window>> = const { std::cell::Cell::new(None) };
+    static WM_ATOMS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+fn wm_atoms(conn: &Conn) -> Option<(u32, u32)> {
+    if let Some(a) = WM_ATOMS.with(|c| c.get()) {
+        return Some(a);
+    }
+    let protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok()?.reply().ok()?.atom;
+    let delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").ok()?.reply().ok()?.atom;
+    WM_ATOMS.with(|c| c.set(Some((protocols, delete))));
+    Some((protocols, delete))
+}
+
+/// Advertise WM_DELETE_WINDOW in WM_PROTOCOLS (before mapping).
+pub fn advertise_wm_delete(conn: &Conn, win: Window) {
+    use x11rb::wrapper::ConnectionExt as _;
+    if let Some((protocols, delete)) = wm_atoms(conn) {
+        let _ = conn.change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[delete]);
+    }
+}
+
+/// Pure ICCCM check: a WM_PROTOCOLS ClientMessage whose first
+/// data word is WM_DELETE_WINDOW.
+pub fn is_wm_delete(type_: u32, data0: u32, protocols: u32, delete: u32) -> bool {
+    protocols != 0 && type_ == protocols && data0 == delete
+}
+
+/// The window a WM_DELETE_WINDOW event asks to close, if this
+/// event is one. For raw event loops (Files, Settings).
+pub fn wm_delete_window_of(conn: &Conn, event: &Event) -> Option<Window> {
+    let Event::ClientMessage(e) = event else { return None };
+    let (protocols, delete) = wm_atoms(conn)?;
+    is_wm_delete(e.type_, e.data.as_data32()[0], protocols, delete).then_some(e.window)
+}
+
+/// Opt out of poll_event's default clean exit: the app checks
+/// take_close_request() itself and does its own teardown.
+pub fn manual_close() {
+    CLOSE_MANUAL.with(|c| c.set(true));
+}
+
+/// The pending WM_DELETE target, if one arrived (manual mode).
+pub fn take_close_request() -> Option<Window> {
+    CLOSE_REQUESTED.with(|c| c.take())
 }
 
 /// Poll one event with a small sleep; None = nothing right now.
@@ -254,7 +323,19 @@ pub fn open_window_sized(
 /// instead; a GUI app has nothing to do without its display.
 pub fn poll_event(conn: &Conn) -> Option<Event> {
     match conn.poll_for_event() {
-        Ok(Some(e)) => Some(e),
+        Ok(Some(e)) => {
+            if let Some(win) = wm_delete_window_of(conn, &e) {
+                if CLOSE_MANUAL.with(|c| c.get()) {
+                    CLOSE_REQUESTED.with(|c| c.set(Some(win)));
+                    return None;
+                }
+                markhor_core::log("markhor-appkit", &format!("WM_DELETE_CLOSE win={win:#x}"));
+                println!("WM_DELETE_CLOSE win={win:#x}");
+                let _ = conn.flush();
+                std::process::exit(0);
+            }
+            Some(e)
+        }
         Ok(None) => {
             std::thread::sleep(std::time::Duration::from_millis(20));
             None
@@ -2017,4 +2098,16 @@ pub mod appmenu {
     }
 
     pub fn _unused(_: AtomEnum) {}
+}
+
+#[cfg(test)]
+mod wm_delete_tests {
+    #[test]
+    fn only_the_real_icccm_message_closes() {
+        // WM_PROTOCOLS=10, WM_DELETE_WINDOW=11, WM_TAKE_FOCUS=12.
+        assert!(super::is_wm_delete(10, 11, 10, 11));
+        assert!(!super::is_wm_delete(10, 12, 10, 11)); // take-focus
+        assert!(!super::is_wm_delete(99, 11, 10, 11)); // other message
+        assert!(!super::is_wm_delete(0, 0, 0, 0));     // atoms unresolved
+    }
 }
