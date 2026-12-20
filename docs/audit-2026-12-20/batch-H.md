@@ -1,0 +1,155 @@
+# Batch H — Settings 2/2 (S14-138..274)
+
+HEAD 187ab40, Phase 1 audit only, no product edits, no release/bump. Method: code trace control->token/command->consumer for every row; Xvfb :98 1280x720 throwaway HOME demo Alex (fixture passwd/group/LightDM/sysfs battery/autostart/apps/notify), prebuilt target/debug binaries (newer than sources at HEAD), Light+Dark shots for 18 pages + font20 sample + live flips via SETTINGS_HOST_GEOM clicks + fake failing apt/powerprofilesctl + real lock. Scripts batch-H-harness.py, batch-H-flips.py; 65 screenshots shots-H/. Unit binaries: settings 34, core 52, search 4, session 15 passed; scripts/audit-settings-wiring.sh 132 OK (grep-level only - several failures below pass it). Not low-spec QEMU; destructive/auth/hardware rows UNTESTABLE, never run on host.
+
+Counts: {'PASS': 79, 'FAIL': 38, 'UNTESTABLE': 19, 'NA': 1} of 137
+
+## Release-blocking / headline failures
+
+- S14-269 CRITICAL system disk unprotected: Format on every partition incl. LUKS/LVM root container; Power Off internal system disk.
+- S14-255/250/251/254 Software Update: apt error proven to say 'Up to date', no refresh, no list, no offline state; S14-249 font20 overlap.
+- S14-161 notification history clear resurrected by daemon memory.
+- S14-212 autologin off does not clear lightdm.conf value.
+- S14-139/140/171 cursor 'applied live' false in apps/root size.
+- S14-141-143 xinput not packaged; 142 trackpad break bug. S14-258/266 udisks2/gio not packaged but buttons offered.
+- S14-216 dead polkit login-item toggle. S14-239 timezone modal 2.9s UI freeze (484 date spawns). S14-256 Storage blank >7s. S14-243 clock format menu-bar only. S14-271/274 no X server, no licence/credits.
+
+## Rows
+
+- S14-138 **PASS** Settings > Mouse & Trackpad — window resize grab px — Live: +x3 wrote metrics resize_border=8 resize_corner=17; markhor-wm reads resize_border in zone hit-testing. shots-H/mouse-flipped.png Notes: Clamp 3-12.
+- S14-139 **FAIL** Settings > Mouse & Trackpad — cursor theme modal — Modal live (2 themes, preview, shots-H/cursor-theme-modal.png), theme.toml write; WM re-dresses root only. appkit apply_cursor_name early-returns on same name and never invalidates cached CursorTheme, so running apps keep old cursor despite status 'applied live' (controls.rs:378).
+- S14-140 **FAIL** Settings > Mouse & Trackpad — cursor size — Live: cursor_size 24->28 in theme.toml, but WM re-dress is gated on cursor_theme change only (markhor-wm:5296); appkit same-name early return. Root/apps do not resize live despite 'applied live'; applies on hover-zone/restart.
+- S14-141 **FAIL** Settings > Mouse & Trackpad — natural scrolling — Code wired xinput set-prop+mouse.toml+session re-apply, honest absent message in shot, but xinput is in neither Depends nor Recommends (scripts/package.sh:139-140; x11-xserver-utils does not ship xinput), so fresh install likely has no control. Hardware untested.
+- S14-142 **FAIL** Settings > Mouse & Trackpad — tap to click — As 141 plus snap bug: collect mouse breaks when natural+accel found (settings:4210), without requiring tapping - mouse enumerated before trackpad hides Tap to click on a real laptop.
+- S14-143 **FAIL** Settings > Mouse & Trackpad — acceleration speed and profile — Accel speed/profile wired+session re-apply, but xinput not packaged (141). Profile row shown whenever xinput exists even if no libinput prop, current defaults Adaptive regardless of device state.
+- S14-144 **PASS** Settings > Mouse & Trackpad — pointer test box — Pointer box+speed+double-click test in page_mouse/event loop (mouse_pos/speed, dbl_last vs double_click_ms); box visible shots-H/mouse-light.png Notes: Not motion-driven in harness.
+- S14-145 **FAIL** Settings > Mouse & Trackpad — no trackpad: trackpad rows honest — xinput-absent state honest; with xinput and no trackpad tapping row silently absent with no explanation, and 142 break bug can hide a present trackpad.
+- S14-146 **PASS** Settings > Scrolling & Pagination — page itself — shots-H/scrolling-light/dark/font20.png clean, segmented rows reflow at font20.
+- S14-147 **PASS** Settings > Scrolling & Pagination — scroll direction Natural/Traditional — Live Traditional; scroll_factor sign in theme; wheel-down x3 in Settings login page scroll 0->96->192->288.
+- S14-148 **PASS** Settings > Scrolling & Pagination — smooth scrolling — Live off in metrics; Files (smooth branches) and Launcher/Markpad page animation consume. Notes: Settings itself scrolls instantly regardless.
+- S14-149 **PASS** Settings > Scrolling & Pagination — scroll bars Always/Automatic/When scrolling — Live Always; scrollbar_shown consumers across Settings/apps/appkit.
+- S14-150 **PASS** Settings > Scrolling & Pagination — click in scroll bar Jump to page/position — Live position; scrollbar_click_scroll in Settings sidebar/notif/content + apps.
+- S14-151 **PASS** Settings > Scrolling & Pagination — scroll speed — Live 1.0->1.5; scroll_factor magnitude.
+- S14-152 **FAIL** Settings > Scrolling & Pagination — verified in Settings, Minder, Markpad pages — Direction/speed/bars verified Settings; Minder code consumes all; but Settings ignores smooth_scrolling, Markpad wheel uses only sign of scroll_factor (speed/smooth page step unchanged, launcher:2054) and has no scroll bars. Claim of one model everywhere is partial.
+- S14-153 **PASS** Settings > Battery — page itself — shots-H/battery-light/dark/fixture.png Notes: No-battery wording says 'not supported by this battery (no charge_control_end_threshold in sysfs)' - raw sysfs, no battery.
+- S14-154 **PASS** Settings > Battery — level/health/state real or no-battery state — Sysfs fixture live: 37%, Discharging, 80% health, 4000/5000mAh, 123 cycles, 11.40V, 30.5C; no-battery state clean. Notes: Missing capacity would print Charge: -1%.
+- S14-155 **PASS** Settings > Battery — power profile modal — Fake powerprofilesctl: Balanced-change row; modal validates against list then set, errors surfaced. Notes: Real ppd hardware unproven; ppd_present= binary exists even if daemon dead.
+- S14-156 **UNTESTABLE** Settings > Battery — charge limit where supported — Fixture slider 80% shown; commit is pkexec tee to sysfs threshold on release. Notes: No real battery/pkexec; not run on host.
+- S14-157 **PASS** Settings > Battery — Low Power Mode automatically + threshold — Fixture rows present; battery.toml low_power_auto/threshold, session low_power_tick latched powerprofilesctl set power-saver, re-arms charging. Notes: Harness click was below card fold, flip not claimed live; real discharge unproven.
+- S14-158 **PASS** Settings > Battery — sleep/idle rows as offered — Lock/saver idle real lock.toml steppers; suspend-after-idle explicitly named not wired.
+- S14-159 **FAIL** Settings > Privacy & Security — page itself — shots-H/privacy-light.png: broken wrap with huge mid-sentence gaps ('Settings        reports', 'machine;        Markhor') from literal continuation spaces in strings.
+- S14-160 **PASS** Settings > Privacy & Security — analytics none statement true — Grep: no telemetry/analytics client; network use is weather/maps/currency/store user-facing only.
+- S14-161 **FAIL** Settings > Privacy & Security — notification history location and Clear… — Clear deletes notifications.json only; markhor-notify keeps history in memory (load once, save on next notif), so Notice Center still shows it and next notification rewrites cleared history.
+- S14-162 **PASS** Settings > Privacy & Security — notifications by app switches — Same notify.toml disabled_apps; live Mail off on Notifications page, notify drops disabled.
+- S14-163 **PASS** Settings > Privacy & Security — camera/microphone honest limit text — Honest X11/app limit text, no fake switches.
+- S14-164 **PASS** Settings > Privacy & Security — sharing/remote login status real — systemctl is-active ssh/sshd, smbd/smb; VM shot off/off matches inactive. Notes: Unit missing/no-bus also reads 'off'; no start/stop offered, stated.
+- S14-165 **FAIL** Settings > Accessibility — page itself — shots-H/accessibility-font20.png: stepper values truncated '24...'/'20...' at largest text; light/dark normal clean.
+- S14-166 **PASS** Settings > Accessibility — Reduce Motion — Live flipped true in metrics.toml; consumer animations_on/motion_ms all shell. shots-H/accessibility-flipped.png
+- S14-167 **PASS** Settings > Accessibility — Reduce Transparency — Live flipped true in metrics.toml; consumer effective translucency/veil/dock alphas. shots-H/accessibility-flipped.png
+- S14-168 **PASS** Settings > Accessibility — Increase Contrast — Live flipped true in metrics.toml; consumer theme apply_accessibility secondary text/borders. shots-H/accessibility-flipped.png
+- S14-169 **PASS** Settings > Accessibility — Differentiate Without Colour — Live flipped true in metrics.toml; consumer Control Hub checkmarks. shots-H/accessibility-flipped.png Notes: Only Control Hub for differentiate.
+- S14-170 **PASS** Settings > Accessibility — colour mode modal — Colour modal -> mode: same Theme::set_mode as Appearance; light/dark shots all pages.
+- S14-171 **FAIL** Settings > Accessibility — cursor size — Same cursor-size defect as 140 (written, not live re-dressed).
+- S14-172 **PASS** Settings > Accessibility — text size — font_size clamp 10-20 metrics; font20 shots prove shell/Settings reflow (with defects noted per page).
+- S14-173 **FAIL** Settings > Accessibility — each verified on shell + app, not only Settings — Reduce Motion/Contrast broad, but Differentiate only Control Hub, Transparency only frosted shell surfaces, cursor stale in apps (139/140). Not each on shell+app.
+- S14-174 **PASS** Settings > Lock Screen — page itself — shots-H/lockscreen-light/dark.png
+- S14-175 **PASS** Settings > Lock Screen — lock after idle — Live lock_idle_minutes=5.0; session idle watcher MIT-SCREEN-SAVER spawns markhor-lock.
+- S14-176 **PASS** Settings > Lock Screen — saver after idle — Live saver_idle_minutes=1.0; session spawns saver, lock wins/kills saver.
+- S14-177 **PASS** Settings > Lock Screen — require password to wake — Live require_password=false; saver dismiss reads lock.toml.
+- S14-178 **PASS** Settings > Lock Screen — Lock Now — host:lock-now spawns markhor-lock; real lock launched in Xvfb, LOCK_READY, shots-H/real-lock-centre-card.png Notes: Bare PATH name (installed ok); spawn success only, lock failure after spawn not surfaced.
+- S14-179 **FAIL** Settings > Login Screen — page itself — shots-H/login-screen-font20.png: 'Centr...', 'Left M...', 'Balanced - ch...'; fixed 200+220/398+70 controls overflow 417px content at font20. Normal clean.
+- S14-180 **PASS** Settings > Login Screen — presets Classic/Centre Card/Left Minimal/Minimal — Live Centre Card preset wrote full login.toml and real lock matched layout; other presets in core login.rs with unit tests.
+- S14-181 **PASS** Settings > Login Screen — box position, offsets, style, alignment, spacing — position/offsets/style/alignment/density in core login_layout_font, clamped offsets; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-182 **PASS** Settings > Login Screen — box opacity and radius — box_opacity/box_radius card paint in lock+preview; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-183 **PASS** Settings > Login Screen — custom picture choose/clear, size, shape, ring — open panel choose/clear, size/shape/ring in lock; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-184 **PASS** Settings > Login Screen — greeting save — greeting field seeded from login.toml, save trim 80 chars, lock paints; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-185 **PASS** Settings > Login Screen — password field style — input_style paint_login_field shared; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-186 **PASS** Settings > Login Screen — clock position/format/size/weight/font, seconds — clock position/format/size/weight/font/seconds: core strftime+family, lock date subprocess; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-187 **PASS** Settings > Login Screen — date format — date_format core strftime; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-188 **PASS** Settings > Login Screen — background wallpaper/gradient/solid, own wallpaper, dim — wallpaper/gradient/solid, own image panel, blur+dim in lock; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-189 **PASS** Settings > Login Screen — logo size/position/style — logo size/position/variant layout+lock; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-190 **PASS** Settings > Login Screen — accent — accent_hex lock/preview; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-191 **PASS** Settings > Login Screen — power buttons and chips toggles — power buttons real systemctl verbs in lock, keyboard/session chips; visible real-lock shot; login.toml single source, lock reloads cfg. Notes: Individual extremes code/unit verified, not each clicked.
+- S14-192 **FAIL** Settings > Login Screen — live preview matches real lock — Layout matches (shared login_layout_font, centre-card shots) but preview does not blur (scrim only, admitted in code) while real lock is heavily frost-blurred - visibly different; sample 17:45/Dec17, hardcoded US chip, preview cache key omits desktop wallpaper/.face/font so can go stale.
+- S14-193 **PASS** Settings > Login Screen — Lock Now to See It — Same host:lock-now; real lock shot.
+- S14-194 **PASS** Settings > Login Screen — Reset Defaults — login-reset writes {} login.toml, clears greeting; defaults in LoginCfg.
+- S14-195 **PASS** Settings > Notifications — page itself — shots-H/notifications-light/dark/empty.png; 12 seeded apps, list scrollbar. Notes: Two scrollbars (list+content); Send Test partly below fold initially.
+- S14-196 **PASS** Settings > Notifications — Do Not Disturb — Live dnd=true; notify show_banner gates dnd()+focus schedule.
+- S14-197 **PASS** Settings > Notifications — per-app switches (seen apps, scroll) — Live disabled_apps=[Mail]; seen apps from notify-apps.json, scroll viewport code.
+- S14-198 **PASS** Settings > Notifications — Send Test Notification — notify-send Markhor test, honest error if absent; libnotify-bin in Recommends. Notes: No session bus/daemon in harness, banner not photographed. Test while DND on shows nothing with no explanation.
+- S14-199 **PASS** Settings > Notifications — no-apps-yet state — shots-H/notifications-empty.png
+- S14-200 **PASS** Settings > Moonlight — page itself — shots-H/spotlight-light/dark.png
+- S14-201 **PASS** Settings > Moonlight — Applications — Live apps=false search.toml; search() reads per query.
+- S14-202 **PASS** Settings > Moonlight — Files & Notes — files toggle gates notes/contacts/home walk in search(). Notes: Contacts also hidden under Files & Notes, unlabelled.
+- S14-203 **PASS** Settings > Moonlight — Calculator & Conversions — Live calculator=false; calc+convert gated.
+- S14-204 **UNTESTABLE** Settings > Moonlight — each verified in Moonlight itself — Consumer is markhor-search::search read per query + unit tests pass; Moonlight UI itself not driven in this batch (no WM session).
+- S14-205 **FAIL** Settings > Users — page itself — shots-H/users-font20.png: 'Alex Demo - A...','Sam Sa...','Remo...', header overlap/truncation. Also users list silently take(10).
+- S14-206 **PASS** Settings > Users — current user real, picture change/remove — Fixture passwd/group live: Alex Demo Administrator, initials, Change Picture panel/.face remove code. shots-H/users-light.png
+- S14-207 **UNTESTABLE** Settings > Users — full name apply — Own: terminal chfn -f; other: pkexec usermod -c; validation 1-64 no colon/comma. Notes: Real account/pkexec not touched. Snap refresh fired immediately, may re-read before terminal finishes.
+- S14-208 **UNTESTABLE** Settings > Users — account type (admin/standard) with auth — pkexec usermod -aG/gpasswd -d, only-admin guard. Notes: Admin detection sudo/wheel/admin; not run.
+- S14-209 **UNTESTABLE** Settings > Users — password change — Terminal passwd / pkexec passwd, Settings never handles password. Notes: Terminal flow, not mac-style sheet.
+- S14-210 **UNTESTABLE** Settings > Users — add user — Validated name, terminal pkexec useradd -m. Notes: No shell specified (Debian default /bin/sh), locked password until separate Password step, no full name/type at creation.
+- S14-211 **UNTESTABLE** Settings > Users — remove user (QEMU throwaway only) — Confirm, refuses self/root, terminal pkexec userdel, home kept. Notes: QEMU throwaway required; none in batch. No check target still regular user at execute.
+- S14-212 **FAIL** Settings > Users — automatic login toggle — Toggle off writes LightDM drop-in OMITTING autologin-user; if lightdm.conf sets it (fixture does), omission does not clear it and own parser re-reads on. Also no autologin-session set.
+- S14-213 **UNTESTABLE** Settings > Users — guest session toggle — allow-guest explicit in drop-in; default assumed true when unset. Notes: Debian LightDM guest-account support not verified; two pkexec prompts possible (install -d + tee).
+- S14-214 **PASS** Settings > Users — unauthorised/cancelled auth changes nothing — Privileged writes only inside pkexec/timedatectl jobs; cancel returns error, confirm cancel clears pending. Code inspected.
+- S14-215 **PASS** Settings > Login Items — page itself — shots-H/login-items-light/dark.png
+- S14-216 **FAIL** Settings > Login Items — list real autostart entries — Real XDG list, but markhor-polkit-agent/lxpolkit shown as normal enabled toggles while session autostart_commands always filters them (live: polkit shadow written, no effect on supervised agent) - dead toggle. Only ~/.config + /etc/xdg, no XDG_CONFIG_DIRS, no add item.
+- S14-217 **PASS** Settings > Login Items — toggle off shadows in ~/.config/autostart, system untouched — Live Chat off: user shadow Hidden=true, system untouched by construction. Notes: Shadow rewrite loses TryExec/delay/quoting/OnlyShowIn etc (Name/Exec only, Exec split_whitespace).
+- S14-218 **PASS** Settings > Login Items — toggle on restores — set_autostart_enabled true + session unit test roundtrip. Notes: Restores reduced shadow, not original file (217).
+- S14-219 **PASS** Settings > Login Items — hidden reasons shown — Live: 'hidden (only for GNOME)', 'hidden (replaced by Markhor)'; toggle explains, writes nothing.
+- S14-220 **PASS** Settings > Login Items — empty state — Empty state code; seeded shot non-empty.
+- S14-221 **PASS** Settings > Default Apps — page itself — shots-H/default-apps-light/dark.png Notes: 'None set' even when system/xdg default exists - only ~/.config/mimeapps.list read.
+- S14-222 **PASS** Settings > Default Apps — Web browser — Live modal Apply: mimeapps.list http/https/text-html=demo-browser.desktop. shots-H/default-app-modal.png
+- S14-223 **PASS** Settings > Default Apps — Mail — Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); mailto candidates.
+- S14-224 **PASS** Settings > Default Apps — File manager — Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); inode/directory; Minder desktop declares it.
+- S14-225 **PASS** Settings > Default Apps — Text editor — Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); text/plain only.
+- S14-226 **PASS** Settings > Default Apps — Image viewer — Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); png/jpeg/gif/webp/svg written as a set. Notes: Candidate matching ANY mime gets ALL category mimes (e.g. svg to app not declaring svg).
+- S14-227 **PASS** Settings > Default Apps — PDF viewer — Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); application/pdf; Preview declares it.
+- S14-228 **FAIL** Settings > Default Apps — choice honoured by Minder/Moonlight/xdg-open — Minder honours mimeapps for files before Preview, Moonlight xdg-open; but Minder directories ignore file-manager default, text editor only text/plain (code/markdown mimes miss), browser may be overridden by $BROWSER/xdg settings, system defaults not shown.
+- S14-229 **PASS** Settings > Default Apps — no-candidates state — (no apps installed) label; modal open-empty status 'No choices available'.
+- S14-230 **PASS** Settings > Printers & Scanners — page itself — shots-H/printers-light/dark.png no-CUPS clean.
+- S14-231 **FAIL** Settings > Printers & Scanners — printer list, default, Make Default — No CUPS here; code: cups_present=lpstat binary, lpstat errors unwrap_or_default => CUPS client present but server down reads 'Print service is present; no printers configured'. Default via lpoptions validated.
+- S14-232 **UNTESTABLE** Settings > Printers & Scanners — Test Page — lp -d queue stdin test page. Notes: No printer/CUPS.
+- S14-233 **UNTESTABLE** Settings > Printers & Scanners — Remove… — Confirm then pkexec lpadmin -x. Notes: No CUPS.
+- S14-234 **UNTESTABLE** Settings > Printers & Scanners — print queue and Cancel Job — lpstat -o parse (unit), cancel job id, >10 noted. Notes: No CUPS.
+- S14-235 **PASS** Settings > Printers & Scanners — scanners list — Honest scanimage-absent; parse_scanimage unit test.
+- S14-236 **UNTESTABLE** Settings > Printers & Scanners — add printer by IPP/socket address, invalid address — Name/scheme validation, pkexec lpadmin -m everywhere. Notes: Driverless 'everywhere' will fail many socket/usb/lpd queues despite schemes offered; no CUPS to test invalid address.
+- S14-237 **FAIL** Settings > Printers & Scanners — no CUPS state honest — lpstat absent honest (shot), but server-down state faked as present/no printers (231); queue 'No jobs waiting' also shown with no print service.
+- S14-238 **FAIL** Settings > Date & Time — page itself — shots-H/date-time-light.png clean, but 'Now: ...:51' from 15s-TTL snap while page redraws 1s - seconds stale up to 15s.
+- S14-239 **FAIL** Settings > Date & Time — time zone modal (human names, search) — 484 human names+search+preview live, but open took 2.9s on fast VM (one date subprocess per zone, synchronous UI freeze; low-spec worse). Current empty when timedatectl bus fails though page shows UTC from /etc/localtime.
+- S14-240 **UNTESTABLE** Settings > Date & Time — Automatic time (NTP) — timedatectl set-ntp direct (own polkit), state None honest in VM. Notes: No systemd bus.
+- S14-241 **UNTESTABLE** Settings > Date & Time — manual date/time picker, Now, Set Date & Time… with auth — Calendar/steppers/Now live in shot; set-time via timedatectl, NTP-off noted. Notes: Auth/real clock not touched; minutes step 5 only.
+- S14-242 **PASS** Settings > Date & Time — 24/12-hour, show seconds — panel.toml clock_24h/clock_seconds; panel format strings.
+- S14-243 **FAIL** Settings > Date & Time — clock everywhere updates — Only menu bar consumes clock_24h. Saver +%H:%M, widgets +%H:%M hardcoded, lock has separate login.toml format, Clock app own. Timezone via date subprocesses does update.
+- S14-244 **PASS** Settings > Language & Region — page itself — shots-H/language-light/dark.png
+- S14-245 **FAIL** Settings > Language & Region — language & region modal (human names, never en_US.utf8 as label) — Labels friendly, but modal shows 'Current: C.UTF-8', 'Locale en_US.utf8' detail by construction, and duplicate 'System default (English)' rows (C/POSIX/current) in shots-H/locale-modal.png. Only generated locales, no install path.
+- S14-246 **FAIL** Settings > Language & Region — formats follow where claimed — LANG exported next login so date subprocesses localize, but Markhor UI strings hardcoded English, Rust number/size formats not locale-aware, no region separate from language.
+- S14-247 **PASS** Settings > Language & Region — Keyboard… link — page:keyboard link.
+- S14-248 **PASS** Settings > Language & Region — applies next login as stated — language.toml; session apply_language_env before spawn, invalid ignored, LC_ALL note logged.
+- S14-249 **FAIL** Settings > Software Update — page itself — shots-H/software-update-font20.png: buttons at fixed y=132 overlap wrapped text, 'Check for Up...','Open Markho...'.
+- S14-250 **FAIL** Settings > Software Update — Check for Updates (real apt state) — Real apt list --upgradable count=163 live, but no apt update/refresh - stale lists presented as check; synchronous on UI thread; apt CLI unstable.
+- S14-251 **FAIL** Settings > Software Update — updates listed honestly — Count only, packages never listed in Settings.
+- S14-252 **PASS** Settings > Software Update — Open Markhor Store — Launches markhor-store. Notes: Without --updates though store supports it - lands Browse, not Updates tab the text promises.
+- S14-253 **NA** Settings > Software Update — confirm/cancel sheets — No install action in Settings; confirm sheets belong to Store batch.
+- S14-254 **FAIL** Settings > Software Update — offline state — No network/offline detection; offline stale apt lists read as current.
+- S14-255 **FAIL** Settings > Software Update — no fake 'up to date' on error — PROVEN live: fake apt exit 100 + stderr => 'Up to date - no upgradable packages' (shots-H/software-update-apt-error.png). unwrap_or(0), exit status ignored.
+- S14-256 **FAIL** Settings > Storage — page itself — Still 'Reading disks and measuring usage...' at ~7s (shots-H/storage-light.png): lsblk waits for bounded du of /usr,/opt,home etc; loaded by 18s. Low-spec page blank for seconds, no progress/cancel.
+- S14-257 **PASS** Settings > Storage — disks/partitions real sizes and usage — Loaded shot real lsblk sizes, df system volume, du categories labelled approximate. Notes: Partitions take(16); labels 'Disk - 161 GB' no device name, mounted-at truncated.
+- S14-258 **FAIL** Settings > Storage — mount/unmount/eject — Unmount/Format buttons offered with udisksctl absent (loaded shot); mount/unmount/eject have no backend-presence check (only LUKS unlock does), udisks2 not in Depends/Recommends. Swap-off partition would get Mount.
+- S14-259 **FAIL** Settings > Storage — partitioning info — Partitioning... button only sets a status line telling user to use fdisk; no partition table/GPT info shown.
+- S14-260 **UNTESTABLE** Settings > Storage — format (throwaway QEMU disk only, confirm sheet) — Format modal+confirm+pkexec mkfs, mounted check at execute. Notes: Throwaway QEMU disk only; see 269 protection failure. No label/options, whole-disk format not offered.
+- S14-261 **UNTESTABLE** Settings > Storage — check filesystem — Read-only e2fsck -n/fsck.fat -n/xfs_repair -n/btrfs check --readonly, mounted refused. Notes: pkexec/real fs not run; report truncated by status band.
+- S14-262 **UNTESTABLE** Settings > Storage — grow/resize where offered — Grow only resize2fs/btrfs max/xfs_growfs, shrink guidance honest. Notes: Not run; grow_argv doesn't check tool exists.
+- S14-263 **UNTESTABLE** Settings > Storage — rename label — Label validation per fs, e2label/xfs_admin/btrfs/fatlabel/ntfslabel pkexec. Notes: XFS label while mounted will fail; not run.
+- S14-264 **UNTESTABLE** Settings > Storage — LUKS unlock/lock (throwaway) — udisksctl unlock key-file stdin/no-user-interaction, pw cleared; lock confirm. Notes: No LUKS throwaway; Lock offered even when not unlocked.
+- S14-265 **FAIL** Settings > Storage — TRIM — systemctl is-enabled any error => 'disabled' (masked/missing/no-bus too) and Run TRIM shown for enabled/disabled without checking fstrim exists.
+- S14-266 **FAIL** Settings > Storage — Empty Trash… — Confirm+gio trash --empty, but gio (libglib2.0-bin) not in Depends/Recommends and absent here - button offered, cannot work on minimal install.
+- S14-267 **PASS** Settings > Storage — Open Cache Folder — xdg-open ~/.cache code. Notes: xdg-utils not declared; folder may not exist; not clicked.
+- S14-268 **PASS** Settings > Storage — SMART/health where available, honest absence — udisks SMART/smartctl -H, honest not-available line per disk.
+- S14-269 **FAIL** Settings > Storage — system disk protected from destructive actions — CRITICAL: Format... on EVERY partition incl mounted and the 161GB partition under this VM's workspace (shots-H/storage-loaded.png); only direct mountpoint check at confirm, so LUKS/LVM/RAID container of running root (mountpoint empty), EFI/boot unmounted, are mkfs -F targets. Power Off Disk offered for internal non-removable incl system disk; unmount offered for /home,/boot. No ancestry/system protection.
+- S14-270 **PASS** Settings > About — page itself — shots-H/about-light/dark.png
+- S14-271 **FAIL** Settings > About — device, CPU, RAM, disk, OS, Markhor version, X server — all real — Device/CPU/RAM/disk/OS/kernel/Markhor 0.1.4 real (shot+report), but X server version absent from AboutInfo/page/report. Display 'screen' lowercase, hostname empty in report.
+- S14-272 **PASS** Settings > About — Software Update…/Storage…/Displays…/Language…/Date & Time… links — All five page: links present with geom.
+- S14-273 **PASS** Settings > About — Copy System Report (paste and read it) — Live clipboard read back via xclip: full report Markhor 0.1.4, chip, memory, storage bytes, OS, kernel, theme. Notes: Includes serial if readable + username - no warning before sharing.
+- S14-274 **FAIL** Settings > About — licence/credits reachable — Only '0.1.4 (GPL-3.0-or-later)' text; no licence text, credits, THIRD_PARTY or link reachable from About.

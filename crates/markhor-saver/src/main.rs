@@ -136,7 +136,7 @@ impl Saver {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         let clock = std::process::Command::new("date")
-            .arg("+%H:%M")
+            .arg(markhor_core::clock_date_fmt()) // S14-243
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
@@ -261,6 +261,15 @@ fn main() {
     )
     .expect("saver window");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-saver");
+    // S10-010: the Dock drew OVER the saver. _MARKHOR_LOCK
+    // is the signal the Dock already unmaps for (lock
+    // screen), and ABOVE keeps its restack below us.
+    if let Ok(atoms) = markhor_x11::Atoms::load(&conn) {
+        markhor_x11::set_cardinal(&conn, win, atoms.markhor_lock, &[1]);
+        let _ = conn.change_property(PropMode::REPLACE, win,
+            atoms.net_wm_state, AtomEnum::ATOM, 32, 1,
+            &atoms.net_wm_state_above.to_ne_bytes());
+    }
     let _ = conn.map_window(win);
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
@@ -336,6 +345,8 @@ fn main() {
         if last_draw.elapsed() >= std::time::Duration::from_secs(1) {
             last_draw = std::time::Instant::now();
             saver.theme.poll();
+            let _ = saver.conn.configure_window(saver.win,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
             saver.draw();
         } else if event.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(30));

@@ -100,6 +100,16 @@ fn fetch_forecast(place: &Place) -> Option<serde_json::Value> {
     Some(std::mem::take(wrapped.get_mut("data").unwrap()))
 }
 
+/// 2026-12-20 audit S13-188 (RELEASE BLOCKER): the action
+/// dispatch matched `strip_prefix("place:")` before the
+/// exact-match block, so "place:add" was swallowed, "add"
+/// failed the usize parse, and Search / Enter / the menu
+/// were all dead -- a fresh user could add NO location.
+/// Only a NUMERIC suffix is a place selection.
+fn place_index(action: &str) -> Option<usize> {
+    action.strip_prefix("place:")?.parse::<usize>().ok()
+}
+
 fn geocode_multi(query: &str) -> Vec<Place> {
     let q: String = query.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=5", q.trim().replace(' ', "%20"));
@@ -878,14 +888,19 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
     // strip (left of the bottom card row, never under
     // its ink: heading ~120 px, cards start px+294).
     let heading_block = font_line + spacing_xs + small_line + spacing_sm;
-    let strip_y = (cards_end + spacing_md)
-        .max(details_y + font_line + spacing_xl + heading_block);
+    // S13-195: at 20 pt the generous chain pushed the
+    // whole 10-day list below the status band (heading
+    // only, no rows). Large text keeps real line boxes
+    // but drops the decorative air between blocks.
+    let big = font_size > 14.0;
+    let strip_y = (cards_end + if big { spacing_xs } else { spacing_md })
+        .max(details_y + font_line + if big { spacing_sm } else { spacing_xl } + heading_block);
     let next_y = strip_y - (small_line + spacing_sm);
     let hourly_y = next_y - (font_line + spacing_xs);
     // Strip cell: label at spacing_sm (paint agrees),
     // icon, temp, precip each on a full line box.
     let strip_icon_off = spacing_sm + small_line;
-    let strip_temp_off = strip_icon_off + 28 + spacing_xs;
+    let strip_temp_off = strip_icon_off + if big { 20 } else { 28 } + spacing_xs;
     let strip_precip_off = strip_temp_off + font_line;
     let strip_h = strip_precip_off + small_line + spacing_xs;
     let detail_y = strip_y + strip_h + spacing_sm;
@@ -1205,7 +1220,7 @@ fn pane_text_w(pw: i32, inset: i32) -> i32 {
 /// wheel all take this one fn.
 fn weather_sidebar_w(w: i32, m: &markhor_theme::Metrics) -> i32 {
     let reserve = m.weather_main_min_width.max(0) + 52;
-    m.weather_sidebar_width
+    (m.weather_sidebar_width + (m.font_size-11.0).max(0.0) as i32 * 12)
         .min((w - reserve).max(m.weather_sidebar_min_width.max(0)))
         .clamp(0, w.max(0))
 }
@@ -2098,10 +2113,8 @@ impl Weather {
                 self.hits.push(row.up_x, y, row.ctl_w, rh, &format!("place:up:{}", i));
                 markhor_render::draw_text_box_vcenter(&ctx, (row.down_x + 2) as f64, y as f64, (row.ctl_w - 2).max(0) as f64, rh as f64, &m.font_family, m.caption_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "↓", true);
                 self.hits.push(row.down_x, y, row.ctl_w, rh, &format!("place:down:{}", i));
-                if self.places.len() > 1 {
-                    markhor_render::draw_text_box_vcenter(&ctx, (row.remove_x + 2) as f64, y as f64, (row.ctl_w - 2).max(0) as f64, rh as f64, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
-                    self.hits.push(row.remove_x, y, row.remove_w, rh, &format!("place:remove:{}", i));
-                }
+                markhor_render::draw_text_box_vcenter(&ctx, (row.remove_x + 2) as f64, y as f64, (row.ctl_w - 2).max(0) as f64, rh as f64, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
+                self.hits.push(row.remove_x, y, row.remove_w, rh, &format!("place:remove:{}", i));
                 self.hits.push(8, y, row.place_w, rh, &format!("place:{}", i));
                 y += places_pitch(&m);
             }
@@ -2520,31 +2533,35 @@ impl Weather {
             }
         } else if let Some(i) = action.strip_prefix("place:remove:") {
             if let Ok(i) = i.parse::<usize>() {
-                if self.places.len() > 1 && i < self.places.len() {
-                    self.places.remove(i);
+                // The LAST location can go too (audit
+                // S13-188): the app returns to its honest
+                // "No location yet" empty state.
+                if i < self.places.len() {
+                    let gone = self.places.remove(i);
                     // Keep the selection on the same place
                     // (absolute indices shift under it); the
                     // scroll offset is clamped in draw().
                     if i < self.selected {
                         self.selected -= 1;
                     } else if self.selected >= self.places.len() {
-                        self.selected = self.places.len() - 1;
+                        self.selected = self.places.len().saturating_sub(1);
                     }
                     save_places(&self.places, self.fahrenheit);
                     self.data = None;
+                    self.results.clear();
+                    self.status = format!("Removed {}", gone.name);
+                    println!("WEATHER_REMOVE name={} places={}", gone.name, self.places.len());
                     self.start_fetch();
                 }
             }
-        } else if let Some(i) = action.strip_prefix("place:") {
-            if let Ok(i) = i.parse::<usize>() {
-                if i != self.selected && i < self.places.len() {
-                    self.selected = i;
-                    self.data = None;
-                    self.status.clear();
-                    self.start_fetch();
-                    if self.view_radar {
-                        self.start_radar();
-                    }
+        } else if let Some(i) = place_index(action) {
+            if i != self.selected && i < self.places.len() {
+                self.selected = i;
+                self.data = None;
+                self.status.clear();
+                self.start_fetch();
+                if self.view_radar {
+                    self.start_radar();
                 }
             }
         } else {
@@ -2562,6 +2579,7 @@ impl Weather {
                     let q = self.f_add.trim().to_string();
                     if !q.is_empty() {
                         self.results = geocode_multi(&q);
+                        println!("WEATHER_SEARCH query={} results={}", q, self.results.len());
                         self.status = if self.results.is_empty() {
                             format!("No results for {} (offline, or no match)", q)
                         } else {
@@ -2584,10 +2602,8 @@ impl Weather {
         }
         self.menu_place = Some(i);
         let mut items = vec![MenuItem::new("Refresh", "ctx:refresh"), MenuItem::new("Move Up", "ctx:up"), MenuItem::new("Move Down", "ctx:down")];
-        if self.places.len() > 1 {
-            items.push(MenuItem::separator());
-            items.push(MenuItem::new("Remove Location", "ctx:remove"));
-        }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Remove Location", "ctx:remove"));
         self.menu.open(&self.conn, x, y, items);
         println!("WEATHER_MENU idx={}", i);
     }
@@ -2699,12 +2715,35 @@ fn cli(args: &[String]) -> bool {
     }
 }
 
+
+/// 2026-12-20 audit S13-195: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1120), mix(540, 660))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (140, 80, 860, 600), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (140, 80, 860, 600), window_size());
     let theme = LiveTheme::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let (rtx, rrx) = std::sync::mpsc::channel();
@@ -2785,6 +2824,9 @@ fn main() {
     markhor_core::log("markhor-weather", "WEATHER_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
@@ -3053,6 +3095,17 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn place_add_is_not_a_place_index() {
+        // S13-188: "place:add" must reach the add handler.
+        assert_eq!(place_index("place:add"), None);
+        assert_eq!(place_index("place:remove:1"), None);
+        assert_eq!(place_index("place:up:1"), None);
+        assert_eq!(place_index("place:0"), Some(0));
+        assert_eq!(place_index("place:12"), Some(12));
+        assert_eq!(place_index("refresh"), None);
+    }
+
     /// Synthetic forecast: `n` hourly entries from 2026-12-01T00:00,
     /// temperature == entry index so the start offset is visible.
     /// `full` adds the optional hourly arrays; without it this is
@@ -3267,7 +3320,7 @@ mod tests {
         // top (564) into the status text; now 6.
         let mut m17 = markhor_theme::Metrics::default();
         m17.font_size = 17.0;
-        assert_eq!(daily_visible_rows(600, &m17), 2); // 2026-12-17: real lines, pitch 35, rest scroll
+        assert_eq!(daily_visible_rows(600, &m17), 3); // S13-195: large text drops decorative air, one more row
         assert!(last_bottom(600, &m17) <= status_band_top(600, &m17));
         assert!(last_bottom(560, &m17) <= status_band_top(560, &m17));
         // Token-driven: a taller band reserves more.
@@ -3428,7 +3481,7 @@ mod tests {
         assert_eq!(daily_pitch(&m17), 35);
         // v0.0.207: 6, not 7 — the 7th row crossed
         // the status band (see band test).
-        assert_eq!(daily_visible_rows(600, &m17), 2); // 2026-12-17: real lines, pitch 35, rest scroll
+        assert_eq!(daily_visible_rows(600, &m17), 3); // S13-195: large text drops decorative air, one more row
         // Narrow 640, pw=350: daily label ellipsises,
         // bounds never negative.
         let g = weather_header_daily_geometry(640, 350, 12, 10, 91, 63, 105, 39, 126, 142);
@@ -3529,16 +3582,16 @@ mod tests {
         assert!(g.cards_x_off + 2 * g.card_w + 12 <= 610);
         assert_eq!(g.card_text_max, 100.0);
         assert_eq!((g.label_y, g.details_y, g.hourly_y, g.next_y),
-                   (130, 165, 242, 277));
+                   (130, 165, 234, 269));
         assert_eq!(g.hero_temp_size, 40.0);
         assert_eq!((g.card_h, g.card_value_off, g.addloc_off),
                    (78, 39, 35));
-        assert!(g.strip_y >= g.cards_top + 3 * g.card_h + 2 * 8 + 12);
+        assert!(g.strip_y >= g.cards_top + 3 * g.card_h + 2 * 8 + 4);
         // v0.0.161: strip/detail/daily shift down,
         // precip stays inside the strip, Add-location
         // block grows upward.
-        assert_eq!((g.strip_y, g.strip_h, g.strip_precip_off), (312, 129, 98));
-        assert_eq!((g.detail_y, g.daily_heading_y, g.daily_top), (449, 488, 523));
+        assert_eq!((g.strip_y, g.strip_h, g.strip_precip_off), (304, 121, 90));
+        assert_eq!((g.detail_y, g.daily_heading_y, g.daily_top), (433, 472, 507));
         assert_eq!((g.addloc_search_off, g.addloc_block_h), (71, 121));
         // A label wider than the yield cap
         // ellipsises: cards floor at 110.

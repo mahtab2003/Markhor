@@ -1,0 +1,961 @@
+[
+ {
+  "id": "S14-138",
+  "item": "Settings > Mouse & Trackpad \u2014 window resize grab px",
+  "verdict": "PASS",
+  "evidence": "Live: +x3 wrote metrics resize_border=8 resize_corner=17; markhor-wm reads resize_border in zone hit-testing. shots-H/mouse-flipped.png",
+  "notes": "Clamp 3-12."
+ },
+ {
+  "id": "S14-139",
+  "item": "Settings > Mouse & Trackpad \u2014 cursor theme modal",
+  "verdict": "FAIL",
+  "evidence": "Modal live (2 themes, preview, shots-H/cursor-theme-modal.png), theme.toml write; WM re-dresses root only. appkit apply_cursor_name early-returns on same name and never invalidates cached CursorTheme, so running apps keep old cursor despite status 'applied live' (controls.rs:378).",
+  "notes": ""
+ },
+ {
+  "id": "S14-140",
+  "item": "Settings > Mouse & Trackpad \u2014 cursor size",
+  "verdict": "FAIL",
+  "evidence": "Live: cursor_size 24->28 in theme.toml, but WM re-dress is gated on cursor_theme change only (markhor-wm:5296); appkit same-name early return. Root/apps do not resize live despite 'applied live'; applies on hover-zone/restart.",
+  "notes": ""
+ },
+ {
+  "id": "S14-141",
+  "item": "Settings > Mouse & Trackpad \u2014 natural scrolling",
+  "verdict": "FAIL",
+  "evidence": "Code wired xinput set-prop+mouse.toml+session re-apply, honest absent message in shot, but xinput is in neither Depends nor Recommends (scripts/package.sh:139-140; x11-xserver-utils does not ship xinput), so fresh install likely has no control. Hardware untested.",
+  "notes": ""
+ },
+ {
+  "id": "S14-142",
+  "item": "Settings > Mouse & Trackpad \u2014 tap to click",
+  "verdict": "FAIL",
+  "evidence": "As 141 plus snap bug: collect mouse breaks when natural+accel found (settings:4210), without requiring tapping - mouse enumerated before trackpad hides Tap to click on a real laptop.",
+  "notes": ""
+ },
+ {
+  "id": "S14-143",
+  "item": "Settings > Mouse & Trackpad \u2014 acceleration speed and profile",
+  "verdict": "FAIL",
+  "evidence": "Accel speed/profile wired+session re-apply, but xinput not packaged (141). Profile row shown whenever xinput exists even if no libinput prop, current defaults Adaptive regardless of device state.",
+  "notes": ""
+ },
+ {
+  "id": "S14-144",
+  "item": "Settings > Mouse & Trackpad \u2014 pointer test box",
+  "verdict": "PASS",
+  "evidence": "Pointer box+speed+double-click test in page_mouse/event loop (mouse_pos/speed, dbl_last vs double_click_ms); box visible shots-H/mouse-light.png",
+  "notes": "Not motion-driven in harness."
+ },
+ {
+  "id": "S14-145",
+  "item": "Settings > Mouse & Trackpad \u2014 no trackpad: trackpad rows honest",
+  "verdict": "FAIL",
+  "evidence": "xinput-absent state honest; with xinput and no trackpad tapping row silently absent with no explanation, and 142 break bug can hide a present trackpad.",
+  "notes": ""
+ },
+ {
+  "id": "S14-146",
+  "item": "Settings > Scrolling & Pagination \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/scrolling-light/dark/font20.png clean, segmented rows reflow at font20.",
+  "notes": ""
+ },
+ {
+  "id": "S14-147",
+  "item": "Settings > Scrolling & Pagination \u2014 scroll direction Natural/Traditional",
+  "verdict": "PASS",
+  "evidence": "Live Traditional; scroll_factor sign in theme; wheel-down x3 in Settings login page scroll 0->96->192->288.",
+  "notes": ""
+ },
+ {
+  "id": "S14-148",
+  "item": "Settings > Scrolling & Pagination \u2014 smooth scrolling",
+  "verdict": "PASS",
+  "evidence": "Live off in metrics; Files (smooth branches) and Launcher/Markpad page animation consume.",
+  "notes": "Settings itself scrolls instantly regardless."
+ },
+ {
+  "id": "S14-149",
+  "item": "Settings > Scrolling & Pagination \u2014 scroll bars Always/Automatic/When scrolling",
+  "verdict": "PASS",
+  "evidence": "Live Always; scrollbar_shown consumers across Settings/apps/appkit.",
+  "notes": ""
+ },
+ {
+  "id": "S14-150",
+  "item": "Settings > Scrolling & Pagination \u2014 click in scroll bar Jump to page/position",
+  "verdict": "PASS",
+  "evidence": "Live position; scrollbar_click_scroll in Settings sidebar/notif/content + apps.",
+  "notes": ""
+ },
+ {
+  "id": "S14-151",
+  "item": "Settings > Scrolling & Pagination \u2014 scroll speed",
+  "verdict": "PASS",
+  "evidence": "Live 1.0->1.5; scroll_factor magnitude.",
+  "notes": ""
+ },
+ {
+  "id": "S14-152",
+  "item": "Settings > Scrolling & Pagination \u2014 verified in Settings, Minder, Markpad pages",
+  "verdict": "FAIL",
+  "evidence": "Direction/speed/bars verified Settings; Minder code consumes all; but Settings ignores smooth_scrolling, Markpad wheel uses only sign of scroll_factor (speed/smooth page step unchanged, launcher:2054) and has no scroll bars. Claim of one model everywhere is partial.",
+  "notes": ""
+ },
+ {
+  "id": "S14-153",
+  "item": "Settings > Battery \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/battery-light/dark/fixture.png",
+  "notes": "No-battery wording says 'not supported by this battery (no charge_control_end_threshold in sysfs)' - raw sysfs, no battery."
+ },
+ {
+  "id": "S14-154",
+  "item": "Settings > Battery \u2014 level/health/state real or no-battery state",
+  "verdict": "PASS",
+  "evidence": "Sysfs fixture live: 37%, Discharging, 80% health, 4000/5000mAh, 123 cycles, 11.40V, 30.5C; no-battery state clean.",
+  "notes": "Missing capacity would print Charge: -1%."
+ },
+ {
+  "id": "S14-155",
+  "item": "Settings > Battery \u2014 power profile modal",
+  "verdict": "PASS",
+  "evidence": "Fake powerprofilesctl: Balanced-change row; modal validates against list then set, errors surfaced.",
+  "notes": "Real ppd hardware unproven; ppd_present= binary exists even if daemon dead."
+ },
+ {
+  "id": "S14-156",
+  "item": "Settings > Battery \u2014 charge limit where supported",
+  "verdict": "UNTESTABLE",
+  "evidence": "Fixture slider 80% shown; commit is pkexec tee to sysfs threshold on release.",
+  "notes": "No real battery/pkexec; not run on host."
+ },
+ {
+  "id": "S14-157",
+  "item": "Settings > Battery \u2014 Low Power Mode automatically + threshold",
+  "verdict": "PASS",
+  "evidence": "Fixture rows present; battery.toml low_power_auto/threshold, session low_power_tick latched powerprofilesctl set power-saver, re-arms charging.",
+  "notes": "Harness click was below card fold, flip not claimed live; real discharge unproven."
+ },
+ {
+  "id": "S14-158",
+  "item": "Settings > Battery \u2014 sleep/idle rows as offered",
+  "verdict": "PASS",
+  "evidence": "Lock/saver idle real lock.toml steppers; suspend-after-idle explicitly named not wired.",
+  "notes": ""
+ },
+ {
+  "id": "S14-159",
+  "item": "Settings > Privacy & Security \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/privacy-light.png: broken wrap with huge mid-sentence gaps ('Settings        reports', 'machine;        Markhor') from literal continuation spaces in strings.",
+  "notes": ""
+ },
+ {
+  "id": "S14-160",
+  "item": "Settings > Privacy & Security \u2014 analytics none statement true",
+  "verdict": "PASS",
+  "evidence": "Grep: no telemetry/analytics client; network use is weather/maps/currency/store user-facing only.",
+  "notes": ""
+ },
+ {
+  "id": "S14-161",
+  "item": "Settings > Privacy & Security \u2014 notification history location and Clear\u2026",
+  "verdict": "FAIL",
+  "evidence": "Clear deletes notifications.json only; markhor-notify keeps history in memory (load once, save on next notif), so Notice Center still shows it and next notification rewrites cleared history.",
+  "notes": ""
+ },
+ {
+  "id": "S14-162",
+  "item": "Settings > Privacy & Security \u2014 notifications by app switches",
+  "verdict": "PASS",
+  "evidence": "Same notify.toml disabled_apps; live Mail off on Notifications page, notify drops disabled.",
+  "notes": ""
+ },
+ {
+  "id": "S14-163",
+  "item": "Settings > Privacy & Security \u2014 camera/microphone honest limit text",
+  "verdict": "PASS",
+  "evidence": "Honest X11/app limit text, no fake switches.",
+  "notes": ""
+ },
+ {
+  "id": "S14-164",
+  "item": "Settings > Privacy & Security \u2014 sharing/remote login status real",
+  "verdict": "PASS",
+  "evidence": "systemctl is-active ssh/sshd, smbd/smb; VM shot off/off matches inactive.",
+  "notes": "Unit missing/no-bus also reads 'off'; no start/stop offered, stated."
+ },
+ {
+  "id": "S14-165",
+  "item": "Settings > Accessibility \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/accessibility-font20.png: stepper values truncated '24...'/'20...' at largest text; light/dark normal clean.",
+  "notes": ""
+ },
+ {
+  "id": "S14-166",
+  "item": "Settings > Accessibility \u2014 Reduce Motion",
+  "verdict": "PASS",
+  "evidence": "Live flipped true in metrics.toml; consumer animations_on/motion_ms all shell. shots-H/accessibility-flipped.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-167",
+  "item": "Settings > Accessibility \u2014 Reduce Transparency",
+  "verdict": "PASS",
+  "evidence": "Live flipped true in metrics.toml; consumer effective translucency/veil/dock alphas. shots-H/accessibility-flipped.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-168",
+  "item": "Settings > Accessibility \u2014 Increase Contrast",
+  "verdict": "PASS",
+  "evidence": "Live flipped true in metrics.toml; consumer theme apply_accessibility secondary text/borders. shots-H/accessibility-flipped.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-169",
+  "item": "Settings > Accessibility \u2014 Differentiate Without Colour",
+  "verdict": "PASS",
+  "evidence": "Live flipped true in metrics.toml; consumer Control Hub checkmarks. shots-H/accessibility-flipped.png",
+  "notes": "Only Control Hub for differentiate."
+ },
+ {
+  "id": "S14-170",
+  "item": "Settings > Accessibility \u2014 colour mode modal",
+  "verdict": "PASS",
+  "evidence": "Colour modal -> mode: same Theme::set_mode as Appearance; light/dark shots all pages.",
+  "notes": ""
+ },
+ {
+  "id": "S14-171",
+  "item": "Settings > Accessibility \u2014 cursor size",
+  "verdict": "FAIL",
+  "evidence": "Same cursor-size defect as 140 (written, not live re-dressed).",
+  "notes": ""
+ },
+ {
+  "id": "S14-172",
+  "item": "Settings > Accessibility \u2014 text size",
+  "verdict": "PASS",
+  "evidence": "font_size clamp 10-20 metrics; font20 shots prove shell/Settings reflow (with defects noted per page).",
+  "notes": ""
+ },
+ {
+  "id": "S14-173",
+  "item": "Settings > Accessibility \u2014 each verified on shell + app, not only Settings",
+  "verdict": "FAIL",
+  "evidence": "Reduce Motion/Contrast broad, but Differentiate only Control Hub, Transparency only frosted shell surfaces, cursor stale in apps (139/140). Not each on shell+app.",
+  "notes": ""
+ },
+ {
+  "id": "S14-174",
+  "item": "Settings > Lock Screen \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/lockscreen-light/dark.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-175",
+  "item": "Settings > Lock Screen \u2014 lock after idle",
+  "verdict": "PASS",
+  "evidence": "Live lock_idle_minutes=5.0; session idle watcher MIT-SCREEN-SAVER spawns markhor-lock.",
+  "notes": ""
+ },
+ {
+  "id": "S14-176",
+  "item": "Settings > Lock Screen \u2014 saver after idle",
+  "verdict": "PASS",
+  "evidence": "Live saver_idle_minutes=1.0; session spawns saver, lock wins/kills saver.",
+  "notes": ""
+ },
+ {
+  "id": "S14-177",
+  "item": "Settings > Lock Screen \u2014 require password to wake",
+  "verdict": "PASS",
+  "evidence": "Live require_password=false; saver dismiss reads lock.toml.",
+  "notes": ""
+ },
+ {
+  "id": "S14-178",
+  "item": "Settings > Lock Screen \u2014 Lock Now",
+  "verdict": "PASS",
+  "evidence": "host:lock-now spawns markhor-lock; real lock launched in Xvfb, LOCK_READY, shots-H/real-lock-centre-card.png",
+  "notes": "Bare PATH name (installed ok); spawn success only, lock failure after spawn not surfaced."
+ },
+ {
+  "id": "S14-179",
+  "item": "Settings > Login Screen \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/login-screen-font20.png: 'Centr...', 'Left M...', 'Balanced - ch...'; fixed 200+220/398+70 controls overflow 417px content at font20. Normal clean.",
+  "notes": ""
+ },
+ {
+  "id": "S14-180",
+  "item": "Settings > Login Screen \u2014 presets Classic/Centre Card/Left Minimal/Minimal",
+  "verdict": "PASS",
+  "evidence": "Live Centre Card preset wrote full login.toml and real lock matched layout; other presets in core login.rs with unit tests.",
+  "notes": ""
+ },
+ {
+  "id": "S14-181",
+  "item": "Settings > Login Screen \u2014 box position, offsets, style, alignment, spacing",
+  "verdict": "PASS",
+  "evidence": "position/offsets/style/alignment/density in core login_layout_font, clamped offsets; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-182",
+  "item": "Settings > Login Screen \u2014 box opacity and radius",
+  "verdict": "PASS",
+  "evidence": "box_opacity/box_radius card paint in lock+preview; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-183",
+  "item": "Settings > Login Screen \u2014 custom picture choose/clear, size, shape, ring",
+  "verdict": "PASS",
+  "evidence": "open panel choose/clear, size/shape/ring in lock; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-184",
+  "item": "Settings > Login Screen \u2014 greeting save",
+  "verdict": "PASS",
+  "evidence": "greeting field seeded from login.toml, save trim 80 chars, lock paints; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-185",
+  "item": "Settings > Login Screen \u2014 password field style",
+  "verdict": "PASS",
+  "evidence": "input_style paint_login_field shared; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-186",
+  "item": "Settings > Login Screen \u2014 clock position/format/size/weight/font, seconds",
+  "verdict": "PASS",
+  "evidence": "clock position/format/size/weight/font/seconds: core strftime+family, lock date subprocess; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-187",
+  "item": "Settings > Login Screen \u2014 date format",
+  "verdict": "PASS",
+  "evidence": "date_format core strftime; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-188",
+  "item": "Settings > Login Screen \u2014 background wallpaper/gradient/solid, own wallpaper, dim",
+  "verdict": "PASS",
+  "evidence": "wallpaper/gradient/solid, own image panel, blur+dim in lock; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-189",
+  "item": "Settings > Login Screen \u2014 logo size/position/style",
+  "verdict": "PASS",
+  "evidence": "logo size/position/variant layout+lock; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-190",
+  "item": "Settings > Login Screen \u2014 accent",
+  "verdict": "PASS",
+  "evidence": "accent_hex lock/preview; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-191",
+  "item": "Settings > Login Screen \u2014 power buttons and chips toggles",
+  "verdict": "PASS",
+  "evidence": "power buttons real systemctl verbs in lock, keyboard/session chips; visible real-lock shot; login.toml single source, lock reloads cfg.",
+  "notes": "Individual extremes code/unit verified, not each clicked."
+ },
+ {
+  "id": "S14-192",
+  "item": "Settings > Login Screen \u2014 live preview matches real lock",
+  "verdict": "FAIL",
+  "evidence": "Layout matches (shared login_layout_font, centre-card shots) but preview does not blur (scrim only, admitted in code) while real lock is heavily frost-blurred - visibly different; sample 17:45/Dec17, hardcoded US chip, preview cache key omits desktop wallpaper/.face/font so can go stale.",
+  "notes": ""
+ },
+ {
+  "id": "S14-193",
+  "item": "Settings > Login Screen \u2014 Lock Now to See It",
+  "verdict": "PASS",
+  "evidence": "Same host:lock-now; real lock shot.",
+  "notes": ""
+ },
+ {
+  "id": "S14-194",
+  "item": "Settings > Login Screen \u2014 Reset Defaults",
+  "verdict": "PASS",
+  "evidence": "login-reset writes {} login.toml, clears greeting; defaults in LoginCfg.",
+  "notes": ""
+ },
+ {
+  "id": "S14-195",
+  "item": "Settings > Notifications \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/notifications-light/dark/empty.png; 12 seeded apps, list scrollbar.",
+  "notes": "Two scrollbars (list+content); Send Test partly below fold initially."
+ },
+ {
+  "id": "S14-196",
+  "item": "Settings > Notifications \u2014 Do Not Disturb",
+  "verdict": "PASS",
+  "evidence": "Live dnd=true; notify show_banner gates dnd()+focus schedule.",
+  "notes": ""
+ },
+ {
+  "id": "S14-197",
+  "item": "Settings > Notifications \u2014 per-app switches (seen apps, scroll)",
+  "verdict": "PASS",
+  "evidence": "Live disabled_apps=[Mail]; seen apps from notify-apps.json, scroll viewport code.",
+  "notes": ""
+ },
+ {
+  "id": "S14-198",
+  "item": "Settings > Notifications \u2014 Send Test Notification",
+  "verdict": "PASS",
+  "evidence": "notify-send Markhor test, honest error if absent; libnotify-bin in Recommends.",
+  "notes": "No session bus/daemon in harness, banner not photographed. Test while DND on shows nothing with no explanation."
+ },
+ {
+  "id": "S14-199",
+  "item": "Settings > Notifications \u2014 no-apps-yet state",
+  "verdict": "PASS",
+  "evidence": "shots-H/notifications-empty.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-200",
+  "item": "Settings > Moonlight \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/spotlight-light/dark.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-201",
+  "item": "Settings > Moonlight \u2014 Applications",
+  "verdict": "PASS",
+  "evidence": "Live apps=false search.toml; search() reads per query.",
+  "notes": ""
+ },
+ {
+  "id": "S14-202",
+  "item": "Settings > Moonlight \u2014 Files & Notes",
+  "verdict": "PASS",
+  "evidence": "files toggle gates notes/contacts/home walk in search().",
+  "notes": "Contacts also hidden under Files & Notes, unlabelled."
+ },
+ {
+  "id": "S14-203",
+  "item": "Settings > Moonlight \u2014 Calculator & Conversions",
+  "verdict": "PASS",
+  "evidence": "Live calculator=false; calc+convert gated.",
+  "notes": ""
+ },
+ {
+  "id": "S14-204",
+  "item": "Settings > Moonlight \u2014 each verified in Moonlight itself",
+  "verdict": "UNTESTABLE",
+  "evidence": "Consumer is markhor-search::search read per query + unit tests pass; Moonlight UI itself not driven in this batch (no WM session).",
+  "notes": ""
+ },
+ {
+  "id": "S14-205",
+  "item": "Settings > Users \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/users-font20.png: 'Alex Demo - A...','Sam Sa...','Remo...', header overlap/truncation. Also users list silently take(10).",
+  "notes": ""
+ },
+ {
+  "id": "S14-206",
+  "item": "Settings > Users \u2014 current user real, picture change/remove",
+  "verdict": "PASS",
+  "evidence": "Fixture passwd/group live: Alex Demo Administrator, initials, Change Picture panel/.face remove code. shots-H/users-light.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-207",
+  "item": "Settings > Users \u2014 full name apply",
+  "verdict": "UNTESTABLE",
+  "evidence": "Own: terminal chfn -f; other: pkexec usermod -c; validation 1-64 no colon/comma.",
+  "notes": "Real account/pkexec not touched. Snap refresh fired immediately, may re-read before terminal finishes."
+ },
+ {
+  "id": "S14-208",
+  "item": "Settings > Users \u2014 account type (admin/standard) with auth",
+  "verdict": "UNTESTABLE",
+  "evidence": "pkexec usermod -aG/gpasswd -d, only-admin guard.",
+  "notes": "Admin detection sudo/wheel/admin; not run."
+ },
+ {
+  "id": "S14-209",
+  "item": "Settings > Users \u2014 password change",
+  "verdict": "UNTESTABLE",
+  "evidence": "Terminal passwd / pkexec passwd, Settings never handles password.",
+  "notes": "Terminal flow, not mac-style sheet."
+ },
+ {
+  "id": "S14-210",
+  "item": "Settings > Users \u2014 add user",
+  "verdict": "UNTESTABLE",
+  "evidence": "Validated name, terminal pkexec useradd -m.",
+  "notes": "No shell specified (Debian default /bin/sh), locked password until separate Password step, no full name/type at creation."
+ },
+ {
+  "id": "S14-211",
+  "item": "Settings > Users \u2014 remove user (QEMU throwaway only)",
+  "verdict": "UNTESTABLE",
+  "evidence": "Confirm, refuses self/root, terminal pkexec userdel, home kept.",
+  "notes": "QEMU throwaway required; none in batch. No check target still regular user at execute."
+ },
+ {
+  "id": "S14-212",
+  "item": "Settings > Users \u2014 automatic login toggle",
+  "verdict": "FAIL",
+  "evidence": "Toggle off writes LightDM drop-in OMITTING autologin-user; if lightdm.conf sets it (fixture does), omission does not clear it and own parser re-reads on. Also no autologin-session set.",
+  "notes": ""
+ },
+ {
+  "id": "S14-213",
+  "item": "Settings > Users \u2014 guest session toggle",
+  "verdict": "UNTESTABLE",
+  "evidence": "allow-guest explicit in drop-in; default assumed true when unset.",
+  "notes": "Debian LightDM guest-account support not verified; two pkexec prompts possible (install -d + tee)."
+ },
+ {
+  "id": "S14-214",
+  "item": "Settings > Users \u2014 unauthorised/cancelled auth changes nothing",
+  "verdict": "PASS",
+  "evidence": "Privileged writes only inside pkexec/timedatectl jobs; cancel returns error, confirm cancel clears pending. Code inspected.",
+  "notes": ""
+ },
+ {
+  "id": "S14-215",
+  "item": "Settings > Login Items \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/login-items-light/dark.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-216",
+  "item": "Settings > Login Items \u2014 list real autostart entries",
+  "verdict": "FAIL",
+  "evidence": "Real XDG list, but markhor-polkit-agent/lxpolkit shown as normal enabled toggles while session autostart_commands always filters them (live: polkit shadow written, no effect on supervised agent) - dead toggle. Only ~/.config + /etc/xdg, no XDG_CONFIG_DIRS, no add item.",
+  "notes": ""
+ },
+ {
+  "id": "S14-217",
+  "item": "Settings > Login Items \u2014 toggle off shadows in ~/.config/autostart, system untouched",
+  "verdict": "PASS",
+  "evidence": "Live Chat off: user shadow Hidden=true, system untouched by construction.",
+  "notes": "Shadow rewrite loses TryExec/delay/quoting/OnlyShowIn etc (Name/Exec only, Exec split_whitespace)."
+ },
+ {
+  "id": "S14-218",
+  "item": "Settings > Login Items \u2014 toggle on restores",
+  "verdict": "PASS",
+  "evidence": "set_autostart_enabled true + session unit test roundtrip.",
+  "notes": "Restores reduced shadow, not original file (217)."
+ },
+ {
+  "id": "S14-219",
+  "item": "Settings > Login Items \u2014 hidden reasons shown",
+  "verdict": "PASS",
+  "evidence": "Live: 'hidden (only for GNOME)', 'hidden (replaced by Markhor)'; toggle explains, writes nothing.",
+  "notes": ""
+ },
+ {
+  "id": "S14-220",
+  "item": "Settings > Login Items \u2014 empty state",
+  "verdict": "PASS",
+  "evidence": "Empty state code; seeded shot non-empty.",
+  "notes": ""
+ },
+ {
+  "id": "S14-221",
+  "item": "Settings > Default Apps \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/default-apps-light/dark.png",
+  "notes": "'None set' even when system/xdg default exists - only ~/.config/mimeapps.list read."
+ },
+ {
+  "id": "S14-222",
+  "item": "Settings > Default Apps \u2014 Web browser",
+  "verdict": "PASS",
+  "evidence": "Live modal Apply: mimeapps.list http/https/text-html=demo-browser.desktop. shots-H/default-app-modal.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-223",
+  "item": "Settings > Default Apps \u2014 Mail",
+  "verdict": "PASS",
+  "evidence": "Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); mailto candidates.",
+  "notes": ""
+ },
+ {
+  "id": "S14-224",
+  "item": "Settings > Default Apps \u2014 File manager",
+  "verdict": "PASS",
+  "evidence": "Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); inode/directory; Minder desktop declares it.",
+  "notes": ""
+ },
+ {
+  "id": "S14-225",
+  "item": "Settings > Default Apps \u2014 Text editor",
+  "verdict": "PASS",
+  "evidence": "Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); text/plain only.",
+  "notes": ""
+ },
+ {
+  "id": "S14-226",
+  "item": "Settings > Default Apps \u2014 Image viewer",
+  "verdict": "PASS",
+  "evidence": "Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); png/jpeg/gif/webp/svg written as a set.",
+  "notes": "Candidate matching ANY mime gets ALL category mimes (e.g. svg to app not declaring svg)."
+ },
+ {
+  "id": "S14-227",
+  "item": "Settings > Default Apps \u2014 PDF viewer",
+  "verdict": "PASS",
+  "evidence": "Modal candidates from MimeType=, set_default_apps_in preserves other keys (unit test); application/pdf; Preview declares it.",
+  "notes": ""
+ },
+ {
+  "id": "S14-228",
+  "item": "Settings > Default Apps \u2014 choice honoured by Minder/Moonlight/xdg-open",
+  "verdict": "FAIL",
+  "evidence": "Minder honours mimeapps for files before Preview, Moonlight xdg-open; but Minder directories ignore file-manager default, text editor only text/plain (code/markdown mimes miss), browser may be overridden by $BROWSER/xdg settings, system defaults not shown.",
+  "notes": ""
+ },
+ {
+  "id": "S14-229",
+  "item": "Settings > Default Apps \u2014 no-candidates state",
+  "verdict": "PASS",
+  "evidence": "(no apps installed) label; modal open-empty status 'No choices available'.",
+  "notes": ""
+ },
+ {
+  "id": "S14-230",
+  "item": "Settings > Printers & Scanners \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/printers-light/dark.png no-CUPS clean.",
+  "notes": ""
+ },
+ {
+  "id": "S14-231",
+  "item": "Settings > Printers & Scanners \u2014 printer list, default, Make Default",
+  "verdict": "FAIL",
+  "evidence": "No CUPS here; code: cups_present=lpstat binary, lpstat errors unwrap_or_default => CUPS client present but server down reads 'Print service is present; no printers configured'. Default via lpoptions validated.",
+  "notes": ""
+ },
+ {
+  "id": "S14-232",
+  "item": "Settings > Printers & Scanners \u2014 Test Page",
+  "verdict": "UNTESTABLE",
+  "evidence": "lp -d queue stdin test page.",
+  "notes": "No printer/CUPS."
+ },
+ {
+  "id": "S14-233",
+  "item": "Settings > Printers & Scanners \u2014 Remove\u2026",
+  "verdict": "UNTESTABLE",
+  "evidence": "Confirm then pkexec lpadmin -x.",
+  "notes": "No CUPS."
+ },
+ {
+  "id": "S14-234",
+  "item": "Settings > Printers & Scanners \u2014 print queue and Cancel Job",
+  "verdict": "UNTESTABLE",
+  "evidence": "lpstat -o parse (unit), cancel job id, >10 noted.",
+  "notes": "No CUPS."
+ },
+ {
+  "id": "S14-235",
+  "item": "Settings > Printers & Scanners \u2014 scanners list",
+  "verdict": "PASS",
+  "evidence": "Honest scanimage-absent; parse_scanimage unit test.",
+  "notes": ""
+ },
+ {
+  "id": "S14-236",
+  "item": "Settings > Printers & Scanners \u2014 add printer by IPP/socket address, invalid address",
+  "verdict": "UNTESTABLE",
+  "evidence": "Name/scheme validation, pkexec lpadmin -m everywhere.",
+  "notes": "Driverless 'everywhere' will fail many socket/usb/lpd queues despite schemes offered; no CUPS to test invalid address."
+ },
+ {
+  "id": "S14-237",
+  "item": "Settings > Printers & Scanners \u2014 no CUPS state honest",
+  "verdict": "FAIL",
+  "evidence": "lpstat absent honest (shot), but server-down state faked as present/no printers (231); queue 'No jobs waiting' also shown with no print service.",
+  "notes": ""
+ },
+ {
+  "id": "S14-238",
+  "item": "Settings > Date & Time \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/date-time-light.png clean, but 'Now: ...:51' from 15s-TTL snap while page redraws 1s - seconds stale up to 15s.",
+  "notes": ""
+ },
+ {
+  "id": "S14-239",
+  "item": "Settings > Date & Time \u2014 time zone modal (human names, search)",
+  "verdict": "FAIL",
+  "evidence": "484 human names+search+preview live, but open took 2.9s on fast VM (one date subprocess per zone, synchronous UI freeze; low-spec worse). Current empty when timedatectl bus fails though page shows UTC from /etc/localtime.",
+  "notes": ""
+ },
+ {
+  "id": "S14-240",
+  "item": "Settings > Date & Time \u2014 Automatic time (NTP)",
+  "verdict": "UNTESTABLE",
+  "evidence": "timedatectl set-ntp direct (own polkit), state None honest in VM.",
+  "notes": "No systemd bus."
+ },
+ {
+  "id": "S14-241",
+  "item": "Settings > Date & Time \u2014 manual date/time picker, Now, Set Date & Time\u2026 with auth",
+  "verdict": "UNTESTABLE",
+  "evidence": "Calendar/steppers/Now live in shot; set-time via timedatectl, NTP-off noted.",
+  "notes": "Auth/real clock not touched; minutes step 5 only."
+ },
+ {
+  "id": "S14-242",
+  "item": "Settings > Date & Time \u2014 24/12-hour, show seconds",
+  "verdict": "PASS",
+  "evidence": "panel.toml clock_24h/clock_seconds; panel format strings.",
+  "notes": ""
+ },
+ {
+  "id": "S14-243",
+  "item": "Settings > Date & Time \u2014 clock everywhere updates",
+  "verdict": "FAIL",
+  "evidence": "Only menu bar consumes clock_24h. Saver +%H:%M, widgets +%H:%M hardcoded, lock has separate login.toml format, Clock app own. Timezone via date subprocesses does update.",
+  "notes": ""
+ },
+ {
+  "id": "S14-244",
+  "item": "Settings > Language & Region \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/language-light/dark.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-245",
+  "item": "Settings > Language & Region \u2014 language & region modal (human names, never en_US.utf8 as label)",
+  "verdict": "FAIL",
+  "evidence": "Labels friendly, but modal shows 'Current: C.UTF-8', 'Locale en_US.utf8' detail by construction, and duplicate 'System default (English)' rows (C/POSIX/current) in shots-H/locale-modal.png. Only generated locales, no install path.",
+  "notes": ""
+ },
+ {
+  "id": "S14-246",
+  "item": "Settings > Language & Region \u2014 formats follow where claimed",
+  "verdict": "FAIL",
+  "evidence": "LANG exported next login so date subprocesses localize, but Markhor UI strings hardcoded English, Rust number/size formats not locale-aware, no region separate from language.",
+  "notes": ""
+ },
+ {
+  "id": "S14-247",
+  "item": "Settings > Language & Region \u2014 Keyboard\u2026 link",
+  "verdict": "PASS",
+  "evidence": "page:keyboard link.",
+  "notes": ""
+ },
+ {
+  "id": "S14-248",
+  "item": "Settings > Language & Region \u2014 applies next login as stated",
+  "verdict": "PASS",
+  "evidence": "language.toml; session apply_language_env before spawn, invalid ignored, LC_ALL note logged.",
+  "notes": ""
+ },
+ {
+  "id": "S14-249",
+  "item": "Settings > Software Update \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "shots-H/software-update-font20.png: buttons at fixed y=132 overlap wrapped text, 'Check for Up...','Open Markho...'.",
+  "notes": ""
+ },
+ {
+  "id": "S14-250",
+  "item": "Settings > Software Update \u2014 Check for Updates (real apt state)",
+  "verdict": "FAIL",
+  "evidence": "Real apt list --upgradable count=163 live, but no apt update/refresh - stale lists presented as check; synchronous on UI thread; apt CLI unstable.",
+  "notes": ""
+ },
+ {
+  "id": "S14-251",
+  "item": "Settings > Software Update \u2014 updates listed honestly",
+  "verdict": "FAIL",
+  "evidence": "Count only, packages never listed in Settings.",
+  "notes": ""
+ },
+ {
+  "id": "S14-252",
+  "item": "Settings > Software Update \u2014 Open Markhor Store",
+  "verdict": "PASS",
+  "evidence": "Launches markhor-store.",
+  "notes": "Without --updates though store supports it - lands Browse, not Updates tab the text promises."
+ },
+ {
+  "id": "S14-253",
+  "item": "Settings > Software Update \u2014 confirm/cancel sheets",
+  "verdict": "NA",
+  "evidence": "No install action in Settings; confirm sheets belong to Store batch.",
+  "notes": ""
+ },
+ {
+  "id": "S14-254",
+  "item": "Settings > Software Update \u2014 offline state",
+  "verdict": "FAIL",
+  "evidence": "No network/offline detection; offline stale apt lists read as current.",
+  "notes": ""
+ },
+ {
+  "id": "S14-255",
+  "item": "Settings > Software Update \u2014 no fake 'up to date' on error",
+  "verdict": "FAIL",
+  "evidence": "PROVEN live: fake apt exit 100 + stderr => 'Up to date - no upgradable packages' (shots-H/software-update-apt-error.png). unwrap_or(0), exit status ignored.",
+  "notes": ""
+ },
+ {
+  "id": "S14-256",
+  "item": "Settings > Storage \u2014 page itself",
+  "verdict": "FAIL",
+  "evidence": "Still 'Reading disks and measuring usage...' at ~7s (shots-H/storage-light.png): lsblk waits for bounded du of /usr,/opt,home etc; loaded by 18s. Low-spec page blank for seconds, no progress/cancel.",
+  "notes": ""
+ },
+ {
+  "id": "S14-257",
+  "item": "Settings > Storage \u2014 disks/partitions real sizes and usage",
+  "verdict": "PASS",
+  "evidence": "Loaded shot real lsblk sizes, df system volume, du categories labelled approximate.",
+  "notes": "Partitions take(16); labels 'Disk - 161 GB' no device name, mounted-at truncated."
+ },
+ {
+  "id": "S14-258",
+  "item": "Settings > Storage \u2014 mount/unmount/eject",
+  "verdict": "FAIL",
+  "evidence": "Unmount/Format buttons offered with udisksctl absent (loaded shot); mount/unmount/eject have no backend-presence check (only LUKS unlock does), udisks2 not in Depends/Recommends. Swap-off partition would get Mount.",
+  "notes": ""
+ },
+ {
+  "id": "S14-259",
+  "item": "Settings > Storage \u2014 partitioning info",
+  "verdict": "FAIL",
+  "evidence": "Partitioning... button only sets a status line telling user to use fdisk; no partition table/GPT info shown.",
+  "notes": ""
+ },
+ {
+  "id": "S14-260",
+  "item": "Settings > Storage \u2014 format (throwaway QEMU disk only, confirm sheet)",
+  "verdict": "UNTESTABLE",
+  "evidence": "Format modal+confirm+pkexec mkfs, mounted check at execute.",
+  "notes": "Throwaway QEMU disk only; see 269 protection failure. No label/options, whole-disk format not offered."
+ },
+ {
+  "id": "S14-261",
+  "item": "Settings > Storage \u2014 check filesystem",
+  "verdict": "UNTESTABLE",
+  "evidence": "Read-only e2fsck -n/fsck.fat -n/xfs_repair -n/btrfs check --readonly, mounted refused.",
+  "notes": "pkexec/real fs not run; report truncated by status band."
+ },
+ {
+  "id": "S14-262",
+  "item": "Settings > Storage \u2014 grow/resize where offered",
+  "verdict": "UNTESTABLE",
+  "evidence": "Grow only resize2fs/btrfs max/xfs_growfs, shrink guidance honest.",
+  "notes": "Not run; grow_argv doesn't check tool exists."
+ },
+ {
+  "id": "S14-263",
+  "item": "Settings > Storage \u2014 rename label",
+  "verdict": "UNTESTABLE",
+  "evidence": "Label validation per fs, e2label/xfs_admin/btrfs/fatlabel/ntfslabel pkexec.",
+  "notes": "XFS label while mounted will fail; not run."
+ },
+ {
+  "id": "S14-264",
+  "item": "Settings > Storage \u2014 LUKS unlock/lock (throwaway)",
+  "verdict": "UNTESTABLE",
+  "evidence": "udisksctl unlock key-file stdin/no-user-interaction, pw cleared; lock confirm.",
+  "notes": "No LUKS throwaway; Lock offered even when not unlocked."
+ },
+ {
+  "id": "S14-265",
+  "item": "Settings > Storage \u2014 TRIM",
+  "verdict": "FAIL",
+  "evidence": "systemctl is-enabled any error => 'disabled' (masked/missing/no-bus too) and Run TRIM shown for enabled/disabled without checking fstrim exists.",
+  "notes": ""
+ },
+ {
+  "id": "S14-266",
+  "item": "Settings > Storage \u2014 Empty Trash\u2026",
+  "verdict": "FAIL",
+  "evidence": "Confirm+gio trash --empty, but gio (libglib2.0-bin) not in Depends/Recommends and absent here - button offered, cannot work on minimal install.",
+  "notes": ""
+ },
+ {
+  "id": "S14-267",
+  "item": "Settings > Storage \u2014 Open Cache Folder",
+  "verdict": "PASS",
+  "evidence": "xdg-open ~/.cache code.",
+  "notes": "xdg-utils not declared; folder may not exist; not clicked."
+ },
+ {
+  "id": "S14-268",
+  "item": "Settings > Storage \u2014 SMART/health where available, honest absence",
+  "verdict": "PASS",
+  "evidence": "udisks SMART/smartctl -H, honest not-available line per disk.",
+  "notes": ""
+ },
+ {
+  "id": "S14-269",
+  "item": "Settings > Storage \u2014 system disk protected from destructive actions",
+  "verdict": "FAIL",
+  "evidence": "CRITICAL: Format... on EVERY partition incl mounted and the 161GB partition under this VM's workspace (shots-H/storage-loaded.png); only direct mountpoint check at confirm, so LUKS/LVM/RAID container of running root (mountpoint empty), EFI/boot unmounted, are mkfs -F targets. Power Off Disk offered for internal non-removable incl system disk; unmount offered for /home,/boot. No ancestry/system protection.",
+  "notes": ""
+ },
+ {
+  "id": "S14-270",
+  "item": "Settings > About \u2014 page itself",
+  "verdict": "PASS",
+  "evidence": "shots-H/about-light/dark.png",
+  "notes": ""
+ },
+ {
+  "id": "S14-271",
+  "item": "Settings > About \u2014 device, CPU, RAM, disk, OS, Markhor version, X server \u2014 all real",
+  "verdict": "FAIL",
+  "evidence": "Device/CPU/RAM/disk/OS/kernel/Markhor 0.1.4 real (shot+report), but X server version absent from AboutInfo/page/report. Display 'screen' lowercase, hostname empty in report.",
+  "notes": ""
+ },
+ {
+  "id": "S14-272",
+  "item": "Settings > About \u2014 Software Update\u2026/Storage\u2026/Displays\u2026/Language\u2026/Date & Time\u2026 links",
+  "verdict": "PASS",
+  "evidence": "All five page: links present with geom.",
+  "notes": ""
+ },
+ {
+  "id": "S14-273",
+  "item": "Settings > About \u2014 Copy System Report (paste and read it)",
+  "verdict": "PASS",
+  "evidence": "Live clipboard read back via xclip: full report Markhor 0.1.4, chip, memory, storage bytes, OS, kernel, theme.",
+  "notes": "Includes serial if readable + username - no warning before sharing."
+ },
+ {
+  "id": "S14-274",
+  "item": "Settings > About \u2014 licence/credits reachable",
+  "verdict": "FAIL",
+  "evidence": "Only '0.1.4 (GPL-3.0-or-later)' text; no licence text, credits, THIRD_PARTY or link reachable from About.",
+  "notes": ""
+ }
+]

@@ -1,0 +1,512 @@
+[
+  {
+    "id": "S13-086",
+    "verdict": "PASS",
+    "evidence": "CLI --export Welcome .md verbatim Markdown; .txt stripped markers, checklist ☐, table plain rows. shots-E/notes-1-light.png",
+    "notes": "GUI Export button not clicked; labelled CLI+code wiring."
+  },
+  {
+    "id": "S13-087",
+    "verdict": "PASS",
+    "evidence": "GUI restore Deleted One, Delete Forever Deleted Two with confirm, delete again, Empty Recently Deleted; trash dir empty. notes-6..19",
+    "notes": ""
+  },
+  {
+    "id": "S13-088",
+    "verdict": "PASS",
+    "evidence": "Typed marker; Ctrl+Z removed, Ctrl+Shift+Z restored, Ctrl+A/C/V duplicated, Ctrl+X emptied, Ctrl+V restored; verified in saved file.",
+    "notes": ""
+  },
+  {
+    "id": "S13-089",
+    "verdict": "FAIL",
+    "evidence": "120-paragraph note: 60 wheel notches stuck around Paragraph 6-13, no editor scrollbar. notes-2c-wheelfar.png",
+    "notes": "Root cause crates/markhor-notes/src/main.rs ~2789: draw clamps scroll to cursor_line, wheel cannot pass cursor. Ctrl+End also not document end."
+  },
+  {
+    "id": "S13-090",
+    "verdict": "PASS",
+    "evidence": "Note/folder/editor menus all shown with correct items, greyed unavailable; New Subfolder dialog opened. notes-3/4/5",
+    "notes": ""
+  },
+  {
+    "id": "S13-091",
+    "verdict": "FAIL",
+    "evidence": "Resize/minimise/restore/dark+font17 ok; 640x420 toolbar labels 'Hea… Che… Bu… Ta… Pin Ex…' notes-win-small.png",
+    "notes": "Clipped controls at small size. Maximise via xdotool no-op (green light proven on Calendar); other Place not per-app."
+  },
+  {
+    "id": "S13-092",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.31-0.36s to window, light cal-1, dark cal-34, close/reopen, no crash.",
+    "notes": "Markpad+2c/4GB still required."
+  },
+  {
+    "id": "S13-093",
+    "verdict": "PASS",
+    "evidence": "Day/Week/Month/Year correct Dec 2026 data cal-2/4/6/3.",
+    "notes": "Ctrl+1..4 stolen by WM Places (KEYBIND_FIRED space-1/2) - real shortcut conflict; buttons work."
+  },
+  {
+    "id": "S13-094",
+    "verdict": "PASS",
+    "evidence": "GUI created Audit Created Event Work/daily/30min reminder, all-day edit persisted calendar.json. cal-11..18",
+    "notes": "Calendar/Repeat/Reminder are click-to-cycle, not selection modals."
+  },
+  {
+    "id": "S13-095",
+    "verdict": "PASS",
+    "evidence": "Edit, duplicate (26->27, 'copy'), Copy Title pasted into search, delete (27->26). cal-20..25",
+    "notes": "DEFECT: sidebar stayed modal-dim grey (137,137,138) after edit save until clicked, cal-21."
+  },
+  {
+    "id": "S13-096",
+    "verdict": "PASS",
+    "evidence": "--occurrences: Jan31 monthly 01-31,02-28,03-31,04-30; weekly; Feb29 yearly ->Feb28. Unit tests 21.",
+    "notes": ""
+  },
+  {
+    "id": "S13-097",
+    "verdict": "PASS",
+    "evidence": "New Audit Cal, hide/show Home, rename, colour green via submenu, delete with confirm. cal-26..32",
+    "notes": ""
+  },
+  {
+    "id": "S13-098",
+    "verdict": "FAIL",
+    "evidence": "Search finds Dentist/created event, but Ctrl+F+typing dropped first capital twice: 'entist', 'udit Created'. cal-9/16",
+    "notes": "First keystroke eaten after focus."
+  },
+  {
+    "id": "S13-099",
+    "verdict": "PASS",
+    "evidence": "Next month Jan 2027, Ctrl+T today, double-click Dec25 opens that date. cal-7/8/33",
+    "notes": ""
+  },
+  {
+    "id": "S13-100",
+    "verdict": "PASS",
+    "evidence": "Export 24 events 2 all-day 3 RRULE VALARM; import clean home 24; re-export 24 preserved.",
+    "notes": ""
+  },
+  {
+    "id": "S13-101",
+    "verdict": "PASS",
+    "evidence": "--check fired=1 Audit Soon Event via real markhor-notify, second check 0; notifications.json. Session scheduler code-wiring labelled.",
+    "notes": "Full session daemon not running; check invoked directly."
+  },
+  {
+    "id": "S13-102",
+    "verdict": "PASS",
+    "evidence": "20-event Day/Week scroll to later events cal-3/5; CALENDAR_WEEK_SCROLL max=548.",
+    "notes": "Default natural inverts wheel here while Notes/Contacts traditional - inconsistent direction."
+  },
+  {
+    "id": "S13-103",
+    "verdict": "PASS",
+    "evidence": "Dock running Calendar icon 'Sun 20' on 2026-12-20 cal-35; midnight refresh code markhor-dock:2693.",
+    "notes": ""
+  },
+  {
+    "id": "S13-104",
+    "verdict": "FAIL",
+    "evidence": "Green maximise 1280x664/restore, red close, minimise ok; BUT event editor small: Cancel/Save overlap Calendar/Repeat; dark font17 Reminder/Cancel overlap. cal-win-small/cal-34",
+    "notes": ""
+  },
+  {
+    "id": "S13-105",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.21s rem-1 light, rem-26 dark, reopen.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-106",
+    "verdict": "PASS",
+    "evidence": "Audit List new/rename Audit List 2/colour red/delete persisted. rem-20..24",
+    "notes": "Creating list silently retargeted open edit form to new list."
+  },
+  {
+    "id": "S13-107",
+    "verdict": "PASS",
+    "evidence": "Full reminder: notes,2026-12-22 09:00,flag,priority1,daily,#audit,subtask in JSON. rem-8..11",
+    "notes": "Typing visibly laggy/queued in form."
+  },
+  {
+    "id": "S13-108",
+    "verdict": "PASS",
+    "evidence": "Subtask add, tick done=true, x delete []. rem-12/25",
+    "notes": ""
+  },
+  {
+    "id": "S13-109",
+    "verdict": "PASS",
+    "evidence": "All24/25 Today2 Scheduled Flagged Completed list tag all correct counts rem-2..7.",
+    "notes": "Always-open form leaves only ~4 items visible."
+  },
+  {
+    "id": "S13-110",
+    "verdict": "PASS",
+    "evidence": "Repeating complete rescheduled 12-22->12-23; Call dentist complete then uncomplete. rem-16..19",
+    "notes": ""
+  },
+  {
+    "id": "S13-111",
+    "verdict": "PASS",
+    "evidence": "App closed --check fired=1 Water plants real notify; session wiring labelled.",
+    "notes": ""
+  },
+  {
+    "id": "S13-112",
+    "verdict": "PASS",
+    "evidence": "Search Audit reminder 1 result rem-12",
+    "notes": ""
+  },
+  {
+    "id": "S13-113",
+    "verdict": "PASS",
+    "evidence": "Context Move to List Shopping->Work rem-14/15",
+    "notes": ""
+  },
+  {
+    "id": "S13-114",
+    "verdict": "PASS",
+    "evidence": "Item menu Edit/Complete/Flag/Subtask/Priority/Repeat/Move/Delete; list Rename/Colour/Delete rem-13/22",
+    "notes": ""
+  },
+  {
+    "id": "S13-115",
+    "verdict": "FAIL",
+    "evidence": "640x420: search result/list completely hidden by form rem-win-small; dark large ok rem-26",
+    "notes": ""
+  },
+  {
+    "id": "S13-116",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.20s clock-1, dark clock-30.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-117",
+    "verdict": "PASS",
+    "evidence": "London12:48 Tokyo21:48 PKT17:48 correct; Kara suggestion Karachi added, Copy Time status, remove persisted clock-2..6",
+    "notes": "Ctrl+V into city field showed nothing; clipboard not independently read."
+  },
+  {
+    "id": "S13-118",
+    "verdict": "PASS",
+    "evidence": "Gym Audit 06:45 Mon/Wed Bell, edit Wake Up Early, toggle off, delete; invalid time honest error clock-8..12",
+    "notes": "Ctrl+A doesn't select time field."
+  },
+  {
+    "id": "S13-119",
+    "verdict": "PASS",
+    "evidence": "App-closed --check fired+notify; GUI ringing Snooze 9m/Dismiss, snooze_until persisted clock-28/29",
+    "notes": "Notification banner compositor-off rendered broken black rectangles (clock-28). Ringing picks first enabled alarm in code."
+  },
+  {
+    "id": "S13-120",
+    "verdict": "PASS",
+    "evidence": "Preset5, custom2, run/pause/reset, 4s config timer finish 'Timer Time's up' notification clock-21..27",
+    "notes": ""
+  },
+  {
+    "id": "S13-121",
+    "verdict": "PASS",
+    "evidence": "14 laps, lap scroll to Lap1, stop/reset clock-14/17/19",
+    "notes": ""
+  },
+  {
+    "id": "S13-122",
+    "verdict": "FAIL",
+    "evidence": "Stopwatch kept running (14.25->17.81) BUT Timer tab painted stale Stop/Lap/Reset+all laps over timer controls clock-15",
+    "notes": "Partial repaint bug while running."
+  },
+  {
+    "id": "S13-123",
+    "verdict": "PASS",
+    "evidence": "520x400, large, minimise/restore, dark font17 clean clock-win-small/30",
+    "notes": "Other Place not per-app."
+  },
+  {
+    "id": "S13-124",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.21s calc-1, dark calc-36.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-125",
+    "verdict": "PASS",
+    "evidence": "7*8+2=58 (3+4)^2=49 0.1+0.2=0.3 keyboard; 1/0 '…' + Invalid expression calc-2..5",
+    "notes": "Error wording poor."
+  },
+  {
+    "id": "S13-126",
+    "verdict": "PASS",
+    "evidence": "Scientific panel, 5!=120 log1000=3 calc-6/10/11",
+    "notes": ""
+  },
+  {
+    "id": "S13-127",
+    "verdict": "PASS",
+    "evidence": "sin90 Deg=1 Rad=0.89399666 calc-7/9",
+    "notes": ""
+  },
+  {
+    "id": "S13-128",
+    "verdict": "PASS",
+    "evidence": "42 M+ M=42 MR, M- ->0, MC calc-13/14",
+    "notes": ""
+  },
+  {
+    "id": "S13-129",
+    "verdict": "PASS",
+    "evidence": "History column, click reuse 49, Copy, Clear History [] calc-16..19/35",
+    "notes": "History only when window wide, no toggle; copy copies full '(3+4)^2 = 49' so paste invalid; scroll unit/geometry only."
+  },
+  {
+    "id": "S13-130",
+    "verdict": "PASS",
+    "evidence": "1mi=1.609344km 1lb=0.45359237kg gal=3.785411784L 1F=-17.222C 1h=60min 1GB=0.9313GiB calc-21..27",
+    "notes": ""
+  },
+  {
+    "id": "S13-131",
+    "verdict": "PASS",
+    "evidence": "Live ECB 2026-12-18 + open.er-api 2026-12-20, USD->EUR 0.93, majors incl PKR, More Currencies, Refresh, offline fresh profile 'Couldn't fetch rates (offline?)' calc-30..37",
+    "notes": "2dp display; status truncated 'fetched 2026-12-'; many More codes nameless."
+  },
+  {
+    "id": "S13-132",
+    "verdict": "PASS",
+    "evidence": "Time swap Hours/Minutes ->0.0166666 calc-28",
+    "notes": ""
+  },
+  {
+    "id": "S13-133",
+    "verdict": "PASS",
+    "evidence": "Display menu Copy Result/Copy Expression/Clear; history copy+Ctrl+V proved clipboard calc-19/20",
+    "notes": ""
+  },
+  {
+    "id": "S13-134",
+    "verdict": "FAIL",
+    "evidence": "Small scientific ellipsised/clipped; dark font17 sin-1/cos-1/tan-1 'si… co… ta…' calc-win-small/36",
+    "notes": ""
+  },
+  {
+    "id": "S13-135",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.17s con-1, dark con-14.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-136",
+    "verdict": "FAIL",
+    "evidence": "Zoya Auditperson created all main fields by clicking fields, saved 41, delete dup; BUT Tab from First name cycles sidebar groups and discards new contact. con-2..8",
+    "notes": "Notes field clipped by footer at default height."
+  },
+  {
+    "id": "S13-137",
+    "verdict": "PASS",
+    "evidence": "CLI set PNG photo (visible blue avatar con-1), invalid Markdown rejected rc1, Remove/Change Photo GUI present; unit photo tests.",
+    "notes": "GUI remove not clicked."
+  },
+  {
+    "id": "S13-138",
+    "verdict": "PASS",
+    "evidence": "CLI group create/add/rename/remove/delete; GUI Family show-only 2, Group menubar con-10/12",
+    "notes": ""
+  },
+  {
+    "id": "S13-139",
+    "verdict": "PASS",
+    "evidence": "Search Zoya 1 con-5",
+    "notes": ""
+  },
+  {
+    "id": "S13-140",
+    "verdict": "PASS",
+    "evidence": "Panel View Sort by Last Name: 'Demo, Alex', sort=last persisted con-13",
+    "notes": ""
+  },
+  {
+    "id": "S13-141",
+    "verdict": "PASS",
+    "evidence": "Duplicate 41->42 con-7",
+    "notes": ""
+  },
+  {
+    "id": "S13-142",
+    "verdict": "PASS",
+    "evidence": "40 vCards export, export-one full fields, clean import 40 groups preserved.",
+    "notes": ""
+  },
+  {
+    "id": "S13-143",
+    "verdict": "PASS",
+    "evidence": "Real Moonlight Ctrl+Space 'Zoya' -> Zoya Auditperson Contacts +92 311 1234567 con-16",
+    "notes": ""
+  },
+  {
+    "id": "S13-144",
+    "verdict": "PASS",
+    "evidence": "41 list wheel scroll to Jonas/Zoya con-9/12",
+    "notes": ""
+  },
+  {
+    "id": "S13-145",
+    "verdict": "FAIL",
+    "evidence": "640x420 footer 'Export… Chang… Remo…' clipped con-win-small; dark large ok",
+    "notes": ""
+  },
+  {
+    "id": "S13-146",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.15s mus-1, dark mus-26.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-147",
+    "verdict": "PASS",
+    "evidence": "6 tagged MP3s artists/albums scanned mus-1; CLI groups.",
+    "notes": "Songs not alphabetical; broken.mp3 scanned as normal track."
+  },
+  {
+    "id": "S13-148",
+    "verdict": "PASS",
+    "evidence": "Albums Highlands2 Roads3 Valleys1, artists, open, <All back mus-10..13",
+    "notes": ""
+  },
+  {
+    "id": "S13-149",
+    "verdict": "PASS",
+    "evidence": "Real ffplay (SDL dummy) EQ filter, pause SIGSTOP Tl, seek, volume80->8, next Sunrise, prev Quiet Valley mus-2..7",
+    "notes": "Stopped progress stale 0:02/0:10."
+  },
+  {
+    "id": "S13-150",
+    "verdict": "PASS",
+    "evidence": "Shuffle off/on persisted, Repeat All->One->Off mus-18/19",
+    "notes": ""
+  },
+  {
+    "id": "S13-151",
+    "verdict": "PASS",
+    "evidence": "Queue Night Drive/Sunrise consumed live; GUI Add to Queue River mus-21; CLI Play Next.",
+    "notes": "Long queue scroll not stressed."
+  },
+  {
+    "id": "S13-152",
+    "verdict": "PASS",
+    "evidence": "CLI create/add/rename; GUI GUI Mix create mus-22; playlist in sidebar.",
+    "notes": "GUI rename/delete/remove/play not all clicked - labelled CLI+GUI partial."
+  },
+  {
+    "id": "S13-153",
+    "verdict": "PASS",
+    "evidence": "EQ panel, Rock gains [5,4,2,0,-1,0,2,3,4,5], ffplay equalizer filters live; CLI custom gains mus-15/16",
+    "notes": "Band click alone didn't change (drag untested); EQ button stays blue."
+  },
+  {
+    "id": "S13-154",
+    "verdict": "PASS",
+    "evidence": "River 1 mus-14",
+    "notes": ""
+  },
+  {
+    "id": "S13-155",
+    "verdict": "PASS",
+    "evidence": "Show in Files opened markhor-files AlbumA mus-23; CLI remove-from-library broken, search 0.",
+    "notes": ""
+  },
+  {
+    "id": "S13-156",
+    "verdict": "FAIL",
+    "evidence": "zbroken2.mp3 (text) listed normal MP3; play silently skipped to queue, no error mus-24/25",
+    "notes": ""
+  },
+  {
+    "id": "S13-157",
+    "verdict": "PASS",
+    "evidence": "Minimised window invisible, ffplay still playing, restore position advanced mus-8/9",
+    "notes": ""
+  },
+  {
+    "id": "S13-158",
+    "verdict": "UNTESTABLE",
+    "evidence": "No QEMU. Simulated SDL_AUDIODRIVER=nonexistent: raced through all tracks to zbroken2, 'Finished', pause icon, NO no-audio error mus-27",
+    "notes": "Simulated evidence suggests FAIL; confirm in QEMU."
+  },
+  {
+    "id": "S13-159",
+    "verdict": "PASS",
+    "evidence": "640x420 usable, large, minimise, dark font17 mus-win-small/26",
+    "notes": ""
+  },
+  {
+    "id": "S13-160",
+    "verdict": "UNTESTABLE",
+    "evidence": "Direct binary launch under Xvfb :95 + real WM (not Markpad, not 2-core/4GB QEMU); timing is VM-only. 0.25s pho-1, dark pho-30.",
+    "notes": "Markpad+2c/4GB required."
+  },
+  {
+    "id": "S13-161",
+    "verdict": "PASS",
+    "evidence": "Add Folder picker pho-28; CLI import imported-one.png in Pictures, 25 items.",
+    "notes": "GUI remove folder/import completion not clicked through."
+  },
+  {
+    "id": "S13-162",
+    "verdict": "FAIL",
+    "evidence": "25 grid, favourites 1, viewer zoom 64%; BUT scrolled grid paints over header (title/search gone) pho-2b",
+    "notes": ""
+  },
+  {
+    "id": "S13-163",
+    "verdict": "PASS",
+    "evidence": "GUI Album created, Audit Album CLI add/remove pho-26",
+    "notes": "Sidebar long scroll not stressed; GUI add-to-album submenu attempt interrupted by info view."
+  },
+  {
+    "id": "S13-164",
+    "verdict": "PASS",
+    "evidence": "photo-17 1 item pho-4",
+    "notes": "Ctrl+A in search doesn't select."
+  },
+  {
+    "id": "S13-165",
+    "verdict": "FAIL",
+    "evidence": "Viewer 1 of 25, prev button works, BUT Right/Left arrow keys do not navigate pho-19/20",
+    "notes": ""
+  },
+  {
+    "id": "S13-166",
+    "verdict": "PASS",
+    "evidence": "Brightness +67 pixel (159,41,167)->(255,211,255), grayscale (223,223,223), rotate+1:1 420x420; CLI free crop 300x200 rotate; presets shown pho-10..16",
+    "notes": "4:3/16:9/contrast/rotate-L not each applied GUI."
+  },
+  {
+    "id": "S13-167",
+    "verdict": "PASS",
+    "evidence": "History 'Brightness +67', Undo grayscale, Revert 640x420 original pixel pho-14/17",
+    "notes": ""
+  },
+  {
+    "id": "S13-168",
+    "verdict": "PASS",
+    "evidence": "Slideshow 1->3->5 of 25 black stage, Space stops pho-22..25",
+    "notes": "Escape did not stop."
+  },
+  {
+    "id": "S13-169",
+    "verdict": "PASS",
+    "evidence": "Set as Wallpaper: desktop actually changed green, wallpapers.toml imported-one.png pho-27",
+    "notes": ""
+  },
+  {
+    "id": "S13-170",
+    "verdict": "PASS",
+    "evidence": "Get Info 640x420 4.1KB pho-6; Move to Trash -> Trash/files/photo-23.png pho-29; Show in Files menu present (Music path proven).",
+    "notes": ""
+  }
+]

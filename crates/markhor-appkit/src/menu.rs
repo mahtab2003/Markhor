@@ -21,6 +21,7 @@
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
 
 use markhor_theme::{LiveTheme, Metrics, MotionKind, Theme};
 
@@ -39,7 +40,15 @@ pub struct MenuItem {
 
 impl MenuItem {
     pub fn new(label: &str, action: &str) -> Self {
-        MenuItem { label: label.into(), action: action.into(), enabled: true, checked: false, submenu: Vec::new() }
+        // S12-001: Markhor maps macOS Cmd shortcuts to Ctrl
+        // (markhor-core keybindings), so a menu must never
+        // advertise "Cmd+T" on a Linux keyboard. Normalised
+        // once here so every host benefits.
+        let label = label.replace("Cmd/Ctrl+", "Ctrl+")
+            .replace("Ctrl/Cmd+", "Ctrl+")
+            .replace("Cmd+", "Ctrl+")
+            .replace("Shift+Ctrl+", "Ctrl+Shift+");
+        MenuItem { label, action: action.into(), enabled: true, checked: false, submenu: Vec::new() }
     }
     pub fn disabled(label: &str, action: &str) -> Self {
         MenuItem { enabled: false, ..MenuItem::new(label, action) }
@@ -355,7 +364,21 @@ impl ContextMenu {
         if mg == 0 {
             markhor_render::shape_window_rounded(conn, win, 0, 0, card_w, card_h, m.menu_radius);
         }
+        // S12-001: ABOVE so the Dock restack slots below
+        // this menu instead of covering its bottom items;
+        // POPUP_MENU type for every other shell/WM reader.
+        crate::mark_above(conn, win);
+        if let Ok(c) = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU") {
+            if let Ok(r) = c.reply() {
+                if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
+                    let _ = conn.change_property32(PropMode::REPLACE, win,
+                        atoms.net_wm_window_type, AtomEnum::ATOM, &[r.atom]);
+                }
+            }
+        }
         let _ = conn.map_window(win);
+        let _ = conn.configure_window(win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
         // Item P8: the first level takes the pointer grab.
         if self.stack.is_empty() {
@@ -603,12 +626,12 @@ impl ContextMenu {
                     let col = if !item.enabled {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.5)
                     } else if hot {
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                        t.colors.on_accent()
                     } else {
                         t.colors.c(&t.colors.text)
                     };
                     if item.checked {
-                        let check_fg = if hot { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                        let check_fg = if hot { t.colors.on_accent() } else { t.colors.c(&t.colors.text) };
                         markhor_render::draw_text_vcenter(ctx, row.icon_x, row.bubble_y, row.bubble_h, &m.font_family, m.menu_font_size, markhor_render::Weight::Semibold, check_fg, "\u{2713}");
                     }
                     let chevron_room = if item.submenu.is_empty() { 0.0 } else { m.spacing_md as f64 + check_col(&m) };

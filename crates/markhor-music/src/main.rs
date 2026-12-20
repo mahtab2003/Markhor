@@ -472,6 +472,8 @@ struct Player {
     volume: i32, // 0..100
     eq_filter: Option<String>, // ffplay -af chain, None = flat
     backend: bool,
+    last_exit_ok: bool,
+    started_at: Option<std::time::Instant>,
 }
 
 impl Player {
@@ -483,6 +485,8 @@ impl Player {
             paused: false,
             volume: 80,
             eq_filter: None,
+            last_exit_ok: true,
+            started_at: None,
             backend: Command::new("ffplay").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false),
         }
     }
@@ -546,6 +550,7 @@ impl Player {
                 });
             }
             self.child = Some(child);
+            self.started_at = Some(std::time::Instant::now());
             self.current = Some(path.clone());
             self.paused = false;
             // NB: read the duration in a separate statement —
@@ -577,7 +582,8 @@ impl Player {
 
     fn finished(&mut self) -> bool {
         if let Some(c) = &mut self.child {
-            if let Ok(Some(_)) = c.try_wait() {
+            if let Ok(Some(status)) = c.try_wait() {
+                self.last_exit_ok = status.success();
                 self.child = None;
                 self.current = None;
                 self.paused = false;
@@ -596,16 +602,33 @@ struct Tags {
     title: String,
     artist: String,
     album: String,
+    /// ffprobe found a real audio stream (2026-12-20 audit
+    /// S13-156: a text file named .mp3 listed as a normal
+    /// MP3 and Play silently skipped it). True when ffprobe
+    /// itself is missing -- unknown is not condemned.
+    playable: bool,
 }
 
 fn probe_tags(path: &PathBuf) -> Tags {
+    if !path.exists() {
+        return Tags::default();
+    }
     let out = std::process::Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_format"])
+        .args(["-v", "quiet", "-print_format", "json", "-show_format",
+               "-show_streams", "-select_streams", "a"])
         .arg(path)
         .output();
-    let Ok(out) = out else { return Tags::default() };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return Tags::default() };
-    let Some(tags) = v.get("format").and_then(|f| f.get("tags")) else { return Tags::default() };
+    let Ok(out) = out else {
+        return Tags { playable: true, ..Tags::default() };
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Tags::default();
+    };
+    let playable = v.get("streams").and_then(|s| s.as_array())
+        .map(|a| !a.is_empty()).unwrap_or(false);
+    let Some(tags) = v.get("format").and_then(|f| f.get("tags")) else {
+        return Tags { playable, ..Tags::default() };
+    };
     let get = |k: &str| {
         tags.as_object()
             .and_then(|o| {
@@ -617,7 +640,21 @@ fn probe_tags(path: &PathBuf) -> Tags {
             .trim()
             .to_string()
     };
-    Tags { title: get("title"), artist: get("artist"), album: get("album") }
+    Tags { title: get("title"), artist: get("artist"), album: get("album"), playable }
+}
+
+/// Honest refusal for a track that cannot play, or None
+/// when it can (S13-156). Pure apart from the probe.
+fn unplayable_reason(path: &PathBuf, playable: bool) -> Option<String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !path.exists() {
+        Some(format!("{} is missing \u{2014} the file was moved or deleted", name))
+    } else if !playable {
+        Some(format!("Cannot play {} \u{2014} damaged, or not really an audio file", name))
+    } else {
+        None
+    }
 }
 
 /// v0.0.186 Music empty-state geometry. Audit:
@@ -868,6 +905,10 @@ fn music_lines_geometry(
             slider_x = vol_x;
         }
     }
+    // Clock keeps its measured width when Volume is clear
+    // (shuffle cap used to ellipsise it at large text).
+    elapsed_max_w = elapsed_max_w.max(
+        (elapsed_w.max(0).min((vol_x - px - gap).max(0))) as f64);
     MusicLines {
         nobackend_max_w: pw as f64,
         elapsed_max_w,
@@ -1484,6 +1525,17 @@ impl Music {
 
     fn play_path(&mut self, path: &PathBuf) {
         self.selected = Some(path.clone());
+        // S13-156: never hand ffplay a file with no audio
+        // stream and then auto-advance in silence -- stop,
+        // name the problem, and stay on the track.
+        let playable = self.tags_for(path).playable;
+        if let Some(reason) = unplayable_reason(path, playable) {
+            self.player.stop();
+            self.player.current = None;
+            self.status = reason.clone();
+            println!("MUSIC_UNPLAYABLE path={} reason={}", path.to_string_lossy(), reason);
+            return;
+        }
         self.player.play(path, 0.0);
         self.status = if self.player.backend {
             format!("Playing {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
@@ -1589,7 +1641,7 @@ impl Music {
         if !self.scrollbar_shown(&m) {
             return false;
         }
-        let sw = m.music_sidebar_width.min(self.w);
+        let sw = sidebar_w(&m).min(self.w);
         let off = self.scroll_sub.max(0) as usize;
         let visible = sidebar_layout(self.h, self.layout.sidebar_extra, self.playlists.len(), self.up_next.len(), &self.theme.metrics).pl_visible;
         let Some(sb) = sidebar_scrollbar_rows(sw, self.h, self.playlists.len(), off, visible, &self.theme.metrics) else {
@@ -1625,7 +1677,7 @@ impl Music {
         if !self.scrollbar_shown(&m) {
             return false;
         }
-        let sw = m.music_sidebar_width.min(self.w);
+        let sw = sidebar_w(&m).min(self.w);
         let Some(sb) = queue_scrollbar(sw, self.queue_list_y, self.queue_view_h, self.up_next.len(), self.scroll_queue, &self.theme.metrics) else {
             return false;
         };
@@ -1677,9 +1729,9 @@ impl Music {
             markhor_render::text_size(&ctx, &m.font_family, size,
                 markhor_render::Weight::Normal, text).0.round() as i32
         };
-        let px = m.music_sidebar_width + m.spacing_xl;
+        let px = sidebar_w(&m) + m.spacing_xl;
         let pw = (self.w - px - m.spacing_xl).max(0);
-        let lines = music_lines_geometry(self.w, m.music_sidebar_width,
+        let lines = music_lines_geometry(self.w, sidebar_w(&m),
             m.spacing_xl, m.spacing_lg, m.spacing_sm,
             m.volume_slider_width,
             measure(m.small_font_size, "59:59 / 59:59"),
@@ -1693,7 +1745,7 @@ impl Music {
             m.spacing_sm, m.row_padding_x,
             shuffle_label_w, repeat_label_w, eq_label_w);
         let sidebar_status_h = markhor_render::wrapped_text_height(&ctx,
-            (m.music_sidebar_width - 24).max(0) as f64,
+            (sidebar_w(&m) - 24).max(0) as f64,
             &m.font_family, m.small_font_size,
             markhor_render::Weight::Normal,
             "Equaliser: Treble Booster", 2).0.ceil() as i32;
@@ -1708,7 +1760,7 @@ impl Music {
             m.button_height + m.spacing_sm
         } else { 0 };
         MusicLayout {
-            bar_h: 112 + player_extra + if buttons.two_row {
+            bar_h: 112 + (m.font_size-11.0).max(0.0) as i32 * 3 + player_extra + if buttons.two_row {
                 m.button_height + 2 * m.spacing_sm
             } else { 0 },
             shuffle_w: buttons.shuffle_w,
@@ -1732,7 +1784,7 @@ impl Music {
     }
 
     fn eq_panel(&self, m: &markhor_theme::Metrics) -> (i32, i32, i32, i32) {
-        let px = m.music_sidebar_width + m.spacing_xl;
+        let px = sidebar_w(&m) + m.spacing_xl;
         let pw = (self.w - px - m.spacing_xl).max(0);
         let ph = self.layout.eq_panel_h;
         (px, (self.h - self.layout.bar_h - m.spacing_sm - ph).max(0), pw, ph)
@@ -1788,7 +1840,7 @@ impl Music {
     /// release): progress track x/width from tokens.
     fn seek_frac(&self, x: i32) -> f64 {
         let m = &self.theme.metrics;
-        let px = m.music_sidebar_width + m.spacing_xl;
+        let px = sidebar_w(&m) + m.spacing_xl;
         let pw = self.w - px - m.spacing_xl;
         seek_frac_at_x(x, px, pw)
     }
@@ -1902,7 +1954,7 @@ impl Music {
         }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let gen = self.theme.generation;
-        let sw = m.music_sidebar_width.min(w);
+        let sw = sidebar_w(&m).min(w);
         // v0.0.69: sidebar offset clamped before
         // fingerprinting so deleting playlists / resizing
         // cannot strand it past the end. v0.0.108: the
@@ -2124,7 +2176,7 @@ impl Music {
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
             // Sidebar.
-            let sw = m.music_sidebar_width;
+            let sw = sidebar_w(&m);
             markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
             ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
             let _ = ctx.fill();
@@ -2320,11 +2372,16 @@ impl Music {
                 if sub.is_empty() {
                     markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, row_top as f64, pane_text_w(pw, 140) as f64, 52.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &name, false);
                 } else {
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 6) as f64, pane_text_w(pw, 140) as f64, 20.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &name, false);
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 29) as f64, pane_text_w(pw, 140) as f64, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+                    let th = (m.font_size * m.line_height_factor).ceil() as i32;
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4) as f64, pane_text_w(pw, 170) as f64, th as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &name, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4 + th) as f64, pane_text_w(pw, 170) as f64, (m.small_font_size * m.line_height_factor), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
                 }
-                let ext = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-                markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 82) as f64, row_top as f64, 44.0, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &ext, true);
+                if self.tags_for(p).playable {
+                    let ext = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 82 - (m.font_size-11.0).max(0.0) as i32*5) as f64, row_top as f64, (44 + (m.font_size-11.0).max(0.0) as i32*5) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &ext, true);
+                } else {
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 128 - (m.font_size-11.0).max(0.0) as i32*9) as f64, row_top as f64, (90 + (m.font_size-11.0).max(0.0) as i32*9) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), "Cannot play", true);
+                }
                 if self.view.is_some() {
                     markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 30) as f64, row_top as f64, 24.0, 52.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
                     self.hits.push(px + pw - 32, row_top, 28, 52, &format!("plremove:{}", p.to_string_lossy()));
@@ -2373,7 +2430,7 @@ impl Music {
                 "Equaliser");
             let preset_w = measure(m.small_font_size, markhor_render::Weight::Normal,
                 "Treble Booster");
-            let lines = music_lines_geometry(w, m.music_sidebar_width,
+            let lines = music_lines_geometry(w, sidebar_w(&m),
                 m.spacing_xl, m.spacing_lg, m.spacing_sm,
                 m.volume_slider_width, elapsed_w, volume_w, &m);
             let (eq_heading_max, eq_preset_off, eq_preset_max) =
@@ -2989,6 +3046,35 @@ fn cli(args: &[String]) -> bool {
     }
 }
 
+
+/// 2026-12-20 audit small-window class: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(640, 960), mix(460, 620))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
+/// S13-173/214 class: sidebar grows with text size
+/// (fixed token ellipsised Favourites/collections at 20 pt).
+fn sidebar_w(m: &markhor_theme::Metrics) -> i32 {
+    m.music_sidebar_width + (m.font_size - 11.0).max(0.0) as i32 * 8
+}
+
 fn main() {
     // Stop the media child on WM_DELETE (appkit).
     markhor_appkit::manual_close();
@@ -2996,7 +3082,7 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-music", "Music", "MARKHOR_MUSIC_GEOMETRY", (130, 80, 880, 580), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-music", "Music", "MARKHOR_MUSIC_GEOMETRY", (130, 80, 880, 580), window_size());
     let theme = LiveTheme::new();
     let library = scan_library();
     let store = load_store();
@@ -3118,6 +3204,9 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
     markhor_core::log("markhor-music", "MUSIC_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
@@ -3125,7 +3214,17 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
         if app.player.current.is_some() {
             let cur = app.player.current.clone();
             if app.player.finished() {
-                if app.repeat == 2 {
+                // A player that dies at once (no audio device,
+                // codec ffplay cannot decode) must SAY so, not
+                // race through the whole library in silence
+                // (S13-156 / the S13-158 no-audio simulation).
+                let ran = app.player.started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(99.0);
+                let (pos, dur) = *app.player.state.lock().unwrap();
+                if !app.player.last_exit_ok || (ran < 1.5 && dur > 3.0 && pos < 1.0) {
+                    app.status = "Playback failed \u{2014} no audio output, or the codec cannot be decoded".into();
+                    println!("MUSIC_PLAYBACK_FAILED ran={:.2} pos={:.1} dur={:.1} ok={}", ran, pos, dur, app.player.last_exit_ok);
+                    app.draw();
+                } else if app.repeat == 2 {
                     if let Some(c) = cur {
                         app.play_path(&c);
                     }
@@ -3283,7 +3382,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                 if e.detail == 4 || e.detail == 5 {
                     // Wheel: 3 rows/notch, sidebar vs main list.
                     let d = if e.detail == 5 { 3 } else { -3 };
-                    if (e.event_x as i32) < app.theme.metrics.music_sidebar_width
+                    if (e.event_x as i32) < sidebar_w(&app.theme.metrics)
                         && !app.up_next.is_empty()
                         && (e.event_y as i32) >= app.queue_list_y
                         && (e.event_y as i32) < app.queue_list_y + app.queue_view_h {
@@ -3295,7 +3394,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                         app.last_scroll = std::time::Instant::now();
                         println!("MUSIC_QUEUE_SCROLL offset={} max={} items={}",
                             app.scroll_queue, app.queue_max, app.up_next.len());
-                    } else if (e.event_x as i32) < app.theme.metrics.music_sidebar_width {
+                    } else if (e.event_x as i32) < sidebar_w(&app.theme.metrics) {
                         // v0.0.69: clamped at both ends (was
                         // unbounded and never painted).
                         // v0.0.108: visible count from the

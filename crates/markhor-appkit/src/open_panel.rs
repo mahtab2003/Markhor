@@ -47,6 +47,37 @@ pub struct PanelSpec {
     pub save_name: String,
     /// Extra sidebar place shown first (e.g. Wallpapers).
     pub extra_place: Option<(String, PathBuf)>,
+    /// S16-005: Ctrl/Shift multi-selection (portal
+    /// `multiple`). The outcome stays Chosen(first) for
+    /// existing hosts; multi hosts read `selected_paths()`.
+    pub multiple: bool,
+    /// Start with dotfiles shown (Ctrl+H / Hidden button
+    /// toggles either way, S12-005).
+    pub show_hidden: bool,
+}
+
+/// Pack icon candidates for a file extension (S16-014:
+/// the panel painted a "TXT" letter tile although the
+/// pack ships real mime icons). First that resolves wins.
+pub fn mime_icon_candidates(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "txt" | "md" | "log" | "text" => &["text-plain", "text", "accessories-text-editor"],
+        "pdf" => &["application-pdf"],
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" =>
+            &["image-x-generic", "image", "photos"],
+        "mp3" | "flac" | "ogg" | "wav" | "m4a" => &["audio-x-generic", "audio"],
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => &["video-x-generic", "video"],
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "deb" | "iso" =>
+            &["application-zip", "package-x-generic", "archive"],
+        "html" | "htm" => &["text-html", "text"],
+        "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "sh" | "toml"
+        | "json" | "css" => &["text-x-script", "text", "accessories-text-editor"],
+        "doc" | "docx" | "odt" | "rtf" =>
+            &["application-vnd.oasis.opendocument.text", "text"],
+        "xls" | "xlsx" | "ods" | "csv" =>
+            &["application-vnd.oasis.opendocument.spreadsheet", "text"],
+        _ => &["text-x-generic", "text"],
+    }
 }
 
 impl PanelSpec {
@@ -60,6 +91,8 @@ impl PanelSpec {
             choose_label: "Choose".into(),
             save_name: String::new(),
             extra_place: None,
+            multiple: false,
+            show_hidden: false,
         }
     }
 }
@@ -109,6 +142,15 @@ pub struct OpenPanel {
     last_click: Option<(PathBuf, Instant)>,
     thumbs: std::collections::HashMap<PathBuf, Option<cairo::ImageSurface>>,
     pub status: String,
+    marked: Vec<PathBuf>,
+    show_hidden: bool,
+    ctrl: bool,
+    shift: bool,
+    /// S12-006: save target awaiting Replace/Cancel.
+    confirm_overwrite: Option<PathBuf>,
+    icons: Option<markhor_render::IconCache>,
+    /// Own-window host (portal): card fills the window.
+    pub standalone: bool,
 }
 
 type Rect = (i32, i32, i32, i32);
@@ -127,6 +169,7 @@ struct Geom {
     crumbs: Rect,
     view_grid: Rect,
     view_list: Rect,
+    hidden_btn: Rect,
     main: Rect,
     preview: Option<Rect>,
     filter_label: Rect,
@@ -136,12 +179,16 @@ struct Geom {
     choose: Rect,
 }
 
-fn geometry(win_w: i32, win_h: i32, m: &Metrics, save: bool) -> Geom {
+fn geometry_in(win_w: i32, win_h: i32, m: &Metrics, save: bool, standalone: bool) -> Geom {
     let pad = m.card_padding.max(8);
     let gap = m.spacing_sm.max(4);
     let ctrl = m.settings_control_height.max(18);
-    let card_w = 880.min((win_w - 2 * m.spacing_xl).max(320)).min(win_w.max(1));
-    let card_h = 580.min((win_h - 2 * m.spacing_xl).max(340)).min(win_h.max(1));
+    let (card_w, card_h) = if standalone {
+        (win_w.max(1), win_h.max(1))
+    } else {
+        (880.min((win_w - 2 * m.spacing_xl).max(320)).min(win_w.max(1)),
+         580.min((win_h - 2 * m.spacing_xl).max(340)).min(win_h.max(1)))
+    };
     let card_x = ((win_w - card_w) / 2).max(0);
     let card_y = ((win_h - card_h) / 2).max(0);
     let inner_x = card_x + pad;
@@ -158,9 +205,12 @@ fn geometry(win_w: i32, win_h: i32, m: &Metrics, save: bool) -> Geom {
     let preview_w = if card_w >= 680 { 184 } else { 0 };
     let main_x = inner_x + sidebar_w + gap;
     let main_w = (inner_w - sidebar_w - gap - if preview_w > 0 { preview_w + gap } else { 0 }).max(0);
-    let crumbs = (main_x, y, (main_w - 2 * 64 - gap).max(0), ctrl);
-    let view_grid = (main_x + main_w - 2 * 64 - gap, y, 64, ctrl);
-    let view_list = (main_x + main_w - 64, y, 64, ctrl);
+    // Grid / List / Hidden (S12-005: hidden files had no
+    // control at all; Ctrl+H typed "h" into search).
+    let crumbs = (main_x, y, (main_w - 2 * 56 - 72 - 2 * gap).max(0), ctrl);
+    let view_grid = (main_x + main_w - 2 * 56 - 72 - 2 * gap, y, 56, ctrl);
+    let view_list = (view_grid.0 + 56 + gap, y, 56, ctrl);
+    let hidden_btn = (main_x + main_w - 72, y, 72, ctrl);
     let main = (main_x, y + ctrl + gap, main_w, (body_h - ctrl - gap).max(0));
     let preview = if preview_w > 0 {
         Some((main_x + main_w + gap, y, preview_w, body_h))
@@ -188,6 +238,7 @@ fn geometry(win_w: i32, win_h: i32, m: &Metrics, save: bool) -> Geom {
         crumbs,
         view_grid,
         view_list,
+        hidden_btn,
         main,
         preview,
         filter_label,
@@ -292,7 +343,15 @@ impl OpenPanel {
             last_click: None,
             thumbs: std::collections::HashMap::new(),
             status: String::new(),
+            marked: Vec::new(),
+            show_hidden: false,
+            ctrl: false,
+            shift: false,
+            confirm_overwrite: None,
+            icons: None,
+            standalone: false,
         };
+        panel.show_hidden = panel.spec.show_hidden;
         panel.rescan();
         panel
     }
@@ -303,6 +362,41 @@ impl OpenPanel {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Host forwards the event modifier state before
+    /// press/key (Ctrl/Shift click, Ctrl+H, Ctrl+A).
+    pub fn set_modifiers(&mut self, ctrl: bool, shift: bool) {
+        self.ctrl = ctrl;
+        self.shift = shift;
+    }
+
+    /// Every chosen path (multi-selection, or the single
+    /// selection). Portal hosts read this after Chosen.
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if !self.marked.is_empty() {
+            return self.marked.clone();
+        }
+        self.selected().map(|e| vec![e.path.clone()]).unwrap_or_default()
+    }
+
+    pub fn show_hidden(&self) -> bool { self.show_hidden }
+
+    /// Paths for a Chosen outcome: the marked set when the
+    /// chosen path is part of it, else just that path (a
+    /// save target is never the list selection).
+    pub fn chosen_paths(&self, first: &Path) -> Vec<PathBuf> {
+        if self.marked.iter().any(|q| q == first) {
+            self.marked.clone()
+        } else {
+            vec![first.to_path_buf()]
+        }
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.marked.clear();
+        self.rescan();
     }
 
     fn selectable(&self, path: &Path, is_dir: bool) -> bool {
@@ -330,7 +424,7 @@ impl OpenPanel {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if name.starts_with('.') {
+        if name.starts_with('.') && !self.show_hidden {
             return None;
         }
         let is_dir = meta.is_dir();
@@ -377,7 +471,7 @@ impl OpenPanel {
                     for e in rd.flatten() {
                         let p = e.path();
                         let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') {
+                        if name.starts_with('.') && !panel.show_hidden {
                             continue;
                         }
                         if name.to_lowercase().contains(q) {
@@ -409,6 +503,7 @@ impl OpenPanel {
     fn navigate(&mut self, dir: PathBuf) {
         if dir.is_dir() {
             self.dir = dir;
+            self.marked.clear();
             self.search.clear();
             self.search_c = 0;
             self.rescan();
@@ -421,7 +516,7 @@ impl OpenPanel {
 
     fn can_choose(&self) -> bool {
         match self.spec.kind {
-            PanelKind::OpenFile => self
+            PanelKind::OpenFile => !self.marked.is_empty() || self
                 .selected()
                 .map(|e| !e.is_dir && e.selectable)
                 .unwrap_or(false),
@@ -430,12 +525,16 @@ impl OpenPanel {
         }
     }
 
-    fn choose(&self) -> Option<Outcome> {
+    fn choose(&mut self) -> Option<Outcome> {
         match self.spec.kind {
-            PanelKind::OpenFile => self
-                .selected()
-                .filter(|e| !e.is_dir && e.selectable)
-                .map(|e| Outcome::Chosen(e.path.clone())),
+            PanelKind::OpenFile => {
+                if let Some(first) = self.marked.first() {
+                    return Some(Outcome::Chosen(first.clone()));
+                }
+                self.selected()
+                    .filter(|e| !e.is_dir && e.selectable)
+                    .map(|e| Outcome::Chosen(e.path.clone()))
+            }
             PanelKind::OpenFolder => {
                 let target = self
                     .selected()
@@ -455,9 +554,34 @@ impl OpenPanel {
                         path.set_extension(ext);
                     }
                 }
+                // S12-006/S16-006: an existing target is
+                // NEVER returned silently — Replace must be
+                // chosen in the confirmation card first.
+                if path.exists() {
+                    self.confirm_overwrite = Some(path);
+                    return None;
+                }
                 Some(Outcome::Chosen(path))
             }
         }
+    }
+
+    /// Confirmation card + button rects, shared by paint
+    /// and press.
+    fn confirm_rects(&self, win_w: i32, win_h: i32, m: &Metrics)
+        -> (Rect, Rect, Rect)
+    {
+        let w = 400.min((win_w - 32).max(240));
+        let h = m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + m.spacing_sm
+            + 3 * markhor_render::line_height(m, m.font_size) as i32
+            + m.spacing_md + m.button_height;
+        let c = ((win_w - w) / 2, (win_h - h) / 2, w, h);
+        let by = c.1 + c.3 - m.card_padding - m.button_height;
+        let replace = (c.0 + c.2 - m.card_padding - 110, by, 110, m.button_height);
+        let cancel = (replace.0 - m.spacing_sm - 110, by, 110, m.button_height);
+        (c, cancel, replace)
     }
 
     fn activate_selected(&mut self) -> Option<Outcome> {
@@ -490,7 +614,7 @@ impl OpenPanel {
     }
 
     fn ensure_visible(&mut self, win_w: i32, win_h: i32, m: &Metrics) {
-        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let Some(sel) = self.sel else { return };
         let r = entry_rect(&geom, self.view, sel, 0, m);
         let top = r.1 - geom.main.1;
@@ -525,7 +649,7 @@ impl OpenPanel {
         win_h: i32,
         m: &Metrics,
     ) -> Option<Outcome> {
-        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         if detail == 4 || detail == 5 {
             if in_rect(geom.main, x, y) {
                 let step = if detail == 5 { 48 } else { -48 };
@@ -538,6 +662,17 @@ impl OpenPanel {
         }
         if detail != 1 {
             return None;
+        }
+        if let Some(path) = self.confirm_overwrite.clone() {
+            let (_, cancel, replace) = self.confirm_rects(win_w, win_h, m);
+            if in_rect(replace, x, y) {
+                self.confirm_overwrite = None;
+                return Some(Outcome::Chosen(path));
+            }
+            if in_rect(cancel, x, y) {
+                self.confirm_overwrite = None;
+            }
+            return None; // modal: nothing behind it acts
         }
         if !in_rect(geom.card, x, y) {
             return Some(Outcome::Cancelled);
@@ -578,6 +713,10 @@ impl OpenPanel {
         if in_rect(geom.view_list, x, y) {
             self.view = View::List;
             self.scroll = 0;
+            return None;
+        }
+        if in_rect(geom.hidden_btn, x, y) {
+            self.toggle_hidden();
             return None;
         }
         // Sidebar places (below the Favourites
@@ -622,6 +761,41 @@ impl OpenPanel {
                                 && now.duration_since(*at).as_millis() < 450
                         })
                         .unwrap_or(false);
+                    // S16-005 multi-selection: Ctrl toggles,
+                    // Shift ranges from the old selection,
+                    // a plain click starts a fresh set.
+                    if self.spec.multiple && (self.ctrl || self.shift)
+                        && entry.selectable
+                        && (self.spec.kind != PanelKind::OpenFile || !entry.is_dir)
+                    {
+                        if self.shift {
+                            let from = self.sel.unwrap_or(i);
+                            let (lo, hi) = (from.min(i), from.max(i));
+                            self.marked = self.entries[lo..=hi].iter()
+                                .filter(|e| e.selectable
+                                    && (self.spec.kind != PanelKind::OpenFile || !e.is_dir))
+                                .map(|e| e.path.clone()).collect();
+                        } else if let Some(pos) =
+                            self.marked.iter().position(|q| q == &entry.path)
+                        {
+                            self.marked.remove(pos);
+                        } else {
+                            if self.marked.is_empty() {
+                                if let Some(cur) = self.selected() {
+                                    if cur.selectable && !cur.is_dir {
+                                        self.marked.push(cur.path.clone());
+                                    }
+                                }
+                            }
+                            if !self.marked.contains(&entry.path) {
+                                self.marked.push(entry.path.clone());
+                            }
+                        }
+                        self.sel = Some(i);
+                        self.last_click = None;
+                        return None;
+                    }
+                    if self.spec.multiple { self.marked.clear(); }
                     self.sel = Some(i);
                     self.last_click = Some((entry.path.clone(), now));
                     if double {
@@ -708,15 +882,43 @@ impl OpenPanel {
         win_h: i32,
         m: &Metrics,
     ) -> Option<Outcome> {
-        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let cols = match self.view {
             View::Grid => grid_cols(geom.main.2),
             View::List => 1,
         };
+        if let Some(path) = self.confirm_overwrite.clone() {
+            return match key {
+                Key::Enter => {
+                    self.confirm_overwrite = None;
+                    Some(Outcome::Chosen(path))
+                }
+                Key::Escape => {
+                    self.confirm_overwrite = None;
+                    None
+                }
+                _ => None,
+            };
+        }
+        if self.ctrl || cmd {
+            if let Key::Char(c) = key {
+                match c.to_ascii_lowercase() {
+                    'h' => { self.toggle_hidden(); return None; }
+                    'a' if self.spec.multiple => {
+                        self.marked = self.entries.iter()
+                            .filter(|e| e.selectable
+                                && (self.spec.kind != PanelKind::OpenFile || !e.is_dir))
+                            .map(|e| e.path.clone()).collect();
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match key {
             Key::Escape => return Some(Outcome::Cancelled),
             Key::Enter => {
-                if self.focus == Focus::SaveName {
+                if self.focus == Focus::SaveName || !self.marked.is_empty() {
                     return self.choose();
                 }
                 if let Some(out) = self.activate_selected() {
@@ -827,7 +1029,7 @@ impl OpenPanel {
     /// One-line geometry/state log for proofs (real
     /// click coordinates come from here, never guessed).
     pub fn log_line(&self, win_w: i32, win_h: i32, m: &Metrics) -> String {
-        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let sel = self.selected().map(|e| e.name.clone()).unwrap_or_default();
         let first = if self.entries.is_empty() {
             (0, 0, 0, 0)
@@ -851,7 +1053,7 @@ impl OpenPanel {
         format!(
             "OPEN_PANEL title={:?} dir={} entries={} sel={:?} view={} search={:?} scroll={} \
              card={},{},{},{} search_xy={},{} choose_xy={},{} cancel_xy={},{} \
-             grid_xy={},{} list_xy={},{} first_xy={},{} places={}",
+             grid_xy={},{} list_xy={},{} first_xy={},{} places={} hidden={} hidden_xy={},{} marked={} confirm={}",
             self.spec.title,
             self.dir.display(),
             self.entries.len(),
@@ -866,7 +1068,13 @@ impl OpenPanel {
             geom.view_grid.0 + geom.view_grid.2 / 2, geom.view_grid.1 + geom.view_grid.3 / 2,
             geom.view_list.0 + geom.view_list.2 / 2, geom.view_list.1 + geom.view_list.3 / 2,
             first.0 + first.2 / 2, first.1 + first.3 / 2,
-            places.join(";")
+            places.join(";"),
+            self.show_hidden,
+            geom.hidden_btn.0 + geom.hidden_btn.2 / 2,
+            geom.hidden_btn.1 + geom.hidden_btn.3 / 2,
+            self.marked.len(),
+            self.confirm_overwrite.as_ref()
+                .map(|p| p.display().to_string()).unwrap_or_default()
         )
     }
 
@@ -881,10 +1089,14 @@ impl OpenPanel {
 
     /// Paint the overlay over the whole host window.
     pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32, m: &Metrics, t: &Theme) {
-        let geom = geometry(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile);
+        let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let pad = m.card_padding.max(8);
-        // Scrim + card.
-        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
+        // Scrim + card (standalone: surface only).
+        markhor_render::set(ctx, if self.standalone {
+            t.colors.c(&t.colors.surface)
+        } else {
+            t.colors.c(&t.colors.text).with_alpha(0.32)
+        });
         ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
         let _ = ctx.fill();
         markhor_render::fill_rounded(
@@ -1026,6 +1238,7 @@ impl OpenPanel {
         for (r, label, active) in [
             (geom.view_grid, "Grid", self.view == View::Grid),
             (geom.view_list, "List", self.view == View::List),
+            (geom.hidden_btn, "Hidden", self.show_hidden),
         ] {
             crate::button(ctx, &mut hits, r.0, r.1, r.2, label, active, "panel:view", m, t);
         }
@@ -1062,7 +1275,8 @@ impl OpenPanel {
             if r.1 + r.3 < geom.main.1 || r.1 > geom.main.1 + geom.main.3 {
                 continue;
             }
-            self.paint_entry(ctx, entry, r, self.sel == Some(i), m, t);
+            let chosen = self.sel == Some(i) || self.marked.contains(&entry.path);
+            self.paint_entry(ctx, entry, r, chosen, m, t);
         }
         let _ = ctx.restore();
         // Scrollbar thumb.
@@ -1169,6 +1383,42 @@ impl OpenPanel {
             t,
         );
         let _ = pad;
+        // S12-006 overwrite confirmation, modal over the card.
+        if let Some(path) = self.confirm_overwrite.clone() {
+            let (c, cancel, replace) = self.confirm_rects(win_w, win_h, m);
+            markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
+            ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
+            let _ = ctx.fill();
+            markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64,
+                c.2 as f64, c.3 as f64, m.card_radius,
+                t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64,
+                c.2 as f64, c.3 as f64, m.card_radius,
+                t.colors.c(&t.colors.border), 1.0);
+            let name = path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let x = c.0 + m.card_padding;
+            let cw = c.2 - 2 * m.card_padding;
+            markhor_render::draw_text_box(ctx, x as f64,
+                (c.1 + m.card_padding) as f64, cw as f64,
+                &m.font_family, m.heading_font_size,
+                markhor_render::Weight::Bold,
+                t.colors.c(&t.colors.text),
+                &format!("\u{201c}{}\u{201d} already exists", name), false);
+            markhor_render::draw_text_multiline(ctx, x as f64,
+                (c.1 + m.card_padding
+                    + markhor_render::line_height(m, m.heading_font_size) as i32
+                    + m.spacing_sm) as f64, cw as f64,
+                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "A file with that name is already in this folder. Replacing it overwrites its current contents.",
+                3, false);
+            crate::button(ctx, &mut hits, cancel.0, cancel.1, cancel.2,
+                "Cancel", false, "panel:overwrite-cancel", m, t);
+            crate::button(ctx, &mut hits, replace.0, replace.1, replace.2,
+                "Replace", true, "panel:overwrite-replace", m, t);
+        }
     }
 
     fn places_top(&self, geom: &Geom, m: &Metrics) -> i32 {
@@ -1310,6 +1560,34 @@ impl OpenPanel {
                     ctx.scale(s, s);
                     let _ = ctx.set_source_surface(&surf, 0.0, 0.0);
                     let _ = ctx.paint_with_alpha(dim);
+                    let _ = ctx.restore();
+                    return;
+                }
+            }
+        }
+        // S16-014: real pack mime icon before any page tile.
+        {
+            let ext = entry.path.extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let icons = self.icons.get_or_insert_with(||
+                markhor_render::IconCache::new(&t.icon_theme));
+            for cand in mime_icon_candidates(&ext) {
+                if icons.lookup(cand).is_some() {
+                    let size = (r.2.min(r.3)) as f64;
+                    let _ = ctx.save();
+                    if dim < 1.0 {
+                        ctx.push_group();
+                        icons.draw_icon(ctx, cand, "",
+                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
+                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
+                        let _ = ctx.pop_group_to_source();
+                        let _ = ctx.paint_with_alpha(dim);
+                    } else {
+                        icons.draw_icon(ctx, cand, "",
+                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
+                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
+                    }
                     let _ = ctx.restore();
                     return;
                 }
@@ -1511,7 +1789,7 @@ mod tests {
         spec.kind = PanelKind::SaveFile;
         spec.extensions = vec!["toml".into()];
         spec.save_name = "my-theme".into();
-        let panel = OpenPanel::new(spec);
+        let mut panel = OpenPanel::new(spec);
         assert_eq!(
             panel.choose(),
             Some(Outcome::Chosen(base.join("my-theme.toml")))
@@ -1524,6 +1802,47 @@ mod tests {
         // file it would return the current folder.
         assert!(panel.can_choose());
         let _ = m;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn hidden_multiple_and_overwrite() {
+        let base = fixture("multi");
+        std::fs::write(base.join(".secret.txt"), b"x").unwrap();
+        let m = Metrics::default();
+        let mut spec = PanelSpec::open_file("Open", base.clone());
+        spec.multiple = true;
+        let mut panel = OpenPanel::new(spec);
+        assert!(!panel.entries.iter().any(|e| e.name.starts_with('.')));
+        panel.set_modifiers(true, false);
+        panel.key(&Key::Char('h'), false, 980, 620, &m);
+        assert!(panel.show_hidden());
+        assert!(panel.entries.iter().any(|e| e.name == ".secret.txt"));
+        assert!(panel.search.is_empty(), "Ctrl+H must not type");
+        // Ctrl+A marks every selectable file, not the folder.
+        panel.key(&Key::Char('a'), false, 980, 620, &m);
+        assert!(panel.selected_paths().len() >= 4);
+        assert!(panel.selected_paths().iter().all(|q| q.is_file()));
+        // Overwrite: existing target confirms, Esc backs out,
+        // Enter on the card replaces.
+        let mut spec = PanelSpec::open_file("Save", base.clone());
+        spec.kind = PanelKind::SaveFile;
+        spec.save_name = "notes.txt".into();
+        let mut panel = OpenPanel::new(spec);
+        assert_eq!(panel.key(&Key::Enter, false, 980, 620, &m), None);
+        assert!(panel.confirm_overwrite.is_some());
+        assert_eq!(panel.key(&Key::Escape, false, 980, 620, &m), None);
+        assert!(panel.confirm_overwrite.is_none());
+        assert_eq!(panel.key(&Key::Enter, false, 980, 620, &m), None);
+        assert_eq!(panel.key(&Key::Enter, false, 980, 620, &m),
+            Some(Outcome::Chosen(base.join("notes.txt"))));
+        // Directory kind returns a folder, never a file.
+        let mut spec = PanelSpec::open_file("Folder", base.clone());
+        spec.kind = PanelKind::OpenFolder;
+        let mut panel = OpenPanel::new(spec);
+        match panel.choose() {
+            Some(Outcome::Chosen(q)) => assert!(q.is_dir()),
+            other => panic!("{:?}", other),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

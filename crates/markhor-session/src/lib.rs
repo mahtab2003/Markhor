@@ -197,9 +197,9 @@ fn parse_autostart_file(path: &std::path::Path, file: &str, user_copy: bool)
         }
         if exec.is_empty() {
             if let Some(v) = line.strip_prefix("Exec=") {
-                exec = v.split_whitespace()
-                    .filter(|t| !t.starts_with('%'))
-                    .map(|t| t.to_string()).collect();
+                // S1-011: quote-aware (Exec=/bin/sh -c "a b").
+                exec = markhor_core::apps::tokenise_exec(v.trim())
+                    .into_iter().filter(|t| !(t.starts_with('%') && t.len() == 2)).collect();
             }
         }
     }

@@ -26,6 +26,12 @@ pub struct Clipboard {
     targets: Atom,
     prop: Atom,
     text: std::cell::RefCell<String>,
+    /// S12-003: file selection (cut, paths), served as
+    /// text/uri-list + x-special/gnome-copied-files so
+    /// foreign file managers can paste Markhor files.
+    files: std::cell::RefCell<Option<(bool, Vec<std::path::PathBuf>)>>,
+    uri_list: Atom,
+    gnome_files: Atom,
 }
 
 fn intern(conn: &Conn, name: &[u8]) -> Atom {
@@ -42,6 +48,9 @@ impl Clipboard {
             targets: intern(conn, b"TARGETS"),
             prop: intern(conn, b"MARKHOR_CLIP_TEXT"),
             text: std::cell::RefCell::new(String::new()),
+            files: std::cell::RefCell::new(None),
+            uri_list: intern(conn, b"text/uri-list"),
+            gnome_files: intern(conn, b"x-special/gnome-copied-files"),
         })
     }
 
@@ -50,9 +59,65 @@ impl Clipboard {
     }
 
     pub fn set_text(&self, conn: &Conn, text: &str) {
+        *self.files.borrow_mut() = None;
         *self.text.borrow_mut() = text.to_string();
         let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
         let _ = conn.flush();
+    }
+
+    /// Own CLIPBOARD as a FILE selection (S12-003). Foreign
+    /// apps get text/uri-list, GNOME-family managers also
+    /// x-special/gnome-copied-files (which carries cut vs
+    /// copy), text targets get the plain path list.
+    /// Minder wiring: call this instead of (or beside) the
+    /// private files-clipboard.json on copy/cut, and
+    /// `get_files` on paste — see fixes-C coordinate note.
+    pub fn set_files(&self, conn: &Conn, cut: bool,
+                     paths: &[std::path::PathBuf]) {
+        *self.text.borrow_mut() = crate::xdnd::format_plain(paths);
+        *self.files.borrow_mut() = Some((cut, paths.to_vec()));
+        let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+
+    fn get_target(&self, conn: &Conn, target: Atom) -> Option<String> {
+        let _ = conn.convert_selection(self.win, self.clipboard, target, self.prop, Time::CURRENT_TIME);
+        let _ = conn.flush();
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 400 {
+            match conn.poll_for_event() {
+                Ok(Some(ev)) => {
+                    if self.handle_event(conn, &ev) { continue; }
+                    if let Event::SelectionNotify(e) = ev {
+                        if e.requestor != self.win || e.property == 0 {
+                            return None;
+                        }
+                        let reply = conn.get_property(false, self.win, self.prop, AtomEnum::ANY, 0, 1_000_000).ok()?.reply().ok()?;
+                        let _ = conn.delete_property(self.win, self.prop);
+                        return String::from_utf8(reply.value).ok();
+                    }
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Files on CLIPBOARD from ANY owner: gnome format
+    /// first (it knows cut), then uri-list (copy). None
+    /// when the clipboard holds text/image/nothing.
+    pub fn get_files(&self, conn: &Conn)
+        -> Option<(bool, Vec<std::path::PathBuf>)>
+    {
+        if let Some(t) = self.get_target(conn, self.gnome_files) {
+            if let Some((cut, paths)) = crate::xdnd::parse_gnome(&t) {
+                if !paths.is_empty() { return Some((cut, paths)); }
+            }
+        }
+        let t = self.get_target(conn, self.uri_list)?;
+        let paths = crate::xdnd::parse_uri_list(&t);
+        if paths.is_empty() { None } else { Some((false, paths)) }
     }
 
     /// Answer SelectionRequest events for our helper window.
@@ -64,11 +129,27 @@ impl Clipboard {
             }
             let mut prop = e.property;
             if e.target == self.targets {
-                let atoms: Vec<u8> = [self.targets, self.utf8, u32::from(AtomEnum::STRING)]
-                    .iter()
+                let mut list = vec![self.targets, self.utf8, u32::from(AtomEnum::STRING)];
+                if self.files.borrow().is_some() {
+                    list.push(self.uri_list);
+                    list.push(self.gnome_files);
+                }
+                let atoms: Vec<u8> = list.iter()
                     .flat_map(|a| a.to_ne_bytes())
                     .collect();
-                let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, 32, 3, &atoms);
+                let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, 32, list.len() as u32, &atoms);
+            } else if e.target == self.uri_list || e.target == self.gnome_files {
+                match &*self.files.borrow() {
+                    Some((cut, paths)) => {
+                        let payload = if e.target == self.gnome_files {
+                            crate::xdnd::format_gnome(*cut, paths)
+                        } else {
+                            crate::xdnd::format_uri_list(paths)
+                        };
+                        let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, payload.len() as u32, payload.as_bytes());
+                    }
+                    None => prop = 0,
+                }
             } else if e.target == self.utf8 || e.target == u32::from(AtomEnum::STRING) {
                 let text = self.text.borrow();
                 let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, text.len() as u32, text.as_bytes());
@@ -91,6 +172,7 @@ impl Clipboard {
         if let Event::SelectionClear(e) = event {
             if e.selection == self.clipboard {
                 self.text.borrow_mut().clear();
+                *self.files.borrow_mut() = None;
             }
             return true;
         }
@@ -101,29 +183,7 @@ impl Clipboard {
     /// including ourselves). Pumps events for up to ~400 ms;
     /// SelectionRequests aimed at us are answered on the way.
     pub fn get_text(&self, conn: &Conn) -> Option<String> {
-        let _ = conn.convert_selection(self.win, self.clipboard, self.utf8, self.prop, Time::CURRENT_TIME);
-        let _ = conn.flush();
-        let start = std::time::Instant::now();
-        while start.elapsed().as_millis() < 400 {
-            match conn.poll_for_event() {
-                Ok(Some(ev)) => {
-                    if self.handle_event(conn, &ev) {
-                        continue;
-                    }
-                    if let Event::SelectionNotify(e) = ev {
-                        if e.requestor != self.win || e.property == 0 {
-                            return None;
-                        }
-                        let reply = conn.get_property(false, self.win, self.prop, AtomEnum::ANY, 0, 1_000_000).ok()?.reply().ok()?;
-                        let _ = conn.delete_property(self.win, self.prop);
-                        return String::from_utf8(reply.value).ok();
-                    }
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(_) => return None,
-            }
-        }
-        None
+        self.get_target(conn, self.utf8)
     }
 }
 
@@ -134,12 +194,36 @@ pub struct TextEdit {
     pub text: String,
     pub cursor: usize,
     pub anchor: Option<usize>,
+    /// S12-013: undo/redo snapshots (text, cursor). The
+    /// shared model had neither, so every field built on
+    /// it lost work on a stray select-all + type.
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+}
+
+/// Word boundary before char index `i` (skip spaces, then
+/// the word). Pure, char indices like the rest of TextEdit.
+pub fn word_left(text: &str, i: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut j = i.min(chars.len());
+    while j > 0 && chars[j - 1].is_whitespace() { j -= 1; }
+    while j > 0 && !chars[j - 1].is_whitespace() { j -= 1; }
+    j
+}
+
+/// Word boundary after char index `i`.
+pub fn word_right(text: &str, i: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut j = i.min(chars.len());
+    while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+    while j < chars.len() && !chars[j].is_whitespace() { j += 1; }
+    j
 }
 
 impl TextEdit {
     pub fn new(text: &str) -> Self {
         let n = text.chars().count();
-        TextEdit { text: text.to_string(), cursor: n, anchor: None }
+        TextEdit { text: text.to_string(), cursor: n, anchor: None, undo_stack: Vec::new(), redo_stack: Vec::new() }
     }
     pub fn selection(&self) -> Option<(usize, usize)> {
         let a = self.anchor?;
@@ -158,8 +242,60 @@ impl TextEdit {
         self.anchor = Some(0);
         self.cursor = self.text.chars().count();
     }
+    fn checkpoint(&mut self) {
+        if self.undo_stack.last().map(|(t, _)| t.as_str())
+            == Some(self.text.as_str()) { return; }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+        if self.undo_stack.len() > 100 { self.undo_stack.remove(0); }
+        self.redo_stack.clear();
+    }
+    pub fn can_undo(&self) -> bool { !self.undo_stack.is_empty() }
+    pub fn can_redo(&self) -> bool { !self.redo_stack.is_empty() }
+    pub fn undo(&mut self) -> bool {
+        let Some((text, cursor)) = self.undo_stack.pop() else { return false };
+        self.redo_stack.push((std::mem::replace(&mut self.text, text), self.cursor));
+        self.cursor = cursor.min(self.text.chars().count());
+        self.anchor = None;
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        let Some((text, cursor)) = self.redo_stack.pop() else { return false };
+        self.undo_stack.push((std::mem::replace(&mut self.text, text), self.cursor));
+        self.cursor = cursor.min(self.text.chars().count());
+        self.anchor = None;
+        true
+    }
+    /// Ctrl+Left/Right: move by word, optionally extending
+    /// the selection (Shift).
+    pub fn move_word(&mut self, forward: bool, extend: bool) {
+        if extend && self.anchor.is_none() { self.anchor = Some(self.cursor); }
+        self.cursor = if forward {
+            word_right(&self.text, self.cursor)
+        } else {
+            word_left(&self.text, self.cursor)
+        };
+        if !extend { self.anchor = None; }
+    }
+    /// Ctrl+Backspace / Ctrl+Delete.
+    pub fn delete_word(&mut self, forward: bool) -> bool {
+        if self.selection().is_some() { return self.delete_selection(); }
+        let to = if forward {
+            word_right(&self.text, self.cursor)
+        } else {
+            word_left(&self.text, self.cursor)
+        };
+        if to == self.cursor { return false; }
+        self.checkpoint();
+        let (lo, hi) = (to.min(self.cursor), to.max(self.cursor));
+        self.text = self.text.chars().enumerate()
+            .filter(|(i, _)| *i < lo || *i >= hi)
+            .map(|(_, c)| c).collect();
+        self.cursor = lo;
+        true
+    }
     pub fn delete_selection(&mut self) -> bool {
         let Some((lo, hi)) = self.selection() else { return false };
+        self.checkpoint();
         let kept: String = self.text.chars().enumerate().filter(|(i, _)| *i < lo || *i >= hi).map(|(_, c)| c).collect();
         self.text = kept;
         self.cursor = lo;
@@ -182,6 +318,7 @@ impl TextEdit {
                     return true;
                 }
                 if self.cursor > 0 {
+                    self.checkpoint();
                     self.cursor -= 1;
                     let pos = self.cursor;
                     self.cursor = pos;
@@ -199,6 +336,7 @@ impl TextEdit {
                 }
                 let n = self.text.chars().count();
                 if self.cursor < n {
+                    self.checkpoint();
                     let pos = self.cursor;
                     let kept: String = self.text.chars().enumerate().filter(|(i, _)| *i != pos).map(|(_, c)| c).collect();
                     self.text = kept;
@@ -209,6 +347,7 @@ impl TextEdit {
             }
             Key::Left => {
                 if self.cursor > 0 {
+                    self.checkpoint();
                     self.cursor -= 1;
                 }
                 self.anchor = None;
@@ -236,7 +375,17 @@ impl TextEdit {
     }
 
     pub fn insert_text(&mut self, s: &str) {
-        self.delete_selection();
+        if s.is_empty() { return; }
+        self.checkpoint();
+        // Raw selection removal: delete_selection would
+        // checkpoint again (guarded, but keep it obvious).
+        if let Some((lo, hi)) = self.selection() {
+            self.text = self.text.chars().enumerate()
+                .filter(|(i, _)| *i < lo || *i >= hi)
+                .map(|(_, c)| c).collect();
+            self.cursor = lo;
+            self.anchor = None;
+        }
         let mut chars: Vec<char> = self.text.chars().collect();
         let pos = self.cursor.min(chars.len());
         for (i, c) in s.chars().enumerate() {
@@ -252,6 +401,9 @@ impl TextEdit {
     pub fn edit_menu_items(&self, clipboard_has_text: bool) -> Vec<crate::menu::MenuItem> {
         let has_sel = self.selection().is_some();
         vec![
+            if self.can_undo() { crate::menu::MenuItem::new("Undo", "edit:undo") } else { crate::menu::MenuItem::disabled("Undo", "edit:undo") },
+            if self.can_redo() { crate::menu::MenuItem::new("Redo", "edit:redo") } else { crate::menu::MenuItem::disabled("Redo", "edit:redo") },
+            crate::menu::MenuItem::separator(),
             if has_sel { crate::menu::MenuItem::new("Cut", "edit:cut") } else { crate::menu::MenuItem::disabled("Cut", "edit:cut") },
             if has_sel { crate::menu::MenuItem::new("Copy", "edit:copy") } else { crate::menu::MenuItem::disabled("Copy", "edit:copy") },
             if clipboard_has_text { crate::menu::MenuItem::new("Paste", "edit:paste") } else { crate::menu::MenuItem::disabled("Paste", "edit:paste") },
@@ -286,11 +438,38 @@ impl TextEdit {
                 }
                 _ => false,
             },
+            "edit:undo" => self.undo(),
+            "edit:redo" => self.redo(),
             "edit:select-all" => {
                 self.select_all();
                 false
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn undo_redo_and_word_ops() {
+        let mut e = TextEdit::new("hello brave world");
+        e.select_all();
+        e.insert_text("x");
+        assert_eq!(e.text, "x");
+        assert!(e.undo());
+        assert_eq!(e.text, "hello brave world");
+        assert!(e.redo());
+        assert_eq!(e.text, "x");
+        let mut e = TextEdit::new("hello brave world");
+        e.move_word(false, false);
+        assert_eq!(e.cursor, 12);
+        assert!(e.delete_word(true));
+        assert_eq!(e.text, "hello brave ");
+        assert!(e.undo());
+        assert_eq!(e.text, "hello brave world");
+        assert_eq!(word_left("a  b", 4), 3);
+        assert_eq!(word_right("a  b", 1), 4);
     }
 }

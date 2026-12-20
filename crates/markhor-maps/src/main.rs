@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use markhor_appkit::Hits;
 use markhor_theme::LiveTheme;
@@ -507,13 +508,16 @@ fn toolbar_geom(w: i32, drop_w: i32, clear_w: i32,
                 m: &markhor_theme::Metrics) -> RowGeom {
     let w = w.max(0);
     let gap = m.spacing_sm.max(0);
-    let natural = [300, 84, 40, 40, drop_w.max(0), clear_w.max(0)];
+    // S13-204: fixed widths ellipsised Search/actions at
+    // 20 pt even in a wide window; they grow with text.
+    let d = (m.font_size - 11.0).max(0.0) as i32;
+    let natural = [(300 - d * 6).max(180), 84 + d * 7, 40 + d * 2, 40 + d * 2, drop_w.max(0), clear_w.max(0)];
     let total: i32 = natural.iter().sum::<i32>() + gap * 5;
     if total <= (w - 24).max(0) {
         let clear_x = w - 12 - natural[5];
         let drop_x = clear_x - gap - natural[4];
         RowGeom {
-            xs: vec![12, 320, drop_x - 2 * (40 + gap), drop_x - (40 + gap),
+            xs: vec![12, 12 + natural[0] + gap, drop_x - (natural[2] + gap) - (natural[3] + gap), drop_x - (natural[3] + gap),
                      drop_x, clear_x],
             ws: natural.to_vec(),
         }
@@ -537,16 +541,17 @@ fn toolbar_geom(w: i32, drop_w: i32, clear_w: i32,
 fn actions_geom(w: i32, m: &markhor_theme::Metrics) -> (RowGeom, i32) {
     let w = w.max(0);
     let gap = m.spacing_sm.max(0);
-    let natural = [120, 110, 130, 120, 140, 120];
-    let avail = (w - 24).max(0)
-        .min((m.maps_actions_max_width.max(0) - 12).max(0));
+    let d = (m.font_size - 11.0).max(0.0) as i32;
+    let natural = [120 + d * 9, 110 + d * 8, 130 + d * 8, 120 + d * 9, 140 + d * 9, 120 + d * 7];
+    let cap = m.maps_actions_max_width.max(0) + d * 55;
+    let avail = (w - 24).max(0).min((cap - 12).max(0));
     let ws = markhor_appkit::bounded_button_row_gap(&natural, avail, gap, m);
     let mut xs = Vec::with_capacity(ws.len());
     let mut x = 12.min(w);
     for &bw in &ws { xs.push(x.min(w)); x += bw + gap; }
     let row = RowGeom { xs, ws };
     let pill_w = (row.right() + 8 - 8)
-        .min(m.maps_actions_max_width.max(0))
+        .min(cap)
         .min((w - 16).max(0)).max(0);
     (row, pill_w)
 }
@@ -1122,13 +1127,14 @@ impl Maps {
                             // Missing tile: a muted wash, never
                             // blank white (which reads as a broken
                             // window), and a failed tile says so.
-                            markhor_render::set(&ctx, t.colors.c(&t.colors.text_secondary).with_alpha(0.14));
+                            // S13-204: a 14% wash over the dark
+                            // background read as a black broken
+                            // rectangle; solid surface + a label.
+                            markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
                             ctx.rectangle(dx, dy, TILE, TILE);
                             let _ = ctx.fill();
                             markhor_render::stroke_rounded(&ctx, dx + 0.5, dy + 0.5, TILE - 1.0, TILE - 1.0, 0.0, t.colors.c(&t.colors.border), 1.0);
-                            if failed_tiles.contains(&(self.zoom, tx, ty)) {
-                                markhor_render::draw_text_box(&ctx, dx + 8.0, dy + TILE / 2.0 - 8.0, TILE - 16.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Tile unavailable", true);
-                            }
+                            markhor_render::draw_text_box(&ctx, dx + 8.0, dy + TILE / 2.0 - 8.0, TILE - 16.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), if failed_tiles.contains(&(self.zoom, tx, ty)) { "Tile unavailable" } else { "Loading tile\u{2026}" }, true);
                         }
                     }
                 }
@@ -1247,9 +1253,12 @@ impl Maps {
                 let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &label);
                 let retry_w = if retry { markhor_appkit::button_width(&ctx, "Retry", &m) } else { 0 };
                 let pill_w = loading_pill_w(w, tw + if retry { retry_w as f64 + 12.0 } else { 0.0 });
-                let pill_h = 36.0;
+                let pill_h = (m.button_height + 10) as f64;
                 let pill_x = (w as f64 - pill_w) / 2.0;
-                let pill_y = h as f64 - pill_h - m.spacing_lg as f64 - 18.0;
+                // S13-204: sit clear ABOVE the status pill
+                // (they overlapped at large text).
+                let status_h = markhor_appkit::text_line_px(m.small_font_size, m.line_height_factor) + 2 * m.spacing_xs;
+                let pill_y = h as f64 - 6.0 - status_h as f64 - 8.0 - pill_h;
                 markhor_render::fill_rounded(&ctx, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, t.colors.c(&t.colors.background).with_alpha(0.96));
                 markhor_render::stroke_rounded(&ctx, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
                 if tiles_loading > 0 {
@@ -1257,7 +1266,7 @@ impl Maps {
                 }
                 markhor_render::draw_text_box_vcenter(&ctx, pill_x + 32.0, pill_y, (pill_w - 40.0 - if retry { retry_w as f64 + 8.0 } else { 0.0 }).max(0.0), pill_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 if retry {
-                    markhor_appkit::button(&ctx, &mut self.hits, (pill_x + pill_w - retry_w as f64 - 6.0) as i32, (pill_y + 4.0) as i32, retry_w, "Retry", false, "tiles:retry", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, (pill_x + pill_w - retry_w as f64 - 6.0) as i32, (pill_y + 5.0) as i32, retry_w, "Retry", false, "tiles:retry", &m, &t);
                 }
             }
             ctx.restore().unwrap();
@@ -1278,7 +1287,7 @@ impl Maps {
             // type, directions, location (bounded
             // by maps_actions_max_width + window).
             let (ac, pill_w) = actions_geom(w, &m);
-            markhor_render::fill_rounded(&ctx, 8.0, (map_y + 4) as f64, pill_w as f64, 34.0, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
+            markhor_render::fill_rounded(&ctx, 8.0, (map_y + 4) as f64, pill_w as f64, (m.button_height + 8) as f64, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
             markhor_appkit::button(&ctx, &mut self.hits, ac.xs[0], map_y + 8, ac.ws[0], "★ Favourite", false, "fav:add", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, ac.xs[1], map_y + 8, ac.ws[1], if self.show_favs { "Hide Places" } else { "Places" }, self.show_favs, "fav:list", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, ac.xs[2], map_y + 8, ac.ws[2], if self.map_type == "satellite" { "Satellite" } else { "Standard" }, self.map_type == "satellite", "maptype", &m, &t);
@@ -1660,6 +1669,29 @@ impl Maps {
     }
 }
 
+
+/// 2026-12-20 audit S13-204: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1060), mix(500, 640))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--selftest" {
@@ -1704,7 +1736,7 @@ fn main() {
         }
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-maps", "Maps", "MARKHOR_MAPS_GEOMETRY", (120, 70, 940, 620), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-maps", "Maps", "MARKHOR_MAPS_GEOMETRY", (120, 70, 940, 620), window_size());
     let theme = LiveTheme::new();
     let state = markhor_appkit::load_json(&markhor_core::data_dir().join("maps.json"));
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
@@ -1785,6 +1817,9 @@ println!("MAPS_READY");
     markhor_core::log("markhor-maps", "MAPS_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.draw();
         }
         // Veil spinner animation while tiles are in flight

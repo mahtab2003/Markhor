@@ -364,17 +364,28 @@ echo "firefox window title after wait: $(xprop -id "$FWID" WM_NAME 2>/dev/null |
 FFRAME=$(frame_of "$FWID")
 [ -n "$FFRAME" ] && [ "$FFRAME" != "$ROOTID" ] || fail "firefox not framed"
 shot daily-firefox.png
-# Corner resize via the frame's SE corner.
+# Corner resize via the frame's SE corner. Since the
+# 2026-12-20 audit the WM honours a client's INITIAL
+# maximised state, and fresh-profile Firefox asks for it —
+# unmaximise first, then drag whichever way has room.
+if xprop -id "$FWID" _NET_WM_STATE 2>/dev/null | grep -q MAXIMIZED; then
+    xdotool windowactivate "$FWID" 2>/dev/null || true
+    sleep 0.5
+    markhorctl wm zoom >/dev/null 2>&1 || true
+    sleep 1
+    echo "firefox unmaximised for resize: $(win_w "$FWID")x$(win_h "$FWID")"
+fi
 FX=$(abs_x "$FFRAME"); FY=$(abs_y "$FFRAME"); FW=$(win_w "$FFRAME"); FH=$(win_h "$FFRAME")
 W0=$(win_w "$FWID")
+if [ $((FX + FW)) -gt 1200 ]; then DXR=-90; DYR=-70; else DXR=43; DYR=33; fi
 xdotool mousemove $((FX + FW - 3)) $((FY + FH - 3)) mousedown 1
 sleep 0.4
-xdotool mousemove --sync $((FX + FW + 43)) $((FY + FH + 33))
+xdotool mousemove --sync $((FX + FW + DXR)) $((FY + FH + DYR))
 sleep 0.6
 xdotool mouseup 1
 sleep 1
 W1=$(win_w "$FWID")
-[ "$W1" -gt "$W0" ] || fail "firefox corner resize failed ($W0 -> $W1)"
+[ "$W1" != "$W0" ] || fail "firefox corner resize failed ($W0 -> $W1)"
 # Zoom (maximise), then minimise, then restore from the Dock.
 markhorctl wm zoom >/dev/null 2>&1 || true
 sleep 1
@@ -558,7 +569,13 @@ xdotool mousemove $RX $RY click 3
 sleep 1
 grep -q "DOCK_MENU_OPEN item=files" /tmp/markhor-dd-$RUN_ID-session.log || fail "Dock menu did not open for Files"
 shot daily-dock-menu.png
-xdotool mousemove $((RX + 28)) $((RY - 111)) click 1
+# Click Quit (the last row) from the menu's own logged
+# geometry — the 2026-12-19 anchor fix moved the card, and
+# a fixed offset from the icon landed on Options.
+_MG=$(grep "DOCK_MENU_ANCHOR" /tmp/markhor-dd-$RUN_ID-session.log | tail -1 | sed 's/.*menu=\([0-9]*\)x\([0-9]*\)+\([0-9]*\)+\([0-9]*\).*/\1 \2 \3 \4/')
+set -- $_MG; _MW=$1; _MH=$2; _MX=$3; _MY=$4
+echo "DOCK_MENU_GEOM $_MG"
+xdotool mousemove $((_MX + 40)) $((_MY + _MH - 18)) click 1
 sleep 1.5
 grep -q "DOCK_QUIT" /tmp/markhor-dd-$RUN_ID-session.log || fail "Dock Quit did not run"
 _i=0
@@ -857,7 +874,7 @@ echo "DD_ECOSYSTEM_OK"
 if grep -q "SUPERVISOR_RESTART" /tmp/markhor-dd-$RUN_ID-session.log; then
     fail "a component crashed and was restarted during the gate"
 fi
-markhorctl session logout >/dev/null
+markhorctl session logout --yes >/dev/null  # S1-017: unconfirmed now opens the confirm dialog
 sleep 3
 grep -q "SESSION_ENDED" /tmp/markhor-dd-$RUN_ID-session.log || fail "session did not end cleanly"
 LEFT=""

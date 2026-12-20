@@ -174,6 +174,10 @@ impl Field {
         !self.undo.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Edit-menu actions: edit:cut/copy/paste/select-all/undo/redo.
     /// Returns true when the text changed.
     pub fn edit_action(

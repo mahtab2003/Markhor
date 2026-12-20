@@ -1,0 +1,506 @@
+[
+ {
+  "id": "S13-171",
+  "verdict": "FAIL",
+  "evidence": "GUI Xvfb, 301 shown items, launch 1.37-1.68s, RSS 33.8->54MB, idle 0 ticks/3s; 15 wheel notches sent over 5.0s, log settled 3.6s later (43 hit lines, final visible from photo-42). shots-F/photos-300-open.png, photos-scroll15-immediate/settled.png. Unit 31/31.",
+  "notes": "Cold thumbnail generation is synchronous (ImageMagick) and scroll events queue for seconds on taskset 2 cores; no freeze/crash and RAM is light, but not usable-smooth. Caveat: shared 1.5-CPU VM, not real QEMU 2-core/4GB. Natural scrolling inverted xdotool direction."
+ },
+ {
+  "id": "S13-172",
+  "verdict": "FAIL",
+  "evidence": "GUI: corrupt.jpg generic icon in grid, viewer 'Cannot display this image / format could not be decoded' (photos-corrupt-viewer.png), no crash. 302 files seeded, 301 shown: raw-sample.cr2 absent. Code EXTS=png,jpg,jpeg,gif,bmp,webp.",
+  "notes": "Corrupt honest; RAW silently invisible, no unsupported state or count hint."
+ },
+ {
+  "id": "S13-173",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. shots-F/photos-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): title clipped, 'Searc.../Sli...', Album/Add Folder/Import/New Album/Remove overlap Favourites/Albums/Folders.",
+  "notes": "Clipped/overlapping controls at largest text + small."
+ },
+ {
+  "id": "S13-174",
+  "verdict": "PASS",
+  "evidence": "GUI direct binary 1.21-1.53s, RSS ~33.8MB, light preview-pdf-p1.png, dark preview-dark-bigtext.png, reopen repeated; exact red-dot click closed cleanly WM_DELETE_CLOSE exit 0. Unit 11/11.",
+  "notes": "Not Markpad cold-launch, not QEMU 2-core/4GB (Xvfb taskset 0,1). xdotool windowclose unreliable in harness, red dot proved."
+ },
+ {
+  "id": "S13-175",
+  "verdict": "PASS",
+  "evidence": "GUI 12-page real-text PDF (sidebar thumbnails, page text) + alpha/beta/gamma PNGs; CLI PREVIEW_PAGES_OK pages=12.",
+  "notes": ""
+ },
+ {
+  "id": "S13-176",
+  "verdict": "PASS",
+  "evidence": "GUI Next/Prior logged pages 2,3,4,3; go-to cleared field 9+Enter PREVIEW_PAGE page=9 of=12; zoom:100/+/-/fit logged. shots preview-goto9-clean/zoom*.png.",
+  "notes": "DEFECT: Ctrl+A in page field inserts literal 'a' ('a9', no navigation, invalid text stays)."
+ },
+ {
+  "id": "S13-177",
+  "verdict": "FAIL",
+  "evidence": "GUI typed needleword+Enter: PREVIEW_SEARCH hits=[1..12], PREVIEW_SEARCH_HITS line_w=306 max_w=47; preview-search-results.png shows NO visible hits, count, or highlight at default 860px. CLI search correct, nonsense [].",
+  "notes": "Search engine works, UI does not show results."
+ },
+ {
+  "id": "S13-178",
+  "verdict": "PASS",
+  "evidence": "GUI pen drag PREVIEW_ANNOTATE_OP page=1, highlight drag second op, shots preview-annotate*.png; crop labelled code-wiring (tool:crop, crop:apply saves *-cropped.png), unit tests.",
+  "notes": "Crop drag not cleanly GUI-proved (window geometry shifted); retest in phase 2."
+ },
+ {
+  "id": "S13-179",
+  "verdict": "PASS",
+  "evidence": "CLI same code path: PDF p3 CW=90, p5 CCW=270, reread [0,0,90,0,270,0...], pdfinfo 12 pages; image 800x520->520x800. Unit rotation/xref/object-stream tests.",
+  "notes": ""
+ },
+ {
+  "id": "S13-180",
+  "verdict": "PASS",
+  "evidence": "GUI Save Annotated created Documents/audit-12-annotated.png 27391B; CLI --annotate-box alpha-annotated.png.",
+  "notes": ""
+ },
+ {
+  "id": "S13-181",
+  "verdict": "FAIL",
+  "evidence": "GUI context Export as PDF on ~/Documents/audit-12.pdf logged PREVIEW_EXPORTED_PDF path=.../audit-12.pdf and file became 0 bytes. Code export_pdf(): out=~/Documents/{stem}.pdf, PDF source fs::copy(source,out) same file truncates, out.exists() reports success. Image export works (alpha.pdf).",
+  "notes": "RELEASE BLOCKER / DATA LOSS. Any PDF in ~/Documents destroyed by Export as PDF, with success status."
+ },
+ {
+  "id": "S13-182",
+  "verdict": "PASS",
+  "evidence": "GUI context Print: PREVIEW_PRINT_SHEET printers=0; sheet 'No printers found. Add one in Settings > Printers', copies, pages, Cancel/disabled Print (preview-copy-path.png, misnamed).",
+  "notes": "No CUPS/printer here. DEFECT: Ctrl+P does nothing."
+ },
+ {
+  "id": "S13-183",
+  "verdict": "PASS",
+  "evidence": "GUI beta.png items=5, Right 4/5, Left 3/5; context Previous/Next Document present.",
+  "notes": ""
+ },
+ {
+  "id": "S13-184",
+  "verdict": "PASS",
+  "evidence": "Context menu screenshot preview-context-menu.png (Copy File Path, Open in Files); labelled code-wiring ctx:copy-path clipboard+PREVIEW_COPY, ctx:reveal opens dir.",
+  "notes": "Clipboard contents not read back (no xclip); clicks offset in harness. Code-wiring only."
+ },
+ {
+  "id": "S13-185",
+  "verdict": "FAIL",
+  "evidence": "GUI corrupt PDF: 'Cannot render this PDF / pdftoppm (poppler-utils) is not available' though pdftoppm installed and rendered valid PDF; '1 of 0'. Encrypted PDF (gs, user password): pages=0, same empty state, no password prompt (preview-encrypted.png). No crash.",
+  "notes": "Dishonest diagnosis; encrypted not distinguished, no unlock."
+ },
+ {
+  "id": "S13-186",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. preview-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): toolbar runs off right (Fit, partial '10'), Search/Annotate/Highlight truncated, controls inaccessible, page clipped.",
+  "notes": ""
+ },
+ {
+  "id": "S13-187",
+  "verdict": "PASS",
+  "evidence": "GUI 1.14-1.22s, clean empty state 'No location yet... Markhor does not guess where you live' (weather-fresh-empty.png), dark shot. Unit 21/21.",
+  "notes": "Direct launch, not Markpad/QEMU."
+ },
+ {
+  "id": "S13-188",
+  "verdict": "FAIL",
+  "evidence": "GUI fresh: typed London, Search button (multiple y), Enter - no results/status/log; geocoding endpoint itself HTTP 200. Code: dispatch strip_prefix('place:') before match swallows 'place:add', parse 'add' as usize fails, handler unreachable; button/Enter/menu all call place:add. Reorder of seeded places worked (WEATHER_REORDER Paris first).",
+  "notes": "RELEASE BLOCKER: fresh user cannot add any location. Also remove only if >1 place; last location cannot be removed."
+ },
+ {
+  "id": "S13-189",
+  "verdict": "PASS",
+  "evidence": "Seeded Open-Meteo-shaped last-good cache labelled as such: London 18C, feels/humidity/wind/UV/pressure/sun times, hourly prev/next offset 6->0, 10-day list+scrollbar (weather-cached-offline.png). Unit hourly tests.",
+  "notes": "Live forecast UNTESTABLE here: Open-Meteo HTTP 429 from shared proxy IP 2026-12-20. Not live-forecast proof."
+ },
+ {
+  "id": "S13-190",
+  "verdict": "PASS",
+  "evidence": "GUI C->F->C, config fahrenheit=true then false, weather-fahrenheit.png.",
+  "notes": ""
+ },
+ {
+  "id": "S13-191",
+  "verdict": "PASS",
+  "evidence": "GUI live Paris radar: real OSM+RainViewer precipitation, '12:40 UTC (latest)', attribution, alerts 'no free feed covers this region (NWS US only)' (weather-radar.png); WEATHER_RADAR frames=13; CLI alerts NYC real Small Craft Advisory count=1, London NO_FEED.",
+  "notes": "Frame prev/next + zoom buttons visible, code/unit only, not clicked."
+ },
+ {
+  "id": "S13-192",
+  "verdict": "PASS",
+  "evidence": "Live launch with forecast 429 fell back to cache labelled 'Offline - showing cached data from 30 min ago'; refresh code clears status+start_fetch (same fetch path).",
+  "notes": "Refresh button not isolated; live success blocked by 429."
+ },
+ {
+  "id": "S13-193",
+  "verdict": "PASS",
+  "evidence": "MARKHOR_WEATHER_OFFLINE=1 data=true labelled cached; 429 fallback labelled 30 min. No fake data observed.",
+  "notes": "Offline env status overwrote age text in one shot."
+ },
+ {
+  "id": "S13-194",
+  "verdict": "FAIL",
+  "evidence": "Code: widgets read same weather.toml + .cache/markhor/weather-{slug}.json, same temp/code, but NO fahrenheit handling in markhor-widgets (grep); WMO labels simplified. Default widgets shot has clock+calendar only.",
+  "notes": "Widget will show C while app shows F. Not visually enabled in this batch."
+ },
+ {
+  "id": "S13-195",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. weather-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): 'For.../Ra...', place names 'P.../L...', hourly strip and offline status overlap at bottom.",
+  "notes": ""
+ },
+ {
+  "id": "S13-196",
+  "verdict": "PASS",
+  "evidence": "GUI 1.6-1.68s RSS 38.3MB tiles 15/15, maps-open.png, dark shot. Unit 9/9.",
+  "notes": "DEFECT: fresh default hardcoded Lahore 31.55,74.34 z12, unlike Weather no-guess. Direct launch not Markpad/QEMU."
+ },
+ {
+  "id": "S13-197",
+  "verdict": "PASS",
+  "evidence": "GUI real OSM tiles, pan drag changed view, zoom in z13, zoom out reloaded tiles.",
+  "notes": ""
+ },
+ {
+  "id": "S13-198",
+  "verdict": "PASS",
+  "evidence": "GUI search London MAPS_SEARCH lat=51.5074 lon=-0.1278, real London map.",
+  "notes": "Nominatim live 200."
+ },
+ {
+  "id": "S13-199",
+  "verdict": "PASS",
+  "evidence": "GUI Drop Pin added centre pin, state persisted; context code Add Pin Here/Copy Coordinates/Clear Pins.",
+  "notes": "Clear/copy code-wiring only. DEFECT NOTE: pins and favourites conflated (same list/JSON), Clear Pins likely clears favourites."
+ },
+ {
+  "id": "S13-200",
+  "verdict": "PASS",
+  "evidence": "GUI MAPS_FAV_ADD London, panel Favourite Places/London/x (maps-favourite.png), persisted maps.json.",
+  "notes": "Go/remove visible, code-wiring; pins=favourites conflation above."
+ },
+ {
+  "id": "S13-201",
+  "verdict": "PASS",
+  "evidence": "GUI real OSRM London->Camden MAPS_ROUTE points=377 km=4.0 min=11 steps=12, MAPS_ROUTE_STEPS max_off=4 (maps-directions-real.png).",
+  "notes": "Steps scroll code/unit, not dragged."
+ },
+ {
+  "id": "S13-202",
+  "verdict": "PASS",
+  "evidence": "CLI live Transitous: Berlin 13min S7 points=195; London->Camden 17min Northern line points=125. Unit no-coverage honest.",
+  "notes": "GUI Transit button same fetch_transit, not clicked."
+ },
+ {
+  "id": "S13-203",
+  "verdict": "PASS",
+  "evidence": "Broken proxy, Sydney: tiles loaded=0 failed=15, honest card 'No map tiles for this area yet... cached areas still work offline' + Retry (maps-offline-tiles.png).",
+  "notes": "Retry not clicked."
+ },
+ {
+  "id": "S13-204",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. maps-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): all toolbar buttons truncated, black tile rectangle right, loading/status pills overlap.",
+  "notes": "Black broken space."
+ },
+ {
+  "id": "S13-205",
+  "verdict": "PASS",
+  "evidence": "GUI 1.15-1.17s, first paint 177-383ms, podcasts-open.png, dark. Unit 13/13.",
+  "notes": "Local RSS fixture 127.0.0.1:18961, not public feeds. Direct launch."
+ },
+ {
+  "id": "S13-206",
+  "verdict": "PASS",
+  "evidence": "CLI --add-feed local feed.xml Alex Audit Cast episodes=3, store persisted; GUI Feed URL/Add Feed present.",
+  "notes": "GUI Add Feed click not isolated; same fetch/store path."
+ },
+ {
+  "id": "S13-207",
+  "verdict": "PASS",
+  "evidence": "GUI Discover (podcasts-discover2.png): cached results 'Alex', Alex Audit Cast, Technology, 3 episodes, 'Subscribed'. CLI directory via MARKHOR_PODCASTS_DIRECTORY_URL local iTunes-shaped fixture.",
+  "notes": "Not public iTunes; fresh subscribe-from-Discover not isolated (already subscribed)."
+ },
+ {
+  "id": "S13-208",
+  "verdict": "PASS",
+  "evidence": "GUI 3 episodes, CLI refresh OK 3, --episodes 3.",
+  "notes": ""
+ },
+ {
+  "id": "S13-209",
+  "verdict": "PASS",
+  "evidence": "GUI play real ffplay child ep1.mp3; seek drag PODCASTS_SEEK frac=0.584 position=5.8/10; speed 1->1.25 ffplay atempo=1.25 -ss 7.3; pause Resume 0:08/0:10.",
+  "notes": "DEFECT: paused ffplay orphaned in stopped (Tl) state after app close, harness killed it. No visible +/-30 buttons (Left/Right keys + menu code). Volume slider code only."
+ },
+ {
+  "id": "S13-210",
+  "verdict": "PASS",
+  "evidence": "Context Play Next (podcasts-context.png); code ctx:play-next queue, consumed on finish (main.rs:1630,2840).",
+  "notes": "Code-wiring only, not end-to-end."
+ },
+ {
+  "id": "S13-211",
+  "verdict": "PASS",
+  "evidence": "CLI download ep0 to podcast-downloads/Episode 1 Audit.mp3, delete download tested, store updated.",
+  "notes": ""
+ },
+ {
+  "id": "S13-212",
+  "verdict": "PASS",
+  "evidence": "CLI mark played OK; context Mark as Played/Copy Episode URL/Reset Progress (disabled with no progress, correct).",
+  "notes": "Copy/reset code-wiring."
+ },
+ {
+  "id": "S13-213",
+  "verdict": "PASS",
+  "evidence": "CLI bad HTML feed PODCASTS_FEED_FAIL no episodes; offline 127.0.0.1:9 fetch failed. Honest, no fake.",
+  "notes": "GUI bad-feed status not shown in this batch."
+ },
+ {
+  "id": "S13-214",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. podcasts-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): episode titles overlap dates ('Episo...' over 'Mon, 1...'), Search/Refresh/Add/Unsubscribe/Volume/Speed truncated.",
+  "notes": ""
+ },
+ {
+  "id": "S13-215",
+  "verdict": "PASS",
+  "evidence": "GUI 1.15-1.28s voice-open.png dark shot. Unit 9/9.",
+  "notes": "Direct launch."
+ },
+ {
+  "id": "S13-216",
+  "verdict": "PASS",
+  "evidence": "Probe VOICEMEMOS_DEVICE none/NO_MIC; GUI red 'No microphone found - playback only'.",
+  "notes": "Real recording UNTESTABLE (no mic in Xvfb); row allows honest state."
+ },
+ {
+  "id": "S13-217",
+  "verdict": "PASS",
+  "evidence": "GUI play real ffplay Shopping.wav; waveform bars visible voice-open.png.",
+  "notes": "CLI --waveform by name returned bars=0 (identifier semantics unchecked)."
+ },
+ {
+  "id": "S13-218",
+  "verdict": "PASS",
+  "evidence": "CLI rename Shopping->Groceries; GUI search Alex (voice-search.png).",
+  "notes": ""
+ },
+ {
+  "id": "S13-219",
+  "verdict": "PASS",
+  "evidence": "CLI trim 1-4 save-as 3.00s; replace 0.5-2.5 2.00s + .trim-backups; undo restored 4.00s; bad 5->1 TRIM_FAIL. GUI trim mode on.",
+  "notes": "Trim hint line_w=686 max_w=660, likely clipped ~26px."
+ },
+ {
+  "id": "S13-220",
+  "verdict": "PASS",
+  "evidence": "CLI export Alex idea -> Downloads/Alex idea.wav; GUI Export button present.",
+  "notes": ""
+ },
+ {
+  "id": "S13-221",
+  "verdict": "PASS",
+  "evidence": "GUI Delete buttons per memo; code delete removes memo file (main.rs:1316), context copy path code.",
+  "notes": "Delete/copy not clicked end-to-end."
+ },
+ {
+  "id": "S13-222",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. voice-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): Rename/Export 'R.../Ex...', no-mic text truncated, title clipped.",
+  "notes": "Maximise capped 1120 centred (acceptable)."
+ },
+ {
+  "id": "S13-223",
+  "verdict": "PASS",
+  "evidence": "GUI 1.13-1.15s, 241 families, fonts-open.png, dark. Unit 10/10.",
+  "notes": "Direct launch."
+ },
+ {
+  "id": "S13-224",
+  "verdict": "PASS",
+  "evidence": "GUI Collections All/User/System, user collection, scroll button5 FONTS_SCROLL offset 3,6,9,12,15 max=226.",
+  "notes": "DEFECT: Fonts ignores scroll_factor (main.rs:1507 detail5=+3) so wheel direction is OPPOSITE Photos under natural scrolling."
+ },
+ {
+  "id": "S13-225",
+  "verdict": "PASS",
+  "evidence": "CLI DejaVu -> Sans/Sans Mono/Serif; GUI search Inter shot.",
+  "notes": ""
+ },
+ {
+  "id": "S13-226",
+  "verdict": "PASS",
+  "evidence": "GUI size slider FONTS_PREVIEW_SIZE size=46, large preview+alphabet; preview text field present.",
+  "notes": "Text edit code only."
+ },
+ {
+  "id": "S13-227",
+  "verdict": "PASS",
+  "evidence": "CLI install MyTestSerif.ttf -> ~/.local/share/fonts, cache=ok, --list-user count=1.",
+  "notes": "GUI requires typing raw /path/to/font.ttf, no file picker (UX defect)."
+ },
+ {
+  "id": "S13-228",
+  "verdict": "PASS",
+  "evidence": "CLI remove user removed=1 dir empty; system remove rc=1 'refusing to remove non-user font'; GUI status 'C059 is a system font and cannot be removed here'.",
+  "notes": "Remove button looks enabled for system fonts."
+ },
+ {
+  "id": "S13-229",
+  "verdict": "PASS",
+  "evidence": "CLI validate DejaVuSans OK family/style/format; text .ttf FAIL bad magic.",
+  "notes": ""
+ },
+ {
+  "id": "S13-230",
+  "verdict": "PASS",
+  "evidence": "GUI context Copy Family Name/Copy File Path/Show in Files/Validate (fonts-context.png), code-wiring.",
+  "notes": "Clipboard not read back."
+ },
+ {
+  "id": "S13-231",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. fonts-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): 'Collecti.../All Fonts...', preview overlaps /... Vali... Instal... Re... row, controls truncated/overlapping.",
+  "notes": ""
+ },
+ {
+  "id": "S13-232",
+  "verdict": "PASS",
+  "evidence": "GUI 1.15-1.19s, player-controls.png, dark. Unit 21/21. Backend ffplay (no mpv here).",
+  "notes": "Direct launch."
+ },
+ {
+  "id": "S13-233",
+  "verdict": "PASS",
+  "evidence": "GUI chapters.mkv real ffplay window (player-open-video.png), chapters=3 subs=1; URL http://127.0.0.1:18961/video.mp4 PLAYER_PLAY, recents=2, Finished.",
+  "notes": "ffplay video is separate window covering Player controls ('this is the remote')."
+ },
+ {
+  "id": "S13-234",
+  "verdict": "PASS",
+  "evidence": "GUI play, speed PLAYER_SPEED 1.25 (ffplay setpts/atempo), transport Stop/prev/next/seek bar/volume slider present; code pause/seek/volume.",
+  "notes": "DEFECT: 'Volume 8...' truncated at DEFAULT size. Pause/seek/volume not all clicked; video window covers controls."
+ },
+ {
+  "id": "S13-235",
+  "verdict": "PASS",
+  "evidence": "GUI PLAYER_FULLSCREEN on=true then false, restart_in_place; ffplay -fs / mpv --fullscreen code.",
+  "notes": "Actual fullscreen picture not screenshot-proved; applies to playback window, not app window."
+ },
+ {
+  "id": "S13-236",
+  "verdict": "PASS",
+  "evidence": "CLI 3 chapters Opening/Middle/Ending; GUI list + Chapter> PLAYER_CHAPTER index=1 start=4.0 Middle, ffplay -ss 4.0.",
+  "notes": ""
+ },
+ {
+  "id": "S13-237",
+  "verdict": "PASS",
+  "evidence": "GUI PLAYER_SUBTITLES sel=Some(0) Track 1 (subrip); honest status code: ffplay external .srt sidecar only, mpv selects embedded.",
+  "notes": "Embedded subs NOT shown with ffplay; mpv only Recommends and absent here, mpv path untested."
+ },
+ {
+  "id": "S13-238",
+  "verdict": "PASS",
+  "evidence": "CLI --add-playlist 2 files; GUI Playlist (2) with x remove, Clear Playlist menu code, click-to-play code.",
+  "notes": "Remove/clear code-wiring."
+ },
+ {
+  "id": "S13-239",
+  "verdict": "PASS",
+  "evidence": "GUI Recent video.mp4/chapters.mkv/bad.mkv persisted; Clear Recents menu code (main.rs:1504,1858).",
+  "notes": "Corrupt file also added to recents."
+ },
+ {
+  "id": "S13-240",
+  "verdict": "PASS",
+  "evidence": "Transport |< >| buttons, code next/prev step(+-1).",
+  "notes": "Code-wiring only."
+ },
+ {
+  "id": "S13-241",
+  "verdict": "FAIL",
+  "evidence": "No backend (empty PATH): honest 'No player backend - install mpv or ffmpeg (ffplay)', Backend: none. Corrupt bad.mkv: PLAYER_PLAY then status 'Finished', 0:00/0:00, NO error (player-corrupt.png).",
+  "notes": "Codec/corrupt dishonest. Also 'Video plays in the none window', Play still live with no backend."
+ },
+ {
+  "id": "S13-242",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. player-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): Playlist/Recent/Chapters/'Open a fil...' overlap, 'Add to...' truncated, lists cut off.",
+  "notes": ""
+ },
+ {
+  "id": "S13-243",
+  "verdict": "PASS",
+  "evidence": "GUI --new 1.14s note window 230x170, stickies-new.png. Unit 12/12.",
+  "notes": "Desktop Exec=--new, so every launch adds a note."
+ },
+ {
+  "id": "S13-244",
+  "verdict": "PASS",
+  "evidence": "GUI typed 'Alex audit sticky note', store persisted immediately; Delete Note in context menu + code.",
+  "notes": "Delete not clicked."
+ },
+ {
+  "id": "S13-245",
+  "verdict": "PASS",
+  "evidence": "GUI context Bold STICKIES_STYLE bold=true; Colour/Font Size/Font submenus, Italic/Underline (stickies-context.png), unit style round-trip.",
+  "notes": "Submenu picks code/unit only."
+ },
+ {
+  "id": "S13-246",
+  "verdict": "FAIL",
+  "evidence": "GUI Float STICKIES_FLOAT float=true. Translucent opacity=0.6 compositor-off: muddy opaque olive, wallpaper NOT visible through note (stickies-translucent-compoff.png).",
+  "notes": "Opacity/translucent does not deliver transparency in compositor-off (XRDP) config; readable, not broken-black. Compositor-on untested."
+ },
+ {
+  "id": "S13-247",
+  "verdict": "PASS",
+  "evidence": "GUI Export STICKIES_EXPORT Documents/sticky-*.txt; CLI --export all correct text; Print to File menu+code.",
+  "notes": ""
+ },
+ {
+  "id": "S13-248",
+  "verdict": "PASS",
+  "evidence": "Close/reopen: note restored exact 140,140 230x170 text/style; session code autostarts markhor-stickies (markhor-session lib.rs:43, optional).",
+  "notes": "Full relogin not simulated; reopen+code."
+ },
+ {
+  "id": "S13-249",
+  "verdict": "PASS",
+  "evidence": "30 notes: launch 1.53s, 31 windows, RSS 35,956KB, idle 0 ticks/3s (stickies-30.png).",
+  "notes": ""
+ },
+ {
+  "id": "S13-250",
+  "verdict": "NA",
+  "evidence": "Notes are undecorated floating windows: resize 160x120 worked, dark+20pt shot stickies-dark-bigtext.png, minimise request did not hide note.",
+  "notes": "Maximise/minimise/Place behaviour not applicable by design; collapse is the note equivalent. Judge collapse in phase 2 if desired."
+ },
+ {
+  "id": "S13-251",
+  "verdict": "PASS",
+  "evidence": "GUI 1.13-1.14s 560x380 screenshot-app.png, dark. Unit 11/11.",
+  "notes": "Direct launch."
+ },
+ {
+  "id": "S13-252",
+  "verdict": "FAIL",
+  "evidence": "GUI Full Screen saved 1280x720; --window click Fonts saved; --region-rect 400x250; timer 5s/off, thumbnail toggle; annotate pen SCREENSHOT_ANNOTATE_OP, tools Pen/Highlight/Rectangle/Arrow/Text colours Undo/Redo Copy/Save/Done. BUT region+full+full in same second all wrote 'Screenshot 2026-12-20 at 17.56.49.png' - region overwritten, no unique naming.",
+  "notes": "DATA LOSS: same-second captures overwrite. Region drag, delay capture, copy-to-clipboard, thumbnail click, annotate Save not end-to-end. Annotate opened 560x380/760x480 despite log 1200x749 (geometry persistence)."
+ },
+ {
+  "id": "S13-253",
+  "verdict": "PASS",
+  "evidence": "GUI timer5 -> screenshot.toml delay_secs=5; off+thumbnail off persisted; --options after relaunch delay=0 thumbnail=false folder=~/Pictures/Screenshots.",
+  "notes": "Folder choice is typed path + Save, no picker."
+ },
+ {
+  "id": "S13-254",
+  "verdict": "FAIL",
+  "evidence": "Mechanical: resize/maximise/unmaximise/minimise/restore/move to Place 2 and switch all worked under Markhor WM compositor-off. screenshot-small.png 520x380 + 20pt (Settings maximum, font_size clamped 10-20): cards 'Full Scre.../Select R...' overlap subtitles, OPTIONS/Timer overlap 'Of' button, 5s/10s missing, Thumbnail/Save cut off right.",
+  "notes": "Maximise capped 760x480."
+ }
+]

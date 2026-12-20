@@ -17,3 +17,4 @@ markhor-render = { path = "../markhor-render" }
 x11rb.workspace = true
 cairo = { version = "0.20", package = "cairo-rs", features = ["png"] }
 zbus.workspace = true
+serde_json.workspace = true

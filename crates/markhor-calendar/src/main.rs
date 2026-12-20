@@ -3747,8 +3747,21 @@ impl Cal {
         );
         ctx.rectangle(0.0, 0.0, w as f64, h as f64);
         let _ = ctx.fill();
-        let dw = 460.min(w - 40);
-        let dh = 560.min(h - 40);
+        // 2026-12-20 audit S13-104: the sheet was a fixed
+        // 460x560 while its 11 rows grew with text, so
+        // Cancel/Save painted over Calendar/Repeat/Reminder
+        // at small heights and large text. Width grows with
+        // text; height is the content's own, and the row
+        // pitch (below) shrinks to the room that exists --
+        // never below a field plus a gap.
+        let delta = (m.font_size - 11.0).max(0.0) as i32;
+        let dw = (460 + delta * 22).min(w - 24).max(200);
+        let n_rows = if ed.all_day { 10 } else { 11 };
+        let footer_h = m.button_height + 28;
+        let need = 58 + n_rows * m.comfortable_row_height + footer_h;
+        let dh = need.min(h - 24).max(200);
+        let pitch = ((dh - 58 - footer_h) / n_rows.max(1))
+            .clamp(m.field_height + 4, m.comfortable_row_height);
         let dx = (w - dw) / 2;
         let dy = (h - dh) / 2;
         markhor_render::fill_rounded(
@@ -3859,7 +3872,7 @@ impl Cal {
                 m,
                 t,
             );
-            y += m.comfortable_row_height;
+            y += pitch;
             if idx == 1 {
                 // All-day toggle (macOS switch) under the date.
                 markhor_render::draw_text_box_vcenter(
@@ -3905,7 +3918,7 @@ impl Cal {
                 markhor_render::set(ctx, markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
                 let _ = ctx.fill();
                 self.hits.push(lx, y, fx - lx + tw, 28, "etoggle:allday");
-                y += m.comfortable_row_height;
+                y += pitch;
             }
         }
         // Cycle buttons: calendar / repeat / reminder.
@@ -3943,15 +3956,15 @@ impl Cal {
             &mut self.hits,
             fx + 24,
             y + 1,
-            180,
+            (fw - 24).max(60),
             &cal_name,
             false,
             "ecycle:calendar",
             m,
             t,
         );
-        stroke_btn(ctx, fx + 24, y + 1, 180, m, t);
-        y += m.comfortable_row_height;
+        stroke_btn(ctx, fx + 24, y + 1, (fw - 24).max(60), m, t);
+        y += pitch;
         markhor_render::draw_text_box_vcenter(
             ctx,
             lx as f64,
@@ -3978,15 +3991,15 @@ impl Cal {
             &mut self.hits,
             fx,
             y + 1,
-            180,
+            fw,
             &recur_label,
             false,
             "ecycle:recur",
             m,
             t,
         );
-        stroke_btn(ctx, fx, y + 1, 180, m, t);
-        y += m.comfortable_row_height;
+        stroke_btn(ctx, fx, y + 1, fw, m, t);
+        y += pitch;
         markhor_render::draw_text_box_vcenter(
             ctx,
             lx as f64,
@@ -4010,22 +4023,25 @@ impl Cal {
             &mut self.hits,
             fx,
             y + 1,
-            220,
+            fw,
             &rem_label,
             false,
             "ecycle:reminder",
             m,
             t,
         );
-        stroke_btn(ctx, fx, y + 1, 220, m, t);
-        let by = dy + dh - 46;
+        stroke_btn(ctx, fx, y + 1, fw, m, t);
+        let by = dy + dh - m.button_height - 16;
+        let save_w = markhor_appkit::button_width(ctx, "Save", m).max(92);
+        let cancel_w = markhor_appkit::button_width(ctx, "Cancel", m).max(100);
+        let delete_w = markhor_appkit::button_width(ctx, "Delete", m).max(100);
         if ed.id.is_some() {
             markhor_appkit::button(
                 ctx,
                 &mut self.hits,
                 dx + 22,
                 by,
-                100,
+                delete_w,
                 "Delete",
                 false,
                 "edelete",
@@ -4036,22 +4052,22 @@ impl Cal {
         markhor_appkit::button(
             ctx,
             &mut self.hits,
-            dx + dw - 222,
+            dx + dw - 22 - save_w - m.spacing_sm - cancel_w,
             by,
-            100,
+            cancel_w,
             "Cancel",
             false,
             "ecancel",
             m,
             t,
         );
-        stroke_btn(ctx, dx + dw - 222, by, 100, m, t);
+        stroke_btn(ctx, dx + dw - 22 - save_w - m.spacing_sm - cancel_w, by, cancel_w, m, t);
         markhor_appkit::button(
             ctx,
             &mut self.hits,
-            dx + dw - 114,
+            dx + dw - 22 - save_w,
             by,
-            92,
+            save_w,
             "Save",
             true,
             "ecommit",
@@ -4571,7 +4587,10 @@ impl Cal {
             return;
         }
         // v0.0.20 Tab traversal across appkit controls.
-        if self.dialog.is_none() && self.editor.is_none() {
+        // Search owns its keys while focused (2026-12-20
+        // audit class: Space/Tab must not activate or
+        // cycle stale controls mid-query).
+        if self.dialog.is_none() && self.editor.is_none() && !self.search_focus {
             if let Some(fk) = self.tracker.focus_key(&self.hits, detail, state) {
                 match fk {
                     markhor_appkit::FocusKey::Moved(a, kind) => {
@@ -4684,6 +4703,7 @@ impl Cal {
                     self.query.set("");
                     self.search_focus = false;
                 }
+                Key::Tab => {}
                 Key::Enter => {
                     if let Some((e, occ)) = self.search_results().first().cloned() {
                         self.selected = occ;
@@ -4741,6 +4761,29 @@ fn edit_name(letter: char, state: u16) -> String {
             _ => "copy",
         }
     )
+}
+
+
+/// 2026-12-20 audit S13-104: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(760, 1020), mix(520, 640))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
 }
 
 fn main() {
@@ -4852,7 +4895,7 @@ fn main() {
         "Calendar",
         "MARKHOR_CALENDAR_GEOMETRY",
         (90, 60, 1040, 650),
-        markhor_appkit::WindowSize::new(560, 400),
+        window_size(),
     );
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
@@ -4926,6 +4969,9 @@ fn main() {
     markhor_core::log("markhor-calendar", "CALENDAR_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }

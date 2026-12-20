@@ -87,6 +87,8 @@ fn center_sb_click_offset(y: i32, track_y: i32, track_h: i32, current: usize, ma
     markhor_appkit::scrollbar_click_scroll(y, track_y, track_h, current as i32, max_off as i32, page_rows as i32, position).max(0) as usize
 }
 
+fn default_urgency() -> u8 { 1 }
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Notif {
     id: u32,
@@ -95,6 +97,75 @@ struct Notif {
     body: String,
     icon: String,
     time: String,
+    /// freedesktop urgency hint: 0 low, 1 normal, 2 critical.
+    #[serde(default = "default_urgency")]
+    urgency: u8,
+    /// (key, label) action pairs; "default" is the
+    /// whole-banner click, the rest are buttons.
+    #[serde(default)]
+    actions: Vec<(String, String)>,
+}
+
+/// S8-004: notification markup to plain text. We do NOT
+/// advertise body-markup (the multiline renderer has no
+/// rich spans), but clients send <b>/<i>/<a> anyway and it
+/// must never show literally. Tags drop, <br> breaks,
+/// entities decode.
+fn strip_markup(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else {
+            out.push_str(&rest[i..]);
+            rest = "";
+            break;
+        };
+        let tag = rest[i + 1..i + j].trim().to_lowercase();
+        if tag == "br" || tag == "br/" || tag == "/p" {
+            out.push('\n');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'")
+        .replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// freedesktop actions are a flat [key, label, key, label…].
+fn parse_actions(flat: &[String]) -> Vec<(String, String)> {
+    flat.chunks_exact(2)
+        .filter(|c| !c[0].is_empty())
+        .map(|c| (c[0].clone(), if c[1].is_empty() { c[0].clone() } else { c[1].clone() }))
+        .collect()
+}
+
+/// Expiry in ms, 0 = never. Spec: -1 = server default,
+/// 0 = never expire. Critical never auto-expires on the
+/// default either (S8-004: a critical alert vanished in 5 s).
+fn effective_expire(expire_ms: i32, urgency: u8) -> i32 {
+    match expire_ms {
+        0 => 0,
+        n if n > 0 => n,
+        _ => match urgency { 2 => 0, 0 => 4000, _ => 5000 },
+    }
+}
+
+fn action_buttons(n: &Notif) -> Vec<(String, String)> {
+    n.actions.iter().filter(|(k, _)| k != "default")
+        .take(3).cloned().collect()
+}
+
+/// Button row rects (card-local), shared by paint + press.
+fn action_rects(w: i32, h: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
+    if count == 0 { return Vec::new(); }
+    let (x0, gap, bh) = (62, 8, 28);
+    let avail = w - x0 - 14;
+    let bw = (avail - gap * (count as i32 - 1)) / count as i32;
+    (0..count as i32)
+        .map(|i| (x0 + i * (bw + gap), h - 38, bw, bh))
+        .collect()
 }
 
 /// Notice Center geometry (owner screenshot, 2026-12-17).
@@ -303,6 +374,8 @@ struct Banner {
     scene: markhor_render::scene::Scene,
     exposes: u32,
     prev_alpha: f64,
+    /// S8-001: the settled final frame has been presented.
+    slide_done: bool,
 }
 
 struct Daemon {
@@ -441,8 +514,9 @@ impl Daemon {
     /// fixed 84 px card mid-word. Short banners keep 84 px.
     /// Returns (height, truncated_beyond_cap).
     fn banner_height(&self, n: &Notif) -> (i32, bool) {
+        let btn = if action_buttons(n).is_empty() { 0 } else { 40 };
         if n.body.is_empty() {
-            return (84, false);
+            return (84 + btn, false);
         }
         let m = &self.theme.metrics;
         let mut surf = markhor_render::new_surface(4, 4);
@@ -455,7 +529,7 @@ impl Daemon {
         drop(ctx);
         let _ = &mut surf;
         // App line + summary occupy the top 42 px; 12 px bottom pad.
-        (((42.0 + bh + 12.0).ceil() as i32).clamp(84, 220), truncated)
+        (((42.0 + bh + 12.0).ceil() as i32).clamp(84, 220) + btn, truncated)
     }
 
     fn banner_geom(&self, idx: usize) -> (i32, i32, i32, i32) {
@@ -471,8 +545,54 @@ impl Daemon {
         (x, y, w, h)
     }
 
+    /// S8-011: why a banner must be held right now.
+    /// Lock/saver (a viewable _MARKHOR_LOCK window) holds
+    /// EVERYTHING, critical included — no content leak.
+    /// Mission Deck and a fullscreen active window hold
+    /// non-critical banners; history is recorded either
+    /// way, so the Notice Center still has them.
+    fn banner_block(&self) -> Option<&'static str> {
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        let viewable = |w: &Window| self.conn.get_window_attributes(*w)
+            .ok().and_then(|c| c.reply().ok())
+            .map(|a| a.map_state == MapState::VIEWABLE).unwrap_or(false);
+        for w in &tree.children {
+            if !viewable(w) { continue; }
+            if !markhor_x11::get_cardinals(&self.conn, *w, self.atoms.markhor_lock).is_empty() {
+                return Some("lock");
+            }
+        }
+        for w in &tree.children {
+            if viewable(w) && markhor_x11::get_text_property(
+                &self.conn, *w, AtomEnum::WM_NAME.into(), &self.atoms)
+                .as_deref() == Some("markhor-mission-control")
+            {
+                return Some("mission-deck");
+            }
+        }
+        if let Some(active) = markhor_x11::get_cardinals(
+            &self.conn, self.root, self.atoms.net_active_window).first()
+        {
+            if *active != 0 && markhor_x11::get_cardinals(
+                &self.conn, *active, self.atoms.net_wm_state)
+                .contains(&self.atoms.net_wm_state_fullscreen)
+            {
+                return Some("fullscreen");
+            }
+        }
+        None
+    }
+
     fn show_banner(&mut self, n: &Notif, expire_ms: i32) {
-        if dnd() {
+        if let Some(why) = self.banner_block() {
+            if why == "lock" || n.urgency < 2 {
+                println!("BANNER_HELD id={} reason={} urgency={}", n.id, why, n.urgency);
+                return;
+            }
+        }
+        if dnd() && n.urgency < 2 {
+            // Critical breaks through Do Not Disturb.
+            println!("BANNER_HELD id={} reason=dnd urgency={}", n.id, n.urgency);
             return;
         }
         let idx = self.banners.len();
@@ -516,19 +636,21 @@ impl Daemon {
             win,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         );
+        markhor_appkit::mark_above(&self.conn, win);
         let entrance = Entrance::new_perf(&self.theme.metrics, markhor_theme::MotionKind::Banner, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
         println!("ENTRANCE kind=banner dur_ms={}", entrance.duration_ms());
         self.banners.push(Banner {
             id: n.id,
             win,
             shown: std::time::Instant::now(),
-            expire_ms: if expire_ms <= 0 { 5000 } else { expire_ms },
+            expire_ms: effective_expire(expire_ms, n.urgency),
             height: h,
             truncated,
             entrance,
             scene: markhor_render::scene::Scene::new(),
             exposes: 0,
             prev_alpha: 1.0,
+            slide_done: false,
         });
         println!("BANNER_SHOWN id={} height={} truncated={}", n.id, h, truncated);
         // v0.0.231: alert sound (Settings → Sound,
@@ -604,6 +726,17 @@ impl Daemon {
         };
         if mg == 0 {
             markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h, m.banner_radius);
+            // S8-001 BLOCKER root cause: comp-off the window
+            // SLIDES (partially off-screen at first), the X
+            // server keeps no backing store for the clipped
+            // part, and the retained scene saw unchanged
+            // node versions so it presented 0 px forever —
+            // invisible/smeared banners. A moved comp-off
+            // window must re-present in full, every frame.
+            self.banners[idx].scene.invalidate_present();
+        }
+        if !entrance.active() || !m.animations_on() {
+            self.banners[idx].slide_done = true;
         }
         let dx_i = dx.round() as i32;
         let shadow_version = {
@@ -625,6 +758,8 @@ impl Daemon {
                 .str(&n.summary)
                 .str(&n.body)
                 .str(&n.icon)
+                .u64(n.urgency as u64)
+                .str(&format!("{:?}", n.actions))
                 .str(&markhor_render::dynamic_icon_version(&n.icon, ""));
             v.finish()
         };
@@ -665,6 +800,33 @@ impl Daemon {
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary), &n.body, 5, false,
                 );
+            }
+            if n.urgency >= 2 {
+                // Critical: red edge bar, unmistakable at a glance.
+                markhor_render::fill_rounded(ctx, ix + 2.0, iy + 10.0, 4.0,
+                    ih - 20.0, 2.0, markhor_theme::Rgba::rgb("#ff3b30"));
+            }
+            // S8-002 action buttons.
+            let buttons = action_buttons(&n);
+            for (i, (bx2, by2, bw2, bh2)) in
+                action_rects(w, h, buttons.len()).iter().enumerate()
+            {
+                let primary = i == 0;
+                markhor_render::fill_rounded(ctx, *bx2 as f64, *by2 as f64,
+                    *bw2 as f64, *bh2 as f64, m.control_radius,
+                    if primary { t.colors.c(&t.colors.accent) }
+                    else { t.colors.c(&t.colors.background) });
+                if !primary {
+                    markhor_render::stroke_rounded(ctx, *bx2 as f64, *by2 as f64,
+                        *bw2 as f64, *bh2 as f64, m.control_radius,
+                        t.colors.c(&t.colors.border), 1.0);
+                }
+                markhor_render::draw_text_box_vcenter(ctx, *bx2 as f64,
+                    *by2 as f64, *bw2 as f64, *bh2 as f64, &m.font_family,
+                    m.small_font_size + 1.0, markhor_render::Weight::Semibold,
+                    if primary { t.colors.on_accent() }
+                    else { t.colors.c(&t.colors.text) },
+                    &buttons[i].1, true);
             }
         };
         if use_pc {
@@ -1068,6 +1230,19 @@ fn emit_closed(id: u32, reason: u32) {
     }
 }
 
+fn emit_action(id: u32, key: &str) {
+    println!("BANNER_ACTION id={} key={}", id, key);
+    if let Some(conn) = SIGNAL_CONN.get() {
+        let _ = conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "ActionInvoked",
+            &(id, key),
+        );
+    }
+}
+
 struct NotifyService {
     tx: Sender<Msg>,
     next_id: Arc<Mutex<u32>>,
@@ -1082,8 +1257,8 @@ impl NotifyService {
         app_icon: &str,
         summary: &str,
         body: &str,
-        _actions: Vec<String>,
-        _hints: HashMap<String, zbus::zvariant::Value>,
+        actions: Vec<String>,
+        hints: HashMap<String, zbus::zvariant::Value>,
         expire_timeout: i32,
     ) -> u32 {
         let id = if replaces_id != 0 {
@@ -1097,8 +1272,14 @@ impl NotifyService {
         let notif = Notif {
             id,
             app: if app_name.is_empty() { "App".into() } else { app_name.into() },
-            summary: summary.into(),
-            body: body.into(),
+            summary: strip_markup(summary),
+            body: strip_markup(body),
+            urgency: match hints.get("urgency") {
+                Some(zbus::zvariant::Value::U8(u)) => (*u).min(2),
+                Some(zbus::zvariant::Value::I32(u)) => (*u).clamp(0, 2) as u8,
+                _ => 1,
+            },
+            actions: parse_actions(&actions),
             icon: if app_icon.is_empty() { "dialog-information".into() } else { app_icon.into() },
             time: std::process::Command::new("date")
                 .arg("+%H:%M")
@@ -1115,7 +1296,9 @@ impl NotifyService {
     }
 
     fn get_capabilities(&self) -> Vec<String> {
-        vec!["body".into(), "body-markup".into(), "icon-static".into(), "persistence".into()]
+        // No body-markup claim: markup is stripped to
+        // plain text, not rendered rich (S8-004 honesty).
+        vec!["body".into(), "actions".into(), "icon-static".into(), "persistence".into()]
     }
 
     fn get_server_information(&self) -> (String, String, String, String) {
@@ -1285,7 +1468,8 @@ fn main() {
         let expired: Vec<u32> = daemon
             .banners
             .iter()
-            .filter(|b| now.duration_since(b.shown).as_millis() as i32 >= b.expire_ms)
+            .filter(|b| b.expire_ms > 0
+                && now.duration_since(b.shown).as_millis() as i32 >= b.expire_ms)
             .map(|b| b.id)
             .collect();
         for id in expired {
@@ -1306,7 +1490,8 @@ fn main() {
         let animating: Vec<u32> = daemon
             .banners
             .iter()
-            .filter(|b| entrance_active(Some(&b.entrance), &daemon.theme.metrics))
+            .filter(|b| !b.slide_done && (entrance_active(Some(&b.entrance), &daemon.theme.metrics)
+                || !b.entrance.active() || !daemon.theme.metrics.animations_on()))
             .map(|b| b.id)
             .collect();
         for id in &animating {
@@ -1339,20 +1524,19 @@ fn main() {
             }
             Event::Expose(e) => {
                 if e.count > 0 { continue; } // coalesce shape-expose burst (v0.0.53)
-                if daemon.banners.iter().any(|b| b.win == e.window && b.entrance.active()) {
-                    // v0.1.4 stage 2: a sliding banner exposes
-                    // itself every frame; the paced tick owns
-                    // its draws (105 unpaced frames measured).
-                } else if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.window) {
-                    // First expose is the map expose (already
-                    // presented; scene sends 0). Later exposes
-                    // mean uncover: re-present the composite.
-                    if b.exposes > 0 {
-                        b.scene.invalidate_present();
-                    }
+                if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.window) {
+                    // S8-001: exposes during the slide were
+                    // swallowed and the first counted expose
+                    // skipped invalidation, so clipped content
+                    // never came back. Always invalidate; the
+                    // paced tick draws while sliding, a settled
+                    // banner redraws now.
+                    b.scene.invalidate_present();
                     b.exposes += 1;
-                    let id = b.id;
-                    daemon.draw_banner(id);
+                    let (id, sliding) = (b.id, b.entrance.active() && !b.slide_done);
+                    if !sliding {
+                        daemon.draw_banner(id);
+                    }
                 } else if Some(e.window) == daemon.center {
                     if daemon.center_exposes > 0 {
                         daemon.center_scene.invalidate_present();
@@ -1401,6 +1585,19 @@ fn main() {
                     let (_, _, bw, _) = daemon.banner_geom(0);
                     let (cx, cy) = (e.event_x as i32 - mg, e.event_y as i32 - mg);
                     if cx >= 4 && cx < bw - 4 && cy >= 2 && cy < bh - 2 {
+                        // S8-002: button first, then the
+                        // "default" whole-banner action.
+                        if let Some(n) = daemon.history.iter().find(|n| n.id == id).cloned() {
+                            let buttons = action_buttons(&n);
+                            let hit = action_rects(bw, bh, buttons.len()).iter()
+                                .position(|(rx, ry, rw, rh)|
+                                    cx >= *rx && cx < rx + rw && cy >= *ry && cy < ry + rh);
+                            if let Some(i) = hit {
+                                emit_action(id, &buttons[i].0);
+                            } else if n.actions.iter().any(|(k, _)| k == "default") {
+                                emit_action(id, "default");
+                            }
+                        }
                         daemon.dismiss(id, 2);
                         // v0.0.16: a body too long for the banner
                         // cap stays reachable — the click opens
@@ -1679,7 +1876,7 @@ mod tests {
             let mut y = CENTER_TOP;
             for (i, (app, summary, body, icon, time)) in notifs.iter().enumerate() {
                 let n = Notif { id: i as u32 + 1, app: (*app).into(), summary: (*summary).into(),
-                    body: (*body).into(), icon: (*icon).into(), time: (*time).into() };
+                    body: (*body).into(), icon: (*icon).into(), time: (*time).into(), urgency: 1, actions: Vec::new() };
                 let c = center_card_layout(&ctx, &m, body);
                 ctx.save().unwrap();
                 ctx.translate(0.0, y as f64);
@@ -1740,5 +1937,29 @@ mod tests {
             assert!(top >= 4 && bottom >= 4 && (top - bottom).abs() <= 3,
                 "card {i} ink pads {top}/{bottom}");
         }
+    }
+    #[test]
+    fn urgency_actions_markup() {
+        assert_eq!(effective_expire(0, 2), 0);
+        assert_eq!(effective_expire(-1, 2), 0);
+        assert_eq!(effective_expire(-1, 1), 5000);
+        assert_eq!(effective_expire(-1, 0), 4000);
+        assert_eq!(effective_expire(9000, 2), 9000);
+        assert_eq!(strip_markup("<b>Bold</b> &amp; <a href=\"x\">link</a><br>next"),
+            "Bold & link\nnext");
+        let a = parse_actions(&["default".into(), "Open".into(),
+            "snooze".into(), "Snooze".into()]);
+        assert_eq!(a.len(), 2);
+        let n = Notif { id: 1, app: "A".into(), summary: "s".into(),
+            body: String::new(), icon: String::new(), time: String::new(),
+            urgency: 2, actions: a };
+        assert_eq!(action_buttons(&n), vec![("snooze".to_string(), "Snooze".to_string())]);
+        let rects = action_rects(360, 124, 2);
+        assert_eq!(rects.len(), 2);
+        assert!(rects.iter().all(|(x, y, w, h)| *x >= 62 && x + w <= 346 && y + h <= 124));
+        // Old history JSON without the new fields still loads.
+        let old: Notif = serde_json::from_str(
+            "{\"id\":1,\"app\":\"A\",\"summary\":\"s\",\"body\":\"\",\"icon\":\"\",\"time\":\"\"}").unwrap();
+        assert_eq!(old.urgency, 1);
     }
 }

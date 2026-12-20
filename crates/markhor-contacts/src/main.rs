@@ -41,6 +41,7 @@ mod common;
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use common::{draw_dialog, draw_field, shortcut_letter, swatch_rgba, Dialog, Field, SWATCHES};
 use markhor_appkit::{decode_key, Hits, Key};
@@ -1300,7 +1301,7 @@ fn sidebar_w(w: i32, m: &markhor_theme::Metrics) -> i32 {
     let pad = m.spacing_xl + m.spacing_xs;
     let reserve = w - 2 * pad - m.contacts_editor_min_width.max(0);
     let floor = m.contacts_sidebar_min_width.max(0).min(w);
-    m.contacts_sidebar_width.max(0)
+    (m.contacts_sidebar_width + (m.font_size-11.0).max(0.0) as i32 * 10).max(0)
         .min(reserve.max(floor))
         .min(w)
 }
@@ -2392,7 +2393,7 @@ impl Contacts {
                         8.0,
                         y as f64,
                         pane_text_w(sw, 16) as f64,
-                        46.0,
+                        (list_row_pitch(&m) - 4) as f64,
                         m.selection_radius,
                         t.colors.c(&t.colors.accent),
                     );
@@ -2419,9 +2420,9 @@ impl Contacts {
                 markhor_render::draw_text_box_vcenter(
                     &ctx,
                     tx,
-                    (y + 3) as f64,
+                    (y + 2) as f64,
                     (sw as f64 - tx - 12.0).max(0.0),
-                    22.0,
+                    m.font_size * m.line_height_factor,
                     &m.font_family,
                     m.font_size,
                     markhor_render::Weight::Semibold,
@@ -2440,9 +2441,9 @@ impl Contacts {
                 markhor_render::draw_text_box_vcenter(
                     &ctx,
                     tx,
-                    (y + 24) as f64,
+                    (y + 2 + (m.font_size * m.line_height_factor).ceil() as i32) as f64,
                     (sw as f64 - tx - 12.0).max(0.0),
-                    18.0,
+                    m.small_font_size * m.line_height_factor,
                     &m.font_family,
                     m.small_font_size,
                     markhor_render::Weight::Normal,
@@ -2951,7 +2952,35 @@ impl Contacts {
     }
 
     fn publish_menus(&self) {
-        markhor_appkit::appmenu::publish(&self.conn, self.win, &self.menubar());
+        // S5-013 real enabled state. Called every loop tick;
+        // appkit dedupes unchanged trees.
+        let sel = self.selected.is_some();
+        let any = !self.store.contacts.is_empty();
+        let in_group = self.group_filter.is_some();
+        let field = match self.focus {
+            Some(99) => Some(&self.query),
+            Some(i) => self.edit.get(i),
+            None => None,
+        };
+        let (can_undo, can_redo, has_sel, has_text, has_field) = match field {
+            Some(f) => (f.can_undo(), f.can_redo(), f.sel().is_some(),
+                        !f.text.is_empty(), true),
+            None => (false, false, false, false, false),
+        };
+        markhor_appkit::appmenu::publish_state(&self.conn, self.win,
+            &self.menubar(), &|a| match a {
+                "duplicate" | "photo:set" | "photo:remove"
+                | "export-one" | "delete" | "save" => sel,
+                "export-all" => any,
+                "group:rename-current" | "group:delete-current" => in_group,
+                "edit:undo" => can_undo,
+                "edit:redo" => can_redo,
+                "edit:cut" | "edit:copy" => has_sel,
+                "edit:paste" => has_field,
+                "edit:select-all" => has_text,
+                a if a.starts_with("group-add:") || a.starts_with("group-remove:") => sel,
+                _ => true,
+            });
     }
 
     fn dialog_ok(&mut self) {
@@ -3541,7 +3570,14 @@ impl Contacts {
             return;
         }
         // v0.0.20 Tab traversal across appkit controls.
-        if self.dialog.is_none() {
+        // 2026-12-20 audit S13-136: while an editor/search
+        // field has focus the FIELD owns Tab/Enter/Space.
+        // The tracker used to intercept Tab first, cycle
+        // the sidebar groups and throw the half-typed new
+        // contact away; Space could likewise activate a
+        // stale focused button mid-word. Own Tab handling
+        // is below (next/previous editor field, revealed).
+        if self.dialog.is_none() && self.focus.is_none() {
             if let Some(fk) = self.tracker.focus_key(&self.hits, detail, state) {
                 match fk {
                     markhor_appkit::FocusKey::Moved(a, kind) => {
@@ -3634,12 +3670,18 @@ impl Contacts {
                 self.draw();
             }
             Key::Tab => {
+                // Field-to-field, wrapping; Shift+Tab goes
+                // back. Search (99) enters the form at the
+                // first field. The draft is never touched.
+                let n = FIELDS.len();
                 self.focus = Some(match self.focus {
-                    Some(fi) if fi + 1 < FIELDS.len() => fi + 1,
+                    Some(fi) if fi < n && common::shift_held(state) => (fi + n - 1) % n,
+                    Some(fi) if fi < n => (fi + 1) % n,
                     _ => 0,
                 });
                 if let Some(fi) = self.focus {
                     self.reveal_editor_field(fi);
+                    println!("CONTACTS_TAB field={}", fi);
                 }
                 self.draw();
             }
@@ -3676,6 +3718,29 @@ fn edit_name(letter: char, state: u16) -> String {
             _ => "copy",
         }
     )
+}
+
+
+/// 2026-12-20 audit S13-145: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(760, 1100), mix(520, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
 }
 
 fn main() {
@@ -3868,7 +3933,7 @@ fn main() {
         "Contacts",
         "MARKHOR_CONTACTS_GEOMETRY",
         (120, 70, 880, 600),
-        markhor_appkit::WindowSize::new(520, 380),
+        window_size(),
     );
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
@@ -3926,7 +3991,11 @@ fn main() {
     );
     markhor_core::log("markhor-contacts", "CONTACTS_READY");
     loop {
+        app.publish_menus(); // state-fresh; appkit dedupes
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }

@@ -23,20 +23,11 @@ pub enum SheetOutcome<T> {
     Cancelled,
 }
 
-fn card(win_w: i32, win_h: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
-    card_in((0, 0, win_w, win_h), w, h)
-}
-
 fn card_in(r: (i32, i32, i32, i32), w: i32, h: i32)
     -> (i32, i32, i32, i32) {
     let w = w.min((r.2 - 32).max(200));
     let h = h.min((r.3 - 32).max(160));
     (r.0 + (r.2 - w) / 2, r.1 + (r.3 - h) / 2, w, h)
-}
-
-fn scrim_card(ctx: &cairo::Context, win_w: i32, win_h: i32,
-              c: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
-    scrim_card_in(ctx, (0, 0, win_w, win_h), c, m, t)
 }
 
 fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
@@ -48,6 +39,25 @@ fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
         c.3 as f64, m.card_radius, t.colors.c(&t.colors.surface));
     markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
         c.3 as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+}
+
+/// S12-007..010: a sheet hosted in its OWN window
+/// (markhor-portal) must BE the window — it used to float
+/// as a small card in a huge 860x600 grey scrim slab.
+/// Standalone: card = the whole rect, surface fill, no
+/// scrim. Overlay hosts keep scrim+card.
+fn sheet_card(ctx: &cairo::Context, r: (i32, i32, i32, i32),
+              w: i32, h: i32, standalone: bool,
+              m: &Metrics, t: &Theme) -> (i32, i32, i32, i32) {
+    if standalone {
+        markhor_render::set(ctx, t.colors.c(&t.colors.surface));
+        ctx.rectangle(r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
+        let _ = ctx.fill();
+        return r;
+    }
+    let c = card_in(r, w, h);
+    scrim_card_in(ctx, r, c, m, t);
+    c
 }
 
 /// Button with a visible border when inactive (sheet
@@ -102,6 +112,7 @@ pub struct AlertSheet {
     pub default: usize,
     pub cancel: usize,
     hits: Hits,
+    pub standalone: bool,
 }
 
 impl AlertSheet {
@@ -109,7 +120,7 @@ impl AlertSheet {
                default: usize, cancel: usize) -> AlertSheet {
         AlertSheet {
             title: title.into(), body: body.into(), buttons,
-            default, cancel, hits: Hits::default(),
+            default, cancel, hits: Hits::default(), standalone: false,
         }
     }
     /// Two-button confirm: Cancel / confirm (mac order:
@@ -121,21 +132,24 @@ impl AlertSheet {
             AlertButton { label: confirm.into(), destructive },
         ], 1, 0)
     }
-    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
-                 m: &Metrics, t: &Theme) {
+    /// Card size, so a standalone host opens exactly this
+    /// window (S12-007).
+    pub fn preferred_size(&self, ctx: &cairo::Context, m: &Metrics) -> (i32, i32) {
         let w = m.auth_sheet_width.max(320);
-        // Measure body wrap for card height.
         let body_h = if self.body.is_empty() { 0 } else {
             markhor_render::wrapped_text_height(ctx, (w - 2 * m.card_padding) as f64,
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 &self.body, 6).0 as i32
         };
-        let h = m.card_padding * 2
+        (w, m.card_padding * 2
             + markhor_render::line_height(m, m.heading_font_size) as i32
             + m.spacing_xs + body_h + m.spacing_md
-            + m.button_height + m.spacing_sm;
-        let c = card(win_w, win_h, w, h);
-        scrim_card(ctx, win_w, win_h, c, m, t);
+            + m.button_height + m.spacing_sm)
+    }
+    pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
+                 m: &Metrics, t: &Theme) {
+        let (w, h) = self.preferred_size(ctx, m);
+        let c = sheet_card(ctx, (0, 0, win_w, win_h), w, h, self.standalone, m, t);
         let x = c.0 + m.card_padding;
         let cw = c.2 - 2 * m.card_padding;
         title_text(ctx, x, c.1 + m.card_padding, cw, m, t,
@@ -157,7 +171,7 @@ impl AlertSheet {
                     widths[i] as f64, m.button_height as f64,
                     &m.font_family, m.font_size,
                     markhor_render::Weight::Semibold,
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0), &b.label, true);
+                    markhor_theme::readable_on("#ff3b30"), &b.label, true);
                 self.hits.push(bx, by, widths[i], m.button_height,
                     &format!("alert:{}", i));
             } else {
@@ -206,6 +220,7 @@ pub struct ColourPanel {
     hex_c: usize,
     hits: Hits,
     slider_rects: [(i32, i32, i32, i32); 3],
+    pub standalone: bool,
 }
 
 impl ColourPanel {
@@ -217,7 +232,7 @@ impl ColourPanel {
             title: title.into(), rgb,
             hex: format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2),
             hex_c: 7, hits: Hits::default(),
-            slider_rects: [(0, 0, 0, 0); 3],
+            slider_rects: [(0, 0, 0, 0); 3], standalone: false,
         }
     }
     pub fn hex(&self) -> String {
@@ -231,18 +246,21 @@ impl ColourPanel {
                  m: &Metrics, t: &Theme) {
         self.paint_in(ctx, (0, 0, win_w, win_h), m, t)
     }
+    pub fn preferred_size(&self, m: &Metrics) -> (i32, i32) {
+        let pitch = m.form_row_height;
+        (m.auth_sheet_width.max(360), m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + m.spacing_md + 44 + m.spacing_md
+            + 3 * pitch + pitch + m.button_height + m.spacing_sm)
+    }
 
     /// Paint centred in `r` (Preview's canvas area, so
     /// the retained-scene node clip cannot cut the card).
     pub fn paint_in(&mut self, ctx: &cairo::Context,
                     r: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
-        let mut pitch = m.form_row_height;
-        let h = m.card_padding * 2
-            + markhor_render::line_height(m, m.heading_font_size) as i32
-            + m.spacing_md + 44 + m.spacing_md
-            + 3 * pitch + pitch + m.button_height + m.spacing_sm;
-        let c = card_in(r, m.auth_sheet_width.max(360), h);
-        scrim_card_in(ctx, r, c, m, t);
+        let pitch = m.form_row_height;
+        let (w, h) = self.preferred_size(m);
+        let c = sheet_card(ctx, r, w, h, self.standalone, m, t);
         let x = c.0 + m.card_padding;
         let cw = c.2 - 2 * m.card_padding;
         let mut y = title_text(ctx, x, c.1 + m.card_padding, cw, m, t,
@@ -330,7 +348,9 @@ impl ColourPanel {
                     .and_then(|n| n.parse::<usize>().ok())
                 {
                     if let Some(s) = COLOUR_SWATCHES.get(n) {
+                        let standalone = self.standalone;
                         *self = ColourPanel::new(&self.title.clone(), s);
+                        self.standalone = standalone;
                     }
                 }
                 SheetOutcome::Pending
@@ -441,6 +461,7 @@ pub struct PrintSheet {
     pub status: String,
     hits: Hits,
     thumb: Option<cairo::ImageSurface>,
+    pub standalone: bool,
 }
 
 impl PrintSheet {
@@ -471,7 +492,7 @@ impl PrintSheet {
             file, printers, selected, copies: 1,
             pages: String::new(), pages_c: 0,
             chosen: Default::default(), status: String::new(),
-            hits: Hits::default(), thumb,
+            hits: Hits::default(), thumb, standalone: false,
         }
     }
     pub fn printer(&self) -> Option<&Printer> {
@@ -567,6 +588,29 @@ impl PrintSheet {
         }
         y + pitch
     }
+    fn opt_rows(&self) -> i32 {
+        ["ColorModel", "Duplex", "orientation-requested", "PageSize"].iter()
+            .filter(|k| self.printer()
+                .map(|p| p.option_choices(&[k]).is_some())
+                .unwrap_or(false)).count() as i32
+    }
+    fn card_h(&self, m: &Metrics, pitch: i32) -> i32 {
+        m.card_padding * 2
+            + markhor_render::line_height(m, m.heading_font_size) as i32
+            + markhor_render::line_height(m, m.font_size) as i32
+            + m.spacing_md + m.spacing_xs
+            + (self.printers.len().max(1) as i32) * m.sidebar_row_height
+            // S12-009: the no-printer line wraps to two lines;
+            // reserve them instead of truncating it.
+            + if self.printers.is_empty() {
+                markhor_render::line_height(m, m.font_size) as i32
+              } else { 0 }
+            + m.spacing_sm + pitch * (2 + self.opt_rows())
+            + m.button_height + m.spacing_sm
+    }
+    pub fn preferred_size(&self, m: &Metrics) -> (i32, i32) {
+        ((m.auth_sheet_width + 140).max(520), self.card_h(m, m.form_row_height))
+    }
     pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
                  m: &Metrics, t: &Theme) {
         self.paint_in(ctx, (0, 0, win_w, win_h), m, t)
@@ -577,32 +621,17 @@ impl PrintSheet {
     pub fn paint_in(&mut self, ctx: &cairo::Context,
                     r: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
         let mut pitch = m.form_row_height;
-        let opt_rows = ["ColorModel", "Duplex", "orientation-requested",
-            "PageSize"].iter()
-            .filter(|k| self.printer()
-                .map(|p| p.option_choices(&[k]).is_some())
-                .unwrap_or(false)).count() as i32;
-        let h = m.card_padding * 2
-            + markhor_render::line_height(m, m.heading_font_size) as i32
-            + markhor_render::line_height(m, m.font_size) as i32
-            + m.spacing_md + m.spacing_xs
-            + (self.printers.len().max(1) as i32) * m.sidebar_row_height
-            + m.spacing_sm + pitch * (2 + opt_rows)
-            + m.button_height + m.spacing_sm;
+        let opt_rows = self.opt_rows();
+        let h = self.card_h(m, pitch);
         // Shrink row pitch before clipping content.
-        if h > r.3 - 32 && opt_rows + 2 > 0 {
-            let over = h - (r.3 - 32);
+        let avail = if self.standalone { r.3 } else { r.3 - 32 };
+        if h > avail && opt_rows + 2 > 0 {
+            let over = h - avail;
             pitch = (pitch - over / (opt_rows + 2) - 1).max(36);
         }
-        let h = m.card_padding * 2
-            + markhor_render::line_height(m, m.heading_font_size) as i32
-            + markhor_render::line_height(m, m.font_size) as i32
-            + m.spacing_md + m.spacing_xs
-            + (self.printers.len().max(1) as i32) * m.sidebar_row_height
-            + m.spacing_sm + pitch * (2 + opt_rows)
-            + m.button_height + m.spacing_sm;
-        let c = card_in(r, (m.auth_sheet_width + 140).max(520), h);
-        scrim_card_in(ctx, r, c, m, t);
+        let (w, _) = self.preferred_size(m);
+        let h = self.card_h(m, pitch);
+        let c = sheet_card(ctx, r, w, h, self.standalone, m, t);
         let x = c.0 + m.card_padding;
         let cw = c.2 - 2 * m.card_padding;
         let name = self.file.file_name()
@@ -629,13 +658,13 @@ impl PrintSheet {
                 t.colors.c(&t.colors.border), 1.0);
         }
         if self.printers.is_empty() {
-            markhor_render::draw_text_box(ctx, x as f64, y as f64,
-                (cw - 140) as f64, &m.font_family, m.font_size,
+            let used = markhor_render::draw_text_multiline(ctx, x as f64, y as f64,
+                (cw - 140).max(160) as f64, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
                 "No printers found. Add one in Settings > Printers & Scanners.",
-                false);
-            y += m.sidebar_row_height;
+                3, false);
+            y += (used as i32).max(m.sidebar_row_height);
         }
         for (i, p) in self.printers.clone().iter().enumerate() {
             let label = if p.is_default {

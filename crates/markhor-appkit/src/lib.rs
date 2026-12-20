@@ -9,6 +9,7 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
 
 pub use markhor_theme::{Metrics, Rgba, Theme};
 pub type Conn = markhor_x11::Conn;
@@ -143,6 +144,22 @@ fn dock_reserve(m: &Metrics) -> i32 {
         + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md
 }
 
+/// Mark a shell overlay _NET_WM_STATE_ABOVE and raise it.
+/// 2026-12-20 audit S12-001/S10-010: the Dock's 400 ms
+/// restack deliberately slots BELOW ABOVE windows, but
+/// context menus, the saver and banners never set the
+/// state, so the Dock re-raised over open menus (covering
+/// "Move to Trash") and over the screen saver.
+pub fn mark_above(conn: &Conn, win: Window) {
+    if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
+        let _ = conn.change_property32(
+            PropMode::REPLACE, win, atoms.net_wm_state,
+            AtomEnum::ATOM, &[atoms.net_wm_state_above]);
+    }
+    let _ = conn.configure_window(win,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+}
+
 /// Open a normal app window (framed by markhor-wm): geometry from the
 /// `MARKHOR_<APP>_GEOMETRY` env var when set ("x,y,w,h", used by the
 /// proof scripts), else the given default. Returns
@@ -160,6 +177,30 @@ pub fn open_window(
 /// An explicit `MARKHOR_<APP>_GEOMETRY` is honoured
 /// exactly (proof scripts measure named sizes); the
 /// preferred default is fitted to the usable screen.
+thread_local! {
+    static EXPLICIT_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next window's geometry is exact (sheets): the WM
+/// must not restore the saved per-app size over it —
+/// measured 2026-12-20, the 181px password sheet came
+/// back 343px tall because the colour sheet ran first.
+pub fn explicit_geometry_next() {
+    EXPLICIT_NEXT.with(|c| c.set(true));
+}
+
+thread_local! {
+    static DIALOG_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next window is a dialog/sheet (S16-014): declare
+/// _NET_WM_WINDOW_TYPE_DIALOG + _NET_WM_STATE_SKIP_TASKBAR
+/// before mapping, so the Dock does not invent a running
+/// app tile (the green "M") for a portal sheet.
+pub fn dialog_next() {
+    DIALOG_NEXT.with(|c| c.set(true));
+}
+
 pub fn open_window_sized(
     class: &str,
     title: &str,
@@ -227,7 +268,18 @@ pub fn open_window_sized(
     // fallback) is published before mapping.
     set_size_hints(&conn, win, size);
     advertise_wm_delete(&conn, win);
-    if std::env::var(geo_env).is_ok() {
+    if DIALOG_NEXT.with(|c| c.replace(false)) {
+        use x11rb::wrapper::ConnectionExt as _;
+        if let Ok(atoms) = markhor_x11::Atoms::load(&conn) {
+            let _ = conn.change_property32(PropMode::REPLACE, win,
+                atoms.net_wm_window_type, AtomEnum::ATOM,
+                &[atoms.net_wm_window_type_dialog]);
+            let _ = conn.change_property32(PropMode::REPLACE, win,
+                atoms.net_wm_state, AtomEnum::ATOM,
+                &[atoms.net_wm_state_skip_taskbar]);
+        }
+    }
+    if std::env::var(geo_env).is_ok() || EXPLICIT_NEXT.with(|c| c.replace(false)) {
         // Explicit geometry (proofs): the WM must not replace
         // it with the saved per-app size.
         if let Ok(c) = conn.intern_atom(false, b"_MARKHOR_EXPLICIT_GEOMETRY") {
@@ -458,8 +510,76 @@ pub fn keysym_key(keysym: u32) -> Option<Key> {
         // Printable ASCII keysyms are the character itself
         // (shift level already applied by the keymap lookup).
         0x20..=0x7e => Key::Char(keysym as u8 as char),
+        // S12-013: Latin-1 keysyms (é ü ñ ç … on European
+        // layouts, direct or via AltGr) ARE their codepoint,
+        // and X Unicode keysyms are 0x01000000 + codepoint.
+        // Both used to be dropped, so accented text was
+        // impossible in Markhor apps on those layouts.
+        0xa0..=0xff => Key::Char(char::from_u32(keysym)?),
+        0x0100_0100..=0x0110_ffff =>
+            Key::Char(char::from_u32(keysym - 0x0100_0000)?),
+        0x20ac => Key::Char('\u{20ac}'),
         _ => return None,
     })
+}
+
+/// S12-013 dead-key composition: dead_acute + e = é etc.
+/// State is thread-local (one UI thread per app; Keymap
+/// itself is a shared immutable snapshot). Full CJK IME
+/// (IBus/XIM preedit) is NOT this — honest remaining gap in
+/// docs/KNOWN-LIMITS.md; this closes European dead keys.
+fn dead_key_name(keysym: u32) -> Option<char> {
+    Some(match keysym {
+        0xfe50 => '\u{0300}', // grave
+        0xfe51 => '\u{0301}', // acute
+        0xfe52 => '\u{0302}', // circumflex
+        0xfe53 => '\u{0303}', // tilde
+        0xfe54 => '\u{0304}', // macron
+        0xfe55 => '\u{0306}', // breve
+        0xfe56 => '\u{0307}', // dot above
+        0xfe57 => '\u{0308}', // diaeresis
+        0xfe58 => '\u{030a}', // ring above
+        0xfe5a => '\u{0328}', // ogonek
+        0xfe5b => '\u{030c}', // caron
+        0xfe5c => '\u{0327}', // cedilla (XK_dead_cedilla is fe59 in some maps)
+        0xfe59 => '\u{0327}',
+        0xfe5d => '\u{030b}', // double acute
+        _ => return None,
+    })
+}
+
+/// Compose base + combining mark into the precomposed
+/// character when one exists in Latin-1/Latin Extended-A
+/// (the common table); otherwise None (caller emits base).
+pub fn compose_dead(mark: char, base: char) -> Option<char> {
+    // (mark, bases, composed) rows, aligned by position.
+    const ROWS: &[(char, &str, &str)] = &[
+        ('\u{0300}', "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+        ('\u{0301}', "aeiouyAEIOUYcnszlrCN", "áéíóúýÁÉÍÓÚÝćńśźĺŕĆŃ"),
+        ('\u{0302}', "aeiouAEIOUcghsj", "âêîôûÂÊÎÔÛĉĝĥŝĵ"),
+        ('\u{0303}', "aonAON", "ãõñÃÕÑ"),
+        ('\u{0304}', "aeiouAEIOU", "āēīōūĀĒĪŌŪ"),
+        ('\u{0306}', "aeiouAEIOUg", "ăĕĭŏŭĂĔĬŎŬğ"),
+        ('\u{0307}', "cegzCEGZ", "ċėġżĊĖĠŻ"),
+        ('\u{0308}', "aeiouyAEIOU", "äëïöüÿÄËÏÖÜ"),
+        ('\u{030a}', "aA", "åÅ"),
+        ('\u{0327}', "cCstST", "çÇşţŞŢ"),
+        ('\u{030c}', "cdenrstzCDENRSTZ", "čďěňřšťžČĎĚŇŘŠŤŽ"),
+        ('\u{030b}', "ouOU", "őűŐŰ"),
+        ('\u{0328}', "aeAE", "ąęĄĘ"),
+    ];
+    for (m, bases, out) in ROWS {
+        if *m == mark {
+            let i = bases.chars().position(|c| c == base)?;
+            return out.chars().nth(i);
+        }
+    }
+    None
+}
+
+thread_local! {
+    static PENDING_DEAD: std::cell::Cell<Option<char>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// v0.0.224: a snapshot of the server keyboard mapping
@@ -495,11 +615,15 @@ impl Keymap {
     pub fn keysym(&self, detail: u8, state: u16) -> u32 {
         let idx = (detail as usize).saturating_sub(self.min_keycode as usize);
         let shift = state & 1 != 0;
-        let level = if shift && self.per > 1 { 1 } else { 0 };
+        // S12-013: AltGr (Mod5, 0x80) selects levels 2/3 —
+        // where European layouts keep @ € { } and accents.
+        let level = if state & 0x80 != 0 && self.per > 2 {
+            if shift && self.per > 3 { 3 } else { 2 }
+        } else if shift && self.per > 1 { 1 } else { 0 };
         let ks = self.keysyms.get(idx * self.per + level).copied().unwrap_or(0);
         // Shifted level unmapped (some RDP maps): the base
         // keysym still names the key (arrows etc.).
-        if ks == 0 && level == 1 {
+        if ks == 0 && level > 0 {
             return self.keysyms.get(idx * self.per).copied().unwrap_or(0);
         }
         ks
@@ -507,6 +631,12 @@ impl Keymap {
 
     pub fn decode(&self, detail: u8, state: u16) -> Option<Key> {
         let ks = self.keysym(detail, state);
+        if let Some(mark) = dead_key_name(ks) {
+            // Dead key: remember it, emit nothing yet. A
+            // second dead key replaces the pending mark.
+            PENDING_DEAD.with(|p| p.set(Some(mark)));
+            return None;
+        }
         if ks != 0 {
             if let Some(key) = keysym_key(ks) {
                 // Caps Lock: letters flip case (the keymap
@@ -522,6 +652,18 @@ impl Keymap {
                             return Some(Key::Char(flipped));
                         }
                     }
+                }
+                // Pending dead key composes with this char
+                // (space = the mark's spacing form is skipped;
+                // an uncomposable base types plainly).
+                if let Key::Char(c) = key {
+                    if let Some(mark) = PENDING_DEAD.with(|p| p.take()) {
+                        if let Some(composed) = compose_dead(mark, c) {
+                            return Some(Key::Char(composed));
+                        }
+                    }
+                } else {
+                    PENDING_DEAD.with(|p| p.set(None));
                 }
                 return Some(key);
             }
@@ -1225,7 +1367,7 @@ pub fn button_state_inset(
 ) {
     let h = m.button_height as f64;
     let (mut bg, mut fg) = if active {
-        (t.colors.c(&t.colors.accent), Rgba(1.0, 1.0, 1.0, 1.0))
+        (t.colors.c(&t.colors.accent), t.colors.on_accent())
     } else {
         (t.colors.c(&t.colors.surface), t.colors.c(&t.colors.text))
     };
@@ -1823,7 +1965,7 @@ mod tests {
         // Overflow: head + … + tail, measured to fit, filename kept.
         let out = ellipsize_middle("/home/alex/Videos/fixture.mkv", 150.0, &measure);
         assert!(measure(&out) <= 150.0, "{out}");
-        assert_eq!(out, "/home/h…ure.mkv");
+        assert_eq!(out, "/home/a…ure.mkv");
         assert!(out.contains('…'), "{out}");
         // Degenerate width: just the ellipsis.
         assert_eq!(ellipsize_middle("abcdef", 5.0, &measure), "…");
@@ -2004,6 +2146,14 @@ mod tests {
         assert_eq!(keysym_key(0x41), Some(Key::Char('A')));
         assert_eq!(keysym_key(0xffb3), Some(Key::Char('3')));
         assert_eq!(keysym_key(0xffe1), None); // Shift_L
+        // S12-013 accents: Latin-1, Unicode keysym, dead keys.
+        assert_eq!(keysym_key(0xe9), Some(Key::Char('é')));
+        assert_eq!(keysym_key(0x0100_010d), Some(Key::Char('č')));
+        assert_eq!(compose_dead('\u{0301}', 'e'), Some('é'));
+        assert_eq!(compose_dead('\u{0308}', 'u'), Some('ü'));
+        assert_eq!(compose_dead('\u{0303}', 'n'), Some('ñ'));
+        assert_eq!(compose_dead('\u{030c}', 'z'), Some('ž'));
+        assert_eq!(compose_dead('\u{0301}', '1'), None);
         // Remapped keymap: detail 200 is Up, detail 111 is
         // 'a' — decode follows the keysym, not evdev.
         let mut keysyms = vec![0u32; 256];
@@ -2047,22 +2197,56 @@ pub mod appmenu {
             .map(|r| r.atom)
     }
 
-    /// Publish (or republish, when items change) the menu tree.
-    pub fn publish(conn: &Conn, win: u32, menus: &Menus) {
-        let Some(prop) = atom(conn, b"_MARKHOR_APP_MENU") else { return };
-        let Some(utf8) = atom(conn, b"UTF8_STRING") else { return };
+    /// Menu tree as the panel reads it. `enabled` is asked
+    /// per ACTION string (S5-011/012/013: publish used to
+    /// send enabled=true for everything but separators, so
+    /// Undo/Put Back/Restore/Delete Forever were live with
+    /// nothing to act on). Separators are never enabled.
+    pub fn menus_json(menus: &Menus, enabled: &dyn Fn(&str) -> bool) -> String {
         let items: Vec<serde_json::Value> = menus
             .iter()
             .map(|(title, items)| {
                 serde_json::json!({
                     "title": title,
                     "items": items.iter().map(|(label, action)| {
-                        serde_json::json!({"label": label, "action": action, "enabled": label != "-"})
+                        serde_json::json!({"label": label, "action": action,
+                            "enabled": label != "-" && enabled(action)})
                     }).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        let text = serde_json::json!({"menus": items}).to_string();
+        serde_json::json!({"menus": items}).to_string()
+    }
+
+    thread_local! {
+        /// Last tree published per window, so apps may call
+        /// publish_state every loop tick and only real state
+        /// changes touch the X property.
+        static LAST: std::cell::RefCell<std::collections::HashMap<u32, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    /// Publish (or republish, when items change) the menu
+    /// tree, every item enabled. Apps with selection state
+    /// use [`publish_state`] instead.
+    pub fn publish(conn: &Conn, win: u32, menus: &Menus) {
+        publish_state(conn, win, menus, &|_| true);
+    }
+
+    /// [`publish`] with real per-action enabled state. The
+    /// panel already dims disabled items, refuses their
+    /// activation and skips them in keyboard navigation.
+    pub fn publish_state(conn: &Conn, win: u32, menus: &Menus,
+                         enabled: &dyn Fn(&str) -> bool) {
+        let text = menus_json(menus, enabled);
+        let unchanged = LAST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.get(&win) == Some(&text) { true }
+            else { l.insert(win, text.clone()); false }
+        });
+        if unchanged { return; }
+        let Some(prop) = atom(conn, b"_MARKHOR_APP_MENU") else { return };
+        let Some(utf8) = atom(conn, b"UTF8_STRING") else { return };
         let _ = conn.change_property(
             PropMode::REPLACE,
             win,
@@ -2098,6 +2282,24 @@ pub mod appmenu {
     }
 
     pub fn _unused(_: AtomEnum) {}
+}
+
+#[cfg(test)]
+mod appmenu_state_tests {
+    #[test]
+    fn disabled_actions_and_separators_publish_disabled() {
+        let menus = vec![("File".to_string(), vec![
+            ("Open".to_string(), "open".to_string()),
+            ("-".to_string(), "".to_string()),
+            ("Undo".to_string(), "undo".to_string()),
+        ])];
+        let v: serde_json::Value = serde_json::from_str(
+            &super::appmenu::menus_json(&menus, &|a| a != "undo")).unwrap();
+        let items = &v["menus"][0]["items"];
+        assert_eq!(items[0]["enabled"], true);
+        assert_eq!(items[1]["enabled"], false);
+        assert_eq!(items[2]["enabled"], false);
+    }
 }
 
 #[cfg(test)]

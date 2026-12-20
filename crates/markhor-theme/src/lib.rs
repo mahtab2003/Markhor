@@ -71,6 +71,14 @@ impl Colors {
     pub fn surface_pixel(&self) -> u32 {
         Self::pixel_of(&self.surface)
     }
+    /// Readable ink on the accent (see [`readable_on`]).
+    pub fn on_accent(&self) -> Rgba {
+        readable_on(&self.accent)
+    }
+    /// Readable ink on the selection colour.
+    pub fn on_selection(&self) -> Rgba {
+        readable_on(&self.selection)
+    }
 }
 
 /// All geometry/typography tokens. Defaults below are the macOS-measured
@@ -1499,6 +1507,60 @@ pub fn contrast_ratio(a: &str, b: &str) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Ink that is readable on `hex`: whichever of black/white
+/// has the higher WCAG contrast (always >= ~4.58:1, the
+/// geometric floor). 2026-12-20 audit S17-012/013: white
+/// was hard-coded on every accent, so orange/green/sky
+/// primary buttons measured 1.7-2.2:1 and the
+/// high-contrast calendar "today" was white on yellow.
+pub fn readable_on(hex: &str) -> Rgba {
+    if contrast_ratio(hex, "#000000") >= contrast_ratio(hex, "#ffffff") {
+        Rgba(0.0, 0.0, 0.0, 1.0)
+    } else {
+        Rgba(1.0, 1.0, 1.0, 1.0)
+    }
+}
+
+/// [`readable_on`] as a hex string (generated GTK/Qt themes).
+pub fn readable_on_hex(hex: &str) -> &'static str {
+    if contrast_ratio(hex, "#000000") >= contrast_ratio(hex, "#ffffff") {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
+}
+
+/// Log a config file that exists but does not parse, once
+/// per distinct (path, error) per process. 2026-12-20 audit
+/// S17-007: corrupt theme/metrics silently fell back to
+/// defaults with nothing in any log, so a hand-edit typo
+/// looked like the desktop ignoring the user.
+pub fn log_config_error(path: &std::path::Path, err: &str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let key = format!("{}: {}", path.display(), err);
+    if let Ok(mut seen) = SEEN.lock() {
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key.clone());
+    }
+    let line = format!(
+        "CONFIG_ERROR {} is not valid TOML, using defaults: {}",
+        path.display(), err);
+    eprintln!("[markhor-theme] {}", line);
+    markhor_core::log("markhor-theme", &line);
+}
+
+/// Parse-check a config file for the log; missing = fine.
+fn check_toml(path: &std::path::Path) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Err(e) = text.parse::<toml::Table>() {
+            log_config_error(path, &e.to_string().replace('\n', " "));
+        }
+    }
+}
+
 /// v0.0.154: apply the Accessibility tokens to a freshly
 /// loaded theme. Called by LiveTheme on every (re)load, so
 /// toggling a token in Settings takes effect live in every
@@ -1628,18 +1690,28 @@ impl Theme {
     pub fn metrics(&self) -> Metrics {
         let mut m = Metrics::default();
         let mut apply = |map: &MetricsFile| {
-            let cur = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
-            let mut obj = cur.as_object().cloned().unwrap_or_default();
+            // One key at a time (S17-001 family): one mistyped
+            // token must not silently discard every other
+            // hand-edited metric in the file.
             for (k, v) in map {
+                let cur = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
+                let mut obj = cur.as_object().cloned().unwrap_or_default();
                 obj.insert(k.clone(), v.clone());
-            }
-            if let Ok(nm) = serde_json::from_value::<Metrics>(serde_json::Value::Object(obj)) {
-                m = nm;
+                match serde_json::from_value::<Metrics>(serde_json::Value::Object(obj)) {
+                    Ok(nm) => m = nm,
+                    Err(e) => {
+                        let line = format!(
+                            "CONFIG_ERROR metrics token {:?} ignored: {}", k, e);
+                        eprintln!("[markhor-theme] {}", line);
+                        markhor_core::log("markhor-theme", &line);
+                    }
+                }
             }
         };
         if let Some(mf) = &self.metrics {
             apply(mf);
         }
+        check_toml(&markhor_core::config_file("metrics.toml"));
         let user = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
         let mut user_keys: Vec<String> = Vec::new();
         if let Some(obj) = user.as_object() {
@@ -1658,8 +1730,13 @@ impl Theme {
     pub fn load() -> Theme {
         let path = markhor_core::config_file("theme.toml");
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Some(theme) = Theme::from_file_text(&text) {
-                return theme;
+            match text.parse::<toml::Table>() {
+                Err(e) => log_config_error(&path, &e.to_string().replace('\n', " ")),
+                Ok(_) => {
+                    if let Some(theme) = Theme::from_file_text(&text) {
+                        return theme;
+                    }
+                }
             }
         }
         Theme::builtin("light")
@@ -1681,19 +1758,47 @@ impl Theme {
             .unwrap_or("light")
             .to_string();
         let mut base = Theme::builtin(&mode);
-        // Merge known scalar fields.
-        let merged = serde_json::to_value(&base).unwrap_or_default();
-        let file_json = serde_json::to_value(&t).unwrap_or_default();
-        let mut obj = merged.as_object().cloned().unwrap_or_default();
-        if let Some(fo) = file_json.as_object() {
-            for (k, v) in fo {
-                obj.insert(k.clone(), v.clone());
+        // 2026-12-20 audit S17-001: DEEP merge, one top-level
+        // key at a time. The shallow merge replaced the whole
+        // [colors] table, so a hand-edited partial
+        // `[colors] accent = "#ff0000"` failed serde (missing
+        // fields) and the ENTIRE file was silently ignored.
+        // Now nested tables merge field by field, and a key
+        // whose value has the wrong type is skipped (logged)
+        // instead of taking the rest of the file with it.
+        fn deep_merge(dst: &mut serde_json::Value, src: &serde_json::Value) {
+            match (dst, src) {
+                (serde_json::Value::Object(d), serde_json::Value::Object(s)) => {
+                    for (k, v) in s {
+                        match d.get_mut(k) {
+                            Some(slot) => deep_merge(slot, v),
+                            None => { d.insert(k.clone(), v.clone()); }
+                        }
+                    }
+                }
+                (d, s) => *d = s.clone(),
             }
         }
-        if let Ok(theme) =
-            serde_json::from_value::<Theme>(serde_json::Value::Object(obj))
-        {
-            base = theme;
+        let file_json = serde_json::to_value(&t).unwrap_or_default();
+        if let Some(fo) = file_json.as_object() {
+            for (k, v) in fo {
+                let mut cand = serde_json::to_value(&base).unwrap_or_default();
+                if let Some(obj) = cand.as_object_mut() {
+                    match obj.get_mut(k) {
+                        Some(slot) => deep_merge(slot, v),
+                        None => { obj.insert(k.clone(), v.clone()); }
+                    }
+                }
+                match serde_json::from_value::<Theme>(cand) {
+                    Ok(theme) => base = theme,
+                    Err(e) => {
+                        let line = format!(
+                            "CONFIG_ERROR theme.toml key {:?} ignored: {}", k, e);
+                        eprintln!("[markhor-theme] {}", line);
+                        markhor_core::log("markhor-theme", &line);
+                    }
+                }
+            }
         }
         Some(base)
     }
@@ -2008,6 +2113,35 @@ mod tests {
     fn builtin_modes() {
         assert_eq!(Theme::builtin("dark").mode, "dark");
         assert_eq!(Theme::builtin("anything").mode, "light");
+    }
+
+    #[test]
+    fn partial_colors_deep_merge_and_bad_key_skipped() {
+        // S17-001: the exact audit file.
+        let t = Theme::from_file_text("[colors]\naccent = \"#ff0000\"\n").unwrap();
+        assert_eq!(t.colors.accent, "#ff0000");
+        assert_eq!(t.colors.surface, Theme::builtin("light").colors.surface);
+        // Dark base + partial colours + one mistyped key.
+        let t = Theme::from_file_text(
+            "mode = \"dark\"\ncursor_size = \"big\"\n[colors]\naccent = \"#30d158\"\n").unwrap();
+        assert_eq!(t.mode, "dark");
+        assert_eq!(t.colors.accent, "#30d158");
+        assert_eq!(t.colors.background, Theme::builtin("dark").colors.background);
+        assert_eq!(t.cursor_size, Theme::builtin("dark").cursor_size);
+        assert!(Theme::from_file_text("this is [not toml").is_none());
+    }
+
+    #[test]
+    fn every_accent_and_hc_yellow_readable() {
+        // S17-012/013: Settings swatches + HC yellow.
+        for a in ["#0071e3", "#bf5af2", "#ff375f", "#ff9500", "#30d158",
+                  "#64d2ff", "#ffff00", "#0a84ff", "#ff3b30"] {
+            let ink = readable_on_hex(a);
+            assert!(contrast_ratio(a, ink) >= 4.5,
+                "{} on {} = {:.2}", ink, a, contrast_ratio(a, ink));
+        }
+        assert_eq!(readable_on_hex("#ffff00"), "#000000");
+        assert_eq!(readable_on_hex("#0071e3"), "#ffffff");
     }
 
     #[test]

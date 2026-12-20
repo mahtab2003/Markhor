@@ -22765,3 +22765,32 @@ Ubuntu host, so KF5 not Debian 13's KF6):
 - **630 tests passed / 0 failed.** Test .deb rebuilt, same
   test20261219 name, new checksum. Not a release; the owner's
   retest is the gate.
+
+## Full audit 2026-12-20 — 885 rows, fixes integrated (no bump/release)
+
+One-by-one audit of `docs/FULL-AUDIT-CHECKLIST.md`, then fix batches
+A/B/C/D/EF/GH plus integration. Final record with every row:
+`docs/audit-2026-12-20/FULL-AUDIT-2026-12-20.md`.
+
+- **Audit: 569 PASS / 215 FAIL / 96 UNTESTABLE / 5 NA. Final: 569 PASS
+  + 185 PASS-retested / 25 PARTIAL / 5 FAIL / 96 UNTESTABLE / 5 NA.**
+- Conditions: Xvfb shared VM, mostly 1280x720 compositor-off, demo
+  Alex. **Not QEMU 2-core/4GB, not XRDP, not hardware/GPU**; timings
+  VM-only; 96 rows untestable here is the biggest gap. Retests were
+  debug binaries from the tree, not the audited .deb — a fresh test
+  .deb is needed before owner retest.
+- Critical: storage format guards, Store protected packages, rename/
+  screenshot/export never overwrite, WM_DELETE Quit + confirmed
+  logout (WM_DELETE-all), WM crash re-adoption, real fullscreen,
+  invisible-banner root cause, lock password logging removed, proxy
+  redaction, reciprocal scaling, apt failure honesty, Photos async
+  thumbnails, menu-bar enabled state real, Minder X file clipboard,
+  20pt reflow/dynamic minimums.
+- Integration proof: **660 tests / 0 failed**, static gates OK (GTK
+  surfaces needs the named keyring,bundled-tools acknowledgement),
+  **DAILY_DRIVER_OK** end to end.
+- Remaining: Screenshot small/20pt layout, live cursor re-dress,
+  release-notes mapping; partials and big limits (tray, Secret
+  Service, ScreenCast, CJK IME, Dock left/right, i18n) in the record
+  and `docs/KNOWN-LIMITS.md`. **Release still held** — owner retest
+  and a new explicit order are the gate.

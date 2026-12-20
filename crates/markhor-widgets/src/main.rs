@@ -252,8 +252,21 @@ fn weather_all() -> Vec<(String, f64, String, String, i64)> {
                 .collect()
         })
         .unwrap_or_default();
+    // S13-194: the widget follows the Weather app's units
+    // (weather.toml fahrenheit); the cache is always
+    // Celsius, conversion happens here, once.
+    let fahrenheit = cfg.get("fahrenheit")
+        .and_then(|v| v.as_bool()).unwrap_or(false);
     // No hard-coded city: unconfigured shows the widget empty state.
-    names.iter().filter_map(|n| weather_for(n)).collect()
+    names.iter().filter_map(|n| weather_for(n))
+        .map(|(name, temp, label, icon, at)| {
+            (name, convert_temp(temp, fahrenheit), label, icon, at)
+        }).collect()
+}
+
+/// Celsius cache value in the user's chosen unit (S13-194).
+fn convert_temp(celsius: f64, fahrenheit: bool) -> f64 {
+    if fahrenheit { celsius * 9.0 / 5.0 + 32.0 } else { celsius }
 }
 
 fn wmo(code: i64) -> (&'static str, &'static str) {
@@ -283,6 +296,7 @@ fn wmo(code: i64) -> (&'static str, &'static str) {
 /// widgets that would cross it are not created (logged),
 /// rather than sliding under/over the Dock. Pure function:
 /// returns the y of each widget that fits, in order.
+#[cfg(test)]
 fn widget_stack_ys(heights: &[i32], top: i32, dock_top: i32) -> Vec<i32> {
     let limit = dock_top - 4;
     // v0.0.31: shrink the inter-widget gap (12 -> 4) before
@@ -306,6 +320,7 @@ fn widget_stack_ys(heights: &[i32], top: i32, dock_top: i32) -> Vec<i32> {
 /// Indices shown when the stack must shrink: drop Weather,
 /// then Reminders, Calendar, Clock — Up Next (the next
 /// event) is kept longest, it is the actionable widget.
+#[cfg(test)]
 fn stack_shown(kinds: &[Kind], heights: &[i32], top: i32, dock_top: i32) -> Vec<usize> {
     let mut shown: Vec<usize> = (0..kinds.len()).collect();
     for drop_kind in [Kind::Weather, Kind::Reminders, Kind::Calendar, Kind::Clock, Kind::UpNext] {
@@ -314,6 +329,33 @@ fn stack_shown(kinds: &[Kind], heights: &[i32], top: i32, dock_top: i32) -> Vec<
         if let Some(pos) = shown.iter().position(|&i| kinds[i] == drop_kind) { shown.remove(pos); }
     }
     shown
+}
+
+/// S9-008: flow the stack into columns (right column
+/// first, then leftwards) instead of silently dropping
+/// Weather at 1280x720. Returns (index, column, y) for
+/// every card that fits in `max_cols` columns; a card
+/// taller than the whole band still gets the band top
+/// (never vanishes). Pure.
+fn stack_layout(heights: &[i32], top: i32, dock_top: i32,
+                max_cols: usize) -> Vec<(usize, usize, i32)> {
+    let limit = dock_top - 4;
+    let mut out = Vec::new();
+    let (mut col, mut y) = (0usize, top);
+    for (i, &h) in heights.iter().enumerate() {
+        if y > top && y + h > limit {
+            if col + 1 >= max_cols.max(1) {
+                continue;
+            }
+            col += 1;
+            y = top;
+        }
+        out.push((i, col, y));
+        // 12 px gap, squeezed to 4 when the column is tight
+        // is handled by column flow; keep the designed gap.
+        y += h + 12;
+    }
+    out
 }
 
 /// v0.0.132 Clock widget bound. Audit: the time and
@@ -1204,7 +1246,7 @@ fn calendar_geometry(
 fn kind_height(kind: Kind, m: &markhor_theme::Metrics) -> u16 {
     match kind {
         Kind::Clock => {
-            clock_geometry(m, &date_cmd("+%H:%M"), &date_cmd("+%A, %e %B")).2
+            clock_geometry(m, &date_cmd(markhor_core::clock_date_fmt()), &date_cmd("+%A, %e %B")).2
         }
         // v0.0.137: card height derives from the
         // measured header/weekday/day ink
@@ -1359,29 +1401,32 @@ impl Widgets {
         // v0.0.31: keep the stack out of the Dock's band.
         let dock_top = self.dock_top();
         let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
-        let shown = stack_shown(&self.kinds, &heights, 36, dock_top);
-        let shown_h: Vec<i32> = shown.iter().map(|&i| heights[i]).collect();
-        let ys = widget_stack_ys(&shown_h, 36, dock_top);
-        if ys.len() < self.kinds.len() {
+        // S9-008: columns that fit the screen width (card
+        // column pitch 264), never a silent drop at 720p.
+        let max_cols = ((sw as i32 - 16) / 264).clamp(1, 3) as usize;
+        let layout = stack_layout(&heights, 36, dock_top, max_cols);
+        if layout.len() < self.kinds.len() {
             println!(
-                "WIDGETS_CLAMPED shown={} of {} dock_top={}",
-                ys.len(),
-                self.kinds.len(),
-                dock_top
+                "WIDGETS_CLAMPED shown={} of {} dock_top={} cols={}",
+                layout.len(), self.kinds.len(), dock_top, max_cols
             );
-            markhor_core::log("markhor-widgets", "WIDGETS_CLAMPED stack would reach the Dock");
+            markhor_core::log("markhor-widgets", "WIDGETS_CLAMPED no column left");
+        } else if layout.iter().any(|(_, c, _)| *c > 0) {
+            println!("WIDGETS_COLUMNS shown={} cols={}",
+                layout.len(),
+                layout.iter().map(|(_, c, _)| c + 1).max().unwrap_or(1));
         }
-        for (slot, &i) in shown.iter().enumerate() {
+        for &(i, col, y) in &layout {
             let kind = self.kinds[i];
-            let Some(&y) = ys.get(slot) else { break };
             let h = kind_height(kind, &self.theme.metrics);
-            let win = make_widget_window(&self.conn, self.screen, self.root, x - mg, y - mg, self.win_w(mg) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
+            let cx = x - col as i32 * 264;
+            let win = make_widget_window(&self.conn, self.screen, self.root, cx - mg, y - mg, self.win_w(mg) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
             if self.visible {
                 let _ = self.conn.map_window(win);
                 stack_on_desktop(&self.conn, self.root, win);
             }
             self.wins.push((kind, win, h));
-            self.positions.push((win, x - mg, y - mg));
+            self.positions.push((win, cx - mg, y - mg));
         }
         let _ = self.conn.flush();
         self.draw_all();
@@ -1405,8 +1450,10 @@ impl Widgets {
         // clamps the same way), or the minute tick would see a
         // permanent mismatch and rebuild every minute.
         let dock_top = self.dock_top();
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let max_cols = ((sw as i32 - 16) / 264).clamp(1, 3) as usize;
         let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
-        stack_shown(&self.kinds, &heights, 36, dock_top).iter().map(|&i| (self.kinds[i], kind_height(self.kinds[i], &self.theme.metrics))).collect()
+        stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], kind_height(self.kinds[i], &self.theme.metrics))).collect()
     }
 
     fn card(ctx: &cairo::Context, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32) {
@@ -1488,7 +1535,7 @@ impl Widgets {
 
     fn draw_clock(&mut self, win: Window) {
         use markhor_render::scene::VersionBuilder;
-        let time = date_cmd("+%H:%M");
+        let time = date_cmd(markhor_core::clock_date_fmt()); // S14-243
         let date = date_cmd("+%A, %e %B");
         let m = self.theme.metrics.clone();
         let (max_w, date_y, card_h, time_w, date_w, t_ink_b, d_ink_t, d_ink_b) =
@@ -1557,7 +1604,7 @@ impl Widgets {
                     let _ = ctx.fill();
                 }
                 let col = if day == today.d {
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                    t.colors.on_accent()
                 } else {
                     t.colors.c(&t.colors.text)
                 };
@@ -2495,5 +2542,22 @@ mod tests {
         // The empty stack lays out without panicking.
         assert!(stack_shown(&[], &[], 36, 1000).is_empty());
         assert!(widget_stack_ys(&[], 36, 1000).is_empty());
+    }
+    #[test]
+    fn all_five_fit_720p_in_columns() {
+        // Audit heights class at 1280x720, dock_top ~632.
+        let h = [92, 232, 120, 108, 96];
+        let l = stack_layout(&h, 36, 632, 3);
+        assert_eq!(l.len(), 5, "{:?}", l);
+        assert!(l.iter().all(|(i, _, y)| y + h[*i] <= 628));
+        assert!(l.iter().any(|(_, c, _)| *c == 1));
+        // One column on a tall screen stays one column.
+        assert!(stack_layout(&h, 36, 1400, 3).iter().all(|(_, c, _)| *c == 0));
+    }
+    #[test]
+    fn weather_units_follow_the_app() {
+        assert_eq!(convert_temp(20.0, false), 20.0);
+        assert_eq!(convert_temp(20.0, true), 68.0);
+        assert_eq!(convert_temp(-40.0, true), -40.0);
     }
 }

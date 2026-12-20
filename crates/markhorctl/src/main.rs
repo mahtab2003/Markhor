@@ -11,7 +11,10 @@
 
 fn print(resp: Result<serde_json::Value, std::io::Error>) {
     match resp {
-        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if v.get("ok").and_then(|o| o.as_bool()) == Some(false) { std::process::exit(1); } // S1-023
+        }
         Err(e) => {
             eprintln!("markhorctl: component not reachable: {}", e);
             std::process::exit(1);
@@ -77,7 +80,8 @@ fn main() {
             }
         }
         (Some("session"), Some(cmd)) => {
-            print(markhor_ipc::call("session", &serde_json::json!({"cmd": cmd})));
+            let confirmed = args.iter().any(|a| a == "--yes" || a == "yes");
+            print(markhor_ipc::call("session", &serde_json::json!({"cmd": cmd, "confirmed": confirmed})));
         }
         (Some("iconcheck"), Some(root)) => {
             // Item N4 clean-root gate: resolve every .desktop

@@ -150,18 +150,34 @@ fn wait_for_display() {
 /// idle watcher so it never double-starts a lock the user opened from
 /// the panel menu).
 fn proc_running(name: &str) -> bool {
+    // S1-014: only a LIVE process of THIS user on THIS display
+    // counts. The global comm scan let one zombie markhor-lock
+    // (or another seat's) block idle lock+saver forever.
+    let uid = std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("Uid:"))
+            .and_then(|l| l.split_whitespace().nth(1)).map(|v| v.to_string()));
+    let disp = std::env::var("DISPLAY").unwrap_or_default();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
             let fname = e.file_name();
-            let Some(s) = fname.to_str() else { continue };
-            if !s.chars().all(|c| c.is_ascii_digit()) {
-                continue;
+            let Some(n) = fname.to_str() else { continue };
+            if !n.chars().all(|c| c.is_ascii_digit()) { continue; }
+            if std::fs::read_to_string(e.path().join("comm")).map(|c| c.trim() != name).unwrap_or(true) { continue; }
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let state = status.lines().find(|l| l.starts_with("State:"))
+                .and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+            if state == "Z" || state == "X" { continue; } // zombie/dead
+            if let Some(u) = &uid {
+                let pu = status.lines().find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                if pu != u { continue; }
             }
-            if let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) {
-                if comm.trim() == name {
-                    return true;
-                }
+            if !disp.is_empty() {
+                let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
+                let want = format!("DISPLAY={}", disp);
+                if !env.split(|b| *b == 0).any(|kv| kv == want.as_bytes()) { continue; }
             }
+            return true;
         }
     }
     false
@@ -1120,6 +1136,45 @@ fn schedule_restart(name: &str, r: &mut Running, runtime: Duration) -> String {
 /// SIGTERM first, SIGKILL for survivors after a short grace.
 /// PID-scoped throughout; another session's apps are never
 /// touched. Returns how many processes were terminated.
+/// S5-005 follow-up: a CONFIRMED logout first asks every
+/// client window to close politely (WM IPC close =
+/// WM_DELETE_WINDOW where advertised), so apps save state
+/// and foreign apps get their save prompt, instead of the
+/// old straight-to-SIGTERM sweep. Bounded grace: a hung
+/// app or an unanswered prompt cannot block logout forever
+/// (the confirm dialog already warned unsaved changes may
+/// be lost); the markhor-* sweep and display teardown
+/// follow as before. Shell surfaces are skipped — the
+/// supervisor stops its own components next.
+fn close_clients_politely() {
+    let Ok((conn, screen)) = markhor_x11::connect() else { return };
+    let root = markhor_x11::root(&conn, screen);
+    let Ok(atoms) = markhor_x11::Atoms::load(&conn) else { return };
+    let clients: Vec<u32> =
+        markhor_x11::get_cardinals(&conn, root, atoms.net_client_list)
+            .into_iter().filter(|w| {
+                let (i, c) = markhor_x11::window_class(&conn, *w);
+                let key = if !c.is_empty() { c } else { i };
+                !matches!(key.as_str(),
+                    "markhor-wm" | "markhor-dock" | "markhor-panel"
+                    | "markhor-widgets" | "markhor-notify"
+                    | "markhor-launcher" | "markhor-control")
+            }).collect();
+    if clients.is_empty() { return; }
+    for w in &clients {
+        let _ = markhor_ipc::call("wm",
+            &serde_json::json!({"cmd": "close", "window": w}));
+    }
+    markhor_core::log("markhor-session",
+        &format!("logout: WM_DELETE to {} client(s)", clients.len()));
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        let left = markhor_x11::get_cardinals(&conn, root, atoms.net_client_list);
+        if !clients.iter().any(|w| left.contains(w)) { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn sweep_session_apps(reason: &str) -> usize {
     use std::os::unix::fs::MetadataExt;
     let our_display = std::env::var("DISPLAY").unwrap_or_default();
@@ -1384,8 +1439,21 @@ fn main() {
                     serde_json::json!({"ok": true, "components": items})
                 }
                 Some("logout") => {
-                    logout.store(true, std::sync::atomic::Ordering::SeqCst);
-                    serde_json::json!({"ok": true})
+                    // S1-017: unconfirmed logout shows the WM
+                    // confirmation dialog; only confirmed:true
+                    // (its Log Out button / markhorctl --yes) ends
+                    // the session. WM unreachable = escape hatch.
+                    if req.get("confirmed").and_then(|c| c.as_bool()).unwrap_or(false) {
+                        logout.store(true, std::sync::atomic::Ordering::SeqCst);
+                        serde_json::json!({"ok": true})
+                    } else {
+                        match markhor_ipc::call("wm", &serde_json::json!({"cmd": "confirm-logout"})) {
+                            Ok(v) if v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) =>
+                                serde_json::json!({"ok": true, "confirming": true}),
+                            _ => { logout.store(true, std::sync::atomic::Ordering::SeqCst);
+                                   serde_json::json!({"ok": true, "note": "wm unreachable, logged out directly"}) }
+                        }
+                    }
                 }
                 _ => serde_json::json!({"ok": false, "error": "unknown cmd"}),
             }
@@ -1461,6 +1529,7 @@ fn main() {
     loop {
         if logout.load(std::sync::atomic::Ordering::SeqCst) {
             markhor_core::log("markhor-session", "logout requested, stopping components");
+            close_clients_politely(); // before the WM itself stops
             let mut map = state.lock().unwrap();
             for (_, mut r) in map.drain() {
                 if let Some(child) = r.child.as_mut() {

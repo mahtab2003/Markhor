@@ -444,6 +444,27 @@ impl StickyNotes {
         // stay opaque so the note remains readable (the legacy
         // translucent behaviour).
         let alpha = note.alpha(m.effective_translucency_alpha());
+        // 2026-12-20 audit S13-246: compositor-off (XRDP,
+        // the owner's test path) a depth-32 alpha window has
+        // nothing to blend with, so a translucent note was
+        // muddy opaque olive. Like the shell's backdrop
+        // slices, paint the real wallpaper region under the
+        // note first and the paper alpha over it -- the
+        // wallpaper shows through for real. (A note dragged
+        // over another WINDOW still shows wallpaper, not
+        // that window: true blending needs the compositor,
+        // and comp-on keeps the real thing untouched.)
+        let backdrop: Option<(Option<std::path::PathBuf>, i32, i32)> =
+            if alpha < 0.999 && markhor_x11::comp_off(&self.conn, self.root) {
+                let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+                Some((markhor_theme::desktop_wallpaper_path(&t), sw as i32, sh as i32))
+            } else {
+                None
+            };
+        let backdrop_sig = backdrop.as_ref().map(|(p, sw, sh)| format!(
+            "{}|{}x{}|{},{}", p.as_deref().map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(), sw, sh, note.x, note.y)).unwrap_or_default();
+        let fallback = t.colors.c(&t.colors.wallpaper_fallback);
         let base = |nid: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
             let mut v = VersionBuilder::new();
             v.u64(gen).str(&t.mode).u64(nid);
@@ -462,10 +483,11 @@ impl StickyNotes {
             } else {
                 String::new()
             };
-            let band_state = (note.colour.clone(), alpha, note.float, note.collapsed, title);
+            let band_state = (note.colour.clone(), alpha, note.float, note.collapsed, title,
+                backdrop_sig.clone());
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.str(&band_state.0).f64(band_state.1).bool(band_state.2)
-                    .bool(band_state.3).str(&band_state.4);
+                    .bool(band_state.3).str(&band_state.4).str(&band_state.5);
             }));
         }
         if h > BAND_H {
@@ -482,12 +504,13 @@ impl StickyNotes {
                 note.bold,
                 note.italic,
                 note.underline,
+                backdrop_sig.clone(),
             );
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.str(&body_state.0).f64(body_state.1).str(&body_state.2)
                     .u64(body_state.3 as u64).str(&body_state.4).bool(body_state.5)
                     .f64(body_state.6).str(&body_state.7).bool(body_state.8)
-                    .bool(body_state.9).bool(body_state.10);
+                    .bool(body_state.9).bool(body_state.10).str(&body_state.11);
             }));
         }
         let bounds: std::collections::HashMap<u64, Bounds> =
@@ -498,7 +521,7 @@ impl StickyNotes {
         // one bounding present.
         scene.frame_present_changed_begin();
         let mut stats = scene.frame_to_surface(w, h, &specs, &mut |nid, ctx, _nw, _nh| {
-            Self::paint_node(nid, ctx, bounds[&nid], &note, &editor, focused, &m);
+            Self::paint_node(nid, ctx, bounds[&nid], &note, &editor, focused, &m, &backdrop, fallback);
         });
         scene.frame_present_changed_finish(&self.conn, win, w, h, m.repaint_block_px, &mut stats);
         if let Some(sw) = self.wins.get_mut(id) {
@@ -523,6 +546,8 @@ impl StickyNotes {
         editor: &Field,
         focused: bool,
         m: &markhor_theme::Metrics,
+        backdrop: &Option<(Option<std::path::PathBuf>, i32, i32)>,
+        fallback: markhor_theme::Rgba,
     ) {
         if nid == 1 {
             return;
@@ -534,7 +559,7 @@ impl StickyNotes {
         ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
         ctx.clip();
         ctx.translate(-b.x as f64, -b.y as f64);
-        Self::draw_body(ctx.clone(), note, editor, focused, m);
+        Self::draw_body(ctx.clone(), note, editor, focused, m, backdrop, fallback);
         ctx.restore().unwrap();
     }
 
@@ -544,6 +569,8 @@ impl StickyNotes {
         editor: &Field,
         focused: bool,
         m: &markhor_theme::Metrics,
+        backdrop: &Option<(Option<std::path::PathBuf>, i32, i32)>,
+        fallback: markhor_theme::Rgba,
     ) {
         let (body, band) = colour_of(&note.colour);
         let (w, h) = (note.w, note.display_h());
@@ -553,6 +580,18 @@ impl StickyNotes {
             ctx.set_operator(cairo::Operator::Clear);
             ctx.paint().unwrap();
             ctx.set_operator(cairo::Operator::Over);
+            if let Some((path, sw, sh)) = backdrop {
+                // S13-246 comp-off backdrop slice (see
+                // draw_note); solid/gradient wallpapers get
+                // the fallback colour, never black.
+                markhor_render::set(&ctx, fallback);
+                ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = ctx.fill();
+                if let Some(p) = path {
+                    markhor_render::paint_wallpaper_region(
+                        &ctx, p, *sw, *sh, note.x, note.y, w, h);
+                }
+            }
             markhor_render::set(&ctx, markhor_theme::Rgba::rgb(body).with_alpha(alpha));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
@@ -1524,9 +1563,16 @@ fn main() {
                     let _ = app
                         .conn
                         .configure_window(win, &ConfigureWindowAux::new().x(nx).y(ny));
-                    if let Some(n) = app.notes.iter_mut().find(|n| n.id == id) {
-                        n.x = nx;
-                        n.y = ny;
+                    let translucent = app.notes.iter_mut().find(|n| n.id == id)
+                        .map(|n| {
+                            n.x = nx;
+                            n.y = ny;
+                            n.translucent || (n.opacity > 0.0 && n.opacity < 1.0)
+                        }).unwrap_or(false);
+                    if translucent {
+                        // The comp-off wallpaper slice is
+                        // position-true, so it moves too.
+                        app.draw_note(&id);
                     }
                     let _ = app.conn.flush();
                 } else if let Some((sx, sy, w0, h0)) = resize {

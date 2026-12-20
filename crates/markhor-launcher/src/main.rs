@@ -396,6 +396,70 @@ fn spot_paint_row(
     markhor_render::draw_text_box_vcenter(ctx, row.text_x, (y + row.sub_y) as f64, row.text_w, row.sub_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &r.subtitle, false);
 }
 
+/// 2026-12-20 audit S6-015/021: Moonlight cache key. The old
+/// cache was keyed on the query alone and only cleared on an
+/// apps rescan, so a file created mid-session stayed invisible
+/// and cached results ignored the Settings category toggles
+/// all session. Now the key carries the search.toml contents
+/// and entries live 2 s (backspace-and-retype stays instant;
+/// anything a human does between queries is seen), and the
+/// cache is cleared on every Moonlight open.
+fn spot_cache_key(query: &str) -> String {
+    let toggles = std::fs::read_to_string(markhor_core::config_file("search.toml")).unwrap_or_default();
+    format!("{}\u{1}{}", toggles, query)
+}
+const SPOT_CACHE_TTL_MS: u128 = 2000;
+
+/// S6-012: the program a Create-Launcher command will run —
+/// first token, skipping VAR=value prefixes and a leading
+/// `env`, honouring simple quotes. None for an empty command.
+fn command_program(command: &str) -> Option<String> {
+    let mut rest = command.trim();
+    loop {
+        if rest.is_empty() {
+            return None;
+        }
+        let (tok, tail) = if let Some(q) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+            let end = q.find(['"', '\'']).unwrap_or(q.len());
+            (q[..end].to_string(), q[end..].trim_start_matches(['"', '\'']).trim_start())
+        } else {
+            match rest.split_once(char::is_whitespace) {
+                Some((a, b)) => (a.to_string(), b.trim_start()),
+                None => (rest.to_string(), ""),
+            }
+        };
+        let is_assign = tok.split_once('=').map(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }).unwrap_or(false);
+        if tok == "env" || is_assign {
+            rest = tail;
+            continue;
+        }
+        return Some(tok);
+    }
+}
+
+/// S6-006: dock.toml pinned list, seeded with the Dock's own
+/// defaults when the file has none (appending to an empty list
+/// would silently drop every default pin).
+fn dock_pinned() -> Vec<String> {
+    let v = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+    v.get("pinned").and_then(|p| p.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+        .filter(|a: &Vec<String>| !a.is_empty())
+        .unwrap_or_else(|| vec!["files".into(), "launchpad".into(), "terminal".into(), "firefox".into(), "settings".into()])
+}
+
+fn set_dock_pinned(pinned: &[String]) {
+    let path = markhor_core::config_file("dock.toml");
+    let mut v = markhor_core::read_toml_json(&path);
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v.as_object_mut().unwrap().insert("pinned".into(), serde_json::json!(pinned));
+    let _ = markhor_core::write_toml_json(&path, &v);
+}
+
 struct Launcher {
     conn: Conn,
     screen: usize,
@@ -486,7 +550,7 @@ struct Launcher {
     /// content was just presented at final geometry, so do
     /// not invalidate (full re-present) for it.
     spot_self_expose: bool,
-    spot_cache: std::collections::HashMap<String, Vec<markhor_search::ResultItem>>,
+    spot_cache: std::collections::HashMap<String, (std::time::Instant, Vec<markhor_search::ResultItem>)>,
     /// v0.0.224 server keymap snapshot, refreshed on
     /// every show (RDP layout is not evdev: hardcoded
     /// 111/116 made Moonlight arrows dead there).
@@ -518,6 +582,9 @@ struct Launcher {
     /// must not restart the warm-up either.
     prewarm_sig: (String, bool),
     started: std::time::Instant,
+    /// S6-006: Markpad right-click menu + its app index.
+    menu: markhor_appkit::ContextMenu,
+    menu_app: Option<usize>,
 }
 
 /// (v0.0.7: the blur implementation moved to markhor_render::blur_surface so
@@ -1080,6 +1147,7 @@ impl Launcher {
         self.lp_exposes = 0;
         self.query.clear();
         self.rescan_apps();
+        self.retry_poisoned_icons();
         self.refilter();
         // Live geometry first (2026-12-19): the display may
         // have changed since login, and the window must be
@@ -1141,7 +1209,94 @@ impl Launcher {
             open_t0.elapsed().as_millis());
     }
 
+    /// S6-002: markhor-render negative-caches icon lookups for
+    /// the process life, so one transient rsvg failure at login
+    /// (parallel startup load) left Calculator/Clock/Contacts…
+    /// as letter tiles until a theme change. Launcher-side
+    /// guard: on open, an app whose icon FILE exists on disk
+    /// (app_icon_origin) but whose cached lookup is None proves
+    /// a poisoned cache — drop it and re-resolve. Genuinely
+    /// icon-less apps never trigger this. (Root fix belongs in
+    /// markhor-render: do not negative-cache decode failures.)
+    fn retry_poisoned_icons(&mut self) {
+        let probe: Vec<(String, String, String)> = self.apps.iter()
+            .map(|a| (a.icon.clone(), a.categories.clone(), a.name.clone())).collect();
+        let poisoned: Vec<String> = probe.into_iter()
+            .filter(|(icon, cats, _)| self.icons.lookup_app(icon, cats).is_none()
+                && self.icons.app_icon_origin(icon).is_some())
+            .map(|(_, _, name)| name).collect();
+        if poisoned.is_empty() {
+            return;
+        }
+        println!("MARKPAD_ICON_CACHE_RETRY poisoned={} {:?}", poisoned.len(), poisoned);
+        self.icons = markhor_render::IconCache::new(&self.theme.theme.icon_theme.clone());
+        self.icons.set_mac_remap(self.theme.metrics.mac_style_icons);
+        self.lp_scene.invalidate_all();
+        self.spot_scene.invalidate_all();
+        self.prewarm_idx = 0;
+    }
+
+    /// S6-006: Markpad right-click — Open, Keep in Dock
+    /// (the pin path while the veil covers the Dock), Reveal
+    /// in Minder. All real; no jiggle/delete theatre.
+    fn open_app_menu(&mut self, app_idx: usize, x: i32, y: i32) {
+        let Some(app) = self.apps.get(app_idx).cloned() else { return };
+        self.menu_app = Some(app_idx);
+        let pinned = dock_pinned().iter().any(|p| p == &app.id);
+        let keep = if pinned {
+            markhor_appkit::MenuItem::checked("Keep in Dock", "unpin", true)
+        } else {
+            markhor_appkit::MenuItem::new("Keep in Dock", "pin")
+        };
+        self.menu.open(&self.conn, x, y, vec![
+            markhor_appkit::MenuItem::new("Open", "open"),
+            markhor_appkit::MenuItem::separator(),
+            keep,
+            markhor_appkit::MenuItem::new("Reveal in Minder", "reveal"),
+        ]);
+        // The shared menu bumps the popup epoch on open; adopt
+        // it or our own PropertyNotify handler closes Markpad
+        // under its own menu (live-caught).
+        self.epoch = markhor_x11::popup_epoch(&self.conn, self.root);
+        println!("MARKPAD_MENU_OPEN app={} pinned={}", app.id, pinned);
+    }
+
+    fn app_menu_action(&mut self, action: &str) {
+        let Some(app) = self.menu_app.and_then(|i| self.apps.get(i).cloned()) else { return };
+        match action {
+            "open" => {
+                self.hide();
+                markhor_core::apps::record_recent(&app);
+                let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+            }
+            "pin" | "unpin" => {
+                let mut pinned = dock_pinned();
+                if action == "pin" {
+                    if !pinned.contains(&app.id) {
+                        pinned.push(app.id.clone());
+                    }
+                } else {
+                    pinned.retain(|p| p != &app.id);
+                }
+                set_dock_pinned(&pinned);
+                println!("MARKPAD_DOCK_{} id={}", if action == "pin" { "PINNED" } else { "UNPINNED" }, app.id);
+                self.draw();
+            }
+            "reveal" => {
+                self.hide();
+                let dir = std::path::Path::new(&app.desktop_file)
+                    .parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                let _ = std::process::Command::new("markhor-files").arg(&dir).spawn();
+                println!("MARKPAD_REVEAL dir={}", dir);
+            }
+            _ => {}
+        }
+    }
+
     fn hide(&mut self) {
+        if self.menu.is_open() {
+            self.menu.close(&self.conn);
+        }
         self.visible = false;
         self.entrance = None;
         self.veil_bg = None; // re-snapshot on the next open; never reuse stale blur
@@ -1162,13 +1317,16 @@ impl Launcher {
         }
         self.spot_scroll = 0;
         self.spot_sel = 0;
-        if let Some(hit) = self.spot_cache.get(&self.spot_query) {
-            self.spot_results = hit.clone();
-            return;
+        let key = spot_cache_key(&self.spot_query);
+        if let Some((at, hit)) = self.spot_cache.get(&key) {
+            if at.elapsed().as_millis() < SPOT_CACHE_TTL_MS {
+                self.spot_results = hit.clone();
+                return;
+            }
         }
         let home = std::env::var("HOME").unwrap_or_default();
         self.spot_results = markhor_search::search(&self.spot_query, &self.apps, std::path::Path::new(&home));
-        self.spot_cache.insert(self.spot_query.clone(), self.spot_results.clone());
+        self.spot_cache.insert(key, (std::time::Instant::now(), self.spot_results.clone()));
     }
 
     fn spot_scrollbar_shown(&self, m: &markhor_theme::Metrics) -> bool {
@@ -1250,6 +1408,7 @@ impl Launcher {
     }
 
     fn spot_show(&mut self) {
+        self.spot_cache.clear(); // S6-015: every open searches the real disk
         self.spot_visible = true;
         self.spot_scene.invalidate_present();
         self.spot_exposes = 0;
@@ -1592,8 +1751,14 @@ impl Launcher {
                 3 => {
                     // Node-local: card coords shifted by the
                     // empty-note band's top.
+                    // S6-022: the old y subtracted spot_first_row_y
+                    // TWICE (translate + arithmetic), clipping
+                    // "No results" out of its 40 px node — a blank
+                    // white card. Card coords: centred in the
+                    // empty band under the header.
                     ctx.translate(0.0, -(spot_first_row_y(&m) as f64));
-                    markhor_render::draw_text_box(ctx, 0.0, (90 + spot_font_delta(&m)) as f64 - spot_first_row_y(&m) as f64, pw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No results", true);
+                    let note = format!("No results for \"{}\"", query.chars().take(40).collect::<String>());
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, spot_first_row_y(&m) as f64, pw as f64, 40.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &note, true);
                 }
                 _ => {
                     let i = (id - 100) as usize;
@@ -1733,6 +1898,7 @@ fn main() {
     }
 
     let epoch_atom = markhor_x11::popup_epoch_atom(&conn);
+    let lp_menu = markhor_appkit::context_menu(&conn, screen);
     let mut launcher = Launcher {
         conn,
         screen,
@@ -1790,6 +1956,8 @@ fn main() {
         prewarm_idx: 0,
         prewarm_sig: (String::new(), false),
         started: std::time::Instant::now(),
+        menu: lp_menu,
+        menu_app: None,
     };
     // Clear any stale Markpad-open flag from a crashed
     // previous launcher so the Dock is never stranded hidden.
@@ -1881,6 +2049,21 @@ fn main() {
         };
         if !launcher.visible && !launcher.spot_visible {
             continue;
+        }
+        // S6-006: an open Markpad context menu claims events.
+        if launcher.menu.is_open() {
+            match launcher.menu.handle_event(&launcher.conn, &event) {
+                markhor_appkit::menu::Outcome::Action(a) => {
+                    launcher.app_menu_action(&a);
+                    let _ = launcher.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Closed | markhor_appkit::menu::Outcome::Consumed => {
+                    let _ = launcher.conn.flush();
+                    continue;
+                }
+                markhor_appkit::menu::Outcome::Ignored => {}
+            }
         }
         match event {
             Event::PropertyNotify(e) => {
@@ -2054,6 +2237,15 @@ fn main() {
                     let step = if launcher.theme.metrics.scroll_factor() >= 0.0 { raw } else { -raw };
                     let to = (launcher.page as i32 + step).max(0) as usize;
                     launcher.set_page(to);
+                } else if e.detail == 3 {
+                    // S6-006: right-click an app = its menu.
+                    if let Some(&(_, _, _, _, app_idx)) = launcher
+                        .hits
+                        .iter()
+                        .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+                    {
+                        launcher.open_app_menu(app_idx, e.root_x as i32, e.root_y as i32);
+                    }
                 } else if e.detail == 1 {
                     // Page dots jump directly.
                     if let Some(&(_, _, _, _, p)) = launcher
@@ -2367,10 +2559,22 @@ fn create_editor_main() {
         if slug.is_empty() {
             return Err("The name needs at least one letter or digit".into());
         }
+        // S6-012: the command must name a program that exists
+        // ("no-such-binary-xyz" was accepted and written, a
+        // dead icon in Markpad forever).
+        match command_program(&command) {
+            Some(prog) if markhor_core::apps::exe_exists(&prog) => {}
+            Some(_) => return Err("Command not found on this system".into()),
+            None => return Err("Name and Command are both required".into()),
+        }
         let home = std::env::var("HOME").map_err(|_| "no HOME".to_string())?;
         let dir = std::path::PathBuf::from(home).join(".local/share/applications");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.desktop", slug));
+        // S6-012: never silently overwrite an existing launcher.
+        if path.exists() {
+            return Err(format!("A launcher named \"{}\" already exists", name));
+        }
         let body = format!(
             "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\nCategories={};\nTerminal=false\n",
             name, command, ICONS[icon_idx], CATS[cat_idx]
@@ -2468,6 +2672,18 @@ mod tests {
     /// Owner defect T7: bubble insets symmetric, icon padded,
     /// text inset from the bubble edge >= 8 px, title/subtitle
     /// one column, two-line block centred in the row.
+    #[test]
+    fn audit_20261220_command_program() {
+        assert_eq!(command_program("no-such-binary-xyz --flag").as_deref(), Some("no-such-binary-xyz"));
+        assert_eq!(command_program("markhor-clock").as_deref(), Some("markhor-clock"));
+        assert_eq!(command_program("env FOO=1 BAR=x /usr/bin/foo -a").as_deref(), Some("/usr/bin/foo"));
+        assert_eq!(command_program("\"/opt/my app/run\" x").as_deref(), Some("/opt/my app/run"));
+        assert_eq!(command_program("  "), None);
+        assert!(!markhor_core::apps::exe_exists("no-such-binary-xyz"));
+        // S6-021: toggle contents are part of the cache key.
+        assert!(spot_cache_key("zebra").ends_with("zebra"));
+    }
+
     #[test]
     fn spotlight_row_geometry() {
         for &(pw, font) in &[(680, 11.0), (680, 13.0), (480, 15.0)] {

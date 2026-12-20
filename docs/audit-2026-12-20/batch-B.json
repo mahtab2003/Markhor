@@ -1,0 +1,602 @@
+[
+ {
+  "id": "S4-001",
+  "verdict": "PASS",
+  "evidence": "LIVE Xvfb :92 1280x720 comp-off fresh Alex: DOCK_READY items=6, centres Minder/Markpad/Terminal/Settings/sep/Trash, real icons shots-B/00-desktop.png",
+  "notes": "Firefox correctly omitted (not installed), pin_spec dock main.rs:494"
+ },
+ {
+  "id": "S4-002",
+  "verdict": "PASS",
+  "evidence": "LIVE: click Minder launched (DOCK_BOUNCE id=files), 2nd click DOCK_TOGGLE Minimise, 3rd Restore; one window throughout",
+  "notes": "Active click minimises by design (2026-12-19), inactive activates"
+ },
+ {
+  "id": "S4-003",
+  "verdict": "FAIL",
+  "evidence": "LIVE+CODE: dots shown shots-B/05; no indicator setting exists. show_running=false removed unpinned Clock but pinned dots stayed (15-showrunning-off.png); dot draw dock:1787 unconditional on item.running",
+  "notes": "MED markhor-dock/settings: 'Show running apps' is not a dots toggle"
+ },
+ {
+  "id": "S4-004",
+  "verdict": "PASS",
+  "evidence": "LIVE: unpinned Calculator+Clock appeared with dots (centres), Clock vanished after Quit",
+  "notes": ""
+ },
+ {
+  "id": "S4-005",
+  "verdict": "PASS",
+  "evidence": "LIVE: seeded recents Notes/Weather appeared behind separator (16-recents.png), show_recents=false removed them, back on restored",
+  "notes": ""
+ },
+ {
+  "id": "S4-006",
+  "verdict": "PASS",
+  "evidence": "LIVE: magnification on via Dock menu; width 373->443px at first sample <171ms, settled magnified Settings 09-mag-hover.png, sweep no stuck/jitter seen; paced frame loop code",
+  "notes": "fps not isolated: debug build + parallel audit batches on host"
+ },
+ {
+  "id": "S4-007",
+  "verdict": "PASS",
+  "evidence": "LIVE: magnification=false, hover pixel diff 0.0 in Dock band",
+  "notes": ""
+ },
+ {
+  "id": "S4-008",
+  "verdict": "FAIL",
+  "evidence": "LIVE: label correct on empty desktop (01) but INVISIBLE over app windows (09/13); xwininfo label 0xa0000a stacked below WM frames, show_label dock:2065 maps without raise",
+  "notes": "HIGH markhor-dock: hover labels hidden in normal use"
+ },
+ {
+  "id": "S4-009",
+  "verdict": "PASS",
+  "evidence": "LIVE: autohide+800ms delay, maximised Minder: hidden=true pointer-away-band-occupied (Y716), bottom edge hidden=false pointer-in-reveal-zone; slide token dock_autohide_animation_ms code",
+  "notes": ""
+ },
+ {
+  "id": "S4-010",
+  "verdict": "PASS",
+  "evidence": "LIVE: _NET_WORKAREA 0,28,1280,692 autohide off; maximised under Dock 24-max-overlay.png",
+  "notes": "Owner overlay rule honoured"
+ },
+ {
+  "id": "S4-011",
+  "verdict": "PASS",
+  "evidence": "LIVE: reserve_space=true workarea h 692->600, window stops above Dock 25-max-reserve.png",
+  "notes": ""
+ },
+ {
+  "id": "S4-012",
+  "verdict": "PASS",
+  "evidence": "LIVE comp-off: dock_alpha 0.35 vs 1.0 band diff 0.30, card px (123,118,140)->(252,252,253), icons readable 17/18",
+  "notes": "Comp-off wallpaper blend; clamp 0.35"
+ },
+ {
+  "id": "S4-013",
+  "verdict": "PASS",
+  "evidence": "LIVE: icon_size=64 applied; top-edge drag -> icon_size=84 persisted in dock.toml (20-drag-resized.png); Settings +/- stepper code settings:7937",
+  "notes": "Stepper itself code-wiring, drag+config live"
+ },
+ {
+  "id": "S4-014",
+  "verdict": "PASS",
+  "evidence": "LIVE logs: DOCK_BOUNCE period_ms=600, none with dock_bounce=false, period_ms=200 with dock_bounce_ms=200",
+  "notes": ""
+ },
+ {
+  "id": "S4-015",
+  "verdict": "PASS",
+  "evidence": "CODE: Settings dock-speed -> dock_animation_ms -> MotionKind::Dock (theme:1080) -> smoothing_alpha in step_animation",
+  "notes": "Not timed in isolation under parallel load"
+ },
+ {
+  "id": "S4-016",
+  "verdict": "FAIL",
+  "evidence": "CODE: ButtonPress dock:3178 only menu/resize/activate; no drag-reorder state anywhere",
+  "notes": "HIGH markhor-dock: icons cannot be reordered by drag"
+ },
+ {
+  "id": "S4-017",
+  "verdict": "FAIL",
+  "evidence": "CODE: Dock has no XDND/drop target; Markpad has no drag-out (launcher ButtonPress clicks only)",
+  "notes": "HIGH markhor-dock/launcher"
+ },
+ {
+  "id": "S4-018",
+  "verdict": "FAIL",
+  "evidence": "CODE+LIVE: no drag-to-Dock (no XDND). Config-pinned file did appear, menu Open/Remove from Dock worked live (29-file-menu.png, files=[] after)",
+  "notes": "HIGH: only config/Settings path can pin files"
+ },
+ {
+  "id": "S4-019",
+  "verdict": "PASS",
+  "evidence": "LIVE menu (05-calc-menu.png Open/Options/Quit) + CODE menu_action open->activate_or_launch(false)",
+  "notes": ""
+ },
+ {
+  "id": "S4-020",
+  "verdict": "PASS",
+  "evidence": "LIVE: Options>Keep in Dock pinned Calculator, dock.toml persisted markhor-calculator; checked/unpin path code dock:2377",
+  "notes": ""
+ },
+ {
+  "id": "S4-021",
+  "verdict": "FAIL",
+  "evidence": "LIVE: own Clock Quit via fallback-close ok, but foreign apps with _NET_WM_PID get kill -TERM (dock:2390); panel Quit proof killed unsaved Mousepad with no prompt",
+  "notes": "HIGH markhor-dock/panel: Quit must WM_DELETE first, unsaved work lost"
+ },
+ {
+  "id": "S4-022",
+  "verdict": "FAIL",
+  "evidence": "LIVE: Empty Trash worked (removed=1) but Trash Open opened Documents, not Trash (172-trash-open.png). Dock execs markhor-files --trash (dock:931); markhor-files never parses --trash",
+  "notes": "HIGH markhor-files/dock"
+ },
+ {
+  "id": "S4-023",
+  "verdict": "FAIL",
+  "evidence": "LIVE: trash icon pixel diff full vs empty = 0.0; code dock:926 always user-trash(-dark), trash_counts only gates menu",
+  "notes": "MED markhor-dock"
+ },
+ {
+  "id": "S4-024",
+  "verdict": "PASS",
+  "evidence": "LIVE: Dock menu Dock Settings/Magnification/Auto-hide (07), Magnification toggle persisted true; settings page + autohide toggle code",
+  "notes": ""
+ },
+ {
+  "id": "S4-025",
+  "verdict": "FAIL",
+  "evidence": "LIVE: 20 pins at 64px on 1280 -> Dock 1549px X=-134, centres -90..1371, Trash/ends unreachable (31-many-settled.png); layout() has no shrink/scroll",
+  "notes": "HIGH markhor-dock"
+ },
+ {
+  "id": "S4-026",
+  "verdict": "FAIL",
+  "evidence": "LIVE: normal Dock fine 1024x600 (160), many-apps overflow as S4-025 with no shrink",
+  "notes": "HIGH markhor-dock"
+ },
+ {
+  "id": "S4-027",
+  "verdict": "PASS",
+  "evidence": "LIVE: minimised Minder restored from Dock click, DOCK_TOGGLE Restore",
+  "notes": ""
+ },
+ {
+  "id": "S4-028",
+  "verdict": "PASS",
+  "evidence": "LIVE: Calendar icon 'Sun 20' on 2026-12-20 (28); midnight poll code dock:2725",
+  "notes": ""
+ },
+ {
+  "id": "S4-029",
+  "verdict": "PASS",
+  "evidence": "LIVE 28-calendar-clock-file.png: Clock icon is STATIC art (~10:10 at 17:39), recorded honestly",
+  "notes": "Not a live clock"
+ },
+ {
+  "id": "S4-030",
+  "verdict": "PASS",
+  "evidence": "CODE+LIVE clicks: pointer (hand) cursor on enter, ns-resize top 5px (dock:3095/3141); centres clicked accurately all session",
+  "notes": "Cursor not captured by scrot"
+ },
+ {
+  "id": "S4-031",
+  "verdict": "PASS",
+  "evidence": "LIVE: logout, relogin 1024x600, pins/recents/icon size persisted, Dock centred (160); RANDR poll DOCK_RESIZED code",
+  "notes": "Live RANDR resize not possible in fixed Xvfb"
+ },
+ {
+  "id": "S4-032",
+  "verdict": "PASS",
+  "evidence": "LIVE debug, taskset 2 cores, parallel batches: magnify settled <171ms first sample, Calculator click-to-window 1.23s, Markpad total 179-325ms warm",
+  "notes": "NOT release/QEMU timing; debug+host contention, retest on low-spec release"
+ },
+ {
+  "id": "S5-001",
+  "verdict": "PASS",
+  "evidence": "LIVE: About Markhor -> About This Computer, real specs (54-about.png)",
+  "notes": ""
+ },
+ {
+  "id": "S5-002",
+  "verdict": "PASS",
+  "evidence": "CODE+LIVE Settings launches: dispatch settings -> markhor-settings; Settings window proven",
+  "notes": ""
+ },
+ {
+  "id": "S5-003",
+  "verdict": "PASS",
+  "evidence": "LIVE: Toggle Dark Mode flipped theme.toml dark (53-dark.png) and back light",
+  "notes": ""
+ },
+ {
+  "id": "S5-004",
+  "verdict": "PASS",
+  "evidence": "LIVE: Lock Screen fullscreen Alex, Dock hidden, date/time (150-lock.png)",
+  "notes": "Unlock not tested (demo user has no PAM password)"
+ },
+ {
+  "id": "S5-005",
+  "verdict": "FAIL",
+  "evidence": "LIVE: Log Out... ended session IMMEDIATELY, no confirmation; session log 'terminating 14 session app(s)'",
+  "notes": "HIGH markhor-panel/session: ellipsis item, unsaved work at risk"
+ },
+ {
+  "id": "S5-006",
+  "verdict": "PASS",
+  "evidence": "LIVE: Minder/Calculator/Notes/Contacts/Mousepad names+menus followed focus; desktop=Minder+Window",
+  "notes": ""
+ },
+ {
+  "id": "S5-007",
+  "verdict": "PASS",
+  "evidence": "LIVE: About Minder dialog 480x320 (58)",
+  "notes": ""
+ },
+ {
+  "id": "S5-008",
+  "verdict": "PASS",
+  "evidence": "CODE: app Settings... -> markhor-settings (panel dispatch settings)",
+  "notes": "Opens System Settings, not per-app preferences"
+ },
+ {
+  "id": "S5-009",
+  "verdict": "PASS",
+  "evidence": "LIVE: Hide Contacts, PANEL_HIDE_APP+HIDE_APP wins=1, window gone",
+  "notes": ""
+ },
+ {
+  "id": "S5-010",
+  "verdict": "FAIL",
+  "evidence": "LIVE: typed UNSAVED text in Mousepad, Quit -> PANEL_QUIT pid=92674 SIGTERM, app gone, NO save prompt (74/75)",
+  "notes": "HIGH markhor-panel: use WM_DELETE, never SIGTERM first"
+ },
+ {
+  "id": "S5-011",
+  "verdict": "FAIL",
+  "evidence": "LIVE+CODE: all 55 Minder items extracted from _MARKHOR_APP_MENU, every action has handler; View>as List and Go>Documents proven live. BUT appmenu::publish sets enabled=(label!='-') so Undo/Put Back/Extract/Print etc enabled with no selection/trash",
+  "notes": "MED markhor-appkit/files: no enabled-state model"
+ },
+ {
+  "id": "S5-012",
+  "verdict": "FAIL",
+  "evidence": "LIVE+CODE: 29 Notes items all handled, File>New Note proven (PANEL_MENU_ACTION menu=0 item=0); Restore/Delete Forever/Undo always enabled (appmenu enabled bug)",
+  "notes": "MED markhor-appkit/notes"
+ },
+ {
+  "id": "S5-013",
+  "verdict": "FAIL",
+  "evidence": "LIVE+CODE: 25 Contacts items all handled incl edit: (contacts:3383), New Contact proven live; always-enabled bug as S5-011",
+  "notes": "MED markhor-appkit/contacts"
+ },
+ {
+  "id": "S5-014",
+  "verdict": "PASS",
+  "evidence": "LIVE: Window Close (Contacts), Minimise, Zoom 1280 wide (62-64)",
+  "notes": ""
+ },
+ {
+  "id": "S5-015",
+  "verdict": "PASS",
+  "evidence": "LIVE: Tile Left X0 W640, Tile Right X640 W640",
+  "notes": ""
+ },
+ {
+  "id": "S5-016",
+  "verdict": "PASS",
+  "evidence": "LIVE: Move to Place 2 (_NET_WM_DESKTOP=1, hidden on Place1), back to Place1; 3/4 listed, same code path",
+  "notes": ""
+ },
+ {
+  "id": "S5-017",
+  "verdict": "FAIL",
+  "evidence": "LIVE: Down/Up skip separators (PANEL_MENU_KEY hover 0->2), Enter/Esc work. CODE: Left/Right only volume slider, do NOT switch menus; no type-ahead",
+  "notes": "MED markhor-panel"
+ },
+ {
+  "id": "S5-018",
+  "verdict": "FAIL",
+  "evidence": "LIVE: Markhor menu open, pointer moved to Window title - menu did NOT switch (42-hover-tracking.png, one PANEL_MENU_GEOM)",
+  "notes": "MED markhor-panel: no hover tracking"
+ },
+ {
+  "id": "S5-019",
+  "verdict": "PASS",
+  "evidence": "LIVE: Sun 20 Dec 17:41; 12h+seconds '05:41:13 PM' (50), back to 24h",
+  "notes": ""
+ },
+ {
+  "id": "S5-020",
+  "verdict": "PASS",
+  "evidence": "LIVE: clock click opens Notice Center (46), click again closes",
+  "notes": "No widgets in Notice Center, notifications only"
+ },
+ {
+  "id": "S5-021",
+  "verdict": "PASS",
+  "evidence": "LIVE: clock right-click Clock Settings... -> Settings panel-items (140/141, PANEL_MENU_PAGE)",
+  "notes": ""
+ },
+ {
+  "id": "S5-022",
+  "verdict": "PASS",
+  "evidence": "LIVE: no Wi-Fi hardware/nmcli in VM, item honestly absent from bar; dropdown code+unit test wifi_menu_items_real_states",
+  "notes": "Hardware connect UNPROVEN"
+ },
+ {
+  "id": "S5-023",
+  "verdict": "PASS",
+  "evidence": "LIVE: no Bluetooth, item absent; bt dropdown code+unit tests",
+  "notes": "Hardware UNPROVEN"
+ },
+ {
+  "id": "S5-024",
+  "verdict": "UNTESTABLE",
+  "evidence": "No audio device/pactl in VM, item absent; slider/mute/sinks code panel:173 + unit tests; same backend proven via fixture pactl in Control Hub (S7-004)",
+  "notes": "Needs real/sim audio for panel dropdown"
+ },
+ {
+  "id": "S5-025",
+  "verdict": "PASS",
+  "evidence": "LIVE: no battery in /sys/class/power_supply, item hidden; battery menu code",
+  "notes": ""
+ },
+ {
+  "id": "S5-026",
+  "verdict": "PASS",
+  "evidence": "LIVE clock link; CODE open_bar_menu panel:1111 Wi-Fi/Bluetooth/Sound/Battery/Menu Bar/Desktop & Dock pages all real Settings pages",
+  "notes": "Status items absent here so those links code-only"
+ },
+ {
+  "id": "S5-027",
+  "verdict": "PASS",
+  "evidence": "LIVE: Control Hub button opens hub (130)",
+  "notes": ""
+ },
+ {
+  "id": "S5-028",
+  "verdict": "PASS",
+  "evidence": "LIVE: Moonlight button opens spotlight (139)",
+  "notes": ""
+ },
+ {
+  "id": "S5-029",
+  "verdict": "FAIL",
+  "evidence": "LIVE: panel_alpha 0.3 vs 1.0 comp-off pixel diff 0.0; code panel:830 comp_off forces alpha 1.0, unlike Dock blend. Settings opacity stepper dead in RDP/comp-off",
+  "notes": "HIGH markhor-panel: dead control in primary mode"
+ },
+ {
+  "id": "S5-030",
+  "verdict": "FAIL",
+  "evidence": "LIVE: spotlight+control hidden via panel.toml (51). BUT Menu Bar Settings has Battery/Wi-Fi/Sound/Moonlight/Control only - NO Bluetooth toggle (settings:8217) though panel reads show_bluetooth",
+  "notes": "MED markhor-settings"
+ },
+ {
+  "id": "S5-031",
+  "verdict": "PASS",
+  "evidence": "LIVE 1024x600 Contacts (longest menus): menus end ~500px, status ~800px, no overlap (161)",
+  "notes": "800px not tested; menus node clips rather than overlaps by code"
+ },
+ {
+  "id": "S5-032",
+  "verdict": "PASS",
+  "evidence": "LIVE: Mousepad focused = 'Mousepad  Window' only, own GTK menus in window, no fake menus (73-foreign.png)",
+  "notes": ""
+ },
+ {
+  "id": "S6-001",
+  "verdict": "PASS",
+  "evidence": "LIVE: Super+Space, Dock icon, hot corner (HOT_CORNER 0 launchpad) all open; Esc and veil click close",
+  "notes": ""
+ },
+ {
+  "id": "S6-002",
+  "verdict": "FAIL",
+  "evidence": "LIVE first open: Calculator/Clock/Contacts/Fonts/Maps/Store/Music/Player/Podcasts/Reminders etc LETTER TILES (80-markpad.png) though Dock had real icons; recovered after theme/metrics change (96). lookup() negative-caches failures for process life (render:3672)",
+  "notes": "HIGH markhor-render/launcher: transient rsvg failure = letter tiles until theme change/restart; 41 apps once each"
+ },
+ {
+  "id": "S6-003",
+  "verdict": "PASS",
+  "evidence": "LIVE: typed calc filtered live (85), Enter launched Calculator, Markpad closed",
+  "notes": ""
+ },
+ {
+  "id": "S6-004",
+  "verdict": "PASS",
+  "evidence": "LIVE: dots, wheel both ways, veil drag, Right/Left keys all paged (pixel diffs 0.176); 41 apps/28 per page=2 dots correct",
+  "notes": "Drag only from empty veil, not icons"
+ },
+ {
+  "id": "S6-005",
+  "verdict": "PASS",
+  "evidence": "CODE+LIVE Enter path: icon click hide()+launch_entry launcher:2070, same launch path proven",
+  "notes": "Icon click itself code-wiring"
+ },
+ {
+  "id": "S6-006",
+  "verdict": "FAIL",
+  "evidence": "LIVE right-click icon: nothing. CODE: no right-click/long-press/jiggle/Keep-in-Dock/delete in Markpad",
+  "notes": "MED markhor-launcher"
+ },
+ {
+  "id": "S6-007",
+  "verdict": "PASS",
+  "evidence": "LIVE: new ZebraTest.desktop, APPS_RESCAN count=42, found without relogin (86)",
+  "notes": ""
+ },
+ {
+  "id": "S6-008",
+  "verdict": "PASS",
+  "evidence": "LIVE: removed desktop, rescan 41, 'No results' (87)",
+  "notes": ""
+ },
+ {
+  "id": "S6-009",
+  "verdict": "PASS",
+  "evidence": "LIVE: 1280x720 font 17/15 labels fit/truncate cleanly (96); 1024x600 18/page 3 pages (163)",
+  "notes": ""
+ },
+ {
+  "id": "S6-010",
+  "verdict": "PASS",
+  "evidence": "LIVE comp-off: ENTRANCE 260ms, MARKPAD_OPEN total 789ms cold debug, 179-325ms warm, backdrop=root blur",
+  "notes": "Debug+parallel load, not release timing"
+ },
+ {
+  "id": "S6-011",
+  "verdict": "PASS",
+  "evidence": "LIVE: Create Launcher My Clock/markhor-clock -> my-clock.desktop, found in Markpad (97-100)",
+  "notes": "Icon is raw name cycle (utilities-terminal), no preview/picker; not auto-pinned to Dock"
+ },
+ {
+  "id": "S6-012",
+  "verdict": "FAIL",
+  "evidence": "LIVE: empty fields error ok, but 'Bogus App / no-such-binary-xyz' ACCEPTED and written; code also silently overwrites same-slug .desktop (launcher:2353)",
+  "notes": "MED markhor-launcher"
+ },
+ {
+  "id": "S6-013",
+  "verdict": "PASS",
+  "evidence": "LIVE: Ctrl+Space opens, Esc closes, reopen query cleared",
+  "notes": ""
+ },
+ {
+  "id": "S6-014",
+  "verdict": "PASS",
+  "evidence": "LIVE: calculator search, Enter SPOTLIGHT_ACTIVATE app Calculator, window opened",
+  "notes": ""
+ },
+ {
+  "id": "S6-015",
+  "verdict": "FAIL",
+  "evidence": "LIVE: nested zebra-project.txt found, hidden excluded, BUT new unicorn-file.txt NOT found on repeat query (125) - spot_cache only cleared on apps rescan (launcher:1071)",
+  "notes": "HIGH markhor-launcher: stale results all session"
+ },
+ {
+  "id": "S6-016",
+  "verdict": "FAIL",
+  "evidence": "LIVE: zebra-ideas.md found by filename; note CONTENT word 'secretcontentword' found nothing (112). search_files name-only",
+  "notes": "MED markhor-search"
+ },
+ {
+  "id": "S6-017",
+  "verdict": "PASS",
+  "evidence": "LIVE: Zara Khan contact with phone (113); activation opens Contacts code",
+  "notes": "Does not select the contact"
+ },
+ {
+  "id": "S6-018",
+  "verdict": "PASS",
+  "evidence": "LIVE: 2+3*4=14 (114); 1/0 no bogus result (115); unit tests calc_basics",
+  "notes": "Errors are silent blank, Enter on calc does nothing (no copy)"
+ },
+ {
+  "id": "S6-019",
+  "verdict": "PASS",
+  "evidence": "LIVE: 100 c to f = 212 f (116), 10 km to mi (117); unit tests",
+  "notes": "Only 'X unit to unit' syntax"
+ },
+ {
+  "id": "S6-020",
+  "verdict": "FAIL",
+  "evidence": "LIVE: query 'ma' ranks ImageMagick first, before Maps/Markhor Store (121) - scan order, no exact/prefix ranking (search:238). Down/Up live ok, scrollbar code+unit test",
+  "notes": "MED markhor-search"
+ },
+ {
+  "id": "S6-021",
+  "verdict": "FAIL",
+  "evidence": "LIVE: search.toml apps/files/calculator=false, cached 'zebra' STILL showed files (122) - cache not keyed/cleared on toggle",
+  "notes": "HIGH markhor-launcher"
+ },
+ {
+  "id": "S6-022",
+  "verdict": "FAIL",
+  "evidence": "LIVE: no-results is BLANK white card (118). Code launcher:1596 double-subtracts spot_first_row_y, 'No results' clipped out of node",
+  "notes": "MED markhor-launcher"
+ },
+ {
+  "id": "S6-023",
+  "verdict": "PASS",
+  "evidence": "LIVE: very long filename ellipsised inside card (119)",
+  "notes": ""
+ },
+ {
+  "id": "S6-024",
+  "verdict": "PASS",
+  "evidence": "LIVE: 12,000 seeded files, needlezz found <0.86s incl typing (129)",
+  "notes": "Walk caps 20,000 visited entries (search:125): larger homes can silently miss files; synchronous per keystroke"
+ },
+ {
+  "id": "S7-001",
+  "verdict": "FAIL",
+  "evidence": "LIVE: all 7 tiles present (130) but unavailable reasons truncated ('no wireless i...','No audio devi...') and Wi-Fi glyph is blank square",
+  "notes": "MED markhor-control: honest reason unreadable"
+ },
+ {
+  "id": "S7-002",
+  "verdict": "PASS",
+  "evidence": "LIVE: Unavailable in VM, tile inert; disc toggle/list/password/disconnect code control:1284-1380",
+  "notes": "Hardware UNPROVEN"
+ },
+ {
+  "id": "S7-003",
+  "verdict": "PASS",
+  "evidence": "LIVE: Unavailable, inert; power/list/pair/connect code",
+  "notes": "Hardware UNPROVEN"
+ },
+ {
+  "id": "S7-004",
+  "verdict": "PASS",
+  "evidence": "FIXTURE LIVE: fake pactl on PATH, slider 50% dragged to 77% (set-sink-volume calls logged), disc mute set-sink-mute 1 (142-144)",
+  "notes": "Real audio unproven; fixture labelled"
+ },
+ {
+  "id": "S7-005",
+  "verdict": "PASS",
+  "evidence": "LIVE: no backlight, unavailable tile, no dead slider",
+  "notes": "Reason truncated, see S7-001"
+ },
+ {
+  "id": "S7-006",
+  "verdict": "PASS",
+  "evidence": "LIVE: Dark Mode tile flipped whole desktop dark (131) and back",
+  "notes": ""
+ },
+ {
+  "id": "S7-007",
+  "verdict": "PASS",
+  "evidence": "LIVE: Focus on -> notify.toml dnd=true, notify-send banner suppressed (only post-DND id=2 BANNER_SHOWN in log)",
+  "notes": "Banner itself partly behind widgets - notify batch note"
+ },
+ {
+  "id": "S7-008",
+  "verdict": "PASS",
+  "evidence": "LIVE: Night on -> xrandr Gamma 1.0:1.2:1.5 Brightness 0.95, control.toml persisted; off restored. Session login re-apply code",
+  "notes": "Relogin-with-on not live-tested"
+ },
+ {
+  "id": "S7-009",
+  "verdict": "PASS",
+  "evidence": "LIVE: show_wifi/bluetooth/night=false -> hub shrank 340->180px, modules gone (136)",
+  "notes": ""
+ },
+ {
+  "id": "S7-010",
+  "verdict": "UNTESTABLE",
+  "evidence": "No Wi-Fi/BT hardware so no lists/chevrons reachable; back_to_tiles/Esc code control:1221/1524",
+  "notes": "Needs sim hardware"
+ },
+ {
+  "id": "S7-011",
+  "verdict": "FAIL",
+  "evidence": "LIVE Esc + outside click close ok. CODE: tiles view has NO keyboard navigation (handle_key tiles = true no-op), only lists/password",
+  "notes": "MED markhor-control"
+ },
+ {
+  "id": "S7-012",
+  "verdict": "PASS",
+  "evidence": "LIVE: dark (131), light, 1024x600 (162) readable, fits",
+  "notes": ""
+ }
+]

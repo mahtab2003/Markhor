@@ -22,3 +22,4 @@ CursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
 ScrollingLines=10000
 MiscMenubarDefault=%MENUBAR%
 MiscToolbarDefault=FALSE
+MiscConfirmClose=TRUE

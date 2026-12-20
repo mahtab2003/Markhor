@@ -1359,7 +1359,7 @@ impl Clock {
                         format!("timer:{}", left.as_secs())
                     };
                     specs.push(base(40, b, &move |v: &mut VersionBuilder| {
-                        v.u64(ctl).str(&shown);
+                        v.u64(ctl).bool(is_sw).str(&shown);
                     }));
                 }
                 {
@@ -1378,8 +1378,14 @@ impl Clock {
                         self.timer_start.is_some(), self.timer_total.as_secs(),
                         self.timer_left.is_zero(), self.f_timer_min.clone(),
                         self.f_timer_min_c, self.focus, self.status.clone());
+                    // 2026-12-20 audit S13-122: Stopwatch and
+                    // Timer SHARE nodes 40/41, and 41's version
+                    // never named the tab -- switching to Timer
+                    // while the stopwatch ran kept the stale
+                    // Stop/Lap/Reset + laps raster painted over
+                    // the timer controls. The tab is in both.
                     specs.push(base(41, b, &move |v: &mut VersionBuilder| {
-                        v.u64(ctl).bool(ctl_state.0).u64(ctl_state.1 as u64)
+                        v.u64(ctl).bool(is_sw).bool(ctl_state.0).u64(ctl_state.1 as u64)
                             .bool(ctl_state.2).u64(ctl_state.3).bool(ctl_state.4)
                             .str(&ctl_state.5).u64(ctl_state.6 as u64)
                             .u64(ctl_state.7 as u64).str(&ctl_state.8).bool(caret)
@@ -1534,7 +1540,7 @@ impl Clock {
         // draw_text at fixed y; the date ink overlapped
         // the time ink at larger text sizes and the
         // longest date ran past narrow edges).
-        let hero_time = format!("{}:{:02}:{:02}", now.h, now.mi, now.s);
+        let hero_time = markhor_core::fmt_clock(now.h, now.mi, Some(now.s)); // S14-243
         let hero_date = format!("{} {} {}", markhor_appkit::WEEKDAYS[markhor_appkit::weekday(now.date.y, now.date.m, now.date.d)], now.date.d, markhor_appkit::MONTHS[(now.date.m - 1) as usize]);
         let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, "Local Time");
         let (time_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, &hero_time);
@@ -1617,7 +1623,7 @@ impl Clock {
                 }
                 markhor_render::draw_text_box_vcenter(ctx, 84.0, name_box_y as f64, label_max, 22.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &c.name, false);
                 markhor_render::draw_text_box_vcenter(ctx, 84.0, tz_box_y as f64, label_max, 19.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &tz_line, false);
-                markhor_render::draw_text_box_vcenter(ctx, (w - 190) as f64, y as f64, 140.0, 40.0, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{}:{:02}", ch, cm), false);
+                markhor_render::draw_text_box_vcenter(ctx, (w - 190) as f64, y as f64, 140.0, 40.0, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &markhor_core::fmt_clock(ch, cm, None), false);
                 let rm = self.tracker.state(&self.prev_hits, &format!("city:remove:{}", i));
                 if rm.hovered || rm.pressed {
                     markhor_render::fill_rounded(ctx, (w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if rm.pressed { 0.45 } else { 0.3 }));
@@ -1626,7 +1632,7 @@ impl Clock {
                 markhor_render::draw_text_box_vcenter(ctx, (w - 52) as f64, y as f64, 26.0, 40.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
                 self.hits.push(w - 56, y, 34, 34, &format!("city:remove:{}", i));
             }
-            y += m.form_row_height;
+            y += city_pitch(m); // was form_row_height: rows overlapped at large text
             if y > self.h - 110 {
                 break;
             }
@@ -2296,6 +2302,29 @@ impl Clock {
     }
 }
 
+
+/// 2026-12-20 audit S13-122: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(480, 780), mix(420, 560))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::capped(mw, mh, 1120, 880)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check") {
@@ -2307,7 +2336,7 @@ fn main() {
         println!("CLOCK_CHECK fired={}", fired);
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-clock", "Clock", "MARKHOR_CLOCK_GEOMETRY", (180, 90, 680, 540), markhor_appkit::WindowSize::capped(420, 380, 1120, 880));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-clock", "Clock", "MARKHOR_CLOCK_GEOMETRY", (180, 90, 680, 540), window_size());
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
@@ -2397,6 +2426,9 @@ println!("CLOCK_READY cities={} alarms={}", app.cities.len(), app.alarms.len());
     markhor_core::log("markhor-clock", "CLOCK_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }

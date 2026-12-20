@@ -41,7 +41,69 @@ use x11rb::protocol::Event;
 use markhor_appkit::{decode_key, edit_line, Hits, Key};
 use markhor_theme::LiveTheme;
 
-const EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
+const EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp",
+    // 2026-12-20 audit S13-172: camera RAW files were
+    // silently invisible (302 files seeded, 301 shown, no
+    // hint). They are listed now, labelled RAW, decoded
+    // when ImageMagick has a delegate and honestly
+    // "not supported" when it does not.
+    "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
+const RAW_EXTS: &[&str] = &["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"];
+
+fn is_raw(p: &std::path::Path) -> bool {
+    p.extension().map(|e| RAW_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// On-disk grid-thumbnail cache (path + mtime + size keyed,
+/// like appkit's). 2026-12-20 audit S13-171: PNG/JPEG
+/// thumbnails decoded the FULL image in-process on the UI
+/// thread, synchronously, inside draw -- a cold scroll
+/// queued wheel events for seconds. Thumbnails are now
+/// made by ONE background worker into this cache; draw
+/// only ever loads a ready 256 px PNG or paints a
+/// placeholder, and scrolling never waits for a decode.
+fn thumb_cache_path(path: &std::path::Path) -> PathBuf {
+    let mut h: u64 = 1469598103934665603;
+    for b in path.to_string_lossy().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let size = meta.map(|m| m.len()).unwrap_or(0);
+    markhor_core::home_dir().join(".cache/markhor/photo-thumbs")
+        .join(format!("{:x}-{}-{}.png", h, mtime, size))
+}
+
+fn spawn_thumb_worker() -> (std::sync::mpsc::Sender<PathBuf>,
+                            std::sync::mpsc::Receiver<(PathBuf, bool)>) {
+    let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(PathBuf, bool)>();
+    std::thread::spawn(move || {
+        while let Ok(path) = rx.recv() {
+            let cache = thumb_cache_path(&path);
+            let ok = if cache.exists() {
+                true
+            } else {
+                if let Some(dir) = cache.parent() { let _ = std::fs::create_dir_all(dir); }
+                match markhor_appkit::load_image_cached(&path, 256) {
+                    Some(surf) => {
+                        let tmp = cache.with_extension(format!("tmp{}", std::process::id()));
+                        let wrote = std::fs::File::create(&tmp)
+                            .map(|mut f| surf.write_to_png(&mut f).is_ok()).unwrap_or(false);
+                        wrote && std::fs::rename(&tmp, &cache).is_ok()
+                    }
+                    None => false,
+                }
+            };
+            if done_tx.send((path, ok)).is_err() { break; }
+        }
+    });
+    (tx, done_rx)
+}
 
 fn config_path() -> PathBuf {
     markhor_core::config_file("photos.toml")
@@ -2211,6 +2273,13 @@ struct Photos {
     sb_geom: Option<(i32, i32, i32, i32, i32)>,
     sb_drag: Option<(i32, i32, i32, i32)>,
     mem_cache: std::collections::HashMap<(PathBuf, i32), Option<cairo::ImageSurface>>,
+    /// S13-171 async thumbnails: worker queue, completions,
+    /// in-flight set, and a generation the grid node hashes
+    /// so finished thumbnails actually repaint.
+    thumb_tx: std::sync::mpsc::Sender<PathBuf>,
+    thumb_rx: std::sync::mpsc::Receiver<(PathBuf, bool)>,
+    thumb_pending: std::collections::HashSet<PathBuf>,
+    thumb_gen: u64,
     /// Live-preview cache (v0.0.27 adjustments, v0.0.30
     /// rotate/crop): (path, pending-state key, preview
     /// surface). One entry; rebuilt when the pending state
@@ -2381,7 +2450,7 @@ impl Photos {
             return false;
         }
         let Some(sb) = albums_scrollbar(
-            m.photos_sidebar_width, self.album_list_y,
+            sidebar_w(&m), self.album_list_y,
             self.album_view_h, self.albums.len(), self.album_scroll, &self.theme.metrics) else {
             return false;
         };
@@ -2730,6 +2799,35 @@ impl Photos {
         println!("PHOTOS_FAVOURITE path={} favourites={}", path.to_string_lossy(), self.favourites.len());
     }
 
+    /// Grid thumbnail WITHOUT ever decoding the source on
+    /// the UI thread (S13-171): memory, then the ready
+    /// on-disk 256 px PNG, else queue the worker and let
+    /// the caller paint a placeholder.
+    fn thumb(&mut self, path: &PathBuf) -> Option<cairo::ImageSurface> {
+        let key = (path.clone(), 256);
+        if let Some(v) = self.mem_cache.get(&key) {
+            return v.clone();
+        }
+        let cache = thumb_cache_path(path);
+        if cache.exists() {
+            let v = std::fs::File::open(&cache).ok()
+                .and_then(|mut f| cairo::ImageSurface::create_from_png(&mut f).ok());
+            if self.mem_cache.len() >= 420 {
+                // Bounded: drop a batch of old thumbnails
+                // rather than refusing every new one.
+                let old: Vec<_> = self.mem_cache.keys()
+                    .filter(|(_, px)| *px == 256).take(100).cloned().collect();
+                for k in old { self.mem_cache.remove(&k); }
+            }
+            self.mem_cache.insert(key, v.clone());
+            return v;
+        }
+        if self.thumb_pending.insert(path.clone()) {
+            let _ = self.thumb_tx.send(path.clone());
+        }
+        None
+    }
+
     fn image(&mut self, path: &PathBuf, px: i32) -> Option<cairo::ImageSurface> {
         let key = (path.clone(), px);
         if let Some(v) = self.mem_cache.get(&key) {
@@ -2777,7 +2875,7 @@ impl Photos {
         }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let gen = self.theme.generation;
-        let sw = m.photos_sidebar_width.min(w);
+        let sw = sidebar_w(&m).min(w);
         let caret = markhor_appkit::caret_visible(&m, markhor_appkit::monotonic_ms());
         let viewing = self.viewing.is_some();
         let base = |id: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
@@ -2834,12 +2932,13 @@ impl Photos {
                     self.album_view.and_then(|i| self.albums.get(i)).map(|a| a.name.clone()).unwrap_or_default(),
                     self.fav_view, photos.join(";"), favs.join(";"),
                     self.f_search.clone(), self.f_search_c, self.focus == 2,
-                    self.scroll, sb_recent);
+                    self.scroll, sb_recent, self.thumb_gen);
                 specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                     v.u64(ctl).i64(content.0).str(&content.1).bool(content.2)
                         .str(&content.3).str(&content.4).str(&content.5)
                         .u64(content.6 as u64).bool(content.7)
-                        .bool(caret && content.7).i32(content.8).bool(content.9);
+                        .bool(caret && content.7).i32(content.8).bool(content.9)
+                        .u64(content.10);
                 }));
             }
         } else {
@@ -3033,7 +3132,7 @@ impl Photos {
         };
         let value_need = markhor_render::text_size(ctx, &m.font_family,
             m.small_font_size, markhor_render::Weight::Normal, "Original").0.ceil() as i32;
-        photos_lines_geometry(self.w, m.photos_sidebar_width, 240,
+        photos_lines_geometry(self.w, sidebar_w(&m), 240,
             markhor_appkit::button_width(ctx, "Actual size", m).max(110),
             markhor_appkit::button_width(ctx, "Move to Trash", m).max(134),
             m.spacing_xs, m.spacing_sm, m.spacing_md, m.spacing_lg,
@@ -3073,7 +3172,7 @@ impl Photos {
             lines.edit_undo_cols, hint_h.ceil() as i32);
         let log = format!(
             "font_size_x10={} w={} sw={} head_max={} library_w={} albums_w={} folders_w={} row_max={} all_w={} fav_w={} star_max={} star_w={} back_w={} photos_w={} title_x={} title_max={} count_x={} count_max={} count_w={} info_max={} info_w={} zoom_x={} zoom_max={} zoom_w={} status_x={} status_max={} edit_label_max={} edit_w={} brightness_w={} hist_ts_max={} ts_w={} edit_panel_w={} edit_pw={} edit_half={} rotate_w={} rotate_need={} rotate_cols={} crop_w={} crop_need={} crop_cols={} crop_cell_w={} undo_w={} undo_need={} undo_cols={} value_w={} orig_small_w={} caption_cell_h={} footer_cols={} footer_h={} footer_status_off={} edit_compact={} edit_label_pitch={} edit_start_off={} edit_content_end={} edit_area_h={} edit_bottom_off={} edit_hint_h={} edit_hint_lines={} edit_hint_fits={} edit_bh={} edit_label_ink_bottom={} edit_label_clearance={} tb_btn={} tb_gap={} tb_x0={} minus_w={} plus_x={} plus_w={} actual_x={} actual_w={} trash_x={} trash_w={}",
-            (m.font_size * 10.0).round() as i32, self.w, m.photos_sidebar_width,
+            (m.font_size * 10.0).round() as i32, self.w, sidebar_w(&m),
             lines.sidebar_head_max.round() as i32,
             meas(m.small_font_size, markhor_render::Weight::Semibold, "Library"),
             meas(m.small_font_size, markhor_render::Weight::Semibold, "Albums"),
@@ -3111,13 +3210,13 @@ impl Photos {
             lines.edit_undo_cols, lines.edit_value_w,
             meas(m.small_font_size, markhor_render::Weight::Normal, "Original"),
             lines.caption_cell_h,
-            photos_footer_geometry(m.photos_sidebar_width,
+            photos_footer_geometry(sidebar_w(&m),
                 ["Add Folder", "New Album"].iter()
                     .map(|l| markhor_appkit::button_width(ctx, l, m)).max().unwrap_or(92),
                 ["Import", "Remove"].iter()
                     .map(|l| markhor_appkit::button_width(ctx, l, m)).max().unwrap_or(92),
                 m.spacing_sm, m.field_height, m.button_height).0,
-            photos_footer_geometry(m.photos_sidebar_width,
+            photos_footer_geometry(sidebar_w(&m),
                 ["Add Folder", "New Album"].iter()
                     .map(|l| markhor_appkit::button_width(ctx, l, m)).max().unwrap_or(92),
                 ["Import", "Remove"].iter()
@@ -3141,7 +3240,7 @@ impl Photos {
 
     fn draw_grid(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         let (w, h) = (self.w, self.h);
-        let sw = m.photos_sidebar_width;
+        let sw = sidebar_w(&m);
         // v0.0.160: bounded sidebar/grid lines.
         let lines = self.lines_geometry(ctx, m, 0, 0);
         markhor_render::set(ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
@@ -3273,7 +3372,12 @@ impl Photos {
         // v0.0.109: measured header layout (was:
         // unbounded title, label fixed at gx + 170, a
         // long album name painted through the label).
-        let items = format!("{} items", self.photos.len());
+        let raw_n = self.photos.iter().filter(|p| is_raw(p)).count();
+        let items = if raw_n > 0 {
+            format!("{} items ({} RAW)", self.photos.len(), raw_n)
+        } else {
+            format!("{} items", self.photos.len())
+        };
         let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, &title);
         let (items_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &items);
         // v0.0.160: Slideshow sizes to its measured
@@ -3332,13 +3436,19 @@ impl Photos {
         let scroll = self.scroll;
         // Snapshot the photo list: thumbnails need &mut self.
         let photos = self.photos.clone();
+        // 2026-12-20 audit S13-162: the grid was NOT clipped
+        // to its viewport, so a scrolled partial top row
+        // painted over the header (title/search gone).
+        ctx.save().unwrap();
+        ctx.rectangle(gx as f64 - 8.0, gy as f64, (w - gx + 8) as f64, (h - gy) as f64);
+        ctx.clip();
         for (i, p) in photos.iter().enumerate() {
             let cx = gx + (i as i32 % cols) * cell;
             let cy = gy + (i as i32 / cols) * cell_h - scroll;
             if cy + cell_h <= gy || cy >= h {
                 continue;
             }
-            match self.image(p, 256) {
+            match self.thumb(p) {
                 Some(img) => {
                     let iw = img.width() as f64;
                     let ih = img.height() as f64;
@@ -3355,7 +3465,18 @@ impl Photos {
                     ctx.restore().unwrap();
                 }
                 None => {
-                    self.icons.draw_icon(ctx, "image", "", (cx + cell / 2 - 28) as f64, (cy + 30) as f64, 56.0);
+                    if self.thumb_pending.contains(p) {
+                        // Still decoding in the background: a
+                        // quiet placeholder, never a stall.
+                        markhor_render::fill_rounded(ctx, (cx + 8) as f64, (cy + 6) as f64,
+                            (cell - 16) as f64, 102.0, m.control_radius,
+                            t.colors.c(&t.colors.surface).with_alpha(0.8));
+                    } else {
+                        self.icons.draw_icon(ctx, "image", "", (cx + cell / 2 - 28) as f64, (cy + 24) as f64, 56.0);
+                        if is_raw(p) {
+                            markhor_render::draw_text_box(ctx, cx as f64, (cy + 88) as f64, cell as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "RAW \u{00b7} not supported", true);
+                        }
+                    }
                 }
             }
             if self.favourites.contains(p) {
@@ -3363,8 +3484,15 @@ impl Photos {
             }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             markhor_render::draw_text_box(ctx, cx as f64, (cy + 122) as f64, cell as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &name, true);
-            self.hits.push(cx, cy, cell, cell_h, &format!("photo:{}", i));
+            // Visible part only: a hit must never sit on
+            // the header the clip just protected.
+            let hy = cy.max(gy);
+            let hh = (cy + cell_h).min(h) - hy;
+            if hh >= 8 {
+                self.hits.push(cx, hy, cell, hh, &format!("photo:{}", i));
+            }
         }
+        ctx.restore().unwrap();
         // Scrollbar (shared tokens). v0.0.65: geometry is
         // stored for the thumb-drag / track-click hit-test
         // (shared appkit formula, same painted thumb).
@@ -3571,7 +3699,14 @@ impl Photos {
                     println!("PHOTOS_EMPTY {}", log);
                     self.empty_log = log;
                 }
-                markhor_appkit::empty_state_w(ctx, &mut self.icons, "image", "Cannot display this image", "The format could not be decoded on this system.", g.cx as f64, h as f64 / 2.0, g.w as f64, m, t);
+                if is_raw(&path) {
+                    let ext = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                    markhor_appkit::empty_state_w(ctx, &mut self.icons, "image", "RAW photo \u{2014} not supported yet",
+                        &format!("This {} file needs a camera-RAW decoder, which is not installed. The file itself is untouched; a JPEG export from your camera will open here.", ext),
+                        g.cx as f64, h as f64 / 2.0, g.w as f64, m, t);
+                } else {
+                    markhor_appkit::empty_state_w(ctx, &mut self.icons, "image", "Cannot display this image", "The file is damaged or its format could not be decoded on this system.", g.cx as f64, h as f64 / 2.0, g.w as f64, m, t);
+                }
             }
         }
         if self.show_info {
@@ -4197,6 +4332,10 @@ impl Photos {
         } else if let Some(i) = action.strip_prefix("photo:") {
             if let Ok(i) = i.parse::<usize>() {
                 self.viewing = Some(i);
+                // S13-165: search/album text focus used to
+                // survive into the viewer and swallow the
+                // arrow keys.
+                self.focus = 0;
                 self.actual_size = false;
                 self.zoom = 1.0;
                 self.edit_open = false;
@@ -4282,6 +4421,7 @@ impl Photos {
                             self.reset_pending();
                         }
                         self.viewing = Some(n);
+                        println!("PHOTOS_NAV idx={} of={}", n, self.photos.len());
                     }
                 }
                 "next" => {
@@ -4291,6 +4431,7 @@ impl Photos {
                             self.reset_pending();
                         }
                         self.viewing = Some(n);
+                        println!("PHOTOS_NAV idx={} of={}", n, self.photos.len());
                     }
                 }
                 "zoom" => self.actual_size = !self.actual_size,
@@ -4451,6 +4592,15 @@ impl Photos {
                 }
             }
             return;
+        }
+        // In the viewer Left/Right ALWAYS navigate: no text
+        // field is visible there to own them (S13-165).
+        if self.viewing.is_some() && !self.edit_open {
+            match key {
+                Key::Left => { self.act("prev"); return; }
+                Key::Right => { self.act("next"); return; }
+                _ => {}
+            }
         }
         if self.focus != 0 {
             if key == Key::Enter {
@@ -4623,15 +4773,45 @@ fn cli(args: &[String]) -> bool {
     }
 }
 
+
+/// 2026-12-20 audit S13-173: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1200), mix(500, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
+/// S13-173/214 class: sidebar grows with text size
+/// (fixed token ellipsised Favourites/collections at 20 pt).
+fn sidebar_w(m: &markhor_theme::Metrics) -> i32 {
+    m.photos_sidebar_width + (m.font_size - 11.0).max(0.0) as i32 * 10
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-photos", "Photos", "MARKHOR_PHOTOS_GEOMETRY", (110, 70, 940, 620), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-photos", "Photos", "MARKHOR_PHOTOS_GEOMETRY", (110, 70, 940, 620), window_size());
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let (albums, favourites) = load_store();
+    let (thumb_tx, thumb_rx) = spawn_thumb_worker();
     let mut app = Photos {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         glyphs: markhor_render::GlyphCache::new(),
@@ -4696,6 +4876,10 @@ fn main() {
         sb_geom: None,
         sb_drag: None,
         mem_cache: std::collections::HashMap::new(),
+        thumb_tx,
+        thumb_rx,
+        thumb_pending: std::collections::HashSet::new(),
+        thumb_gen: 0,
         preview_cache: None,
         preview_marker: String::new(),
         f_folder: String::new(),
@@ -4760,8 +4944,30 @@ println!("PHOTOS_READY photos={}", app.photos.len());
     markhor_core::log("markhor-photos", "PHOTOS_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
+        }
+        // S13-171: thumbnails that finished in the
+        // background repaint the grid once per batch.
+        {
+            let mut arrived = 0usize;
+            while let Ok((path, ok)) = app.thumb_rx.try_recv() {
+                app.thumb_pending.remove(&path);
+                if !ok {
+                    app.mem_cache.insert((path, 256), None);
+                }
+                arrived += 1;
+            }
+            if arrived > 0 {
+                app.thumb_gen = app.thumb_gen.wrapping_add(1);
+                println!("PHOTOS_THUMBS arrived={} pending={}", arrived, app.thumb_pending.len());
+                if app.viewing.is_none() {
+                    app.draw();
+                }
+            }
         }
         if app.scroll != app.scroll_target {
             if app.theme.metrics.smooth_scrolling && !app.theme.metrics.reduce_motion {
@@ -4950,7 +5156,7 @@ println!("PHOTOS_READY photos={}", app.photos.len());
                     }
                 } else if (e.detail == 4 || e.detail == 5) && app.viewing.is_none()
                     && app.album_max > 0
-                    && (e.event_x as i32) < app.theme.metrics.photos_sidebar_width
+                    && (e.event_x as i32) < sidebar_w(&app.theme.metrics)
                     && (e.event_y as i32) >= app.album_list_y
                     && (e.event_y as i32) < app.album_list_y + app.album_view_h {
                     // v0.0.107: wheel over the Albums list

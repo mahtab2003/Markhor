@@ -91,6 +91,56 @@ fn panel_log(action: &str, detail: &str) {
     markhor_core::log("markhor-panel", &format!("PANEL_ACTION {} {}", action, detail));
 }
 
+/// 2026-12-20 audit S5-029: menu-bar colour. Comp-on the
+/// slider is true alpha; comp-off/RDP (the primary mode) X11
+/// has no alpha, so blend the surface toward the wallpaper's
+/// average colour like the Dock does, clamped to >= 0.55 so
+/// bar text stays readable over any wallpaper. The old code
+/// forced alpha 1.0 comp-off — a dead Settings stepper
+/// (0.3 vs 1.0 pixel diff 0.0). `alpha` <= 0 = theme default.
+fn bar_colour(surface: Rgba, theme_rgba: Rgba, alpha: f64, comp_off: bool, wallpaper_avg: Option<(f64, f64, f64)>) -> Rgba {
+    if alpha <= 0.0 {
+        return if comp_off { surface.with_alpha(1.0) } else { theme_rgba };
+    }
+    if !comp_off {
+        return surface.with_alpha(alpha.clamp(0.0, 1.0));
+    }
+    let a = alpha.clamp(0.55, 1.0);
+    match wallpaper_avg {
+        Some((r, g, b)) => Rgba(
+            surface.0 * a + r * (1.0 - a),
+            surface.1 * a + g * (1.0 - a),
+            surface.2 * a + b * (1.0 - a),
+            1.0,
+        ),
+        None => surface.with_alpha(1.0),
+    }
+}
+
+/// S5-017 type-ahead: first enabled item whose label starts
+/// with `buf` (case-insensitive), searching from `from`
+/// and wrapping. -1 = none.
+fn type_ahead(items: &[Item], buf: &str, from: i32) -> i32 {
+    if items.is_empty() || buf.is_empty() {
+        return -1;
+    }
+    let b = buf.to_lowercase();
+    for k in 0..items.len() {
+        let i = ((from.max(0) as usize) + k) % items.len();
+        let it = &items[i];
+        if it.enabled && it.label != "-" && it.label.to_lowercase().starts_with(&b) {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+/// S5-017: neighbouring menu index, wrapping both ends.
+fn neighbour_menu(cur: usize, n: usize, delta: i32) -> usize {
+    if n == 0 { return 0; }
+    (cur as i32 + delta).rem_euclid(n as i32) as usize
+}
+
 fn sep() -> Item {
     Item { label: "-".into(), action: "".into(), enabled: false }
 }
@@ -338,6 +388,10 @@ struct Panel {
     /// the two affected item rows.
     menu_scene: markhor_render::scene::Scene,
     menu_prev_alpha: f64,
+    /// S5-005: the Log Out confirmation (window, sheet, size).
+    confirm: Option<(Window, markhor_appkit::sheets::AlertSheet, i32, i32)>,
+    /// S5-017 type-ahead buffer + last keystroke.
+    type_buf: (String, std::time::Instant),
 }
 
 /// Item P7 (v0.0.14): which items the menu bar shows, from
@@ -760,9 +814,18 @@ impl Panel {
         // Versions: every input the pixels depend on. Theme
         // generation covers theme+metrics reloads; comp-off and
         // the wallpaper path cover the backdrop slice.
+        // S5-029: comp-off opacity blends toward the wallpaper
+        // average (Dock rule), never a forced-opaque dead control.
+        let bar_col = bar_colour(
+            t.colors.c(&t.colors.surface), t.colors.surface_rgba(), m.panel_alpha, comp_off,
+            if comp_off && m.panel_alpha > 0.0 {
+                markhor_theme::desktop_wallpaper_path(&t)
+                    .and_then(|p| markhor_render::image_average_rgb(&p))
+            } else { None });
         let common = {
             let mut v = VersionBuilder::new();
-            v.u64(self.theme.generation).bool(comp_off).i32(sw).i32(h);
+            v.u64(self.theme.generation).bool(comp_off).i32(sw).i32(h)
+                .f64(bar_col.0).f64(bar_col.1).f64(bar_col.2).f64(bar_col.3);
             v.str(wallpaper.as_deref().and_then(|p| p.to_str()).unwrap_or(""));
             v.finish()
         };
@@ -825,13 +888,6 @@ impl Panel {
             if let Some(p) = &wallpaper {
                 markhor_render::paint_wallpaper_region(ctx, p, sw, sh as i32, node_x, 0, node_w, h);
             }
-            let bar_col = if comp_off {
-                t.colors.c(&t.colors.surface).with_alpha(1.0)
-            } else if m.panel_alpha > 0.0 {
-                t.colors.c(&t.colors.surface).with_alpha(m.panel_alpha)
-            } else {
-                t.colors.surface_rgba()
-            };
             markhor_render::set(ctx, bar_col);
             ctx.rectangle(0.0, 0.0, node_w as f64, h as f64);
             let _ = ctx.fill();
@@ -1584,6 +1640,92 @@ impl Panel {
         }
     }
 
+    /// S5-017/018: open menu `idx` from keyboard/hover
+    /// tracking, selecting its first actionable item when
+    /// `select` (keyboard), like macOS.
+    fn switch_to_menu(&mut self, idx: usize, select: bool, why: &str) {
+        self.open_dropdown(idx);
+        if select {
+            if let Some(menu) = &self.dropdown {
+                self.menu_hover = menu.items.iter()
+                    .position(|i| i.enabled && i.label != "-")
+                    .map(|i| i as i32).unwrap_or(-1);
+            }
+            self.draw_dropdown();
+        }
+        println!("PANEL_MENU_SWITCH idx={} why={} hover={}", idx, why, self.menu_hover);
+    }
+
+    /// S5-005: Log Out… confirms first. The ellipsis item used
+    /// to end the session instantly ("terminating 14 session
+    /// app(s)"), unsaved work and all. A centred modal alert
+    /// (shared appkit sheet), Cancel/Esc writes nothing, only
+    /// the Log Out button (or Enter) calls the session.
+    fn open_logout_confirm(&mut self) {
+        if self.confirm.is_some() {
+            return;
+        }
+        let m = self.theme.metrics.clone();
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (w, h) = ((m.auth_sheet_width.max(320) + 32).min(sw as i32 - 16), 174.min(sh as i32 - 16));
+        let (x, y) = ((sw as i32 - w) / 2, (sh as i32 - h) / 3);
+        let Ok(win) = markhor_x11::create_argb_window_bg(
+            &self.conn, self.screen, self.root, x as i16, y as i16,
+            w as u16, h as u16, self.visual, self.colormap,
+            EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::KEY_PRESS,
+            true, 0xff00_0000 | self.theme.theme.colors.surface_pixel(),
+        ) else { return };
+        markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-logout-confirm");
+        let sheet = markhor_appkit::sheets::AlertSheet::confirm(
+            "Are you sure you want to log out?",
+            "All applications will quit. Unsaved changes may be lost.",
+            "Log Out", false);
+        self.confirm = Some((win, sheet, w, h));
+        let _ = self.conn.map_window(win);
+        let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        markhor_x11::grab_popup_pointer(&self.conn, win);
+        if self.keymap.is_none() {
+            self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        }
+        self.draw_confirm();
+        println!("PANEL_LOGOUT_CONFIRM shown {}x{}+{}+{}", w, h, x, y);
+        markhor_core::log("markhor-panel", "PANEL_LOGOUT_CONFIRM shown");
+    }
+
+    fn draw_confirm(&mut self) {
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let Some((win, sheet, w, h)) = &mut self.confirm else { return };
+        let (win, w, h) = (*win, *w, *h);
+        let mut surf = markhor_render::new_surface(w, h);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(1.0));
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            sheet.paint(&ctx, w, h, &m, &t);
+        }
+        markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h, m.card_radius);
+        markhor_render::present(&self.conn, win, &mut surf, 0, 0);
+        let _ = self.conn.flush();
+    }
+
+    fn close_confirm(&mut self, logout: bool) {
+        if let Some((win, _, _, _)) = self.confirm.take() {
+            markhor_x11::ungrab_popup_pointer(&self.conn);
+            let _ = self.conn.destroy_window(win);
+            let _ = self.conn.flush();
+        }
+        if logout {
+            println!("PANEL_LOGOUT_CONFIRMED");
+            markhor_core::log("markhor-panel", "PANEL_LOGOUT_CONFIRMED");
+            let _ = markhor_ipc::call("session", &serde_json::json!({"cmd": "logout"}));
+        } else {
+            println!("PANEL_LOGOUT_CANCELLED");
+        }
+    }
+
     fn dispatch(&mut self, action: &str) {
         match action {
             "settings" => {
@@ -1618,45 +1760,36 @@ impl Panel {
             "lock" => {
                 markhor_core::apps::launch(&["markhor-lock".into()]);
             }
-            "logout" => {
-                let _ = markhor_ipc::call("session", &serde_json::json!({"cmd": "logout"}));
-            }
+            "logout" => self.open_logout_confirm(),
             "quit-app" => {
-                // Real Quit (item K2): terminate the active app's
-                // PROCESS (all its windows), not just close one
-                // window — that is what Quit means on macOS. With
-                // the desktop focused the app is Minder = markhor-files.
-                let pid = if self.active_win != 0 {
-                    let atom = self
-                        .conn
-                        .intern_atom(false, b"_NET_WM_PID")
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .map(|r| r.atom)
-                        .unwrap_or(0);
-                    if atom != 0 {
-                        markhor_x11::get_cardinals(&self.conn, self.active_win, atom).first().copied().unwrap_or(0)
-                    } else {
-                        0
+                // S5-010: WM_DELETE first, NEVER SIGTERM/pkill.
+                // The old path SIGTERM'd the _NET_WM_PID (live:
+                // unsaved Mousepad died with no save prompt).
+                // Now every window of the app gets WM_DELETE via
+                // the WM, so the app prompts/cancels/exits
+                // itself. Desktop focused = Minder's windows by
+                // class; none open = honest no-op, no pkill.
+                let clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
+                let wins: Vec<Window> = if self.active_win != 0 {
+                    let (inst, class) = markhor_x11::window_class(&self.conn, self.active_win);
+                    let mut v: Vec<Window> = clients.into_iter().filter(|w| {
+                        let (i2, c2) = markhor_x11::window_class(&self.conn, *w);
+                        (!class.is_empty() && c2 == class) || (!inst.is_empty() && i2 == inst)
+                    }).collect();
+                    if !v.contains(&self.active_win) {
+                        v.push(self.active_win);
                     }
+                    v
                 } else {
-                    0
+                    clients.into_iter().filter(|w| {
+                        let (i2, c2) = markhor_x11::window_class(&self.conn, *w);
+                        c2.eq_ignore_ascii_case("markhor-files") || i2.eq_ignore_ascii_case("markhor-files")
+                    }).collect()
                 };
-                if pid > 1 {
-                    let _ = std::process::Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
-                    println!("PANEL_QUIT pid={}", pid);
-                } else if self.active_win == 0 {
-                    // Minder with no focused window: stop markhor-files
-                    // (closes every Files window). No-op when none
-                    // are open — the item is still real.
-                    let _ = std::process::Command::new("pkill").args(["-TERM", "-x", "markhor-files"]).status();
-                    println!("PANEL_QUIT finder");
-                } else {
-                    // No PID readable: fall back to closing the
-                    // window through the WM (still a real action).
-                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": self.active_win}));
-                    println!("PANEL_QUIT fallback-close");
+                for w in &wins {
+                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": w}));
                 }
+                println!("PANEL_QUIT wm-delete windows={} app={}", wins.len(), self.active_name);
             }
             "win-close" => {
                 let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": self.active_win}));
@@ -1907,6 +2040,8 @@ fn main() {
         scene: markhor_render::scene::Scene::new(),
         menu_scene: markhor_render::scene::Scene::new(),
         menu_prev_alpha: 1.0,
+        confirm: None,
+        type_buf: (String::new(), std::time::Instant::now()),
     };
     panel.active_app_name();
     panel.refresh_status();
@@ -1983,6 +2118,40 @@ fn main() {
             }
             Err(_) => break,
         };
+        // S5-005: the Log Out confirmation is modal.
+        if panel.confirm.is_some() {
+            use markhor_appkit::sheets::SheetOutcome;
+            match &event {
+                Event::Expose(e) if panel.confirm.as_ref().map(|c| c.0) == Some(e.window) => {
+                    panel.draw_confirm();
+                }
+                Event::ButtonPress(e) if e.detail == 1 => {
+                    let out = panel.confirm.as_mut().map(|c| c.1.press(e.event_x as i32, e.event_y as i32));
+                    match out {
+                        Some(SheetOutcome::Done(_)) => panel.close_confirm(true),
+                        Some(SheetOutcome::Cancelled) => panel.close_confirm(false),
+                        _ => {} // outside the buttons: stay (modal)
+                    }
+                }
+                Event::KeyPress(e) => {
+                    let key = match &panel.keymap {
+                        Some(km) => km.decode(e.detail, u16::from(e.state)),
+                        None => markhor_appkit::decode_key(e.detail, u16::from(e.state)),
+                    };
+                    if let Some(k) = key {
+                        let out = panel.confirm.as_mut().map(|c| c.1.key(&k));
+                        match out {
+                            Some(SheetOutcome::Done(_)) => panel.close_confirm(true),
+                            Some(SheetOutcome::Cancelled) => panel.close_confirm(false),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let _ = panel.conn.flush();
+            continue;
+        }
         // Item P7: an open bar context menu claims events first.
         if panel.ctx.is_open() {
             match panel.ctx.handle_event(&panel.conn, &event) {
@@ -2206,6 +2375,25 @@ fn main() {
                                 panel.draw_dropdown();
                             }
                         }
+                    } else if (e.root_y as i32) < panel.bar_h() {
+                        // S5-018 hover tracking: with a menu open,
+                        // sliding along the bar switches menus
+                        // (the grab delivers motion here with root
+                        // coords). Same title = no-op, so no flicker.
+                        let rx = e.root_x as i32;
+                        if let Some(idx) = panel.menus.iter().position(|mn| rx >= mn.x - 4 && rx < mn.x + mn.w) {
+                            if panel.open_menu != Some(idx) {
+                                panel.switch_to_menu(idx, false, "hover");
+                            }
+                        } else if let Some(kind) = panel.status_rects.iter()
+                            .find(|(x0, w, _)| rx >= *x0 && rx < x0 + w)
+                            .map(|(_, _, k)| k.clone())
+                        {
+                            if panel.dropdown_kind.as_deref() != Some(kind.as_str()) {
+                                panel.open_status_menu(&kind);
+                                println!("PANEL_MENU_SWITCH status={} why=hover", kind);
+                            }
+                        }
                     } else {
                         let idx = panel.item_at(e.event_y as i32);
                         if idx != panel.menu_hover {
@@ -2299,6 +2487,36 @@ fn main() {
                                 panel.draw_bar();
                                 panel.refresh_dropdown();
                                 println!("PANEL_MENU_KEY volume={}", next);
+                            } else if let Some(cur) = panel.open_menu {
+                                // S5-017: Left/Right walk the menu
+                                // bar (wrapping), selecting the
+                                // first actionable item.
+                                let delta = if key == Some(markhor_appkit::Key::Right) { 1 } else { -1 };
+                                let idx = neighbour_menu(cur, panel.menus.len(), delta);
+                                panel.switch_to_menu(idx, true, "key");
+                            }
+                        }
+                        Some(markhor_appkit::Key::Char(c)) if c.is_alphanumeric() => {
+                            // S5-017 type-ahead: keystrokes within
+                            // 800 ms accumulate ("lo" -> Log Out);
+                            // a fresh single letter cycles from the
+                            // item after the current selection.
+                            let fresh = panel.type_buf.1.elapsed() > std::time::Duration::from_millis(800);
+                            if fresh {
+                                panel.type_buf.0.clear();
+                            }
+                            panel.type_buf.0.push(c);
+                            panel.type_buf.1 = std::time::Instant::now();
+                            if let Some(menu) = panel.dropdown.clone() {
+                                let from = if panel.type_buf.0.chars().count() == 1 {
+                                    panel.menu_hover + 1
+                                } else { 0 };
+                                let idx = type_ahead(&menu.items, &panel.type_buf.0.clone(), from);
+                                if idx >= 0 {
+                                    panel.menu_hover = idx;
+                                    panel.reveal_menu_hover();
+                                    println!("PANEL_MENU_KEY typeahead={:?} hover={}", panel.type_buf.0, idx);
+                                }
                             }
                         }
                         _ => {}
@@ -2317,6 +2535,31 @@ mod tests {
 
     fn summary(items: &[Item]) -> Vec<(String, String, bool)> {
         items.iter().map(|i| (i.label.clone(), i.action.clone(), i.enabled)).collect()
+    }
+
+    #[test]
+    fn audit_20261220_opacity_typeahead_neighbour() {
+        // S5-029: comp-off 0.3 vs 1.0 must differ, clamped >=0.55.
+        let surface = Rgba(1.0, 1.0, 1.0, 1.0);
+        let dim = bar_colour(surface, surface, 0.3, true, Some((0.0, 0.0, 0.0)));
+        let full = bar_colour(surface, surface, 1.0, true, Some((0.0, 0.0, 0.0)));
+        assert!((dim.0 - 0.55).abs() < 1e-9 && full.0 == 1.0 && dim.3 == 1.0);
+        assert_eq!(bar_colour(surface, surface, 0.3, false, None).3, 0.3);
+        assert_eq!(bar_colour(surface, surface, 0.0, true, Some((0.0,0.0,0.0))).0, 1.0);
+        // S5-017
+        let items = vec![
+            Item { label: "About".into(), action: "a".into(), enabled: true },
+            sep(),
+            Item { label: "Lock Screen".into(), action: "l".into(), enabled: true },
+            Item { label: "Log Out…".into(), action: "o".into(), enabled: true },
+            Item { label: "Log Disabled".into(), action: "d".into(), enabled: false },
+        ];
+        assert_eq!(type_ahead(&items, "lo", 0), 2);
+        assert_eq!(type_ahead(&items, "log ", 0), 3);
+        assert_eq!(type_ahead(&items, "l", 3), 3);
+        assert_eq!(type_ahead(&items, "z", 0), -1);
+        assert_eq!(neighbour_menu(0, 4, -1), 3);
+        assert_eq!(neighbour_menu(3, 4, 1), 0);
     }
 
     #[test]

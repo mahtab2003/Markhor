@@ -1,0 +1,686 @@
+[
+ {
+  "id": "S14-001",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-003",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "/etc/timezone then localtime symlink, no timedatectl in painter; General shot shows UTC",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-005",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "General Login Items row with live count",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-006",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-008",
+  "batch": "G",
+  "status": "dependency",
+  "evidence": "grey slab is markhor-portal colour sheet compositor-off (portal/appkit owner); Settings invocation correct, hex validated",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-009",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-019",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/; Theme Editor colour grid 1-col when hex+label do not fit, measured columns",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-024",
+  "batch": "G",
+  "status": "dependency",
+  "evidence": "B: surface opacity compositor-off/RDP panel; Settings token correct",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-029",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "TE dock_icon_size also writes dock.toml icon_size so slider wins",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-037",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-038",
+  "batch": "G",
+  "status": "partial",
+  "evidence": "Highlands has no shipped Light/Dark/HC art (asset/theme dependency); UI no longer pretends, user can choose dark picture",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-044",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "switch only for real pair; Choose/Change/Remove Dark Picture sets dark_file+pairing; Aurora pair works",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-049",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-054",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-059",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-064",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "Reduced description truthful: 30fps cap, durations as set, Reduce Motion for instant (no opaque/no-shadow claim)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-065",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "page states Auto/Reduced RDP/no-compositor 30fps cap, Full lifts it",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-070",
+  "batch": "G",
+  "status": "partial",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/; Dock position honestly Bottom only for now (dock crate has no left/right)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-084",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-089",
+  "batch": "G",
+  "status": "partial",
+  "evidence": "B compositor-off opacity; Settings adds Use Theme sentinel + honest note",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-090",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-095",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-099",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "parse_ip_brief strips @if3; unit test",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-101",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "userinfo/query redacted at snapshot source; proxy host rejects @/scheme; Apply sets manual mode; unit test",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-103",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-110",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-118",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-120",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "reciprocal UI%<->xrandr token, 100% always --scale 1, exit status, 15s Keep/Revert, save on Keep; unit test. Old 1.5 token now reads ~67% (its real effect)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-126",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-128",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "capture conflict sheet naming both actions, swap on confirm, pre-existing dupes listed",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-134",
+  "batch": "G",
+  "status": "partial",
+  "evidence": "Settings: all fields/search/panel/Tab/Enter via server Keymap (AZERTY/AltGr/dead/Latin-1/Unicode); other ~20 apps shared dependency",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-135",
+  "batch": "G",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-139",
+  "batch": "H",
+  "status": "dependency",
+  "evidence": "WM/appkit live cursor re-dress; Settings status now honest (new windows)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-140",
+  "batch": "H",
+  "status": "dependency",
+  "evidence": "WM/appkit; honest status",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-141",
+  "batch": "H",
+  "status": "dependency",
+  "evidence": "C packaging xinput",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-142",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "collect no longer breaks before tapping, trackpad found; xinput packaging C",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-143",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "profile only if libinput prop present, current from device; xinput C",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-145",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "no-trackpad/no-profile stated plainly",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-152",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "Settings scope stated honestly (step scrolling); Markpad wheel factor/scrollbars dependency",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-159",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "collapse_line; unit test; privacy shot",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-161",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "daemon IPC clear-history first, file only if daemon absent",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-165",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-171",
+  "batch": "H",
+  "status": "dependency",
+  "evidence": "WM/appkit; honest status",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-173",
+  "batch": "H",
+  "status": "dependency",
+  "evidence": "shell/app consumers: Differentiate/Transparency scope, cursor live (WM/appkit)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-179",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-192",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "real downscale blur, layout chip, cache key wallpaper/.face/font; sample time kept as preview convention",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-205",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-212",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "main lightdm.conf (wins over drop-ins), explicit empty autologin-user/session off, markhor session on; unit test, never run privileged",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-216",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "polkit agents shown managed/always-on, no dead switch, dispatch guard; XDG_CONFIG_DIRS/add-item session dependency",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-228",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "system defaults shown, text category expanded, only declared mimes claimed, Minder/$BROWSER noted (consumers dependency)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-231",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "lpstat -r: absent vs installed-not-running vs running",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-237",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "queue unavailable without running service",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-238",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "Now re-read per second (cached 1s)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-239",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "zone.tab labels, no 484 date spawns, one cached preview, file timezone",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-243",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "labelled Menu-bar clock format + lock note; saver/widgets/Clock consumers dependency",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-245",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "C/POSIX deduped, encodings collapsed, friendly names, generated-only stated",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-246",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "honest: apps follow at next login, Markhor UI English, no separate region (i18n dependency)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-249",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-250",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "async unprivileged apt refresh into ~/.cache/markhor/apt then list",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-251",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "all upgradable packages listed name old->new",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-254",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "refresh failure = state unknown/offline error, never up to date",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-255",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "any apt nonzero = failure; checked flag only on success",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-256",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "fast lsblk snapshot first, du/SMART second, measuring note",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-258",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "udisks-gated mount/unmount/eject; swap/LUKS/LVM/RAID excluded from Mount",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-259",
+  "batch": "H",
+  "status": "partial",
+  "evidence": "real table type/partition count/protection listed, honest no create/move (no fdisk fob-off as button)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-265",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "systemctl word parsed on nonzero; masked/not-found/no-systemd/fstrim-absent distinct",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-266",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "native XDG trash empty when gio absent, guarded paths",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-269",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "CRITICAL: ancestry protection (system mounts/EFI/BIOS/XBOOTLDR/swap/fstab/internal boot labels), format partitions-only unmounted no open children, poweroff removable only, unmount/LUKS guards, execute-time fresh re-read; unit fixtures LUKS-LVM root/EFI/fstab/swap/USB. Never run destructive",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-271",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "X server version row+report, Display not screen, hostname /proc fallback",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S14-274",
+  "batch": "H",
+  "status": "fixed",
+  "evidence": "Licences & Credits section, GPL + third-party buttons (installed paths, honest if absent)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-041",
+  "batch": "D-settings",
+  "status": "fixed",
+  "evidence": "Ctrl+A select-all search: Backspace/Delete clears, typing replaces",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-044",
+  "batch": "D-settings",
+  "status": "fixed",
+  "evidence": "Tab: search+all filtered pages+controls, sidebar scroll-into-view",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-046",
+  "batch": "D-settings",
+  "status": "partial",
+  "evidence": "bordered confirm card at page top, scrolls to top, Cancel focused, stale focus cleared; in-page card not modal overlay",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-049",
+  "batch": "D-settings",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-050",
+  "batch": "D-settings",
+  "status": "fixed",
+  "evidence": "font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ },
+ {
+  "id": "S13-075",
+  "batch": "D-settings",
+  "status": "fixed",
+  "evidence": "Terminal cursor blink switch + padding stepper in Appearance (terminal.toml cursor_blink/padding_px)",
+  "files": [
+   "crates/markhor-settings/src/main.rs"
+  ]
+ }
+]

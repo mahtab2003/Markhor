@@ -362,6 +362,86 @@ fn dock_visibility_decision(
 
 const LAUNCHPAD_OPEN_ATOM: &[u8] = b"_MARKHOR_LAUNCHPAD_OPEN";
 
+/// 2026-12-20 audit S4-025/026: the largest icon size at or
+/// below `configured` whose resting bar fits `avail` px
+/// (screen minus edge margins). macOS shrinks the Dock when
+/// items overflow; the old layout kept the configured size, so
+/// 20 pins at 64 px on 1280 put the bar at X=-134 with Trash
+/// and both ends unreachable. Never below 16 px (past that the
+/// icons stop being targets; a bar that still cannot fit at
+/// 16 px is centred and honestly overflows). `reserve` is the
+/// fraction of the bar kept free for magnification growth.
+fn fitted_icon_size(configured: i32, icons: usize, separators: usize, padding: i32, gap: i32, avail: i32, reserve: f64) -> i32 {
+    if icons == 0 {
+        return configured;
+    }
+    let slots = icons + separators;
+    let fixed = 2 * CARD_INSET + 2 * padding
+        + separators as i32 * SEP_SLOT_W
+        + gap * (slots.saturating_sub(1) as i32);
+    let budget = (avail as f64 * (1.0 - reserve.clamp(0.0, 0.5))) as i32;
+    // Only pay the magnification reserve when shrinking is
+    // actually needed; a bar that fits at the configured size
+    // keeps it byte-identical.
+    if fixed + icons as i32 * configured <= avail {
+        return configured;
+    }
+    let fit = (budget - fixed) / icons as i32;
+    fit.clamp(16, configured)
+}
+
+/// S4-016 drag reorder: move the element at `from` so it lands
+/// at `to` (both clamped), returning the new index. Pure, so
+/// the swap-while-dragging logic is unit-tested.
+fn reorder_move<T>(v: &mut Vec<T>, from: usize, to: usize) -> usize {
+    if v.is_empty() {
+        return 0;
+    }
+    let from = from.min(v.len() - 1);
+    let to = to.min(v.len() - 1);
+    if from != to {
+        let it = v.remove(from);
+        v.insert(to, it);
+    }
+    to
+}
+
+/// S4-017/018: classify an XDND-dropped path. A .desktop file
+/// whose id the app scan knows pins as an APP; anything else
+/// that exists pins as a file/folder right of the separator.
+#[derive(Debug, PartialEq)]
+enum DropPin {
+    App(String),
+    File(String),
+}
+fn classify_drop(path: &std::path::Path, known_ids: &[String]) -> Option<DropPin> {
+    if !path.exists() {
+        return None;
+    }
+    if path.extension().map(|e| e == "desktop").unwrap_or(false) {
+        if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
+            if known_ids.iter().any(|i| i == &stem) {
+                return Some(DropPin::App(stem));
+            }
+        }
+    }
+    Some(DropPin::File(path.to_string_lossy().to_string()))
+}
+
+/// S4-016: fold a dragged (visible) order back into the
+/// configured list without dropping entries that are not
+/// currently visible (a missing Firefox pin, a file on an
+/// unmounted disk) — they keep their old relative slots.
+fn merge_order(configured: &[String], visible_order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = visible_order.to_vec();
+    for (i, id) in configured.iter().enumerate() {
+        if !out.contains(id) {
+            out.insert(i.min(out.len()), id.clone());
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct DockItem {
     id: String,
@@ -386,6 +466,9 @@ struct DockCfg {
     icon_size: Option<i32>,
     magnification: bool,
     show_running: bool,
+    /// S4-003: running-indicator DOTS, separate from
+    /// show_running (which adds unpinned running apps).
+    show_indicators: bool,
     autohide: bool,
     show_recents: bool,
     autohide_delay_ms: i64,
@@ -415,6 +498,7 @@ fn load_cfg(metrics_default_icon: i32) -> DockCfg {
         icon_size: v.get("icon_size").and_then(|i| i.as_i64()).map(|i| i as i32),
         magnification: v.get("magnification").and_then(|b| b.as_bool()).unwrap_or(false),
         show_running: v.get("show_running").and_then(|b| b.as_bool()).unwrap_or(true),
+        show_indicators: v.get("show_indicators").and_then(|b| b.as_bool()).unwrap_or(true),
         autohide: v.get("autohide").and_then(|b| b.as_bool()).unwrap_or(false),
         show_recents: v.get("show_recents").and_then(|b| b.as_bool()).unwrap_or(true),
         autohide_delay_ms: v.get("autohide_delay_ms").and_then(|b| b.as_i64()).unwrap_or(0).clamp(0, 5000),
@@ -441,6 +525,7 @@ fn save_cfg(cfg: &DockCfg) {
     obj.insert("icon_size".into(), serde_json::json!(cfg.icon_size));
     obj.insert("magnification".into(), serde_json::json!(cfg.magnification));
     obj.insert("show_running".into(), serde_json::json!(cfg.show_running));
+    obj.insert("show_indicators".into(), serde_json::json!(cfg.show_indicators));
     obj.insert("autohide".into(), serde_json::json!(cfg.autohide));
     obj.insert("pinned".into(), serde_json::json!(cfg.pinned));
     obj.insert("files".into(), serde_json::json!(cfg.files));
@@ -633,6 +718,19 @@ struct Dock {
     /// is unchanged (the WM republishing on focus) owes no
     /// rebuild and no frame.
     last_client_list: Vec<Window>,
+    /// S4-016: a left press on an icon — (item id, press root
+    /// x, dragging). Activation defers to release (macOS), so
+    /// a press that moves past the threshold reorders pinned
+    /// apps/files live instead of launching.
+    press: Option<(String, i32, bool)>,
+    /// S4-023: last Trash count + check, so the full/empty
+    /// icon follows external trashing without a client change.
+    trash_n: usize,
+    trash_check_at: std::time::Instant,
+    /// S4-017/018 XDND drop target state.
+    xdnd: markhor_appkit::xdnd::Atoms,
+    xdnd_hover: Option<(Window, u32, Vec<Atom>)>, // source, version, types
+    xdnd_pending: Option<(Window, u32, Atom, std::time::Instant)>, // source, version, chosen, deadline
 }
 
 /// Rectangles approximating a rounded rect, for X Shape bounding
@@ -691,13 +789,6 @@ fn rounded_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<x11rb::protoco
         y = y2;
     }
     out
-}
-
-/// _NET_WM_PID of a window, when the app published it.
-fn window_pid(conn: &Conn, win: Window) -> Option<u32> {
-    let atom = conn.intern_atom(false, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
-    let reply = conn.get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
-    reply.value32().and_then(|mut it| it.next())
 }
 
 fn trash_counts() -> (usize, usize) {
@@ -762,10 +853,24 @@ impl Dock {
     }
 
     fn base_icon(&self) -> i32 {
-        self.cfg
+        let m = &self.theme.metrics;
+        let configured = self.cfg
             .icon_size
-            .unwrap_or(self.theme.metrics.dock_icon_size)
-            .clamp(self.theme.metrics.dock_min_icon, self.theme.metrics.dock_max_icon)
+            .unwrap_or(m.dock_icon_size)
+            .clamp(m.dock_min_icon, m.dock_max_icon);
+        // S4-025/026: shrink to fit the screen when many icons
+        // / a small resolution would overflow (configured size
+        // in dock.toml is untouched; removing pins or a bigger
+        // screen restores it). Screen size is 200 ms-cached in
+        // markhor-x11, so this is cheap per draw.
+        if self.items.is_empty() {
+            return configured;
+        }
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let seps = self.items.iter().filter(|i| i.separator).count();
+        let reserve = if self.cfg.magnification { (m.dock_magnification * 0.25).clamp(0.0, 0.2) } else { 0.0 };
+        fitted_icon_size(configured, self.items.len() - seps, seps,
+            m.dock_padding, m.dock_gap, sw as i32 - 16, reserve)
     }
 
     fn rebuild_items(&mut self) {
@@ -783,8 +888,32 @@ impl Dock {
         self.last_client_list = clients.clone();
         let apps = markhor_core::apps::scan();
         let mut seen_classes: Vec<String> = Vec::new();
+        // S16-014: SKIP_TASKBAR windows never make a tile,
+        // and a dialog only counts when its class has no
+        // normal window (a foreign dialog-only app still
+        // shows; a portal sheet, now skip-taskbar, does not
+        // invent the green "M").
+        let normal_classes: Vec<String> = clients.iter().filter(|w| {
+            !markhor_x11::get_cardinals(&self.conn, **w, self.atoms.net_wm_window_type)
+                .contains(&self.atoms.net_wm_window_type_dialog)
+        }).map(|w| {
+            let (i, c) = markhor_x11::window_class(&self.conn, *w);
+            if !c.is_empty() { c } else { i }
+        }).collect();
         for w in clients {
+            if markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state)
+                .contains(&self.atoms.net_wm_state_skip_taskbar) {
+                continue;
+            }
             let (instance, class) = markhor_x11::window_class(&self.conn, w);
+            {
+                let key0 = if !class.is_empty() { &class } else { &instance };
+                if markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_window_type)
+                        .contains(&self.atoms.net_wm_window_type_dialog)
+                    && normal_classes.iter().any(|c| c == key0) {
+                    continue;
+                }
+            }
             let key = if !class.is_empty() { class.clone() } else { instance.clone() };
             if key.is_empty() || seen_classes.contains(&key) {
                 // Mark pinned item running if it matches.
@@ -922,10 +1051,15 @@ impl Dock {
             // Dock card; both themes ship a dark-bodied variant
             // for light surfaces. Theme poll rebuilds items, so
             // this follows appearance live.
-            icon: if self.theme.theme.mode == "light" {
-                "user-trash-dark".into()
-            } else {
-                "user-trash".into()
+            // S4-023: full/empty state — both vendored themes
+            // ship user-trash-full(-dark); the count was only
+            // gating the menu before, so full and empty were
+            // pixel-identical.
+            icon: match (self.theme.theme.mode == "light", trash_counts().0 > 0) {
+                (true, true) => "user-trash-full-dark".into(),
+                (true, false) => "user-trash-dark".into(),
+                (false, true) => "user-trash-full".into(),
+                (false, false) => "user-trash".into(),
             },
             categories: String::new(),
             exec: Some(vec!["markhor-files".into(), "--trash".into()]),
@@ -938,13 +1072,25 @@ impl Dock {
         });
         // v0.1.4: displayed sizes survive a rebuild by item
         // id (a running-dot flip must not snap magnification).
+        let old = std::mem::replace(&mut self.items, items);
+        let old_sizes = self.anim_sizes.clone();
+        // S4-025: fitted size of the NEW item list (base_icon
+        // before the swap described the old list, so 22 pins at
+        // 64 px seeded 64 px anim sizes and, with no frame owed,
+        // the bar stayed overflowed — live-caught). Clamp kept
+        // sizes to the fitted base (+ magnification room) and
+        // owe a frame so any remainder eases.
         let base = self.base_icon() as f64;
-        self.anim_sizes = items.iter().map(|it| {
-            self.items.iter().position(|o| o.id == it.id)
-                .and_then(|i| self.anim_sizes.get(i).copied())
-                .unwrap_or(base)
+        let cap = if self.cfg.magnification {
+            base * (1.0 + self.theme.metrics.dock_magnification)
+        } else { base };
+        self.anim_sizes = self.items.iter().map(|it| {
+            old.iter().position(|o| o.id == it.id)
+                .and_then(|i| old_sizes.get(i).copied())
+                .unwrap_or(base).clamp(8.0, cap.max(8.0))
         }).collect();
-        self.items = items;
+        self.dirty = true;
+        println!("DOCK_ITEMS n={} base={}", self.items.len(), self.base_icon());
     }
 
     /// v0.0.28 reduced-effects profile (auto = comp-off/RDP).
@@ -1590,6 +1736,7 @@ impl Dock {
                 .i32(height)
                 .i32(mg)
                 .i32(head)
+                .bool(self.xdnd_hover.is_some())
                 .str(wallpaper.as_deref().and_then(|p| p.to_str()).unwrap_or(""));
             v.finish()
         };
@@ -1624,7 +1771,7 @@ impl Dock {
                     // yesterday (or the pack's baked 26) across
                     // midnight. "" for every other item.
                     .str(&markhor_render::dynamic_icon_version(&item.icon, &item.categories))
-                    .bool(item.running)
+                    .bool(item.running && self.cfg.show_indicators)
                     .bool(item.separator)
                     .bool(comp_off)
                     .i32(slot_w)
@@ -1688,6 +1835,8 @@ impl Dock {
         }
 
         let items = self.items.clone();
+        let show_indicators = self.cfg.show_indicators;
+        let drop_hover = self.xdnd_hover.is_some();
         let icons = &mut self.icons;
         let conn = &self.conn;
         let win = self.win;
@@ -1721,7 +1870,12 @@ impl Dock {
                     }
                     let fill = card_fill;
                     markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, fill);
-                    markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
+                    if drop_hover {
+                        // S4-017/018: an XDND drag is over the Dock.
+                        markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, m.dock_radius, t.colors.c(&t.colors.accent), 2.0);
+                    } else {
+                        markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
+                    }
                     return;
                 }
                 // Item node: node-local (0,0) is the slot's
@@ -1783,7 +1937,7 @@ impl Dock {
                     ctx.restore().unwrap();
                 }
                 icons.draw_icon_app(ctx, &item.icon, &item.label, &item.categories, cx as f64, iy as f64, sz as f64);
-                if item.running {
+                if item.running && show_indicators {
                     let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
                     ctx.arc(cx as f64 + sz as f64 / 2.0, dot_y, 2.0, 0.0, std::f64::consts::TAU);
                     markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.75));
@@ -2112,6 +2266,11 @@ impl Dock {
         // the dock with no text).
         let was_shown = self.label_shown;
         let _ = self.conn.map_window(win);
+        // S4-008: RAISE on every show. The reused label window
+        // kept its original stacking, so once an app window
+        // existed the label mapped BELOW the WM frames and was
+        // invisible in normal use (xwininfo-proven).
+        let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = self.conn.flush();
         if !was_shown {
             self.label_scene.invalidate_present();
@@ -2316,6 +2475,7 @@ impl Dock {
             markhor_appkit::MenuItem::separator(),
             markhor_appkit::MenuItem::checked("Magnification", "toggle-magnification", self.cfg.magnification),
             markhor_appkit::MenuItem::checked("Auto-hide", "toggle-autohide", self.cfg.autohide),
+            markhor_appkit::MenuItem::checked("Running Indicators", "toggle-indicators", self.cfg.show_indicators),
         ];
         self.open_menu_above(None, root_x, items);
         println!("DOCK_MENU_OPEN dock");
@@ -2344,6 +2504,13 @@ impl Dock {
                 } else {
                     self.draw();
                 }
+                return;
+            }
+            "toggle-indicators" => {
+                self.cfg.show_indicators = !self.cfg.show_indicators;
+                save_cfg(&self.cfg);
+                println!("DOCK_INDICATORS {}", self.cfg.show_indicators);
+                self.draw();
                 return;
             }
             "remove-file" => {
@@ -2383,17 +2550,20 @@ impl Dock {
                 self.draw();
             }
             "quit" => {
-                if let Some(w) = item.running_win {
-                    let pid = window_pid(&self.conn, w);
-                    if let Some(pid) = pid {
-                        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-                        println!("DOCK_QUIT pid={} item={}", pid, item.id);
-                    } else {
-                        let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": w}));
-                        println!("DOCK_QUIT fallback-close item={}", item.id);
-                    }
+                // S4-021: WM_DELETE first, NEVER SIGTERM. The old
+                // path kill -TERM'd any foreign app with
+                // _NET_WM_PID, so unsaved work died with no save
+                // prompt (live-proven with Mousepad). The WM's
+                // close sends WM_DELETE_WINDOW to every window
+                // of the app, so the app itself decides (prompt,
+                // cancel, or exit). No force-kill fallback here:
+                // a hung app is Force Quit territory, not a
+                // silent SIGTERM behind a plain Quit.
+                let wins = self.app_windows(&item);
+                for w in &wins {
+                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "close", "window": w}));
                 }
-                self.rebuild_items();
+                println!("DOCK_QUIT wm-delete windows={} item={}", wins.len(), item.id);
                 self.draw();
             }
             "empty-trash" => {
@@ -2415,6 +2585,182 @@ impl Dock {
             self.bounce = Some((id.to_string(), std::time::Instant::now()));
             self.dirty = true;
             println!("DOCK_BOUNCE id={} period_ms={}", id, m.scaled_ms(m.dock_bounce_ms));
+        }
+    }
+
+    /// Every client window belonging to a Dock item (by the
+    /// same identity rule rebuild_items uses), falling back to
+    /// the recorded running window.
+    fn app_windows(&self, item: &DockItem) -> Vec<Window> {
+        let clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
+        let mut wins: Vec<Window> = clients.into_iter().filter(|w| {
+            let (instance, class) = markhor_x11::window_class(&self.conn, *w);
+            (!class.is_empty() && item_matches(item, &class))
+                || (!instance.is_empty() && item_matches(item, &instance))
+        }).collect();
+        if wins.is_empty() {
+            if let Some(w) = item.running_win {
+                wins.push(w);
+            }
+        }
+        wins
+    }
+
+    /// S4-016: is this item drag-reorderable, and which item
+    /// indices form its section? Pinned apps reorder among
+    /// pinned apps, pinned files among files; running-unpinned,
+    /// recents, separators and Trash stay put (macOS).
+    fn drag_section(&self, id: &str) -> Option<Vec<usize>> {
+        let item = self.items.iter().find(|i| i.id == id)?;
+        if item.file.is_some() {
+            Some(self.items.iter().enumerate().filter(|(_, i)| i.file.is_some()).map(|(i, _)| i).collect())
+        } else if self.cfg.pinned.iter().any(|p| p == id) {
+            Some(self.items.iter().enumerate()
+                .filter(|(_, i)| self.cfg.pinned.iter().any(|p| p == &i.id))
+                .map(|(i, _)| i).collect())
+        } else {
+            None
+        }
+    }
+
+    /// S4-016: live drag step — swap the dragged icon to the
+    /// slot the pointer is over, inside its section only.
+    /// `bar_x` is bar coordinates (same space as hits).
+    fn drag_to(&mut self, id: &str, bar_x: i32) {
+        let Some(section) = self.drag_section(id) else { return };
+        let Some(cur) = self.items.iter().position(|i| i.id == id) else { return };
+        if section.len() < 2 {
+            return;
+        }
+        // Desired section slot = how many OTHER section icons
+        // have their centre left of the pointer.
+        let mut slot = 0usize;
+        for &i in &section {
+            if i == cur {
+                continue;
+            }
+            if let Some((hx, hw, _)) = self.hits.iter().find(|(_, _, h)| *h == i) {
+                if hx + hw / 2 < bar_x {
+                    slot += 1;
+                }
+            }
+        }
+        let target = section[slot.min(section.len() - 1)];
+        if target != cur {
+            reorder_move(&mut self.items, cur, target);
+            if self.anim_sizes.len() == self.items.len() {
+                reorder_move(&mut self.anim_sizes, cur, target);
+            }
+            println!("DOCK_DRAG_REORDER id={} {}->{}", id, cur, target);
+            self.draw(); // hits follow the swap immediately
+        }
+    }
+
+    /// S4-016: persist the dragged order to dock.toml.
+    fn persist_order(&mut self) {
+        let pinned: Vec<String> = self.items.iter()
+            .filter(|i| self.cfg.pinned.iter().any(|p| p == &i.id))
+            .map(|i| i.id.clone()).collect();
+        self.cfg.pinned = merge_order(&self.cfg.pinned.clone(), &pinned);
+        let files: Vec<String> = self.items.iter().filter_map(|i| i.file.clone()).collect();
+        self.cfg.files = merge_order(&self.cfg.files.clone(), &files);
+        save_cfg(&self.cfg);
+        println!("DOCK_REORDER_PERSISTED pinned={:?} files={:?}", self.cfg.pinned, self.cfg.files);
+    }
+
+    /// S4-017/018: XDND drop target. Accepts text/uri-list /
+    /// gnome-copied-files from Minder, GTK/Qt file managers,
+    /// etc. Action is always LINK in spirit — reported as Copy
+    /// so no source ever deletes originals (a pin is a
+    /// reference, never a move). .desktop drops pin the app,
+    /// files/folders pin right of the separator.
+    fn handle_xdnd(&mut self, event: &Event) -> bool {
+        use markhor_appkit::xdnd::{self, Action as XAction};
+        let atoms = self.xdnd;
+        match event {
+            Event::ClientMessage(e) if e.type_ == atoms.enter => {
+                let data = e.data.as_data32();
+                let version = match data[1] >> 24 { 0 => 1, v => v.min(xdnd::XDND_VERSION) };
+                let types = xdnd::enter_types(&self.conn, &atoms, data[0], &data);
+                if atoms.choose_type(&types).is_some() {
+                    self.xdnd_hover = Some((data[0], version, types));
+                    self.dirty = true;
+                }
+                println!("DOCK_XDND_ENTER source={:#x} accept={}", data[0], self.xdnd_hover.is_some());
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.position => {
+                let data = e.data.as_data32();
+                let accept = self.xdnd_hover.as_ref().map(|h| h.0 == data[0]).unwrap_or(false);
+                // Copy, never Move: the source must not delete.
+                xdnd::send_status(&self.conn, &atoms, self.win, data[0], accept, XAction::Copy);
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.leave => {
+                self.xdnd_hover = None;
+                self.dirty = true;
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.drop => {
+                let data = e.data.as_data32();
+                let (source, time) = (data[0], data[2]);
+                match self.xdnd_hover.take().filter(|h| h.0 == source) {
+                    Some((_, version, types)) => {
+                        self.dirty = true;
+                        if let Some(chosen) = atoms.choose_type(&types) {
+                            self.xdnd_pending = Some((source, version, chosen,
+                                std::time::Instant::now() + std::time::Duration::from_secs(10)));
+                            let _ = self.conn.convert_selection(self.win, atoms.selection, chosen, atoms.selection, time);
+                            let _ = self.conn.flush();
+                        } else {
+                            xdnd::send_finished(&self.conn, &atoms, self.win, source, version, false, XAction::Copy);
+                        }
+                    }
+                    None => xdnd::send_finished(&self.conn, &atoms, self.win, source, xdnd::XDND_VERSION, false, XAction::Copy),
+                }
+                true
+            }
+            Event::SelectionNotify(e) if self.xdnd_pending.is_some() && e.selection == atoms.selection => {
+                let (source, version, chosen, _) = self.xdnd_pending.take().unwrap();
+                let mut pinned = 0usize;
+                if e.property != 0 {
+                    if let Ok(cookie) = self.conn.get_property(true, self.win, atoms.selection, AtomEnum::ANY, 0, 1 << 20) {
+                        if let Ok(reply) = cookie.reply() {
+                            let text = String::from_utf8_lossy(&reply.value).to_string();
+                            let paths = if chosen == atoms.gnome_copied_files {
+                                xdnd::parse_gnome(&text).map(|(_, p)| p).unwrap_or_default()
+                            } else {
+                                xdnd::parse_uri_list(&text)
+                            };
+                            let known: Vec<String> = markhor_core::apps::scan().iter().map(|a| a.id.clone()).collect();
+                            for path in &paths {
+                                match classify_drop(path, &known) {
+                                    Some(DropPin::App(id)) if !self.cfg.pinned.contains(&id) => {
+                                        self.cfg.pinned.push(id.clone());
+                                        pinned += 1;
+                                        println!("DOCK_XDND_PINNED app={}", id);
+                                    }
+                                    Some(DropPin::File(f)) if !self.cfg.files.contains(&f) => {
+                                        self.cfg.files.push(f.clone());
+                                        pinned += 1;
+                                        println!("DOCK_XDND_PINNED file={}", f);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if pinned > 0 {
+                    save_cfg(&self.cfg);
+                    self.rebuild_items();
+                }
+                self.draw();
+                xdnd::send_finished(&self.conn, &atoms, self.win, source, version, pinned > 0, XAction::Copy);
+                println!("DOCK_XDND_FINISHED success={} pinned={}", pinned > 0, pinned);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2579,6 +2925,9 @@ fn main() {
     let cursor_name = theme.theme.cursor_theme.clone();
     let menu = markhor_appkit::context_menu(&conn, screen);
     let win_depth = markhor_x11::geometry(&conn, win).map(|g| g.depth).unwrap_or(24);
+    let xdnd_atoms = markhor_appkit::xdnd::Atoms::load(&conn);
+    // S4-017/018: the Dock is an XDND drop target.
+    markhor_appkit::xdnd::set_aware(&conn, win, &xdnd_atoms);
     let mut dock = Dock {
         conn,
         screen,
@@ -2633,6 +2982,12 @@ fn main() {
         last_configure: (i32::MIN, 0, 0, 0, false),
         win_depth,
         last_client_list: Vec::new(),
+        press: None,
+        trash_n: trash_counts().0,
+        trash_check_at: std::time::Instant::now(),
+        xdnd: xdnd_atoms,
+        xdnd_hover: None,
+        xdnd_pending: None,
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
@@ -2814,6 +3169,23 @@ fn main() {
                 dock.draw();
             }
         }
+        // S4-023: Trash full/empty follows the real store
+        // (1 s poll; trashing in Minder changes no client list).
+        if dock.trash_check_at.elapsed() >= std::time::Duration::from_secs(1) {
+            dock.trash_check_at = std::time::Instant::now();
+            let n = trash_counts().0;
+            if (n > 0) != (dock.trash_n > 0) {
+                dock.trash_n = n;
+                println!("DOCK_TRASH_STATE items={}", n);
+                dock.rebuild_items();
+                dock.dirty = true;
+            } else {
+                dock.trash_n = n;
+            }
+            if dock.xdnd_pending.as_ref().map(|p| std::time::Instant::now() > p.3).unwrap_or(false) {
+                dock.xdnd_pending = None; // source never answered
+            }
+        }
         let now_mtime = std::fs::metadata(markhor_core::config_file("dock.toml"))
             .and_then(|m| m.modified())
             .ok();
@@ -2866,7 +3238,7 @@ fn main() {
                 // if the live pointer is off the Dock, no
                 // stale pointer_x may keep icons magnified.
                 if !on_dock && dock.pointer_x >= 0 && !dock.hidden
-                    && dock.drag_resize.is_none()
+                    && dock.drag_resize.is_none() && dock.press.is_none()
                 {
                     dock.pointer_x = -1;
                     dock.pointer_root_x = -1;
@@ -3049,6 +3421,10 @@ fn main() {
                 markhor_appkit::menu::Outcome::Ignored => {}
             }
         }
+        if dock.handle_xdnd(&event) {
+            let _ = dock.conn.flush();
+            continue 'events;
+        }
         match event {
             Event::Expose(e) => {
                 dock.perf_expose += 1;
@@ -3111,7 +3487,21 @@ fn main() {
                 // Bar coords: window origin is margin+headroom
                 // up-left of the card (v0.0.211 headroom).
                 let (x, y) = (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom());
-                if let Some((start_y, start_size)) = dock.drag_resize {
+                if let Some((id, start_root_x, dragging)) = dock.press.clone() {
+                    // S4-016: past 6 px a press on a reorderable
+                    // icon becomes a drag; icons swap live.
+                    if !dragging && (e.root_x as i32 - start_root_x).abs() > 6
+                        && dock.drag_section(&id).is_some()
+                    {
+                        dock.press = Some((id.clone(), start_root_x, true));
+                        dock.hide_label();
+                        dock.label_pending = None;
+                        println!("DOCK_DRAG_BEGIN id={}", id);
+                    }
+                    if dock.press.as_ref().map(|p| p.2).unwrap_or(false) {
+                        dock.drag_to(&id, x);
+                    }
+                } else if let Some((start_y, start_size)) = dock.drag_resize {
                     // Root coords: card top and headroom both
                     // move as the icon size changes, so a
                     // bar-relative delta would feed back.
@@ -3200,11 +3590,25 @@ fn main() {
                     // activate it, never start a resize.
                     dock.drag_resize = Some((e.root_y as i32, dock.base_icon()));
                 } else if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
-                    dock.activate_or_launch(idx, true);
+                    // S4-016: activation on RELEASE (macOS), so
+                    // a moving press can reorder instead.
+                    if let Some(item) = dock.items.get(idx).filter(|i| !i.separator) {
+                        dock.press = Some((item.id.clone(), e.root_x as i32, false));
+                    }
                 }
             }
-            Event::ButtonRelease(_) => {
+            Event::ButtonRelease(e) => {
                 dock.drag_resize = None;
+                if e.detail == 1 {
+                    if let Some((id, _, dragging)) = dock.press.take() {
+                        if dragging {
+                            dock.persist_order();
+                            dock.draw();
+                        } else if let Some(idx) = dock.items.iter().position(|i| i.id == id) {
+                            dock.activate_or_launch(idx, true);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -3244,6 +3648,40 @@ mod tests {
     /// in its slot, equal card insets at both ends — for the
     /// default metrics and a spread of icon sizes/paddings,
     /// with and without pinned files right of the separator.
+    #[test]
+    fn audit_20261220_fit_reorder_drop() {
+        // S4-025: 20 pins + Trash + separator at 64 on 1280
+        // overflowed to 1549 px; fitted bar must fit 1264.
+        let fit = fitted_icon_size(64, 21, 1, 8, 4, 1280 - 16, 0.0);
+        assert!(fit < 64, "fit={fit}");
+        let widths: Vec<i32> = std::iter::repeat_n(fit, 21).chain([SEP_SLOT_W]).collect();
+        assert!(dock_geometry(8, 4, &widths).0 <= 1280 - 16);
+        // A bar that already fits keeps the configured size.
+        assert_eq!(fitted_icon_size(48, 6, 1, 8, 4, 1264, 0.15), 48);
+        // Small screen, many apps (S4-026).
+        let small = fitted_icon_size(64, 21, 1, 8, 4, 1024 - 16, 0.0);
+        let w2: Vec<i32> = std::iter::repeat_n(small, 21).chain([SEP_SLOT_W]).collect();
+        assert!(dock_geometry(8, 4, &w2).0 <= 1024 - 16);
+        // S4-016 reorder + missing-pin preservation.
+        let mut v = vec!["a", "b", "c", "d"];
+        assert_eq!(reorder_move(&mut v, 0, 2), 2);
+        assert_eq!(v, vec!["b", "c", "a", "d"]);
+        assert_eq!(merge_order(
+            &["files".into(), "firefox".into(), "settings".into()],
+            &["settings".into(), "files".into()]),
+            vec!["settings".to_string(), "firefox".into(), "files".into()]);
+        // S4-017/018 drop classification.
+        let dir = std::env::temp_dir().join(format!("markhor-dock-drop-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("markhor-clock.desktop"), b"x").unwrap();
+        std::fs::write(dir.join("report.txt"), b"x").unwrap();
+        assert_eq!(classify_drop(&dir.join("markhor-clock.desktop"), &["markhor-clock".into()]),
+            Some(DropPin::App("markhor-clock".into())));
+        assert!(matches!(classify_drop(&dir.join("report.txt"), &[]), Some(DropPin::File(_))));
+        assert_eq!(classify_drop(&dir.join("gone.txt"), &[]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn v014_magnification_bounce_blend() {
         // Target: +50% at the pointer, base far away, smooth

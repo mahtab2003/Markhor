@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use markhor_appkit::Hits;
 use markhor_theme::LiveTheme;
@@ -589,16 +590,25 @@ struct HeaderGeom {
     stop_w: i32,
 }
 
+/// 2026-12-20 audit S13-222: every button width here was a
+/// fixed pixel count, so at 20 pt Rename/Export/Play/Delete
+/// ellipsised inside their own buttons even in a wide
+/// window, and the rename/trim rows touched. Widths and
+/// row tops now grow with text size (exact at 11 pt).
+fn voice_d(m: &markhor_theme::Metrics) -> i32 { (m.font_size - 11.0).max(0.0) as i32 }
+fn rename_y(m: &markhor_theme::Metrics) -> i32 { 92 + voice_d(m) }
+fn trim_y(m: &markhor_theme::Metrics) -> i32 { 128 + voice_d(m) * 2 }
+
 fn header_geom(w: i32, m: &markhor_theme::Metrics) -> HeaderGeom {
     let w = w.max(0);
-    let search_w = 222.min(pane_w(w, 48));
+    let search_w = (222 + voice_d(m) * 8).min(pane_w(w, 48));
     let search_x = (w - 24 - search_w).max(0);
     HeaderGeom {
         heading_max: pane_w(search_x, 24 + m.spacing_sm.max(0)),
         search_x,
         search_w,
-        record_w: 170.min(pane_w(w, 48)),
-        stop_w: 130.min(pane_w(w, 48)),
+        record_w: (170 + voice_d(m) * 6).min(pane_w(w, 48)),
+        stop_w: (130 + voice_d(m) * 5).min(pane_w(w, 48)),
     }
 }
 
@@ -630,7 +640,9 @@ fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
 /// 760: 220/488/586, widths 260/90/110,
 /// right edge 696).
 fn selected_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
-    bounded_row(w, 220, 696, &[260, 90, 110], m)
+    let d = voice_d(m);
+    bounded_row(w, 220 + d * 6, if d > 0 { w } else { 696 },
+        &[(260 - d * 4).max(140), 90 + d * 6, 110 + d * 6], m)
 }
 
 /// Trim toggle + range label + Save Copy /
@@ -642,11 +654,13 @@ fn selected_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
 /// narrow 480 (buttons 234/311/388).
 fn trim_geom(w: i32, m: &markhor_theme::Metrics) -> (i32, i32, RowGeom) {
     let w = w.max(0);
-    let right = 676.min(pane_w(w, 24));
-    let start = (right - 346).clamp(234, 330).min(w);
-    let label_max = pane_w(start, 146 + m.spacing_sm.max(0));
-    (110.min(pane_w(w, 48)), label_max,
-     bounded_row(w, start, 676, &[110, 110, 110], m))
+    let d = voice_d(m);
+    let bw = 110 + d * 7;
+    let right = (if d > 0 { w } else { 676 }).min(pane_w(w, 24));
+    let start = (right - (bw * 3 + 16)).clamp(234.min(w), (330 + d * 10).max(234)).min(w);
+    let label_max = pane_w(start, 146 + d * 6 + m.spacing_sm.max(0));
+    ((110 + d * 6).min(pane_w(w, 48)), label_max,
+     bounded_row(w, start, if d > 0 { w } else { 676 }, &[bw, bw, bw], m))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,9 +682,10 @@ struct MemoRowGeom {
 fn memo_row_geom(w: i32, m: &markhor_theme::Metrics) -> MemoRowGeom {
     let w = w.max(0);
     let right = pane_w(w, 40);
-    let play_x = (w - 250).clamp(40.min(w), right.max(40.min(w)));
+    let d = voice_d(m);
+    let play_x = (w - 250 - d * 12).clamp(40.min(w), right.max(40.min(w)));
     let ws = markhor_appkit::bounded_button_row_gap(
-        &[90, 110], pane_w(right, play_x), 10, m);
+        &[90 + d * 6, 110 + d * 6], pane_w(right, play_x), 10, m);
     let text_max = pane_w(play_x, 40 + m.spacing_sm.max(0));
     MemoRowGeom {
         row_w: pane_w(w, 48),
@@ -697,7 +712,7 @@ fn memo_row_geom(w: i32, m: &markhor_theme::Metrics) -> MemoRowGeom {
 /// 66; at font_size 17 / small 15: 29, 25/33,
 /// 60, each clear of the next line).
 fn dur_dy(m: &markhor_theme::Metrics) -> i32 {
-    (m.spacing_sm + m.font_size.ceil() as i32 + m.spacing_xs).max(24)
+    24 + ((m.font_size-11.0).max(0.0)*1.6).ceil() as i32
 }
 
 fn wave_geom(m: &markhor_theme::Metrics) -> (i32, i32, i32) {
@@ -724,7 +739,7 @@ impl Memos {
     /// helper for the scene node boundary, the painter,
     /// the scrollbar geometry and the wheel region.
     fn list_top(&self, m: &markhor_theme::Metrics) -> i32 {
-        if self.trim_mode { 172 } else if self.selected.is_some() { 128 + m.button_height + m.spacing_sm } else { 150 }
+        if self.trim_mode { trim_y(m) + m.button_height + m.spacing_sm + 6 } else if self.selected.is_some() { trim_y(m) + m.button_height + m.spacing_sm } else { 150 + voice_d(m) * 2 }
     }
 
     /// Memos passing the search filter (the painted list).
@@ -989,21 +1004,21 @@ impl Memos {
                 markhor_appkit::button(&ctx, &mut self.hits, 24, 92, hg.record_w, "● Record", false, "record", &m, &t);
             }
             if self.selected.is_some() {
-                markhor_appkit::text_field(&ctx, &mut self.hits, sg.xs[0], 92, sg.ws[0], &self.f_rename, self.f_rename_c, self.focus == 1, "Rename selected memo", "field:rename", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, sg.xs[1], 93, sg.ws[1], "Rename", false, "rename", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, sg.xs[2], 93, sg.ws[2], "Export", false, "export", &m, &t);
+                markhor_appkit::text_field(&ctx, &mut self.hits, sg.xs[0], rename_y(&m), sg.ws[0], &self.f_rename, self.f_rename_c, self.focus == 1, "Rename selected memo", "field:rename", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, sg.xs[1], rename_y(&m) + 1, sg.ws[1], "Rename", false, "rename", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, sg.xs[2], rename_y(&m) + 1, sg.ws[2], "Export", false, "export", &m, &t);
             }
             // v0.0.35 trim controls row (only with a selection).
             if self.selected.is_some() {
-                markhor_appkit::button(&ctx, &mut self.hits, 24, 128, trim_toggle_w, if self.trim_mode { "Done" } else { "Trim…" }, self.trim_mode, "trim:toggle", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, 24, trim_y(&m), trim_toggle_w, if self.trim_mode { "Done" } else { "Trim…" }, self.trim_mode, "trim:toggle", &m, &t);
                 if self.trim_mode {
                     if let Some(sel) = self.selected.and_then(|i| self.memos.get(i)) {
                         let label = format!("{} – {} of {}", fmt_dur(sel.dur * self.trim_start), fmt_dur(sel.dur * self.trim_end), fmt_dur(sel.dur));
                         markhor_render::draw_text_box(&ctx, 146.0, 136.0, trim_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &label, false);
                     }
-                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], 128, tg.ws[0], "Save Copy", false, "trim:save-as", &m, &t);
-                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], 128, tg.ws[1], "Replace", false, "trim:replace", &m, &t);
-                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], 128, tg.ws[2], "Undo Trim", false, "trim:undo", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], trim_y(&m), tg.ws[0], "Save Copy", false, "trim:save-as", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], trim_y(&m), tg.ws[1], "Replace", false, "trim:replace", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], trim_y(&m), tg.ws[2], "Undo Trim", false, "trim:undo", &m, &t);
                 }
             }
             // v0.0.49: list starts below the Trim row
@@ -1503,6 +1518,29 @@ impl Memos {
     }
 }
 
+
+/// 2026-12-20 audit S13-222: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(560, 840), mix(460, 600))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::capped(mw, mh, 1120, 880)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--probe" {
@@ -1565,7 +1603,7 @@ fn main() {
         println!("VOICEMEMOS_WAVEFORM bars={} peak={:.3}", peaks.len(), max);
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-voicememos", "Voice Notes", "MARKHOR_VOICEMEMOS_GEOMETRY", (190, 100, 700, 520), markhor_appkit::WindowSize::capped(440, 360, 1120, 880));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-voicememos", "Voice Notes", "MARKHOR_VOICEMEMOS_GEOMETRY", (190, 100, 700, 520), window_size());
     let theme = LiveTheme::new();
     let (device_tx, device_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let _ = device_tx.send(probe_device()); });
@@ -1643,6 +1681,9 @@ fn main() {
     let mut last_tick = std::time::Instant::now();
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
@@ -1961,7 +2002,7 @@ mod tests {
         let mut big = m.clone();
         big.font_size = 17.0;
         big.small_font_size = 15.0;
-        assert_eq!(dur_dy(&big), 29);
+        assert_eq!(dur_dy(&big), 34); // S13-222 real line separation
         assert_eq!(wave_geom(&big), (25, 33, 60));
         // Invariant sweep: empty box inside the
         // window and centred, every neighbour

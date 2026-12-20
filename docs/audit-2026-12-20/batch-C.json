@@ -1,0 +1,1066 @@
+[
+ {
+  "id": "S8-001",
+  "section": 8,
+  "item": "Notices \u2014 notify-send banner appears top-right, correct app/icon/text",
+  "verdict": "FAIL",
+  "evidence": "LIVE gdbus Notify AuditApp: window 360x84+908+40 exists, shots-C/08-banner.png + 08-banner-t5.png show NO banner text/card compositor-off \u2014 smeared shifted widget slivers only, still broken 5s after",
+  "notes": "BLOCKER. Entrance slide moves window, retained scene never repaints content comp-off (notify draw_banner). Daemon/history work, visible banner does not."
+ },
+ {
+  "id": "S8-002",
+  "section": 8,
+  "item": "Notices \u2014 banner expiry, click dismiss, action buttons if sent",
+  "verdict": "FAIL",
+  "evidence": "Expiry live (diff vs base 0.0 after 9s), click dismiss live; actions ['default','Open','snooze','Snooze'] produced no buttons; code _actions ignored, caps=[body,body-markup,icon-static,persistence]",
+  "notes": "No action buttons/ActionInvoked. Capability list honestly omits actions, row still unmet."
+ },
+ {
+  "id": "S8-003",
+  "section": 8,
+  "item": "Notices \u2014 stacked banners (5 at once), long text bounded",
+  "verdict": "FAIL",
+  "evidence": "5 banners: 5 windows stacked y=40..481, long body height clamped 149; shots-C/08-stacked5.png all smeared/invisible, x drifts 908/916/918/920/922",
+  "notes": "Same root as S8-001; geometry/bounding correct."
+ },
+ {
+  "id": "S8-004",
+  "section": 8,
+  "item": "Notices \u2014 urgency levels",
+  "verdict": "FAIL",
+  "evidence": "Critical urgency=2 expire=0: gone by 6s (diff 0.0); _hints ignored, expire_ms<=0=>5000; DND suppresses all; '<b>' shown literally in Notice Center despite body-markup cap",
+  "notes": "Urgency, never-expire and markup all unimplemented/misadvertised."
+ },
+ {
+  "id": "S8-005",
+  "section": 8,
+  "item": "Notices \u2014 Do Not Disturb suppresses banners, history still recorded as designed",
+  "verdict": "PASS",
+  "evidence": "dnd=true: no banner window diff (0.0), DndApp present in history + Notice Center shots-C/08-center.png",
+  "notes": "Focus schedule code also read."
+ },
+ {
+  "id": "S8-006",
+  "section": 8,
+  "item": "Notices \u2014 per-app disabled app stays silent",
+  "verdict": "PASS",
+  "evidence": "disabled_apps=[MutedApp]: no banner, absent from notifications.json",
+  "notes": ""
+ },
+ {
+  "id": "S8-007",
+  "section": 8,
+  "item": "Notices \u2014 Notice Center open from clock/markhorctl; history correct order",
+  "verdict": "PASS",
+  "evidence": "markhorctl notify center {ok:true}; shots-C/08-center.png newest-first correct app/summary/body/time",
+  "notes": "Clock click code-wiring only (panel)."
+ },
+ {
+  "id": "S8-008",
+  "section": 8,
+  "item": "Notices \u2014 Notice Center scroll (wheel, thumb drag), Clear All",
+  "verdict": "PASS",
+  "evidence": "Wheel scroll live shots-C/08-center-scrolled.png; Clear All visible; markhorctl clear => notifications.json []",
+  "notes": "Thumb drag code-wiring (center_scrollbar shared geometry), not drag-proven."
+ },
+ {
+  "id": "S8-009",
+  "section": 8,
+  "item": "Notices \u2014 history persists across relogin; Clear Notification History in Privacy works",
+  "verdict": "PASS",
+  "evidence": "History in ~/.local/share/markhor/notifications.json, load_history on start; Privacy clear action in Settings code",
+  "notes": "Full relogin not done in batch; file+loader evidence labelled."
+ },
+ {
+  "id": "S8-010",
+  "section": 8,
+  "item": "Notices \u2014 test notification from Settings",
+  "verdict": "FAIL",
+  "evidence": "Settings notif-test spawns notify-send (libnotify-bin only Recommends in package.sh); resulting banner invisible comp-off per S8-001",
+  "notes": "Honest error if notify-send missing."
+ },
+ {
+  "id": "S8-011",
+  "section": 8,
+  "item": "Notices \u2014 notification while fullscreen / Mission Deck / lock (no leak on lock)",
+  "verdict": "FAIL",
+  "evidence": "Lock: banner window BELOW lock, no content leak shots-C/10-lock-notification.png. No fullscreen/Mission Deck suppression in notify code at all",
+  "notes": "Lock pass, fullscreen/Deck unhandled."
+ },
+ {
+  "id": "S8-012",
+  "section": 8,
+  "item": "Notices \u2014 widgets in Notice Center if shown: correct data",
+  "verdict": "NA",
+  "evidence": "Notice Center shows history only, no widgets (08-center.png)",
+  "notes": "Row is 'if shown'."
+ },
+ {
+  "id": "S8-013",
+  "section": 8,
+  "item": "Notices \u2014 daemon owns org.freedesktop.Notifications; foreign app notification works",
+  "verdict": "PASS",
+  "evidence": "Owns org.freedesktop.Notifications (:1.15), GetServerInformation Markhor 0.1.4/1.2; external gdbus Notify recorded",
+  "notes": "Visible banner defect is S8-001."
+ },
+ {
+  "id": "S9-001",
+  "section": 9,
+  "item": "Widgets \u2014 master switch off = no card windows at all; on restores live",
+  "verdict": "PASS",
+  "evidence": "enabled=false => zero widget windows; true restores live, shots-C/09-off.png",
+  "notes": ""
+ },
+ {
+  "id": "S9-002",
+  "section": 9,
+  "item": "Widgets \u2014 Clock card (time/date correct, updates)",
+  "verdict": "PASS",
+  "evidence": "17:35 Sunday 20 December correct, updated across shots",
+  "notes": ""
+ },
+ {
+  "id": "S9-003",
+  "section": 9,
+  "item": "Widgets \u2014 Calendar card (today marked, month correct)",
+  "verdict": "PASS",
+  "evidence": "December 2026, 20 marked, shots-C/00-desktop.png",
+  "notes": ""
+ },
+ {
+  "id": "S9-004",
+  "section": 9,
+  "item": "Widgets \u2014 Weather card (same cache as Weather app; empty state honest)",
+  "verdict": "PASS",
+  "evidence": "Seeded weather-Lahore cache => 22\u00b0 Lahore Partly cloudy just now (09-data-cards.png); unconfigured empty card exists (09-weather-empty.png, WEATHER_WIDGET empty=1)",
+  "notes": ""
+ },
+ {
+  "id": "S9-005",
+  "section": 9,
+  "item": "Widgets \u2014 Reminders card (due today from reminders.json)",
+  "verdict": "PASS",
+  "evidence": "reminders.json: 2 due today shown, done/future excluded",
+  "notes": ""
+ },
+ {
+  "id": "S9-006",
+  "section": 9,
+  "item": "Widgets \u2014 Up Next card (next calendar event)",
+  "verdict": "PASS",
+  "evidence": "calendar.json next = Design review Tomorrow 09:30",
+  "notes": "Recurring events not handled in next_event code (date/start only) \u2014 note."
+ },
+ {
+  "id": "S9-007",
+  "section": 9,
+  "item": "Widgets \u2014 each card switch in Settings, stack order canonical",
+  "verdict": "PASS",
+  "evidence": "Each selection via widgets.toml live; Settings switches wiring audit green",
+  "notes": "Hand-edit order is respected (reversed test), Settings writes canonical set."
+ },
+ {
+  "id": "S9-008",
+  "section": 9,
+  "item": "Widgets \u2014 all five on at 1280x720: no clipping under Dock/menu bar",
+  "verdict": "FAIL",
+  "evidence": "All five at 1280x720: WIDGETS_CLAMPED shown=4 of 5, Weather silently dropped (log only), shots-C/09-all5-with-weather.png",
+  "notes": "No clipping, but enabled card vanishes with no user notice. Designed drop order in code."
+ },
+ {
+  "id": "S9-009",
+  "section": 9,
+  "item": "Widgets \u2014 cards below normal windows, desktop clicks still work",
+  "verdict": "PASS",
+  "evidence": "Calculator moved over cards stacks above (xwininfo + 09-window-above.png); desktop clicks worked",
+  "notes": ""
+ },
+ {
+  "id": "S9-010",
+  "section": 9,
+  "item": "Widgets \u2014 live rebuild on widgets.toml hand-edit",
+  "verdict": "PASS",
+  "evidence": "Multiple widgets.toml hand-edits rebuilt live ~1-2s",
+  "notes": ""
+ },
+ {
+  "id": "S9-011",
+  "section": 9,
+  "item": "Widgets \u2014 IPC show/hide/toggle; Settings change clears transient hide",
+  "verdict": "PASS",
+  "evidence": "IPC hide=>[], config change while hidden clears hide, toggle/show correct",
+  "notes": ""
+ },
+ {
+  "id": "S9-012",
+  "section": 9,
+  "item": "Widgets \u2014 long reminder/event/weather text bounded",
+  "verdict": "PASS",
+  "evidence": "Long reminder/event ellipsised inside cards (09-data-cards.png)",
+  "notes": ""
+ },
+ {
+  "id": "S9-013",
+  "section": 9,
+  "item": "Widgets \u2014 cards Light/Dark over busy wallpaper readable",
+  "verdict": "PASS",
+  "evidence": "Light + Dark readable over Highlands (09-dark.png)",
+  "notes": "Busy-wallpaper sample only."
+ },
+ {
+  "id": "S10-001",
+  "section": 10,
+  "item": "Lock/Saver \u2014 lock via Ctrl+Alt+L, menu, hot edge, Settings Lock Now",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+L live locked; panel menu, hot corners (corners.toml), Settings Lock Now code-wiring",
+  "notes": ""
+ },
+ {
+  "id": "S10-002",
+  "section": 10,
+  "item": "Lock/Saver \u2014 correct password unlocks (real PAM/unix_chkpwd)",
+  "verdict": "UNTESTABLE",
+  "evidence": "Demo Alex is not a system account; no credentials created. PAM FFI + unix_chkpwd fallback in code, no test passwords",
+  "notes": "Needs QEMU/real user. Never PASS from code."
+ },
+ {
+  "id": "S10-003",
+  "section": 10,
+  "item": "Lock/Saver \u2014 wrong password: shake/error, no unlock, no password in logs/screenshot",
+  "verdict": "PASS",
+  "evidence": "Wrong password: 'Incorrect password \u2014 try again', field cleared, no unlock (10-lock-wrong-t9.png); typed value absent from logs (grep)",
+  "notes": "Message took >5s for unknown user (PAM faildelay); shake not frame-proven."
+ },
+ {
+  "id": "S10-004",
+  "section": 10,
+  "item": "Lock/Saver \u2014 empty password, CapsLock, long password",
+  "verdict": "FAIL",
+  "evidence": "Empty Enter no unlock; 80-char masked bounded (10-lock-long.png); Caps_Lock shot identical diff 0.0 \u2014 no Caps Lock indicator, no caps code in lock",
+  "notes": ""
+ },
+ {
+  "id": "S10-005",
+  "section": 10,
+  "item": "Lock/Saver \u2014 keyboard+pointer grabbed: shortcuts, Alt+Tab, Markpad cannot escape lock",
+  "verdict": "PASS",
+  "evidence": "Alt+Tab/Super/Ctrl+Alt+T/Esc during lock: lock remained topmost only surface",
+  "notes": "Keyboard+pointer grab."
+ },
+ {
+  "id": "S10-006",
+  "section": 10,
+  "item": "Lock/Saver \u2014 clock/date/greeting/picture per Login Screen settings",
+  "verdict": "PASS",
+  "evidence": "Clock/date correct; login.toml greeting 'Welcome back, Alex' shown (10-lock-configured.png)",
+  "notes": "Greeting/name spacing very tight."
+ },
+ {
+  "id": "S10-007",
+  "section": 10,
+  "item": "Lock/Saver \u2014 wallpaper backdrop from file only \u2014 no window content leak",
+  "verdict": "PASS",
+  "evidence": "Blurred wallpaper file only; windows/widgets not visible in lock shots",
+  "notes": ""
+ },
+ {
+  "id": "S10-008",
+  "section": 10,
+  "item": "Lock/Saver \u2014 power buttons / keyboard / session chips as configured",
+  "verdict": "PASS",
+  "evidence": "show_power/keyboard/session => Sleep/Restart/Shut Down + US/Markhor chips (10-lock-configured.png)",
+  "notes": "Power buttons not clicked (would act on host)."
+ },
+ {
+  "id": "S10-009",
+  "section": 10,
+  "item": "Lock/Saver \u2014 lock after idle; require-password off path",
+  "verdict": "UNTESTABLE",
+  "evidence": "lock_idle_minutes=0.1 did not fire: proc_running('markhor-lock') is global, parallel batch lock on another display blocked it; require_password=false saver path tested",
+  "notes": "Real defect note: idle check not display/session scoped. Retest alone/QEMU."
+ },
+ {
+  "id": "S10-010",
+  "section": 10,
+  "item": "Lock/Saver \u2014 saver: wallpaper Ken Burns, clock, any input dismisses",
+  "verdict": "FAIL",
+  "evidence": "Saver clock + Ken Burns diff 0.0222 over 3s, input dismisses; BUT Dock drawn OVER saver shots-C/10-saver.png",
+  "notes": "Dock re-raises above saver."
+ },
+ {
+  "id": "S10-011",
+  "section": 10,
+  "item": "Lock/Saver \u2014 saver to lock when require_password, straight back when not",
+  "verdict": "PASS",
+  "evidence": "require_password=true saver input => lock; false => straight back, exit 0",
+  "notes": ""
+ },
+ {
+  "id": "S10-012",
+  "section": 10,
+  "item": "Lock/Saver \u2014 saver Preview in Settings",
+  "verdict": "PASS",
+  "evidence": "Settings Preview spawns markhor-saver (code); saver itself live-proven",
+  "notes": "Dock-over-saver is S10-010."
+ },
+ {
+  "id": "S10-013",
+  "section": 10,
+  "item": "Lock/Saver \u2014 lock at small resolution and largest text",
+  "verdict": "PASS",
+  "evidence": "800x480 + font_size 17: no clipping shots-C/10-lock-800x480-large-text.png",
+  "notes": ""
+ },
+ {
+  "id": "S10-014",
+  "section": 10,
+  "item": "Lock/Saver \u2014 notifications/alarms do not leak content on lock",
+  "verdict": "PASS",
+  "evidence": "Notification during lock below lock window, no content visible",
+  "notes": "Alarms not separately fired."
+ },
+ {
+  "id": "S10-015",
+  "section": 10,
+  "item": "Lock/Saver \u2014 unlock returns exact session, Places and windows intact",
+  "verdict": "UNTESTABLE",
+  "evidence": "No correct-password unlock possible here (S10-002)",
+  "notes": ""
+ },
+ {
+  "id": "S11-001",
+  "section": 11,
+  "item": "Screenshot \u2014 full screen Ctrl+Shift+3",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+3 live saved file; --full 1280x720 in 0.5s",
+  "notes": ""
+ },
+ {
+  "id": "S11-002",
+  "section": 11,
+  "item": "Screenshot \u2014 region Ctrl+Shift+4 (drag, Esc cancel, tiny region)",
+  "verdict": "FAIL",
+  "evidence": "Drag region 300x200 correct; tiny 4x3 rect saved; Escape did NOT cancel (proc alive, no SCREENSHOT_CANCELLED, twice)",
+  "notes": "Overlay is override-redirect, never focused/grabbed, KeyPress not delivered."
+ },
+ {
+  "id": "S11-003",
+  "section": 11,
+  "item": "Screenshot \u2014 window capture",
+  "verdict": "FAIL",
+  "evidence": "--window click on Calculator saved 1280x720 full screen. window_at() walks root children top-down and does not exclude its own fullscreen overlay",
+  "notes": "BLOCKER, always full screen."
+ },
+ {
+  "id": "S11-004",
+  "section": 11,
+  "item": "Screenshot \u2014 toolbar/UI capture modes: Full Screen, Region, Window",
+  "verdict": "FAIL",
+  "evidence": "Chooser shows Full/Region/Window, timer, copy, thumbnail, folder (11-chooser.png); Window mode broken per S11-003",
+  "notes": ""
+ },
+ {
+  "id": "S11-005",
+  "section": 11,
+  "item": "Screenshot \u2014 delay 0/5/10s",
+  "verdict": "PASS",
+  "evidence": "--delay 5 took 5.49s; 0/10 options round-trip",
+  "notes": "10s not waited out."
+ },
+ {
+  "id": "S11-006",
+  "section": 11,
+  "item": "Screenshot \u2014 copy to clipboard vs save to folder; folder choice",
+  "verdict": "FAIL",
+  "evidence": "Copy works here (xclip image/png 133253 bytes, PNG magic) but xclip is in neither Depends nor Recommends (package.sh); clean install copy silently fails. Folder field present",
+  "notes": ""
+ },
+ {
+  "id": "S11-007",
+  "section": 11,
+  "item": "Screenshot \u2014 thumbnail on/off, thumbnail click opens annotation",
+  "verdict": "PASS",
+  "evidence": "Thumbnail 220x160 bottom-right 'Click to annotate' (11-thumbnail.png); --no-thumb works",
+  "notes": "Thumbnail click not separately driven; annotate direct-proven."
+ },
+ {
+  "id": "S11-008",
+  "section": 11,
+  "item": "Screenshot \u2014 annotate: pen, arrow, rectangle, highlight, text",
+  "verdict": "PASS",
+  "evidence": "Pen/highlight/rectangle/arrow/text all drawn, log ops 1-5, 11-annotated.png",
+  "notes": "Text very small at 51% zoom."
+ },
+ {
+  "id": "S11-009",
+  "section": 11,
+  "item": "Screenshot \u2014 annotate colours (red/black/blue/green), undo/redo",
+  "verdict": "PASS",
+  "evidence": "Red/blue/green/black used; undo count 5->4, redo 4->5",
+  "notes": ""
+ },
+ {
+  "id": "S11-010",
+  "section": 11,
+  "item": "Screenshot \u2014 annotate Save, Copy Image, Done",
+  "verdict": "PASS",
+  "evidence": "Save wrote 800x500 annotated PNG; Done closed; Copy code = xclip path",
+  "notes": "xclip dep defect S11-006."
+ },
+ {
+  "id": "S11-011",
+  "section": 11,
+  "item": "Screenshot \u2014 options menu persisted",
+  "verdict": "PASS",
+  "evidence": "--set-delay 10 / options / reset persisted in screenshot.toml",
+  "notes": ""
+ },
+ {
+  "id": "S11-012",
+  "section": 11,
+  "item": "Screenshot \u2014 capture compositor-off and on; menus/Dock included correctly",
+  "verdict": "UNTESTABLE",
+  "evidence": "Compositor-off capture correct incl Dock/widgets; compositor-on not run in this batch",
+  "notes": ""
+ },
+ {
+  "id": "S11-013",
+  "section": 11,
+  "item": "Screenshot \u2014 capture at scaled display; image dimensions correct",
+  "verdict": "UNTESTABLE",
+  "evidence": "Xvfb single 1280x720 mode, no scaling",
+  "notes": ""
+ },
+ {
+  "id": "S11-014",
+  "section": 11,
+  "item": "Screenshot \u2014 saved file opens in Preview, sane name, no overwrite",
+  "verdict": "FAIL",
+  "evidence": "Same-second captures OVERWRITE: 400x250 region replaced by 4x3 same timestamp name; full shots likewise. save_surface has no uniquifier",
+  "notes": "Name sane, opens as PNG; data loss."
+ },
+ {
+  "id": "S12-001",
+  "section": 12,
+  "item": "AppKit \u2014 context menus: submenus, checked/disabled, keyboard, scroll when long, screen-edge flip",
+  "verdict": "FAIL",
+  "evidence": "Submenus (Open With/Tags), disabled, keyboard Down, right-edge flip live; BUT Dock covers bottom menu item 'Move to Trash' (12-minder-ctx.png); shortcuts labelled Cmd+T/Cmd+W on Linux",
+  "notes": "Long-menu scroll code+unit tests."
+ },
+ {
+  "id": "S12-002",
+  "section": 12,
+  "item": "AppKit \u2014 edit menu Cut/Copy/Paste/Select All in every text field type",
+  "verdict": "PASS",
+  "evidence": "Notes ctx Undo/Cut/Copy/Paste/Select All/Format submenu; Ctrl+A/C/V live; edit actions in apps",
+  "notes": "Sample, not every field type."
+ },
+ {
+  "id": "S12-003",
+  "section": 12,
+  "item": "AppKit \u2014 clipboard: Markhor app to foreign app and back (text, files, image)",
+  "verdict": "FAIL",
+  "evidence": "Text both ways live (xclip read 'ClipTest Alpha Bravo'; foreign ForeignPasteXYZ pasted). Files: Ctrl+C in Minder writes private files-clipboard.json, X CLIPBOARD unchanged \u2014 foreign apps cannot paste files, Minder cannot paste foreign uri-list. Image only via xclip",
+  "notes": ""
+ },
+ {
+  "id": "S12-004",
+  "section": 12,
+  "item": "AppKit \u2014 XDND drag in/out of Minder, desktop, foreign app; cancel drag",
+  "verdict": "PASS",
+  "evidence": "Minder->desktop XDND live: text/uri-list, accept, drop, move success, folder moved; uri-list/gnome/INCR code+tests",
+  "notes": "Foreign-app drag and cancel not live-driven."
+ },
+ {
+  "id": "S12-005",
+  "section": 12,
+  "item": "AppKit \u2014 open panel: browse, search, view toggle, hidden files, cancel",
+  "verdict": "FAIL",
+  "evidence": "Browse/search ('No matches'), Grid/List, Cancel live; NO hidden-files toggle \u2014 Ctrl+H typed 'h' into search; TXT letter tile instead of icon",
+  "notes": ""
+ },
+ {
+  "id": "S12-006",
+  "section": 12,
+  "item": "AppKit \u2014 save panel: name field, new folder, overwrite confirmation, cancel",
+  "verdict": "FAIL",
+  "evidence": "Save panel with existing audit.txt + Enter returned path immediately, NO overwrite confirmation",
+  "notes": "New Folder/name present."
+ },
+ {
+  "id": "S12-007",
+  "section": 12,
+  "item": "AppKit \u2014 alert/confirm sheets: buttons, Esc, default action",
+  "verdict": "FAIL",
+  "evidence": "Alert Esc cancels, buttons correct; sheet hosted in huge grey 860x572 window (12-sheet-alert.png)",
+  "notes": "Broken grey space, all portal sheets."
+ },
+ {
+  "id": "S12-008",
+  "section": 12,
+  "item": "AppKit \u2014 colour sheet: swatches, hex entry, invalid hex, cancel",
+  "verdict": "FAIL",
+  "evidence": "Swatches/sliders/hex, invalid hex rejected in code, Esc cancel; same grey host window",
+  "notes": ""
+ },
+ {
+  "id": "S12-009",
+  "section": 12,
+  "item": "AppKit \u2014 print sheet: printer, copies, pages, options, cancel (no printer = honest)",
+  "verdict": "FAIL",
+  "evidence": "No printer honest + copies/pages, Print disabled; grey host and no-printer line truncated 'Settings > Printers ...'",
+  "notes": "Real printer UNTESTABLE."
+ },
+ {
+  "id": "S12-010",
+  "section": 12,
+  "item": "AppKit \u2014 password sheet: masked, show toggle, wrong/cancel",
+  "verdict": "FAIL",
+  "evidence": "Masked dots + Show toggle + Esc cancel (12-sheet-password-masked.png); grey host window",
+  "notes": ""
+ },
+ {
+  "id": "S12-011",
+  "section": 12,
+  "item": "AppKit \u2014 About app sheet for each Markhor app (--about-app): name, version, licence",
+  "verdict": "PASS",
+  "evidence": "--about-app Notes/Minder/Screenshot windows live",
+  "notes": "Sample of 3, not all apps."
+ },
+ {
+  "id": "S12-012",
+  "section": 12,
+  "item": "AppKit \u2014 scrollbars everywhere: thumb drag, track click page/position, wheel, visibility modes",
+  "verdict": "PASS",
+  "evidence": "Wheel scroll live (Minder 1000, Notice Center); thumb/track/visibility token code across apps",
+  "notes": "Track-click not frame-proven."
+ },
+ {
+  "id": "S12-013",
+  "section": 12,
+  "item": "AppKit \u2014 text fields: selection, word ops, undo/redo, IME/dead keys if supported, long text",
+  "verdict": "FAIL",
+  "evidence": "Selection/undo/redo in Notes; no IME, dead keys explicitly dropped in appkit decode, shared TextEdit has no undo/word ops",
+  "notes": "Accented/CJK input impossible in own apps."
+ },
+ {
+  "id": "S12-014",
+  "section": 12,
+  "item": "AppKit \u2014 Tab/Shift+Tab focus order and visible focus ring in apps and Settings",
+  "verdict": "PASS",
+  "evidence": "Tab moved focus with visible ring (12-notes-tab2.png); focus_order/ring code, AUDIT_FOCUS apps=18",
+  "notes": "Search field kept ring too (double ring). Shift+Tab not proven."
+ },
+ {
+  "id": "S12-015",
+  "section": 12,
+  "item": "AppKit \u2014 tooltips/labels where present; no emoji icons, no missing glyphs (tofu)",
+  "verdict": "PASS",
+  "evidence": "No tofu/emoji icons in ~70 shots; AUDIT_GLYPHS_OK refs=39; Dock/Photos tooltips code",
+  "notes": "Letter tiles noted S16-014."
+ },
+ {
+  "id": "S16-001",
+  "section": 16,
+  "item": "Integration \u2014 polkit agent: real privileged action prompts mac-style sheet",
+  "verdict": "UNTESTABLE",
+  "evidence": "No system bus/logind session here. --simulate sheet live (16-polkit-simulate.png), helper protocol code",
+  "notes": "Real pkexec needs QEMU/real."
+ },
+ {
+  "id": "S16-002",
+  "section": 16,
+  "item": "Integration \u2014 polkit: correct password succeeds, wrong shakes and retries, cancel changes nothing",
+  "verdict": "UNTESTABLE",
+  "evidence": "Correct/wrong real polkit impossible here; shake/retry/cancel code+unit tests",
+  "notes": ""
+ },
+ {
+  "id": "S16-003",
+  "section": 16,
+  "item": "Integration \u2014 polkit: identity chooser where multiple admins",
+  "verdict": "PASS",
+  "evidence": "Simulate 2 identities: Alex selected + Second Admin row live",
+  "notes": "Labelled simulation, not real polkitd."
+ },
+ {
+  "id": "S16-004",
+  "section": 16,
+  "item": "Integration \u2014 polkit: password never in logs/screenshots; lxpolkit fallback if registration fails",
+  "verdict": "PASS",
+  "evidence": "Password only to helper stdin, zeroized, not logged (code); session lxpolkit fallback on registration failure",
+  "notes": "Code-wiring."
+ },
+ {
+  "id": "S16-005",
+  "section": 16,
+  "item": "Integration \u2014 portal FileChooser OpenFile from a portal-using app",
+  "verdict": "FAIL",
+  "evidence": "Impl OpenFile live returned file URI; BUT multiple and directory options read then ignored (_multiple/_directory) \u2014 multi-select and folder choosers wrong",
+  "notes": "Request Close not served (documented)."
+ },
+ {
+  "id": "S16-006",
+  "section": 16,
+  "item": "Integration \u2014 portal SaveFile / SaveFiles",
+  "verdict": "FAIL",
+  "evidence": "SaveFile panel live, no overwrite confirm; SaveFiles uses file open panel and treats chosen path as directory",
+  "notes": ""
+ },
+ {
+  "id": "S16-007",
+  "section": 16,
+  "item": "Integration \u2014 portal Settings appearance (colour-scheme/accent follow Markhor)",
+  "verdict": "PASS",
+  "evidence": "Settings ReadAll light color-scheme 2 + accent (0,.443,.890); dark => 1; SettingChanged code",
+  "notes": ""
+ },
+ {
+  "id": "S16-008",
+  "section": 16,
+  "item": "Integration \u2014 portal Screenshot",
+  "verdict": "PASS",
+  "evidence": "Portal Screenshot returned uint32 0 + file URI",
+  "notes": "No interactive/region option, no permission prompt."
+ },
+ {
+  "id": "S16-009",
+  "section": 16,
+  "item": "Integration \u2014 portal Print sheet",
+  "verdict": "UNTESTABLE",
+  "evidence": "No printer/CUPS queue; print sheet honest, fd->tmp->sheet code",
+  "notes": ""
+ },
+ {
+  "id": "S16-010",
+  "section": 16,
+  "item": "Integration \u2014 NetworkManager secret agent password prompt (or honest absence)",
+  "verdict": "UNTESTABLE",
+  "evidence": "No NetworkManager system bus; SecretAgent + password sheet code, sheet live",
+  "notes": ""
+ },
+ {
+  "id": "S16-011",
+  "section": 16,
+  "item": "Integration \u2014 BlueZ pairing agent (or honest absence)",
+  "verdict": "UNTESTABLE",
+  "evidence": "No BlueZ; Agent1 confirm/password code",
+  "notes": ""
+ },
+ {
+  "id": "S16-012",
+  "section": 16,
+  "item": "Integration \u2014 GTK3 app: token GTK theme, built-in chooser limit recorded honestly",
+  "verdict": "PASS",
+  "evidence": "Generated ~/.local/share/themes/Markhor GTK3+4, settings.ini Markhor/WhiteSur/Inter; Mousepad live framed; built-in chooser limit documented",
+  "notes": "GTK3 chooser shot 16-gtk3-chooser.png."
+ },
+ {
+  "id": "S16-013",
+  "section": 16,
+  "item": "Integration \u2014 Qt app theming",
+  "verdict": "FAIL",
+  "evidence": "Qt only QT_QPA_PLATFORMTHEME=gtk3; audit-gtk-surfaces: 'Qt theme generation deferred'; FeatherPad pure-white 18.2% and stays light in dark per STATUS",
+  "notes": "qBittorrent dark claimed in STATUS, not retested."
+ },
+ {
+  "id": "S16-014",
+  "section": 16,
+  "item": "Integration \u2014 foreign app icons: pack icon wins, category fallback, no letter-only where icon exists",
+  "verdict": "FAIL",
+  "evidence": "Mousepad pack icon in Dock; BUT portal sheets get letter 'M' Dock tile, open panel TXT letter tile",
+  "notes": ""
+ },
+ {
+  "id": "S16-015",
+  "section": 16,
+  "item": "Integration \u2014 cursor theme/size in Markhor and foreign apps",
+  "verdict": "UNTESTABLE",
+  "evidence": "gtk-cursor WhiteSur 24 written; cursor not visible in Xvfb shots",
+  "notes": "Only WhiteSur shipped."
+ },
+ {
+  "id": "S16-016",
+  "section": 16,
+  "item": "Integration \u2014 fonts: no tofu in shell/apps/foreign app; emoji font where installed",
+  "verdict": "PASS",
+  "evidence": "Inter UI, no tofu in shell/GTK/Qt shots; glyph gate green",
+  "notes": "Emoji font not tested."
+ },
+ {
+  "id": "S16-017",
+  "section": 16,
+  "item": "Integration \u2014 xdg-open defaults end to end",
+  "verdict": "PASS",
+  "evidence": "xdg-mime: png/pdf=Preview, directory=Minder; text/plain=foreign featherpad, html none in this VM",
+  "notes": "No own text editor MIME; clean install depends Recommends."
+ },
+ {
+  "id": "S16-018",
+  "section": 16,
+  "item": "Integration \u2014 mimeapps changes from Default Apps and Minder agree",
+  "verdict": "PASS",
+  "evidence": "Shared mimeapps.list helpers in markhor-core used by Settings/Minder, unit test roundtrip",
+  "notes": "Code+test, not UI-driven."
+ },
+ {
+  "id": "S16-019",
+  "section": 16,
+  "item": "Integration \u2014 Trash shared with foreign file manager (freedesktop trash)",
+  "verdict": "PASS",
+  "evidence": ".trashinfo write/restore/orphan handling in Minder code (freedesktop trash dirs)",
+  "notes": "Foreign FM not installed here."
+ },
+ {
+  "id": "S16-020",
+  "section": 16,
+  "item": "Integration \u2014 notifications from foreign app",
+  "verdict": "FAIL",
+  "evidence": "Foreign Notify recorded but banner invisible comp-off (S8-001)",
+  "notes": ""
+ },
+ {
+  "id": "S16-021",
+  "section": 16,
+  "item": "Integration \u2014 clipboard and XDND with foreign app",
+  "verdict": "FAIL",
+  "evidence": "Text/XDND work; file clipboard private JSON (S12-003)",
+  "notes": ""
+ },
+ {
+  "id": "S16-022",
+  "section": 16,
+  "item": "Integration \u2014 system tray / status notifier behaviour recorded honestly",
+  "verdict": "PASS",
+  "evidence": "Honest state: NO StatusNotifier/system tray host anywhere in crates; tray apps have nowhere to go",
+  "notes": "PASS is for honest recording only \u2014 user-visible gap, release decision needed."
+ },
+ {
+  "id": "S16-023",
+  "section": 16,
+  "item": "Integration \u2014 Secret Service: current honest state recorded, no fake keyring",
+  "verdict": "PASS",
+  "evidence": "Honest: no Secret Service, gnome-keyring autostart SUPPRESSED ('no Secret Service yet'), GTK_SURFACE 7 BLOCKER",
+  "notes": "Apps needing secrets will break; suppressing keyring is worse than allowing it. Owner decision."
+ },
+ {
+  "id": "S16-024",
+  "section": 16,
+  "item": "Integration \u2014 ScreenCast portal: honest limit recorded",
+  "verdict": "PASS",
+  "evidence": "ScreenCast not implemented, documented in portal + GTK audit; portals.conf does not claim it",
+  "notes": "Screen sharing in browsers will not work via portal."
+ },
+ {
+  "id": "S16-025",
+  "section": 16,
+  "item": "Integration \u2014 X.Org version in QEMU recorded; no protocol errors in log",
+  "verdict": "UNTESTABLE",
+  "evidence": "Xvfb only, no QEMU in batch; no protocol errors in session log",
+  "notes": ""
+ },
+ {
+  "id": "S16-026",
+  "section": 16,
+  "item": "Integration \u2014 multi-monitor QEMU: panel/Dock/wallpaper/windows per display",
+  "verdict": "UNTESTABLE",
+  "evidence": "Single Xvfb screen; code is single-root (wallpaper comment: no per-display/Span)",
+  "notes": ""
+ },
+ {
+  "id": "S16-027",
+  "section": 16,
+  "item": "Integration \u2014 resolution change live: every component re-layouts",
+  "verdict": "UNTESTABLE",
+  "evidence": "Xvfb one mode 1280x720 max; WM SCREEN_RESIZED polling code exists",
+  "notes": "Needs QEMU/RDP resize."
+ },
+ {
+  "id": "S16-028",
+  "section": 16,
+  "item": "Integration \u2014 suspend/resume in QEMU where possible, else N/A",
+  "verdict": "NA",
+  "evidence": "No QEMU suspend in this batch",
+  "notes": "Row allows N/A."
+ },
+ {
+  "id": "S16-029",
+  "section": 16,
+  "item": "Integration \u2014 audio device hotplug (QEMU) where possible",
+  "verdict": "UNTESTABLE",
+  "evidence": "No audio hardware/QEMU",
+  "notes": ""
+ },
+ {
+  "id": "S16-030",
+  "section": 16,
+  "item": "Integration \u2014 USB disk attach: Minder, Storage, eject",
+  "verdict": "UNTESTABLE",
+  "evidence": "No USB/block device attach here",
+  "notes": ""
+ },
+ {
+  "id": "S17-001",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 theme.toml colour hand-edit repaints live",
+  "verdict": "FAIL",
+  "evidence": "Partial [colors] accent=#ff0000 SILENTLY IGNORED (ctl still #0071e3, diff 0.0): shallow merge replaces colors, serde fails, builtin used. Full colors block works live diff 0.1358",
+  "notes": "Hand-edit trap."
+ },
+ {
+  "id": "S17-002",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 metrics.toml hand-edit repaints live; metrics wins over theme",
+  "verdict": "PASS",
+  "evidence": "metrics.toml panel_height=44 => panel 44px live; removal restores 28; metrics-over-theme in code",
+  "notes": ""
+ },
+ {
+  "id": "S17-003",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 dock.toml / panel.toml / control.toml hand-edits",
+  "verdict": "PASS",
+  "evidence": "dock.toml icon_size=72 => Dock 317x106 to 437x142 live; panel/control readers code",
+  "notes": ""
+ },
+ {
+  "id": "S17-004",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 widgets.toml, corners.toml, notify.toml",
+  "verdict": "PASS",
+  "evidence": "widgets.toml + notify.toml live-proven; corners.toml read per call in WM",
+  "notes": ""
+ },
+ {
+  "id": "S17-005",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 lock.toml, login.toml",
+  "verdict": "PASS",
+  "evidence": "login.toml greeting/power/chips + lock.toml require_password live",
+  "notes": ""
+ },
+ {
+  "id": "S17-006",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 keybindings.toml, search.toml, wallpapers.toml",
+  "verdict": "PASS",
+  "evidence": "Wallpaper scalar live; keybindings/search/wallpapers readers in WM/search/theme code",
+  "notes": "Partial live."
+ },
+ {
+  "id": "S17-007",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 corrupt TOML: desktop still starts, error logged, defaults used",
+  "verdict": "FAIL",
+  "evidence": "Corrupt theme+metrics: desktop survives, defaults used, BUT error never logged (read_toml_json swallows parse errors, from_file_text None silent)",
+  "notes": ""
+ },
+ {
+  "id": "S17-008",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 missing config files: defaults",
+  "verdict": "PASS",
+  "evidence": "Fresh profile + removed metrics/dock files => defaults",
+  "notes": ""
+ },
+ {
+  "id": "S17-009",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 icon themes shipped: each applied, Dock/Markpad/Minder checked",
+  "verdict": "PASS",
+  "evidence": "WhiteSur and MacTahoe applied live, dock diff 0.005 (17-icons-*.png)",
+  "notes": "Markpad/Minder not re-shot per pack."
+ },
+ {
+  "id": "S17-010",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 cursor themes shipped: each applied",
+  "verdict": "UNTESTABLE",
+  "evidence": "Only WhiteSur cursor shipped; cursor invisible in Xvfb shots",
+  "notes": ""
+ },
+ {
+  "id": "S17-011",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 wallpapers shipped: each set once, Light/Dark",
+  "verdict": "PASS",
+  "evidence": "All 8 wallpapers set live, distinct hashes/diffs; aurora pair resolves by mode",
+  "notes": "Dark re-check sample only."
+ },
+ {
+  "id": "S17-012",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 accent colours: each swatch readable",
+  "verdict": "FAIL",
+  "evidence": "White-on-accent contrast: blue 4.7, purple/pink 3.52, orange 2.2, green 2.02, sky 1.72; appkit always white text on accent",
+  "notes": "4 of 6 accents unreadable for primary buttons."
+ },
+ {
+  "id": "S17-013",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 High Contrast whole-shell pass",
+  "verdict": "FAIL",
+  "evidence": "HC shell readable overall (17-high-contrast.png) BUT calendar today '20' white/pale on yellow, near-invisible",
+  "notes": ""
+ },
+ {
+  "id": "S17-014",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 audit-hardcoded / settings-wiring / spacing / card-padding / broken-spaces / glyphs / icons-per-pack / text-scale / gtk-surfaces / privacy scripts green",
+  "verdict": "FAIL",
+  "evidence": "Green: hardcoded, settings-wiring (112 controls), spacing, card-padding, glyphs, icons-per-pack, text-scale, privacy. audit-gtk-surfaces exit 0 while printing 2 BLOCKERs. broken-spaces on shots-C exit 1 (HC pure black, FeatherPad white 18.2%) and it did NOT catch invisible banners/grey sheets",
+  "notes": "Gates green != correct."
+ },
+ {
+  "id": "S17-015",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 unit tests green, count recorded",
+  "verdict": "PASS",
+  "evidence": "cargo test --workspace: 630 passed 0 failed, no recompile (fresh HEAD builds)",
+  "notes": ""
+ },
+ {
+  "id": "S17-016",
+  "section": 17,
+  "item": "Tokens/Gates \u2014 daily-driver and current proof scripts green, named",
+  "verdict": "UNTESTABLE",
+  "evidence": "daily-driver (Firefox, full session) not run: RAM tight, parallel batches, no full rebuild instruction",
+  "notes": "Must run before release."
+ },
+ {
+  "id": "S18-001",
+  "section": 18,
+  "item": "Performance \u2014 cold boot to greeter, login to usable desktop timed",
+  "verdict": "UNTESTABLE",
+  "evidence": "No QEMU boot. Session start to dock/panel/widgets 2.58s debug binaries, taskset 0,1, shared host",
+  "notes": ""
+ },
+ {
+  "id": "S18-002",
+  "section": 18,
+  "item": "Performance \u2014 idle CPU/RAM 5 minutes; no spin",
+  "verdict": "PASS",
+  "evidence": "180s idle (not 5min): total 3.46% of one core all :93 procs, panel 1.04 dock 0.88 wm 0.53; RSS 177.7MB incl dbus/portal; no spin",
+  "notes": "Debug, shared CPU, comp-off 1280x720."
+ },
+ {
+  "id": "S18-003",
+  "section": 18,
+  "item": "Performance \u2014 Dock magnification fps/latency measured low-spec, compositor-off",
+  "verdict": "UNTESTABLE",
+  "evidence": "Dock hover sweep completed, no fps instrumentation captured; window geometry unchanged",
+  "notes": "Needs frame timing on QEMU/RDP."
+ },
+ {
+  "id": "S18-004",
+  "section": 18,
+  "item": "Performance \u2014 window drag/resize fps, no tearing claim beyond evidence",
+  "verdict": "UNTESTABLE",
+  "evidence": "Synthetic drag grab missed titlebar, no honest fps; no tearing claim made",
+  "notes": ""
+ },
+ {
+  "id": "S18-005",
+  "section": 18,
+  "item": "Performance \u2014 Markpad/Moonlight/Deck open times with many apps/windows",
+  "verdict": "PASS",
+  "evidence": "Markpad visible 0.47s, Moonlight 0.31s, Deck shot at 1.31s; ANIM markpad 8f/283ms moonlight 8f/218ms deck 8f/332ms",
+  "notes": "Few apps/windows, debug."
+ },
+ {
+  "id": "S18-006",
+  "section": 18,
+  "item": "Performance \u2014 Settings Wallpaper and Storage page times",
+  "verdict": "UNTESTABLE",
+  "evidence": "Settings launch 1.05s; Wallpaper/Storage page times not isolated",
+  "notes": ""
+ },
+ {
+  "id": "S18-007",
+  "section": 18,
+  "item": "Performance \u2014 Minder 1000-file folder, Photos large library, Notes long note",
+  "verdict": "PASS",
+  "evidence": "Minder 1000-file folder window 1.09s, scroll responsive (18-minder-1000.png)",
+  "notes": "Photos large library + long note not tested."
+ },
+ {
+  "id": "S18-008",
+  "section": 18,
+  "item": "Performance \u2014 10 apps open at once on 4 GB: switching, RAM, no OOM",
+  "verdict": "PASS",
+  "evidence": "10 own apps at once: all alive, 322.8MB RSS apps, Alt+Tab responded, no OOM",
+  "notes": "Host not capped at 4GB; taskset 2 cores."
+ },
+ {
+  "id": "S18-009",
+  "section": 18,
+  "item": "Performance \u2014 animations on vs Reduce Motion vs off: timing and correctness",
+  "verdict": "PASS",
+  "evidence": "ANIM_DONE banners/widgets 4-14 frames per ~280-354ms (~15-45fps debug shared); Reduce Motion instant in code",
+  "notes": "Notice Center 3 frames; comp-off banner invisible regardless."
+ },
+ {
+  "id": "S18-010",
+  "section": 18,
+  "item": "Performance \u2014 long session soak: open/close apps repeatedly, RAM growth checked",
+  "verdict": "PASS",
+  "evidence": "8 open/close cycles: session RSS 190.7 -> 190.8MB",
+  "notes": "Short soak only."
+ },
+ {
+  "id": "S18-011",
+  "section": 18,
+  "item": "Performance \u2014 previous release regressions: every owner-reported defect from STATUS.md retested in owner's configuration",
+  "verdict": "UNTESTABLE",
+  "evidence": "Owner QEMU/RDP configuration not available in batch; Dock-over-menu and banner defects are in owner class",
+  "notes": "His retest required."
+ },
+ {
+  "id": "S18-012",
+  "section": 18,
+  "item": "Performance \u2014 known limits list: each still true, none silently worsened",
+  "verdict": "FAIL",
+  "evidence": "Documented limits mostly true, but invisible comp-off banners, window-capture=full, Esc-dead region, same-second overwrite, private file clipboard are NOT in known-limits list",
+  "notes": ""
+ },
+ {
+  "id": "S18-013",
+  "section": 18,
+  "item": "Performance \u2014 release notes claims: every claim has a row above with evidence",
+  "verdict": "FAIL",
+  "evidence": "No release notes for held release to map; STATUS claims 'DRAWN stacked banners' and portal/screenshot completeness contradicted above",
+  "notes": ""
+ },
+ {
+  "id": "S19-001",
+  "section": 19,
+  "item": "All FAILs fixed and retested",
+  "verdict": "UNTESTABLE",
+  "evidence": "Phase 1 only; FAILs not fixed or retested yet",
+  "notes": "Pending Phase 2."
+ },
+ {
+  "id": "S19-002",
+  "section": 19,
+  "item": "No unchecked rows",
+  "verdict": "UNTESTABLE",
+  "evidence": "Batch C complete 133/133; other batches pending at write time",
+  "notes": ""
+ },
+ {
+  "id": "S19-003",
+  "section": 19,
+  "item": "Owner test",
+  "verdict": "UNTESTABLE",
+  "evidence": "Owner has not tested this artifact; his retest is the gate",
+  "notes": ""
+ },
+ {
+  "id": "S19-004",
+  "section": 19,
+  "item": "Release decision",
+  "verdict": "NA",
+  "evidence": "Release held, no new explicit release order; no bump/tag/publish done",
+  "notes": ""
+ }
+]

@@ -111,15 +111,42 @@ pub fn convert(query: &str) -> Option<(f64, String, f64, String)> {
 
 // --- Files ---------------------------------------------------------------------
 
-/// Bounded filename search under `base` (skips hidden dirs and common
-/// build/cache dirs). Case-insensitive substring match.
+/// Match quality for ranking (2026-12-20 audit S6-020: "ma"
+/// ranked ImageMagick before Maps because results were in
+/// scan order). Lower is better: 0 exact, 1 prefix, 2 a word
+/// inside the name starts with the query, 3 plain substring.
+/// None = no match. Ties break on shorter name, then
+/// alphabetically, so ranking is deterministic.
+pub fn match_rank(name: &str, ql: &str) -> Option<(u8, usize, String)> {
+    let n = name.to_lowercase();
+    if !n.contains(ql) {
+        return None;
+    }
+    let class = if n == ql {
+        0
+    } else if n.starts_with(ql) {
+        1
+    } else if n.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.starts_with(ql)) {
+        2
+    } else {
+        3
+    };
+    Some((class, n.chars().count(), n))
+}
+
+/// Bounded filename search under `base` (skips hidden dirs and
+/// common build/cache dirs; hidden FILES in visible dirs are
+/// excluded too — audit cross-note). Case-insensitive
+/// substring match, ranked by match_rank (S6-020): the walk
+/// collects well past `limit` before ranking, so a prefix hit
+/// found late still beats an early substring hit.
 pub fn search_files(base: &std::path::Path, query: &str, limit: usize) -> Vec<std::path::PathBuf> {
     let q = query.to_lowercase();
-    let mut out = Vec::new();
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
-        if out.len() >= limit || visited > 20000 {
+        if out.len() >= 500 || visited > 20000 {
             break;
         }
         let entries = match std::fs::read_dir(&dir) {
@@ -135,15 +162,74 @@ pub fn search_files(base: &std::path::Path, query: &str, limit: usize) -> Vec<st
                 if !name.starts_with('.') && !["target", "node_modules", ".git"].contains(&name.as_str()) {
                     stack.push(path);
                 }
-            } else if name.to_lowercase().contains(&q) {
+            } else if !name.starts_with('.') && name.to_lowercase().contains(&q) {
                 out.push(path);
-                if out.len() >= limit {
-                    break;
-                }
             }
         }
     }
+    out.sort_by(|a, b| {
+        let key = |p: &std::path::PathBuf| {
+            match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
+                .unwrap_or((9, 0, String::new()))
+        };
+        key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+    });
+    out.truncate(limit);
     out
+}
+
+/// Notes search (2026-12-20 audit S6-016): notes are Markdown
+/// under ~/.local/share/markhor/notes (folders = subdirs,
+/// dot-dirs are app state). Match the file/title name OR the
+/// note CONTENT (bounded read), name hits first. Returns
+/// (path, content_snippet) — the snippet is the matching line
+/// trimmed, empty for a pure name hit, so Moonlight can show
+/// why a content hit matched. Recently Deleted (a dot-dir in
+/// the store, or a "trash" folder) is never surfaced.
+pub fn search_notes(base: &std::path::Path, query: &str, limit: usize) -> Vec<(std::path::PathBuf, String)> {
+    let ql = query.to_lowercase();
+    let mut name_hits: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let mut body_hits: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited > 5000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if !name.starts_with('.') && !name.eq_ignore_ascii_case("trash") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if name.starts_with('.') || !(name.ends_with(".md") || name.ends_with(".txt")) {
+                continue;
+            }
+            if name.to_lowercase().contains(&ql) {
+                name_hits.push((path, String::new()));
+                continue;
+            }
+            // Bounded content read: a note is text; 256 KiB is
+            // far past any real note and caps a pathological file.
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(256 * 1024)]);
+            if let Some(line) = text.lines().find(|l| l.to_lowercase().contains(&ql)) {
+                let line = line.trim().trim_start_matches('#').trim();
+                let snippet: String = line.chars().take(80).collect();
+                body_hits.push((path, snippet));
+            }
+        }
+    }
+    name_hits.sort();
+    body_hits.sort();
+    name_hits.extend(body_hits);
+    name_hits.truncate(limit);
+    name_hits
 }
 
 /// Moonlight contacts match (v0.0.98): every contact in the
@@ -229,8 +315,16 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
         }
     }
     let ql = q.to_lowercase();
-    for app in apps.iter().filter(|_| want_apps) {
-        if app.name.to_lowercase().contains(&ql) {
+    if want_apps {
+        // S6-020: rank ALL matching apps (exact/prefix/word/
+        // substring), never scan order; cap apps at 6 on their
+        // own (a calc result used to eat an app slot).
+        let mut ranked: Vec<((u8, usize, String), &markhor_core::apps::AppEntry)> = apps
+            .iter()
+            .filter_map(|a| match_rank(&a.name, &ql).map(|r| (r, a)))
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, app) in ranked.into_iter().take(6) {
             out.push(ResultItem {
                 kind: "app".into(),
                 title: app.name.clone(),
@@ -241,9 +335,6 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
                 action: format!("appid:{}", app.id),
             });
         }
-        if out.len() >= 6 {
-            break;
-        }
     }
     if q.len() >= 2 && want_files {
         // Notes live under ~/.local/share (a hidden path the
@@ -251,11 +342,15 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
         // Moonlight finds notes by their file/title name.
         let notes_dir = home.join(".local/share/markhor/notes");
         if notes_dir.is_dir() {
-            for path in search_files(&notes_dir, q, 3) {
+            for (path, snippet) in search_notes(&notes_dir, q, 3) {
                 out.push(ResultItem {
                     kind: "file".into(),
-                    title: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                    subtitle: "Notes".into(),
+                    title: path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
+                    subtitle: if snippet.is_empty() {
+                        "Notes".into()
+                    } else {
+                        format!("Notes · {}", snippet)
+                    },
                     action: path.to_string_lossy().to_string(),
                 });
             }
@@ -323,6 +418,34 @@ mod tests {
         std::fs::write(dir.join("Moonlight Notes.txt"), b"x").unwrap();
         let hits = search_files(&dir, "moonlight", 5);
         assert_eq!(hits.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ranking_prefix_beats_substring() {
+        // S6-020: "ma" must put Maps/Markhor Store before ImageMagick.
+        let mut names = vec!["ImageMagick", "Markhor Store", "Maps", "Ma", "Disk Manager"];
+        names.sort_by_key(|n| match_rank(n, "ma").unwrap());
+        assert_eq!(names, vec!["Ma", "Maps", "Markhor Store", "Disk Manager", "ImageMagick"]);
+        assert!(match_rank("Clock", "ma").is_none());
+    }
+
+    #[test]
+    fn notes_content_search() {
+        // S6-016: a word only in the note body must be found,
+        // name hits first, trash/dot-dirs never.
+        let dir = std::env::temp_dir().join(format!("markhor-notes-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Work")).unwrap();
+        std::fs::create_dir_all(dir.join(".trash")).unwrap();
+        std::fs::write(dir.join("zebra-ideas.md"), "# Ideas\nthe secretcontentword lives here\n").unwrap();
+        std::fs::write(dir.join("Work/secretcontentword-plan.md"), "plain").unwrap();
+        std::fs::write(dir.join(".trash/gone.md"), "secretcontentword").unwrap();
+        let hits = search_notes(&dir, "secretcontentword", 5);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits[0].0.ends_with("secretcontentword-plan.md")); // name first
+        assert!(hits[1].0.ends_with("zebra-ideas.md"));
+        assert!(hits[1].1.contains("secretcontentword"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

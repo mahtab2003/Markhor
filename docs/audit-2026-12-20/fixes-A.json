@@ -1,0 +1,128 @@
+[
+ {
+  "id": "S0-010",
+  "status": "REMAINING",
+  "evidence": "WM titlebar scales with font (28@11pt, >=40@20pt, unit text20_geometry_grows); Deck pills/labels scale",
+  "notes": "Widgets/calendar/Settings 20pt are other batches' crates \u2014 row not fully closed by A"
+ },
+ {
+  "id": "S1-010",
+  "status": "FIXED",
+  "evidence": "Xvfb :91 kill -9 WM: Alpha+Beta alive on root, new WM re-adopted both, active set, Alpha 400x280+100,128 (shots-fixes-A/adopted.png)",
+  "notes": "Root causes: no X save-set + reparent UnmapNotify read as withdrawal + unframe destroyed live client; all three fixed"
+ },
+ {
+  "id": "S1-011",
+  "status": "FIXED",
+  "evidence": "Autostart uses core apps::tokenise_exec (quote-aware, existing tokenise_exec_honours_quotes test passes)",
+  "notes": "Not live-session retested"
+ },
+ {
+  "id": "S1-014",
+  "status": "FIXED",
+  "evidence": "proc_running: same uid + same DISPLAY + State not Z/X",
+  "notes": "Code-verified; zombie live test not run"
+ },
+ {
+  "id": "S1-017",
+  "status": "FIXED",
+  "evidence": "Live: confirm-logout dialog shown (confirm.png), Esc closes, session only logs out on confirmed:true (dialog Log Out / markhorctl session logout --yes); WM unreachable = direct escape hatch",
+  "notes": "Panel (B) needs no change: its unconfirmed logout now opens this dialog"
+ },
+ {
+  "id": "S1-018",
+  "status": "FIXED",
+  "evidence": "places_count in wm.toml; live WM started with places_count=6 -> _NET_NUMBER_OF_DESKTOPS=6; add/remove persist",
+  "notes": ""
+ },
+ {
+  "id": "S1-023",
+  "status": "FIXED",
+  "evidence": "Live: markhorctl wm boguscmd -> {ok:false,unknown cmd} rc=1; WM IPC synchronous; show-desktop implemented",
+  "notes": "markhorctl exits 1 on any ok:false"
+ },
+ {
+  "id": "S2-010",
+  "status": "FIXED",
+  "evidence": "Live: fullscreen 1280x720+0,0 (was 692+titlebar), restore exact; initial _NET_WM_STATE_FULLSCREEN client 1280x720+0,0; fullscreen frame raised above ABOVE shell",
+  "notes": "No titlebar strip in fullscreen; Esc/keys remain app's"
+ },
+ {
+  "id": "S2-015",
+  "status": "FIXED",
+  "evidence": "Live: tile left 640x664, same tile again -> 400x280+100,128; tile right + tile none -> exact restore; drag>8px untiles at saved size (code)",
+  "notes": "Tiled flag; saved geometry never overwritten by tiling/save_geo"
+ },
+ {
+  "id": "S2-017",
+  "status": "FIXED",
+  "evidence": "Live: parent activate -> stacking Above,Alpha,Dlg (dialog above parent)",
+  "notes": "Transient group in focus()"
+ },
+ {
+  "id": "S2-018",
+  "status": "FIXED",
+  "evidence": "Live: initial ABOVE preserved in _NET_WM_STATE; framed above/utility re-raised (state is on client, old scan only saw root frames)",
+  "notes": "Client-message ABOVE add/remove/toggle honoured"
+ },
+ {
+  "id": "S2-020",
+  "status": "FIXED",
+  "evidence": "Live: wmctrl -m Name: markhor-wm (CHECK was CARDINAL not WINDOW); DESKTOP_GEOMETRY 1280,720; VIEWPORT+WORKAREA per desktop (6)",
+  "notes": ""
+ },
+ {
+  "id": "S2-030",
+  "status": "FIXED",
+  "evidence": "Live: 3 seeded items rendered right-side with real icons/labels (icons.png), IPC desktop-icons lists them, double-click notes.txt -> DESKTOP_ICON_OPEN; select, drag-reposition persisted desktop-icons.json, wm.toml desktop_icons=false hides, dirs open Files, files xdg-open",
+  "notes": "Settings toggle UI not in A crates (token exists); no icon rename/context menu/trash"
+ },
+ {
+  "id": "S3-002",
+  "status": "FIXED",
+  "evidence": "Comp-off GetImage root (blurred backdrop) + frames, alpha forced opaque; deck2.png real red/green thumbnails",
+  "notes": "Occluded/other-Place windows may be stale/icon on bare server \u2014 inherent comp-off"
+ },
+ {
+  "id": "S3-003",
+  "status": "FIXED",
+  "evidence": "deck.png: 'Other \u2014 Place 2' tile present; click switches Place then focuses",
+  "notes": ""
+ },
+ {
+  "id": "S3-005",
+  "status": "FIXED",
+  "evidence": "deck_grid() scales cols/tile; unit 11/20@1280x720,6@1024x600 fit; deck.png 12 tiles all on-screen",
+  "notes": ""
+ },
+ {
+  "id": "S3-016",
+  "status": "FIXED",
+  "evidence": "Pills/labels/top offset scale with font (unit: 20pt pill >+50px wider, >=44 tall)",
+  "notes": "Not screenshot-tested at 20pt"
+ },
+ {
+  "id": "S15-019",
+  "status": "FIXED",
+  "evidence": "Live: Ctrl+Q closed markhor-calculator-class client (per-client grab, first-party only; terminals/foreign keep Ctrl+Q)",
+  "notes": "WM_DELETE to active window, not multi-window app quit; appkit may still add its own"
+ },
+ {
+  "id": "S15-020",
+  "status": "REMAINING",
+  "evidence": "Screenshot Esc is markhor-screenshot (batch C), not WM/session",
+  "notes": "Left to C per task"
+ },
+ {
+  "id": "S15-021",
+  "status": "FIXED",
+  "evidence": "Live log: KEYBIND_CONFLICT launchpad and spotlight both bound to ctrl+alt+k; launchpad keeps it + notify-send best-effort; core keybinds::set() refuses conflicts by name",
+  "notes": "Settings must surface set() Err (other batch)"
+ },
+ {
+  "id": "S15-022",
+  "status": "FIXED",
+  "evidence": "Live: XF86AudioRaiseVolume/MonBrightnessUp fired (MEDIA_KEY ... no device in Xvfb); volume/mute/brightness via core hw, play/next/prev/stop via playerctl",
+  "notes": "No OSD; playerctl may be absent (logged)"
+ }
+]

@@ -123,6 +123,21 @@ if [ -f "$TCFG" ] && grep -Eq '^[[:space:]]*show_menubar[[:space:]]*=[[:space:]]
     MENUBAR_FLAG=--show-menubar
 fi
 
+# Fallback if xfce4-terminal is absent (--no-install-recommends
+# used to break Terminal entirely): any X terminal, plain shell.
+if ! command -v xfce4-terminal >/dev/null 2>&1; then
+    for t in x-terminal-emulator gnome-terminal konsole alacritty kitty foot xterm; do
+        if command -v "$t" >/dev/null 2>&1; then
+            echo "markhor-terminal: xfce4-terminal not installed — opening $t" >&2
+            [ -n "$WORKDIR" ] && cd "$WORKDIR" 2>/dev/null
+            # shellcheck disable=SC2086
+            exec "$t" -e $SHELL_CMD
+        fi
+    done
+    echo "markhor-terminal: no terminal emulator installed (install xfce4-terminal)" >&2
+    exit 1
+fi
+
 # xfce4-terminal arguments shared by every window path.
 set -- --disable-server "$MENUBAR_FLAG"
 [ -n "$WORKDIR" ] && set -- "$@" --working-directory="$WORKDIR"

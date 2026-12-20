@@ -63,6 +63,8 @@ struct Palette {
     min: String,
     max: String,
     dark: bool,
+    on_accent: String,
+    on_selection: String,
 }
 
 fn palette(t: &Theme) -> Palette {
@@ -80,6 +82,8 @@ fn palette(t: &Theme) -> Palette {
         min: hex(&c.traffic_min, "#febc2e"),
         max: hex(&c.traffic_max, "#28c840"),
         dark: t.mode != "light",
+        on_accent: crate::readable_on_hex(&hex(&c.accent, "#0071e3")).into(),
+        on_selection: crate::readable_on_hex(&hex(&c.selection, "#0071e3")).into(),
     }
 }
 
@@ -98,7 +102,9 @@ fn defines(p: &Palette) -> String {
          @define-color theme_bg_color {bg};\n@define-color theme_fg_color {text};\n\
          @define-color theme_base_color {surface};\n@define-color theme_text_color {text};\n\
          @define-color theme_selected_bg_color {selection};\n\
-         @define-color theme_selected_fg_color #ffffff;\n\
+         @define-color theme_selected_fg_color {on_selection};\n\
+         @define-color markhor_on_accent {on_accent};\n\
+         @define-color markhor_on_selection {on_selection};\n\
          @define-color insensitive_bg_color {bg};\n@define-color insensitive_fg_color {secondary};\n\
          @define-color insensitive_base_color {bg};\n\
          @define-color theme_unfocused_bg_color {bg};\n@define-color theme_unfocused_fg_color {secondary};\n\
@@ -118,6 +124,7 @@ fn defines(p: &Palette) -> String {
         bg = p.bg, surface = p.surface, text = p.text,
         secondary = p.secondary, accent = p.accent,
         border = p.border, selection = p.selection, menu = p.menu,
+        on_accent = p.on_accent, on_selection = p.on_selection,
     )
 }
 
@@ -136,10 +143,11 @@ pub fn user_overrides(theme: &Theme, gtk4: bool) -> String {
     let p = palette(theme);
     let mut out = format!(
         "textview, textview text, .view {{ background-color: {surface}; color: {text}; }}\n\
-         textview text selection {{ background-color: {selection}; color: #ffffff; }}\n\
+         textview text selection {{ background-color: {selection}; color: {on_selection}; }}\n\
          textview border {{ background-color: {bg}; color: {secondary}; }}\n",
         surface = p.surface, text = p.text, bg = p.bg,
-        secondary = p.secondary, selection = p.selection);
+        secondary = p.secondary, selection = p.selection,
+        on_selection = p.on_selection);
     if gtk4 {
         // Compositor-off GTK4 popovers showed a black slab:
         // the shadow margin of an ARGB window with nothing
@@ -187,9 +195,9 @@ button {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; padding: 4px 12px; \
   min-height: {bh}px; box-shadow: none; }}\n\
 button:hover {{ border-color: @markhor_accent; }}\n\
-button:active, button:checked {{ background-color: @markhor_accent; color: #ffffff; }}\n\
-button.suggested-action {{ background-color: @markhor_accent; color: #ffffff; border-color: @markhor_accent; }}\n\
-button.destructive-action {{ background-color: #ff3b30; color: #ffffff; border-color: #ff3b30; }}\n\
+button:active, button:checked {{ background-color: @markhor_accent; color: @markhor_on_accent; }}\n\
+button.suggested-action {{ background-color: @markhor_accent; color: @markhor_on_accent; border-color: @markhor_accent; }}\n\
+button.destructive-action {{ background-color: #ff3b30; color: #000000; border-color: #ff3b30; }}\n\
 button:disabled, entry:disabled {{ opacity: 0.45; }}\n\
 entry, spinbutton, combobox button {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; min-height: {fh}px; padding: 2px 8px; }}\n\
@@ -197,10 +205,10 @@ entry:focus {{ border-color: @markhor_accent; box-shadow: 0 0 0 2px alpha(@markh
 menu, .menu, popover, popover.background {{ background-color: @markhor_menu; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {mr}px; padding: 4px; }}\n\
 menuitem, modelbutton {{ border-radius: {sr}px; padding: 4px 10px; min-height: {mh}px; }}\n\
-menuitem:hover, modelbutton:hover {{ background-color: @markhor_accent; color: #ffffff; }}\n\
+menuitem:hover, modelbutton:hover {{ background-color: @markhor_accent; color: @markhor_on_accent; }}\n\
 treeview, list, iconview {{ background-color: @markhor_surface; color: @markhor_text; }}\n\
 treeview:selected, list row:selected, iconview:selected, \
-textview selection, entry selection {{ background-color: @markhor_selection; color: #ffffff; }}\n\
+textview selection, entry selection {{ background-color: @markhor_selection; color: @markhor_on_selection; }}\n\
 notebook > header {{ background-color: @markhor_bg; border-color: @markhor_border; }}\n\
 notebook tab {{ border-radius: {r}px {r}px 0 0; padding: 4px 12px; }}\n\
 notebook tab:checked {{ background-color: @markhor_surface; color: @markhor_text; }}\n\
@@ -214,10 +222,10 @@ switch slider {{ min-width: 18px; min-height: 18px; border-radius: 50%; \
 switch:checked {{ background-color: @markhor_accent; }}\n\
 check, radio {{ min-width: 16px; min-height: 16px; \
   border: 1px solid @markhor_border; border-radius: 4px; \
-  background-color: @markhor_surface; color: #ffffff; }}
+  background-color: @markhor_surface; color: @markhor_on_accent; }}
 radio {{ border-radius: 50%; }}
 check:checked, radio:checked {{ background-color: @markhor_accent; \
-  border-color: @markhor_accent; color: #ffffff; }}\n\
+  border-color: @markhor_accent; color: @markhor_on_accent; }}\n\
 progressbar progress, scale highlight {{ background-color: @markhor_accent; }}\n\
 infobar, .app-notification {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; }}\n\
@@ -270,7 +278,7 @@ button {{ background-color: @card_bg_color; color: @card_fg_color; \
 button:hover {{ border-color: @accent_color; }}\n\
 button:active, button:checked, button.suggested-action {{ \
   background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
-button.destructive-action {{ background-color: #ff3b30; color: #ffffff; }}\n\
+button.destructive-action {{ background-color: #ff3b30; color: #000000; }}\n\
 entry, spinbutton {{ background-color: @view_bg_color; color: @view_fg_color; \
   border: 1px solid @markhor_border; border-radius: {r}px; min-height: {fh}px; padding: 2px 8px; }}\n\
 entry:focus-within {{ border-color: @accent_color; }}\n\
@@ -313,7 +321,7 @@ pub fn libadwaita_defines(theme: &Theme) -> String {
     format!(
         "@define-color accent_color {accent};\n\
          @define-color accent_bg_color {accent};\n\
-         @define-color accent_fg_color #ffffff;\n\
+         @define-color accent_fg_color {on_accent};\n\
          @define-color window_bg_color {bg};\n\
          @define-color window_fg_color {text};\n\
          @define-color view_bg_color {surface};\n\
@@ -329,9 +337,9 @@ pub fn libadwaita_defines(theme: &Theme) -> String {
          @define-color sidebar_bg_color {bg};\n\
          @define-color sidebar_fg_color {text};\n\
          @define-color destructive_bg_color #ff3b30;\n\
-         @define-color destructive_fg_color #ffffff;\n",
+         @define-color destructive_fg_color #000000;\n",
         accent = p.accent, bg = p.bg, text = p.text,
-        surface = p.surface, menu = p.menu,
+        surface = p.surface, menu = p.menu, on_accent = p.on_accent,
     )
 }
 
@@ -534,6 +542,58 @@ fn write_settings_ini(home: &std::path::Path, theme: &Theme,
 /// shell's dark mode. Escape hatch off: marked block
 /// removed, theme files left (unreferenced — XSETTINGS
 /// publishes Adwaita). Returns a log line.
+/// Qt colour scheme (qt5ct/qt6ct format) from the same
+/// tokens, S16-013. The session's default Qt path is the
+/// gtk3 platform theme (which reads the named colours
+/// above and covers Qt5+Qt6 with one env var); this scheme
+/// is the real fallback for qt5ct/qt6ct users and for a
+/// session that switches platform theme. 21 QPalette roles
+/// in qt5ct order, #AARRGGBB. An app's OWN editor scheme
+/// (FeatherPad syntax colours) is still the app's — no
+/// platform theme can recolour it, recorded in
+/// docs/KNOWN-LIMITS.md.
+pub fn qt_color_scheme(theme: &Theme) -> String {
+    let p = palette(theme);
+    let a = |h: &str| format!("#ff{}", &h[1..]);
+    // WindowText, Button, Light, Midlight, Dark, Mid, Text,
+    // BrightText, ButtonText, Base, Window, Shadow,
+    // Highlight, HighlightedText, Link, LinkVisited,
+    // AlternateBase, NoRole, ToolTipBase, ToolTipText,
+    // PlaceholderText
+    let active = [
+        &p.text, &p.surface, &p.surface, &p.border, &p.border,
+        &p.border, &p.text, &p.surface, &p.text, &p.surface,
+        &p.bg, &p.border, &p.accent, &p.on_accent, &p.accent,
+        &p.accent, &p.bg, &p.bg, &p.menu, &p.text, &p.secondary,
+    ];
+    let disabled: Vec<&String> = active.iter().enumerate()
+        .map(|(i, c)| if matches!(i, 0 | 6 | 8 | 19) { &p.secondary } else { *c })
+        .collect();
+    let join = |v: &[&String]| v.iter().map(|c| a(c)).collect::<Vec<_>>().join(", ");
+    format!("[ColorScheme]\nactive_colors={}\ndisabled_colors={}\ninactive_colors={}\n",
+        join(&active), join(&disabled), join(&active))
+}
+
+fn install_qt_schemes(home: &std::path::Path, theme: &Theme) {
+    let scheme = qt_color_scheme(theme);
+    for tool in ["qt5ct", "qt6ct"] {
+        let dir = home.join(format!(".config/{}/colors", tool));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Markhor.conf");
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(scheme.as_str()) {
+            let _ = std::fs::write(&path, &scheme);
+        }
+        // Point a FRESH qt*ct config at our scheme; an
+        // existing user config is never rewritten.
+        let cfg = home.join(format!(".config/{}/{}.conf", tool, tool));
+        if !cfg.exists() {
+            let _ = std::fs::write(&cfg, format!(
+                "[Appearance]\ncolor_scheme_path={}\ncustom_palette=true\nicon_theme={}\nstyle=Fusion\n",
+                path.display(), theme.icon_theme));
+        }
+    }
+}
+
 pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
     -> Result<String, String>
 {
@@ -605,6 +665,7 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
         }
     }
     write_settings_ini(home, theme, m)?;
+    install_qt_schemes(home, theme);
     Ok(format!(
         "GTK_THEME_OK name=Markhor mode={} accent={} dark={}",
         theme.mode, theme.colors.accent,

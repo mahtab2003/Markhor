@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Markhor Sheets
+Comment=File, print and password sheets for other apps
+Exec=markhor-portal
+Icon=markhor-files
+Terminal=false
+NoDisplay=true
+Categories=Utility;

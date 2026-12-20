@@ -1,0 +1,824 @@
+[
+ {
+  "id": "S14-001",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Sharing line huge literal gap/orphan 'off' (settings ~8610).",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-002",
+  "verdict": "PASS",
+  "evidence": "Geom actions for about/software-update/storage/language/date-time/appearance/users/network/printers/privacy; common page: dispatch.",
+  "notes": "Not every row individually clicked live."
+ },
+ {
+  "id": "S14-003",
+  "verdict": "FAIL",
+  "evidence": "Version/mode/storage real (root 1.4/8.1GB matched df). Date&Time 'System default' though /etc/timezone=Etc/UTC: timedatectl in painter, no /etc/timezone fallback; subprocess per paint.",
+  "notes": "Timezone not real in observed env."
+ },
+ {
+  "id": "S14-004",
+  "verdict": "PASS",
+  "evidence": "SSH/SMB off matched no sshd/smbd; systemctl is-active.",
+  "notes": "Query failure also falls through to 'off', not unknown."
+ },
+ {
+  "id": "S14-005",
+  "verdict": "FAIL",
+  "evidence": "No login-items count or row on General (live + painter ~8554-8625).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-006",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-007",
+  "verdict": "PASS",
+  "evidence": "Modal Light/Dark/High Contrast+preview+Cancel/Apply; Dark applied live, theme.toml dark, daemon GTK_THEME_OK/XSETTINGS_UPDATED.",
+  "notes": "HC seen not applied; 'Current: light' raw lowercase."
+ },
+ {
+  "id": "S14-008",
+  "verdict": "FAIL",
+  "evidence": "Purple swatch wrote accent/selection #bf5af2. Custom opens portal chooser (hex/RGB) but large opaque grey slab offset compositor-off (modal-accent-custom.png).",
+  "notes": "Broken space; custom confirm not completed."
+ },
+ {
+  "id": "S14-009",
+  "verdict": "FAIL",
+  "evidence": "Stepper wrote font_size=13.0, clamp 10-20; at 20 layout breaks (font20 shots).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-010",
+  "verdict": "PASS",
+  "evidence": "1563 families, search, own-font preview, Cancel unchanged; font_family consumed appkit + Gtk/FontName (gtk.rs:504, theme:1894).",
+  "notes": "Apply not live-clicked; odd dingbat families listed."
+ },
+ {
+  "id": "S14-011",
+  "verdict": "PASS",
+  "evidence": "Wallpaper row/action present, Highlands shown.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-012",
+  "verdict": "PASS",
+  "evidence": "7 themes; Down+Return wrote icon_theme=ubuntu-mono-dark.",
+  "notes": "Pack-icons-win code-traced only."
+ },
+ {
+  "id": "S14-013",
+  "verdict": "PASS",
+  "evidence": "Live off wrote mac_style_icons=false; consumer in icon resolution/wiring audit.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-014",
+  "verdict": "PASS",
+  "evidence": "Off wrote gtk_follow_theme=false; gtk.rs on=Markhor GTK3/4, off=Adwaita, HC=HighContrast; daemon regen+XSETTINGS live.",
+  "notes": "GTK app not launched this batch."
+ },
+ {
+  "id": "S14-015",
+  "verdict": "PASS",
+  "evidence": "Basic wrote terminal.toml + real xfce terminalrc/xfconf; apply_terminal_profile renders pro/basic templates.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-016",
+  "verdict": "PASS",
+  "evidence": "show_menubar=true, MiscMenubarDefault=TRUE.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-017",
+  "verdict": "UNTESTABLE",
+  "evidence": "Off wrote wm.toml comp_mode=off; WM ~5150 reads at start, COMP_DECISION, auto DRI probe.",
+  "notes": "Next-login/WM restart not exercised."
+ },
+ {
+  "id": "S14-018",
+  "verdict": "PASS",
+  "evidence": "Gallery Aurora L/D, Graphite, Rose, Forest, Midnight; code maps mode/accent/wallpaper; preset engine live-proven via Sahara.",
+  "notes": "Gallery tile not live-clicked."
+ },
+ {
+  "id": "S14-019",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-020",
+  "verdict": "PASS",
+  "evidence": "Sahara live: full theme+metrics written, UI repainted.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-021",
+  "verdict": "PASS",
+  "evidence": "Seeded #ff375f; Reset->Light+metrics removed; Revert restored #ff375f; save auditg.toml 6570B; empty name rejected.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-022",
+  "verdict": "PASS",
+  "evidence": "Unit: export/import byte-stable round-trip, bad preset rejected (theme tests 30 pass).",
+  "notes": "Live file-panel round-trip not done."
+ },
+ {
+  "id": "S14-023",
+  "verdict": "PASS",
+  "evidence": "te_apply_color rejects invalid hex writing nothing; hex/RGB/swatches traced; hex unit tests.",
+  "notes": "Live invalid-hex sample not done."
+ },
+ {
+  "id": "S14-024",
+  "verdict": "FAIL",
+  "evidence": "Writes surface_alpha; Dock/files/launcher/polkit use it, but panel comp-off forces alpha 1.0 (panel:830) - no effect on menu bar RDP/comp-off, no UI note.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-025",
+  "verdict": "PASS",
+  "evidence": "All Spacing tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-026",
+  "verdict": "PASS",
+  "evidence": "All Radii tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-027",
+  "verdict": "PASS",
+  "evidence": "All Rows/lists tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-028",
+  "verdict": "PASS",
+  "evidence": "All Typography tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-029",
+  "verdict": "FAIL",
+  "evidence": "Geometry dock_icon_size overridden: Dock base_icon()=dock.toml icon_size.unwrap_or(metrics) - once Dock stepper used, this slider no longer changes Dock size. Dead/conflicting control.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-030",
+  "verdict": "PASS",
+  "evidence": "All Panels/sidebars tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-031",
+  "verdict": "PASS",
+  "evidence": "All Effects tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics().",
+  "notes": "Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics."
+ },
+ {
+  "id": "S14-032",
+  "verdict": "PASS",
+  "evidence": "Dock stepper/magnification/auto-hide/reserve write dock.toml; Dock/WM consumers, reserve unit tests.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-033",
+  "verdict": "PASS",
+  "evidence": "Shared widgets model, master preserved; Weather live via Desktop&Dock wrote widgets.toml.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-034",
+  "verdict": "PASS",
+  "evidence": "Four corners; WM corner_actions polls corners.toml, fire_hot_corner all actions; top-left live.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-035",
+  "verdict": "PASS",
+  "evidence": "Menu Bar/Control Hub links present, page: dispatch.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-036",
+  "verdict": "PASS",
+  "evidence": "Settings repainted Dark/Sahara no relogin; daemon XSETTINGS; panel/Dock/apps poll LiveTheme.",
+  "notes": "Simultaneous panel+Dock+app visual not captured."
+ },
+ {
+  "id": "S14-037",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-038",
+  "verdict": "FAIL",
+  "evidence": "Highlands single night image; no Light/Dark/High Contrast variants (only Aurora pair).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-039",
+  "verdict": "PASS",
+  "evidence": "Own Choose a Picture panel: Home/Grid/List/search/Images/Cancel/Choose (wp-add-photo.png).",
+  "notes": "Choosing a file not live-completed."
+ },
+ {
+  "id": "S14-040",
+  "verdict": "PASS",
+  "evidence": "Set created recents, tiles 26->27, Recents section appeared.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-041",
+  "verdict": "PASS",
+  "evidence": "Fill/Fit/Stretch/Center/Tile; Fit preview+Background row live, Tile set live.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-042",
+  "verdict": "PASS",
+  "evidence": "Auto+8 swatches; green #1d5c3f in selection log.",
+  "notes": "Auto swatch unlabeled."
+ },
+ {
+  "id": "S14-043",
+  "verdict": "PASS",
+  "evidence": "This Place live wrote [space.0]; All Places store code/unit tests.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-044",
+  "verdict": "FAIL",
+  "evidence": "Toggle shown for all images but resolved_for_mode only Aurora pair/dark_file; UI never sets dark_file. Dead for Highlands/non-Aurora/custom; only persists on Set despite switch look.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-045",
+  "verdict": "PASS",
+  "evidence": "Cancel after Fit+bg+This Place+pair left no wallpapers.toml; Set wrote store+IPC reload.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-046",
+  "verdict": "UNTESTABLE",
+  "evidence": "26/27 tiles fast on VM, scroll ok.",
+  "notes": "Many wallpapers + low-spec timing not done."
+ },
+ {
+  "id": "S14-047",
+  "verdict": "PASS",
+  "evidence": "Saver preview blurred Highlands+clock; lock current_spec() Store::effective (lock:240).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-048",
+  "verdict": "PASS",
+  "evidence": "from_file_text preserves stored wallpaper; migration/provenance unit tests.",
+  "notes": "No actual upgrade run."
+ },
+ {
+  "id": "S14-049",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-050",
+  "verdict": "PASS",
+  "evidence": "Never default; + + wrote saver_idle_minutes=5.0; session reads fresh, 0=never.",
+  "notes": "Real idle timeout not waited."
+ },
+ {
+  "id": "S14-051",
+  "verdict": "UNTESTABLE",
+  "evidence": "Toggle writes require_password; saver dismisses to lock if set (code).",
+  "notes": "Password wake not end-to-end."
+ },
+ {
+  "id": "S14-052",
+  "verdict": "PASS",
+  "evidence": "Preview launched fullscreen saver, Esc dismissed (pw off).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-053",
+  "verdict": "PASS",
+  "evidence": "page:lockscreen action present.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-054",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Focus note justified broken: 'Focus silences notification / banners ... reads notify.toml'.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-055",
+  "verdict": "PASS",
+  "evidence": "dnd=true live; notify show_banner returns early if dnd(), sound inside banner so silenced too.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-056",
+  "verdict": "PASS",
+  "evidence": "Live: enabled=true start=1350 end=390 in notify.toml.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-057",
+  "verdict": "PASS",
+  "evidence": "Notifications link present.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-058",
+  "verdict": "PASS",
+  "evidence": "notify dnd() = manual OR focus_schedule_active (core:2776, midnight wrap, start==end never); show_banner gated.",
+  "notes": "Not live-clock tested; date subprocess per notification."
+ },
+ {
+  "id": "S14-059",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Font20 sliders shrink to stubs, duration rows clip/overlap; default two-column + button nearly touches next label.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-060",
+  "verdict": "PASS",
+  "evidence": "animations_enabled=false live; motion_ms/scaled_ms=0, Dock magnification/slide/bounce, WM, entrances all gated.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-061",
+  "verdict": "PASS",
+  "evidence": "animation_scale=0.4 (2.50x) live; motion_ms_perf consumer.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-062",
+  "verdict": "PASS",
+  "evidence": "intensity=0.15 live; effective_intensity in appkit/Dock bounce/lock/notify/WM.",
+  "notes": "Not literally every animation (magnification target, minimise path)."
+ },
+ {
+  "id": "S14-063",
+  "verdict": "PASS",
+  "evidence": "reduce_motion=true live; animations_on=false.",
+  "notes": "Fully off, not macOS crossfade-reduced."
+ },
+ {
+  "id": "S14-064",
+  "verdict": "FAIL",
+  "evidence": "Reduced claims 'opaque panels, no shadows, instant transitions' but remote_motion_scale=1.0 default, durations full (controls.rs comment admits), only 30fps cap. False description.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-065",
+  "verdict": "FAIL",
+  "evidence": "frame_fps=120 live, but reduced/Auto comp-off frame_interval uses remote_frame_fps=30 - 60/120 dead on RDP/comp-off unless Full, UI doesn't say.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-066",
+  "verdict": "PASS",
+  "evidence": "Live durations minimise360 Markpad280 popover210 menu180 banner300; consumers WM/launcher/Settings/appkit/notify.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-067",
+  "verdict": "PASS",
+  "evidence": "Mission340 Moonlight230 Control230 window260 Places340 live; Page consumer Settings/launcher/lock.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-068",
+  "verdict": "PASS",
+  "evidence": "Preview code uses minimise duration+intensity (settings:7920).",
+  "notes": "Not frame-measured."
+ },
+ {
+  "id": "S14-069",
+  "verdict": "PASS",
+  "evidence": "Comp-off slide_window/opaque motion paths in appkit/Dock/WM; animations not stripped comp-off.",
+  "notes": "Not measured live under load."
+ },
+ {
+  "id": "S14-070",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Read-only 'Position: Bottom' - no Left/Right/Bottom control.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-071",
+  "verdict": "PASS",
+  "evidence": "icon_size=52 live; Dock base_icon.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-072",
+  "verdict": "PASS",
+  "evidence": "magnification=true, dock_magnification=0.84; Dock target/smoothing.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-073",
+  "verdict": "PASS",
+  "evidence": "dock_alpha=0.47; comp-off blends toward wallpaper average, comp-on true alpha.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-074",
+  "verdict": "PASS",
+  "evidence": "dock_animation_ms=48; MotionKind::Dock smoothing.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-075",
+  "verdict": "PASS",
+  "evidence": "autohide anim 249ms, delay 250ms live; Dock slide/delay.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-076",
+  "verdict": "PASS",
+  "evidence": "dock_bounce=false, bounce_ms=263; Dock bounce gated animations_on.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-077",
+  "verdict": "PASS",
+  "evidence": "show_running=false live; Dock consumer.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-078",
+  "verdict": "PASS",
+  "evidence": "autohide=true live; Dock slide.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-079",
+  "verdict": "PASS",
+  "evidence": "WM reserve_space default false, unit tests band vs size/magnification/autohide.",
+  "notes": "Live click not cleanly proven."
+ },
+ {
+  "id": "S14-080",
+  "verdict": "PASS",
+  "evidence": "Modal 3 options; Magic Lamp wrote minimise_effect=genie; WM consumer.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-081",
+  "verdict": "PASS",
+  "evidence": "show_recents=false live; Dock consumer.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-082",
+  "verdict": "PASS",
+  "evidence": "Modal 6 actions, top-left=mission-control live; WM implements all corners/actions.",
+  "notes": "Not all live-fired."
+ },
+ {
+  "id": "S14-083",
+  "verdict": "PASS",
+  "evidence": "Weather live widgets=[clock,calendar,weather]; shared effective kinds.",
+  "notes": "Widget windows not launched."
+ },
+ {
+  "id": "S14-084",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-085",
+  "verdict": "PASS",
+  "evidence": "battery/wifi/sound=false live in panel.toml; panel consumers. Panel PANEL_READY.",
+  "notes": "No Bluetooth switch though panel has show_bluetooth."
+ },
+ {
+  "id": "S14-086",
+  "verdict": "PASS",
+  "evidence": "Moonlight/Control Hub switches present; panel show_spotlight/show_control_center.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-087",
+  "verdict": "PASS",
+  "evidence": "clock_seconds=true live; panel clock.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-088",
+  "verdict": "PASS",
+  "evidence": "clock_24h=false live; panel clock.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-089",
+  "verdict": "FAIL",
+  "evidence": "panel_alpha=0.9 live but panel:830 comp_off forces alpha 1.0 ignoring it - dead on RDP/comp-off. No way back to Theme sentinel.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-090",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-091",
+  "verdict": "PASS",
+  "evidence": "wifi/bluetooth off live control.toml; build_tiles filters show_<id> each open.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-092",
+  "verdict": "PASS",
+  "evidence": "night=false live; dark/focus tiles same filter.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-093",
+  "verdict": "PASS",
+  "evidence": "build_tiles() filter on every open/dispatch - hidden leaves hub.",
+  "notes": "Hub launch in bare Xvfb painted nothing (no session); code proof."
+ },
+ {
+  "id": "S14-094",
+  "verdict": "PASS",
+  "evidence": "'Reordering modules is not available yet (named deferred).'",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-095",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-096",
+  "verdict": "UNTESTABLE",
+  "evidence": "nmcli radio/rescan/connect/disconnect in core; pw cleared, never logged (argv to nmcli).",
+  "notes": "No NetworkManager/radio in VM; nmcli/rfkill not in .deb Depends/Recommends."
+ },
+ {
+  "id": "S14-097",
+  "verdict": "UNTESTABLE",
+  "evidence": "Saved+Forget with confirm, nmcli connection delete code.",
+  "notes": "No NetworkManager/radio in VM; nmcli/rfkill not in .deb Depends/Recommends."
+ },
+ {
+  "id": "S14-098",
+  "verdict": "PASS",
+  "evidence": "No VPN configured, honest text, does not invent credentials; up/down code exists.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-099",
+  "verdict": "FAIL",
+  "evidence": "Ethernet/MAC/gateway/DNS real but IP missing: ip -brief 'host0@if3' vs sysfs 'host0', parse_ip_brief lookup misses. Common veth/docker.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-100",
+  "verdict": "UNTESTABLE",
+  "evidence": "Validation code: SSID 1-32, pw 8+, nmcli hotspot; AP support via iw.",
+  "notes": "No NetworkManager/radio in VM; nmcli/rfkill not in .deb Depends/Recommends."
+ },
+ {
+  "id": "S14-101",
+  "verdict": "FAIL",
+  "evidence": "Proxy modal/host/port/Apply via gsettings with validation, BUT page prints raw env proxy incl. userinfo credentials (settings ~9473; verified present+userinfo, value not recorded). Screenshot/log leak. Apply also doesn't set mode=manual.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-102",
+  "verdict": "PASS",
+  "evidence": "'Wi-Fi power is not controllable here (no NetworkManager or rfkill)', no fake list.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-103",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-104",
+  "verdict": "UNTESTABLE",
+  "evidence": "bluetoothctl power/discoverable/pairable/--timeout scan/pair/connect/trust/remove + battery parse in core.",
+  "notes": "No controller/bluez in VM, not in .deb deps. Non-interactive pair has no agent - PIN/confirmation devices likely fail."
+ },
+ {
+  "id": "S14-105",
+  "verdict": "UNTESTABLE",
+  "evidence": "bluetoothctl power/discoverable/pairable/--timeout scan/pair/connect/trust/remove + battery parse in core.",
+  "notes": "No controller/bluez in VM, not in .deb deps. Non-interactive pair has no agent - PIN/confirmation devices likely fail."
+ },
+ {
+  "id": "S14-106",
+  "verdict": "UNTESTABLE",
+  "evidence": "bluetoothctl power/discoverable/pairable/--timeout scan/pair/connect/trust/remove + battery parse in core.",
+  "notes": "No controller/bluez in VM, not in .deb deps. Non-interactive pair has no agent - PIN/confirmation devices likely fail."
+ },
+ {
+  "id": "S14-107",
+  "verdict": "UNTESTABLE",
+  "evidence": "bluetoothctl power/discoverable/pairable/--timeout scan/pair/connect/trust/remove + battery parse in core.",
+  "notes": "No controller/bluez in VM, not in .deb deps. Non-interactive pair has no agent - PIN/confirmation devices likely fail."
+ },
+ {
+  "id": "S14-108",
+  "verdict": "UNTESTABLE",
+  "evidence": "bluetoothctl power/discoverable/pairable/--timeout scan/pair/connect/trust/remove + battery parse in core.",
+  "notes": "No controller/bluez in VM, not in .deb deps. Non-interactive pair has no agent - PIN/confirmation devices likely fail."
+ },
+ {
+  "id": "S14-109",
+  "verdict": "PASS",
+  "evidence": "Honest no-controller state, no dead controls.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-110",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-111",
+  "verdict": "UNTESTABLE",
+  "evidence": "pactl sink/source/port/balance/per-app/alert code in core; alert modal+Play present.",
+  "notes": "No Pulse/PipeWire/pactl in VM; pulseaudio-utils not in .deb deps."
+ },
+ {
+  "id": "S14-112",
+  "verdict": "UNTESTABLE",
+  "evidence": "pactl sink/source/port/balance/per-app/alert code in core; alert modal+Play present.",
+  "notes": "No Pulse/PipeWire/pactl in VM; pulseaudio-utils not in .deb deps."
+ },
+ {
+  "id": "S14-113",
+  "verdict": "UNTESTABLE",
+  "evidence": "pactl sink/source/port/balance/per-app/alert code in core; alert modal+Play present.",
+  "notes": "No Pulse/PipeWire/pactl in VM; pulseaudio-utils not in .deb deps."
+ },
+ {
+  "id": "S14-114",
+  "verdict": "UNTESTABLE",
+  "evidence": "pactl sink/source/port/balance/per-app/alert code in core; alert modal+Play present.",
+  "notes": "No Pulse/PipeWire/pactl in VM; pulseaudio-utils not in .deb deps."
+ },
+ {
+  "id": "S14-115",
+  "verdict": "UNTESTABLE",
+  "evidence": "pactl sink/source/port/balance/per-app/alert code in core; alert modal+Play present.",
+  "notes": "No Pulse/PipeWire/pactl in VM; pulseaudio-utils not in .deb deps."
+ },
+ {
+  "id": "S14-116",
+  "verdict": "PASS",
+  "evidence": "Bell live wrote sound.toml bell=false; notify reads bell+alert_sound before paplay.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-117",
+  "verdict": "PASS",
+  "evidence": "'No sound service found', honest none states.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-118",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Raw 'screen', 'display.toml' jargon in UI.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-119",
+  "verdict": "UNTESTABLE",
+  "evidence": "Per-output mode modal, 15s DispConfirm, save only on Keep, validation (settings:14111+).",
+  "notes": "Xvfb single 1280x800 mode; Keep/Revert not exercised."
+ },
+ {
+  "id": "S14-120",
+  "verdict": "FAIL",
+  "evidence": "75% live saved scale=0.75 and claimed applied, screen unchanged, xrandr status ignored, no Keep/Revert. Semantics inverted: --scale 1.5x1.5 enlarges framebuffer = smaller UI, not 150%. Returning 100% omits --scale 1x1 so old scale stays.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-121",
+  "verdict": "UNTESTABLE",
+  "evidence": "No backlight honest text; brightness_set code.",
+  "notes": "No backlight hardware."
+ },
+ {
+  "id": "S14-122",
+  "verdict": "UNTESTABLE",
+  "evidence": "Rotation modal+15s confirm+revert argv code.",
+  "notes": "Xvfb screen output; not applied."
+ },
+ {
+  "id": "S14-123",
+  "verdict": "UNTESTABLE",
+  "evidence": "Arrange/primary code present.",
+  "notes": "Two QEMU displays not available."
+ },
+ {
+  "id": "S14-124",
+  "verdict": "UNTESTABLE",
+  "evidence": "Parser reads current Hz; Xvfb 0.00Hz correctly not shown.",
+  "notes": "Real refresh not seen."
+ },
+ {
+  "id": "S14-125",
+  "verdict": "UNTESTABLE",
+  "evidence": "Revert argv = prior mode/rate/rotation.",
+  "notes": "Not exercised; scale not in revert, position/primary exactness unproven."
+ },
+ {
+  "id": "S14-126",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page. Broken justification 'session can re-/apply'; font20 '500...' truncated, slider stubs.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-127",
+  "verdict": "PASS",
+  "evidence": "Live repeat_delay=766 repeat_rate=24; xset r rate worker + session re-apply.",
+  "notes": "Xvfb ignores xset (660/25 stayed); status claims applied before worker result."
+ },
+ {
+  "id": "S14-128",
+  "verdict": "FAIL",
+  "evidence": "Capture works, plain letter rejected, Esc cancels, BUT no conflict check: live ctrl+alt+t saved to launchpad+spotlight+terminal simultaneously. Non-ASCII keysyms unusable.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-129",
+  "verdict": "PASS",
+  "evidence": "reset_all writes defaults, WM re-grabs via mtime poll (code).",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-130",
+  "verdict": "PASS",
+  "evidence": "Spawns markhor-launcher create.",
+  "notes": "Editor not live-opened."
+ },
+ {
+  "id": "S14-131",
+  "verdict": "PASS",
+  "evidence": "Layout modal human names+code+sample row; keyboard.toml+session re-apply.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-132",
+  "verdict": "PASS",
+  "evidence": "Variant modal present, same persistence.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-133",
+  "verdict": "UNTESTABLE",
+  "evidence": "Caps modal, caps_remap_exprs unit tests, session re-apply.",
+  "notes": "Not applied live in Xvfb."
+ },
+ {
+  "id": "S14-134",
+  "verdict": "FAIL",
+  "evidence": "Host fields (Wi-Fi/hotspot/proxy/user passwords) use hardcoded QWERTY decode_key (appkit:376, settings:17117), as do ~20 own apps; only modals keysym-decode. AZERTY/non-Latin types wrong in own apps. Xvfb setxkbmap fr would not take, code proof.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ },
+ {
+  "id": "S14-135",
+  "verdict": "FAIL",
+  "evidence": "Default-size screenshot in shots-G/ inspected; window mapped 0.03-0.18s on VM (not low-spec). Largest text font_size=20: sidebar Search overlaps General row, status truncates 'Changes apply immediately unless...' (general/motion/keyboard-font20.png) - shared shell defect on every page.",
+  "notes": "Root cause: row/sidebar geometry does not scale with font_size. Dark sampled on Appearance only; 2-core/4GB QEMU timing NOT done."
+ },
+ {
+  "id": "S14-136",
+  "verdict": "PASS",
+  "evidence": "pointer_speed=1.67 live metrics.toml; xset m worker, session reads metrics.toml re-apply.",
+  "notes": "Xvfb ignores xset m."
+ },
+ {
+  "id": "S14-137",
+  "verdict": "PASS",
+  "evidence": "double_click_ms=746 live; WM+Files+Gtk/DoubleClickTime consumers; test box present/clicked.",
+  "notes": "Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof."
+ }
+]

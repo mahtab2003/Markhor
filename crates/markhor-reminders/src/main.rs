@@ -560,6 +560,7 @@ struct Rem {
 /// track spans the list viewport. One geometry helper
 /// shared by painting and the press hit-test.
 const LIST_TOP: i32 = 58;
+fn list_top(m: &markhor_theme::Metrics) -> i32 { LIST_TOP + (m.font_size-11.0).max(0.0) as i32 * 2 }
 fn list_row_pitch(m: &markhor_theme::Metrics) -> i32 { m.large_row_height }
 const LIST_FORM_H: i32 = 268;
 /// Add/Update row offset inside the editor form at the
@@ -769,8 +770,10 @@ fn reminders_layout(
     // Form rows advance 34 (field_height 28 + 6 gap, the
     // old offsets); stacked rows insert whole advances
     // and the form grows by the same amount.
-    let advance = 34;
-    let mut y = 92; // tags row (title 24, notes 58)
+    // S13-115: advance was fixed 34 while fields grow to
+    // 37+ at large text, so every form row overlapped.
+    let advance = m.field_height + 6;
+    let mut y = 24 + (m.font_size-11.0).max(0.0) as i32 + 2 * advance;
     let repeat_w = btn(needs.repeat, 150);
     let every_w = btn(needs.every, 96);
     let tags_need = needs.tags_ph + 2 * m.row_padding_x.max(0);
@@ -1039,7 +1042,7 @@ fn default_geometry(
 /// keeps the last reminder reachable because subtasks
 /// belong to rows that scroll past.
 fn list_visible_rows(h: i32, m: &markhor_theme::Metrics, form_h: i32) -> i32 {
-    let room = h - form_h - 8 - (LIST_TOP + 47);
+    let room = h - form_h - 8 - (list_top(m) + 47 + (m.font_size-11.0).max(0.0) as i32);
     if room < 0 {
         0
     } else {
@@ -1064,7 +1067,7 @@ fn list_scrollbar(w: i32, h: i32, total: usize, off: i32, m: &markhor_theme::Met
     // Track spans the list viewport: first row card top
     // (LIST_TOP - 5) down to the editor form node top
     // (form height + separator gap).
-    let track_y = LIST_TOP - 5;
+    let track_y = list_top(m) - 5;
     let track_h = h - form_h - 8 - track_y;
     if visible <= 0 || max_off <= 0 || track_h <= 0 {
         return None;
@@ -2223,7 +2226,7 @@ impl Rem {
             );
             let items = self.visible();
             let form_h = lay.form_h;
-            let mut iy = LIST_TOP;
+            let mut iy = list_top(&m);
             if items.is_empty() {
                 let (title, hint) = match &self.filter {
                     Filter::Completed => (
@@ -2450,7 +2453,7 @@ impl Rem {
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
                         (px + 36) as f64,
-                        (iy + 23) as f64,
+                        (iy + 23 + (m.font_size-11.0).max(0.0) as i32) as f64,
                         (pw - 68).max(0) as f64,
                         20.0,
                         &m.font_family,
@@ -2466,7 +2469,7 @@ impl Rem {
                         markhor_render::draw_text_box_vcenter(
                             &ctx,
                             (px + 48) as f64 + due_w,
-                            (iy + 23) as f64,
+                            (iy + 23 + (m.font_size-11.0).max(0.0) as i32) as f64,
                             (pw - 80) as f64 - due_w,
                             20.0,
                             &m.font_family,
@@ -2481,7 +2484,7 @@ impl Rem {
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
                         (px + 36) as f64,
-                        (iy + 23) as f64,
+                        (iy + 23 + (m.font_size-11.0).max(0.0) as i32) as f64,
                         (pw - 68) as f64,
                         20.0,
                         &m.font_family,
@@ -2667,7 +2670,7 @@ impl Rem {
                 &ctx,
                 &mut self.hits,
                 px,
-                fy + 24,
+                fy + 24 + (m.font_size-11.0).max(0.0) as i32,
                 pw,
                 &self.f_title,
                 self.focus == 1,
@@ -2680,7 +2683,7 @@ impl Rem {
                 &ctx,
                 &mut self.hits,
                 px,
-                fy + 58,
+                fy + 24 + (m.font_size-11.0).max(0.0) as i32 + m.field_height + 6,
                 pw,
                 &self.f_notes,
                 self.focus == 2,
@@ -3577,6 +3580,29 @@ fn edit_name(letter: char, state: u16) -> String {
     )
 }
 
+
+/// 2026-12-20 audit S13-115: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1000), mix(560, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check") {
@@ -3658,7 +3684,7 @@ fn main() {
         "Reminders",
         "MARKHOR_REMINDERS_GEOMETRY",
         default_geo,
-        markhor_appkit::WindowSize::new(520, 400),
+        window_size(),
     );
     drop(probe_conn);
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
@@ -3718,6 +3744,9 @@ fn main() {
     markhor_core::log("markhor-reminders", "REMINDERS_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }

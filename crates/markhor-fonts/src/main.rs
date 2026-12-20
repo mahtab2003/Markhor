@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use markhor_appkit::Hits;
 use markhor_theme::LiveTheme;
@@ -473,7 +474,7 @@ struct EmptyGeom { px: i32, pw: i32, cx: i32, w: i32 }
 /// this one fn.
 fn sidebar_w(w: i32, m: &markhor_theme::Metrics) -> i32 {
     let reserve = m.fonts_preview_min_width.max(0) + 52;
-    m.fonts_sidebar_width
+    (m.fonts_sidebar_width + (m.font_size-11.0).max(0.0) as i32 * 8)
         .min((w - reserve).max(m.fonts_sidebar_min_width.max(0)))
         .clamp(0, w.max(0))
 }
@@ -898,28 +899,41 @@ impl Fonts {
                 // large text painted over the file
                 // path at fixed y=84 (v0.0.191 proof
                 // capture); ellipsise inside pw.
-                markhor_render::draw_text_multiline(&ctx, px as f64, 52.0, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &info, 1, false);
+                // S13-231: rows stack by their real heights;
+                // fixed tops let the 20 pt field sit on the
+                // slider and the preview on the install row.
+                let d = (m.font_size - 11.0).max(0.0) as i32;
+                let info_y = 52 + d;
+                let path_y = info_y + 32 + d;
+                let field_y = path_y + 24 + d;
+                let slider_y = field_y + m.field_height + 12;
+                let preview_y = slider_y + 34;
+                markhor_render::draw_text_multiline(&ctx, px as f64, info_y as f64, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &info, 1, false);
                 if let Some(file) = fam.files.first() {
-                    markhor_render::draw_text_box(&ctx, px as f64, 84.0, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), file, false);
+                    markhor_render::draw_text_box(&ctx, px as f64, path_y as f64, pw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), file, false);
                 }
                 // Editable preview text + size slider.
-                markhor_appkit::text_field(&ctx, &mut self.hits, px, 108, pw, &self.f_preview, self.f_preview_c, self.focus == 2, "Preview text", "field:preview", &m, &t);
-                markhor_render::draw_text_box(&ctx, px as f64, 152.0, slider_g.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size_label, false);
+                markhor_appkit::text_field(&ctx, &mut self.hits, px, field_y, pw, &self.f_preview, self.f_preview_c, self.focus == 2, "Preview text", "field:preview", &m, &t);
+                markhor_render::draw_text_box(&ctx, px as f64, (slider_y + 4) as f64, slider_g.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size_label, false);
                 let slider_x = slider_g.slider_x;
                 let slider_w = slider_g.slider_w;
-                markhor_render::fill_rounded(&ctx, slider_x as f64, 148.0, slider_w as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
+                markhor_render::fill_rounded(&ctx, slider_x as f64, slider_y as f64, slider_w as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
                 let frac = ((self.preview_size - 10.0) / 86.0).clamp(0.0, 1.0);
-                markhor_render::fill_rounded(&ctx, slider_x as f64, 148.0, slider_w as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
+                markhor_render::fill_rounded(&ctx, slider_x as f64, slider_y as f64, slider_w as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
                 let knob_x = slider_knob_x(&slider_g, frac);
-                markhor_render::fill_rounded(&ctx, knob_x - 8.0, 141.0, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.surface));
-                markhor_render::stroke_rounded(&ctx, knob_x - 8.0, 141.0, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.border), 1.0);
-                self.hits.push_kind(slider_x, 138, slider_w, 26, "size-slider", markhor_appkit::HitKind::DividerV);
+                markhor_render::fill_rounded(&ctx, knob_x - 8.0, (slider_y - 7) as f64, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(&ctx, knob_x - 8.0, (slider_y - 7) as f64, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.border), 1.0);
+                self.hits.push_kind(slider_x, slider_y - 10, slider_w, 26, "size-slider", markhor_appkit::HitKind::DividerV);
                 let preview = if self.f_preview.trim().is_empty() { "The quick brown fox jumps over the lazy dog".to_string() } else { self.f_preview.clone() };
-                let preview_h = markhor_render::draw_text_multiline(&ctx, px as f64, 182.0, pw as f64, &fam.name, self.preview_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &preview, 3, false);
+                let _ = ctx.save();
+                ctx.rectangle(px as f64, preview_y as f64, pw as f64,
+                    ((h - 116) - preview_y).max(0) as f64);
+                ctx.clip();
+                let preview_h = markhor_render::draw_text_multiline(&ctx, px as f64, preview_y as f64, pw as f64, &fam.name, self.preview_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &preview, 3, false);
                 // Specimen rows start below the ACTUAL wrapped preview
                 // height (a mono face wraps the pangram to 3 lines;
                 // the old fixed 3.1x-size offset overlapped them).
-                let mut py = 182.0 + preview_h + 18.0;
+                let mut py = preview_y as f64 + preview_h + 18.0;
                 for size in [12.0, 18.0, 24.0] {
                     // Whole row clear of the install
                     // strip (field at h-104), not just
@@ -932,6 +946,7 @@ impl Fonts {
                     markhor_render::draw_text_box(&ctx, px as f64, py, pw as f64, &fam.name, size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789", false);
                     py += size * 1.45 + 8.0;
                 }
+                let _ = ctx.restore();
                 // Validate / install / remove row.
                 markhor_appkit::text_field(&ctx, &mut self.hits, install_g.field_x, h - 104, install_g.field_w, &self.f_install, self.f_install_c, self.focus == 3, "/path/to/font.ttf", "field:install", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, install_g.validate_x, h - 103, install_g.validate_w, "Validate", false, "validate", &m, &t);
@@ -1318,12 +1333,35 @@ fn cli(args: &[String]) -> Option<i32> {
     }
 }
 
+
+/// 2026-12-20 audit S13-231: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1140), mix(520, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = cli(&args) {
         std::process::exit(code);
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-fonts", "Fonts", "MARKHOR_FONTS_GEOMETRY", (140, 80, 880, 600), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-fonts", "Fonts", "MARKHOR_FONTS_GEOMETRY", (140, 80, 880, 600), window_size());
     let theme = LiveTheme::new();
     let families = load_fonts();
     let count = families.len();
@@ -1389,6 +1427,9 @@ fn main() {
     markhor_core::log("markhor-fonts", "FONTS_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }

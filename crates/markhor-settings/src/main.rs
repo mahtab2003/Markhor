@@ -53,6 +53,7 @@ struct Settings {
     capture: Option<String>,
     search: String,
     search_c: usize,
+    search_all: bool,
     focus_search: bool,
     sidebar_scroll: i32,
     /// v0.0.70 sidebar scrollbar thumb drag:
@@ -83,6 +84,8 @@ struct Settings {
     panel_purpose: u8, // 0 wallpaper, 1 te-export, 2 te-import, 3 avatar
     panel_log: String,
     update_status: String,
+    update_packages: Vec<String>,
+    update_checked: bool,
     storage_cache: Vec<String>,
     menu: markhor_appkit::ContextMenu,
     clip: markhor_appkit::Clipboard,
@@ -239,12 +242,14 @@ struct Settings {
     login_greeting_c: usize,
     user_sel: String,
     dt_sel: Option<(i32, u32, u32, u32, u32)>,
+    dt_now_cache: (u64, String),
     dbl_last: Option<std::time::Instant>,
     dbl_result: String,
     charge_pending: Option<i32>,
     host_focus: Option<&'static str>,
     host_drag: Option<(String, i32, i32)>,
     confirm_action: Option<String>,
+    confirm_seen: Option<String>,
     confirm_label: String,
     disp_confirm: Option<DispConfirm>,
     disp_confirm_secs: i64,
@@ -516,6 +521,25 @@ fn page_matches(id: &str, label: &str, q: &str) -> bool {
 /// One geometry helper shared by painting and the press
 /// hit-test, shared appkit scrollbar math.
 const SIDEBAR_LIST_TOP: i32 = 80;
+/// Font20 audit: the search field grows with text but
+/// the list top was fixed at 80, so Search painted
+/// over General. List starts below the field, always.
+fn sidebar_list_top(m: &markhor_theme::Metrics) -> i32 {
+    SIDEBAR_LIST_TOP.max(sidebar_search_y(m) + m.field_height
+        + m.spacing_xs + 3)
+}
+fn sidebar_bubble_h(m: &markhor_theme::Metrics) -> i32 {
+    (sidebar_row_pitch(m) - 4).max(20)
+}
+/// Status band: two wrapped lines at large text
+/// instead of one truncated line.
+fn status_band_h(m: &markhor_theme::Metrics) -> i32 {
+    if m.font_size > 13.0 {
+        m.status_band_height.max(
+            2 * (m.small_font_size * m.line_height_factor).ceil() as i32
+            + m.spacing_sm)
+    } else { m.status_band_height }
+}
 fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
 
 /// v0.0.237: sidebar width the longest page label
@@ -649,7 +673,9 @@ fn settings_lines_geometry(content_w: i32, sidebar_w: i32, spacing_sm: i32, spac
     let cw = content_w.max(0);
     let switch_cap = (cw - 44).max(0);
     let switch_off = 300.max(switch_label_w + label_control_gap).min(switch_cap.max(300.min(switch_cap)));
-    let slider_cap = cw - 130;
+    // Track keeps >=110px (readout 90): font20 sliders
+    // were stubs beside a full-width label column.
+    let slider_cap = cw - 200;
     let mut slider_track_off = 180.max(slider_label_w + label_control_gap);
     if slider_cap >= 120 && slider_track_off > slider_cap {
         slider_track_off = slider_cap;
@@ -1078,7 +1104,22 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
     }
     let accent0 = c.accent_hex().map(|h| t.colors.c(h))
         .unwrap_or_else(|| t.colors.c(&t.colors.accent));
-    if c.background == "wallpaper" {
+    if c.background == "wallpaper" && c.wallpaper_blur {
+        // Real blur, as the lock does it: paint small,
+        // scale back up with smoothing (was a sharp
+        // picture plus a scrim, so the preview lied).
+        let small = markhor_render::new_surface(160, 90);
+        if let Ok(sctx) = cairo::Context::new(&small) {
+            markhor_render::paint_wallpaper(&sctx, &spec, t,
+                0.0, 0.0, 160.0, 90.0);
+        }
+        let _ = ctx.save();
+        ctx.scale(dw / 160.0, dh / 90.0);
+        let _ = ctx.set_source_surface(&small, 0.0, 0.0);
+        ctx.source().set_filter(cairo::Filter::Good);
+        let _ = ctx.paint();
+        let _ = ctx.restore();
+    } else if c.background == "wallpaper" {
         markhor_render::paint_wallpaper(ctx, &spec, t, 0.0, 0.0, dw, dh);
     } else {
         markhor_render::paint_login_ground(ctx, dw, dh, &c.background,
@@ -1088,7 +1129,7 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
         // The real screen frost-blurs; the preview
         // shows the dim plus a light scrim so blur
         // on/off still reads at this size.
-        let a = c.wallpaper_dim + if c.wallpaper_blur { 0.12 } else { 0.0 };
+        let a = c.wallpaper_dim;
         markhor_render::set(ctx, Rgba(0.0, 0.0, 0.0, a.min(0.9)));
         ctx.rectangle(0.0, 0.0, dw, dh);
         let _ = ctx.fill();
@@ -1233,7 +1274,11 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
     }
     {
         let mut chip_x = l.chips_x as f64;
-        for text in [c.show_keyboard.then_some("US"),
+        let layout = markhor_core::read_toml_json(
+            &markhor_core::config_file("keyboard.toml"))
+            .get("layout").and_then(|v| v.as_str())
+            .unwrap_or("us").to_uppercase();
+        for text in [c.show_keyboard.then_some(layout.as_str()),
                      c.show_session.then_some("Markhor")].into_iter().flatten() {
             chip_x += markhor_render::paint_login_chip(ctx, chip_x,
                 l.chips_y as f64, l.power_h as f64, &m.font_family,
@@ -1255,8 +1300,16 @@ fn paint_login_preview(ctx: &cairo::Context, rect: (i32, i32, i32, i32),
         static CACHE: std::cell::RefCell<Option<(String, cairo::ImageSurface)>> =
             const { std::cell::RefCell::new(None) };
     }
-    let key = format!("{:?}|{}x{}|{}|{}|{}", c, rect.2, rect.3, t.mode,
-        t.colors.accent, t.colors.surface);
+    let face_mtime = std::fs::metadata(
+        markhor_core::home_dir().join(".face"))
+        .and_then(|md| md.modified()).ok()
+        .and_then(|tm| tm.duration_since(
+            std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let key = format!("{:?}|{}x{}|{}|{}|{}|{}|{}|{}", c, rect.2, rect.3,
+        t.mode, t.colors.accent, t.colors.surface,
+        markhor_theme::wallpaper::Store::load().effective(0, t).key(),
+        face_mtime, m.font_size);
     let surf = CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
@@ -1296,6 +1349,19 @@ fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
 /// reported") to single spaces. The stored status
 /// keeps the full words for Copy Status; paint also
 /// caps at one ellipsised line. Pure.
+/// Audit S14-159/054/001: source strings written with
+/// alignment spaces ("Settings        reports") painted
+/// as huge mid-sentence gaps. Collapse interior
+/// whitespace runs; keep the leading two-space
+/// secondary-line marker. Pure.
+fn collapse_line(text: &str) -> String {
+    let (prefix, rest) = if let Some(r) = text.strip_prefix("  ") {
+        ("  ", r)
+    } else { ("", text) };
+    format!("{}{}", prefix,
+        rest.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 fn collapse_status(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1332,7 +1398,7 @@ fn content_viewport(w: i32, h: i32, swd: i32, m: &markhor_theme::Metrics) -> Con
     let gy = m.grouped_card_top;
     // Card bottom stays above the status band
     // (status_band_height token, was literal 40).
-    let gh = (h - m.status_band_height.max(0) - m.spacing_sm - gy).max(0);
+    let gh = (h - status_band_h(m).max(0) - m.spacing_sm - gy).max(0);
     ContentViewport {
         card_x: cx - m.grouped_card_inset.max(0),
         card_y: gy,
@@ -1436,12 +1502,12 @@ struct SidebarScrollbar {
 }
 
 fn sidebar_scrollbar(swd: i32, h: i32, visible: usize, off: i32, m: &markhor_theme::Metrics) -> Option<SidebarScrollbar> {
-    let view_h = h - 84;
+    let view_h = h - sidebar_list_top(m) - 4;
     let max_off = visible as i32 * sidebar_row_pitch(&m) - view_h;
     if view_h <= 0 || max_off <= 0 {
         return None;
     }
-    let track_y = SIDEBAR_LIST_TOP;
+    let track_y = sidebar_list_top(m);
     let track_h = view_h;
     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
         track_y, track_h, view_h, max_off, off.clamp(0, max_off));
@@ -1506,7 +1572,11 @@ const DEFAULT_APP_CATEGORIES: &[(&str, &str, &[&str])] = &[
         &["x-scheme-handler/http", "x-scheme-handler/https", "text/html"]),
     ("mail", "Mail", &["x-scheme-handler/mailto"]),
     ("files", "File manager", &["inode/directory"]),
-    ("text", "Text editor", &["text/plain"]),
+    ("text", "Text editor",
+        &["text/plain", "text/markdown", "text/x-python",
+          "text/x-rust", "text/x-shellscript", "text/x-c",
+          "text/x-c++", "application/json", "text/css",
+          "text/javascript", "text/x-toml", "text/x-yaml"]),
     ("image", "Image viewer",
         &["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"]),
     ("pdf", "PDF viewer", &["application/pdf"]),
@@ -1519,6 +1589,32 @@ fn default_app_candidates(mimes: &[&str]) -> Vec<markhor_core::apps::AppEntry> {
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out.dedup_by(|a, b| a.id == b.id);
     out
+}
+
+/// Mimes a pick may claim: only ones the app declares,
+/// except a text editor (declares text/plain) and a
+/// browser (declares http) cover their whole category.
+/// Was: any image app claimed SVG/WebP it cannot open.
+fn claimed_mimes<'a>(cat: &str, mimes: &[&'a str],
+                     declared: &[String]) -> Vec<&'a str> {
+    let has = |m: &str| declared.iter().any(|d| d == m);
+    if (cat == "text" && has("text/plain"))
+        || (cat == "browser" && has("x-scheme-handler/http"))
+    {
+        return mimes.to_vec();
+    }
+    let out: Vec<&str> = mimes.iter().copied()
+        .filter(|m| has(m)).collect();
+    if out.is_empty() { mimes[..1].to_vec() } else { out }
+}
+
+fn system_default_app(mime: &str) -> Option<String> {
+    ["/etc/xdg/mimeapps.list",
+     "/usr/share/applications/mimeapps.list",
+     "/usr/share/applications/defaults.list"]
+        .iter()
+        .find_map(|p| markhor_core::apps::default_app_id_in(
+            std::path::Path::new(p), mime))
 }
 
 fn seen_notify_apps() -> Vec<String> {
@@ -2325,6 +2421,255 @@ struct DiskRow {
     fsavail: u64, fsused: u64, rota: Option<bool>,
     removable: bool, uuid: String, serial: String,
     vendor: String,
+    // Audit 2026-12-20 S14-269: ancestry + every
+    // mountpoint + partition type, so the LUKS/LVM
+    // container of the running root (its own
+    // mountpoint empty) is recognisable, plus the
+    // computed system-protection reason ("" = none).
+    parent: String, mounts: Vec<String>,
+    pttype: String, parttype: String, partuuid: String,
+    hotplug: bool, protected: String,
+}
+
+const LSBLK_COLS: &str = "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MOUNTPOINTS,FSUSE%,FSAVAIL,FSUSED,MODEL,LABEL,PARTLABEL,TRAN,ROTA,RM,HOTPLUG,UUID,PARTUUID,SERIAL,VENDOR,PTTYPE,PARTTYPE";
+
+/// Mountpoints Settings must never unmount, format
+/// under, or power off. Pure.
+fn is_system_mount(mp: &str) -> bool {
+    matches!(mp, "/" | "/boot" | "/boot/efi" | "/efi" | "/home"
+        | "/usr" | "/var" | "/etc" | "/opt" | "/srv" | "/root")
+        || mp.starts_with("/boot/")
+}
+
+fn disk_subtree<'a>(disks: &'a [DiskRow], root: &'a DiskRow)
+    -> Vec<&'a DiskRow>
+{
+    disks.iter().filter(|d| {
+        let mut cur = *d;
+        loop {
+            if cur.name == root.name { return true; }
+            if cur.parent.is_empty() { return false; }
+            match disks.iter().find(|p| p.name == cur.parent) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+    }).collect()
+}
+
+fn disk_has_children(disks: &[DiskRow], d: &DiskRow) -> bool {
+    disks.iter().any(|c| c.parent == d.name)
+}
+
+fn fstab_matches(d: &DiskRow, spec: &str) -> bool {
+    if spec == format!("/dev/{}", d.name) { return true; }
+    let eq = |k: &str, v: &str| !v.is_empty()
+        && spec.strip_prefix(k).map(|s| s.eq_ignore_ascii_case(v))
+            .unwrap_or(false);
+    eq("UUID=", &d.uuid) || eq("PARTUUID=", &d.partuuid)
+        || eq("LABEL=", d.label.trim())
+        || eq("PARTLABEL=", d.partlabel.trim())
+}
+
+/// S14-269 system protection, computed for every row
+/// from the whole tree + /etc/fstab + /proc/swaps.
+/// A row is protected when it or anything under it
+/// carries a system mount, active swap, or an fstab
+/// entry (an unmounted EFI/boot/home is still the
+/// system's), or it is an EFI/BIOS-boot/XBOOTLDR
+/// partition by type. Pure.
+fn annotate_disk_protection(disks: &mut [DiskRow],
+                            fstab: &str, swaps: &str) {
+    let fstab_specs: Vec<String> = fstab.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next()
+            .map(|s| s.to_string()))
+        .filter(|s| !matches!(s.as_str(),
+            "none" | "proc" | "tmpfs" | "sysfs" | "devpts"))
+        .collect();
+    let swap_devs: Vec<String> = swaps.lines().skip(1)
+        .filter_map(|l| l.split_whitespace().next()
+            .map(|s| s.to_string())).collect();
+    let snapshot: Vec<DiskRow> = disks.to_vec();
+    for d in disks.iter_mut() {
+        let subtree = disk_subtree(&snapshot, d);
+        let mut reason = String::new();
+        for n in &subtree {
+            if let Some(mp) = n.mounts.iter()
+                .find(|mp| is_system_mount(mp))
+            {
+                reason = format!(
+                    "protected — carries the running system ({})", mp);
+                break;
+            }
+        }
+        if reason.is_empty() {
+            let pt = d.parttype.to_lowercase();
+            reason = if pt.contains("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+                || pt == "0xef" || pt.contains("efi")
+            {
+                "protected — EFI system partition".into()
+            } else if pt.contains("21686148-6449-6e6f-744e-656564454649") {
+                "protected — BIOS boot partition".into()
+            } else if pt.contains("bc13c2ff-59e6-4262-a352-b275fd6f7172") {
+                "protected — extended boot partition".into()
+            } else { String::new() };
+        }
+        if reason.is_empty() && subtree.iter().any(|n|
+            n.mounts.iter().any(|mp| mp == "[SWAP]")
+            || swap_devs.iter().any(|s| *s == format!("/dev/{}", n.name)))
+        {
+            reason = "protected — active swap".into();
+        }
+        if reason.is_empty() && subtree.iter().any(|n|
+            fstab_specs.iter().any(|s| fstab_matches(n, s)))
+        {
+            reason = "protected — listed in /etc/fstab".into();
+        }
+        if reason.is_empty() && d.typ == "part" && !d.removable {
+            let internal = snapshot.iter()
+                .find(|p| p.name == d.parent)
+                .map(|p| !p.removable && !p.hotplug).unwrap_or(true);
+            let name = if !d.partlabel.trim().is_empty() {
+                d.partlabel.trim().to_lowercase()
+            } else { d.label.trim().to_lowercase() };
+            if internal && matches!(name.as_str(),
+                "efi" | "esp" | "efi system partition" | "boot"
+                | "system" | "root" | "home")
+            {
+                reason = "protected — internal boot/system partition"
+                    .into();
+            }
+        }
+        d.protected = reason;
+    }
+}
+
+/// Why formatting `d` must be refused, if it must.
+/// Never mounted (self or descendant), never a
+/// container with open children (LUKS/LVM/RAID in
+/// use), never system/EFI/boot, partitions only. Pure.
+fn format_refusal(disks: &[DiskRow], d: &DiskRow) -> Option<String> {
+    if d.typ != "part" {
+        return Some("only a partition can be formatted here".into());
+    }
+    if !d.protected.is_empty() { return Some(d.protected.clone()); }
+    if disk_subtree(disks, d).iter().any(|n| !n.mounts.is_empty()) {
+        return Some("mounted — unmount it first".into());
+    }
+    if disk_has_children(disks, d) {
+        return Some("an encrypted/LVM volume on it is open —                      lock or deactivate it first".into());
+    }
+    None
+}
+
+fn unmount_refusal(d: &DiskRow) -> Option<String> {
+    if d.mounts.iter().any(|mp| is_system_mount(mp) || mp == "[SWAP]") {
+        Some("a system volume — Settings never unmounts it".into())
+    } else { None }
+}
+
+fn poweroff_refusal(d: &DiskRow) -> Option<String> {
+    if d.typ != "disk" {
+        return Some("only a whole disk can be powered off".into());
+    }
+    if !d.protected.is_empty() { return Some(d.protected.clone()); }
+    if !d.removable && !d.hotplug {
+        return Some("an internal disk — Settings never powers it off"
+            .into());
+    }
+    None
+}
+
+fn luks_lock_refusal(disks: &[DiskRow], d: &DiskRow) -> Option<String> {
+    if !d.protected.is_empty() { return Some(d.protected.clone()); }
+    if disk_subtree(disks, d).iter().any(|n| !n.mounts.is_empty()) {
+        return Some("the unlocked volume is mounted".into());
+    }
+    if !disk_has_children(disks, d) {
+        return Some("not unlocked".into());
+    }
+    None
+}
+
+/// Fresh disk tree + protection, read at execute time
+/// so a stale snapshot can never authorise a
+/// destructive action (S14-269).
+fn fresh_disks() -> Result<Vec<DiskRow>, String> {
+    let out = run_cmd("lsblk", &["-b", "-J", "-o", LSBLK_COLS])?;
+    let mut disks = parse_lsblk_json(&out);
+    annotate_disk_protection(&mut disks,
+        &std::fs::read_to_string(std::env::var("MARKHOR_FSTAB_FILE")
+            .unwrap_or_else(|_| "/etc/fstab".into())).unwrap_or_default(),
+        &std::fs::read_to_string("/proc/swaps").unwrap_or_default());
+    Ok(disks)
+}
+
+/// Execute-time guard: re-read the tree and refuse
+/// `dev` unless `check` passes on the fresh row.
+fn disk_guard(dev: &str,
+              check: &dyn Fn(&[DiskRow], &DiskRow) -> Option<String>)
+    -> Result<DiskRow, String>
+{
+    let disks = fresh_disks()?;
+    let name = dev.strip_prefix("/dev/").unwrap_or(dev);
+    let row = disks.iter().find(|d| d.name == name).cloned()
+        .ok_or_else(|| "that volume is no longer present —                         nothing was done".to_string())?;
+    match check(&disks, &row) {
+        Some(why) => Err(format!("refused: {} is {}", dev, why)),
+        None => Ok(row),
+    }
+}
+
+/// S14-101: a proxy URL for display with any userinfo
+/// removed — credentials in an environment proxy must
+/// never reach the screen, a screenshot, or a log.
+/// "http://user:pass@host:3128" -> "http://host:3128".
+/// Also drops query/fragment (tokens live there). Pure.
+fn redact_proxy(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() { return String::new(); }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) => (format!("{}://", s), r),
+        None => (String::new(), raw),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() { return String::new(); }
+    format!("{}{}", scheme, host)
+}
+
+/// System time zone without a bus: /etc/timezone,
+/// else the /etc/localtime symlink target. Pure given
+/// the two reads.
+fn timezone_from_files(etc_timezone: &str, localtime: &str) -> String {
+    let t = etc_timezone.trim();
+    if !t.is_empty() { return t.to_string(); }
+    let l = localtime.trim();
+    for pref in ["/usr/share/zoneinfo/", "../usr/share/zoneinfo/",
+                 "zoneinfo/"] {
+        if let Some(z) = l.strip_prefix(pref) {
+            if !z.is_empty() { return z.to_string(); }
+        }
+    }
+    if let Some(i) = l.find("/zoneinfo/") {
+        return l[i + "/zoneinfo/".len()..].to_string();
+    }
+    String::new()
+}
+
+fn system_timezone() -> String {
+    let files = timezone_from_files(
+        &std::fs::read_to_string(std::env::var("MARKHOR_TIMEZONE_FILE")
+            .unwrap_or_else(|_| "/etc/timezone".into()))
+            .unwrap_or_default(),
+        &std::fs::read_link("/etc/localtime")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default());
+    if !files.is_empty() { return files; }
+    run_cmd("timedatectl", &["show", "-p", "Timezone", "--value"])
+        .unwrap_or_default()
 }
 
 /// Partition number from a device name (sda1 -> 1,
@@ -2432,16 +2777,19 @@ fn user_friendly_label(u: &UserRow, admins: &[String], cur: &str) -> String {
 
 /// lsblk -J flattening (children indented). Pure.
 fn parse_lsblk_json(text: &str) -> Vec<DiskRow> {
-    fn walk(v: &serde_json::Value, depth: usize, out: &mut Vec<DiskRow>) {
+    fn walk(v: &serde_json::Value, depth: usize, parent: &str, out: &mut Vec<DiskRow>) {
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let mount = {
-            let m = get("mountpoint");
-            if !m.is_empty() { m } else {
-                v.get("mountpoints").and_then(|a| a.as_array())
-                    .and_then(|a| a.iter().filter_map(|x| x.as_str()).next())
-                    .unwrap_or("").to_string()
-            }
-        };
+        let mut mounts: Vec<String> = v.get("mountpoints")
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let single = get("mountpoint");
+        if mounts.is_empty() && !single.is_empty() {
+            mounts.push(single);
+        }
+        let mount = mounts.first().cloned().unwrap_or_default();
         let used = get("fsuse%").trim_end_matches('%').trim().parse::<i32>().ok()
             .or_else(|| v.get("fsuse%").and_then(|x| x.as_i64()).map(|n| n as i32));
         let size_bytes = v.get("size").and_then(|x| x.as_u64())
@@ -2460,15 +2808,22 @@ fn parse_lsblk_json(text: &str) -> Vec<DiskRow> {
                 .unwrap_or(false),
             uuid: get("uuid"), serial: get("serial"),
             vendor: get("vendor"),
+            parent: parent.to_string(), mounts,
+            pttype: get("pttype"), parttype: get("parttype"),
+            partuuid: get("partuuid"),
+            hotplug: v.get("hotplug").and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            protected: String::new(),
         });
+        let name = get("name");
         if let Some(kids) = v.get("children").and_then(|c| c.as_array()) {
-            for k in kids { walk(k, depth + 1, out); }
+            for k in kids { walk(k, depth + 1, &name, out); }
         }
     }
     let mut out = Vec::new();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(devs) = v.get("blockdevices").and_then(|b| b.as_array()) {
-            for d in devs { walk(d, 0, &mut out); }
+            for d in devs { walk(d, 0, "", &mut out); }
         }
     }
     out
@@ -2514,14 +2869,26 @@ fn list_zones() -> Vec<String> {
 /// locale -a rows worth offering (real locales, not
 /// the bare C/POSIX aliases). Pure.
 fn parse_locales(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = text.lines().map(|l| l.trim().to_string())
-        .filter(|l| (l.contains('.') || l.contains('@'))
-            && l != "C.UTF-8" || l == "C.UTF-8")
-        .filter(|l| !l.is_empty())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    // S14-245: C/POSIX/C.UTF-8 are one system default,
+    // not three duplicate rows; encodings of the same
+    // language+territory collapse to one (UTF-8 wins).
+    let mut by_base: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for l in text.lines().map(|l| l.trim()) {
+        if l.is_empty() { continue; }
+        let base = l.split('.').next().unwrap_or(l);
+        let base = base.split('@').next().unwrap_or(base);
+        if matches!(base, "C" | "POSIX") { continue; }
+        if !l.contains('.') && !l.contains('@') { continue; }
+        let modifier = l.split_once('@').map(|(_, m)| m).unwrap_or("");
+        let key = format!("{}@{}", base.to_lowercase(), modifier);
+        let utf8 = l.to_lowercase().contains("utf");
+        match by_base.get(&key) {
+            Some(old) if old.to_lowercase().contains("utf") || !utf8 => {}
+            _ => { by_base.insert(key, l.to_string()); }
+        }
+    }
+    by_base.into_values().collect()
 }
 
 /// lpstat -p printer names. Pure.
@@ -2605,7 +2972,7 @@ fn parse_xinput_pointers(text: &str) -> Vec<(String, String)> {
 /// shadowed the explicit show_recents arm, so the
 /// first click wrote true again and did nothing).
 fn dock_default(key: &str) -> bool {
-    matches!(key, "show_running" | "show_recents")
+    matches!(key, "show_running" | "show_recents" | "show_indicators")
 }
 
 /// Storage sizes are decimal SI (500 GB disk = 500 GB,
@@ -2637,6 +3004,7 @@ struct AboutInfo {
     storage_line: String,
     storage_pct: i32,
     storage_detail: String,
+    x_server: String,
 }
 
 /// /etc/os-release PRETTY_NAME. Pure.
@@ -2855,7 +3223,12 @@ fn about_snapshot() -> AboutInfo {
         _ => os.clone(),
     };
     let serial = dmi("product_serial");
-    let hostname = read("/etc/hostname").trim().to_string();
+    let hostname = {
+        let h = read("/etc/hostname").trim().to_string();
+        if h.is_empty() {
+            read("/proc/sys/kernel/hostname").trim().to_string()
+        } else { h }
+    };
     let pretty = run_cmd("hostnamectl", &["--pretty"]).ok()
         .filter(|s| !s.trim().is_empty());
     let device_name = pretty
@@ -2959,7 +3332,29 @@ fn about_snapshot() -> AboutInfo {
         storage_line,
         storage_pct,
         storage_detail,
+        x_server: x_server_version(),
     }
+}
+
+/// "X.Org X Server 21.1.16" from the server binary
+/// (stderr), or an honest unknown. Cached by About.
+fn x_server_version() -> String {
+    for bin in ["Xorg", "Xvfb", "X"] {
+        if let Ok(o) = std::process::Command::new(bin)
+            .arg("-version").output()
+        {
+            let text = format!("{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr));
+            for line in text.lines() {
+                let line = line.trim();
+                if line.contains("X Server") || line.starts_with("X.Org") {
+                    return line.to_string();
+                }
+            }
+        }
+    }
+    "X11 (server version not reported)".into()
 }
 
 /// Full text system report for support (Copy System
@@ -2977,6 +3372,7 @@ fn system_report(info: &AboutInfo, t: &Theme) -> String {
         lines.push(format!("Graphics: {}", g));
     }
     lines.push(format!("Display: {}", info.display));
+    lines.push(format!("Display server: {}", info.x_server));
     if let Some(b) = &info.battery {
         lines.push(format!("Battery: {}", b));
     }
@@ -3330,7 +3726,10 @@ fn parse_ip_brief(text: &str)
                 v4 = addr.to_string();
             }
         }
-        out.insert(f[0].to_string(), (v4, v6));
+        // veth/docker interfaces report "host0@if3";
+        // sysfs knows them as "host0" (S14-099).
+        out.insert(f[0].split('@').next().unwrap_or(f[0]).to_string(),
+            (v4, v6));
     }
     out
 }
@@ -3422,6 +3821,21 @@ fn parse_xinput_props(text: &str)
         }
     }
     (natural, tapping, speed)
+}
+
+/// "libinput Accel Profile Enabled (…): 1, 0" ->
+/// adaptive / flat. None when no device offers it. Pure.
+fn parse_accel_profile(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let t = l.trim();
+        if t.starts_with("libinput Accel Profile Enabled (")
+            && !t.contains("Default")
+        {
+            let v = t.rsplit(':').next().unwrap_or("").trim();
+            Some(if v.starts_with('0') { "flat".into() }
+                 else { "adaptive".into() })
+        } else { None }
+    })
 }
 
 /// LightDM config text -> (autologin-user, allow-guest).
@@ -3586,29 +4000,77 @@ struct HostSnap {
     xinput_present: bool,
     ssh_state: String,
     smb_state: String,
+    udisks_present: bool,
+    fstrim_present: bool,
+    storage_measuring: bool,
+    cups_error: String,
+    accel_profile_present: bool,
+    accel_profile: String,
 }
 
 
 
-/// Write the Markhor LightDM drop-in (autologin/guest)
-/// via pkexec tee; content on stdin, fixed path in argv.
-/// The drop-in dir is created first (pkexec install -d).
+/// Rewrite autologin/guest keys in a LightDM config
+/// text, preserving everything else. The three keys
+/// are removed wherever they were and written once
+/// under [Seat:*]; off is an explicit empty
+/// autologin-user, never an omission (S14-212). Pure.
+fn lightdm_rewrite(text: &str, auto_user: &str, guest: bool) -> String {
+    let keys = ["autologin-user", "autologin-session", "allow-guest"];
+    let mut lines: Vec<String> = Vec::new();
+    let mut seat_at: Option<usize> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "[Seat:*]" { seat_at = Some(lines.len()); }
+        let is_key = !t.starts_with('#') && !t.starts_with(';')
+            && t.split_once('=')
+                .map(|(k, _)| keys.contains(&k.trim()))
+                .unwrap_or(false);
+        if !is_key { lines.push(line.to_string()); }
+    }
+    let mut block = vec![
+        format!("autologin-user={}", auto_user),
+        if auto_user.is_empty() {
+            "autologin-session=".to_string()
+        } else {
+            "autologin-session=markhor".to_string()
+        },
+        format!("allow-guest={}", if guest { "true" } else { "false" }),
+    ];
+    match seat_at {
+        Some(i) => {
+            for (j, l) in block.drain(..).enumerate() {
+                lines.insert(i + 1 + j, l);
+            }
+        }
+        None => {
+            if !lines.is_empty()
+                && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(false)
+            {
+                lines.push(String::new());
+            }
+            lines.push("[Seat:*]".into());
+            lines.extend(block);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Write autologin/guest to lightdm.conf itself via
+/// pkexec tee. LightDM reads conf.d first and the main
+/// file LAST, so a drop-in could never clear an
+/// autologin-user set in the main file (S14-212) —
+/// the main file is the only place this toggle is true.
 fn write_lightdm_dropin(auto_user: &str, guest: bool)
     -> Result<String, String>
 {
     let dir = std::env::var("MARKHOR_LIGHTDM_DIR")
         .unwrap_or_else(|_| "/etc/lightdm".into());
-    let drop = format!("{}/lightdm.conf.d", dir);
-    pkexec_run(&["install", "-d", "-m", "0755", &drop])?;
-    let mut text = String::from(
-        "# Written by Markhor Settings (Users page).\n[Seat:*]\n");
-    if !auto_user.is_empty() {
-        text.push_str(&format!("autologin-user={}\n", auto_user));
-    }
-    text.push_str(&format!("allow-guest={}\n",
-        if guest { "true" } else { "false" }));
-    let path = format!("{}/50-markhor-autologin.conf", drop);
-    // pkexec tee: stdin content, stdout discarded by caller.
+    let path = format!("{}/lightdm.conf", dir);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = lightdm_rewrite(&existing, auto_user, guest);
     let mut child = std::process::Command::new("pkexec")
         .args(["tee", &path])
         .stdin(std::process::Stdio::piped())
@@ -3624,7 +4086,7 @@ fn write_lightdm_dropin(auto_user: &str, guest: bool)
     let o = child.wait_with_output()
         .map_err(|e| format!("writing {} failed: {}", path, e))?;
     if o.status.success() {
-        Ok(format!("saved to {} (applies at next login screen)", path))
+        Ok("saved (applies at next login screen)".into())
     } else {
         Err(format!("writing {} failed: {}", path,
             String::from_utf8_lossy(&o.stderr).trim()))
@@ -3770,6 +4232,160 @@ fn collect_battery(s: &mut HostSnap) {
     }
 }
 
+/// S14-266: empty the XDG Trash without gio. Only the
+/// files/ and info/ entries under <data>/Trash are
+/// removed; the Trash directory itself, symlinks'
+/// targets, and anything outside it are never touched.
+/// Refuses a missing/empty/root home outright.
+fn empty_trash_native() -> Result<String, String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() || home == "/" {
+        return Err("no home folder — Trash not touched".into());
+    }
+    let data = std::env::var("XDG_DATA_HOME").ok()
+        .filter(|v| v.starts_with('/'))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(&home)
+            .join(".local/share"));
+    let trash = data.join("Trash");
+    if trash.file_name().map(|n| n != "Trash").unwrap_or(true) {
+        return Err("unexpected Trash path — nothing done".into());
+    }
+    let mut removed = 0usize;
+    for sub in ["files", "info"] {
+        let dir = trash.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.parent() != Some(dir.as_path()) { continue; }
+            let is_dir = e.file_type().map(|t| t.is_dir())
+                .unwrap_or(false);
+            let r = if is_dir { std::fs::remove_dir_all(&p) }
+                    else { std::fs::remove_file(&p) };
+            if r.is_ok() && sub == "files" { removed += 1; }
+        }
+    }
+    Ok(format!("Trash emptied ({} items)", removed))
+}
+
+/// Parse `apt list --upgradable` lines into
+/// "name  old -> new" rows. Pure.
+fn parse_upgradable(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with("Listing") { return None; }
+        let (head, rest) = l.split_once(' ')?;
+        let name = head.split('/').next().unwrap_or(head);
+        if name.is_empty() { return None; }
+        let new = rest.split_whitespace().next().unwrap_or("");
+        let old = l.split("upgradable from: ").nth(1)
+            .map(|r| r.trim_end_matches(']').trim().to_string())
+            .unwrap_or_default();
+        Some(if old.is_empty() {
+            format!("{}  {}", name, new)
+        } else {
+            format!("{}  {} \u{2192} {}", name, old, new)
+        })
+    }).collect()
+}
+
+/// S14-250/254/255: a real update check. Refreshes the
+/// package lists first (unprivileged, own cache;
+/// offline/failed refresh is reported, never dressed
+/// as current), then lists what is upgradable. Any apt
+/// failure is an error — "up to date" only when apt
+/// itself succeeded and reported nothing.
+fn check_updates() -> Result<Vec<String>, String> {
+    if !cmd_exists("apt-get") || !cmd_exists("apt") {
+        return Err("apt is not available on this machine".into());
+    }
+    // Unprivileged refresh into our own cache: a check
+    // never needs a password, and stale system lists
+    // are never presented as a fresh check.
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return Err("no home folder for the package-list cache".into());
+    }
+    let base = std::path::Path::new(&home).join(".cache/markhor/apt");
+    let lists = base.join("lists");
+    let _ = std::fs::create_dir_all(lists.join("partial"));
+    let _ = std::fs::create_dir_all(base.join("cache/archives/partial"));
+    let lo = format!("Dir::State::lists={}", lists.display());
+    let co = format!("Dir::Cache={}", base.join("cache").display());
+    run_cmd("apt-get", &["update", "-qq", "-o", &lo, "-o", &co,
+        "-o", "APT::Get::List-Cleanup=0"])
+        .map_err(|e| format!(
+            "could not refresh package lists (offline?) — \
+             update state is unknown, not up to date. {}", e))?;
+    let out = run_cmd("apt", &["list", "--upgradable",
+        "-o", &lo, "-o", &co])
+        .map_err(|e| format!(
+            "apt could not list updates — state unknown. {}", e))?;
+    Ok(parse_upgradable(&out))
+}
+
+/// Another action already owning this chord (parsed,
+/// so modifier order cannot hide a duplicate).
+fn keybind_conflict(action: &str, text: &str) -> Option<String> {
+    let want = markhor_core::keybinds::parse_binding(text)?;
+    markhor_core::keybinds::load().into_iter()
+        .find(|(a, b)| a != action
+            && markhor_core::keybinds::parse_binding(b) == Some(want))
+        .map(|(a, _)| a)
+}
+
+/// Fast half of Storage (S14-256): lsblk + df + TRIM
+/// state only, so disks paint in well under a second;
+/// the bounded du measurements + SMART follow in the
+/// full snapshot instead of blanking the page >7s.
+fn collect_storage_disks(s: &mut HostSnap) {
+    s.disks = fresh_disks().unwrap_or_default();
+    s.disks.retain(|d| d.typ != "loop");
+    s.udisks_present = cmd_exists("udisksctl");
+    s.fstrim_present = cmd_exists("fstrim")
+        || std::path::Path::new("/usr/sbin/fstrim").exists()
+        || std::path::Path::new("/sbin/fstrim").exists();
+    if let Ok(df) = run_cmd("df", &["-B1", "/"]) {
+        if let Some((t, u, a)) = parse_df(&df) {
+            s.usage_total = t;
+            s.usage_used = u;
+            s.usage_free = a;
+        }
+    }
+    // S14-265: is-enabled exits non-zero for disabled,
+    // masked and missing alike — read its word, never
+    // collapse every error to "disabled".
+    s.trim_state = if !s.fstrim_present {
+        "unavailable (fstrim is not installed)".into()
+    } else if !cmd_exists("systemctl") {
+        "unknown (no systemd)".into()
+    } else {
+        match std::process::Command::new("systemctl")
+            .args(["is-enabled", "fstrim.timer"]).output()
+        {
+            Ok(o) => {
+                let word = String::from_utf8_lossy(&o.stdout)
+                    .trim().lines().next().unwrap_or("").trim()
+                    .to_string();
+                if matches!(word.as_str(), "enabled" | "disabled"
+                    | "masked" | "static" | "indirect"
+                    | "enabled-runtime" | "disabled-runtime")
+                {
+                    word
+                } else {
+                    "unavailable (fstrim.timer not found)".into()
+                }
+            }
+            Err(_) => "unknown (systemctl failed)".into(),
+        }
+    };
+    for (mp, (_, _, opts)) in parse_proc_mounts(
+        &std::fs::read_to_string("/proc/mounts").unwrap_or_default())
+    {
+        s.mount_opts.insert(mp, opts);
+    }
+}
+
 fn collect_host_snap(page: &str) -> HostSnap {
     let mut s = HostSnap {
         page: page.to_string(),
@@ -3827,21 +4443,7 @@ fn collect_host_snap(page: &str) -> HostSnap {
             s.brightness = markhor_core::brightness_pct();
         }
         "storage" => {
-            s.disks = run_cmd("lsblk",
-                &["-b", "-J", "-o",
-                  "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,FSUSE%,FSAVAIL,FSUSED,MODEL,LABEL,PARTLABEL,TRAN,ROTA,RM,UUID,SERIAL,VENDOR"])
-                .map(|o| parse_lsblk_json(&o)).unwrap_or_default();
-            // Loop devices (snap mounts) are not user
-            // disks; they buried the real drive on the
-            // VPS smoke.
-            s.disks.retain(|d| d.typ != "loop");
-            if let Ok(df) = run_cmd("df", &["-B1", "/"]) {
-                if let Some((t, u, a)) = parse_df(&df) {
-                    s.usage_total = t;
-                    s.usage_used = u;
-                    s.usage_free = a;
-                }
-            }
+            collect_storage_disks(&mut s);
             let home = std::env::var("HOME").unwrap_or_default();
             let home_p = std::path::PathBuf::from(&home);
             // All du measurements run concurrently:
@@ -3910,21 +4512,6 @@ fn collect_host_snap(page: &str) -> HostSnap {
             s.cache_sz = sizes.get("cache").copied();
             s.downloads_sz = sizes.get("downloads").copied();
             s.apt_sz = sizes.get("apt").copied();
-            s.trim_state = if cmd_exists("systemctl") {
-                match run_cmd("systemctl",
-                    &["is-enabled", "fstrim.timer"]) {
-                    Ok(v) => v.trim().to_string(),
-                    Err(_) => "disabled".into(),
-                }
-            } else {
-                "unavailable".into()
-            };
-            let mounts = parse_proc_mounts(
-                &std::fs::read_to_string("/proc/mounts")
-                    .unwrap_or_default());
-            for (mp, (_, _, opts)) in mounts {
-                s.mount_opts.insert(mp, opts);
-            }
             // SMART per physical disk, honest when absent.
             for d in s.disks.iter().filter(|d| d.typ == "disk") {
                 let dev = format!("/dev/{}", d.name);
@@ -4035,11 +4622,13 @@ fn collect_host_snap(page: &str) -> HostSnap {
                         .unwrap_or_default();
                 }
             }
-            s.env_proxy = std::env::var("https_proxy")
+            // Redacted at the source: userinfo never
+            // enters the snapshot at all (S14-101).
+            s.env_proxy = redact_proxy(&std::env::var("https_proxy")
                 .or_else(|_| std::env::var("http_proxy"))
                 .or_else(|_| std::env::var("HTTPS_PROXY"))
                 .or_else(|_| std::env::var("HTTP_PROXY"))
-                .unwrap_or_default();
+                .unwrap_or_default());
         }
         "battery" => {
             collect_battery(&mut s);
@@ -4073,9 +4662,10 @@ fn collect_host_snap(page: &str) -> HostSnap {
                 // even with no main conf / drop-ins yet.
                 s.dm_name = "LightDM".into();
             }
-            if let Ok(t) = std::fs::read_to_string(&main_conf) {
-                dm_text.push_str(&t);
-            }
+            // LightDM order: conf.d first, main file last
+            // (main wins) — read in that order below.
+            let main_text = std::fs::read_to_string(&main_conf)
+                .unwrap_or_default();
             let drop_dir = format!("{}/lightdm.conf.d", lightdm_dir);
             if let Ok(rd) = std::fs::read_dir(&drop_dir) {
                 let mut files: Vec<_> = rd.flatten()
@@ -4093,6 +4683,8 @@ fn collect_host_snap(page: &str) -> HostSnap {
                     s.dm_name = "LightDM".into();
                 }
             }
+            dm_text.push('\n');
+            dm_text.push_str(&main_text);
             if s.dm_name == "LightDM" {
                 let (user, guest) = parse_lightdm(&dm_text);
                 s.autologin_user = user;
@@ -4129,14 +4721,7 @@ fn collect_host_snap(page: &str) -> HostSnap {
                               f[3] as u32, f[4] as u32))
                     } else { None }
                 });
-            s.dt_tz = run_cmd("timedatectl",
-                &["show", "-p", "Timezone", "--value"])
-                .ok().filter(|v| !v.is_empty())
-                .unwrap_or_else(|| std::fs::read_link("/etc/localtime")
-                    .map(|p| p.to_string_lossy()
-                        .trim_start_matches("/usr/share/zoneinfo/")
-                        .to_string())
-                    .unwrap_or_else(|_| "system default".into()));
+            s.dt_tz = system_timezone();
             s.dt_ntp = run_cmd("timedatectl",
                 &["show", "-p", "NTP", "--value"])
                 .ok().map(|o| o.trim() == "yes");
@@ -4151,8 +4736,19 @@ fn collect_host_snap(page: &str) -> HostSnap {
             s.lpadmin_present = cmd_exists("lpadmin");
             s.scanimage_present = cmd_exists("scanimage");
             if s.cups_present {
+                // S14-231/237: client present but server
+                // down is its own honest state, never
+                // "present; no printers".
+                // -r asks the scheduler itself (-p also
+                // fails when simply no queue exists).
+                match run_cmd("lpstat", &["-r"]) {
+                    Ok(o) if o.contains("is running") => {}
+                    Ok(o) => s.cups_error = o,
+                    Err(e) => s.cups_error = e,
+                }
                 s.printers = run_cmd("lpstat", &["-p"])
                     .map(|o| parse_lpstat(&o)).unwrap_or_default();
+                if s.cups_error.is_empty() {
                 s.printer_desc = run_cmd("lpstat", &["-l", "-p"])
                     .map(|o| parse_lpstat_long(&o))
                     .unwrap_or_default();
@@ -4164,6 +4760,7 @@ fn collect_host_snap(page: &str) -> HostSnap {
                 s.print_jobs = run_cmd("lpstat", &["-o"])
                     .map(|o| parse_lpstat_jobs(&o))
                     .unwrap_or_default();
+                }
             }
             if s.scanimage_present {
                 s.scanners = run_cmd("scanimage", &["-L"])
@@ -4202,9 +4799,20 @@ fn collect_host_snap(page: &str) -> HostSnap {
                             if s.accel_speed.is_none() {
                                 s.accel_speed = sp;
                             }
+                            if let Some(p) = parse_accel_profile(&prop) {
+                                if !s.accel_profile_present {
+                                    s.accel_profile_present = true;
+                                    s.accel_profile = p;
+                                }
+                            }
                         }
+                        // S14-142: never stop at the mouse —
+                        // a trackpad later in the list carries
+                        // the tapping property.
                         if s.natural_scrolling.is_some()
                             && s.accel_speed.is_some()
+                            && s.tapping.is_some()
+                            && s.accel_profile_present
                         {
                             break;
                         }
@@ -4413,6 +5021,21 @@ fn wp_tiles(store: &markhor_theme::wallpaper::Store) -> Vec<(&'static str, markh
 }
 
 impl Settings {
+    /// Layout-aware key decode for EVERY Settings field
+    /// (server keymap: AZERTY, AltGr, dead keys, Latin-1
+    /// and Unicode keysyms), evdev only when unmapped.
+    /// Was: modals only; host fields typed QWERTY.
+    fn key_decode(&mut self, detail: u8, state: u16)
+        -> Option<markhor_appkit::Key> {
+        if self.keymap.is_none() {
+            self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        }
+        match &self.keymap {
+            Some(km) => km.decode(detail, state),
+            None => markhor_appkit::decode_key(detail, state),
+        }
+    }
+
     fn visible_page_count(&self) -> usize {
         let q = self.search.to_lowercase();
         PAGES.iter()
@@ -4790,6 +5413,19 @@ impl Settings {
             }
         }
         let gen = self.theme.generation;
+        if self.confirm_seen != self.confirm_action {
+            self.confirm_seen = self.confirm_action.clone();
+            if self.confirm_action.is_some() {
+                self.content_scroll = 0;
+                self.focused = Some("host:confirm-cancel".into());
+                self.content_epoch = self.content_epoch.wrapping_add(1);
+            } else if self.focused.as_deref()
+                .map(|f| f.starts_with("host:confirm"))
+                .unwrap_or(false)
+            {
+                self.focused = None;
+            }
+        }
 
         let q = self.search.to_lowercase();
         let visible: Vec<usize> = PAGES
@@ -4798,7 +5434,7 @@ impl Settings {
             .filter(|(_, (id, label, _))| page_matches(id, label, &q))
             .map(|(i, _)| i)
             .collect();
-        let max_scroll = (visible.len() as i32 * sidebar_row_pitch(&m) - (h - 84)).max(0);
+        let max_scroll = (visible.len() as i32 * sidebar_row_pitch(&m) - (h - sidebar_list_top(&m) - 4)).max(0);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_scroll);
         // v0.0.180: content scroll clamp against the
         // card viewport (see content_viewport).
@@ -4943,14 +5579,14 @@ impl Settings {
             let (search, search_c, focus) = (self.search.clone(), self.search_c, self.focus_search);
             specs.push(NodeSpec::new(
                 10,
-                Bounds::new(0, 0, swd, 80),
+                Bounds::new(0, 0, swd, sidebar_list_top(&m)),
                 common(&move |v: &mut VersionBuilder| {
                     v.str(&search).u64(search_c as u64).bool(focus);
                 }),
             ));
         }
         if visible.is_empty() {
-            specs.push(NodeSpec::new(11, Bounds::new(0, 80, swd, 30), common(&|_| {})));
+            specs.push(NodeSpec::new(11, Bounds::new(0, sidebar_list_top(&m), swd, 30), common(&|_| {})));
         }
         // Sidebar rows + their hits (old assembly order:
         // search field, sidebar rows, content controls).
@@ -4963,21 +5599,22 @@ impl Settings {
                 x: 12,
                 y: sidebar_search_y(&self.theme.metrics),
                 w: swd - 24,
-                h: 28,
+                h: m.field_height,
                 action: "field:search".into(),
             }]
         };
         self.frame_rows.clear();
-        let mut y = SIDEBAR_LIST_TOP - self.sidebar_scroll;
+        let mut y = sidebar_list_top(&m) - self.sidebar_scroll;
+        let bubble_h = sidebar_bubble_h(&m);
         for &pi in &visible {
             let (id, label, color) = PAGES[pi];
-            if y >= 72 && y <= h - 24 {
+            if y - 3 + bubble_h > sidebar_list_top(&m) - 3 && y - 3 < h {
                 // Clip the row node to the sidebar viewport so a
                 // cached raster moving under scroll never paints
                 // over the header; the clip offset is hashed, so
                 // only edge rows repaint while interior rows move.
-                let top = (y - 3).max(72);
-                let bottom = (y + 25).min(h);
+                let top = (y - 3).max(sidebar_list_top(&m) - 3);
+                let bottom = (y - 3 + bubble_h).min(h);
                 if bottom > top {
                     let clip_top = top - (y - 3);
                     let selected = self.page == id;
@@ -4987,12 +5624,12 @@ impl Settings {
                     let node_id = 1000 + pi as u64;
                     specs.push(NodeSpec::new(node_id, Bounds::new(0, top, swd, bottom - top), version));
                     self.frame_rows.push((node_id, pi, y, top));
-                    let row = markhor_render::list_row_layout(&m, 0.0, (y - 3) as f64, swd as f64, 28.0, true, 20.0);
+                    let row = markhor_render::list_row_layout(&m, 0.0, (y - 3) as f64, swd as f64, bubble_h as f64, true, 20.0);
                     side_hits.push(Hit {
                         x: row.bubble_x as i32,
                         y: y - 3,
                         w: row.bubble_w as i32,
-                        h: 28,
+                        h: bubble_h,
                         action: format!("page:{}", id),
                     });
                 }
@@ -5067,8 +5704,8 @@ impl Settings {
             let status = self.status.clone();
             specs.push(NodeSpec::new(
                 20,
-                Bounds::new(swd, h - m.status_band_height.max(0),
-                            w - swd, m.status_band_height.max(0)),
+                Bounds::new(swd, h - status_band_h(&m).max(0),
+                            w - swd, status_band_h(&m).max(0)),
                 common(&move |v: &mut VersionBuilder| {
                     v.str(&status);
                 }),
@@ -5250,15 +5887,23 @@ impl Settings {
                     let shown = collapse_status(&self.status);
                     let tx = (m.content_edge_padding.max(0)
                         + m.spacing_xs.max(0)) as f64;
+                    let status_lines = if m.font_size > 13.0 { 2 } else { 1 };
+                    let (_, used_lines, _) =
+                        markhor_render::wrapped_text_height(ctx,
+                            (nw as f64 - tx - m.spacing_xl as f64).max(0.0),
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal, &shown,
+                            status_lines);
                     markhor_render::draw_text_multiline(ctx, tx,
                         (nh as f64
-                            - markhor_render::line_height(m, m.small_font_size))
+                            - used_lines.max(1) as f64
+                                * markhor_render::line_height(m, m.small_font_size))
                             / 2.0,
                         (nw as f64 - tx - m.spacing_xl as f64).max(0.0),
                         &m.font_family, m.small_font_size,
                         markhor_render::Weight::Normal,
                         t.colors.c(&t.colors.text_secondary),
-                        &shown, 1, false);
+                        &shown, status_lines, false);
                 }
             }
             21 => {
@@ -5293,7 +5938,7 @@ impl Settings {
                 ctx.set_font_options(&fo);
                 ctx.translate(0.0, -(top as f64));
                 // v0.0.31 shared row layout (see git history).
-                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, 28.0, true, 20.0);
+                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, sidebar_bubble_h(m) as f64, true, 20.0);
                 if self.page == pid {
                     markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, t.colors.c(&t.colors.accent).with_alpha(0.85));
                 }
@@ -5489,7 +6134,7 @@ impl Settings {
             meas(m.font_size, markhor_render::Weight::Normal, "No settings found"),
             lines.content_max.round() as i32,
             meas(m.title_font_size, markhor_render::Weight::Bold, "Theme Editor"),
-            meas(m.font_size, markhor_render::Weight::Normal, "Position: Bottom (drag the Dock's top edge to resize it)"),
+            meas(m.font_size, markhor_render::Weight::Normal, "Position: Bottom only for now — drag the Dock's top edge to resize it"),
             meas(m.small_font_size, markhor_render::Weight::Semibold, "Panels & sidebars"),
             lines.switch_off, lines.switch_label_max.round() as i32,
             meas(m.font_size, markhor_render::Weight::Normal, "Mac-style icons for Linux apps")
@@ -5517,11 +6162,11 @@ impl Settings {
             wlines(m.font_size, "Defaults follow macOS where X11 allows: Cmd maps to Ctrl"),
             wlines(m.font_size, "(Moonlight, Places, screenshots) and to Super for Markpad."),
             wlines(m.font_size, "A macOS-inspired desktop environment for Linux (X11)."),
-            wlines(m.font_size, "Position: Bottom (drag the Dock's top edge to resize it)"),
-            wlines(m.font_size, "Markpad pages follow the wheel, the page dots and drags."),
+            wlines(m.font_size, "Position: Bottom only for now — drag the Dock's top edge to resize it"),
+            wlines(m.font_size, "Markpad pages follow the wheel, the page dots and drags. Settings scrolls in steps; smooth scrolling applies in apps that animate their own scrolling."),
             wlines(m.font_size, "Hot Edges (move the pointer into a corner)"),
             wlines(m.font_size, "Pointer speed applies via xset; the rest is live."),
-            wlines(m.small_font_size, "Every change applies live and writes ~/.config/markhor/theme.toml / metrics.toml."),
+            wlines(m.small_font_size, "Every change applies live. Revert undoes this session\u{2019}s edits."),
             markhor_render::line_height(m, m.font_size).ceil() as i32,
             ah_start, ah_value_off, ink("2.00 s"), ah_value_max,
             ah_plus_off, ah_end,
@@ -5664,6 +6309,49 @@ impl Settings {
         (lay.rows - 1).max(0) * pitch
     }
 
+    /// Measured stepper: - value + with the value box
+    /// sized to its text (font20 "24..." was a fixed
+    /// 60px box). Returns the end x.
+    fn stepper_at(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                  value: &str, minus: &str, plus: &str,
+                  m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let bw = m.settings_control_height.max(30);
+        self.button(ctx, x, y, bw, "\u{2212}", false, minus, m, t);
+        let vw = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, value)
+            .0.ceil() as i32 + 16)
+            .max((m.font_size * 4.5) as i32).max(60);
+        markhor_render::draw_text_box_vcenter(ctx,
+            (x + bw + m.spacing_xs) as f64, y as f64, vw as f64,
+            m.settings_control_height as f64, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text), value, true);
+        let px = x + bw + m.spacing_xs + vw + m.spacing_xs;
+        self.button(ctx, px, y, bw, "+", false, plus, m, t);
+        px + bw
+    }
+
+    /// Measured buttons flowing left-to-right, wrapping
+    /// to the next row instead of truncating/overlapping
+    /// at large text. Returns y below the last row.
+    fn button_flow(&mut self, ctx: &cairo::Context, x: i32, mut y: i32,
+                   cw: i32, items: &[(&str, &str, bool)],
+                   m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let mut bx = x;
+        for (label, action, active) in items {
+            let bw = (markhor_render::text_size(ctx, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal, label)
+                .0.ceil() as i32 + 2 * m.spacing_lg).min(cw.max(40));
+            if bx + bw > x + cw && bx > x {
+                bx = x;
+                y += m.form_row_height;
+            }
+            self.button(ctx, bx, y, bw, label, *active, action, m, t);
+            bx += bw + m.spacing_sm;
+        }
+        y + m.form_row_height
+    }
+
     fn button(&mut self, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, m: &markhor_theme::Metrics, t: &Theme) {
         // v0.0.215: token height (was literal 24; ink pad
         // ~3/3 at font17). Row pitch 44 absorbs the growth.
@@ -5673,7 +6361,14 @@ impl Settings {
         // the label instead of clipping the control.
         let edge = self.w - m.spacing_sm.max(0)
             - m.grouped_card_inset.max(0);
-        let w = w.min((edge - x).max(0));
+        // Font20 audit: fixed caller widths truncated
+        // labels everywhere ("Check for Up..."). A
+        // button is at least its measured label, capped
+        // only by the content edge.
+        let need = markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, label)
+            .0.ceil() as i32 + 2 * m.spacing_sm.max(4);
+        let w = w.max(need).min((edge - x).max(0));
         if w <= 0 { return; }
         let ch = m.settings_control_height;
         let col = if active { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.background) };
@@ -5742,7 +6437,15 @@ impl Settings {
             serde_json::json!(v as i64)
         };
         self.metrics_override_set(key, json);
-        self.status = format!("{} set to {} (live)", key, fmt_metric_value(v, spec.map(|s| s.5).unwrap_or(false)));
+        if key == "dock_icon_size" {
+            // The Dock prefers dock.toml icon_size once the
+            // Desktop & Dock stepper has run; keep both in
+            // step so this slider is never silently dead.
+            self.cfg_set("dock.toml", "icon_size",
+                serde_json::json!(v as i64));
+        }
+        let shown_key = spec.map(|s| s.1).unwrap_or(key);
+        self.status = format!("{} set to {} (live)", shown_key, fmt_metric_value(v, spec.map(|s| s.5).unwrap_or(false)));
         println!("SETTINGS_TE_METRIC {} {}", key, v);
     }
 
@@ -5930,7 +6633,10 @@ impl Settings {
         let lines = self.lines_geometry(ctx, m);
         self.row_label_w(ctx, x, y, lines.slider_label_max, m, t, label);
         let tx = x + lines.slider_track_off;
-        let tw = (cw - lines.slider_track_off - 90).max(40);
+        let readout_w = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, readout)
+            .0.ceil() as i32 + 12).max(70);
+        let tw = (cw - lines.slider_track_off - readout_w).max(40);
         let frac = ((value - lo) / (hi - lo).max(f64::EPSILON)).clamp(0.0, 1.0);
         let ch = m.settings_control_height;
         let cy = y + ch / 2;
@@ -5941,7 +6647,7 @@ impl Settings {
         markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
         let _ = ctx.fill();
         markhor_render::stroke_rounded(ctx, kx - 9.0, cy as f64 - 9.0, 18.0, 18.0, 9.0, t.colors.c(&t.colors.border), 1.0);
-        markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, 80.0, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), readout, false);
+        markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), readout, false);
         self.hits.push(Hit { x: tx, y, w: tw, h: ch, action: action.to_string() });
     }
 
@@ -5950,7 +6656,7 @@ impl Settings {
         let mut y = page_top(m);
         let note_extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
             t.colors.c(&t.colors.text_secondary), m,
-            "Every change applies live and writes ~/.config/markhor/theme.toml / metrics.toml.");
+            "Every change applies live. Revert undoes this session\u{2019}s edits.");
         y += m.list_row_height + note_extra;
         // Presets (shipped + user-saved).
         self.row_label(ctx, x, y, m, t, "Presets");
@@ -5969,28 +6675,32 @@ let mut bx = x;
             bx += bw + m.spacing_md;
         }
         y = by + m.settings_control_height + m.section_gap;
-        self.button(ctx, x, y, 110, "Revert", false, "te-revert", m, t);
-        self.button(ctx, x + 122, y, 150, "Reset to defaults", false, "te-reset", m, t);
-        y += m.form_row_height;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Revert", "te-revert", false),
+            ("Reset to defaults", "te-reset", false)], m, t);
+        let teoff = control_col_off(ctx,
+            &["Save preset", "Export / Import", "Editing: Secondary text"],
+            180, m).min((cw - 260).max(140));
         // Save / export / import (file-path based, honest UI).
         self.row_label(ctx, x, y, m, t, "Save preset");
         let name = self.te_name.clone();
-        self.te_field(ctx, x + 180, y, 190, &name, self.te_name_c, "name", "Preset name", m, t);
-        self.button(ctx, x + 382, y, 90, "Save", false, "te-save-preset", m, t);
+        self.te_field(ctx, x + teoff, y, 190, &name, self.te_name_c, "name", "Preset name", m, t);
+        self.button(ctx, x + teoff + 202, y, 90, "Save", false, "te-save-preset", m, t);
         y += m.comfortable_row_height;
         self.row_label(ctx, x, y, m, t, "Export / Import");
         // v0.0.229: open/save panel instead of a raw
         // path field.
-        self.button(ctx, x + 180, y, 110, "Export…", false, "te-export", m, t);
-        self.button(ctx, x + 302, y, 110, "Import…", false, "te-import", m, t);
+        self.button_flow(ctx, x + teoff, y, (cw - teoff).max(80), &[
+            ("Export…", "te-export", false),
+            ("Import…", "te-import", false)], m, t);
         {
             let shift = content_viewport(self.w, self.h, self.eff_sidebar_w(m), m).offset
                 - self.content_scroll;
             let line = format!(
                 "SETTINGS_TE_GEOM export_xy={},{} import_xy={},{}",
-                x + 180 + 55,
+                x + teoff + 55,
                 y + m.settings_control_height / 2 + shift,
-                x + 302 + 55,
+                x + teoff + 177,
                 y + m.settings_control_height / 2 + shift
             );
             if !self.lines_log.contains(&line) {
@@ -6002,32 +6712,40 @@ let mut bx = x;
         // Colours: two-column swatch list.
         self.row_label(ctx, x, y, m, t, "Colours (click to edit)");
         y += m.sidebar_row_height;
-        let col_w = cw / 2;
+        let hex_w = markhor_render::text_size(ctx, &m.font_family,
+            m.small_font_size, markhor_render::Weight::Normal, "#ffffff")
+            .0.ceil() as i32 + m.spacing_sm;
+        let label_need = TE_COLORS.iter().map(|(_, l)|
+            markhor_render::text_size(ctx, &m.font_family, m.font_size,
+                markhor_render::Weight::Normal, l).0.ceil() as i32)
+            .max().unwrap_or(0);
+        let cols = if cw / 2 >= 40 + label_need + hex_w { 2 } else { 1 };
+        let col_w = cw / cols;
         for (i, (key, label)) in TE_COLORS.iter().enumerate() {
-            let cxp = x + (i % 2) as i32 * col_w;
-            let ryp = y + (i / 2) as i32 * m.comfortable_row_height;
+            let cxp = x + (i as i32 % cols) * col_w;
+            let ryp = y + (i as i32 / cols) * m.comfortable_row_height;
             let hex = theme_color(t, key).unwrap_or_default();
             markhor_render::fill_rounded(ctx, cxp as f64, ryp as f64, 24.0, 24.0, m.radius_sm, Rgba::rgb(&hex));
             markhor_render::stroke_rounded(ctx, cxp as f64, ryp as f64, 24.0, 24.0, m.radius_sm,
                 if self.te_selected == *key { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
                 if self.te_selected == *key { 2.0 } else { 1.0 });
-            markhor_render::draw_text_box_vcenter(ctx, (cxp + 32) as f64, ryp as f64, (col_w - 110) as f64, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
-            markhor_render::draw_text_box_vcenter(ctx, (cxp + col_w - 76) as f64, ryp as f64, 70.0, m.settings_control_height as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &hex, false);
+            markhor_render::draw_text_box_vcenter(ctx, (cxp + 32) as f64, ryp as f64, (col_w - 40 - hex_w).max(0) as f64, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
+            markhor_render::draw_text_box_vcenter(ctx, (cxp + col_w - hex_w) as f64, ryp as f64, hex_w as f64, m.settings_control_height as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &hex, false);
             self.hits.push(Hit { x: cxp, y: ryp, w: col_w - 8, h: 28, action: format!("te-select:{}", key) });
         }
-        y += ((TE_COLORS.len() + 1) / 2) as i32 * m.comfortable_row_height + m.spacing_sm;
+        y += ((TE_COLORS.len() as i32 + cols - 1) / cols) * m.comfortable_row_height + m.spacing_sm;
         // Selected colour editor: hex field, palette, RGB sliders.
         let sel_label = TE_COLORS.iter().find(|(k, _)| *k == self.te_selected).map(|(_, l)| *l).unwrap_or("Accent");
         self.row_label(ctx, x, y, m, t, &format!("Editing: {}", sel_label));
         let hex = self.te_hex.clone();
-        self.te_field(ctx, x + 180, y, 120, &hex, self.te_hex_c, "hex", "#rrggbb", m, t);
-        self.button(ctx, x + 312, y, 90, "Apply hex", false, "te-hex-apply", m, t);
+        self.te_field(ctx, x + teoff, y, 140, &hex, self.te_hex_c, "hex", "#rrggbb", m, t);
+        self.button(ctx, x + teoff + 152, y, 90, "Apply hex", false, "te-hex-apply", m, t);
         y += m.comfortable_row_height;
-        let mut sx = x + 180;
+        let mut sx = x + teoff;
         let mut sy = y;
         for sw in TE_SWATCHES {
             if sx + 24 > x + cw {
-                sx = x + 180;
+                sx = x + teoff;
                 sy += m.sidebar_row_height;
             }
             markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 24.0, 24.0, m.radius_sm, Rgba::rgb(sw));
@@ -6194,10 +6912,9 @@ let mut bx = x;
             y += 2 * m.form_row_height;
         }
         self.row_label(ctx, x, y, m, t, "Text size");
-        self.button(ctx, x + loff, y, 30, "-", false, "font:-", m, t);
-        let val = format!("{} pt", m.font_size as i32);
-        markhor_render::draw_text_box_vcenter(ctx, (x + loff + 38) as f64, y as f64, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &val, true);
-        self.button(ctx, x + loff + 106, y, 30, "+", false, "font:+", m, t);
+        self.stepper_at(ctx, x + loff, y,
+            &format!("{} pt", m.font_size as i32),
+            "font:-", "font:+", m, t);
         y += m.form_row_height;
         // Item P4: UI font family — the pick is the
         // metrics font_family token, republished
@@ -6281,6 +6998,22 @@ let mut bx = x;
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         y += m.form_row_height + self.switch_row(ctx, x, y, "Show Terminal menu bar", show_menubar, "termmenu", m, t);
+        {
+            let tv = markhor_core::read_toml_json(
+                &markhor_core::config_file("terminal.toml"));
+            let blink = tv.get("cursor_blink")
+                .and_then(|v| v.as_bool()).unwrap_or(true);
+            y += m.form_row_height + self.switch_row(ctx, x, y,
+                "Terminal cursor blink", blink, "termblink", m, t);
+            let pad = tv.get("padding_px")
+                .and_then(|v| v.as_i64()).unwrap_or(10);
+            self.row_label_w(ctx, x, y,
+                (loff - m.label_control_gap).max(0) as f64, m, t,
+                "Terminal padding");
+            self.stepper_at(ctx, x + loff, y, &format!("{} px", pad),
+                "termpad:-", "termpad:+", m, t);
+            y += m.form_row_height;
+        }
         // Compositing (item I5). v0.0.243: the segmented
         // buttons shrank below the measured label need
         // ("Au...") at 640/font20. Inline layout is
@@ -6417,10 +7150,12 @@ let mut bx = x;
         // v0.0.232: repeat delay/rate are sliders
         // (xset r rate live + keyboard.toml persist,
         // re-applied at login by markhor-session).
-        self.te_slider(ctx, x, page_top(m), cw, "Key repeat delay",
+        let kshift = self.confirm_row(ctx, x, page_top(m), cw, m, t);
+        let kbase = page_top(m) + kshift;
+        self.te_slider(ctx, x, kbase, cw, "Key repeat delay",
             delay as f64, 100.0, 1000.0,
             &format!("{} ms", delay), "hslider:kb-delay", m, t);
-        self.te_slider(ctx, x, page_top(m) + m.form_row_height, cw,
+        self.te_slider(ctx, x, kbase + m.form_row_height, cw,
             "Key repeat rate", rate as f64, 5.0, 60.0,
             &format!("{}/s", rate), "hslider:kb-rate", m, t);
         // Global shortcuts (item N8): every row is rebindable —
@@ -6428,7 +7163,8 @@ let mut bx = x;
         // markhor-wm re-grabs it live from keybindings.toml. While a
         // capture is armed, _MARKHOR_KB_CAPTURE tells markhor-wm to drop
         // its grabs so the combination reaches this window.
-        let head_extra = self.standalone_row(ctx, x, 158, cw, m, t, "Shortcuts (click a binding to change it)");
+        let head_y = kbase + 2 * m.form_row_height + m.spacing_sm;
+        let head_extra = self.standalone_row(ctx, x, head_y, cw, m, t, "Shortcuts (click a binding to change it)");
         let bindings = markhor_core::keybinds::load();
         // v0.0.160: shortcut rows go single-column
         // when label + gap + button outgrow the old
@@ -6443,7 +7179,7 @@ let mut bx = x;
             let col = (i as i32) % cols;
             let row = (i as i32) / cols;
             let cxp = x + col * (lines.shortcut_col_w + 8);
-            let ry = 192 + head_extra + row * lines.shortcut_pitch;
+            let ry = head_y + m.sidebar_row_height + head_extra + row * lines.shortcut_pitch;
             markhor_render::draw_text_box_vcenter(ctx, cxp as f64, ry as f64, lines.shortcut_label_max, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
             let capturing = self.capture.as_deref() == Some(*action);
             let text = if capturing {
@@ -6454,40 +7190,64 @@ let mut bx = x;
             self.button(ctx, cxp + lines.shortcut_btn_off, ry, lines.shortcut_btn_w, &text, capturing, &format!("keybind:{}", action), m, t);
         }
         let rows = (markhor_core::keybinds::ACTIONS.len() as i32 + cols - 1) / cols;
-        let ry = 192 + head_extra + rows * lines.shortcut_pitch + 10;
+        let ry = head_y + m.sidebar_row_height + head_extra + rows * lines.shortcut_pitch + 10;
+        // Pre-existing duplicates (hand-edited file) are
+        // named, never silently kept (S14-128).
+        let dupes: Vec<String> = {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            let mut out = Vec::new();
+            for (a, label, _) in markhor_core::keybinds::ACTIONS {
+                if let Some(b) = bindings.get(*a) {
+                    if let Some((_, first)) = seen.iter()
+                        .find(|(sb, _)| markhor_core::keybinds::parse_binding(sb)
+                            == markhor_core::keybinds::parse_binding(b)
+                            && markhor_core::keybinds::parse_binding(b).is_some())
+                    {
+                        out.push(format!(
+                            "  {} and {} both use {} — rebind one.",
+                            first, label, b));
+                    } else {
+                        seen.push((b.clone(), label.to_string()));
+                    }
+                }
+            }
+            out
+        };
+        let ry = if dupes.is_empty() { ry } else {
+            self.info_lines(ctx, x, ry, &dupes, m, t) + m.spacing_sm
+        };
         let reset_w = 170.max(markhor_appkit::button_width(ctx, "Restore Defaults", m));
         self.button(ctx, x, ry, reset_w, "Restore Defaults", false, "keybind-reset", m, t);
         // Item P5a: launcher creation lives one click from the
         // shortcuts page (and in the Files/desktop menus).
         let launch_w = 190.max(markhor_appkit::button_width(ctx, "Create Launcher…", m));
         self.button(ctx, x + reset_w + m.spacing_md, ry, launch_w, "Create Launcher…", false, "createlauncher", m, t);
-        let note1_extra = self.note_line(ctx, x, (ry + 40) as f64, cw, m.font_size,
+        let note1_extra = self.note_line(ctx, x, (ry + m.form_row_height) as f64, cw, m.font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "Defaults follow macOS where X11 allows: Cmd maps to Ctrl");
-        self.note_line(ctx, x, (ry + 40) as f64 + markhor_render::line_height(m, m.font_size)
+        self.note_line(ctx, x, (ry + m.form_row_height) as f64 + markhor_render::line_height(m, m.font_size)
             + note1_extra as f64, cw, m.font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "(Moonlight, Places, screenshots) and to Super for Markpad.");
         // v0.0.214 keyboard layout/variant (xkb data,
         // selection modal with sample-row preview).
-        let mut ky = ry + 40 + markhor_render::line_height(m, m.font_size) as i32
-            + note1_extra + 44;
+        let mut ky = ry + m.form_row_height + markhor_render::line_height(m, m.font_size) as i32
+            + note1_extra + m.form_row_height;
         let snap = self.snap_for("keyboard");
         let cur_layout = snap.as_ref().map(|sn| sn.kb_layout.clone())
             .filter(|v| !v.is_empty()).unwrap_or_else(|| "us".into());
         let cur_variant = snap.as_ref()
             .map(|sn| sn.kb_variant.clone()).unwrap_or_default();
-        self.row_label(ctx, x, ky, m, t, "Keyboard layout");
+        let koff = control_col_off(ctx,
+            &["Keyboard layout", "Layout variant", "Caps Lock key"],
+            220, m).min((cw - 200).max(140));
         let llabel = format!("{} — change", layout_friendly(&cur_layout));
-        let lbw = change_button_width(ctx, &llabel, m, cw - 220);
-        self.button(ctx, x + 220, ky, lbw, &llabel, false, "modal:kb-layout", m, t);
-        ky += m.form_row_height;
-        self.row_label(ctx, x, ky, m, t, "Layout variant");
+        ky += self.change_row(ctx, x, ky, cw, "Keyboard layout",
+            &llabel, "modal:kb-layout", koff, m, t);
         let vlabel = format!("{} — change",
             variant_friendly(&cur_layout, &cur_variant));
-        let vbw = change_button_width(ctx, &vlabel, m, cw - 220);
-        self.button(ctx, x + 220, ky, vbw, &vlabel, false, "modal:kb-variant", m, t);
-        ky += m.form_row_height;
+        ky += self.change_row(ctx, x, ky, cw, "Layout variant",
+            &vlabel, "modal:kb-variant", koff, m, t);
         ky = self.info_lines(ctx, x, ky, &[
             format!("Sample row ({}): {}", layout_friendly(&cur_layout), kb_sample_row(&cur_layout)),
             "  Applying takes effect now and is saved so the session can              re-apply it at login.".into(),
@@ -6501,7 +7261,7 @@ let mut bx = x;
             let caps_label = format!("{} — change",
                 markhor_core::caps_remap_friendly(&caps_cur));
             ky += self.change_row(ctx, x, ky, cw, "Caps Lock key",
-                &caps_label, "modal:caps-remap", 220, m, t);
+                &caps_label, "modal:caps-remap", koff, m, t);
             self.info_lines(ctx, x, ky, &[
                 "  Remapping uses xmodmap and is re-applied at login.                  Other modifier swaps are not offered rather than                  half-applied.".into(),
             ], m, t);
@@ -6561,7 +7321,7 @@ let mut bx = x;
             m.font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text_secondary),
             &format!("Markhor {} by NXTSDEV · {}", markhor_core::version(), info.os), false);
-        y += tile + m.section_gap;
+        y += tile.max(3 * m.settings_control_height) + m.section_gap;
         // Hardware card.
         let mut rows: Vec<(String, String)> = vec![
             ("Chip".into(), info.chip.clone()),
@@ -6577,19 +7337,16 @@ let mut bx = x;
         y = self.about_card(ctx, x, cw, y, &rows,
             Some(&info), m, t) + m.section_gap;
         // Actions + More Info links.
-        let bw = ((cw - 2 * m.spacing_sm) / 3).max(120);
-        self.button(ctx, x, y, bw, "Software Update…", false,
-            "page:software-update", m, t);
-        self.button(ctx, x + bw + m.spacing_sm, y, bw, "Storage…",
-            false, "page:storage", m, t);
-        self.button(ctx, x + 2 * (bw + m.spacing_sm), y, bw,
-            "Copy System Report", false, "about:copy-report", m, t);
-        y += m.form_row_height;
-        y += m.spacing_sm;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Software Update…", "page:software-update", false),
+            ("Storage…", "page:storage", false),
+            ("Copy System Report", "about:copy-report", false),
+        ], m, t) + m.spacing_sm;
         // System card.
         let mut rows2: Vec<(String, String)> = vec![
             ("Operating system".into(), info.os.clone()),
             ("Kernel".into(), info.kernel.clone()),
+            ("Display server".into(), info.x_server.clone()),
             ("Markhor".into(), format!("{} (GPL-3.0-or-later)",
                 markhor_core::version())),
             ("Theme".into(), format!("{} · {}",
@@ -6610,16 +7367,30 @@ let mut bx = x;
         rows2.push(("User".into(), info.user.clone()));
         y = self.about_card(ctx, x, cw, y, &rows2, None, m, t)
             + m.section_gap;
-        let bw = ((cw - 2 * m.spacing_sm) / 3).max(120);
         self.row_label(ctx, x, y, m, t, "More Info");
         y += m.sidebar_row_height;
-        self.button(ctx, x, y, bw, "Displays…", false,
-            "page:displays", m, t);
-        self.button(ctx, x + bw + m.spacing_sm, y, bw,
-            "Language & Region…", false, "page:language", m, t);
-        self.button(ctx, x + 2 * (bw + m.spacing_sm), y, bw,
-            "Date & Time…", false, "page:date-time", m, t);
-        y += m.form_row_height;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Displays…", "page:displays", false),
+            ("Language & Region…", "page:language", false),
+            ("Date & Time…", "page:date-time", false),
+        ], m, t);
+        self.row_label(ctx, x, y, m, t, "Licences & Credits");
+        y += m.sidebar_row_height;
+        y = self.info_lines(ctx, x, y, &[
+            "Markhor is free software by NXTSDEV, licensed \
+             GPL-3.0-or-later: you may run, study, share and \
+             modify it under that licence, with no warranty.".into(),
+            "  Bundled icons, glyphs, cursors and fonts keep \
+             their own licences (Lucide ISC, Feather and \
+             Bootstrap Icons MIT, GPL icon themes and others); \
+             every asset is credited in the third-party list.".into(),
+            "  Markhor is not affiliated with Apple Inc.; no \
+             Apple logo, font or artwork is included.".into(),
+        ], m, t) + m.spacing_sm;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("GPL Licence…", "about:licence", false),
+            ("Third-Party Credits…", "about:credits", false),
+        ], m, t);
         self.content_bottom = self.content_bottom.max(y);
     }
 
@@ -6739,7 +7510,9 @@ let mut bx = x;
         // (was a fixed 800, past the edge when narrow;
         // identical 520 at the default 800x620).
         let wrap_w = (self.w - x - m.spacing_xl).max(80) as f64;
-        for line in lines {
+        let lines: Vec<String> = lines.iter()
+            .map(|l| collapse_line(l)).collect();
+        for line in &lines {
             let col = if line.starts_with("  ") {
                 t.colors.c(&t.colors.text_secondary)
             } else {
@@ -6766,6 +7539,9 @@ let mut bx = x;
         let pad_x = m.card_padding;
         let pad_y = m.card_padding;
         let row_gap = m.spacing_sm;
+        let lines_owned: Vec<String> = lines.iter()
+            .map(|l| collapse_line(l)).collect();
+        let lines = &lines_owned;
         let wrap_w = (cw - 2 * pad_x).max(160) as f64;
         // Measure pass (empty clip: layout only, nothing paints).
         let mut heights: Vec<i32> = Vec::new();
@@ -7285,17 +8061,41 @@ let mut bx = x;
         let dirty = resolved.key() != live.key()
             || (self.wp_scope_all && store.has_override(self.wp_space))
             || (!self.wp_scope_all && !store.has_override(self.wp_space));
-        self.button(ctx, x, y, 150, "Set Wallpaper", dirty, "wp:set", m, t);
-        self.button(ctx, x + 162, y, 110, "Cancel", false, "wp:cancel", m, t);
-        self.button(ctx, x + 284, y, 150, "Add Photo…", false, "wp:add", m, t);
-        let set_xy = (x + 75, y + m.settings_control_height / 2 + shift);
-        let cancel_xy = (x + 162 + 55, y + m.settings_control_height / 2 + shift);
-        let add_xy = (x + 284 + 75, y + m.settings_control_height / 2 + shift);
-        y += m.form_row_height;
+        let flow_y = y;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Set Wallpaper", "wp:set", dirty),
+            ("Cancel", "wp:cancel", false),
+            ("Add Photo…", "wp:add", false),
+        ], m, t);
+        let xy_of = |hits: &[Hit], a: &str| hits.iter().rev()
+            .find(|h| h.action == a)
+            .map(|h| (h.x + h.w / 2, h.y + h.h / 2 + shift))
+            .unwrap_or((x, flow_y));
+        let set_xy = xy_of(&self.hits, "wp:set");
+        let cancel_xy = xy_of(&self.hits, "wp:cancel");
+        let add_xy = xy_of(&self.hits, "wp:add");
         if is_image {
-            // Light/dark pairing (Aurora pair / dark_file).
-            y += m.form_row_height + self.switch_row(ctx, x, y, "Change with Light/Dark",
-                sel.change_with_appearance, "wp:pair", m, t);
+            // Only a real pair gets a switch: Aurora, or a
+            // picture with a chosen dark counterpart.
+            // Highlands ships one image, so it offers the
+            // chooser instead of a dead toggle.
+            if sel.is_builtin_pair() || sel.dark_file.is_some() {
+                y += m.form_row_height + self.switch_row(ctx, x, y, "Change with Light/Dark",
+                    sel.change_with_appearance, "wp:pair", m, t);
+                if sel.dark_file.is_some() {
+                    y = self.button_flow(ctx, x, y, cw, &[
+                        ("Change Dark Picture…", "wp:dark-pick", false),
+                        ("Remove Dark Picture", "wp:dark-clear", false),
+                    ], m, t);
+                }
+            } else {
+                y = self.info_lines(ctx, x, y, &[
+                    "This picture has no dark version yet. Choose \
+                     one and it will change with Light/Dark.".into(),
+                ], m, t) + m.spacing_sm;
+                y = self.button_flow(ctx, x, y, cw,
+                    &[("Choose Dark Picture…", "wp:dark-pick", false)], m, t);
+            }
         }
         let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
             t.colors.c(&t.colors.text_secondary), m,
@@ -7464,8 +8264,31 @@ let mut bx = x;
             sel.bg = if bg == "auto" { None } else { Some(bg.to_string()) };
             self.wp_sel = Some(sel);
         } else if action == "wp:pair" {
-            sel.change_with_appearance = !sel.change_with_appearance;
+            if sel.is_builtin_pair() || sel.dark_file.is_some() {
+                sel.change_with_appearance = !sel.change_with_appearance;
+                self.status = if sel.change_with_appearance {
+                    "Changes with Light/Dark — press Set Wallpaper".into()
+                } else { "Same picture in Light and Dark — press Set Wallpaper".into() };
+            }
             self.wp_sel = Some(sel);
+        } else if action == "wp:dark-clear" {
+            sel.dark_file = None;
+            sel.change_with_appearance = false;
+            self.wp_sel = Some(sel);
+            self.status = "Dark picture removed — press Set Wallpaper".into();
+        } else if action == "wp:dark-pick" {
+            let home = markhor_core::home_dir();
+            let start = if home.join("Pictures").is_dir() {
+                home.join("Pictures") } else { home };
+            let mut spec = markhor_appkit::PanelSpec::open_file(
+                "Choose a Dark Picture", start);
+            spec.extensions = markhor_theme::wallpaper::IMAGE_EXTS
+                .iter().map(|e| e.to_string()).collect();
+            spec.filter_label = "Images".into();
+            spec.choose_label = "Choose".into();
+            self.panel_purpose = 6;
+            self.panel = Some(markhor_appkit::OpenPanel::new(spec));
+            self.log_panel();
         } else if action == "wp:scope:all" {
             self.wp_scope_all = true;
         } else if action == "wp:scope:this" {
@@ -7674,6 +8497,19 @@ let mut bx = x;
                             }
                         }
                     }
+                    6 => {
+                        if markhor_render::load_image_surface(&path).is_none() {
+                            self.status = "That file is not a readable image".into();
+                        } else {
+                            let mut sel = self.wp_current_sel();
+                            sel.dark_file = Some(
+                                path.to_string_lossy().to_string());
+                            sel.change_with_appearance = true;
+                            self.wp_sel = Some(sel);
+                            self.status = "Dark picture chosen — press Set Wallpaper".into();
+                            println!("SETTINGS_WP_DARK {}", path.display());
+                        }
+                    }
                     4 | 5 => {
                         if markhor_render::load_image_surface(&path).is_none() {
                             self.status = "That file is not a readable image".into();
@@ -7725,7 +8561,7 @@ let mut bx = x;
     }
 
     fn panel_key(&mut self, detail: u8, state: u16) {
-        if let Some(key) = markhor_appkit::decode_key(detail, state) {
+        if let Some(key) = self.key_decode(detail, state) {
             let cmd = state & 64 != 0 && state & 4 != 0;
             let m = self.theme.metrics.clone();
             let (w, h) = (self.w, self.h);
@@ -7810,6 +8646,15 @@ let mut bx = x;
                       ("60 fps", m.frame_fps == 60, "frame-fps:60", 76),
                       ("120 fps", m.frame_fps == 120, "frame-fps:120", 76)],
                     m, t);
+                {
+                    let fy = 240 + dy;
+                    dy += self.info_lines(ctx, x, fy, &[
+                        "  60 and 120 fps apply locally. In Auto or \
+                         Reduced, RDP and no-compositor sessions \
+                         are capped at 30 fps — choose Performance: \
+                         Full to lift that cap.".into(),
+                    ], m, t) + m.spacing_sm - fy;
+                }
                 // Wrapped when narrow (ellipsised at
                 // font17/640 before); extra shifts grid.
                 dy += self.standalone_row(ctx, x, 240 + dy, cw, m, t,
@@ -7933,9 +8778,11 @@ let mut bx = x;
                 let showr = dv.get("show_running").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_running"));
                 let hide = dv.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
                 self.row_label(ctx, x, page_top(m), m, t, "Dock icon size");
-                self.button(ctx, x + 300, 64, 30, "-", false, "dock-size:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + 338) as f64, 64.0, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} px", size), true);
-                self.button(ctx, x + 406, 64, 30, "+", false, "dock-size:+", m, t);
+                let doff = control_col_off(ctx,
+                    &["Dock icon size", "Minimise effect"], 300, m)
+                    .min((cw - 200).max(160));
+                self.stepper_at(ctx, x + doff, page_top(m),
+                    &format!("{} px", size), "dock-size:-", "dock-size:+", m, t);
                 // v0.0.240: sequential reflow — token
                 // form pitch (was literal 44) plus each
                 // switch row's wrap extra shifts every
@@ -8004,7 +8851,17 @@ let mut bx = x;
                 let reserve = dv.get("reserve_space").and_then(|v| v.as_bool()).unwrap_or(false);
                 let e = self.switch_row(ctx, x, 240 + shift, "Reserve space for Dock", reserve, "dock:reserve_space", m, t);
                 extra += e; shift += pitch + e;
-                let pos_extra = self.standalone_row(ctx, x, 240 + shift, cw, m, t, "Position: Bottom (drag the Dock's top edge to resize it)");
+                // S4-003/S2-030 cross-batch: tokens existed
+                // (dock.toml show_indicators, wm.toml
+                // desktop_icons) with no Settings control.
+                let indicators = dv.get("show_indicators").and_then(|v| v.as_bool()).unwrap_or(true);
+                let e = self.switch_row(ctx, x, 240 + shift, "Show indicators for open applications", indicators, "dock:show_indicators", m, t);
+                extra += e; shift += pitch + e;
+                let desk_icons = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+                    .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
+                let e = self.switch_row(ctx, x, 240 + shift, "Show icons on the desktop", desk_icons, "desktop-icons", m, t);
+                extra += e; shift += pitch + e;
+                let pos_extra = self.standalone_row(ctx, x, 240 + shift, cw, m, t, "Position: Bottom only for now — drag the Dock's top edge to resize it");
                 // v0.0.9 (item F): minimise effect, recents, auto-hide
                 // delay, hot corners — all live-read by their
                 // consumers (markhor-wm / markhor-dock) from the same files.
@@ -8021,8 +8878,8 @@ let mut bx = x;
                     _ => "Scale — change",
                 };
                 let (mtw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, minfx_label);
-                let mbw = ((mtw as i32) + 28).clamp(140, (cw - 300).max(140));
-                self.button(ctx, x + 300, 276 + pos_extra + shift, mbw, minfx_label, false, "modal:minfx", m, t);
+                let mbw = ((mtw as i32) + 28).clamp(140, (cw - doff).max(140));
+                self.button(ctx, x + doff, 276 + pos_extra + shift, mbw, minfx_label, false, "modal:minfx", m, t);
                 let e = self.switch_row(ctx, x, 316 + pos_extra + shift, "Show recent apps in Dock", show_recents, "dock:show_recents", m, t);
                 extra += e; shift += e;
                 // v0.0.162: value box widens for the
@@ -8216,25 +9073,43 @@ let mut bx = x;
                 extra += e; shift += pitch - 44 + e;
                 let e = self.switch_row(ctx, x, 108 + shift, "Wi-Fi", getb("show_wifi", true), "panelitem:show_wifi", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 152 + shift, "Sound", getb("show_sound", true), "panelitem:show_sound", m, t);
+                // S5-030: the panel always honoured
+                // show_bluetooth; Settings never offered it.
+                let e = self.switch_row(ctx, x, 152 + shift, "Bluetooth", getb("show_bluetooth", true), "panelitem:show_bluetooth", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 196 + shift, "Moonlight button", getb("show_spotlight", true), "panelitem:show_spotlight", m, t);
+                let e = self.switch_row(ctx, x, 196 + shift, "Sound", getb("show_sound", true), "panelitem:show_sound", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 240 + shift, "Control Hub button", getb("show_control_center", true), "panelitem:show_control_center", m, t);
+                let e = self.switch_row(ctx, x, 240 + shift, "Moonlight button", getb("show_spotlight", true), "panelitem:show_spotlight", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 284 + shift, "Clock seconds", getb("clock_seconds", false), "panelitem:clock_seconds", m, t);
+                let e = self.switch_row(ctx, x, 284 + shift, "Control Hub button", getb("show_control_center", true), "panelitem:show_control_center", m, t);
                 extra += e; shift += pitch - 44 + e;
-                self.row_label(ctx, x, 328 + shift, m, t, "Clock format");
+                let e = self.switch_row(ctx, x, 328 + shift, "Clock seconds", getb("clock_seconds", false), "panelitem:clock_seconds", m, t);
+                extra += e; shift += pitch - 44 + e;
+                self.row_label(ctx, x, 372 + shift, m, t, "Clock format");
                 let is24 = getb("clock_24h", true);
-                self.button(ctx, x + 300, 328 + shift, 80, "24-hour", is24, "panelclock:24", m, t);
-                self.button(ctx, x + 388, 328 + shift, 80, "12-hour", !is24, "panelclock:12", m, t);
+                let poff = control_col_off(ctx,
+                    &["Clock format", "Menu bar opacity"], 300, m)
+                    .min((cw - 240).max(160));
+                self.button_flow(ctx, x + poff, 372 + shift,
+                    (cw - poff).max(80), &[
+                        ("24-hour", "panelclock:24", is24),
+                        ("12-hour", "panelclock:12", !is24),
+                    ], m, t);
                 // Item P4: menu-bar opacity (metrics panel_alpha;
                 // 0 = the theme's own translucency).
-                self.row_label(ctx, x, 372 + shift, m, t, "Menu bar opacity");
-                self.button(ctx, x + 300, 372 + shift, 30, "-", false, "panelalpha:-", m, t);
+                self.row_label(ctx, x, 416 + shift, m, t, "Menu bar opacity");
                 let pa = if m.panel_alpha > 0.0 { format!("{}%", (m.panel_alpha * 100.0).round() as i32) } else { "Theme".to_string() };
-                markhor_render::draw_text_box_vcenter(ctx, (x + 338) as f64, (372 + shift) as f64, 70.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &pa, true);
-                self.button(ctx, x + 416, 372 + shift, 30, "+", false, "panelalpha:+", m, t);
+                let sw = self.stepper_at(ctx, x + poff, 416 + shift, &pa,
+                    "panelalpha:-", "panelalpha:+", m, t);
+                if m.panel_alpha > 0.0 {
+                    self.button_flow(ctx, x + poff + sw + m.spacing_sm,
+                        416 + shift, (cw - poff - sw).max(80),
+                        &[("Use Theme", "panelalpha:theme", false)], m, t);
+                }
+                self.info_lines(ctx, x, 416 + shift + pitch, &[
+                    "  Without a compositor (for example over RDP) \
+                     the menu bar blends toward the wallpaper colour.".into(),
+                ], m, t);
                 self.log_fixed_switch(ctx, "panel-items", pitch, extra, m);
             }
             "scrolling" => {
@@ -8271,10 +9146,10 @@ let mut bx = x;
                 ], m, t);
                 sy += m.settings_control_height + m.section_gap;
                 self.row_label(ctx, x, sy, m, t, "Scroll speed");
-                self.button(ctx, x + 200, sy, 30, "−", false, "scrollspeed:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + 238) as f64, sy as f64, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{:.2}×", m.scroll_speed), true);
-                self.button(ctx, x + 306, sy, 30, "+", false, "scrollspeed:+", m, t);
-                self.standalone_row(ctx, x, sy + m.settings_control_height + m.section_gap, cw, m, t, "Markpad pages follow the wheel, the page dots and drags.");
+                self.stepper_at(ctx, x + 200, sy,
+                    &format!("{:.2}×", m.scroll_speed),
+                    "scrollspeed:-", "scrollspeed:+", m, t);
+                self.standalone_row(ctx, x, sy + m.settings_control_height + m.section_gap, cw, m, t, "Markpad pages follow the wheel, the page dots and drags. Settings scrolls in steps; smooth scrolling applies in apps that animate their own scrolling.");
             }
             "lockscreen" => {
                 // Lock Screen (v0.0.9): the idle tokens live in
@@ -8307,14 +9182,12 @@ let mut bx = x;
                 let pitch = m.form_row_height;
                 let mut y = page_top(m);
                 self.row_label_w(ctx, x, y, (loff - m.label_control_gap).max(0) as f64, m, t, "Lock after idle");
-                self.button(ctx, x + loff, y, 30, "−", false, "lockidle:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + loff + 38) as f64, y as f64, 70.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &fmt_min(lock_min), true);
-                self.button(ctx, x + loff + 116, y, 30, "+", false, "lockidle:+", m, t);
+                self.stepper_at(ctx, x + loff, y, &fmt_min(lock_min),
+                    "lockidle:-", "lockidle:+", m, t);
                 y += pitch;
                 self.row_label_w(ctx, x, y, (loff - m.label_control_gap).max(0) as f64, m, t, "Screen saver after idle");
-                self.button(ctx, x + loff, y, 30, "−", false, "saveridle:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + loff + 38) as f64, y as f64, 70.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &fmt_min(saver_min), true);
-                self.button(ctx, x + loff + 116, y, 30, "+", false, "saveridle:+", m, t);
+                self.stepper_at(ctx, x + loff, y, &fmt_min(saver_min),
+                    "saveridle:-", "saveridle:+", m, t);
                 y += pitch;
                 let extra = self.switch_row(ctx, x, y, "Require password to wake", req_pw, "lockreqpw", m, t);
                 y += pitch + extra;
@@ -8373,13 +9246,13 @@ let mut bx = x;
                 let cbw = ((ctw as i32) + 28).clamp(160, (cw - 200).max(160));
                 self.button(ctx, x + 200, 256 + shift, cbw, colour_label, false, "modal:colour-mode", m, t);
                 self.row_label(ctx, x, 304 + shift, m, t, "Cursor size");
-                self.button(ctx, x + 200, 304 + shift, 30, "-", false, "cursor-size:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + 238) as f64, (304 + shift) as f64, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} px", t.cursor_size), true);
-                self.button(ctx, x + 306, 304 + shift, 30, "+", false, "cursor-size:+", m, t);
+                self.stepper_at(ctx, x + 200, 304 + shift,
+                    &format!("{} px", t.cursor_size),
+                    "cursor-size:-", "cursor-size:+", m, t);
                 self.row_label(ctx, x, 352 + shift, m, t, "Text size");
-                self.button(ctx, x + 200, 352 + shift, 30, "-", false, "font:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + 238) as f64, (352 + shift) as f64, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} pt", m.font_size as i32), true);
-                self.button(ctx, x + 306, 352 + shift, 30, "+", false, "font:+", m, t);
+                self.stepper_at(ctx, x + 200, 352 + shift,
+                    &format!("{} pt", m.font_size as i32),
+                    "font:-", "font:+", m, t);
                 self.info_lines(ctx, x, 400 + shift, &[
                     "Reduce Transparency makes frosted panels opaque;".to_string(),
                     "  Increase Contrast strengthens secondary text and".to_string(),
@@ -8430,6 +9303,22 @@ let mut bx = x;
                 } else {
                     let mut y = page_top(m);
                     for e in &entries {
+                        // S14-216: session supervises the
+                        // polkit agent itself and always
+                        // filters these autostart entries —
+                        // a switch here would be dead.
+                        if (e.file.starts_with("polkit-")
+                            && e.file.contains("authentication-agent"))
+                            || e.file == "lxpolkit.desktop"
+                            || e.file == "markhor-polkit-agent.desktop"
+                        {
+                            y = self.info_lines(ctx, x, y, &[
+                                format!("{} — managed by Markhor \
+                                         (authentication agent, \
+                                         always on)", e.label),
+                            ], m, t) + m.spacing_xs;
+                            continue;
+                        }
                         // v0.0.233: foreign agents / other-
                         // desktop entries are shown with
                         // their reason, never silently
@@ -8458,9 +9347,13 @@ let mut bx = x;
                     std::env::var("HOME").unwrap_or_default());
                 let path = markhor_core::apps::mimeapps_path_in(&home);
                 let mut y = page_top(m);
+                let doff = control_col_off(ctx,
+                    &["Web browser", "File manager", "Image viewer"],
+                    200, m).min((cw - 200).max(140));
                 for (cat, label, mimes) in DEFAULT_APP_CATEGORIES {
-                    self.row_label(ctx, x, y, m, t, label);
-                    let cur_id = markhor_core::apps::default_app_id_in(&path, mimes[0]);
+                    let user_id = markhor_core::apps::default_app_id_in(&path, mimes[0]);
+                    let is_system = user_id.is_none();
+                    let cur_id = user_id.or_else(|| system_default_app(mimes[0]));
                     let cands = default_app_candidates(mimes);
                     let cur_name = cur_id.as_deref()
                         .and_then(|id| cands.iter()
@@ -8470,21 +9363,22 @@ let mut bx = x;
                             markhor_core::names::prettify_name(
                                 id.trim_end_matches(".desktop"))))
                         .unwrap_or_else(|| "None set".to_string());
+                    let cur_name = if is_system && cur_id.is_some() {
+                        format!("{} (system)", cur_name)
+                    } else { cur_name };
                     let btn = if cands.is_empty() {
                         format!("{} (no apps installed)", cur_name)
                     } else {
                         format!("{} — change", cur_name)
                     };
-                    let (tw, _) = markhor_render::text_size(ctx, &m.font_family,
-                        m.font_size, markhor_render::Weight::Normal, &btn);
-                    let bw = ((tw as i32) + 28).clamp(200, (cw - 200).max(200));
-                    self.button(ctx, x + 200, y, bw, &btn, false,
-                        &format!("modal:defapp:{}", cat), m, t);
-                    y += m.form_row_height;
+                    y += self.change_row(ctx, x, y, cw, label, &btn,
+                        &format!("modal:defapp:{}", cat), doff, m, t);
                 }
                 self.info_lines(ctx, x, y + 8, &[
-                    "Files Open With and other apps honour the same".to_string(),
-                    "  default-app choices.".to_string(),
+                    "Files Open With and xdg-open honour these choices.".to_string(),
+                    "  Minder always opens folders itself, and a".to_string(),
+                    "  BROWSER environment variable can override the".to_string(),
+                    "  web browser in some programs.".to_string(),
                 ], m, t);
             }
             "privacy" => {
@@ -8561,9 +9455,16 @@ let mut bx = x;
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| std::env::var("LANG")
                         .unwrap_or_default());
-                let tz = run_cmd("timedatectl",
-                    &["show", "-p", "Timezone", "--value"])
-                    .unwrap_or_default();
+                // File reads only (S14-003): no
+                // timedatectl subprocess in a painter.
+                let tz = timezone_from_files(
+                    &std::fs::read_to_string(
+                        std::env::var("MARKHOR_TIMEZONE_FILE")
+                            .unwrap_or_else(|_| "/etc/timezone".into()))
+                        .unwrap_or_default(),
+                    &std::fs::read_link("/etc/localtime")
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default());
                 let lines = vec![
                     format!("{} — Markhor {} on {}",
                         info.device_name, markhor_core::version(), info.os),
@@ -8588,6 +9489,9 @@ let mut bx = x;
                     (format!("Date & Time… — {}",
                         markhor_core::names::timezone_friendly(&tz)),
                         "page:date-time"),
+                    (format!("Login Items… — {} item(s)",
+                        markhor_session::autostart_entries().len()),
+                        "page:login-items"),
                     (format!("Appearance… — {} · {}",
                         match t.mode.as_str() {
                             "dark" => "Dark",
@@ -8598,9 +9502,27 @@ let mut bx = x;
                         "page:appearance"),
                 ];
                 for (label, action) in &rows {
-                    self.button(ctx, x, y, cw.max(200), label, false,
+                    // Detail yields before the row name ever
+                    // truncates at large text.
+                    let need = markhor_render::text_size(ctx,
+                        &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal, label)
+                        .0.ceil() as i32 + 2 * m.spacing_sm;
+                    let shown = if need <= cw { label.clone() } else {
+                        label.split(" — ").next()
+                            .unwrap_or(label).to_string()
+                    };
+                    self.button(ctx, x, y, cw.max(200), &shown, false,
                         action, m, t);
-                    y += m.form_row_height;
+                    if shown != *label {
+                        y += m.form_row_height;
+                        y = self.info_lines(ctx, x, y, &[
+                            format!("  {}", label.splitn(2, " — ")
+                                .nth(1).unwrap_or("")),
+                        ], m, t) + m.spacing_xs;
+                    } else {
+                        y += m.form_row_height;
+                    }
                 }
                 let snap = self.snap_for("general");
                 let (ssh, smb) = snap.as_ref().map(|sn| (
@@ -8639,9 +9561,10 @@ let mut bx = x;
                 let pitch = m.form_row_height;
                 let mut y = page_top(m);
                 self.row_label_w(ctx, x, y, (soff - m.label_control_gap).max(0) as f64, m, t, "Start screen saver after idle");
-                self.button(ctx, x + soff, y, 30, "−", false, "saveridle:-", m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + soff + 38) as f64, y as f64, 70.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &if saver_min <= 0.0 { "Never".to_string() } else { format!("{} min", saver_min as i64) }, true);
-                self.button(ctx, x + soff + 116, y, 30, "+", false, "saveridle:+", m, t);
+                self.stepper_at(ctx, x + soff, y,
+                    &if saver_min <= 0.0 { "Never".to_string() }
+                     else { format!("{} min", saver_min as i64) },
+                    "saveridle:-", "saveridle:+", m, t);
                 y += pitch;
                 let extra = self.switch_row(ctx, x, y, "Require password to wake", req_pw, "lockreqpw", m, t);
                 y += pitch + extra;
@@ -8673,17 +9596,11 @@ let mut bx = x;
                     ("Schedule ends", end, "focus-end"),
                 ] {
                     self.row_label(ctx, x, y, m, t, label);
-                    self.button(ctx, x + 260, y, 30, "−", false,
-                        &format!("{}:-", act), m, t);
-                    markhor_render::draw_text_box_vcenter(ctx,
-                        (x + 298) as f64, y as f64, 70.0,
-                        m.settings_control_height as f64, &m.font_family,
-                        m.font_size, markhor_render::Weight::Normal,
-                        t.colors.c(&t.colors.text),
+                    let foff = control_col_off(ctx,
+                        &["Schedule starts", "Schedule ends"], 260, m);
+                    self.stepper_at(ctx, x + foff, y,
                         &format!("{:02}:{:02}", mins / 60, mins % 60),
-                        true);
-                    self.button(ctx, x + 376, y, 30, "+", false,
-                        &format!("{}:+", act), m, t);
+                        &format!("{}:-", act), &format!("{}:+", act), m, t);
                     y += m.form_row_height;
                 }
                 let active_now = markhor_core::local_minutes()
@@ -8700,12 +9617,46 @@ let mut bx = x;
             "date-time" => self.page_datetime(ctx, x, cw, m, t),
             "language" => self.page_language(ctx, x, cw, m, t),
             "software-update" => {
-                self.info_lines(ctx, x, page_top(m), &[
-                    if self.update_status.is_empty() { "Check apt for package updates (read-only check;".to_string() } else { self.update_status.clone() },
-                    "  installing happens in the Markhor Store's Updates tab).".to_string(),
-                ], m, t);
-                self.button(ctx, x, 132, 200, "Check for Updates", true, "update:check", m, t);
-                self.button(ctx, x + 212, 132, 200, "Open Markhor Store", false, "update:store", m, t);
+                // S14-249/251: sequential y (was buttons at
+                // a fixed 132 over wrapped text), measured
+                // buttons that stack, and the real package
+                // list, scrollable with the page.
+                let mut y = self.info_lines(ctx, x, page_top(m), &[
+                    if self.update_status.is_empty() {
+                        "Check for package updates. The check \
+                         refreshes apt's lists first (no password \
+                         needed); installing happens in the \
+                         Markhor Store's Updates tab.".to_string()
+                    } else { self.update_status.clone() },
+                ], m, t) + m.section_gap;
+                let meas = |text: &str| markhor_render::text_size(ctx,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal, text).0.ceil() as i32
+                    + 2 * m.spacing_lg;
+                let bw1 = meas("Check for Updates");
+                let bw2 = meas("Open Markhor Store");
+                self.button(ctx, x, y, bw1.min(cw), "Check for Updates",
+                    true, "update:check", m, t);
+                if bw1 + m.spacing_sm + bw2 <= cw {
+                    self.button(ctx, x + bw1 + m.spacing_sm, y, bw2,
+                        "Open Markhor Store", false, "update:store", m, t);
+                    y += m.form_row_height;
+                } else {
+                    y += m.form_row_height;
+                    self.button(ctx, x, y, bw2.min(cw),
+                        "Open Markhor Store", false, "update:store", m, t);
+                    y += m.form_row_height;
+                }
+                if self.update_checked && !self.update_packages.is_empty() {
+                    let mut lines = vec![format!(
+                        "Available updates ({}):",
+                        self.update_packages.len())];
+                    lines.extend(self.update_packages.iter()
+                        .map(|p| format!("  {}", p)));
+                    y = self.info_lines(ctx, x, y + m.spacing_sm,
+                        &lines, m, t);
+                }
+                self.content_bottom = self.content_bottom.max(y);
             }
             "storage" => self.page_storage(ctx, x, cw, m, t),
             _ => {
@@ -8779,18 +9730,41 @@ let mut bx = x;
         self.hits.push(Hit { x, y, w, h: ch, action: format!("host-field:{}", field) });
     }
 
-    /// Pending destructive confirm row; returns extra
-    /// height consumed (0 when nothing is pending).
+    /// Pending destructive confirm as a proper sheet
+    /// card at the top of the page (D S13-046: was a
+    /// bare inline row): wrapped question, measured
+    /// Cancel/Confirm buttons, Cancel focused when it
+    /// appears (see draw). Returns height consumed.
     fn confirm_row(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32,
                    m: &markhor_theme::Metrics, t: &Theme) -> i32 {
         if self.confirm_action.is_none() { return 0; }
         let label = format!("Confirm: {}?", self.confirm_label);
-        let extra = self.standalone_row(ctx, x, y, cw, m, t, &label);
-        let by = y + m.sidebar_row_height + extra;
-        self.button(ctx, x, by, 150, "Confirm", true, "host:confirm", m, t);
-        self.button(ctx, x + 150 + m.spacing_sm, by, 110, "Cancel", false,
+        let pad = m.card_padding.max(8);
+        let inner = (cw - 2 * pad).max(80);
+        let (_, extra) = self.wrap_extra(ctx, inner, m.font_size, m, &label);
+        let text_h = m.settings_control_height + extra;
+        let card_h = pad + text_h + m.spacing_sm
+            + m.settings_control_height + pad;
+        markhor_render::fill_rounded(ctx, x as f64, y as f64,
+            cw as f64, card_h as f64, m.card_radius,
+            t.colors.c(&t.colors.background));
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64,
+            cw as f64, card_h as f64, m.card_radius,
+            t.colors.c(&t.colors.accent), 1.5);
+        self.standalone_row(ctx, x + pad, y + pad, inner, m, t, &label);
+        let by = y + pad + text_h + m.spacing_sm;
+        let meas = |text: &str| markhor_render::text_size(ctx,
+            &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, text).0.ceil() as i32
+            + 2 * m.spacing_lg;
+        let cancel_w = meas("Cancel").max(110);
+        let confirm_w = meas("Confirm").max(130);
+        // macOS order: Cancel first, destructive last.
+        self.button(ctx, x + pad, by, cancel_w, "Cancel", false,
             "host:confirm-cancel", m, t);
-        m.sidebar_row_height + extra + m.form_row_height
+        self.button(ctx, x + pad + cancel_w + m.spacing_sm, by,
+            confirm_w, "Confirm", true, "host:confirm", m, t);
+        card_h + m.section_gap
     }
 
     /// v0.0.231: request a HostSnap refresh for a
@@ -8822,6 +9796,16 @@ let mut bx = x;
         let tx = self.snap_tx.clone();
         let page = page.to_string();
         std::thread::spawn(move || {
+            if page == "storage" {
+                let mut fast = HostSnap {
+                    page: "storage".into(),
+                    at: Some(std::time::Instant::now()),
+                    storage_measuring: true,
+                    ..Default::default()
+                };
+                collect_storage_disks(&mut fast);
+                let _ = tx.send(fast);
+            }
             let snap = collect_host_snap(&page);
             let _ = tx.send(snap);
         });
@@ -8874,7 +9858,8 @@ let mut bx = x;
     fn host_poll(&mut self) {
         while let Ok(snap) = self.snap_rx.try_recv() {
             let page = snap.page.clone();
-            if self.snap_loading.as_deref() == Some(page.as_str()) {
+            if !snap.storage_measuring
+                && self.snap_loading.as_deref() == Some(page.as_str()) {
                 self.snap_loading = None;
             }
             self.host_log(format!(
@@ -8907,7 +9892,40 @@ let mut bx = x;
                 }
             }
             let ok = done.result.is_ok();
-            if done.silent {
+            if done.action == "update:check" {
+                match done.result {
+                    Ok(joined) => {
+                        self.update_packages = if joined.is_empty() {
+                            Vec::new()
+                        } else {
+                            joined.lines().map(|l| l.to_string())
+                                .collect()
+                        };
+                        self.update_checked = true;
+                        self.update_status = if self.update_packages.is_empty() {
+                            "Up to date — apt refreshed its lists \
+                             and reports no upgradable packages.".into()
+                        } else {
+                            format!("{} package update(s) available.",
+                                self.update_packages.len())
+                        };
+                        self.status = self.update_status.clone();
+                        println!("SETTINGS_UPDATE_CHECK count={}",
+                            self.update_packages.len());
+                    }
+                    Err(e) => {
+                        // Never "up to date" on error (S14-255).
+                        self.update_packages.clear();
+                        self.update_checked = false;
+                        self.update_status = format!(
+                            "Update check failed — {}", e);
+                        self.status = "Update check failed — \
+                            see Software Update".into();
+                        self.status_detail = e;
+                        println!("SETTINGS_UPDATE_CHECK error=1");
+                    }
+                }
+            } else if done.silent {
                 if let Err(e) = &done.result {
                     self.status = markhor_core::names::error_friendly(
                         &done.what, e);
@@ -8956,10 +9974,7 @@ let mut bx = x;
         let fresh = self.disks_cache.as_ref()
             .map(|(at, _)| at.elapsed().as_secs() < 8).unwrap_or(false);
         if !fresh {
-            let mut rows = run_cmd("lsblk",
-                &["-b", "-J", "-o",
-                  "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,FSUSE%,FSAVAIL,FSUSED,MODEL,LABEL,PARTLABEL,TRAN,ROTA,RM,UUID,SERIAL,VENDOR"])
-                .map(|o| parse_lsblk_json(&o)).unwrap_or_default();
+            let mut rows = fresh_disks().unwrap_or_default();
             rows.retain(|d| d.typ != "loop");
             self.disks_cache = Some((std::time::Instant::now(), rows));
         }
@@ -9106,15 +10121,9 @@ let mut bx = x;
         self.row_label_w(ctx, x, y,
             (moff - m.label_control_gap).max(0) as f64, m, t,
             "Window resize grab (px)");
-        self.button(ctx, x + moff, y, 30, "−", false,
-            "resizegrab:-", m, t);
-        markhor_render::draw_text_box_vcenter(ctx, (x + moff + 38) as f64,
-            y as f64, 70.0, m.settings_control_height as f64,
-            &m.font_family, m.font_size, markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text), &m.resize_border.to_string(),
-            true);
-        self.button(ctx, x + moff + 106, y, 30, "+", false,
-            "resizegrab:+", m, t);
+        self.stepper_at(ctx, x + moff, y,
+            &m.resize_border.to_string(),
+            "resizegrab:-", "resizegrab:+", m, t);
         y += pitch;
         y = self.info_lines(ctx, x, y, &[
             "Pointer speed applies via xset; double-click interval is \
@@ -9135,15 +10144,9 @@ let mut bx = x;
         self.row_label_w(ctx, x, y,
             (moff - m.label_control_gap).max(0) as f64, m, t,
             "Cursor size");
-        self.button(ctx, x + moff, y, 30, "-", false,
-            "cursor-size:-", m, t);
-        markhor_render::draw_text_box_vcenter(ctx, (x + moff + 38) as f64,
-            y as f64, 60.0, m.settings_control_height as f64,
-            &m.font_family, m.font_size, markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text),
-            &format!("{} px", t.cursor_size), true);
-        self.button(ctx, x + moff + 106, y, 30, "+", false,
-            "cursor-size:+", m, t);
+        self.stepper_at(ctx, x + moff, y,
+            &format!("{} px", t.cursor_size),
+            "cursor-size:-", "cursor-size:+", m, t);
         y += pitch + m.spacing_sm;
         // libinput controls from the snap.
         let xinput = snap.as_ref().map(|s| s.xinput_present)
@@ -9162,10 +10165,18 @@ let mut bx = x;
                     ], m, t) + m.spacing_sm;
                 }
             }
-            if let Some(on) = snap.as_ref().and_then(|s| s.tapping) {
-                self.switch_row(ctx, x, y, "Tap to click", on,
-                    "host:tapping", m, t);
-                y += pitch;
+            match snap.as_ref().and_then(|s| s.tapping) {
+                Some(on) => {
+                    self.switch_row(ctx, x, y, "Tap to click", on,
+                        "host:tapping", m, t);
+                    y += pitch;
+                }
+                None => {
+                    y = self.info_lines(ctx, x, y, &[
+                        "Tap to click: no trackpad reported — a \
+                         mouse has no tapping to set.".into(),
+                    ], m, t) + m.spacing_sm;
+                }
             }
             if let Some(sp) = snap.as_ref().and_then(|s| s.accel_speed) {
                 self.te_slider(ctx, x, y, cw, "Acceleration speed",
@@ -9173,19 +10184,29 @@ let mut bx = x;
                     &format!("{:.2}", sp), "hslider:accel-speed", m, t);
                 y += pitch;
             }
-            self.row_label(ctx, x, y, m, t, "Acceleration profile");
-            let accel_cur = markhor_core::read_toml_json(
-                &markhor_core::config_file("mouse.toml"))
-                .get("accel_profile").and_then(|v| v.as_str())
-                .unwrap_or("adaptive").to_string();
-            let accel_label = format!("{} — change",
-                if accel_cur == "flat" { "Flat" } else { "Adaptive" });
-            self.button(ctx, x + moff, y, 190, &accel_label, false,
-                "modal:accel-profile", m, t);
-            y += pitch;
+            if snap.as_ref().map(|s| s.accel_profile_present)
+                .unwrap_or(false)
+            {
+                self.row_label(ctx, x, y, m, t, "Acceleration profile");
+                // Device state, not a guessed default.
+                let accel_cur = snap.as_ref()
+                    .map(|s| s.accel_profile.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "adaptive".into());
+                let accel_label = format!("{} — change",
+                    if accel_cur == "flat" { "Flat" } else { "Adaptive" });
+                self.button(ctx, x + moff, y, 190, &accel_label, false,
+                    "modal:accel-profile", m, t);
+                y += pitch;
+            } else {
+                y = self.info_lines(ctx, x, y, &[
+                    "Acceleration profile: no pointer reported \
+                     the libinput property.".into(),
+                ], m, t) + m.spacing_sm;
+            }
             y = self.info_lines(ctx, x, y, &[
-                "  Scrolling/tapping/acceleration apply via xinput and \
-                 are saved for login (mouse.toml).".into(),
+                "  Scrolling, tapping and acceleration apply now and are \
+                 saved for login.".into(),
             ], m, t) + m.spacing_sm;
         } else {
             y = self.info_lines(ctx, x, y, &[
@@ -9793,7 +10814,7 @@ let mut bx = x;
             return;
         };
         let dv = markhor_core::read_toml_json(&markhor_core::config_file("display.toml"));
-        let saved_scale = dv.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let saved_scale = xrandr_scale_to_ui(dv.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0));
         if let Some(disp) = self.disp_confirm.clone() {
             let secs = disp.deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -9886,13 +10907,18 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         }
         self.row_label(ctx, x, y, m, t, "Scaling (main display)");
+        y += m.sidebar_row_height;
         let mut bx = x;
         for (label, val) in [("75%", 0.75), ("100%", 1.0), ("125%", 1.25),
                              ("150%", 1.5), ("200%", 2.0)] {
-            self.button(ctx, bx, y + m.settings_control_height + m.spacing_xs,
-                74, label, (saved_scale - val).abs() < 0.001,
+            let bw = (markhor_render::text_size(ctx, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal, label)
+                .0.ceil() as i32 + 2 * m.spacing_lg).max(74);
+            if bx + bw > x + cw && bx > x { bx = x; y += pitch; }
+            self.button(ctx, bx, y, bw, label,
+                (saved_scale - val).abs() < 0.01,
                 &format!("disp-scale:{}", val), m, t);
-            bx += 82;
+            bx += bw + m.spacing_sm;
         }
         y += pitch + m.section_gap;
         match snap.brightness {
@@ -9910,10 +10936,11 @@ let mut bx = x;
             }
         }
         self.info_lines(ctx, x, y, &[
-            "Resolution, rotation, arrangement and main-display \
-             changes apply at once and must be confirmed within 15 \
-             seconds or they revert; kept settings and scaling are \
-             saved to display.toml and re-applied at login.".into(),
+            "Resolution, scaling, rotation, arrangement and \
+             main-display changes apply at once and must be \
+             confirmed within 15 seconds or they revert; kept \
+             settings are re-applied at login. Larger scaling \
+             percentages make everything bigger.".into(),
         ], m, t);
     }
 
@@ -9937,26 +10964,24 @@ let mut bx = x;
         let ph = pw * 9 / 16;
         paint_login_preview(ctx, (x, y, pw, ph), &c, m, t);
         y += ph + m.spacing_md;
+        let loff = control_col_off(ctx,
+            &["Login box position", "Horizontal offset",
+              "Custom picture", "Password field"], 200, m)
+            .min((cw - 180).max(140));
         macro_rules! choice {
             ($label:expr, $key:expr) => {{
-                self.row_label_w(ctx, x, y, 190.0, m, t, $label);
                 let text = format!("{} — change",
                     login_value_label($key, c.get_str($key)));
-                self.button(ctx, x + 200, y, 220, &text, false,
-                    &format!("modal:login:{}", $key), m, t);
-                y += pitch;
+                y += self.change_row(ctx, x, y, cw, $label, &text,
+                    &format!("modal:login:{}", $key), loff, m, t);
             }};
         }
         macro_rules! stepper {
             ($label:expr, $key:expr, $value:expr) => {{
-                self.row_label_w(ctx, x, y, 190.0, m, t, $label);
-                self.button(ctx, x + 200, y, 30, "−", false,
-                    &format!("login-step:{}:-", $key), m, t);
-                markhor_render::draw_text_box_vcenter(ctx, (x + 238) as f64,
-                    y as f64, 90.0, m.settings_control_height as f64,
-                    &m.font_family, m.font_size, markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text), &$value, true);
-                self.button(ctx, x + 336, y, 30, "+", false,
+                self.row_label_w(ctx, x, y,
+                    (loff - m.label_control_gap).max(0) as f64, m, t, $label);
+                self.stepper_at(ctx, x + loff, y, &$value,
+                    &format!("login-step:{}:-", $key),
                     &format!("login-step:{}:+", $key), m, t);
                 y += pitch;
             }};
@@ -9970,13 +10995,14 @@ let mut bx = x;
         }
         // v0.0.249 one-click presets (personal greeting /
         // picture / wallpaper / accent are kept).
-        self.row_label_w(ctx, x, y, 190.0, m, t, "Presets");
-        self.button(ctx, x + 200, y, 104, "Classic", false, "login-preset:classic", m, t);
-        self.button(ctx, x + 312, y, 104, "Centre Card", false, "login-preset:centre-card", m, t);
-        y += pitch;
-        self.button(ctx, x + 200, y, 104, "Left Minimal", false, "login-preset:left-minimal", m, t);
-        self.button(ctx, x + 312, y, 104, "Minimal", false, "login-preset:minimal", m, t);
-        y += pitch;
+        self.row_label(ctx, x, y, m, t, "Presets");
+        y += m.sidebar_row_height;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Classic", "login-preset:classic", false),
+            ("Centre Card", "login-preset:centre-card", false),
+            ("Left Minimal", "login-preset:left-minimal", false),
+            ("Minimal", "login-preset:minimal", false),
+        ], m, t);
         choice!("Spacing", "density");
         choice!("Login box position", "position");
         stepper!("Horizontal offset", "offset_x", format!("{} px", c.offset_x));
@@ -9989,17 +11015,20 @@ let mut bx = x;
         stepper!("Picture size", "avatar_size", format!("{} px", c.avatar_size));
         choice!("Picture shape", "avatar_shape");
         choice!("Picture ring", "avatar_ring");
-        self.row_label_w(ctx, x, y, 190.0, m, t, "Custom picture");
-        self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-avatar", m, t);
-        if !c.avatar_image.is_empty() {
-            self.button(ctx, x + 360, y, 80, "Clear", false, "login-clear-avatar", m, t);
-        }
-        y += pitch;
+        self.row_label_w(ctx, x, y, (loff - m.label_control_gap).max(0) as f64, m, t, "Custom picture");
+        let mut items = vec![("Choose…", "login-pick-avatar", false)];
+        if !c.avatar_image.is_empty() { items.push(("Clear", "login-clear-avatar", false)); }
+        y = self.button_flow(ctx, x + loff, y, (cw - loff).max(80), &items, m, t);
         switch!("Show user name", "show_username", c.show_username);
-        self.row_label_w(ctx, x, y, 190.0, m, t, "Greeting");
-        self.host_field(ctx, x + 200, y, 190, "login-greeting",
+        self.row_label_w(ctx, x, y, (loff - m.label_control_gap).max(0) as f64, m, t, "Greeting");
+        let save_w = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, "Save")
+            .0.ceil() as i32 + 2 * m.spacing_lg).max(70);
+        let field_w = (cw - loff - save_w - m.spacing_sm).clamp(90, 320);
+        self.host_field(ctx, x + loff, y, field_w, "login-greeting",
             "Optional greeting text", false, m, t);
-        self.button(ctx, x + 398, y, 70, "Save", false, "login-greeting-save", m, t);
+        self.button(ctx, x + loff + field_w + m.spacing_sm, y, save_w,
+            "Save", false, "login-greeting-save", m, t);
         y += pitch;
         choice!("Password field", "input_style");
         choice!("Clock position", "clock_position");
@@ -10011,12 +11040,10 @@ let mut bx = x;
         switch!("Show date", "show_date", c.show_date);
         choice!("Date format", "date_format");
         choice!("Background", "background");
-        self.row_label_w(ctx, x, y, 190.0, m, t, "Own wallpaper");
-        self.button(ctx, x + 200, y, 150, "Choose…", false, "login-pick-wallpaper", m, t);
-        if !c.wallpaper_image.is_empty() {
-            self.button(ctx, x + 360, y, 80, "Clear", false, "login-clear-wallpaper", m, t);
-        }
-        y += pitch;
+        self.row_label_w(ctx, x, y, (loff - m.label_control_gap).max(0) as f64, m, t, "Own wallpaper");
+        let mut items = vec![("Choose…", "login-pick-wallpaper", false)];
+        if !c.wallpaper_image.is_empty() { items.push(("Clear", "login-clear-wallpaper", false)); }
+        y = self.button_flow(ctx, x + loff, y, (cw - loff).max(80), &items, m, t);
         switch!("Blur wallpaper", "wallpaper_blur", c.wallpaper_blur);
         stepper!("Dim wallpaper", "wallpaper_dim", format!("{}%", (c.wallpaper_dim * 100.0).round() as i32));
         switch!("Show Markhor logo", "show_logo", c.show_logo);
@@ -10027,12 +11054,13 @@ let mut bx = x;
         switch!("Keyboard layout", "show_keyboard", c.show_keyboard);
         switch!("Session name", "show_session", c.show_session);
         choice!("Accent", "accent");
-        self.button(ctx, x, y, 200, "Lock Now to See It", false, "host:lock-now", m, t);
-        self.button(ctx, x + 212, y, 180, "Reset Defaults", false, "login-reset", m, t);
-        y += pitch;
+        y = self.button_flow(ctx, x, y, cw, &[
+            ("Lock Now to See It", "host:lock-now", false),
+            ("Reset Defaults", "login-reset", false),
+        ], m, t);
         let lines = [
             "These settings shape Markhor's own lock screen,".to_string(),
-            "  applied live from login.toml. The LightDM".to_string(),
+            "  applied live. The LightDM".to_string(),
             "  greeter shown before you log in is LightDM's —".to_string(),
             "  Markhor does not ship a greeter of its own yet,".to_string(),
             "  so that first screen is not restyled here.".to_string(),
@@ -10343,27 +11371,38 @@ let mut bx = x;
                 };
                 place(self, 76, "Details",
                     format!("host:disk-detail:{}", dev));
-                if d.typ == "part" || d.typ == "disk" {
-                    if d.mount.is_empty() && !d.fstype.is_empty()
-                        && d.fstype != "crypto_LUKS"
+                // S14-269/258: destructive and disk-service
+                // buttons exist only where they are safe
+                // and the backend exists. A protected row
+                // says so in Details; it never offers
+                // Format/Unmount/Power Off.
+                if snap.udisks_present
+                    && (d.typ == "part" || d.typ == "disk")
+                {
+                    if d.mounts.is_empty() && !d.fstype.is_empty()
+                        && !matches!(d.fstype.as_str(),
+                            "crypto_LUKS" | "swap" | "LVM2_member"
+                            | "linux_raid_member" | "zfs_member")
                     {
                         place(self, 70, "Mount",
                             format!("host:mount:{}", dev));
                     }
-                    if !d.mount.is_empty() && d.mount != "/"
-                        && d.mount != "[SWAP]"
+                    if !d.mounts.is_empty()
+                        && unmount_refusal(d).is_none()
                     {
                         place(self, 84, "Unmount",
                             format!("host:unmount:{}", dev));
                     }
-                    if d.typ == "disk" && d.removable {
+                    if poweroff_refusal(d).is_none() {
                         place(self, 64, "Eject",
                             format!("host:eject:{}", dev));
                     }
-                    if d.typ == "part" {
-                        place(self, 84, "Format…",
-                            format!("modal:format:{}", dev));
-                    }
+                }
+                if d.typ == "part"
+                    && format_refusal(disks, d).is_none()
+                {
+                    place(self, 84, "Format…",
+                        format!("modal:format:{}", dev));
                 }
                 y = by + pitch;
                 // Selected detail card.
@@ -10377,9 +11416,41 @@ let mut bx = x;
                         disks.len() - 16),
                 ], m, t) + m.spacing_sm;
             }
-            self.button(ctx, x, y, 210, "Partitioning…", false,
-                "host:partition-info", m, t);
-            y += pitch;
+            // S14-259: real partition-table info per disk.
+            let tables: Vec<String> = disks.iter()
+                .filter(|d| d.typ == "disk")
+                .map(|d| format!("  {} — {} partition table, {} partitions{}",
+                    disk_friendly_label(d),
+                    if d.pttype.is_empty() { "no".into() }
+                    else { d.pttype.to_uppercase() },
+                    disks.iter().filter(|c| c.parent == d.name
+                        && c.typ == "part").count(),
+                    if d.protected.is_empty() { String::new() }
+                    else { format!(" · {}", d.protected) }))
+                .collect();
+            if !tables.is_empty() {
+                let mut lines = vec!["Partitioning:".to_string()];
+                lines.extend(tables);
+                lines.push("  Creating or moving partitions is not \
+                            offered here — use a dedicated tool \
+                            (GNOME Disks/GParted) with the volume \
+                            unmounted.".into());
+                y = self.info_lines(ctx, x, y, &lines, m, t)
+                    + m.spacing_sm;
+            }
+            if snap.storage_measuring {
+                y = self.info_lines(ctx, x, y, &[
+                    "Measuring folder usage… disks above are \
+                     already current.".into(),
+                ], m, t) + m.spacing_sm;
+            }
+            if !snap.udisks_present {
+                y = self.info_lines(ctx, x, y, &[
+                    "  Mount, unmount and eject need the system \
+                     disk service (udisks2), which is not \
+                     installed — those buttons are hidden.".into(),
+                ], m, t) + m.spacing_sm;
+            }
             y = self.info_lines(ctx, x, y, &[
                 "Mount/unmount/eject use the system disk service. Format, \
                  label rename, filesystem check and grow ask for an \
@@ -10387,7 +11458,7 @@ let mut bx = x;
                  Nothing is ever formatted automatically.".into(),
                 format!("TRIM (fstrim.timer): {}.", snap.trim_state),
             ], m, t) + m.section_gap;
-            if snap.trim_state == "enabled" || snap.trim_state == "disabled" {
+            if snap.fstrim_present && (snap.trim_state == "enabled" || snap.trim_state == "disabled") {
                 self.button(ctx, x, y, 170, "Run TRIM Now…", false,
                     "host:trim-run", m, t);
                 y += pitch;
@@ -10419,7 +11490,7 @@ let mut bx = x;
         y = self.info_lines(ctx, x, y, &[
             format!("  Downloads: {} · Package cache: {}",
                 fmt_opt(snap.downloads_sz), fmt_opt(snap.apt_sz)),
-            "Empty Trash uses gio trash --empty after a confirm. Cache \
+            "Empty Trash empties the XDG Trash after a confirm. Cache \
              is opened, not deleted — apps own their cache contents. \
              The package cache is cleaned by your package manager \
              (apt clean), not from here.".into(),
@@ -10449,6 +11520,16 @@ let mut bx = x;
             }
         }
         lines.push(head);
+        if !d.protected.is_empty() {
+            lines.push(format!("  Protected: {}. Format, unmount \
+                                and power off are not offered for \
+                                it.", d.protected));
+        }
+        if !d.pttype.is_empty() {
+            lines.push(format!("  Partition table: {}",
+                d.pttype.to_uppercase()));
+        }
+        lines.push(format!("  Device: /dev/{}", d.name));
         if !d.model.trim().is_empty() && d.typ != "disk" {
             lines.push(format!("  Model: {}", d.model.trim()));
         }
@@ -10519,13 +11600,12 @@ let mut bx = x;
             place(self, 170, "Grow to Fill Partition…",
                 format!("host:disk-grow:{}", dev));
         }
-        if d.typ == "disk" && !d.removable {
-            // Internal disks can still be powered off
-            // only via eject semantics; offer honestly.
-            place(self, 150, "Power Off Disk…",
-                format!("host:eject:{}", dev));
-        }
-        if d.fstype == "crypto_LUKS" {
+        // S14-269: no Power Off for internal/system
+        // disks, ever; removable unprotected disks get
+        // Eject on their row.
+        if d.fstype == "crypto_LUKS" && snap.udisks_present
+            && luks_lock_refusal(&snap.disks, d).is_none()
+        {
             place(self, 130, "Lock Volume…",
                 format!("host:luks-lock:{}", dev));
         }
@@ -10630,7 +11710,7 @@ let mut bx = x;
             markhor_render::Weight::Semibold, t.colors.c(&t.colors.text),
             &cur_full, false);
         markhor_render::draw_text_box_vcenter(ctx, (x + 60) as f64,
-            (y + 24) as f64, (cw - 60).max(0) as f64,
+            (y + m.settings_control_height) as f64, (cw - 60).max(0) as f64,
             m.settings_control_height as f64, &m.font_family,
             m.small_font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text_secondary),
@@ -10639,7 +11719,7 @@ let mut bx = x;
                     "Administrator"
                 } else { "Standard" },
                 cur_user, home), false);
-        y += 56;
+        y += (2 * m.settings_control_height + m.spacing_sm).max(56);
         let change_w = markhor_appkit::button_width(ctx,
             "Change Picture…", m).max(150);
         self.button(ctx, x, y, change_w, "Change Picture…", false,
@@ -10657,7 +11737,7 @@ let mut bx = x;
                 "No regular user accounts found.".into(),
             ], m, t) + m.section_gap;
         }
-        for u in snap.users.iter().take(10) {
+        for u in snap.users.iter() { // page scrolls; no silent cap
             let shell = markhor_core::names::shell_friendly(&u.shell);
             let label = format!("{}{}",
                 user_friendly_label(u, &snap.admins, &cur_user),
@@ -10668,21 +11748,39 @@ let mut bx = x;
             let rm_w = if u.name != cur_user {
                 markhor_appkit::button_width(ctx, "Remove…", m).max(90)
             } else { 0 };
-            let bw = (cw - pw_w - rm_w - 3 * m.spacing_sm)
-                .clamp(130, 340);
-            self.button(ctx, x, y, bw, &label,
-                self.user_sel == u.name,
-                &format!("host:user-sel:{}", u.name), m, t);
-            self.button(ctx, x + bw + m.spacing_sm, y, pw_w,
-                "Password…", false,
-                &format!("host:user-passwd:{}", u.name), m, t);
-            if u.name != cur_user {
-                self.button(ctx,
-                    x + bw + pw_w + 2 * m.spacing_sm, y, rm_w,
-                    "Remove…", false,
-                    &format!("host:user-remove:{}", u.name), m, t);
+            let label_need = markhor_render::text_size(ctx, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal, &label)
+                .0.ceil() as i32 + 2 * m.spacing_sm;
+            let actions = pw_w + rm_w + 2 * m.spacing_sm;
+            if label_need + actions <= cw {
+                let bw = label_need.max(180).min(cw - actions);
+                self.button(ctx, x, y, bw, &label,
+                    self.user_sel == u.name,
+                    &format!("host:user-sel:{}", u.name), m, t);
+                self.button(ctx, x + bw + m.spacing_sm, y, pw_w,
+                    "Password…", false,
+                    &format!("host:user-passwd:{}", u.name), m, t);
+                if u.name != cur_user {
+                    self.button(ctx, x + bw + pw_w + 2 * m.spacing_sm,
+                        y, rm_w, "Remove…", false,
+                        &format!("host:user-remove:{}", u.name), m, t);
+                }
+                y += pitch;
+            } else {
+                // Large text: name whole on its own row,
+                // actions below (was "Alex Demo - A...").
+                self.button(ctx, x, y, label_need.min(cw), &label,
+                    self.user_sel == u.name,
+                    &format!("host:user-sel:{}", u.name), m, t);
+                y += pitch;
+                let pw = format!("host:user-passwd:{}", u.name);
+                let rm = format!("host:user-remove:{}", u.name);
+                let mut items = vec![("Password…", pw.as_str(), false)];
+                if u.name != cur_user {
+                    items.push(("Remove…", rm.as_str(), false));
+                }
+                y = self.button_flow(ctx, x, y, cw, &items, m, t);
             }
-            y += pitch;
         }
         // Selected-user detail.
         let sel = snap.users.iter()
@@ -10728,7 +11826,7 @@ let mut bx = x;
             y += pitch + self.switch_row(ctx, x, y, "Allow guest session",
                 snap.guest_on.unwrap_or(true), "host:guest-toggle", m, t);
             y = self.info_lines(ctx, x, y, &[
-                "  Written to a LightDM drop-in (administrator \
+                "  Written to the LightDM configuration (administrator \
                  authentication); applies at next boot/login screen.".into(),
             ], m, t) + m.spacing_sm;
         } else {
@@ -10780,8 +11878,18 @@ let mut bx = x;
         if self.dt_sel.is_none() {
             self.dt_sel = snap.dt_parts;
         }
+        // S14-238: Now is now — one date read per
+        // second, not the 15s snapshot's.
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        if self.dt_now_cache.0 != secs {
+            self.dt_now_cache = (secs,
+                run_cmd("date", &["+%A %d %B %Y, %H:%M:%S"])
+                    .unwrap_or_else(|_| snap.dt_now.clone()));
+        }
         y = self.info_lines(ctx, x, y, &[
-            format!("Now: {}", snap.dt_now),
+            format!("Now: {}", self.dt_now_cache.1),
             format!("  Time zone: {}",
                 markhor_core::names::timezone_friendly(&snap.dt_tz)),
         ], m, t) + m.section_gap;
@@ -10887,7 +11995,7 @@ let mut bx = x;
             .unwrap_or(true);
         let secs = pv.get("clock_seconds").and_then(|v| v.as_bool())
             .unwrap_or(false);
-        self.row_label(ctx, x, y, m, t, "Clock format");
+        self.row_label(ctx, x, y, m, t, "Menu-bar clock format");
         self.button(ctx, x + 260, y, 90, "24-hour", is24,
             "panelclock:24", m, t);
         self.button(ctx, x + 358, y, 90, "12-hour", !is24,
@@ -10897,9 +12005,10 @@ let mut bx = x;
             "panelitem:clock_seconds", m, t);
         y += pitch;
         self.info_lines(ctx, x, y, &[
-            "Clock format applies to the menu-bar clock immediately \
-             (panel.toml clock_24h). Changing the time zone, automatic \
-             time or the clock needs administrator authentication.".into(),
+            "This format is the menu-bar clock's; the lock screen has \
+             its own clock format on the Login Screen page. Changing \
+             the time zone, automatic time or the clock needs \
+             administrator authentication.".into(),
         ], m, t);
     }
 
@@ -10936,7 +12045,11 @@ let mut bx = x;
         y += pitch;
         self.info_lines(ctx, x, y, &[
             "Choosing a language saves it for your next login. The \
-             running session's language does not change mid-flight.".into(),
+             running session's language does not change mid-flight. \
+             Dates and numbers in applications follow it; Markhor's \
+             own interface text is English for now, and only \
+             languages already generated on this machine can be \
+             chosen (generate more with your system tools).".into(),
         ], m, t);
     }
 
@@ -10977,33 +12090,32 @@ let mut bx = x;
                 "No print service on this machine.".into(),
                 "  Install CUPS to add printers — nothing to configure here yet.".into(),
             ], m, t) + m.section_gap;
+        } else if !snap.cups_error.is_empty() {
+            y = self.info_lines(ctx, x, y, &[
+                "Print service is installed but not running.".into(),
+                "  Start CUPS (systemctl start cups) to see printers \
+                 and jobs — nothing is listed while it is down.".into(),
+            ], m, t) + m.section_gap;
         } else if snap.printers.is_empty() {
             y = self.info_lines(ctx, x, y, &[
-                "Print service is present; no printers configured.".into(),
+                "Print service is running; no printers configured.".into(),
             ], m, t) + m.section_gap;
         } else {
             for p in &snap.printers {
                 let is_def = snap.printer_default.as_deref()
                     == Some(p.as_str());
-                let bw = (cw - 360).clamp(130, 260);
-                self.row_label_w(ctx, x, y, bw as f64, m, t,
+                self.row_label_w(ctx, x, y, cw as f64, m, t,
                     &format!("{}{}", if is_def { "● " } else { "" },
                         printer_friendly(p, &desc_of(p))));
-                let mut bx = x + bw + m.spacing_sm;
-                if is_def {
-                    self.row_label(ctx, bx, y, m, t, "Default");
-                    bx += 90;
-                } else {
-                    self.button(ctx, bx, y, 130, "Make Default", false,
-                        &format!("host:printer-default:{}", p), m, t);
-                    bx += 130 + m.spacing_xs;
-                }
-                self.button(ctx, bx, y, 100, "Test Page", false,
-                    &format!("host:printer-test:{}", p), m, t);
-                bx += 100 + m.spacing_xs;
-                self.button(ctx, bx, y, 100, "Remove…", false,
-                    &format!("host:printer-remove:{}", p), m, t);
-                y += pitch;
+                y += m.sidebar_row_height;
+                let a1 = format!("host:printer-default:{}", p);
+                let a2 = format!("host:printer-test:{}", p);
+                let a3 = format!("host:printer-remove:{}", p);
+                let mut items: Vec<(&str, &str, bool)> = Vec::new();
+                if !is_def { items.push(("Make Default", &a1, false)); }
+                items.push(("Test Page", &a2, false));
+                items.push(("Remove…", &a3, false));
+                y = self.button_flow(ctx, x, y, cw, &items, m, t);
             }
             let label = format!("{} — change",
                 snap.printer_default.as_deref()
@@ -11016,7 +12128,11 @@ let mut bx = x;
         // Job queue.
         self.row_label(ctx, x, y, m, t, "Print queue");
         y += m.sidebar_row_height;
-        if snap.print_jobs.is_empty() {
+        if !snap.cups_present || !snap.cups_error.is_empty() {
+            y = self.info_lines(ctx, x, y, &[
+                "  Queue unavailable without a running print service.".into(),
+            ], m, t) + m.spacing_sm;
+        } else if snap.print_jobs.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 "  No jobs waiting.".into(),
             ], m, t) + m.spacing_sm;
@@ -11199,9 +12315,9 @@ let mut bx = x;
             }
             ModalKind::PerformanceMode => (
                 "Performance Mode".into(), vec![
-                    opt("auto", "Auto", "Reduced effects only when software- or remote-rendered (for example over RDP); full effects locally.", ""),
+                    opt("auto", "Auto", "Full effects locally; over RDP or without a compositor, animation is capped at 30 fps to save bandwidth.", ""),
                     opt("full", "Full", "Always full effects: translucency, shadows and animation.", ""),
-                    opt("reduced", "Reduced", "Always reduced effects: opaque panels, no shadows, instant transitions. Fastest on weak hardware.", ""),
+                    opt("reduced", "Reduced", "Caps animation at 30 fps everywhere. Durations stay as set above; turn on Reduce Motion for instant transitions.", ""),
                 ], m.performance_mode.clone(),
             ),
             ModalKind::KeyboardLayout => {
@@ -11385,13 +12501,28 @@ let mut bx = x;
                  ], String::new())
             }
             ModalKind::Timezone => {
-                let cur = run_cmd("timedatectl",
-                    &["show", "-p", "Timezone", "--value"])
-                    .unwrap_or_default();
+                // S14-239: timezone_friendly spawns one
+                // `date` per zone for its offset — 484
+                // spawns froze the UI for seconds. Labels
+                // come from zone.tab alone; the preview
+                // shows the selected zone's time/offset
+                // with one cached spawn.
+                let cur = system_timezone();
+                let tab: std::collections::HashMap<String, String> =
+                    std::fs::read_to_string("/usr/share/zoneinfo/zone.tab")
+                        .unwrap_or_default().lines()
+                        .filter(|l| !l.starts_with('#'))
+                        .filter_map(|l| {
+                            let f: Vec<&str> = l.split('\t').collect();
+                            if f.len() >= 3 {
+                                Some((f[2].to_string(), f[0].to_string()))
+                            } else { None }
+                        }).collect();
                 ("Time Zone".into(),
                  list_zones().iter().map(|z| opt(z,
-                     &markhor_core::names::timezone_friendly(z),
-                     &format!("{} · Administrator authentication.", z), ""))
+                     &markhor_core::names::timezone_friendly_with(
+                         z, tab.get(z).map(|c| c.as_str()), None),
+                     "Administrator authentication is asked.", ""))
                      .collect(),
                  cur)
             }
@@ -11407,7 +12538,7 @@ let mut bx = x;
                 ("Language & Region".into(),
                  locales.iter().map(|l| opt(l,
                      &markhor_core::names::locale_friendly(l),
-                     &format!("Locale {} · Effective at next login.", l),
+                     "Effective at next login. Only languages generated on this machine are listed.",
                      "")).collect(),
                  cur)
             }
@@ -11575,8 +12706,7 @@ let mut bx = x;
                 _ => current.clone(),
             };
             options.insert(0, opt(&current, &label,
-                &format!("Current value {} (not in the installed list).",
-                    current), ""));
+                "Current value (not in the installed list).", ""));
         }
         let want = preselect.unwrap_or(&current);
         let sel = options.iter().position(|o| o.value == want).unwrap_or(0);
@@ -11891,7 +13021,10 @@ let mut bx = x;
             m.title_font_size, markhor_render::Weight::Bold,
             t.colors.c(&t.colors.text), &modal.title, false);
         if !modal.current.is_empty() {
-            let cur = format!("Current: {}", modal.current);
+            let cur = format!("Current: {}", modal.options.iter()
+                .find(|o| o.value == modal.current)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| modal.current.clone()));
             let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size,
                                                markhor_render::Weight::Normal, &cur);
             markhor_render::draw_text_box_vcenter(ctx,
@@ -12522,7 +13655,7 @@ let mut bx = x;
                                 v.clone()
                             } else {
                                 let v = std::process::Command::new("date")
-                                    .arg("+%a %d %b %Y, %H:%M")
+                                    .arg("+%a %d %b %Y, %H:%M (UTC%z)")
                                     .env("TZ", &option.value).output()
                                     .map(|o| format!("Now there: {}",
                                         String::from_utf8_lossy(&o.stdout).trim()))
@@ -13160,8 +14293,10 @@ let mut bx = x;
                 let port_n: i64 = port.parse().unwrap_or(0);
                 if host.is_empty()
                     || host.chars().any(|c| c.is_whitespace())
+                    || host.contains('@') || host.contains("://")
                 {
-                    self.status = "Enter a proxy host (no spaces)".into();
+                    self.status = "Enter a proxy host name only \
+                        (no spaces, scheme, or credentials)".into();
                 } else if !(1..=65535).contains(&port_n) {
                     self.status = "Proxy port must be 1–65535".into();
                 } else {
@@ -13179,7 +14314,14 @@ let mut bx = x;
                             run_cmd("gsettings", &["set",
                                 "org.gnome.system.proxy.https",
                                 "port", &port])?;
-                            Ok(format!("proxy {}:{} saved", host, port))
+                            // Apply means manual (S14-101):
+                            // host/port under mode=none did
+                            // nothing at all.
+                            run_cmd("gsettings", &["set",
+                                "org.gnome.system.proxy",
+                                "mode", "manual"])?;
+                            Ok(format!("manual proxy {}:{} saved",
+                                host, port))
                         });
                 }
             }
@@ -13749,13 +14891,27 @@ let mut bx = x;
             let dev = dev.to_string();
             self.host_async(action, &format!("Mount {}", name),
                 Some("storage"), None,
-                move || run_cmd("udisksctl", &["mount", "-b", &dev]));
+                move || {
+                    disk_guard(&dev, &|_, d| {
+                        if matches!(d.fstype.as_str(), "swap"
+                            | "crypto_LUKS" | "LVM2_member"
+                            | "linux_raid_member" | "")
+                        { Some("not a mountable filesystem".into()) }
+                        else if !d.mounts.is_empty() {
+                            Some("already mounted".into())
+                        } else { None }
+                    })?;
+                    run_cmd("udisksctl", &["mount", "-b", &dev])
+                });
         } else if let Some(dev) = rest.strip_prefix("unmount:") {
             let name = self.disk_name_for(dev);
             let dev = dev.to_string();
             self.host_async(action, &format!("Unmount {}", name),
                 Some("storage"), None,
-                move || run_cmd("udisksctl", &["unmount", "-b", &dev]));
+                move || {
+                    disk_guard(&dev, &|_, d| unmount_refusal(d))?;
+                    run_cmd("udisksctl", &["unmount", "-b", &dev])
+                });
         } else if let Some(dev) = rest.strip_prefix("eject:") {
             let name = self.disk_name_for(dev);
             self.confirm_action = Some(format!("eject:{}", dev));
@@ -14382,9 +15538,9 @@ let mut bx = x;
                 Some("storage"), None, move || {
                     if cmd_exists("gio") {
                         run_cmd("gio", &["trash", "--empty"])
+                            .map(|_| "Trash emptied".into())
                     } else {
-                        Err("gio not installed — Trash cannot be \
-                             emptied from Settings".into())
+                        empty_trash_native()
                     }
                 });
         } else if pending == "trim-run" {
@@ -14403,13 +15559,20 @@ let mut bx = x;
             let dev = dev.to_string();
             self.host_async(&action, &format!("Eject {}", name),
                 Some("storage"), None,
-                move || run_cmd("udisksctl", &["power-off", "-b", &dev]));
+                move || {
+                    disk_guard(&dev, &|_, d| poweroff_refusal(d))?;
+                    run_cmd("udisksctl", &["power-off", "-b", &dev])
+                });
         } else if let Some(dev) = pending.strip_prefix("luks-lock:") {
             let name = self.disk_name_for(dev);
             let dev = dev.to_string();
             self.host_async(&action, &format!("Lock {}", name),
                 Some("storage"), None,
-                move || run_cmd("udisksctl", &["lock", "-b", &dev]));
+                move || {
+                    disk_guard(&dev, &|disks, d|
+                        luks_lock_refusal(disks, d))?;
+                    run_cmd("udisksctl", &["lock", "-b", &dev])
+                });
         } else if let Some(spec) = pending.strip_prefix("disk-label:") {
             // spec = <dev>:<fs>:<label> (label may hold ':')
             let mut it = spec.splitn(3, ':');
@@ -14480,13 +15643,14 @@ let mut bx = x;
                  home kept)", name), r);
         } else if let Some(spec) = pending.strip_prefix("format:") {
             if let Some((dev, fs)) = spec.rsplit_once(':') {
-                let mounted = self.host_snap.as_ref()
-                    .map(|s| s.disks.iter().any(|d|
-                        format!("/dev/{}", d.name) == dev
-                        && !d.mount.is_empty()))
-                    .unwrap_or_else(|| self.disks_cached().iter()
-                        .any(|d| format!("/dev/{}", d.name) == dev
-                            && !d.mount.is_empty()));
+                // Snapshot-side refusal for a clear status;
+                // the worker re-reads the tree and guards
+                // again immediately before mkfs (S14-269).
+                let refusal = self.host_snap.as_ref().and_then(|s| {
+                    s.disks.iter()
+                        .find(|d| format!("/dev/{}", d.name) == dev)
+                        .and_then(|d| format_refusal(&s.disks, d))
+                });
                 let mkfs = match fs {
                     "ext4" => Some("mkfs.ext4"),
                     "xfs" => Some("mkfs.xfs"),
@@ -14494,10 +15658,10 @@ let mut bx = x;
                     "vfat" => Some("mkfs.vfat"),
                     _ => None,
                 };
-                if mounted {
+                if let Some(why) = refusal {
                     self.status = format!(
-                        "{} is mounted — unmount it before formatting",
-                        self.disk_name_for(dev));
+                        "Refused: {} is {} — nothing was done",
+                        self.disk_name_for(dev), why);
                 } else if mkfs.map(|c| !cmd_exists(c)).unwrap_or(true) {
                     self.status = format!(
                         "Formatting as {} is not available on this machine",
@@ -14510,6 +15674,8 @@ let mut bx = x;
                         &format!("Format {} as {}", name,
                             markhor_core::names::fstype_friendly(&fs)),
                         Some("storage"), None, move || {
+                            disk_guard(&dev, &|disks, d|
+                                format_refusal(disks, d))?;
                             let args: Vec<&str> = if fs == "ext4" {
                                 vec![&tool, "-F", &dev]
                             } else if fs == "vfat" {
@@ -14537,19 +15703,56 @@ let mut bx = x;
         } else if pending == "notif-history-clear" {
             self.host_async(&action, "Clear notification history",
                 None, None, move || {
-                    let path = std::path::PathBuf::from(
-                        std::env::var("HOME").unwrap_or_default())
-                        .join(".local/share/markhor/notifications.json");
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => Ok("notification history cleared"
-                            .into()),
-                        Err(e) if e.kind()
-                            == std::io::ErrorKind::NotFound =>
-                            Ok("history was already empty".into()),
-                        Err(e) => Err(format!(
-                            "could not clear history: {}", e)),
+                    // S14-161: the daemon owns history in
+                    // memory; deleting the file alone was
+                    // resurrected on the next notification.
+                    match markhor_ipc::call("notify",
+                        &serde_json::json!({"cmd": "clear-history"}))
+                    {
+                        Ok(v) if v.get("ok").and_then(|o| o.as_bool())
+                            == Some(true) =>
+                            Ok("notification history cleared".into()),
+                        _ => {
+                            // No daemon running: the file is
+                            // the only copy.
+                            let path = markhor_core::data_dir()
+                                .join("notifications.json");
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => Ok(
+                                    "notification history cleared".into()),
+                                Err(e) if e.kind()
+                                    == std::io::ErrorKind::NotFound =>
+                                    Ok("history was already empty".into()),
+                                Err(e) => Err(format!(
+                                    "could not clear history: {}", e)),
+                            }
+                        }
                     }
                 });
+        } else if let Some(spec) = pending.strip_prefix("keybind-swap:") {
+            let parts: Vec<&str> = spec.splitn(3, ':').collect();
+            if parts.len() == 3 {
+                let (action2, other, text) = (parts[0], parts[1], parts[2]);
+                let mut all = markhor_core::keybinds::load();
+                let old = all.get(action2).cloned().unwrap_or_default();
+                all.insert(other.to_string(), old);
+                all.insert(action2.to_string(), text.to_string());
+                let mut out = String::from(
+                    "# Markhor global shortcuts — edited by Settings -> Keyboard -> Shortcuts.\n");
+                for (k, v) in &all {
+                    out.push_str(&format!("{} = \"{}\"\n", k, v));
+                }
+                self.status = match std::fs::write(
+                    markhor_core::config_file("keybindings.toml"), out)
+                {
+                    Ok(()) => format!(
+                        "Shortcuts swapped — {} is now {} (live)",
+                        action2, text),
+                    Err(e) => format!("Could not save shortcuts: {}", e),
+                };
+                println!("KEYBIND_SWAP action={} other={} binding={}",
+                    action2, other, text);
+            }
         } else {
             self.status = "Nothing to confirm".into();
         }
@@ -14975,8 +16178,21 @@ let mut bx = x;
                         self.open_modal(
                             ModalKind::UserType(u.to_string()), None, false);
                     } else if let Some(dev) = rest.strip_prefix("format:") {
-                        self.open_modal(
-                            ModalKind::FormatFs(dev.to_string()), None, false);
+                        let refusal = self.host_snap.as_ref()
+                            .and_then(|s| s.disks.iter()
+                                .find(|d| format!("/dev/{}", d.name) == dev)
+                                .map(|d| format_refusal(&s.disks, d)))
+                            .unwrap_or_else(|| Some(
+                                "not in the current disk list".into()));
+                        if let Some(why) = refusal {
+                            self.status = format!(
+                                "Refused: {} is {}", dev, why);
+                            self.draw();
+                        } else {
+                            self.open_modal(
+                                ModalKind::FormatFs(dev.to_string()),
+                                None, false);
+                        }
                     } else if let Some(c) = rest.strip_prefix("corner:") {
                         self.open_modal(
                             ModalKind::HotEdge(c.to_string()), None, false);
@@ -15004,7 +16220,27 @@ let mut bx = x;
         if action == "focus-search" {
             self.focus_search = true; self.draw(); return;
         }
-        if action == "about:copy-report" {
+        if action == "about:licence" || action == "about:credits" {
+            let candidates: &[&str] = if action == "about:licence" {
+                &["/usr/share/markhor/licences/GPL-3.0.txt",
+                  "/usr/share/doc/markhor/GPL-3.0.txt",
+                  "/usr/share/common-licenses/GPL-3",
+                  "assets/licences/GPL-3.0.txt", "LICENSE"]
+            } else {
+                &["/usr/share/markhor/THIRD_PARTY.md",
+                  "/usr/share/doc/markhor/THIRD_PARTY.md",
+                  "/usr/share/markhor/licences/RUST-DEPENDENCIES.md",
+                  "THIRD_PARTY.md"]
+            };
+            match candidates.iter().find(|p| std::path::Path::new(p).is_file()) {
+                Some(p) => {
+                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                    self.status = format!("Opened {}", p);
+                }
+                None => self.status =
+                    "Licence file not found in this installation".into(),
+            }
+        } else if action == "about:copy-report" {
             let info = self.about_info();
             let report = system_report(&info, &self.theme.theme.clone());
             self.clip.set_text(&self.conn, &report);
@@ -15053,16 +16289,14 @@ let mut bx = x;
             return;
         }
         if action == "update:check" {
-            let out = std::process::Command::new("apt").args(["list", "--upgradable"]).output();
-            let n = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().count().saturating_sub(1)).unwrap_or(0);
-            self.update_status = if n == 0 { "Up to date — no upgradable packages (apt).".into() } else { format!("{} package update(s) available (apt list --upgradable).", n) };
-            self.status = self.update_status.clone();
-            println!("SETTINGS_UPDATE_CHECK count={}", n);
+            self.update_status = "Checking for updates\u{2026}".into();
+            self.host_async(action, "Check for updates", None, None,
+                move || check_updates().map(|v| v.join("\n")));
             self.draw();
             return;
         }
         if action == "update:store" {
-            markhor_core::apps::launch(&["markhor-store".into()]);
+            markhor_core::apps::launch(&["markhor-store".into(), "--updates".into()]);
             return;
         }
         if let Some(val) = action.strip_prefix("motion-scale:") {
@@ -15254,6 +16488,25 @@ let mut bx = x;
                 self.status = format!("Font {} — shell and GTK apps follow via the theme daemon", next);
                 println!("SETTINGS_FONT_FAMILY {}", next);
             }
+        } else if action == "termblink" {
+            let cur = markhor_core::read_toml_json(
+                &markhor_core::config_file("terminal.toml"))
+                .get("cursor_blink").and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            self.cfg_set("terminal.toml", "cursor_blink",
+                serde_json::json!(!cur));
+            self.status = format!("Terminal cursor blink {}",
+                if !cur { "on" } else { "off" });
+        } else if action.starts_with("termpad:") {
+            let cur = markhor_core::read_toml_json(
+                &markhor_core::config_file("terminal.toml"))
+                .get("padding_px").and_then(|v| v.as_i64())
+                .unwrap_or(10);
+            let next = (cur + if action.ends_with('+') { 2 } else { -2 })
+                .clamp(0, 32);
+            self.cfg_set("terminal.toml", "padding_px",
+                serde_json::json!(next));
+            self.status = format!("Terminal padding {} px", next);
         } else if action == "gtkfollow" {
             let cur = self.theme.metrics.gtk_follow_theme;
             self.metrics_override_set("gtk_follow_theme", serde_json::json!(!cur));
@@ -15272,7 +16525,7 @@ let mut bx = x;
             t.cursor_theme = name.to_string();
             let label = t.cursor_theme.clone();
             let _ = t.save();
-            self.status = format!("Cursor theme {} — applied live",
+            self.status = format!("Cursor theme {} — new windows use it; open apps may need a restart",
                 markhor_core::names::theme_friendly(&label));
             println!("SETTINGS_CURSOR_THEME {}", label);
         } else if action.starts_with("cursor-size:") {
@@ -15280,8 +16533,15 @@ let mut bx = x;
             let next = (t.cursor_size + if action.ends_with('+') { 4 } else { -4 }).clamp(16, 48);
             t.cursor_size = next;
             let _ = t.save();
-            self.status = format!("Cursor size {} px — applied live", next);
+            self.status = format!("Cursor size {} px — new windows use it; open apps may need a restart", next);
             println!("SETTINGS_CURSOR_SIZE {}", next);
+        } else if let Some(file) = action.strip_prefix("loginitem:")
+            .filter(|f| *f == "markhor-polkit-agent.desktop"
+                || *f == "lxpolkit.desktop")
+        {
+            let _ = file;
+            self.status = "The authentication agent is managed \
+                by Markhor and always on".into();
         } else if let Some(file) = action.strip_prefix("loginitem:") {
             // v0.0.155 Login Items toggle (user shadow copy).
             let entries = markhor_session::autostart_entries();
@@ -15316,12 +16576,15 @@ let mut bx = x;
                     let home = std::path::PathBuf::from(
                         std::env::var("HOME").unwrap_or_default());
                     let path = markhor_core::apps::mimeapps_path_in(&home);
-                    let name = default_app_candidates(mimes).iter()
-                        .find(|a| a.id == app_id)
-                        .map(|a| a.name.clone())
+                    let app = default_app_candidates(mimes).into_iter()
+                        .find(|a| a.id == app_id);
+                    let name = app.as_ref().map(|a| a.name.clone())
                         .unwrap_or_else(|| app_id.to_string());
+                    let claimed = app.as_ref()
+                        .map(|a| claimed_mimes(cat, mimes, &a.mime_types))
+                        .unwrap_or_else(|| mimes.to_vec());
                     match markhor_core::apps::set_default_apps_in(
-                        &path, mimes, &format!("{}.desktop", app_id))
+                        &path, &claimed, &format!("{}.desktop", app_id))
                     {
                         Ok(()) => {
                             self.status = format!("Default {}: {}", label, name);
@@ -15352,7 +16615,8 @@ let mut bx = x;
                         .unwrap_or(0);
                     let next = &cands[idx];
                     match markhor_core::apps::set_default_apps_in(
-                        &path, mimes, &format!("{}.desktop", next.id))
+                        &path, &claimed_mimes(cat, mimes, &next.mime_types),
+                        &format!("{}.desktop", next.id))
                     {
                         Ok(()) => {
                             self.status = format!("Default {}: {}", label, next.name);
@@ -15380,7 +16644,7 @@ let mut bx = x;
             // Item P7: menu-bar item visibility (panel.toml).
             let path = markhor_core::config_file("panel.toml");
             let mut pv = markhor_core::read_toml_json(&path);
-            let cur = pv.get(key).and_then(|v| v.as_bool()).unwrap_or(matches!(key, "show_battery" | "show_wifi" | "show_sound" | "show_spotlight" | "show_control_center"));
+            let cur = pv.get(key).and_then(|v| v.as_bool()).unwrap_or(matches!(key, "show_battery" | "show_wifi" | "show_bluetooth" | "show_sound" | "show_spotlight" | "show_control_center"));
             if let Some(obj) = pv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(!cur));
             }
@@ -15393,6 +16657,11 @@ let mut bx = x;
         } else if action.starts_with("panelalpha:") {
             // Item P4: menu-bar opacity stepper. From the Theme
             // sentinel (0) the first step lands on 0.85.
+            if action == "panelalpha:theme" {
+                self.metrics_override_set("panel_alpha", serde_json::json!(0.0));
+                self.status = "Menu bar opacity: theme".into();
+                return;
+            }
             let cur = Theme::load().metrics().panel_alpha;
             let base = if cur > 0.0 { cur } else { 0.85 };
             let next = (base + if action.ends_with('+') { 0.05 } else { -0.05 }).clamp(0.45, 1.0);
@@ -15429,6 +16698,14 @@ let mut bx = x;
         } else if let Some(kind) = action.strip_prefix("widgets:kind:") {
             // One card in the widgets.toml selection.
             let _ = self.widgets_toggle_kind(kind);
+        } else if action == "desktop-icons" {
+            // S2-030: wm.toml desktop_icons; markhor-wm
+            // re-reads it on its desktop-icon refresh.
+            let cur = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+                .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
+            self.cfg_set("wm.toml", "desktop_icons", serde_json::json!(!cur));
+            self.status = format!("Desktop icons {}", if !cur { "shown" } else { "hidden" });
+            println!("SETTINGS_DESKTOP_ICONS {}", !cur);
         } else if let Some(key) = action.strip_prefix("dock:") {
             let path = markhor_core::config_file("dock.toml");
             let mut dv = markhor_core::read_toml_json(&path);
@@ -15447,6 +16724,7 @@ let mut bx = x;
                 "autohide" => "Automatically hide Dock",
                 "reserve_space" => "Reserve space for Dock (off = floating overlay)",
                 "show_recents" => "Show recent apps in Dock",
+                "show_indicators" => "Show indicators for open applications",
                 _ => "Dock setting",
             }, if !cur { "on" } else { "off" });
         } else if action.starts_with("dock-size:") {
@@ -15519,19 +16797,54 @@ let mut bx = x;
                 obj.insert("mode".into(), serde_json::json!(mode));
             }
             let _ = markhor_core::write_toml_json(&path, &cur);
-            xrandr_apply(mode, scale);
-            self.status = format!("Resolution {} applied (saved for login)", markhor_core::names::resolution_friendly(mode, None));
+            self.status = match xrandr_apply(mode, scale) {
+                Ok(_) => format!("Resolution {} applied (saved for login)", markhor_core::names::resolution_friendly(mode, None)),
+                Err(e) => format!("Resolution was not applied: {}", e),
+            };
         } else if let Some(val) = action.strip_prefix("disp-scale:") {
-            let scale: f64 = val.parse().unwrap_or(1.0);
-            let path = markhor_core::config_file("display.toml");
-            let mut cur = markhor_core::read_toml_json(&path);
-            let mode = cur.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if let Some(obj) = cur.as_object_mut() {
-                obj.insert("scale".into(), serde_json::json!(scale));
+            // S14-120: reciprocal xrandr scale, real exit
+            // status, 15s Keep/Revert like every other
+            // display change; saved only on Keep.
+            let ui: f64 = val.parse().unwrap_or(1.0);
+            let token = ui_scale_to_xrandr(ui);
+            let old_token = markhor_core::read_toml_json(
+                &markhor_core::config_file("display.toml"))
+                .get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let output = self.host_snap.as_ref()
+                .and_then(|s| s.outputs.iter()
+                    .find(|o| o.connected && o.primary)
+                    .or_else(|| s.outputs.iter().find(|o| o.connected))
+                    .map(|o| o.name.clone()))
+                .unwrap_or_else(|| xrandr_first_output().0);
+            if output.is_empty() {
+                self.status = "No connected display reported — \
+                    scaling not changed".into();
+            } else {
+                let label = format!("scaling {}%",
+                    (ui * 100.0).round() as i64);
+                let args: Vec<String> = vec!["--output".into(),
+                    output.clone(), "--scale".into(),
+                    xrandr_scale_arg(token)];
+                let disp = DispConfirm {
+                    label: label.clone(),
+                    revert_label: format!("scaling {}%",
+                        (xrandr_scale_to_ui(old_token) * 100.0).round()
+                            as i64),
+                    revert_args: vec!["--output".into(), output,
+                        "--scale".into(), xrandr_scale_arg(old_token)],
+                    save: vec![("scale".into(),
+                        serde_json::json!(token))],
+                    deadline: std::time::Instant::now()
+                        + std::time::Duration::from_secs(15),
+                };
+                self.host_async(action, &label, Some("displays"),
+                    Some(disp), move || {
+                        run_cmd("xrandr", &args.iter()
+                            .map(|s| s.as_str()).collect::<Vec<_>>())
+                            .map(|_| "applied — confirm within 15s \
+                                      or it reverts".into())
+                    });
             }
-            let _ = markhor_core::write_toml_json(&path, &cur);
-            xrandr_apply(&mode, scale);
-            self.status = format!("Scaling {}% applied (saved for login)", (scale * 100.0) as i64);
         } else if action.starts_with("lockidle:") || action.starts_with("saveridle:") {
             let key = if action.starts_with("lockidle:") { "lock_idle_minutes" } else { "saver_idle_minutes" };
             let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
@@ -15799,6 +17112,24 @@ let mut bx = x;
             return;
         }
         match markhor_core::keybinds::format_binding(mods, keysym) {
+            Some(text) if keybind_conflict(&action, &text).is_some() => {
+                let other = keybind_conflict(&action, &text).unwrap();
+                let name = |a: &str| markhor_core::keybinds::ACTIONS
+                    .iter().find(|x| x.0 == a).map(|x| x.1)
+                    .unwrap_or(a).to_string();
+                self.confirm_action = Some(format!(
+                    "keybind-swap:{}:{}:{}", action, other, text));
+                self.confirm_label = format!(
+                    "{} is already used by {}. Swap the two \
+                     shortcuts ({} gets {}, {} gets your old one)",
+                    text, name(&other), name(&action), text,
+                    name(&other));
+                self.status = format!(
+                    "{} is already used by {} — confirm to swap, \
+                     or Cancel to keep both", text, name(&other));
+                println!("KEYBIND_CONFLICT action={} other={} binding={}",
+                    action, other, text);
+            }
             Some(text) => match markhor_core::keybinds::set(&action, &text) {
                 Ok(()) => {
                     self.status = format!("{} is now {} (markhor-wm re-grabs live)", action, text);
@@ -15953,31 +17284,52 @@ fn display_friendly(output: &str) -> String {
             }
         }
     }
-    let out = found.unwrap_or_else(||
-        markhor_core::names::connector_friendly(output));
+    let out = found.unwrap_or_else(|| {
+        let n = markhor_core::names::connector_friendly(output);
+        if n.eq_ignore_ascii_case("screen") || n.is_empty() {
+            "Display".into()
+        } else { n }
+    });
     if let Ok(mut map) = cache.lock() {
         map.insert(output.to_string(), out.clone());
     }
     out
 }
 
+/// S14-120: xrandr --scale sizes the FRAMEBUFFER, so
+/// 1.5x1.5 makes the UI smaller. display.toml's `scale`
+/// token is that xrandr value (markhor-session replays
+/// it verbatim at login, so the token must stay xrandr
+/// truth); the UI percent is its reciprocal. 150% UI =
+/// --scale 0.6667, 75% = 1.3333, 100% = 1 (always sent,
+/// so returning to 100% really clears an old scale).
+fn ui_scale_to_xrandr(ui: f64) -> f64 {
+    if ui <= 0.0 { 1.0 } else { 1.0 / ui }
+}
+fn xrandr_scale_to_ui(token: f64) -> f64 {
+    if token <= 0.0 { 1.0 } else { 1.0 / token }
+}
+fn xrandr_scale_arg(token: f64) -> String {
+    format!("{:.4}x{:.4}", token, token)
+}
+
 /// Apply display tokens right now (the same xrandr invocation
-/// markhor-session repeats at login).
-fn xrandr_apply(mode: &str, scale: f64) {
+/// markhor-session repeats at login). `scale` is the
+/// xrandr token; status is returned, never swallowed.
+fn xrandr_apply(mode: &str, scale: f64) -> Result<String, String> {
     let (output, _, _) = xrandr_first_output();
     if output.is_empty() {
-        return;
+        return Err("no connected display reported by xrandr".into());
     }
     let mut args: Vec<String> = vec!["--output".into(), output];
     if !mode.is_empty() {
         args.push("--mode".into());
         args.push(mode.to_string());
     }
-    if (scale - 1.0).abs() >= 0.001 {
-        args.push("--scale".into());
-        args.push(format!("{}x{}", scale, scale));
-    }
-    let _ = std::process::Command::new("xrandr").args(&args).status();
+    args.push("--scale".into());
+    args.push(xrandr_scale_arg(scale));
+    run_cmd("xrandr",
+        &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
 }
 
 /// Idle-time presets (minutes) offered by the Lock Screen steppers:
@@ -16864,8 +18216,14 @@ fn main() {
     let (win_x, win_y, win_w, win_h) = {
         let m = &theme.metrics;
         let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+        // Large text needs a larger window, not the
+        // same 800px with everything truncated (font20
+        // audit): +36px width per pt over the 11pt base,
+        // fitted to the usable screen as before.
+        let delta = (m.font_size - 11.0).max(0.0) as i32;
         markhor_appkit::fit_default_geometry(
-            (sw as i32, sh as i32), (120, 80, 800, 620),
+            (sw as i32, sh as i32),
+            (120, 80, 800 + delta * 38, 620 + delta * 12),
             m.panel_height + m.titlebar_height,
             m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
             m.spacing_md)
@@ -16937,6 +18295,7 @@ fn main() {
         capture: None,
         search: String::new(),
         search_c: 0,
+        search_all: false,
         focus_search: false,
         sidebar_scroll: 0,
         sb_drag: None,
@@ -16953,7 +18312,8 @@ fn main() {
         panel: None,
         panel_purpose: 0,
         panel_log: String::new(),
-        update_status: String::new(),
+        update_status: String::new(), update_packages: Vec::new(),
+        update_checked: false,
         storage_cache: Vec::new(),
         menu,
         clip,
@@ -17002,10 +18362,10 @@ fn main() {
         printer_name: String::new(), printer_name_c: 0,
         printer_uri: String::new(), printer_uri_c: 0,
         login_greeting: markhor_core::login::LoginCfg::load().greeting, login_greeting_c: 0,
-        user_sel: String::new(), dt_sel: None,
+        user_sel: String::new(), dt_sel: None, dt_now_cache: (0, String::new()),
         dbl_last: None, dbl_result: String::new(), charge_pending: None,
         host_focus: None, host_drag: None,
-        confirm_action: None, confirm_label: String::new(),
+        confirm_action: None, confirm_seen: None, confirm_label: String::new(),
         disp_confirm: None, disp_confirm_secs: 0,
         host_snap: None, snap_loading: None,
         snap_tx, snap_rx, job_tx, job_rx,
@@ -17102,6 +18462,11 @@ fn main() {
                 }
             }
             Event::KeyPress(e) => {
+                let plain_key = settings.key_decode(e.detail, 0);
+                let is_tab_key = plain_key == Some(markhor_appkit::Key::Tab)
+                    || e.detail == 23;
+                let is_enter_key = plain_key == Some(markhor_appkit::Key::Enter)
+                    || e.detail == 36 || e.detail == 65;
                 if settings.panel.is_some() {
                     settings.panel_key(e.detail, u16::from(e.state));
                 } else if settings.modal.is_some() {
@@ -17109,12 +18474,12 @@ fn main() {
                     settings.modal_key(e.detail, u16::from(e.state));
                 } else if settings.capture.is_none()
                     && settings.host_focus.is_some()
-                    && e.detail != 23
+                    && !is_tab_key
                 {
                     // v0.0.214 host text fields (Wi-Fi
                     // password masked, new user, manual
                     // time). Enter runs the page action.
-                    if let Some(key) = markhor_appkit::decode_key(e.detail, u16::from(e.state)) {
+                    if let Some(key) = settings.key_decode(e.detail, u16::from(e.state)) {
                         let field = settings.host_focus.unwrap();
                         if key == markhor_appkit::Key::Enter {
                             match field {
@@ -17158,12 +18523,12 @@ fn main() {
                 } else if settings.capture.is_none()
                     && settings.page == "theme-editor"
                     && settings.te_focus.is_some()
-                    && e.detail != 23
+                    && !is_tab_key
                 {
                     // v0.0.158 Theme Editor text fields (hex /
                     // preset name / export-import path). Enter
                     // commits the field's action; Esc unfocuses.
-                    if let Some(key) = markhor_appkit::decode_key(e.detail, u16::from(e.state)) {
+                    if let Some(key) = settings.key_decode(e.detail, u16::from(e.state)) {
                         let field = settings.te_focus.unwrap();
                         if key == markhor_appkit::Key::Enter {
                             match field {
@@ -17185,10 +18550,22 @@ fn main() {
                     }
                 } else if settings.capture.is_some() {
                     settings.handle_capture_key(e.detail, u16::from(e.state));
-                } else if e.detail == 23 && u16::from(e.state) & (4 | 64) == 0 {
+                } else if is_tab_key && u16::from(e.state) & (4 | 64) == 0 {
                     // v0.0.20 Tab / Shift+Tab over sidebar + page controls.
-                    let mut order: Vec<String> = Vec::new();
+                    // Every filtered page, not only the rows
+                    // currently painted (18 pages were
+                    // unreachable by Tab), then page controls.
+                    let q = settings.search.to_lowercase();
+                    let mut order: Vec<String> = vec!["field:search".into()];
+                    for (id, label, _) in PAGES.iter()
+                        .filter(|(id, label, _)| page_matches(id, label, &q))
+                    {
+                        let _ = label;
+                        order.push(format!("page:{}", id));
+                    }
                     for hh in &settings.hits {
+                        if hh.action.starts_with("page:")
+                            || hh.action == "field:search" { continue; }
                         if !order.contains(&hh.action) { order.push(hh.action.clone()); }
                     }
                     if !order.is_empty() {
@@ -17201,6 +18578,25 @@ fn main() {
                         let action = order[next].clone();
                         println!("FOCUS app=settings action={}", action);
                         settings.focused = Some(action.clone());
+                        if let Some(pid) = action.strip_prefix("page:") {
+                            // Scroll the focused row into view.
+                            let q2 = settings.search.to_lowercase();
+                            if let Some(idx) = PAGES.iter()
+                                .filter(|(id, label, _)| page_matches(id, label, &q2))
+                                .position(|(id, _, _)| *id == pid)
+                            {
+                                let mm = &settings.theme.metrics;
+                                let pitch = sidebar_row_pitch(mm);
+                                let top = sidebar_list_top(mm);
+                                let row_y = idx as i32 * pitch;
+                                let view_h = (settings.h - top - 4).max(pitch);
+                                if row_y < settings.sidebar_scroll {
+                                    settings.sidebar_scroll = row_y;
+                                } else if row_y + pitch > settings.sidebar_scroll + view_h {
+                                    settings.sidebar_scroll = row_y + pitch - view_h;
+                                }
+                            }
+                        }
                         if action == "field:search" {
                             settings.dispatch(&action);
                         } else {
@@ -17208,7 +18604,7 @@ fn main() {
                             settings.draw();
                         }
                     }
-                } else if (e.detail == 36 || e.detail == 65)
+                } else if is_enter_key
                     && u16::from(e.state) & (4 | 64) == 0
                     && settings.focused.as_deref().map(|a| a != "field:search").unwrap_or(false)
                 {
@@ -17216,17 +18612,17 @@ fn main() {
                     println!("CONTROL_ACTIVATE app=settings action={}", action);
                     settings.dispatch(&action);
                 } else if u16::from(e.state) & (64 | 4) == 0
-                    && matches!(markhor_appkit::decode_key(e.detail, 0),
+                    && matches!(settings.key_decode(e.detail, 0),
                         Some(markhor_appkit::Key::PageDown | markhor_appkit::Key::PageUp))
                     || (u16::from(e.state) & (64 | 4) == 0 && !settings.focus_search
-                        && matches!(markhor_appkit::decode_key(e.detail, 0),
+                        && matches!(settings.key_decode(e.detail, 0),
                             Some(markhor_appkit::Key::Home | markhor_appkit::Key::End)))
                 {
                     // Dev wallpaper-scroll fix: keyboard
                     // content scroll on every page (was
                     // wheel/scrollbar only; Home/End stay
                     // text keys while search is focused).
-                    if let Some(key) = markhor_appkit::decode_key(e.detail, 0) {
+                    if let Some(key) = settings.key_decode(e.detail, 0) {
                         let max_off = content_scroll_max(
                             settings.h, &settings.theme.metrics, settings.content_h);
                         if let Some(next) = content_key_scroll(
@@ -17241,13 +18637,18 @@ fn main() {
                         }
                     }
                 } else if u16::from(e.state) & (64 | 4) != 0 {
-                    match markhor_appkit::decode_key(e.detail, 0) {
+                    match settings.key_decode(e.detail, 0) {
                         Some(markhor_appkit::Key::Char('f')) => { settings.focus_search = true; settings.draw(); }
+                        Some(markhor_appkit::Key::Char('a')) if settings.focus_search => {
+                            settings.search_all = true;
+                            settings.search_c = settings.search.len();
+                            settings.draw();
+                        }
                         Some(markhor_appkit::Key::Char('c')) => settings.dispatch("copy-status"),
                         _ => {}
                     }
                 } else if settings.focus_search {
-                    if let Some(key) = markhor_appkit::decode_key(e.detail, u16::from(e.state)) {
+                    if let Some(key) = settings.key_decode(e.detail, u16::from(e.state)) {
                         if key == markhor_appkit::Key::Enter {
                             let q = settings.search.to_lowercase();
                             if let Some((id, label, _)) = PAGES.iter().find(|(id, label, _)| page_matches(id, label, &q)) {
@@ -17256,7 +18657,29 @@ fn main() {
                                 settings.page = id.to_string();
                             }
                             settings.draw();
-                        } else if markhor_appkit::edit_line(&mut settings.search, &mut settings.search_c, &key) {
+                        } else if {
+                            if settings.search_all {
+                                settings.search_all = false;
+                                match &key {
+                                    markhor_appkit::Key::Backspace
+                                    | markhor_appkit::Key::Delete => {
+                                        settings.search.clear();
+                                        settings.search_c = 0;
+                                        settings.sidebar_scroll = 0;
+                                        settings.draw();
+                                        false
+                                    }
+                                    markhor_appkit::Key::Char(_) => {
+                                        settings.search.clear();
+                                        settings.search_c = 0;
+                                        markhor_appkit::edit_line(&mut settings.search, &mut settings.search_c, &key)
+                                    }
+                                    _ => markhor_appkit::edit_line(&mut settings.search, &mut settings.search_c, &key),
+                                }
+                            } else {
+                                markhor_appkit::edit_line(&mut settings.search, &mut settings.search_c, &key)
+                            }
+                        } {
                             settings.sidebar_scroll = 0;
                             println!("SETTINGS_SEARCH_QUERY {}", settings.search);
                             settings.draw();
@@ -17324,7 +18747,7 @@ fn main() {
                         // v0.0.70: clamped at both ends (was
                         // clamped only in draw).
                         let max_off = (settings.visible_page_count() as i32
-                            * sidebar_row_pitch(&settings.theme.metrics) - (settings.h - 84)).max(0);
+                            * sidebar_row_pitch(&settings.theme.metrics) - (settings.h - sidebar_list_top(&settings.theme.metrics) - 4)).max(0);
                         let step = sidebar_wheel_step(
                             &settings.theme.metrics);
                         settings.sidebar_scroll = (settings.sidebar_scroll
@@ -17779,7 +19202,7 @@ mod tests {
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.content_max, 360.0);
         assert_eq!(g.switch_off, 316);
-        assert_eq!(g.slider_track_off, 230);
+        assert_eq!(g.slider_track_off, 160); // track >=110, label yields
         assert_eq!(g.shortcut_btn_off, 204);
         assert!(g.shortcut_label_max < 250.0);
         // font20 / 640 real paint column (352, not the
@@ -18293,7 +19716,7 @@ mod tests {
         let zones = parse_zones("Europe/London\nAsia/Karachi\nUTC\nBad Zone\nAsia/Karachi\n");
         assert_eq!(zones, vec!["Asia/Karachi", "Europe/London", "UTC"]);
         let locales = parse_locales("C\nC.UTF-8\nPOSIX\nen_US.utf8\nur_PK.utf8\n");
-        assert_eq!(locales, vec!["C.UTF-8", "en_US.utf8", "ur_PK.utf8"]);
+        assert_eq!(locales, vec!["en_US.utf8", "ur_PK.utf8"]);
     }
 
     #[test]
@@ -18581,6 +20004,75 @@ mod tests {
             "host:caps-remap:escape");
         assert!(host_snap_page("printers") && host_snap_page("date-time")
             && host_snap_page("mouse"));
+    }
+
+
+    #[test]
+    fn audit_2026_12_20_gh_guards() {
+        // LUKS/LVM root container, EFI, fstab home, USB.
+        let json = r#"{"blockdevices":[
+          {"name":"sda","type":"disk","pttype":"gpt","children":[
+            {"name":"sda1","type":"part","fstype":"vfat",
+             "parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+            {"name":"sda2","type":"part","fstype":"crypto_LUKS","children":[
+              {"name":"dm-0","type":"crypt","children":[
+                {"name":"dm-1","type":"lvm","mountpoints":["/"]}]}]},
+            {"name":"sda3","type":"part","fstype":"ext4","uuid":"HOME-UUID"},
+            {"name":"sda4","type":"part","fstype":"swap","mountpoints":["[SWAP]"]}
+          ]},
+          {"name":"sdb","type":"disk","rm":true,"hotplug":true,"children":[
+            {"name":"sdb1","type":"part","fstype":"vfat","rm":true},
+            {"name":"sdb2","type":"part","fstype":"ext4","rm":true,
+             "mountpoints":["/media/alex/USB"]}
+          ]}
+        ]}"#;
+        let mut disks = parse_lsblk_json(json);
+        annotate_disk_protection(&mut disks,
+            "UUID=HOME-UUID /home ext4 defaults 0 2\n", "Filename Type\n");
+        let row = |n: &str| disks.iter().find(|d| d.name == n).unwrap().clone();
+        assert!(format_refusal(&disks, &row("sda1")).is_some(), "EFI");
+        assert!(format_refusal(&disks, &row("sda2")).is_some(), "LUKS root");
+        assert!(format_refusal(&disks, &row("sda3")).is_some(), "fstab");
+        assert!(format_refusal(&disks, &row("sda4")).is_some(), "swap");
+        assert!(format_refusal(&disks, &row("sdb2")).is_some(), "mounted");
+        assert!(format_refusal(&disks, &row("sdb1")).is_none(), "USB ok");
+        assert!(poweroff_refusal(&row("sda")).is_some());
+        assert!(poweroff_refusal(&row("sdb")).is_none());
+        assert!(unmount_refusal(&row("dm-1")).is_some());
+        assert!(luks_lock_refusal(&disks, &row("sda2")).is_some());
+
+        assert_eq!(redact_proxy("http://user:pass@proxy.example:3128/x?token=1"),
+            "http://proxy.example:3128");
+        assert_eq!(redact_proxy("user:pass@host:8080"), "host:8080");
+        let addrs = parse_ip_brief("host0@if3 UP 10.0.0.5/24\n");
+        assert_eq!(addrs["host0"].0, "10.0.0.5");
+        assert_eq!(timezone_from_files("Etc/UTC\n", ""), "Etc/UTC");
+        assert_eq!(timezone_from_files("", "/usr/share/zoneinfo/Asia/Karachi"),
+            "Asia/Karachi");
+        assert_eq!(parse_locales("C\nC.UTF-8\nPOSIX\nen_US.utf8\nen_US.iso88591\nfr_FR.utf8\n").len(), 2);
+        assert_eq!(collapse_line("Settings        reports   state"),
+            "Settings reports state");
+        assert_eq!(collapse_line("  secondary    line"), "  secondary line");
+        // Scaling: 150% UI is a smaller framebuffer.
+        assert!((ui_scale_to_xrandr(1.5) - 0.6667).abs() < 0.001);
+        assert_eq!(xrandr_scale_arg(1.0), "1.0000x1.0000");
+        assert!((xrandr_scale_to_ui(ui_scale_to_xrandr(1.25)) - 1.25).abs() < 1e-9);
+        // LightDM: off is explicit in the main file.
+        let off = lightdm_rewrite("[Seat:*]\nautologin-user=alex\n[LightDM]\nfoo=1\n", "", false);
+        assert!(off.contains("autologin-user=\n") || off.contains("autologin-user=\r"));
+        assert!(!off.contains("autologin-user=alex"));
+        assert!(off.contains("foo=1"));
+        let on = lightdm_rewrite("", "alex", true);
+        assert!(on.contains("autologin-user=alex"));
+        assert!(on.contains("autologin-session=markhor"));
+        let pkgs = parse_upgradable(
+            "firefox/stable 128.0 amd64 [upgradable from: 127.0]\nListing...\n");
+        assert_eq!(pkgs.len(), 1);
+        assert!(pkgs[0].contains("firefox"));
+        // Default apps: image app claims only declared.
+        let claimed = claimed_mimes("image",
+            &["image/png", "image/svg+xml"], &["image/png".into()]);
+        assert_eq!(claimed, vec!["image/png"]);
     }
 
 }

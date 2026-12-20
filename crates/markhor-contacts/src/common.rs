@@ -124,7 +124,15 @@ impl Field {
     }
 
     fn delete_sel_raw(&mut self) -> bool {
+        // 2026-12-20 audit (Calendar Ctrl+F dropped the
+        // first typed character): select_all() on an EMPTY
+        // field leaves anchor=Some(0) with cursor 0, so
+        // sel() is None here -- but the anchor must still
+        // die, or the first inserted character becomes a
+        // 1-char selection that the SECOND keystroke then
+        // deletes ("Dentist" -> "entist").
         let Some((lo, hi)) = self.sel() else {
+            self.anchor = None;
             return false;
         };
         self.text.drain(lo..hi);
@@ -172,6 +180,10 @@ impl Field {
 
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     /// Edit-menu actions: edit:cut/copy/paste/select-all/undo/redo.
@@ -813,6 +825,22 @@ mod tests {
         assert_eq!(g.sel(), Some((1, 3)));
         g.key(&Key::Backspace, false);
         assert_eq!(g.text, "a");
+    }
+
+    #[test]
+    fn select_all_on_empty_keeps_first_typed_char() {
+        // 2026-12-20 audit S13-098: Ctrl+F (select_all on an
+        // empty query) then typing lost the first character.
+        let mut f = Field::new("");
+        f.select_all();
+        for c in "Dentist".chars() { f.key(&Key::Char(c), c.is_uppercase()); }
+        assert_eq!(f.text, "Dentist");
+        // Same through insert() (paste path).
+        let mut g = Field::new("");
+        g.select_all();
+        g.insert("A");
+        g.key(&Key::Char('b'), false);
+        assert_eq!(g.text, "Ab");
     }
 
     #[test]

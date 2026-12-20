@@ -213,6 +213,8 @@ struct Lock {
     entrance: Option<markhor_appkit::Entrance>,
     shake: Option<markhor_appkit::Entrance>,
     alpha_override: Option<f64>,
+    /// S10-004: live Caps Lock state (query_pointer mask).
+    caps: bool,
 }
 
 /// Real keyboard layout from setxkbmap (v0.0.249 chip),
@@ -349,7 +351,7 @@ impl Lock {
         let clock_weight = markhor_render::login_weight(&c.clock_weight);
         let initial: String = self.display.chars().next().unwrap_or('?').to_uppercase().collect();
         let dots = "•".repeat(self.entry.chars().count().min(32));
-        let shown = if dots.is_empty() { "Enter Password".to_string() } else { dots };
+        let shown = if dots.is_empty() { if self.caps { "Password".into() } else { "Enter Password".to_string() } } else { dots };
         let scratch = markhor_render::new_surface(4, 4);
         let sctx = cairo::Context::new(&scratch).unwrap();
         let (date_tw, date_th) = markhor_render::text_size(&sctx, &m.font_family, date_size, markhor_render::Weight::Semibold, &date_line);
@@ -429,7 +431,7 @@ impl Lock {
             NodeSpec::new(5, if c.show_username { place(l.cx, user_tw, user_th, l.user_y as f64) } else { hidden },
                 ver("lock-user", &|v: &mut VersionBuilder| { v.str(&self.display); })),
             NodeSpec::new(6, Bounds::new(field_x as i32 - pad, l.pill_y - pad, l.pill_w as i32 + 2 * pad, l.pill_h + 2 * pad),
-                ver("lock-pill", &|v: &mut VersionBuilder| { v.str(&shown).bool(self.entry.is_empty()); })),
+                ver("lock-pill", &|v: &mut VersionBuilder| { v.str(&shown).bool(self.entry.is_empty()).bool(self.caps); })),
             NodeSpec::new(7, place(l.cx, msg_tw.max(1.0), msg_th.max(1.0), l.message_y as f64),
                 ver("lock-message", &|v: &mut VersionBuilder| { v.str(&self.message); })),
             NodeSpec::new(8, if c.show_logo { Bounds::new(l.logo_x, l.logo_y, c.logo_size, c.logo_size) } else { hidden },
@@ -482,6 +484,7 @@ impl Lock {
         let user = self.display.clone();
         let message = self.message.clone();
         let entry_empty = self.entry.is_empty();
+        let caps = self.caps;
         let bg = &self.bg;
         let accent = c
             .accent_hex()
@@ -609,6 +612,23 @@ impl Lock {
                         l.pill_w - 2.0 * inset, l.pill_h as f64,
                         &m.font_family, l.ty.input,
                         markhor_render::Weight::Normal, col, &shown, !left_al);
+                    if caps {
+                        // S10-004 Caps Lock badge inside the field.
+                        let label = "\u{21ea} Caps Lock";
+                        let (tw, _) = markhor_render::text_size(ctx,
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Semibold, label);
+                        let bw = tw + 16.0;
+                        let bx = pad as f64 + l.pill_w - bw - 6.0;
+                        let bh = (l.pill_h as f64 - 10.0).max(16.0);
+                        let by = pad as f64 + (l.pill_h as f64 - bh) / 2.0;
+                        markhor_render::fill_rounded(ctx, bx, by, bw, bh,
+                            bh / 2.0, markhor_theme::Rgba::rgb("#ff9500"));
+                        markhor_render::draw_text_box_vcenter(ctx, bx, by,
+                            bw, bh, &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Semibold,
+                            markhor_theme::readable_on("#ff9500"), label, true);
+                    }
                 }
                 8 => {
                     markhor_render::paint_login_logo(ctx, 0.0, 0.0,
@@ -695,6 +715,14 @@ fn keycode_char(detail: u8, state: u16) -> Option<char> {
     }
 }
 
+/// Current Caps Lock state from the server pointer mask
+/// (event state lags the Caps_Lock key itself).
+fn caps_lock_on(conn: &Conn, win: Window) -> bool {
+    conn.query_pointer(win).ok().and_then(|c| c.reply().ok())
+        .map(|r| u16::from(r.mask) & 2 != 0)
+        .unwrap_or(false)
+}
+
 fn main() {
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
     let (conn, screen) = match markhor_x11::connect() {
@@ -771,7 +799,7 @@ fn main() {
             .map(|v| if v.eq_ignore_ascii_case("markhor") { "Markhor".into() } else { v })
             .unwrap_or_else(|| "Markhor".into()),
         layout_key: String::new(),
-        entrance: None, shake: None, alpha_override: None,
+        entrance: None, shake: None, alpha_override: None, caps: false,
     };
     lock.entrance = Some(markhor_appkit::Entrance::named(
         lock.theme.metrics.motion_ms(markhor_theme::MotionKind::MissionDeck), "lock"));
@@ -788,6 +816,7 @@ fn main() {
         if last_tick.elapsed() >= std::time::Duration::from_secs(1) {
             last_tick = std::time::Instant::now();
             lock.theme.poll();
+            lock.caps = caps_lock_on(&lock.conn, lock.win);
             lock.draw();
             let _ = lock.conn.flush();
         }
@@ -817,12 +846,16 @@ fn main() {
             }
             Event::KeyPress(e) => {
                 let state: u16 = e.state.into();
+                let caps_now = caps_lock_on(&lock.conn, lock.win);
+                if caps_now != lock.caps {
+                    lock.caps = caps_now;
+                    println!("LOCK_CAPS on={}", lock.caps);
+                    lock.draw();
+                }
                 match e.detail {
                     36 => {
                         // Return: verify.
-                        if std::env::var("MARKHOR_LOCK_DEBUG").is_ok() {
-                            eprintln!("[markhor-lock] verify attempt for entry {:?}", lock.entry);
-                        }
+                        // Never log the entry, debug flag or not.
                         let pw = std::mem::take(&mut lock.entry);
                         if verify(&lock.user, &pw) {
                             // Fade content out before the window
@@ -866,7 +899,7 @@ fn main() {
                             lock.entry.clear();
                             lock.draw();
                         } else if std::env::var("MARKHOR_LOCK_DEBUG").is_ok() {
-                            eprintln!("[markhor-lock] key detail={} state={} -> {:?}", e.detail, state, keycode_char(e.detail, state));
+                            eprintln!("[markhor-lock] key detail={} state={}", e.detail, state);
                             if let Some(ch) = keycode_char(e.detail, state) {
                                 if lock.entry.len() < 128 {
                                     lock.entry.push(ch);

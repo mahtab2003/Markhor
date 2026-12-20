@@ -220,11 +220,32 @@ fn crop(src: &cairo::ImageSurface, x: i32, y: i32, w: i32, h: i32) -> Option<cai
     Some(out)
 }
 
+/// S11-014: same-second captures used to OVERWRITE each
+/// other (a 400x250 region replaced by a 4x3). Atomic
+/// create_new with a macOS-style " 2", " 3" uniquifier.
+fn unique_shot_path(dir: &std::path::Path, name: &str)
+    -> Option<(PathBuf, std::fs::File)>
+{
+    let stem = name.strip_suffix(".png").unwrap_or(name);
+    for n in 1..1000 {
+        let cand = if n == 1 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{} {}.png", stem, n))
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => return Some((cand, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn save_surface(surf: &cairo::ImageSurface, cfg: &ShotCfg) -> Option<PathBuf> {
     let dir = expand_home(&cfg.save_folder);
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(timestamp_name());
-    let mut f = std::fs::File::create(&path).ok()?;
+    let (path, mut f) = unique_shot_path(&dir, &timestamp_name())?;
     surf.write_to_png(&mut f).ok()?;
     Some(path)
 }
@@ -1436,7 +1457,28 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
         Ok(w) => w,
         Err(_) => return,
     };
+    markhor_appkit::mark_above(conn, win);
     let _ = conn.map_window(win);
+    let _ = conn.flush();
+    // S11-002: the override-redirect overlay was never
+    // focused or grabbed, so Escape went to the app beneath
+    // and region capture could not be cancelled. Grab
+    // keyboard (retrying a racing grab) + pointer, like
+    // every screenshot tool; released on every exit.
+    for _ in 0..20 {
+        if let Ok(c) = conn.grab_keyboard(false, win, Time::CURRENT_TIME,
+            GrabMode::ASYNC, GrabMode::ASYNC)
+        {
+            if c.reply().map(|r| r.status == GrabStatus::SUCCESS).unwrap_or(false) {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = conn.grab_pointer(false, win,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+        GrabMode::ASYNC, GrabMode::ASYNC, win, 0u32, Time::CURRENT_TIME);
+    let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
     let _ = conn.flush();
     let mut drag: Option<(i32, i32, i32, i32)> = None;
     let mut hover_win: Option<(i32, i32, i32, i32)> = None;
@@ -1449,7 +1491,10 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
     let mut render = |drag: &Option<(i32, i32, i32, i32)>, hover: &Option<(i32, i32, i32, i32)>, invalidate: bool| {
         if invalidate { scene.invalidate_present(); }
         let m = theme.metrics.clone();
-        let sel = if window_mode { *hover } else { *drag };
+        // hover is (x,y,w,h); the painter wants corners.
+        let sel = if window_mode {
+            hover.map(|(x, y, w, h)| (x, y, x + w, y + h))
+        } else { *drag };
         use markhor_render::scene::Bounds;
         let mut specs = vec![
             node_spec(theme.generation, &theme.theme.mode, 1, Bounds::new(0, 0, sw, sh), &|v| {
@@ -1504,7 +1549,7 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
             Event::MotionNotify(e) => {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if window_mode {
-                    hover_win = window_at(conn, screen, x, y);
+                    hover_win = window_at(conn, screen, x, y, win);
                     render(&drag, &hover_win, false);
                 } else if let Some(d) = &mut drag {
                     d.2 = x;
@@ -1513,9 +1558,22 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
                 }
             }
             Event::ButtonPress(e) => {
+                if e.detail == 3 {
+                    let _ = conn.ungrab_keyboard(Time::CURRENT_TIME);
+                    let _ = conn.ungrab_pointer(Time::CURRENT_TIME);
+                    let _ = conn.destroy_window(win);
+                    let _ = conn.flush();
+                    println!("SCREENSHOT_CANCELLED");
+                    return;
+                }
                 if e.detail == 1 {
                     if window_mode {
-                        if let Some((x, y, w, h)) = hover_win {
+                        // Click point is truth, not a possibly
+                        // stale hover (no motion before click).
+                        let target = window_at(conn, screen,
+                            e.event_x as i32, e.event_y as i32, win)
+                            .or(hover_win);
+                        if let Some((x, y, w, h)) = target {
                             finish_capture(conn, screen, theme, cfg, &snap, x, y, w, h, win);
                             return;
                         }
@@ -1540,6 +1598,8 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
             Event::KeyPress(e) => {
                 if e.detail == 9 {
                     // Escape cancels.
+                    let _ = conn.ungrab_keyboard(Time::CURRENT_TIME);
+                    let _ = conn.ungrab_pointer(Time::CURRENT_TIME);
                     let _ = conn.destroy_window(win);
                     let _ = conn.flush();
                     println!("SCREENSHOT_CANCELLED");
@@ -1553,6 +1613,8 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
 }
 
 fn finish_capture(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, cfg: &ShotCfg, snap: &cairo::ImageSurface, x: i32, y: i32, w: i32, h: i32, overlay_win: Window) {
+    let _ = conn.ungrab_keyboard(Time::CURRENT_TIME);
+    let _ = conn.ungrab_pointer(Time::CURRENT_TIME);
     let _ = conn.destroy_window(overlay_win);
     let _ = conn.flush();
     if let Some(img) = crop(snap, x, y, w, h) {
@@ -1568,10 +1630,38 @@ fn finish_capture(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, cf
 
 /// Topmost window rect containing (x, y), walking the root's
 /// children top-down (query_tree returns bottom-to-top order).
-fn window_at(conn: &markhor_x11::Conn, screen: usize, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+/// S11-003 BLOCKER: our own fullscreen overlay is the topmost
+/// window, so window capture ALWAYS returned the full screen.
+/// Excluded now: the overlay itself, unviewable windows, the
+/// desktop window (type or name), and the compositor overlay.
+fn window_at(conn: &markhor_x11::Conn, screen: usize, x: i32, y: i32,
+             exclude: Window) -> Option<(i32, i32, i32, i32)> {
     let root = markhor_x11::root(conn, screen);
+    let atoms = markhor_x11::Atoms::load(conn).ok()?;
+    let comp_overlay = markhor_render::overlay_window(conn, root, &atoms);
     let tree = conn.query_tree(root).ok()?.reply().ok()?;
     for &child in tree.children.iter().rev() {
+        if child == exclude || child == comp_overlay {
+            continue;
+        }
+        let viewable = conn.get_window_attributes(child).ok()
+            .and_then(|c| c.reply().ok())
+            .map(|a| a.map_state == MapState::VIEWABLE)
+            .unwrap_or(false);
+        if !viewable {
+            continue;
+        }
+        if markhor_x11::get_cardinals(conn, child, atoms.net_wm_window_type)
+            .contains(&atoms.net_wm_window_type_desktop)
+        {
+            continue;
+        }
+        if matches!(markhor_x11::get_text_property(conn, child,
+                AtomEnum::WM_NAME.into(), &atoms).as_deref(),
+            Some("markhor-desktop") | Some("markhor-saver"))
+        {
+            continue;
+        }
         if let Ok(geom) = conn.get_geometry(child) {
             if let Ok(g) = geom.reply() {
                 if let Ok(trans) = conn.translate_coordinates(child, root, 0, 0) {
@@ -1579,7 +1669,15 @@ fn window_at(conn: &markhor_x11::Conn, screen: usize, x: i32, y: i32) -> Option<
                         let (wx, wy) = (t.dst_x as i32, t.dst_y as i32);
                         let (ww, wh) = (g.width as i32, g.height as i32);
                         if ww > 30 && wh > 30 && x >= wx && x < wx + ww && y >= wy && y < wy + wh {
-                            return Some((wx, wy, ww, wh));
+                            // Clip to the screen so the crop is real.
+                            let (sw, sh) = markhor_x11::screen_size(conn, screen);
+                            let x0 = wx.max(0);
+                            let y0 = wy.max(0);
+                            let x1 = (wx + ww).min(sw as i32);
+                            let y1 = (wy + wh).min(sh as i32);
+                            if x1 > x0 && y1 > y0 {
+                                return Some((x0, y0, x1 - x0, y1 - y0));
+                            }
                         }
                     }
                 }
@@ -2206,5 +2304,19 @@ mod annotate_tests {
         let style = annot_style(&m());
         assert!((style.line_w - 2.75).abs() < 1e-9);
         assert_eq!(style.arrow_head, 16.0);
+    }
+    #[test]
+    fn unique_shot_names_never_overwrite() {
+        let dir = std::env::temp_dir()
+            .join(format!("markhor-shot-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let name = "Screenshot 2026-12-20 at 18.00.00.png";
+        let (a, _) = unique_shot_path(&dir, name).unwrap();
+        let (b, _) = unique_shot_path(&dir, name).unwrap();
+        let (c, _) = unique_shot_path(&dir, name).unwrap();
+        assert!(a != b && b != c);
+        assert!(b.to_string_lossy().ends_with(" 2.png"));
+        assert!(c.to_string_lossy().ends_with(" 3.png"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

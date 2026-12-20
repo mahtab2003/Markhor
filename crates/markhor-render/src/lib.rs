@@ -2142,6 +2142,13 @@ pub struct IconCache {
     /// resolve_origin stats the filesystem and must never run
     /// per magnification frame. Dropped on set_theme.
     dynamic_calendar: Option<bool>,
+    /// S6-002 root: a file that EXISTS but failed to decode
+    /// (transient rsvg failure, half-written cache) is not
+    /// negative-cached for the process lifetime — retried
+    /// after a cooldown, so a poisoned first lookup cannot
+    /// blank an icon until restart, and a truly corrupt
+    /// icon cannot spawn rsvg every frame either.
+    decode_failed: std::collections::HashMap<String, std::time::Instant>,
 }
 
 /// Item P6: the compiled-in copy of assets/icon-remap.json. The
@@ -3099,6 +3106,7 @@ impl IconCache {
             remap: load_remap(),
             scaled: std::collections::HashMap::new(),
             dynamic_calendar: None,
+            decode_failed: std::collections::HashMap::new(),
         }
     }
 
@@ -3671,8 +3679,26 @@ impl IconCache {
 
     pub fn lookup(&mut self, name: &str) -> Option<&ImageSurface> {
         if !self.cache.contains_key(name) {
-            let found = self.resolve(name);
-            self.cache.insert(name.to_string(), found);
+            if self.decode_failed.get(name)
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(30))
+                .unwrap_or(false) {
+                return None; // cooling down, NOT cached
+            }
+            match self.resolve(name) {
+                Some(s) => {
+                    self.decode_failed.remove(name);
+                    self.cache.insert(name.to_string(), Some(s));
+                }
+                None if self.resolve_origin(name).is_some() => {
+                    // A candidate file exists but nothing
+                    // decoded: transient until proven
+                    // otherwise — retry after the cooldown.
+                    self.decode_failed
+                        .insert(name.to_string(), std::time::Instant::now());
+                    return None;
+                }
+                None => { self.cache.insert(name.to_string(), None); }
+            }
         }
         self.cache.get(name).and_then(|o| o.as_ref())
     }

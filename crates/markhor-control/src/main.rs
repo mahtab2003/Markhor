@@ -324,6 +324,45 @@ fn list_scrollbar(m: &markhor_theme::Metrics, panel_w: i32, l: &ListLayout,
           max_off, l.visible as i32))
 }
 
+/// 2026-12-20 audit S7-001: a tile-sized honest reason. The
+/// probe strings are diagnostics ("no wireless interface in
+/// /proc/net/wireless or /sys/class/net") and ellipsised to
+/// "no wireless i…" on the tile — unreadable. Map the known
+/// probe reasons to short human ones (the raw string still
+/// goes to the log); unknown reasons pass through and the
+/// tile wraps them over two lines.
+fn short_reason(id: &str, raw: &str) -> String {
+    let r = raw.to_lowercase();
+    let short = match id {
+        "wifi" if r.contains("wireless") => "No Wi-Fi device",
+        "bluetooth" if r.contains("controller") => "No Bluetooth device",
+        "sound" if r.contains("not responding") => "Audio server off",
+        "sound" if r.contains("audio") => "No audio device",
+        "brightness" if r.contains("backlight") => "No backlight",
+        _ => return raw.to_string(),
+    };
+    cc_log("unavailable", &format!("id={} raw={:?}", id, raw));
+    short.to_string()
+}
+
+/// S7-011 tile keyboard: move a 2-column grid selection.
+/// `cur` -1 = nothing selected (first arrow/Tab selects 0).
+/// Arrows clamp at the grid edges (no wrap past what is being
+/// read); Tab/Shift-Tab wrap through every tile.
+fn tile_move(cur: i32, n: usize, dx: i32, dy: i32) -> i32 {
+    if n == 0 {
+        return -1;
+    }
+    if cur < 0 {
+        return 0;
+    }
+    let (col, row) = (cur % 2, cur / 2);
+    let rows = (n as i32 + 1) / 2;
+    let col = (col + dx).clamp(0, 1);
+    let row = (row + dy).clamp(0, rows - 1);
+    (row * 2 + col).min(n as i32 - 1)
+}
+
 #[derive(Clone)]
 struct Tile {
     /// Module id for control.toml visibility (v0.0.156
@@ -433,7 +472,7 @@ fn build_tiles() -> Vec<Tile> {
             t.chevron = true;
             t
         }
-        markhor_core::probe::Probe::Unavailable(r) => mk("wifi", "Wi-Fi", r.clone(), false, false, "none", "network-wireless", blue),
+        markhor_core::probe::Probe::Unavailable(r) => mk("wifi", "Wi-Fi", short_reason("wifi", r), false, false, "none", "network-wireless", blue),
     };
     let bt_tile = match &bt {
         markhor_core::probe::Probe::Available(v) => {
@@ -445,7 +484,7 @@ fn build_tiles() -> Vec<Tile> {
             t.chevron = true;
             t
         }
-        markhor_core::probe::Probe::Unavailable(r) => mk("bluetooth", "Bluetooth", r.clone(), false, false, "none", "bluetooth-active-symbolic", blue),
+        markhor_core::probe::Probe::Unavailable(r) => mk("bluetooth", "Bluetooth", short_reason("bluetooth", r), false, false, "none", "bluetooth-active-symbolic", blue),
     };
     let sound_tile = match markhor_core::sound_volume() {
         Some(vol) => {
@@ -458,7 +497,7 @@ fn build_tiles() -> Vec<Tile> {
             // A device exists but no backend can read/set its
             // volume: say so instead of a dead slider.
             markhor_core::probe::Probe::Available(_) => mk("sound", "Sound", "No output control".into(), false, false, "none", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93")),
-            markhor_core::probe::Probe::Unavailable(r) => mk("sound", "Sound", r.clone(), false, false, "none", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93")),
+            markhor_core::probe::Probe::Unavailable(r) => mk("sound", "Sound", short_reason("sound", r), false, false, "none", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93")),
         },
     };
     let bright_tile = match markhor_core::brightness_pct() {
@@ -474,7 +513,7 @@ fn build_tiles() -> Vec<Tile> {
                 let state = if pct >= 0 { format!("{}% \u{b7} host", pct) } else { "Controlled by host".into() };
                 mk("brightness", "Brightness", state, false, false, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"))
             }
-            markhor_core::probe::Probe::Unavailable(r) => mk("brightness", "Brightness", r.clone(), false, false, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a")),
+            markhor_core::probe::Probe::Unavailable(r) => mk("brightness", "Brightness", short_reason("brightness", r), false, false, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a")),
         },
     };
     let tiles = vec![
@@ -591,6 +630,8 @@ struct Control {
     shaped_key: (i32, i32, i32),
     /// Last CC_GEOMETRY logged (w, h, tile_w). v0.0.152.
     geo_logged: (i32, i32, i32),
+    /// S7-011: keyboard-selected tile (-1 = none).
+    tile_sel: i32,
 }
 
 impl Control {
@@ -794,6 +835,7 @@ impl Control {
             v.finish()
         };
         let tiles = self.tiles.clone();
+        let tile_sel = self.tile_sel;
         let mut specs: Vec<NodeSpec> = vec![
             NodeSpec::new(1, Bounds::new(0, 0, w + 2 * mg, h + 2 * mg), common),
             NodeSpec::new(2, Bounds::new(mg, mg + dy_i, w, h), common).with_opacity(alpha),
@@ -820,7 +862,8 @@ impl Control {
                         .str(tile.icon)
                         .f64(tile.color.0)
                         .f64(tile.color.1)
-                        .f64(tile.color.2);
+                        .f64(tile.color.2)
+                        .bool(self.tile_sel == i as i32);
                     v.finish()
                 };
                 specs.push(
@@ -1040,6 +1083,10 @@ impl Control {
                         t.colors.c(&t.colors.surface).with_alpha(0.75)
                     };
                     markhor_render::fill_rounded(ctx, x as f64, y as f64, tw as f64, th as f64, m.control_tile_radius, bgc);
+                    if tile_sel == i as i32 {
+                        // S7-011 keyboard focus ring.
+                        markhor_render::stroke_rounded(ctx, x as f64 + 1.5, y as f64 + 1.5, tw as f64 - 3.0, th as f64 - 3.0, m.control_tile_radius, t.colors.c(&t.colors.accent), 2.5);
+                    }
                     let fg = if tile.on && tile.available {
                         Rgba(1.0, 1.0, 1.0, 1.0)
                     } else {
@@ -1078,7 +1125,12 @@ impl Control {
                     markhor_render::set(ctx, disc_col);
                     let _ = ctx.fill();
                     let icon = tile.icon;
-                    if !icons.draw_icon_tinted(ctx, icon, (x + geo.disc_cx - 9) as f64, (cy - 9) as f64, 18.0, glyph_col) {
+                    // S7-001: network-wireless / weather-clear-night
+                    // are full-colour opaque app icons, not symbolic
+                    // glyphs — tinting their silhouette gave a blank
+                    // square. Those tiles use the lucide glyph.
+                    let symbolic = !matches!(icon, "network-wireless" | "weather-clear-night");
+                    if !symbolic || !icons.draw_icon_tinted(ctx, icon, (x + geo.disc_cx - 9) as f64, (cy - 9) as f64, 18.0, glyph_col) {
                         // Lucide fallback where the mac-style
                         // themes ship no glyph for the tile.
                         let glyph = match icon {
@@ -1114,7 +1166,13 @@ impl Control {
                         geo.text_w
                     };
                     markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, (cy - 26) as f64, text_w as f64, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, fg, &tile.name, false);
-                    markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64, text_w as f64, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, false);
+                    if tile.available {
+                        markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64, text_w as f64, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, false);
+                    } else {
+                        // S7-001: the reason wraps over two lines
+                        // instead of ellipsising mid-word.
+                        markhor_render::draw_text_multiline(ctx, (x + geo.text_x) as f64, cy as f64 + 1.0, text_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, 2, false);
+                    }
                     // v0.0.213 slider track/fill/knob on the
                     // bottom inset (spacing_md both ends).
                     if let Some(pct) = tile.slider {
@@ -1583,6 +1641,50 @@ impl Control {
             }
             return true;
         }
+        // S7-011: tile-grid keyboard (was a no-op — Esc and the
+        // mouse were the only ways through Control Hub).
+        // Arrows move in the 2-column grid, Tab wraps, Enter/
+        // Space activates like a body click, and Left/Right on
+        // a slider tile adjust it (Tab/Up/Down move on).
+        use markhor_appkit::Key;
+        let n = self.tiles.len();
+        let slider_tile = self.tiles.get(self.tile_sel.max(0) as usize)
+            .filter(|t| self.tile_sel >= 0 && t.available && t.slider.is_some())
+            .map(|t| (t.id, t.slider.unwrap()));
+        match key {
+            Some(Key::Left | Key::Right) if slider_tile.is_some() => {
+                let (id, pct) = slider_tile.unwrap();
+                let next = (pct + if key == Some(Key::Right) { 5 } else { -5 }).clamp(0, 100);
+                self.apply_slider(id, next, true);
+                println!("CONTROL_KEY slider={} pct={}", id, next);
+                self.draw();
+            }
+            Some(Key::Left) => self.tile_sel = tile_move(self.tile_sel, n, -1, 0),
+            Some(Key::Right) => self.tile_sel = tile_move(self.tile_sel, n, 1, 0),
+            Some(Key::Up) => self.tile_sel = tile_move(self.tile_sel, n, 0, -1),
+            Some(Key::Down) => self.tile_sel = tile_move(self.tile_sel, n, 0, 1),
+            Some(Key::Tab) if n > 0 => {
+                let back = state & 1 != 0; // Shift-Tab
+                self.tile_sel = if self.tile_sel < 0 { 0 }
+                    else { (self.tile_sel + if back { -1 } else { 1 }).rem_euclid(n as i32) };
+            }
+            Some(Key::Enter) | Some(Key::Char(' ')) if self.tile_sel >= 0 => {
+                if let Some(tile) = self.tiles.get(self.tile_sel as usize).cloned() {
+                    println!("CONTROL_KEY activate={}", tile.id);
+                    // Body click (right of the disc): Wi-Fi/BT
+                    // open their list, toggles toggle.
+                    let x = tile.rect.0 + tile.rect.2 - 1;
+                    self.handle_tile_click(&tile, x);
+                }
+                return true;
+            }
+            _ => return true,
+        }
+        if self.tile_sel >= 0 {
+            println!("CONTROL_KEY sel={} id={}", self.tile_sel,
+                self.tiles.get(self.tile_sel as usize).map(|t| t.id).unwrap_or(""));
+        }
+        self.draw();
         true
     }
 
@@ -1767,6 +1869,7 @@ fn main() {
         exposes: 0,
         shaped_key: (-1, 0, 0),
         geo_logged: (0, 0, 0),
+        tile_sel: -1,
     };
     // Initial frost snapshot (the panel starts visible).
     control.bg = markhor_render::frosted_background(
@@ -2079,6 +2182,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_20261220_reasons_and_tile_keys() {
+        assert_eq!(short_reason("wifi", "no wireless interface in /proc/net/wireless or /sys/class/net"), "No Wi-Fi device");
+        assert_eq!(short_reason("sound", "No audio device shared with this session"), "No audio device");
+        assert_eq!(short_reason("brightness", "no backlight device in /sys/class/backlight"), "No backlight");
+        assert_eq!(short_reason("wifi", "something else"), "something else");
+        // 7 tiles, 2 columns
+        assert_eq!(tile_move(-1, 7, 1, 0), 0);
+        assert_eq!(tile_move(0, 7, 1, 0), 1);
+        assert_eq!(tile_move(1, 7, 1, 0), 1); // edge clamp
+        assert_eq!(tile_move(0, 7, 0, 1), 2);
+        assert_eq!(tile_move(5, 7, 0, 1), 6); // last row has one tile
+        assert_eq!(tile_move(6, 7, 0, 1), 6);
+        assert_eq!(tile_move(0, 0, 1, 0), -1);
+    }
 
     #[test]
     fn cc_geometry_token_padding() {

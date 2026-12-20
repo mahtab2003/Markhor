@@ -1,0 +1,746 @@
+[
+ {
+  "id": "S0-001",
+  "verdict": "PASS",
+  "evidence": "markhor_0.1.4_amd64.deb 28430188 bytes sha256 5d5479de102348fc7b2a8800b91063110b55018d997472c0ddeb5082b9c0dd5b, built 2026-12-19 14:45 UTC, git HEAD 187ab40 (14:42 UTC); unpacked dpkg-deb -x, audited that binary set only",
+  "notes": ""
+ },
+ {
+  "id": "S0-002",
+  "verdict": "UNTESTABLE",
+  "evidence": "VM RAM ~555MB available at start (free -m), parallel batches; 4GB QEMU impossible. Substitute: Xvfb :91 taskset -c 0,1 (2 cores), software rendering, 1280x720/1920x1080/1366x768/1024x600",
+  "notes": "Real 2vCPU/4GB QEMU timings still owed before release"
+ },
+ {
+  "id": "S0-003",
+  "verdict": "PASS",
+  "evidence": "Fresh /tmp/markhor-auditA/home-alex, no ~/.config/markhor before (fresh_config_before=False), demo Alex; docs/audit-2026-12-20/shots-A/A00-fresh-desktop-1280-compoff.png inspected",
+  "notes": ""
+ },
+ {
+  "id": "S0-004",
+  "verdict": "PASS",
+  "evidence": "Legacy nxdesk profile live: dock.toml pins nx-files/nxdesk-calculator migrated to markhor-files/markhor-calculator icon_size=56, clock timer_secs=1234 kept, old dir untouched; plus relogin of used profile kept theme/wallpaper/data (A86/A95)",
+  "notes": "Not a profile literally created by the 0.1.1 .deb; legacy+used-profile substitute"
+ },
+ {
+  "id": "S0-005",
+  "verdict": "PASS",
+  "evidence": "Seeded Documents/audit-notes.txt, Desktop readme/Project notes/Demo Folder, Pictures mountains/sunset.png, Trash old.txt, ext/ XDND files",
+  "notes": "Audio/video/PDF/contacts/calendar seed belongs to app batches; not seeded here"
+ },
+ {
+  "id": "S0-006",
+  "verdict": "PASS",
+  "evidence": "Log COMP_DECISION comp=off mode=auto software rendering (dri_render_node=false dri3=false); primary run comp-off",
+  "notes": ""
+ },
+ {
+  "id": "S0-007",
+  "verdict": "PASS",
+  "evidence": "comp_mode=on live: desktop/window/Calculator/Deck/switcher/drag A80-A85; real Deck thumbnails+blur, no black/white flash in shots",
+  "notes": "Lock not re-shot comp-on; one app (Calculator) only in this batch"
+ },
+ {
+  "id": "S0-008",
+  "verdict": "PASS",
+  "evidence": "Light A00, Dark A70-theme-dark/A90, High Contrast A70-theme-high-contrast inspected (black shell, yellow today, readable); Settings light/dark",
+  "notes": "Batch surfaces only; every-app theme sweep is app batches"
+ },
+ {
+  "id": "S0-009",
+  "verdict": "PASS",
+  "evidence": "1280x720, 1920x1080 A92/A93, 1366x768 A94, 1024x600 A90 live; shell adapted, no clipped shell controls at default text",
+  "notes": ""
+ },
+ {
+  "id": "S0-010",
+  "verdict": "FAIL",
+  "evidence": "Text 20pt A76-text20-settings.png: titlebar title overflows 28px bar, calendar day numbers run together (14151617181920), December 20.../clock date truncated, Settings 20... and cha...; 10pt clean",
+  "notes": "Largest text unusable in widgets/titlebar"
+ },
+ {
+  "id": "S0-011",
+  "verdict": "UNTESTABLE",
+  "evidence": "Cannot disconnect shared VM network; direct egress is proxied. Weather/Store/Maps opened 0.4-1.0s, no desktop hang, Weather honest No location yet A77",
+  "notes": "True offline state per app still owed"
+ },
+ {
+  "id": "S0-012",
+  "verdict": "UNTESTABLE",
+  "evidence": "Same proxied VM; no live fetch attempted/proven in batch A (Weather had no location)",
+  "notes": "App batches may cover; do not claim"
+ },
+ {
+  "id": "S0-013",
+  "verdict": "PASS",
+  "evidence": "markhorctl probes: battery/backlight/bluetooth/wifi/sound unavailable with reasons; menu bar shows no fake battery/wifi A00",
+  "notes": ""
+ },
+ {
+  "id": "S0-014",
+  "verdict": "PASS",
+  "evidence": "Login-to-windows 2.1s (taskset 2 cores, loaded VM); Calculator cold 0.74-0.91s, Settings 0.34-0.43s to window, Weather 0.41 Store 1.01 Maps 0.84, Markpad 0.26s Moonlight 0.31s Deck 0.58s",
+  "notes": "Xvfb not QEMU; no freeze seen"
+ },
+ {
+  "id": "S0-015",
+  "verdict": "PASS",
+  "evidence": "Session RSS ~132MB total components (wm 26.4 panel 22.2 launcher 24.3 widgets 21.2 dock 12.3 notify 10.4 portal 10.0 theme 3.0 MB); idle CPU 20 ticks/10s = 2.0% of one core; logout left no markhor components",
+  "notes": ""
+ },
+ {
+  "id": "S0-016",
+  "verdict": "PASS",
+  "evidence": "target/auditA/logs/session*.log collected; no panic/X Error/segfault. Exits all deliberate SIGKILL except portal+launcher one SIGTERM each (restarted) and stickies idle-exit 0",
+  "notes": "Unexplained SIGTERM to portal/launcher mid-run, supervisor recovered"
+ },
+ {
+  "id": "S0-017",
+  "verdict": "PASS",
+  "evidence": "115 screenshots in shots-A/, demo Alex only; ~20 actually inspected by eye (desktop, deck, switcher, fullscreen, text20, HC, comp-on, lock, etc)",
+  "notes": ""
+ },
+ {
+  "id": "S0-018",
+  "verdict": "PASS",
+  "evidence": "batch-A.json/md + shots-A/ + target/auditA/logs + obs.json",
+  "notes": "FAIL fix/retest links are Phase 2"
+ },
+ {
+  "id": "S1-001",
+  "verdict": "UNTESTABLE",
+  "evidence": "No QEMU RAM for fresh Debian. Package inspected: Depends fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0|libglib2.0-0|t64; ldd closure otherwise transitive (libX11/Xrender/fontconfig)",
+  "notes": "No dbus/xserver/DM dependency - relies on DM install; Ubuntu check not done"
+ },
+ {
+  "id": "S1-002",
+  "verdict": "UNTESTABLE",
+  "evidence": "No QEMU/install; profile migration live-proved (S0-004), package Replaces/Conflicts/Provides nxdesk",
+  "notes": "Real .deb upgrade still owed"
+ },
+ {
+  "id": "S1-003",
+  "verdict": "UNTESTABLE",
+  "evidence": "No install environment; no maintainer scripts in .deb (control only), files under /usr + /etc/pam.d/markhor + /etc/xdg/autostart polkit entry",
+  "notes": ""
+ },
+ {
+  "id": "S1-004",
+  "verdict": "PASS",
+  "evidence": "usr/share/xsessions/markhor.desktop Exec=markhor TryExec=markhor DesktopNames=Markhor; markhor bin execs markhor-session (crates/markhor-session/src/bin/markhor.rs); session started live 4x",
+  "notes": "DM list itself not seen (no LightDM)"
+ },
+ {
+  "id": "S1-005",
+  "verdict": "UNTESTABLE",
+  "evidence": "packaging/greeter/lightdm-gtk-greeter-markhor.conf is opt-in, NOT applied by package; README admits never tested against live LightDM",
+  "notes": "No branded greeter out of the box"
+ },
+ {
+  "id": "S1-006",
+  "verdict": "UNTESTABLE",
+  "evidence": "packaging/greeter/xrdp-markhor.ini+BMP opt-in merge, README admits untested vs live xrdp; servers not touched per rules",
+  "notes": ""
+ },
+ {
+  "id": "S1-007",
+  "verdict": "PASS",
+  "evidence": "A00: Markhor Highlands default (ctl theme get), Clock+Calendar widgets, Dock Minder/Markpad/Terminal/Settings/Trash, menu bar Minder/Window/control/search/date, no setup error",
+  "notes": ""
+ },
+ {
+  "id": "S1-008",
+  "verdict": "PASS",
+  "evidence": "ctl session status: theme/wm/panel/dock/notify/portal/launcher/widgets running; stickies backoff after STICKIES_IDLE_EXIT no notes",
+  "notes": ""
+ },
+ {
+  "id": "S1-009",
+  "verdict": "PASS",
+  "evidence": "SIGKILL panel/dock/notify/launcher/widgets one at a time: each new pid, restarts=1 (launcher 2), windows back, no duplicates A67",
+  "notes": ""
+ },
+ {
+  "id": "S1-010",
+  "verdict": "FAIL",
+  "evidence": "SIGKILL WM: supervisor restarted WM in <5s but existing clients (SurvivorWin, ThemeWin) never re-adopted - processes alive, windows gone/invisible, active empty A78/A79",
+  "notes": "WM crash = all open apps effectively lost"
+ },
+ {
+  "id": "S1-011",
+  "verdict": "FAIL",
+  "evidence": "Simple Exec autostart ran (autostart-yes.ran), Hidden=true did not; BUT Exec=/bin/sh -c \"touch ...\" failed: Syntax error Unterminated quoted string - Exec split ignores quoting",
+  "notes": "Quoted Exec lines are common in real autostart files"
+ },
+ {
+  "id": "S1-012",
+  "verdict": "PASS",
+  "evidence": "Hidden=true user entry stayed off across 3 logins; set_autostart_enabled writes user copy only (crates/markhor-session/src/lib.rs:267)",
+  "notes": "Code+live hidden; Settings toggle itself in settings batch"
+ },
+ {
+  "id": "S1-013",
+  "verdict": "PASS",
+  "evidence": "plugins.toml hello: plugin loaded+registered, ctl session plugins=[hello], supervised component, re-registered on relogin (session3)",
+  "notes": ""
+ },
+ {
+  "id": "S1-014",
+  "verdict": "FAIL",
+  "evidence": "saver_idle_minutes=0.08 then lock 0.08, 9-10s no input: neither fired. proc_running() scans global /proc comm incl zombies/other seats (main.rs:152); a zombie markhor-lock blocks idle lock AND saver forever",
+  "notes": "Real bug after any lock crash/kill; also multi-seat"
+ },
+ {
+  "id": "S1-015",
+  "verdict": "PASS",
+  "evidence": "Clock alarm 17:52 set with app closed: watcher (30s) fired, fired_date=2026-12-20 persisted, notification path in fire_due_alarms; checker arms calendar/reminders/clock --check",
+  "notes": "Reminder due-item not separately seeded"
+ },
+ {
+  "id": "S1-016",
+  "verdict": "PASS",
+  "evidence": "ctl session logout: components stopped, 8 display-scoped session apps terminated, SESSION_ENDED, no windows/orphan components",
+  "notes": ""
+ },
+ {
+  "id": "S1-017",
+  "verdict": "FAIL",
+  "evidence": "Panel Log Out... (ellipsis) calls session logout directly, no confirmation dialog (crates/markhor-panel/src/main.rs:1621); nothing to cancel",
+  "notes": "Accidental click = instant logout, unsaved work at risk"
+ },
+ {
+  "id": "S1-018",
+  "verdict": "FAIL",
+  "evidence": "Theme dark, sunset wallpaper, Dock, widgets, data, geometry survived relogin A86; BUT Places count hardcoded desktops:4 (markhor-wm main.rs:5059) - added Place lost on relogin",
+  "notes": ""
+ },
+ {
+  "id": "S1-019",
+  "verdict": "PASS",
+  "evidence": "Second home (bob) fresh defaults+own data, Alex data not in session, A95",
+  "notes": "Same UID in test; isolation is by HOME"
+ },
+ {
+  "id": "S1-020",
+  "verdict": "PASS",
+  "evidence": "display.toml mode=1280x720: DISPLAY_APPLIED output=screen mode=1280x720 scale=1 at login",
+  "notes": "Scale/rotation/multi-output not live-tested"
+ },
+ {
+  "id": "S1-021",
+  "verdict": "PASS",
+  "evidence": "keyboard.toml gb/300/40: setxkbmap -query layout gb, xset q repeat delay 300 rate 40",
+  "notes": ""
+ },
+ {
+  "id": "S1-022",
+  "verdict": "PASS",
+  "evidence": "sound.toml bell=false: BELL_APPLIED off, xset q bell percent 0",
+  "notes": ""
+ },
+ {
+  "id": "S1-023",
+  "verdict": "FAIL",
+  "evidence": "Work live: wm tile/space/next/prev/mission-control/fullscreen, notify center/clear, launcher, theme get/set-mode/set-accent, session status/plugins/logout, probes, version 0.1.4, iconcheck rc0. BUT markhorctl wm boguscmd and wm show-desktop (unknown) both return ok:true queued:true rc0",
+  "notes": "Queued IPC never reports unknown/failed WM commands"
+ },
+ {
+  "id": "S1-024",
+  "verdict": "PASS",
+  "evidence": "Component down (empty runtime): rc1 component not reachable, 0.0s, no hang, wm+session",
+  "notes": ""
+ },
+ {
+  "id": "S2-001",
+  "verdict": "PASS",
+  "evidence": "Red light: WM_DELETE in client log, window+process gone; GTK and own apps too",
+  "notes": ""
+ },
+ {
+  "id": "S2-002",
+  "verdict": "PASS",
+  "evidence": "Yellow: window invisible, focus to desktop, A08",
+  "notes": ""
+ },
+ {
+  "id": "S2-003",
+  "verdict": "PASS",
+  "evidence": "Green: 200x120@110,160 -> 1280x664@0,56 -> exact restore 200x120@110,160 A06",
+  "notes": ""
+ },
+ {
+  "id": "S2-004",
+  "verdict": "PASS",
+  "evidence": "Titlebar drag +120/+60 exact; clamp: frame top stays at menu bar (client y=56), x=-100 partly off-screen but grabbable A03",
+  "notes": ""
+ },
+ {
+  "id": "S2-005",
+  "verdict": "PASS",
+  "evidence": "All 8 zones live with exact geometry deltas: E+60 S+40 SE-40/-20 W-30x N+30y NE SW NW (obs resize_*)",
+  "notes": "Per-zone cursors code-only zone_cursor main.rs:3534; not pixel-proved"
+ },
+ {
+  "id": "S2-006",
+  "verdict": "PASS",
+  "evidence": "SE drag far in stopped at client min 200x120 (WM_NORMAL_HINTS), clean repaint A05, no white flash in shot",
+  "notes": ""
+ },
+ {
+  "id": "S2-007",
+  "verdict": "PASS",
+  "evidence": "Click unfocused window: BUTTON delivered to app log + FOCUSIN, active switched",
+  "notes": ""
+ },
+ {
+  "id": "S2-008",
+  "verdict": "PASS",
+  "evidence": "Close focused -> previous window active; minimise last -> desktop focus (shortcuts keep working)",
+  "notes": ""
+ },
+ {
+  "id": "S2-009",
+  "verdict": "PASS",
+  "evidence": "Reserve off: max 1280x664 bottom=720 Dock overlays; reserve_space=true: workarea h600, max h572; toggling off live re-laid out to 664 A12",
+  "notes": ""
+ },
+ {
+  "id": "S2-010",
+  "verdict": "FAIL",
+  "evidence": "ctl fullscreen: titlebar+traffic lights remain, Dock sliver visible, client 1280x692 not 720 A13; foreign _NET_WM_STATE_FULLSCREEN at map ignored entirely (500x300 normal)",
+  "notes": "Video apps get titlebar; initial-state fullscreen broken"
+ },
+ {
+  "id": "S2-011",
+  "verdict": "PASS",
+  "evidence": "minimise_effect=scale live minimise+Dock restore exact geometry, mid shot A11",
+  "notes": ""
+ },
+ {
+  "id": "S2-012",
+  "verdict": "PASS",
+  "evidence": "slide live minimise+restore exact",
+  "notes": ""
+ },
+ {
+  "id": "S2-013",
+  "verdict": "PASS",
+  "evidence": "genie live minimise+restore exact",
+  "notes": "Rect-easing approximation, not true non-affine lamp (admitted main.rs:411)"
+ },
+ {
+  "id": "S2-014",
+  "verdict": "PASS",
+  "evidence": "Dock icon click restored exact pre-minimise geometry in all effect tests",
+  "notes": ""
+ },
+ {
+  "id": "S2-015",
+  "verdict": "FAIL",
+  "evidence": "Tile left 640x664@0 / right @640 exact; NO untile: same tile again, tile none, and titlebar drag all fail - drag moved 640x664 window to 540,214 mostly off-screen bottom. Tile also overwrites saved geometry each time (main.rs:4826)",
+  "notes": ""
+ },
+ {
+  "id": "S2-016",
+  "verdict": "PASS",
+  "evidence": "window-geometry.json per class; Calculator restored 368x512+240+110 across sessions (WM_GEO_RESTORED log)",
+  "notes": "Keyed by WM_CLASS: new window requested size overridden by saved, all same-class windows share"
+ },
+ {
+  "id": "S2-017",
+  "verdict": "FAIL",
+  "evidence": "Dialog transient for Alpha: clicking parent raised parent ABOVE dialog (_NET_CLIENT_LIST_STACKING dialog,parent) - dialog lost behind A15b",
+  "notes": ""
+ },
+ {
+  "id": "S2-018",
+  "verdict": "FAIL",
+  "evidence": "_NET_WM_STATE_ABOVE client: WM cleared _NET_WM_STATE to empty at manage, normal stacking; utility also plain normal window A16",
+  "notes": "Shell override-redirect above windows work; framed clients do not"
+ },
+ {
+  "id": "S2-019",
+  "verdict": "PASS",
+  "evidence": "Motif undecorated bare 320x180 A17; real GTK3 normal framed+drag+close, GTK3 CSD single titlebar with traffic lights+headerbar drag A19",
+  "notes": "Qt not installed in VM"
+ },
+ {
+  "id": "S2-020",
+  "verdict": "FAIL",
+  "evidence": "Client list/stacking/active/workarea/desktop names Places 1-4/frame extents present; BUT wmctrl -m fails (no _NET_SUPPORTING_WM_CHECK), DG/VP N/A (no _NET_DESKTOP_GEOMETRY/VIEWPORT), workarea for 1 desktop only",
+  "notes": ""
+ },
+ {
+  "id": "S2-021",
+  "verdict": "PASS",
+  "evidence": "Title change live in frame+panel (AlphaWin-renamed-1 A09); 81-char title ellipsised inside frame A18/A19",
+  "notes": ""
+ },
+ {
+  "id": "S2-022",
+  "verdict": "PASS",
+  "evidence": "Calculator real pack icon in switcher/Deck/Dock A32/A33; letter tile only for no-icon test clients; iconcheck clean root rc0",
+  "notes": "Frame itself carries no app icon (macOS-like)"
+ },
+ {
+  "id": "S2-023",
+  "verdict": "PASS",
+  "evidence": "Alt+Tab hold/step/Shift reverse/release activates; Esc cancels keeping focus A29-A31",
+  "notes": ""
+ },
+ {
+  "id": "S2-024",
+  "verdict": "PASS",
+  "evidence": "1 window, 2, 11 (fits 1280 A35), minimised+other-Place windows included and restored",
+  "notes": ""
+ },
+ {
+  "id": "S2-025",
+  "verdict": "PASS",
+  "evidence": "Hot-corner Show Desktop minimised all, second trigger restored exact set A40",
+  "notes": ""
+ },
+ {
+  "id": "S2-026",
+  "verdict": "PASS",
+  "evidence": "Rounded corners comp-off A04 and comp-on A82, no black corners in inspected shots",
+  "notes": ""
+ },
+ {
+  "id": "S2-027",
+  "verdict": "PASS",
+  "evidence": "Comp-on subtle shadow/blur A82/A83; comp-off clean flat",
+  "notes": ""
+ },
+ {
+  "id": "S2-028",
+  "verdict": "PASS",
+  "evidence": "Wallpaper change pixel diff 0.845, per-Place sunset diff 0.846, back exact A59-A63",
+  "notes": "Crossfade comp-on only; comp-off instant swap by design"
+ },
+ {
+  "id": "S2-029",
+  "verdict": "PASS",
+  "evidence": "xrandr fb 1280x720->1024x600->back and 1920->1366: desktop/panel/dock/widgets resized, wallpaper refilled, no black bands A90",
+  "notes": ""
+ },
+ {
+  "id": "S2-030",
+  "verdict": "FAIL",
+  "evidence": "No desktop-icon layer at all: 3 seeded Desktop items invisible A00; code admits Markhor has no desktop-icon layer by design (main.rs:1569). New File/drop results invisible on desktop",
+  "notes": "macOS parity gap; owner checklist expects icons"
+ },
+ {
+  "id": "S2-031",
+  "verdict": "PASS",
+  "evidence": "External XDND v5 copy+move to Desktop, INCR 300 files 25500 bytes 2 chunks all landed (scripts/xdnd-*-source.py); move deletion is source duty per protocol",
+  "notes": "Minder-source drag not done in this batch"
+ },
+ {
+  "id": "S2-032",
+  "verdict": "PASS",
+  "evidence": "Desktop menu New File created ~/Desktop/Untitled A41",
+  "notes": "Invisible on desktop (S2-030), no rename prompt"
+ },
+ {
+  "id": "S2-033",
+  "verdict": "PASS",
+  "evidence": "Create Launcher... opened Create Launcher window A42",
+  "notes": ""
+ },
+ {
+  "id": "S2-034",
+  "verdict": "PASS",
+  "evidence": "Change Wallpaper... opened Settings wallpaper page A42",
+  "notes": ""
+ },
+ {
+  "id": "S2-035",
+  "verdict": "PASS",
+  "evidence": "Display Settings... and System Settings... both opened Settings A42",
+  "notes": ""
+ },
+ {
+  "id": "S2-036",
+  "verdict": "PASS",
+  "evidence": "Top-left mission-control fired A37",
+  "notes": ""
+ },
+ {
+  "id": "S2-037",
+  "verdict": "PASS",
+  "evidence": "Top-right launchpad fired A38",
+  "notes": ""
+ },
+ {
+  "id": "S2-038",
+  "verdict": "PASS",
+  "evidence": "Bottom-left notification-center fired A39",
+  "notes": ""
+ },
+ {
+  "id": "S2-039",
+  "verdict": "PASS",
+  "evidence": "Bottom-right show-desktop fired+restored A40",
+  "notes": ""
+ },
+ {
+  "id": "S2-040",
+  "verdict": "PASS",
+  "evidence": "Mission/Markpad/Notice/Show Desktop/Off live; Lock action code fire_hot_corner main.rs:3913 spawns markhor-lock (lock itself live via key)",
+  "notes": "Lock-via-corner not separately triggered"
+ },
+ {
+  "id": "S2-041",
+  "verdict": "PASS",
+  "evidence": "keybindings.toml mission-control=ctrl+alt+m: new binding live in <2s, old Ctrl+Up dead, removal restored default - no relogin",
+  "notes": ""
+ },
+ {
+  "id": "S2-042",
+  "verdict": "PASS",
+  "evidence": "NumLock+CapsLock on: Ctrl+Up still opened Deck",
+  "notes": ""
+ },
+ {
+  "id": "S2-043",
+  "verdict": "UNTESTABLE",
+  "evidence": "Live pass: xmessage, GTK3 normal+CSD, plain Xlib clients open/move/resize/close. Firefox/Chromium/Qt/Electron not installed in VM, RAM tight",
+  "notes": "Toolkit compat claimed 2026-12-19; not re-proved here"
+ },
+ {
+  "id": "S3-001",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Up, hot corner, markhorctl open; Esc, tile click, pill click close",
+  "notes": ""
+ },
+ {
+  "id": "S3-002",
+  "verdict": "FAIL",
+  "evidence": "Comp-off (primary/RDP mode): flat grey backdrop, NO thumbnails, icon/letter tiles only A21/A33. Comp-on thumbnails real+current A83",
+  "notes": "snapshot_overlay returns none comp-off"
+ },
+ {
+  "id": "S3-003",
+  "verdict": "FAIL",
+  "evidence": "Tile click activates window on current Place; windows on other Places are not in Deck at all (tiles filtered c.desktop==current main.rs:4123), so no cross-Place activation",
+  "notes": ""
+ },
+ {
+  "id": "S3-004",
+  "verdict": "PASS",
+  "evidence": "No windows on this Place, pills+Dock, A20",
+  "notes": ""
+ },
+ {
+  "id": "S3-005",
+  "verdict": "FAIL",
+  "evidence": "11 windows at 1280x720: fixed 300x200 tiles, 3 cols, only 6 full tiles, row 3 clipped by Dock/bottom, rest off-screen unreachable A34",
+  "notes": ""
+ },
+ {
+  "id": "S3-006",
+  "verdict": "PASS",
+  "evidence": "Pill click switched to Place 2, current desktop=1",
+  "notes": ""
+ },
+ {
+  "id": "S3-007",
+  "verdict": "PASS",
+  "evidence": "+ pill: desktops 4->5 A22",
+  "notes": "Not persisted (S1-018)"
+ },
+ {
+  "id": "S3-008",
+  "verdict": "PASS",
+  "evidence": "Empty Place removed via hover badge 5->4; occupied/current refused in code, windows never lost (main.rs:3839)",
+  "notes": ""
+ },
+ {
+  "id": "S3-009",
+  "verdict": "PASS",
+  "evidence": "Dragged tile to Place 2 pill: wmctrl shows BetaWin desktop 1",
+  "notes": ""
+ },
+ {
+  "id": "S3-010",
+  "verdict": "PASS",
+  "evidence": "Ctrl+1..4 each switched with workspace slide anim (WM_ANIM kind=workspace ~330ms) comp-off",
+  "notes": ""
+ },
+ {
+  "id": "S3-011",
+  "verdict": "PASS",
+  "evidence": "Window menu Move to Place 2 live: KeyWin desktop 1 A49",
+  "notes": ""
+ },
+ {
+  "id": "S3-012",
+  "verdict": "PASS",
+  "evidence": "space-next 3->4, space-prev 4->3 IPC",
+  "notes": ""
+ },
+ {
+  "id": "S3-013",
+  "verdict": "PASS",
+  "evidence": "Per-Place sunset followed switch, pixel diff 0.846, exact return",
+  "notes": ""
+ },
+ {
+  "id": "S3-014",
+  "verdict": "PASS",
+  "evidence": "Panel active app + Dock running/current state follow Place; no explicit Place indicator (macOS-like)",
+  "notes": ""
+ },
+ {
+  "id": "S3-015",
+  "verdict": "PASS",
+  "evidence": "Minimised window tile present in Deck A28 (no minimised filter in tile collect)",
+  "notes": "Fullscreen-in-Deck not separately shot"
+ },
+ {
+  "id": "S3-016",
+  "verdict": "FAIL",
+  "evidence": "1280x720 default clean; largest text 20pt: Place pills too narrow, labels overflow/overlap pills A75",
+  "notes": ""
+ },
+ {
+  "id": "S3-017",
+  "verdict": "UNTESTABLE",
+  "evidence": "Exact 2-core/4GB QEMU impossible (RAM). Xvfb taskset 2 cores: Deck open 0.58s to window, close 0.31s, anim 320-368ms logged",
+  "notes": "QEMU timing still owed"
+ },
+ {
+  "id": "S15-001",
+  "verdict": "PASS",
+  "evidence": "Super+Space Markpad opened, Esc closed A43; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-002",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Space Moonlight opened (also inside GTK app); pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-003",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Up Deck; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-004",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+L lock screen A57 (Alex, password field); pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-005",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+3 saved Pictures/Screenshots/Screenshot 2026-12-20 at 17.46.30.png + thumbnail; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-006",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+4 region overlay, drag captured file 17.49.33.png; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-007",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+T Terminal window; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-008",
+  "verdict": "PASS",
+  "evidence": "Super+E Minder home; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-009",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+Left tile 640x664@0; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-010",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+Right tile @640; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-011",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+Return zoom 1280x664 and unzoom; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-012",
+  "verdict": "PASS",
+  "evidence": "Ctrl+1 desktop 0; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-013",
+  "verdict": "PASS",
+  "evidence": "Ctrl+2 desktop 1; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-014",
+  "verdict": "PASS",
+  "evidence": "Ctrl+3 desktop 2; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-015",
+  "verdict": "PASS",
+  "evidence": "Ctrl+4 desktop 3; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-016",
+  "verdict": "PASS",
+  "evidence": "Alt+F4 closed GTK, Calculator, Minder; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-017",
+  "verdict": "PASS",
+  "evidence": "Alt+Tab switcher commit; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-018",
+  "verdict": "PASS",
+  "evidence": "Alt+Shift+Tab reverse switcher A47; pressed with desktop/Markhor/foreign focus across run, KEYBIND_FIRED in session log",
+  "notes": ""
+ },
+ {
+  "id": "S15-019",
+  "verdict": "FAIL",
+  "evidence": "Sample: Calculator 7+8=15 via keyboard A56; BUT Ctrl+Q does not quit Calculator and no standard quit shortcut exists in appkit. Full in-app shortcut sweep is app batches",
+  "notes": ""
+ },
+ {
+  "id": "S15-020",
+  "verdict": "FAIL",
+  "evidence": "Esc closes Deck/Markpad/Moonlight/switcher/menu; region capture Esc does NOT cancel (twice, overlay stayed, stuck dim snapshot over desktop minutes) - handler exists screenshot main.rs:1542 but overlay never grabs keyboard/focus",
+  "notes": ""
+ },
+ {
+  "id": "S15-021",
+  "verdict": "FAIL",
+  "evidence": "launchpad+spotlight both ctrl+alt+k: Markpad silently wins, no conflict warning in Settings/code, other action dead until file fixed",
+  "notes": ""
+ },
+ {
+  "id": "S15-022",
+  "verdict": "FAIL",
+  "evidence": "No XF86Audio/MonBrightness handling anywhere in WM/core keybinds - volume/brightness keys do nothing",
+  "notes": "Not hardware-limited: keysyms can be grabbed"
+ }
+]

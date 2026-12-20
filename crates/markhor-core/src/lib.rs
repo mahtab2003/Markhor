@@ -441,6 +441,36 @@ pub fn terminal_font_family() -> String {
 }
 
 /// Read a TOML file into a serde_json::Value (empty object when missing/bad).
+/// Menu-bar clock format token (panel.toml clock_24h,
+/// default 24-hour). S14-243: saver, desktop widgets and
+/// Clock read the SAME token the panel does, so flipping
+/// Settings > Date & Time changes every clock, not one.
+pub fn clock_24h() -> bool {
+    read_toml_json(&config_file("panel.toml"))
+        .get("clock_24h").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+/// `date` format for the chosen clock (HH:MM or h:MM AM).
+pub fn clock_date_fmt() -> &'static str {
+    if clock_24h() { "+%H:%M" } else { "+%-I:%M %p" }
+}
+
+/// Format h/mi(/s) in the chosen clock format.
+pub fn fmt_clock(h: u32, mi: u32, sec: Option<u32>) -> String {
+    fmt_clock_as(h, mi, sec, clock_24h())
+}
+
+pub fn fmt_clock_as(h: u32, mi: u32, sec: Option<u32>, h24: bool) -> String {
+    let secs = sec.map(|s| format!(":{s:02}")).unwrap_or_default();
+    if h24 {
+        format!("{h}:{mi:02}{secs}")
+    } else {
+        let ampm = if h % 24 < 12 { "AM" } else { "PM" };
+        let h12 = match h % 12 { 0 => 12, x => x };
+        format!("{h12}:{mi:02}{secs} {ampm}")
+    }
+}
+
 pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
     match std::fs::read_to_string(path) {
         Ok(text) => text
@@ -2727,12 +2757,23 @@ pub mod keybinds {
         out
     }
 
+    /// Action already owning this chord, if any (S15-021).
+    pub fn conflict_for(all: &std::collections::BTreeMap<String, String>, action: &str, binding: &str) -> Option<String> {
+        let want = parse_binding(binding)?;
+        all.iter().find(|(a, b)| a.as_str() != action && parse_binding(b) == Some(want)).map(|(a, _)| a.clone())
+    }
+
     /// Persist one binding (Settings capture path).
     pub fn set(action: &str, binding: &str) -> Result<(), String> {
         if parse_binding(binding).is_none() {
             return Err(format!("invalid binding: {}", binding));
         }
         let mut all = load();
+        // S15-021: refuse a chord another action owns, by name.
+        if let Some(other) = conflict_for(&all, action, binding) {
+            return Err(format!("{} is already used by {} -- rebind that shortcut first", binding,
+                ACTIONS.iter().find(|a| a.0 == other).map(|a| a.1).unwrap_or(&other)));
+        }
         all.insert(action.to_string(), binding.to_string());
         write_all(&all)
     }
@@ -3004,5 +3045,17 @@ mod version_tests {
         assert_eq!(crate::display_version("0.1.1"), "0.1.1");
         assert_eq!(crate::display_version("0.2.0"), "0.2");
         assert_eq!(crate::version(), "0.1.4");
+    }
+}
+
+#[cfg(test)]
+mod clock_format_tests {
+    #[test]
+    fn twelve_and_twenty_four_hour() {
+        assert_eq!(super::fmt_clock_as(0, 5, None, true), "0:05");
+        assert_eq!(super::fmt_clock_as(0, 5, None, false), "12:05 AM");
+        assert_eq!(super::fmt_clock_as(12, 0, Some(9), false), "12:00:09 PM");
+        assert_eq!(super::fmt_clock_as(18, 42, None, false), "6:42 PM");
+        assert_eq!(super::fmt_clock_as(18, 42, None, true), "18:42");
     }
 }

@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use markhor_appkit::Hits;
 use markhor_theme::LiveTheme;
@@ -109,6 +110,40 @@ fn parse_subtitle_tracks(v: &serde_json::Value) -> Vec<SubtitleTrack> {
             }
         })
         .collect()
+}
+
+/// Honest refusal for a LOCAL source that cannot play
+/// (2026-12-20 audit S13-241: a corrupt .mkv played,
+/// then reported "Finished" at 0:00/0:00 with no error).
+/// URLs are not pre-probed (a slow server must not freeze
+/// Open); their failure is caught from the backend's exit.
+/// None = playable, or ffprobe missing (unknown).
+fn unplayable_reason(src: &str) -> Option<String> {
+    if src.contains("://") {
+        return None;
+    }
+    let path = std::path::Path::new(src);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| src.to_string());
+    if !path.exists() {
+        return Some(format!("{} is missing \u{2014} the file was moved or deleted", name));
+    }
+    let out = Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(src).output();
+    let Ok(out) = out else { return None };
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or(serde_json::Value::Null);
+    let streams = v.get("streams").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    if streams.is_empty() {
+        return Some(format!("Cannot play {} \u{2014} damaged, or not really a media file", name));
+    }
+    let has_av = streams.iter().any(|s| matches!(
+        s.get("codec_type").and_then(|t| t.as_str()), Some("video") | Some("audio")));
+    if !has_av {
+        return Some(format!("Cannot play {} \u{2014} no video or audio stream in it", name));
+    }
+    None
 }
 
 /// Subtitle streams of a source via ffprobe (empty when the
@@ -348,6 +383,14 @@ fn chapter_step(chapters: &[Chapter], pos: f64, dir: i32) -> Option<usize> {
 /// node starts here and the status line owns the bottom 34px.
 const LIST_HEADING_Y: i32 = 292;
 
+/// S13-242: headings were pinned at 292 while the path,
+/// seek, transport and volume rows above grew with text,
+/// so at 20 pt everything stacked into the lists.
+fn list_heading_y(m: &markhor_theme::Metrics) -> i32 {
+    LIST_HEADING_Y + (m.font_size - 11.0).max(0.0) as i32 * 5
+}
+fn player_d(m: &markhor_theme::Metrics) -> i32 { (m.font_size - 11.0).max(0.0) as i32 }
+
 /// Geometry of the three list columns, shared by painting, the
 /// wheel handler and the scene-version hash so they can never
 /// disagree. Columns are the existing layout: 24px margins,
@@ -378,8 +421,9 @@ fn column_geometry(w: i32, h: i32, row_h: i32) -> ColumnGeometry {
     let col3_x = col2_x + col_w + 16;
     let row_h = row_h.max(20);
     let step = row_h + 2;
-    let top = LIST_HEADING_Y + 22 - 3;
-    let bottom = (h - 34).max(LIST_HEADING_Y);
+    let heading_y = LIST_HEADING_Y + (row_h - 28).max(0) * 5;
+    let top = heading_y + 22 + (row_h - 28).max(0) * 2 - 3;
+    let bottom = (h - 34 - (row_h - 28).max(0)).max(heading_y);
     let area = (bottom - top).max(0);
     // n rows need n*step - 2 px (no gap after the last row).
     let visible = if area >= row_h { ((area + 2) / step) as usize } else { 0 };
@@ -408,7 +452,7 @@ impl ColumnGeometry {
     /// Column under a point (heading through list bottom), for
     /// wheel routing; gutters and the status line scroll nothing.
     fn column_at(&self, x: i32, y: i32) -> Option<usize> {
-        if y < LIST_HEADING_Y || y >= self.bottom {
+        if y < self.top - 30 || y >= self.bottom {
             return None;
         }
         (0..3).find(|&c| x >= self.clip_xs[c] && x < self.clip_xs[c] + self.col_w)
@@ -558,7 +602,7 @@ fn player_empty_geom(w: i32, m: &markhor_theme::Metrics) -> EmptyGeom {
     // by spacing_xs (exact cy 186 at default
     // text; 164 at font_size 17).
     let base_cy = 210 - m.spacing_xl;
-    let cy_max = (LIST_HEADING_Y - m.spacing_xs - 36 - m.spacing_md
+    let cy_max = (list_heading_y(m) - m.spacing_xs - 36 - m.spacing_md
         - markhor_render::line_height(m, m.heading_font_size).ceil() as i32
         - m.spacing_xs
         - (2.0 * markhor_render::line_height(m, m.font_size)).ceil() as i32)
@@ -586,7 +630,7 @@ struct HeaderGeom { heading_max: i32, backend_x: i32, backend_w: i32 }
 
 fn header_geom(w: i32, m: &markhor_theme::Metrics) -> HeaderGeom {
     let w = w.max(0);
-    let backend_w = 196.min(pane_w(w, 48));
+    let backend_w = (196 + player_d(m) * 10).min(pane_w(w, 48));
     let backend_x = (w - 24 - backend_w).max(0);
     HeaderGeom {
         heading_max: pane_w(backend_x, 24 + m.spacing_sm.max(0)),
@@ -605,7 +649,7 @@ fn path_geom(w: i32, m: &markhor_theme::Metrics) -> PathGeom {
     let w = w.max(0);
     let right = pane_w(w, 24);
     let ws = markhor_appkit::bounded_button_row_gap(
-        &[104, 110], pane_w(right, 24), 8, m);
+        &[104 + player_d(m) * 5, 110 + player_d(m) * 8], pane_w(right, 24), 8, m);
     let add_x = pane_w(right, ws[1]);
     let open_x = pane_w(add_x, 8 + ws[0]);
     PathGeom {
@@ -637,7 +681,9 @@ fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
 /// Transport row (exact at 860: xs 24..728,
 /// right edge 832).
 fn transport_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
-    bounded_row(w, 24, 832, &[64, 104, 84, 64, 118, 110, 104, 104], m)
+    let d = player_d(m);
+    bounded_row(w, 24, if d > 0 { w } else { 832 },
+        &[64 + d * 2, 104 + d * 5, 84 + d * 4, 64 + d * 2, 118 + d * 8, 110 + d * 7, 104 + d * 8, 104 + d * 8], m)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,10 +699,11 @@ struct VolumeGeom {
 /// the buttons shrink to 127/81 ending 456).
 fn volume_geom(w: i32, m: &markhor_theme::Metrics) -> VolumeGeom {
     let w = w.max(0);
-    let slider_x = 110.min(w);
+    let d = player_d(m);
+    let slider_x = (110 + d * 9).min(w);
     let slider_w = m.volume_slider_width.max(0)
         .min(pane_w(pane_w(w, 24), slider_x));
-    let row = bounded_row(w, 240, 528, &[170, 110], m);
+    let row = bounded_row(w, slider_x + m.volume_slider_width.max(0) + 10, if d > 0 { w } else { 528 }, &[170 + d * 10, 110 + d * 6], m);
     VolumeGeom {
         label_max: pane_w(slider_x, 24 + 8),
         slider_x, slider_w,
@@ -835,6 +882,11 @@ impl Player {
         self.stop_child();
         if self.backend == "none" {
             self.status = "No player backend — install mpv or ffmpeg (ffplay)".into();
+            return;
+        }
+        if let Some(reason) = unplayable_reason(&src) {
+            self.status = reason.clone();
+            println!("PLAYER_UNPLAYABLE src={} reason={}", src, reason);
             return;
         }
         let mut ipc_path: Option<std::path::PathBuf> = None;
@@ -1100,7 +1152,7 @@ impl Player {
             }));
         }
         {
-            let b = Bounds::new(0, LIST_HEADING_Y, w, (h - LIST_HEADING_Y - 34).max(0));
+            let b = Bounds::new(0, list_heading_y(&m), w, (h - list_heading_y(&m) - 34).max(0));
             let ctl = self.ctl_fp(b);
             let (pos, _) = self.position();
             let chapters: Vec<String> = self.chapters.iter()
@@ -1230,7 +1282,11 @@ impl Player {
                     Some(t) => t.label.clone(),
                     None => "Off".to_string(),
                 };
-                markhor_render::draw_text_box(&ctx, 24.0, 128.0, pane_w(w, 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Video plays in the {} window; this is the remote. Subtitles: {} ({} tracks)", self.backend, sub_label, self.subs.len()), false);
+                markhor_render::draw_text_box(&ctx, 24.0, 128.0, pane_w(w, 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &if self.backend == "none" {
+                        "No player backend installed \u{2014} install mpv or ffmpeg (ffplay) to play this.".to_string()
+                    } else {
+                        format!("Video plays in the {} window; this is the remote. Subtitles: {} ({} tracks)", self.backend, sub_label, self.subs.len())
+                    }, false);
                 let (pos, dur) = self.position();
                 // v0.0.63: while seek-dragging the bar +
                 // clock preview the drag target; the seek
@@ -1260,24 +1316,26 @@ impl Player {
                 }
                 self.hits.push_kind(m.spacing_xl, 160, pane_w(w, 2 * m.spacing_xl), 24, "seek", markhor_appkit::HitKind::DividerV);
                 markhor_render::draw_text(&ctx, bx, seek_clock_y(&m), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_t(shown_pos), fmt_t(dur)));
+                let ty = 204 + player_d(&m) * 2;
+                let vy = ty + m.button_height + 8;
                 // Transport row.
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], 204, tg.ws[0], "|‹", false, "prev", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], 204, tg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], 204, tg.ws[2], "Stop", false, "stop", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[3], 204, tg.ws[3], "›|", false, "next", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[4], 204, tg.ws[4], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[5], 204, tg.ws[5], &format!("Speed {}×", self.speed), false, "speed", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[6], 204, tg.ws[6], "‹ Chapter", false, "chapter:prev", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[7], 204, tg.ws[7], "Chapter ›", false, "chapter:next", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], ty, tg.ws[0], "|‹", false, "prev", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], ty, tg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], ty, tg.ws[2], "Stop", false, "stop", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[3], ty, tg.ws[3], "›|", false, "next", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[4], ty, tg.ws[4], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[5], ty, tg.ws[5], &format!("Speed {}×", self.speed), false, "speed", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[6], ty, tg.ws[6], "‹ Chapter", false, "chapter:prev", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[7], ty, tg.ws[7], "Chapter ›", false, "chapter:next", &m, &t);
                 // Volume + subtitles row. v0.0.64: macOS-style
                 // volume slider (drag, live preview, commit on
                 // release) replaces the +/- step buttons; menu
                 // Volume Up/Down remain.
                 let shown_vol = self.vol_drag.unwrap_or(self.volume);
-                markhor_render::draw_text_box(&ctx, 24.0, 252.0, vg.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
-                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, vg.slider_x, 240, shown_vol, vg.slider_w, &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, vg.sub_x, 240, vg.sub_w, &format!("Subtitles: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, vg.restart_x, 240, vg.restart_w, "Restart", false, "restart", &m, &t);
+                markhor_render::draw_text_box(&ctx, 24.0, (vy + 6) as f64, vg.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
+                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, vg.slider_x, vy, shown_vol, vg.slider_w, &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, vg.sub_x, vy, vg.sub_w, &format!("Subtitles: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, vg.restart_x, vy, vg.restart_w, "Restart", false, "restart", &m, &t);
             } else {
                 // v0.0.49: centred a spacing_xl higher — at
                 // 210 the hint line sat on the Playlist/
@@ -1292,7 +1350,7 @@ impl Player {
             // paints over the headings or status line, and only
             // visible rows get hit rects. A scrollbar track/thumb
             // sits in the gutter, only when the list overflows.
-            let ly = LIST_HEADING_Y;
+            let ly = list_heading_y(&m);
             let g = column_geometry(w, h, m.list_row_height);
             let (col_w, row_h) = (g.col_w, g.row_h);
             let (col2_x, col3_x) = (g.xs[1], g.xs[2]);
@@ -1311,7 +1369,7 @@ impl Player {
                 }
             };
             if self.playlist.is_empty() {
-                markhor_render::draw_text_box(&ctx, 24.0, (ly + 18) as f64, (col_w - 8) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Empty — Add to List queues a file or URL", false);
+                markhor_render::draw_text_multiline(&ctx, 24.0, (g.top + 2) as f64, (col_w - 8) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Empty — Add to List queues a file or URL", 3, false);
             }
             ctx.save().unwrap();
             ctx.rectangle(g.clip_xs[0] as f64, g.top as f64, col_w as f64, g.rows_h() as f64);
@@ -1319,7 +1377,7 @@ impl Player {
             let range = visible_range(self.scroll_playlist, self.playlist.len(), g.visible);
             for i in range.clone() {
                 let item = &self.playlist[i];
-                let y = ly + 22 + (i - range.start) as i32 * g.step;
+                let y = g.top + 3 + (i - range.start) as i32 * g.step;
                 if self.current == Some(i) {
                     markhor_render::fill_rounded(&ctx, 16.0, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                 }
@@ -1337,7 +1395,7 @@ impl Player {
             let range = visible_range(self.scroll_recent, self.recents.len(), g.visible);
             for i in range.clone() {
                 let item = &self.recents[i];
-                let y = ly + 22 + (i - range.start) as i32 * g.step;
+                let y = g.top + 3 + (i - range.start) as i32 * g.step;
                 let name = item.rsplit('/').next().unwrap_or(item);
                 markhor_render::draw_text_box_vcenter(&ctx, col2_x as f64, (y - 3) as f64, (col_w - 16) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), name, false);
                 self.hits.push(col2_x - 8, y - 3, col_w, row_h, &format!("recent:{}", i));
@@ -1347,7 +1405,7 @@ impl Player {
             // Chapters of the open source; clicking a row seeks.
             if self.chapters.is_empty() {
                 let hint = if self.source.is_some() { "No chapters in this file" } else { "Open a file to see its chapters" };
-                markhor_render::draw_text_box(&ctx, col3_x as f64, (ly + 18) as f64, (col_w - 8) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, false);
+                markhor_render::draw_text_multiline(&ctx, col3_x as f64, (g.top + 2) as f64, (col_w - 8) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, 3, false);
             } else {
                 let (pos, _) = self.position();
                 let cur = current_chapter(&self.chapters, pos);
@@ -1357,7 +1415,7 @@ impl Player {
                 let range = visible_range(self.scroll_chapters, self.chapters.len(), g.visible);
                 for i in range.clone() {
                     let c = &self.chapters[i];
-                    let y = ly + 22 + (i - range.start) as i32 * g.step;
+                    let y = g.top + 3 + (i - range.start) as i32 * g.step;
                     if cur == Some(i) {
                         markhor_render::fill_rounded(&ctx, (col3_x - 8) as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                     }
@@ -1787,6 +1845,29 @@ fn cli(args: &[String]) -> bool {
     }
 }
 
+
+/// 2026-12-20 audit S13-242: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1040), mix(520, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     // Stop the media child on WM_DELETE (appkit).
     markhor_appkit::manual_close();
@@ -1797,7 +1878,7 @@ fn main() {
     let src_arg = args.get(1).cloned().filter(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.starts_with("file://") || std::path::Path::new(a).is_file()
     });
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (140, 80, 820, 540), markhor_appkit::WindowSize::new(480, 360));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (140, 80, 820, 540), window_size());
     let theme = LiveTheme::new();
     let backend = backend_name();
     let store = load_store();
@@ -1889,18 +1970,30 @@ fn main() {
     }
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
         if let Some(c) = &mut app.child {
-            if let Ok(Some(_)) = c.try_wait() {
+            if let Ok(Some(status)) = c.try_wait() {
                 app.child = None;
                 app.paused = false;
-                app.status = "Finished".into();
-                // Auto-advance within the playlist.
-                if let Some(i) = app.current {
-                    if i + 1 < app.playlist.len() {
-                        app.step(1);
+                let (pos, dur) = app.position();
+                if !status.success() || (dur == 0.0 && pos == 0.0) {
+                    // S13-241: a backend that could not decode
+                    // the source is a failure, never "Finished",
+                    // and it does not auto-advance past it.
+                    app.status = "Playback failed \u{2014} the file or stream could not be decoded".into();
+                    println!("PLAYER_PLAYBACK_FAILED status={} pos={:.1} dur={:.1}", status, pos, dur);
+                } else {
+                    app.status = "Finished".into();
+                    // Auto-advance within the playlist.
+                    if let Some(i) = app.current {
+                        if i + 1 < app.playlist.len() {
+                            app.step(1);
+                        }
                     }
                 }
                 app.draw();
@@ -2389,7 +2482,11 @@ mod tests {
         big.font_size = 17.0;
         big.heading_font_size = 19.0;
         big.small_font_size = 15.0;
-        assert_eq!(player_empty_geom(480, &big).cy, 164);
+        // S13-242: headings now move down with text
+        // (322 at 17 pt), so the empty state keeps its
+        // base centre and still clears them.
+        assert_eq!(list_heading_y(&big), 322);
+        assert_eq!(player_empty_geom(480, &big).cy, 186);
         assert!(seek_clock_y(&big) < 184.0);
         let hg = header_geom(860, &m);
         assert_eq!((hg.backend_x, hg.backend_w), (640, 196));

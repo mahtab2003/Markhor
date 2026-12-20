@@ -50,6 +50,16 @@ fn siblings(path: &PathBuf) -> Vec<PathBuf> {
 /// Render a PDF's pages to cached PNGs with pdftoppm; returns the
 /// page images (empty when pdftoppm is unavailable or fails).
 fn pdf_pages(path: &PathBuf) -> Vec<PathBuf> {
+    pdf_pages_pw(path, None)
+}
+
+/// As pdf_pages, with an unlock password held in RAM only
+/// (2026-12-20 audit S13-185: encrypted PDFs showed the
+/// same empty state as corrupt ones, with no way in). The
+/// password itself never touches disk; the render-cache
+/// key carries only a hash of it so locked/unlocked
+/// renders can never be confused.
+fn pdf_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<PathBuf> {
     let mut h: u64 = 1469598103934665603;
     // Key on path + size + mtime: after a saved page rotation
     // (v0.0.34) the file changes under the same path and the
@@ -60,7 +70,12 @@ fn pdf_pages(path: &PathBuf) -> Vec<PathBuf> {
             format!("{}:{}", md.len(), mt.map(|d| d.as_nanos()).unwrap_or(0))
         })
         .unwrap_or_default();
-    for b in format!("{}|{}", path.to_string_lossy(), stamp).bytes() {
+    let pw_tag = password.map(|pw| {
+        let mut x: u64 = 1469598103934665603;
+        for b in pw.bytes() { x ^= b as u64; x = x.wrapping_mul(1099511628211); }
+        format!("pw{:x}", x)
+    }).unwrap_or_default();
+    for b in format!("{}|{}|{}", path.to_string_lossy(), stamp, pw_tag).bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(1099511628211);
     }
@@ -73,13 +88,12 @@ fn pdf_pages(path: &PathBuf) -> Vec<PathBuf> {
     // found zero pages for every 10+-page PDF.
     let first = page_render_path(&dir, h, 1);
     if first.is_none() {
-        let _ = std::process::Command::new("pdftoppm")
-            .arg("-png")
-            .arg("-r")
-            .arg("110")
-            .arg(path)
-            .arg(&prefix)
-            .status();
+        let mut cmd = std::process::Command::new("pdftoppm");
+        cmd.arg("-png").arg("-r").arg("110");
+        if let Some(pw) = password {
+            cmd.arg("-upw").arg(pw);
+        }
+        let _ = cmd.arg(path).arg(&prefix).status();
     }
     let mut out = Vec::new();
     for n in 1..=200 {
@@ -108,9 +122,49 @@ fn page_render_path(dir: &std::path::Path, h: u64, n: usize) -> Option<PathBuf> 
     None
 }
 
+/// Why a PDF produced no pages (2026-12-20 audit
+/// S13-185: corrupt AND encrypted files both claimed
+/// "pdftoppm is not available" while it was installed
+/// and rendering valid PDFs). "missing-tool" only when
+/// pdftoppm really cannot be spawned; "encrypted" when
+/// poppler says so; otherwise the file is damaged or
+/// not a PDF at all.
+fn pdf_problem(path: &PathBuf) -> &'static str {
+    if std::process::Command::new("pdftoppm").arg("-v")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).status().is_err() {
+        return "missing-tool";
+    }
+    let out = std::process::Command::new("pdfinfo").arg(path).output();
+    if let Ok(o) = out {
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)).to_lowercase();
+        if text.contains("incorrect password") || text.contains("encrypted:     yes")
+            || text.contains("encrypted: yes") || text.contains("password") {
+            return "encrypted";
+        }
+    }
+    // pdfinfo missing or terse: the trailer of an encrypted
+    // PDF names /Encrypt; a truncated/garbage file does not.
+    if let Ok(bytes) = std::fs::read(path) {
+        let tail = &bytes[bytes.len().saturating_sub(65536)..];
+        if tail.windows(8).any(|w| w == b"/Encrypt") {
+            return "encrypted";
+        }
+    }
+    "corrupt"
+}
+
 /// PDF text per page via pdftotext (form-feed separated).
 fn pdf_text_pages(path: &PathBuf) -> Vec<String> {
-    let out = std::process::Command::new("pdftotext").arg("-layout").arg(path).arg("-").output();
+    pdf_text_pages_pw(path, None)
+}
+
+fn pdf_text_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<String> {
+    let mut cmd = std::process::Command::new("pdftotext");
+    cmd.arg("-layout");
+    if let Some(pw) = password { cmd.arg("-upw").arg(pw); }
+    let out = cmd.arg(path).arg("-").output();
     match out {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -126,13 +180,68 @@ fn pdf_text_pages(path: &PathBuf) -> Vec<String> {
 
 /// Pages (1-based) whose text contains the query.
 fn pdf_search(path: &PathBuf, query: &str) -> Vec<usize> {
+    pdf_search_pw(path, query, None)
+}
+
+fn pdf_search_pw(path: &PathBuf, query: &str, password: Option<&str>) -> Vec<usize> {
     let q = query.to_lowercase();
-    pdf_text_pages(path)
+    pdf_text_pages_pw(path, password)
         .iter()
         .enumerate()
         .filter(|(_, p)| p.to_lowercase().contains(&q))
         .map(|(i, _)| i + 1)
         .collect()
+}
+
+/// Word boxes for the query, per page, as FRACTIONS of the
+/// page (page, x, y, w, h) from `pdftotext -bbox`
+/// (2026-12-20 audit S13-177: search computed 12 hits and
+/// showed the user nothing -- no count, no highlight).
+/// A word matches when it contains any query token,
+/// case-insensitively, punctuation trimmed.
+fn pdf_search_boxes(path: &PathBuf, query: &str, password: Option<&str>)
+    -> Vec<(usize, f64, f64, f64, f64)> {
+    let tokens: Vec<String> = query.to_lowercase().split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() { return Vec::new(); }
+    let mut cmd = std::process::Command::new("pdftotext");
+    cmd.arg("-bbox");
+    if let Some(pw) = password { cmd.arg("-upw").arg(pw); }
+    let Ok(out) = cmd.arg(path).arg("-").output() else { return Vec::new() };
+    let xml = String::from_utf8_lossy(&out.stdout);
+    parse_bbox_boxes(&xml, &tokens)
+}
+
+/// Pure half of pdf_search_boxes (unit-tested).
+fn parse_bbox_boxes(xml: &str, tokens: &[String]) -> Vec<(usize, f64, f64, f64, f64)> {
+    let attr = |tag: &str, name: &str| -> Option<f64> {
+        let at = tag.find(&format!("{}=\"", name))? + name.len() + 2;
+        tag[at..].split('"').next()?.parse().ok()
+    };
+    let mut boxes = Vec::new();
+    let (mut page, mut pw, mut ph) = (0usize, 0.0f64, 0.0f64);
+    for line in xml.lines() {
+        let l = line.trim();
+        if l.starts_with("<page ") {
+            page += 1;
+            pw = attr(l, "width").unwrap_or(0.0);
+            ph = attr(l, "height").unwrap_or(0.0);
+        } else if l.starts_with("<word ") && page > 0 && pw > 0.0 && ph > 0.0 {
+            let Some(gt) = l.find('>') else { continue };
+            let word = l[gt + 1..].split('<').next().unwrap_or("")
+                .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">");
+            let bare = word.to_lowercase();
+            let bare = bare.trim_matches(|c: char| !c.is_alphanumeric());
+            if tokens.iter().any(|t| bare.contains(t.as_str())) {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (attr(l, "xMin"), attr(l, "yMin"), attr(l, "xMax"), attr(l, "yMax")) {
+                    boxes.push((page, x0 / pw, y0 / ph, (x1 - x0) / pw, (y1 - y0) / ph));
+                }
+            }
+        }
+    }
+    boxes
 }
 
 /// Save an annotated copy: page/image surface + ops -> PNG next
@@ -190,22 +299,64 @@ fn paint_ops(ctx: &cairo::Context, ops: &[DrawOp], _font: &str) {
 
 /// Export as PDF into ~/Documents (image via ImageMagick; a PDF
 /// source is copied). Returns the output path.
+///
+/// 2026-12-20 audit S13-181 (DATA LOSS, release blocker):
+/// the output was always ~/Documents/{stem}.pdf, so
+/// exporting a PDF that already LIVED in ~/Documents ran
+/// fs::copy(source, source), truncated it to 0 bytes, and
+/// reported success because the empty file existed. Now
+/// the output is a name that is neither the source nor
+/// any existing file ("{stem}.pdf", then "{stem}
+/// exported.pdf", "{stem} exported 2.pdf", ...), and a
+/// PDF copy must come back byte-for-byte the source size
+/// or the export fails and the partial output is removed.
 fn export_pdf(source: &PathBuf) -> Option<PathBuf> {
     let docs = markhor_core::home_dir().join("Documents");
     let _ = std::fs::create_dir_all(&docs);
     let stem = source.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "document".into());
-    let out = docs.join(format!("{}.pdf", stem));
+    let out = export_pdf_target(&docs, &stem, source);
+    let src_len = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     let ok = if is_pdf(source) {
-        std::fs::copy(source, &out).is_ok()
+        std::fs::copy(source, &out).map(|n| n == src_len && n > 0).unwrap_or(false)
     } else {
         std::process::Command::new("convert").arg(source).arg(&out).status().map(|s| s.success()).unwrap_or(false)
+            && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false)
     };
-    if ok && out.exists() {
-        println!("PREVIEW_EXPORTED_PDF path={}", out.to_string_lossy());
+    if ok {
+        println!("PREVIEW_EXPORTED_PDF path={} bytes={}",
+            out.to_string_lossy(),
+            std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0));
         Some(out)
     } else {
+        // Never leave a 0-byte "export" behind to be
+        // mistaken for the document.
+        let _ = std::fs::remove_file(&out);
+        println!("PREVIEW_EXPORT_FAIL source={}", source.to_string_lossy());
         None
     }
+}
+
+/// First free export name in `docs` that is not `source`
+/// itself (compared canonicalised where possible, so a
+/// symlinked or differently-spelled path to the same
+/// file is still recognised). Pure apart from existence
+/// checks; unit-tested.
+fn export_pdf_target(docs: &std::path::Path, stem: &str, source: &std::path::Path) -> PathBuf {
+    let src_canon = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let same = |c: &PathBuf| {
+        std::fs::canonicalize(c).unwrap_or_else(|_| c.clone()) == src_canon
+    };
+    let mut cand = docs.join(format!("{}.pdf", stem));
+    let mut n = 1usize;
+    while cand.exists() || same(&cand) {
+        cand = if n == 1 {
+            docs.join(format!("{} exported.pdf", stem))
+        } else {
+            docs.join(format!("{} exported {}.pdf", stem, n))
+        };
+        n += 1;
+    }
+    cand
 }
 
 /// v0.0.19: shared control states, read against the PREVIOUS
@@ -329,17 +480,19 @@ const ROW1_GAPS: [i32; 6] = [6, 6, 6, 12, 8, 6];
 
 fn row1_geom(w: i32, m: &Metrics) -> Row1Geom {
     let w = w.max(0);
-    let name_w = 240.min(pane_w(w, 16));
+    let d = (m.font_size - 11.0).max(0.0) as i32;
+    let name_w = (240 + d * 8).min(pane_w(w, 16));
     let field_x = (16 + name_w + 8).min(w);
-    let field_w = 64.min(pane_w(w, field_x));
+    let field_w = (64 + d * 3).min(pane_w(w, field_x));
     let of_x = (field_x + field_w + 6).min(w);
     // Left block reserve: "of N" ink at font_size
     // 17 plus a spacing_sm gap before the cluster.
-    let left_end = (of_x + 44 + m.spacing_sm).min(w);
+    let left_end = (of_x + 44 + d * 5 + m.spacing_sm).min(w);
     let gaps: i32 = ROW1_GAPS.iter().sum();
     let avail = pane_w(w, 10 + left_end);
+    let natural = [52+d*4, 62+d*6, 40+d*2, 40+d*2, 84+d*8, 44+d*2, 44+d*2];
     let ws = markhor_appkit::bounded_button_row_gap(
-        &ROW1_NATURAL, (avail - gaps).max(0), 0, m);
+        &natural, (avail - gaps).max(0), 0, m);
     let total: i32 = ws.iter().sum::<i32>() + gaps;
     let start = (w - 10 - total).max(left_end).min(w);
     let mut xs = Vec::with_capacity(7);
@@ -379,9 +532,10 @@ struct Row2Geom {
 
 fn row2_geom(w: i32, natural: &[i32; 6], m: &Metrics) -> Row2Geom {
     let w = w.max(0);
-    let field_w = 220.min(pane_w(w, 16));
+    let d = (m.font_size - 11.0).max(0.0) as i32;
+    let field_w = (220 + d * 8).min(pane_w(w, 16));
     let search_x = (16 + field_w + 8).min(w);
-    let search_w = 76.min(pane_w(w, search_x + 10));
+    let search_w = (76 + d * 7).min(pane_w(w, search_x + 10));
     let left_end = (search_x + search_w + m.spacing_sm).min(w);
     let gaps = m.spacing_sm.max(0) * 5;
     let avail = pane_w(w, 10 + left_end);
@@ -514,6 +668,17 @@ struct Preview {
     edit_anchor: Option<usize>,
     search_hits: Vec<usize>,
     search_hits_log: Vec<String>,
+    // 2026-12-20 audit S13-177/S13-185: a visible search
+    // bar + on-page highlights, and an honest PDF state
+    // ("", "corrupt", "encrypted", "missing-tool") with a
+    // password prompt. The password lives in RAM only.
+    search_active: bool,
+    search_query: String,
+    search_boxes: Vec<(usize, f64, f64, f64, f64)>,
+    pdf_state: String,
+    pdf_password: Option<String>,
+    f_password: String,
+    f_password_c: usize,
     status: String,
     // Item I1: context menu + clipboard (canvas).
     menu: markhor_appkit::ContextMenu,
@@ -636,12 +801,16 @@ impl Preview {
                 self.print_sheet.as_ref().map(|p| format!(
                     "{}|{}|{}|{:?}|{}", p.selected, p.copies,
                     p.pages, p.chosen, p.status))
-                    .unwrap_or_default());
+                    .unwrap_or_default(),
+                format!("search={}|{}|{:?}|{} pdf={}|{}|{}",
+                    self.search_active, self.search_query, self.search_hits,
+                    self.search_boxes.len(), self.pdf_state,
+                    self.f_password.chars().count(), self.focus));
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).u64(canvas.0 as u64).str(&canvas.1).f64(canvas.2)
                     .f64(canvas.3).f64(canvas.4).bool(canvas.5).bool(canvas.6)
                     .str(&canvas.7).str(&canvas.8).str(&canvas.9)
-                    .str(&canvas.10);
+                    .str(&canvas.10).str(&canvas.11);
             }));
         }
         {
@@ -771,8 +940,13 @@ impl Preview {
             // exact at the default 860).
             let r1 = row1_geom(w, &m);
             markhor_render::draw_text_box(&ctx, 16.0, 16.0, r1.name_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
-            field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.field_x, 10, r1.field_w, &self.f_page, self.f_page_c, self.focus == 1, &format!("{}", self.idx + 1), "field:page", &m, &t);
-            markhor_render::draw_text_box(&ctx, r1.of_x as f64, 18.0, r1.of_max as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("of {}", self.files.len()), false);
+            if self.files.is_empty() {
+                // Never "1 of 0" (S13-185).
+                markhor_render::draw_text_box(&ctx, r1.field_x as f64, 18.0, (r1.field_w + 60) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No pages", false);
+            } else {
+                field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.field_x, 10, r1.field_w, &self.f_page, self.f_page_c, self.focus == 1, &format!("{}", self.idx + 1), "field:page", &m, &t);
+                markhor_render::draw_text_box(&ctx, r1.of_x as f64, 18.0, r1.of_max as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("of {}", self.files.len()), false);
+            }
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[0], 10, r1.ws[0], "Fit", self.zoom == 0.0, "zoom:fit", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[1], 10, r1.ws[1], "100%", self.zoom == 1.0, "zoom:100", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r1.xs[2], 10, r1.ws[2], "−", false, "zoom:-", &m, &t);
@@ -795,19 +969,13 @@ impl Preview {
             let tx = r2.xs[0];
             field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, 16, 46, r2.field_w, &self.f_search, self.f_search_c, self.focus == 2, "Search in document", "field:search", &m, &t);
             btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.search_x, 47, r2.search_w, "Search", false, "search", self.f_search.trim().is_empty(), &m, &t);
-            if !self.search_hits.is_empty() {
-                let hits_line = format!("Found on page(s) {}", self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
-                let (line_w, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &hits_line);
-                let hits_max = search_hits_max_w(330, tx, gap);
-                let hits_log = format!("line_w={} max_w={} x=330 w={} chars={} tools_x={}",
-                    line_w.round() as i32, hits_max.round() as i32, w,
-                    hits_line.chars().count(), tx);
-                if !self.search_hits_log.contains(&hits_log) {
-                    println!("PREVIEW_SEARCH_HITS {}", hits_log);
-                    self.search_hits_log.push(hits_log);
-                }
-                markhor_render::draw_text_box(&ctx, 330.0, 54.0, hits_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &hits_line, false);
-            }
+            // 2026-12-20 audit S13-177: the hits line used to
+            // be squeezed into the ~47 px left in this row and
+            // ellipsised to nothing. Results now get their own
+            // full-width bar over the canvas (below), with the
+            // count, the pages, Next Match, and on-page
+            // highlights.
+            let _ = (tx, gap);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[0], 47, r2.ws[0], "Annotate", self.tool == 1, "tool:pen", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[1], 47, r2.ws[1], "Highlight", self.tool == 2, "tool:highlight", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[2], 47, r2.ws[2], "Crop", self.tool == 3, "tool:crop", &m, &t);
@@ -947,6 +1115,19 @@ impl Preview {
                     ctx.scale(scale, scale);
                     let _ = ctx.set_source_surface(&img, 0.0, 0.0);
                     let _ = ctx.paint();
+                    // Search highlights (S13-177): real word
+                    // boxes from pdftotext -bbox, in page
+                    // fractions, so they track zoom/pan.
+                    if self.search_active {
+                        markhor_render::set(&ctx, markhor_theme::Rgba::rgb("#ffd60a").with_alpha(0.55));
+                        for (pg, bx, by, bw, bh) in &self.search_boxes {
+                            if *pg == self.idx + 1 {
+                                ctx.rectangle(bx * dw - 2.0, by * dh - 1.0,
+                                    bw * dw + 4.0, bh * dh + 2.0);
+                                let _ = ctx.fill();
+                            }
+                        }
+                    }
                     // Annotation ops in displayed-page coordinates:
                     // pdftoppm applies the page /Rotate, and PDF
                     // rotation itself is saved to the file
@@ -967,15 +1148,61 @@ impl Preview {
                     ctx.restore().unwrap();
                 }
                 None => {
-                    let (title, hint) = if self.is_pdf_doc {
-                        ("Cannot render this PDF", "pdftoppm (poppler-utils) is not available on this system.")
-                    } else {
+                    // S13-185: say WHICH problem it is. Only a
+                    // genuinely missing pdftoppm blames the tool.
+                    let (title, hint) = if !self.is_pdf_doc {
                         ("Cannot display this image", "The format could not be decoded on this system.")
+                    } else {
+                        match self.pdf_state.as_str() {
+                            "encrypted" => ("This PDF is password-protected",
+                                "Enter its password below to open it. The password is kept in memory only."),
+                            "missing-tool" => ("Cannot render this PDF",
+                                "pdftoppm (poppler-utils) is not installed on this system."),
+                            _ => ("This PDF cannot be opened",
+                                "The file is damaged or is not really a PDF. Nothing was changed."),
+                        }
                     };
-                    empty_state_w(&ctx, &mut self.icons, "eog", title, hint, eg.cx as f64, h as f64 / 2.0, eg.w as f64, &m, &t);
+                    empty_state_w(&ctx, &mut self.icons, "eog", title, hint, eg.cx as f64, h as f64 / 2.0 - 30.0, eg.w as f64, &m, &t);
+                    if self.is_pdf_doc && self.pdf_state == "encrypted" {
+                        let fw = 260.min(pane_w(canvas_w, 160)).max(120);
+                        let fx = eg.cx - (fw + 110) / 2;
+                        let fy = h / 2 + 60;
+                        let masked = "\u{2022}".repeat(self.f_password.chars().count());
+                        field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, fx, fy, fw, &masked, masked.len(), self.focus == 3, "Password", "field:password", &m, &t);
+                        btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, fx + fw + 10, fy + 1, 100, "Unlock", true, "pdf:unlock", &m, &t);
+                    }
                 }
             }
             ctx.restore().unwrap();
+            // S13-177 search results bar: full canvas width,
+            // count + pages + Next Match / Clear, sized from
+            // the text so 20 pt cannot clip it.
+            if self.search_active && canvas_w > 80 {
+                let bar_h = (m.font_size * 1.5) as i32 + 18;
+                let (bx, by, bw) = (canvas_x + 12, area_y + 10, canvas_w - 24);
+                markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64, bar_h as f64, m.control_radius, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(&ctx, bx as f64, by as f64, bw as f64, bar_h as f64, m.control_radius, t.colors.c(&t.colors.border), 1.0);
+                let clear_w = markhor_appkit::button_width(&ctx, "Clear", &m);
+                let next_w = markhor_appkit::button_width(&ctx, "Next Match", &m);
+                let clear_x = bx + bw - clear_w - 10;
+                let next_x = clear_x - next_w - m.spacing_sm;
+                let label = if self.search_hits.is_empty() {
+                    format!("No matches for \"{}\"", self.search_query)
+                } else {
+                    format!("{} page{} match \"{}\" \u{2014} pages {}",
+                        self.search_hits.len(),
+                        if self.search_hits.len() == 1 { "" } else { "s" },
+                        self.search_query,
+                        self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "))
+                };
+                markhor_render::draw_text_box_vcenter(&ctx, (bx + 14) as f64, by as f64,
+                    (next_x - bx - 24).max(0) as f64, bar_h as f64, &m.font_family,
+                    m.font_size, markhor_render::Weight::Semibold,
+                    t.colors.c(&t.colors.text), &label, false);
+                let btn_y = by + (bar_h - m.button_height) / 2;
+                btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, next_x, btn_y, next_w, "Next Match", false, "search:next", self.search_hits.is_empty(), &m, &t);
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, clear_x, btn_y, clear_w, "Clear", false, "search:clear", &m, &t);
+            }
             if !self.status.is_empty() {
                 markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
             }
@@ -1178,6 +1405,15 @@ impl Preview {
         self.crop_rect = None;
         self.surface_cache.clear();
         self.search_hits.clear();
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_boxes.clear();
+        self.pdf_password = None;
+        self.f_password.clear();
+        self.f_password_c = 0;
+        self.pdf_state = if is_pdf_doc && self.files.is_empty() {
+            pdf_problem(&path).to_string()
+        } else { String::new() };
         self.f_search.clear();
         self.f_search_c = 0;
         self.f_page.clear();
@@ -1265,16 +1501,60 @@ impl Preview {
                 if q.is_empty() {
                     self.status = "Type a search term".into();
                 } else if self.is_pdf_doc {
-                    self.search_hits = pdf_search(&self.source, &q);
+                    self.search_hits = pdf_search_pw(&self.source, &q, self.pdf_password.as_deref());
+                    self.search_boxes = pdf_search_boxes(&self.source, &q, self.pdf_password.as_deref());
+                    self.search_query = q.clone();
+                    self.search_active = true;
                     if let Some(first) = self.search_hits.first() {
                         self.goto_page(first - 1);
                         self.status = format!("{} found on page(s) {}", q, self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
                     } else {
                         self.status = format!("No matches for {}", q);
                     }
-                    println!("PREVIEW_SEARCH query={} hits={:?}", q, self.search_hits);
+                    println!("PREVIEW_SEARCH query={} hits={:?} boxes={}", q, self.search_hits, self.search_boxes.len());
                 } else {
                     self.status = "Text search needs a PDF document".into();
+                }
+            }
+            "search:next" => {
+                if !self.search_hits.is_empty() {
+                    let cur = self.idx + 1;
+                    let next = self.search_hits.iter().copied().find(|p| *p > cur)
+                        .unwrap_or(self.search_hits[0]);
+                    self.goto_page(next - 1);
+                    self.status = format!("Match on page {} of {}", next, self.files.len());
+                    println!("PREVIEW_SEARCH_NEXT page={}", next);
+                }
+            }
+            "search:clear" => {
+                self.search_active = false;
+                self.search_hits.clear();
+                self.search_boxes.clear();
+                self.search_query.clear();
+                self.status.clear();
+            }
+            "field:password" => { self.focus = 3; self.tracker.focused = Some(action.into()); }
+            "pdf:unlock" => {
+                let pw = self.f_password.clone();
+                if pw.is_empty() {
+                    self.status = "Type the PDF password first".into();
+                } else {
+                    let pages = pdf_pages_pw(&self.source, Some(&pw));
+                    if pages.is_empty() {
+                        self.status = "That password did not open this PDF".into();
+                        println!("PREVIEW_UNLOCK_FAIL");
+                    } else {
+                        self.files = pages;
+                        self.idx = 0;
+                        self.pdf_state.clear();
+                        self.pdf_password = Some(pw);
+                        self.f_password.clear();
+                        self.f_password_c = 0;
+                        self.focus = 0;
+                        self.surface_cache.clear();
+                        self.status = format!("Unlocked \u{2014} {} pages", self.files.len());
+                        println!("PREVIEW_UNLOCK_OK pages={}", self.files.len());
+                    }
                 }
             }
             "tool:pen" => self.tool = if self.tool == 1 { 0 } else { 1 },
@@ -1483,7 +1763,10 @@ impl Preview {
     }
 
     fn key(&mut self, detail: u8, state: u16) {
-        let cmd = state & 64 != 0 && state & 4 != 0; // Cmd = Super+Ctrl
+        // Ctrl OR Cmd (Super+Ctrl): Ctrl alone used to fall
+        // through to text editing, so Ctrl+A typed 'a' into
+        // the page field and Ctrl+P did nothing (S13-176/182).
+        let cmd = state & 4 != 0;
         let Some(key) = markhor_appkit::decode_key(detail, state) else { return };
         if self.panel.is_some() {
             let cmd = state & 64 != 0 && state & 4 != 0;
@@ -1524,6 +1807,7 @@ impl Preview {
                 self.focus = match action.as_str() {
                     "field:page" => 1,
                     "field:search" => 2,
+                    "field:password" => 3,
                     _ => 0,
                 };
             }
@@ -1540,7 +1824,7 @@ impl Preview {
         }
         if self.focus != 0 {
             if key == markhor_appkit::Key::Enter {
-                if self.focus == 1 { self.act("page:go"); } else { self.act("search"); }
+                match self.focus { 1 => self.act("page:go"), 3 => self.act("pdf:unlock"), _ => self.act("search") }
                 return;
             }
             if key == markhor_appkit::Key::Escape {
@@ -1550,10 +1834,10 @@ impl Preview {
                 return;
             }
             self.edit_anchor = None;
-            let changed = if self.focus == 1 {
-                markhor_appkit::edit_line(&mut self.f_page, &mut self.f_page_c, &key)
-            } else {
-                markhor_appkit::edit_line(&mut self.f_search, &mut self.f_search_c, &key)
+            let changed = match self.focus {
+                1 => markhor_appkit::edit_line(&mut self.f_page, &mut self.f_page_c, &key),
+                3 => markhor_appkit::edit_line(&mut self.f_password, &mut self.f_password_c, &key),
+                _ => markhor_appkit::edit_line(&mut self.f_search, &mut self.f_search_c, &key),
             };
             if changed {
                 self.draw();
@@ -1598,6 +1882,13 @@ fn cli(args: &[String]) -> bool {
             let path = PathBuf::from(&args[2]);
             let n = if is_pdf(&path) { pdf_pages(&path).len() } else { 1 };
             println!("PREVIEW_PAGES_OK pages={}", n);
+            true
+        }
+        Some("--pdf-state") if args.len() == 3 => {
+            let path = PathBuf::from(&args[2]);
+            let n = pdf_pages(&path).len();
+            println!("PREVIEW_PDF_STATE pages={} state={}", n,
+                if n > 0 { "ok" } else { pdf_problem(&path) });
             true
         }
         Some("--search") if args.len() == 4 => {
@@ -1680,6 +1971,29 @@ fn cli(args: &[String]) -> bool {
     }
 }
 
+
+/// 2026-12-20 audit S13-186: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1180), mix(500, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if cli(&args) {
@@ -1700,13 +2014,16 @@ fn main() {
         (sibs, false, idx)
     };
     let doc_title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Preview".into());
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (160, 80, 860, 600), markhor_appkit::WindowSize::new(480, 360));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (160, 80, 860, 600), window_size());
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
             | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW));
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let pdf_state0 = if is_pdf_doc && files.is_empty() {
+        pdf_problem(&path).to_string()
+    } else { String::new() };
     let mut app = Preview {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -1741,6 +2058,13 @@ fn main() {
         edit_anchor: None,
         search_hits: Vec::new(),
         search_hits_log: Vec::new(),
+        search_active: false,
+        search_query: String::new(),
+        search_boxes: Vec::new(),
+        pdf_state: pdf_state0,
+        pdf_password: None,
+        f_password: String::new(),
+        f_password_c: 0,
         status: missing.map(|p| format!(
             "{} could not be found", p.display())).unwrap_or_default(),
         menu,
@@ -1805,6 +2129,9 @@ fn main() {
     markhor_core::log("markhor-preview", "PREVIEW_READY");
     loop {
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
@@ -2052,7 +2379,38 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_w, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
+    use super::{export_pdf_target, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
+
+    #[test]
+    fn export_target_never_the_source_or_an_existing_file() {
+        // S13-181 data loss: a PDF in ~/Documents exported
+        // onto itself and was truncated to 0 bytes.
+        let dir = std::env::temp_dir().join(format!("markhor-preview-export-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("audit-12.pdf");
+        std::fs::write(&src, b"%PDF-1.4 real bytes").unwrap();
+        let t = export_pdf_target(&dir, "audit-12", &src);
+        assert_ne!(t, src);
+        assert_eq!(t.file_name().unwrap(), "audit-12 exported.pdf");
+        std::fs::write(&t, b"x").unwrap();
+        let t2 = export_pdf_target(&dir, "audit-12", &src);
+        assert_eq!(t2.file_name().unwrap(), "audit-12 exported 2.pdf");
+        // A source elsewhere with a free name keeps it.
+        let other = dir.join("elsewhere.png");
+        assert_eq!(export_pdf_target(&dir, "photo", &other).file_name().unwrap(), "photo.pdf");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bbox_boxes_are_page_fractions() {
+        let xml = "<page width=\"612.000000\" height=\"792.000000\">\n<word xMin=\"61.2\" yMin=\"79.2\" xMax=\"122.4\" yMax=\"95.04\">needleword</word>\n<word xMin=\"10\" yMin=\"10\" xMax=\"20\" yMax=\"20\">other</word>\n</page>\n<page width=\"612\" height=\"792\">\n<word xMin=\"306\" yMin=\"396\" xMax=\"367.2\" yMax=\"411.84\">Needleword,</word>";
+        let b = parse_bbox_boxes(xml, &["needleword".to_string()]);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].0, 1);
+        assert!((b[0].1 - 0.1).abs() < 0.001 && (b[0].2 - 0.1).abs() < 0.001);
+        assert_eq!(b[1].0, 2);
+        assert!((b[1].1 - 0.5).abs() < 0.001);
+    }
 
     #[test]
     fn search_hits_bound_geometry() {

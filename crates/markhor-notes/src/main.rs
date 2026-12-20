@@ -1064,6 +1064,13 @@ struct Notes {
     dirty_since: Option<std::time::Instant>,
     status: String,
     scroll: i32,
+    /// Wheel/scrollbar scrolling is free; only typing and
+    /// cursor keys re-follow the cursor (audit S13-089: draw
+    /// clamped scroll to the cursor, so the wheel stuck).
+    follow_cursor: bool,
+    editor_top: i32,
+    editor_max_scroll: i32,
+    editor_sb_drag: Option<(i32, i32, i32, i32, i32)>,
     list_scroll: i32,
     /// v0.0.71 notes-list scrollbar thumb drag:
     /// (grab offset, track_y, track_h, thumb_h, max_off),
@@ -1473,6 +1480,7 @@ impl Notes {
         self.editor.set(&text);
         self.editor.cursor = 0;
         self.scroll = 0;
+        self.follow_cursor = true;
         self.dirty_since = None;
     }
 
@@ -1516,7 +1524,9 @@ impl Notes {
             }
             n += 1;
         };
-        let _ = std::fs::write(&path, "Untitled Note\n");
+        // Empty: the first thing typed becomes the title
+        // (prefilled "Untitled Note" made every title that).
+        let _ = std::fs::write(&path, "");
         self.meta
             .created
             .insert(rel.clone(), markhor_appkit::now_unix().max(0) as u64);
@@ -1525,8 +1535,9 @@ impl Notes {
         self.selected = Some(rel);
         self.load_selected();
         self.focus_editor = true;
-        self.editor.cursor = self.editor.text.len();
-        self.status = "New note created".into();
+        self.editor.cursor = 0;
+        self.follow_cursor = true;
+        self.status = "New note — type a title".into();
         println!("NOTES_NEW rel={}", self.selected.as_deref().unwrap_or(""));
     }
 
@@ -2091,6 +2102,49 @@ fn notes_sidebar_w(w: i32, m: &markhor_theme::Metrics) -> i32 {
 /// never ellipsises while the pane can afford
 /// it. bounded_button_row_gap then shrinks the
 /// row inside the editor width at narrow widths.
+/// Wrap toolbar buttons into rows at natural width instead
+/// of shrinking labels to "Hea…/Che…" (audit S13-091).
+fn toolbar_rows(widths: &[i32], ew: i32, gap: i32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut x = 0;
+    for (i, w) in widths.iter().enumerate() {
+        let w = (*w).min(ew.max(0));
+        if !row.is_empty() && x + gap + w > ew {
+            rows.push(std::mem::take(&mut row));
+            x = 0;
+        }
+        if !row.is_empty() { x += gap; }
+        x += w;
+        row.push(i);
+    }
+    if !row.is_empty() { rows.push(row); }
+    if rows.is_empty() { rows.push(Vec::new()); }
+    rows
+}
+
+/// Largest editor scroll (line units) that still shows the
+/// last line at the bottom of the viewport.
+fn editor_max_scroll(offsets: &[f64], view_h: f64) -> usize {
+    if offsets.is_empty() { return 0; }
+    let last = *offsets.last().unwrap();
+    offsets.iter().position(|o| last - o <= view_h).unwrap_or(offsets.len() - 1)
+}
+
+/// Free vs cursor-following scroll, pure for tests.
+fn resolve_editor_scroll(scroll: usize, cursor_line: usize, follow: bool,
+                         offsets: &[f64], view_h: f64, line: f64) -> usize {
+    let max = editor_max_scroll(offsets, view_h);
+    if !follow { return scroll.min(max); }
+    let mut sc = scroll.min(offsets.len().saturating_sub(1));
+    if cursor_line < sc { sc = cursor_line; }
+    while sc < cursor_line && offsets.get(cursor_line).copied().unwrap_or(0.0)
+        - offsets.get(sc).copied().unwrap_or(0.0) > view_h - line {
+        sc += 1;
+    }
+    sc
+}
+
 fn toolbar_natural(floors: &[i32], measured: &[i32]) -> Vec<i32> {
     floors.iter().zip(measured.iter())
         .map(|(f, m)| (*f).max(*m).max(0)).collect()
@@ -2572,9 +2626,9 @@ impl Notes {
                 markhor_render::draw_text_box_vcenter(
                     &ctx,
                     20.0,
-                    (y + 30) as f64,
+                    (y + m.spacing_sm + m.list_row_height - 6) as f64,
                     pane_text_w(sw, 40) as f64,
-                    20.0,
+                    (m.dense_row_height) as f64,
                     &m.font_family,
                     m.small_font_size,
                     markhor_render::Weight::Normal,
@@ -2699,14 +2753,17 @@ impl Notes {
             let tool_measured: Vec<i32> = tools.iter()
                 .map(|x| markhor_appkit::button_width(&ctx, x.0, &m))
                 .collect();
-            let tool_widths = markhor_appkit::bounded_button_row_gap(
-                &toolbar_natural(&tool_floors, &tool_measured),
-                ew, m.spacing_sm, &m);
+            // Measured label widths (old fixed floors wasted
+            // ~90 px and forced a third row at 640 px).
+            let _ = &tool_floors;
+            let tool_widths: Vec<i32> = tool_measured.iter()
+                .map(|w| (*w).max(34).min(ew.max(0))).collect();
+            let tool_rows = toolbar_rows(&tool_widths, ew, m.spacing_sm);
             let tool_total: i32 = tool_widths.iter().sum::<i32>()
                 + m.spacing_sm.max(0) * (tools.len() as i32 - 1);
             let tlog = format!(
-                "sw={} ew={} total={} widths={}",
-                sw, ew, tool_total,
+                "sw={} ew={} total={} rows={} widths={}",
+                sw, ew, tool_total, tool_rows.len(),
                 tool_widths.iter().map(|x| x.to_string())
                     .collect::<Vec<_>>().join(","));
             if tlog != self.toolbar_log {
@@ -2737,24 +2794,21 @@ impl Notes {
                     &t,
                 );
             } else {
-                // Format toolbar (bounded widths).
-                let mut bx = ex;
-                for (i, (label, action, _)) in tools.iter().enumerate() {
-                    markhor_appkit::button(
-                        &ctx,
-                        &mut self.hits,
-                        bx,
-                        14,
-                        tool_widths[i],
-                        label,
-                        false,
-                        action,
-                        &m,
-                        &t,
-                    );
-                    bx += tool_widths[i] + m.spacing_sm;
+                // Format toolbar: natural widths, wrapping to a
+                // second row rather than clipping labels.
+                for (r, row) in tool_rows.iter().enumerate() {
+                    let mut bx = ex;
+                    let by = 14 + r as i32 * (m.button_height + 8);
+                    for &i in row {
+                        let (label, action, _) = tools[i];
+                        markhor_appkit::button(&ctx, &mut self.hits, bx, by,
+                            tool_widths[i], label, false, action, &m, &t);
+                        bx += tool_widths[i] + m.spacing_sm;
+                    }
                 }
-                let ey = 58;
+                let ey = 14 + tool_rows.len() as i32 * m.button_height
+                    + (tool_rows.len() as i32 - 1).max(0) * 8 + 18;
+                self.editor_top = ey;
                 let lines = wrap_lines(
                     &ctx,
                     &self.editor.text,
@@ -2786,16 +2840,10 @@ impl Notes {
                 // images are taller than one prose line, so a
                 // line-count window would leave the cursor
                 // below the fold.
-                let mut scroll = self.scroll.max(0) as usize;
-                if cursor_line < scroll {
-                    scroll = cursor_line;
-                }
                 let view_h = (h - ey - 44) as f64;
-                while scroll < cursor_line
-                    && offsets[cursor_line] - offsets[scroll] > view_h - line_h(&m)
-                {
-                    scroll += 1;
-                }
+                self.editor_max_scroll = editor_max_scroll(&offsets, view_h) as i32;
+                let scroll = resolve_editor_scroll(self.scroll.max(0) as usize,
+                    cursor_line, self.follow_cursor, &offsets, view_h, line_h(&m));
                 self.scroll = scroll as i32;
                 // Logical-line starts, for checklist hits + prefixes.
                 // Line y positions come from line_offsets (shared
@@ -2805,6 +2853,13 @@ impl Notes {
                 // Clip to the editor pane so a partially
                 // scrolled image/table cannot paint over the
                 // toolbar or status line.
+                // Editor hit FIRST: hits.at() searches in reverse,
+                // so checkbox hits pushed during the line loop win
+                // (audit S13-085: editor pushed last ate every tick).
+                self.hits.push(ex - 8, ey - 8, (ew + 16).max(0), (h - ey - 36).max(0), "editor");
+                if self.editor.text.is_empty() {
+                    markhor_render::draw_text_box(&ctx, ex as f64, ey as f64, ew as f64, &m.font_family, m.font_size + 6.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary).with_alpha(0.55), "Title", false);
+                }
                 ctx.save().unwrap();
                 ctx.rectangle((ex - 8) as f64, (ey - 8) as f64, (ew + 16).max(0) as f64, (h - ey - 36).max(0) as f64);
                 ctx.clip();
@@ -3111,8 +3166,15 @@ impl Notes {
                     }
                 }
                 ctx.restore().unwrap();
-                self.hits
-                    .push(ex - 8, ey - 8, (ew + 16).max(0), (h - ey - 36).max(0), "editor");
+                // Editor scrollbar (there was none).
+                if self.editor_max_scroll > 0 {
+                    let track_h = (h - ey - 44).max(0);
+                    let view_units = ((track_h as f64 / line_h(&m)).ceil() as i32).max(1);
+                    let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+                        ey, track_h, view_units, self.editor_max_scroll, self.scroll);
+                    markhor_render::fill_rounded(&ctx, (w - 14) as f64, thumb_y as f64, 6.0,
+                        thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                }
             }
             let (words, chars) = self.word_count();
             let saved = if self.dirty_since.is_some() {
@@ -3459,7 +3521,30 @@ impl Notes {
     }
 
     fn publish_menus(&self) {
-        markhor_appkit::appmenu::publish(&self.conn, self.win, &self.menubar());
+        // S5-012 real enabled state. Called every loop tick;
+        // appkit dedupes unchanged trees.
+        let sel = self.selected.is_some();
+        let in_trash = self.filter == Filter::Trash
+            || self.selected.as_ref()
+                .map(|r| r.starts_with(&format!("{}/", TRASH)))
+                .unwrap_or(false);
+        let field = if self.focus_editor { &self.editor } else { &self.query };
+        let (can_undo, can_redo, has_sel, has_text) =
+            (field.can_undo(), field.can_redo(), field.sel().is_some(),
+             !field.text.is_empty());
+        markhor_appkit::appmenu::publish_state(&self.conn, self.win,
+            &self.menubar(), &|a| match a {
+                "export:md" | "export:txt" | "delete" => sel,
+                "pin" => sel && !in_trash,
+                "restore" | "delete-forever" => sel && in_trash,
+                "edit:undo" => can_undo,
+                "edit:redo" => can_redo,
+                "edit:cut" | "edit:copy" => has_sel,
+                "edit:select-all" => has_text,
+                a if a.starts_with("move:") => sel && !in_trash,
+                a if a.starts_with("fmt:") => sel && !in_trash,
+                _ => true,
+            });
     }
 
     fn focused_field_edit(&mut self, action: &str) {
@@ -3890,12 +3975,34 @@ impl Notes {
         }
     }
 
+    fn editor_scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        if self.selected.is_none() || self.editor_max_scroll <= 0 { return false; }
+        let m = self.theme.metrics.clone();
+        let ey = self.editor_top;
+        let track_h = (self.h - ey - 44).max(0);
+        if x < self.w - 20 || y < ey || y >= ey + track_h { return false; }
+        let view_units = ((track_h as f64 / line_h(&m)).ceil() as i32).max(1);
+        let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
+            ey, track_h, view_units, self.editor_max_scroll, self.scroll);
+        self.follow_cursor = false;
+        if y >= thumb_y && y < thumb_y + thumb_h {
+            self.editor_sb_drag = Some((y - thumb_y, ey, track_h, thumb_h, self.editor_max_scroll));
+        } else {
+            self.scroll = markhor_appkit::scrollbar_click_scroll(
+                y, ey, track_h, self.scroll, self.editor_max_scroll, view_units,
+                m.scrollbar_click == "position");
+        }
+        println!("NOTES_EDITOR_SCROLL offset={} max={}", self.scroll, self.editor_max_scroll);
+        self.draw();
+        true
+    }
+
     fn editor_click(&mut self, x: i32, y: i32) {
         let m = self.theme.metrics.clone();
         let sw = notes_sidebar_w(self.w, &m);
         let ex = sw + 28;
         let ew = (self.w - ex - 28).max(0);
-        let ey = 58;
+        let ey = self.editor_top;
         let surface = markhor_render::new_surface(4, 4);
         let ctx = cairo::Context::new(&surface).unwrap();
         let lines = wrap_lines(
@@ -4053,6 +4160,16 @@ impl Notes {
         // Notes before (decode_key does not map them);
         // Up/Down/Home/End keep their editor/search
         // meaning and a dialog owns keys first.
+        if self.dialog.is_none() && (detail == 112 || detail == 117)
+            && self.focus_editor && self.selected.is_some() {
+            let page = (((self.h - self.editor_top - 44) as f64 / line_h(&self.theme.metrics)) as i32).max(1);
+            self.follow_cursor = false;
+            self.scroll = (self.scroll + if detail == 117 { page } else { -page })
+                .clamp(0, self.editor_max_scroll);
+            println!("NOTES_EDITOR_SCROLL offset={} max={}", self.scroll, self.editor_max_scroll);
+            self.draw();
+            return;
+        }
         if self.dialog.is_none() && (detail == 112 || detail == 117) {
             let page = self.folder_geom_now().page;
             self.folder_scroll_by(if detail == 117 { page } else { -page });
@@ -4120,6 +4237,18 @@ impl Notes {
                     self.draw();
                 }
             }
+            return;
+        }
+        if (state & (4 | 64)) != 0 && self.focus_editor && matches!(key, Key::Home | Key::End) {
+            // Document start/end, not line start/end.
+            if common::shift_held(state) && self.editor.anchor.is_none() {
+                self.editor.anchor = Some(self.editor.cursor);
+            } else if !common::shift_held(state) {
+                self.editor.anchor = None;
+            }
+            self.editor.cursor = if key == Key::Home { 0 } else { self.editor.text.len() };
+            self.follow_cursor = true;
+            self.draw();
             return;
         }
         // Cmd/Ctrl shortcuts (both, macOS behaviour).
@@ -4228,6 +4357,7 @@ impl Notes {
                     self.editor.key(&key, false);
                 }
             }
+            self.follow_cursor = true;
             self.dirty_since = Some(std::time::Instant::now());
             self.draw();
             return;
@@ -4237,6 +4367,7 @@ impl Notes {
             self.draw();
             return;
         }
+        self.follow_cursor = true;
         if self.editor.key(&key, common::shift_held(state)) {
             self.dirty_since = Some(std::time::Instant::now());
         }
@@ -4308,6 +4439,10 @@ fn main() {
         dirty_since: None,
         status: String::new(),
         scroll: 0,
+        follow_cursor: true,
+        editor_top: 58,
+        editor_max_scroll: 0,
+        editor_sb_drag: None,
         list_scroll: 0,
         sb_drag: None,
         last_scroll: std::time::Instant::now(),
@@ -4337,6 +4472,7 @@ fn main() {
     );
     markhor_core::log("markhor-notes", "NOTES_READY");
     loop {
+        app.publish_menus(); // state-fresh; appkit dedupes
         if app.theme.poll() {
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
@@ -4416,6 +4552,15 @@ fn main() {
                         app.draw();
                     }
                 }
+                if let Some((grab, track_y, track_h, thumb_h, max_off)) = app.editor_sb_drag {
+                    let next = markhor_appkit::scrollbar_drag_scroll(
+                        e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
+                    if next != app.scroll {
+                        app.scroll = next;
+                        println!("NOTES_EDITOR_SCROLL offset={} max={}", next, max_off);
+                        app.draw();
+                    }
+                }
                 if let Some((grab, track_y, track_h, thumb_h, max_off)) = app.sb_drag {
                     let next = markhor_appkit::scrollbar_drag_scroll(
                         e.event_y as i32, grab, track_y, track_h, thumb_h, max_off);
@@ -4434,6 +4579,7 @@ fn main() {
                         println!("NOTES_FOLDER_SB_DRAG_END offset={} max={}", app.folder_scroll, max_off);
                         app.draw();
                     }
+                    let _ = app.editor_sb_drag.take();
                     if let Some((_, _, _, _, max_off)) = app.sb_drag.take() {
                         app.last_scroll = std::time::Instant::now();
                         println!("NOTES_SB_DRAG_END offset={} max={}", app.list_scroll, max_off);
@@ -4474,7 +4620,9 @@ fn main() {
                         app.last_scroll = std::time::Instant::now();
                         println!("NOTES_SCROLL offset={} max={}", app.list_scroll, max_off);
                     } else {
-                        app.scroll = (app.scroll + d).max(0);
+                        app.follow_cursor = false;
+                        app.scroll = (app.scroll + d).clamp(0, app.editor_max_scroll);
+                        println!("NOTES_EDITOR_SCROLL offset={} max={}", app.scroll, app.editor_max_scroll);
                     }
                     app.draw();
                 } else if e.detail == 3 {
@@ -4498,6 +4646,7 @@ fn main() {
                         }
                     }
                     app.draw();
+                } else if e.detail == 1 && app.editor_scrollbar_press(x, y) {
                 } else if e.detail == 1 && app.folder_scrollbar_press(x, y) {
                     // v0.0.169: folder-tree gutter first.
                 } else if e.detail == 1 && app.list_scrollbar_press(x, y) {
@@ -5118,5 +5267,36 @@ mod tests {
         assert_eq!(folder_reveal(5, 14, 572, 0, &m), 33);
         // Fits: always 0.
         assert_eq!(folder_reveal(4, 3, 572, 0, &m), 0);
+    }
+    #[test]
+    fn audit_d_editor_scroll_toolbar_and_checkbox_hits() {
+        // 120 lines, 20 px each, 400 px viewport.
+        let offsets: Vec<f64> = (0..120).map(|i| i as f64 * 20.0).collect();
+        let max = editor_max_scroll(&offsets, 400.0);
+        assert!(max > 90, "max={}", max);
+        // Free scrolling passes the cursor at line 0.
+        assert_eq!(resolve_editor_scroll(80, 0, false, &offsets, 400.0, 20.0), 80);
+        assert_eq!(resolve_editor_scroll(999, 0, false, &offsets, 400.0, 20.0), max);
+        // Following brings a far cursor into view.
+        let sc = resolve_editor_scroll(0, 119, true, &offsets, 400.0, 20.0);
+        assert!(offsets[119] - offsets[sc] <= 400.0);
+        assert_eq!(resolve_editor_scroll(80, 0, true, &offsets, 400.0, 20.0), 0);
+        // Toolbar wraps whole, never shrinks.
+        let widths = [34, 34, 120, 140, 100, 90, 70, 110];
+        let rows = toolbar_rows(&widths, 360, 8);
+        assert!(rows.len() >= 2);
+        assert_eq!(rows.iter().flatten().count(), 8);
+        for row in &rows {
+            let total: i32 = row.iter().map(|i| widths[*i]).sum::<i32>()
+                + 8 * (row.len() as i32 - 1).max(0);
+            assert!(total <= 360, "row {:?} = {}", row, total);
+        }
+        assert_eq!(toolbar_rows(&widths, 900, 8).len(), 1);
+        // Hit order: editor first, checkbox later => checkbox wins.
+        let mut hits = Hits::default();
+        hits.push(0, 0, 500, 500, "editor");
+        hits.push(10, 10, 24, 20, "check:42");
+        assert_eq!(hits.at(15, 15).as_deref(), Some("check:42"));
+        assert_eq!(hits.at(200, 200).as_deref(), Some("editor"));
     }
 }

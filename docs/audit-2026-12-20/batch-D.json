@@ -1,0 +1,512 @@
+[
+ {
+  "id": "S13-001",
+  "verdict": "PASS",
+  "evidence": "Markpad live launch (LAUNCH_OK app=Minder, shots-D/74c), Dock/Super+E, warm window 0.39s RSS35MB, Light+Dark 80-dark-minder, close/reopen under WM clean. Xvfb :94 1280x720, taskset -c 0,1, demo Alex /tmp/auditD/home; NOT true 2-core/4GB QEMU, timings warm unless stated.",
+  "notes": "Markpad itself slow: MARKPAD_OPEN draw_ms=856 total_ms=1017. First cold direct screenshot blank-white ~1.2s not reproduced warm; cold QEMU timing unproven."
+ },
+ {
+  "id": "S13-002",
+  "verdict": "PASS",
+  "evidence": "Dock click 73-dock-minder; Markpad Super+Space filter+Return 74b/74c; Super+E KEYBIND_FIRED action=files 70-wm-super-e; folder double-click Documents->Projects 75b.",
+  "notes": "Desktop-icon double-click not exercised (no desktop folder icon visible); in-Minder folder dbl-click proven."
+ },
+ {
+  "id": "S13-003",
+  "verdict": "PASS",
+  "evidence": "Sidebar Tab+Return all: Home7 Desktop1 Documents11 Downloads1 Pictures2 Music0 Trash trash://0 (ev-f1).",
+  "notes": ""
+ },
+ {
+  "id": "S13-004",
+  "verdict": "FAIL",
+  "evidence": "Add favourite persisted pinned=1 across relaunch, remove works (ev-f3).",
+  "notes": "REORDER ABSENT: favourites HashSet + sidebar sorts paths, no drag/order persistence. markhor-files."
+ },
+ {
+  "id": "S13-005",
+  "verdict": "UNTESTABLE",
+  "evidence": "Code-wiring only: removable scan, gio mount -e/umount.",
+  "notes": "No USB/QEMU image in this VM; real host mounts not touched."
+ },
+ {
+  "id": "S13-006",
+  "verdict": "PASS",
+  "evidence": "Tag Red via context submenu; sidebar Red filter exactly 1 (ev-f3).",
+  "notes": ""
+ },
+ {
+  "id": "S13-007",
+  "verdict": "PASS",
+  "evidence": "CLI+GUI create/list/show/open, Ctrl+Shift+S, edit dialog, delete confirm, open in new tab (ev-f5/f6).",
+  "notes": ""
+ },
+ {
+  "id": "S13-008",
+  "verdict": "FAIL",
+  "evidence": "Ctrl+1/2/3/4 in 60-file folder, shots 03-minder-view-*.",
+  "notes": "Columns missing immediate parent column (Documents/Many shows auditD,home,Many; code pushes ancestors' parents). Dates UTC not local: 17:36 PKT shown 12:36, fmt_unix_time no TZ offset. markhor-files."
+ },
+ {
+  "id": "S13-009",
+  "verdict": "PASS",
+  "evidence": "Sort name/date/size/kind FILES_SORT, ascending toggle both ways (ev-f1).",
+  "notes": ""
+ },
+ {
+  "id": "S13-010",
+  "verdict": "PASS",
+  "evidence": "Group Kind/Date/None live logged (ev-f1).",
+  "notes": ""
+ },
+ {
+  "id": "S13-011",
+  "verdict": "PASS",
+  "evidence": "32/48/64/96 FILES_ICONSIZE, shots 19-iconsize-*. ",
+  "notes": ""
+ },
+ {
+  "id": "S13-012",
+  "verdict": "PASS",
+  "evidence": "New x2, Ctrl+Tab/Ctrl+Shift+Tab, close, tab menu, hover-spring FILES_TAB_SPRING_ARM delay_ms=600 switched+drop moved file, UI state persisted.",
+  "notes": ""
+ },
+ {
+  "id": "S13-013",
+  "verdict": "PASS",
+  "evidence": "Back/forward Ctrl+[/], breadcrumb home, Go>Enclosing Folder live under panel Projects->Documents 76b/76c.",
+  "notes": "No enclosing-folder keyboard shortcut (Ctrl/Alt/Super+Up all dead)."
+ },
+ {
+  "id": "S13-014",
+  "verdict": "FAIL",
+  "evidence": "Recursive filename search: alpha=1, deep notes-deep=1; wide 1180px Everywhere found readme.",
+  "notes": "Scope chip only >=1024px, default window 900px; below 900 Ctrl+F filters invisibly, no field. Content search absent (zebra=0). markhor-files."
+ },
+ {
+  "id": "S13-015",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+S Save Search dialog created/opened smart folder alpha.",
+  "notes": ""
+ },
+ {
+  "id": "S13-016",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+N folder+rename, New File>Empty File, ~/Templates/Letter.txt copied with content.",
+  "notes": ""
+ },
+ {
+  "id": "S13-017",
+  "verdict": "FAIL",
+  "evidence": "LIVE DATA LOSS: one.txt(ONE) renamed to existing two.txt(TWO-ORIGINAL) -> only two.txt containing ONE. Invalid bad/name silently ignored.",
+  "notes": "HIGH. rename_commit() std::fs::rename no existence check; empty/slash silent. markhor-files."
+ },
+ {
+  "id": "S13-018",
+  "verdict": "PASS",
+  "evidence": "Copy/paste kept_both=1 'doc copy.txt', Duplicate, Make Alias real symlink, Paste into Folder, cut/paste move (ev-f2).",
+  "notes": ""
+ },
+ {
+  "id": "S13-019",
+  "verdict": "PASS",
+  "evidence": "Trash+.trashinfo, undo, Put Back, Delete Immediately confirm, Ctrl+Shift+Delete Empty Trash confirm (ev-f3).",
+  "notes": "Delete key in Trash restores - surprising."
+ },
+ {
+  "id": "S13-020",
+  "verdict": "PASS",
+  "evidence": "Compress real .zip; Extract restored file. Tar code-wiring tar xf/unzip -q -o.",
+  "notes": "Tar GUI not separately live; extract folder naming odd ('doc copy copy copy.txt')."
+ },
+ {
+  "id": "S13-021",
+  "verdict": "UNTESTABLE",
+  "evidence": "Open image -> Markhor Preview correct; Open With submenu FeatherPad/Mousepad/Text Editor/Vim/gedit/Other listed.",
+  "notes": "Each candidate+Other not completed; host xdg default FeatherPad hung >5s in this VM, txt Ctrl+O no window 1.6s - not attributable to product alone."
+ },
+ {
+  "id": "S13-022",
+  "verdict": "FAIL",
+  "evidence": "Quick Peek text/PNG/PDF('Alex demo PDF')/folder/binary opened.",
+  "notes": "Binary dumps replacement-glyph garbage 11-quickpeek-binary.bin.png, no honest no-preview state."
+ },
+ {
+  "id": "S13-023",
+  "verdict": "FAIL",
+  "evidence": "Get Info under WM 440x620 at y=128 => bottom 748>720, Close/default-app area off-screen/Dock-covered 77-getinfo-wm; kind 'plain (text/plain)', UTC times, Copy Path logged, Open With list.",
+  "notes": "Fixed size, WM does not clamp. Default-app set not completed because controls off-screen. markhor-files+wm."
+ },
+ {
+  "id": "S13-024",
+  "verdict": "PASS",
+  "evidence": "Multi-selection Get Info 8 items opened (ev-f4).",
+  "notes": "Same fixed-size risk as S13-023."
+ },
+ {
+  "id": "S13-025",
+  "verdict": "UNTESTABLE",
+  "evidence": "Portal print sheet, printers=0, honest 'No printers found', Print disabled 20b.",
+  "notes": "No printer/CUPS, actual printing untestable. Direct-Xvfb sheet had opaque grey 860x572 block."
+ },
+ {
+  "id": "S13-026",
+  "verdict": "PASS",
+  "evidence": "Open Terminal Here real xfce4-terminal/tmux correct cwd 20f.",
+  "notes": ""
+ },
+ {
+  "id": "S13-027",
+  "verdict": "PASS",
+  "evidence": "Pin to Dock wrote dock.toml files=[mountains.png]; pinned icon visible in Dock shots.",
+  "notes": ""
+ },
+ {
+  "id": "S13-028",
+  "verdict": "PASS",
+  "evidence": "Create Launcher opened real markhor-launcher create window.",
+  "notes": "Creation completion not driven to saved .desktop."
+ },
+ {
+  "id": "S13-029",
+  "verdict": "PASS",
+  "evidence": "Invalid honest error; absolute file->parent; prefilled ~/ + Documents/Projects FILES_GOTO path=.../Projects items=2 83b.",
+  "notes": ""
+ },
+ {
+  "id": "S13-030",
+  "verdict": "PASS",
+  "evidence": "smb://127.0.0.1/share FILES_CONNECT_ERROR honest dialog, alive.",
+  "notes": "gio mount synchronous on UI thread (slow server freezes UI); stale 'Connecting...' status after error."
+ },
+ {
+  "id": "S13-031",
+  "verdict": "UNTESTABLE",
+  "evidence": "Intra-window drag onto folder FILES_DROP copy=false; tab hover-spring drop move proven. XDND code exists.",
+  "notes": "Between-windows/desktop and copy-vs-move modifiers not reliably driven in harness."
+ },
+ {
+  "id": "S13-032",
+  "verdict": "FAIL",
+  "evidence": "Ctrl-click, Shift-click 0..3=4, Ctrl+A incl 1100 work.",
+  "notes": "No rubber-band/lasso (live drags select nothing, no code). Plain click in multi-selection keeps selection after release."
+ },
+ {
+  "id": "S13-033",
+  "verdict": "FAIL",
+  "evidence": "Dotfiles always skipped in read_entries/refresh; View menu 75c has no hidden item; no shortcut/state.",
+  "notes": "Dead/absent feature. markhor-files."
+ },
+ {
+  "id": "S13-034",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Z undid rename and trash restore.",
+  "notes": ""
+ },
+ {
+  "id": "S13-035",
+  "verdict": "FAIL",
+  "evidence": "Help>Keyboard Shortcuts live 76-shortcuts-dialog; most shortcuts live-tested across rows.",
+  "notes": "Dialog truncated 'Shift+Cmd+Delete empty...' with red Delete+Cancel buttons (confirm-sheet reuse); no hidden/enclosing shortcuts."
+ },
+ {
+  "id": "S13-036",
+  "verdict": "PASS",
+  "evidence": "1100 files: launch 0.12s warm, RSS32-35MB, list/scroll/Select All 1100.",
+  "notes": "Natural scroll default inverts physical wheel (click4 advances). Not QEMU timing."
+ },
+ {
+  "id": "S13-037",
+  "verdict": "FAIL",
+  "evidence": "/sys/kernel Ctrl+Shift+N: no folder, no error/status/log 18c.",
+  "notes": "New file/folder only act on is_ok(), silent failure."
+ },
+ {
+  "id": "S13-038",
+  "verdict": "FAIL",
+  "evidence": "File/folder/empty/Trash/tab menus open correctly.",
+  "notes": "Sidebar Place right-click opens generic empty-space file menu FILES_MENU_SPACE, not sidebar menu."
+ },
+ {
+  "id": "S13-039",
+  "verdict": "FAIL",
+  "evidence": "WM: 600x400, green zoom 1280x664, minimise/restore, Place2, close clean; Dark+font20 81.",
+  "notes": "600px 'Colu...' + no search; font20 sidebar Docume.../Downloa..., Smart Fol...; EWMH MAXIMIZED via xdotool ignored (green works)."
+ },
+ {
+  "id": "S13-040",
+  "verdict": "PASS",
+  "evidence": "Launch Light/Dark 80-dark-settings, close/reopen, no crash. Xvfb :94 1280x720, taskset -c 0,1, demo Alex /tmp/auditD/home; NOT true 2-core/4GB QEMU, timings warm unless stated.",
+  "notes": "Markpad/cold QEMU not proven for this app."
+ },
+ {
+  "id": "S13-041",
+  "verdict": "FAIL",
+  "evidence": "Search wifi->Network, trash/timezone (Enter SETTINGS_SEARCH page=date-time), no-results shots 32-*.",
+  "notes": "Ctrl+A in search broken: Ctrl+A+BackSpace 'wifi'->'wif'. Sidebar unfiltered wheel not re-proven."
+ },
+ {
+  "id": "S13-042",
+  "verdict": "PASS",
+  "evidence": "All 33 pages SETTINGS_READY alive no panic: most 0.71-0.97s, Wallpaper 0.72, Appearance1.55, Desktop&Dock1.61, ScreenSaver1.67, General2.04, Theme Editor2.27s slowest; RSS36-40MB, shots 31-*.",
+  "notes": ""
+ },
+ {
+  "id": "S13-043",
+  "verdict": "PASS",
+  "evidence": "Divider drag 238->294 persisted sidebar_width; 520x500 icon rail 34b.",
+  "notes": "Selected pill slightly clips rail edge."
+ },
+ {
+  "id": "S13-044",
+  "verdict": "FAIL",
+  "evidence": "Content wheel offset260/260, scrollbar drag 308/308.",
+  "notes": "Tab cycles search+visible pages only through Keyboard; ~18 later pages never Tab-focusable, no scroll-into-view."
+ },
+ {
+  "id": "S13-045",
+  "verdict": "PASS",
+  "evidence": "Font modal 1563 options, filter DejaVu, preview, Apply wrote metrics font_family, Esc cancel font/mode.",
+  "notes": ""
+ },
+ {
+  "id": "S13-046",
+  "verdict": "FAIL",
+  "evidence": "Storage Empty Trash confirm+Cancel works 35g.",
+  "notes": "Inline row not confirm sheet; blue focus box stale/misplaced after row appears."
+ },
+ {
+  "id": "S13-047",
+  "verdict": "PASS",
+  "evidence": "Software Update SETTINGS_UPDATE_CHECK count=163 matches Store apt; confirm status honest.",
+  "notes": "Destructive host actions (format/TRIM/users) not run on shared VM."
+ },
+ {
+  "id": "S13-048",
+  "verdict": "PASS",
+  "evidence": "Every --page id (33) live, shots 31-*.",
+  "notes": "Invalid id shows blank 'Nothing here yet' page titled by id."
+ },
+ {
+  "id": "S13-049",
+  "verdict": "FAIL",
+  "evidence": "1280x720 Dark font20 (max, clamp10-20) 81-dark-font20-settings.",
+  "notes": "Search overlaps General, '20...' truncated, wallpaper button 'cha...', status truncated, Icon theme clipped."
+ },
+ {
+  "id": "S13-050",
+  "verdict": "FAIL",
+  "evidence": "Narrow rail, resize, Dark live.",
+  "notes": "Largest-text overlaps/truncation as S13-049; WM maximise/Place proven for Minder not re-driven per-app."
+ },
+ {
+  "id": "S13-051",
+  "verdict": "PASS",
+  "evidence": "GUI window0.12s ready~0.69s warm RSS62MB, 89820 pkgs, Light/Dark; CLI cold catalogue 4.3s. Xvfb :94 1280x720, taskset -c 0,1, demo Alex /tmp/auditD/home; NOT true 2-core/4GB QEMU, timings warm unless stated.",
+  "notes": "Ubuntu noble apt catalogue on host, not Debian; cold QEMU unproven."
+ },
+ {
+  "id": "S13-052",
+  "verdict": "FAIL",
+  "evidence": "Category Database=17, sidebar scroll offset15/129.",
+  "notes": "Browse reserves 150px: 6 rows + large blank when nothing selected 40-store; 142 raw apt section categories (Ubuntu)."
+ },
+ {
+  "id": "S13-053",
+  "verdict": "FAIL",
+  "evidence": "hello 17904->1105->331->7, no-results, Esc clears STORE_SEARCH count=89820.",
+  "notes": "Ctrl+A+BackSpace deletes 1 char only."
+ },
+ {
+  "id": "S13-054",
+  "verdict": "PASS",
+  "evidence": "Sort cycle 1->2->0->1->2 live.",
+  "notes": ""
+ },
+ {
+  "id": "S13-055",
+  "verdict": "FAIL",
+  "evidence": "hello detail: version/section/description/icon/screenshots empty state.",
+  "notes": "Small pkg '0.0 MB download' not KB; Install/Preview gap where Remove would be."
+ },
+ {
+  "id": "S13-056",
+  "verdict": "PASS",
+  "evidence": "GUI Preview sheet 1 change; CLI --preview 0ad 17 changes incl all deps STORE_PREVIEW_OK changes=17.",
+  "notes": "apt -s synchronous in GUI."
+ },
+ {
+  "id": "S13-057",
+  "verdict": "UNTESTABLE",
+  "evidence": "Install hello honest STORE_PK_FAILED no system bus, alive.",
+  "notes": "No system D-Bus/PackageKit/polkit; host packages not installed."
+ },
+ {
+  "id": "S13-058",
+  "verdict": "UNTESTABLE",
+  "evidence": "Code: remove: calls PackageKit directly.",
+  "notes": "Actual remove untestable. DEFECT: no app confirm/dependency preview; any Markhor app pkg=markhor so Remove could remove whole desktop after polkit."
+ },
+ {
+  "id": "S13-059",
+  "verdict": "FAIL",
+  "evidence": "Installed tab 41 apps, real dpkg versions/sizes.",
+  "notes": "Seeded Markhor detail 'markhor version - 0.0MB Not installed' + Install; all Markhor apps share pkg=markhor detail/remove. Dev-state caveat, shared-pkg bug real."
+ },
+ {
+  "id": "S13-060",
+  "verdict": "UNTESTABLE",
+  "evidence": "Updates 163 via apt, Refresh STORE_REFRESH started, Update/Update All buttons, honest source.",
+  "notes": "Update one/all needs PackageKit/QEMU snapshot. No confirm for Update All in code."
+ },
+ {
+  "id": "S13-061",
+  "verdict": "FAIL",
+  "evidence": "LIVE: Open on 2nd Installed row -> openapp:markhor LAUNCH_OK app=Calculator 45d.",
+  "notes": "Open keyed by package, finds first app with pkg=markhor; every Markhor app opens Calculator."
+ },
+ {
+  "id": "S13-062",
+  "verdict": "PASS",
+  "evidence": "Uninstalled context menu 3 items live; code installed Open/Remove/View Details/Preview, uninstalled Install/View/Preview.",
+  "notes": ""
+ },
+ {
+  "id": "S13-063",
+  "verdict": "FAIL",
+  "evidence": "PackageKit unavailable honest; --preview no-such-pkg-xyz123 => STORE_PREVIEW_OK changes=0 rc=0.",
+  "notes": "Broken/nonexistent package reported as 0 changes, apt error swallowed. Offline/apt-locked not simulated (host apt untouched)."
+ },
+ {
+  "id": "S13-064",
+  "verdict": "UNTESTABLE",
+  "evidence": "Code pk_cancel_current + Cancel buttons in busy UI.",
+  "notes": "No PackageKit transaction to cancel."
+ },
+ {
+  "id": "S13-065",
+  "verdict": "PASS",
+  "evidence": "libboost long names, list scroll offset624/9234.",
+  "notes": ""
+ },
+ {
+  "id": "S13-066",
+  "verdict": "FAIL",
+  "evidence": "Dark, resize, lists live.",
+  "notes": "Font20: Browse/Installed overlap, package name/subtitle overlap every row, status truncated 81-dark-font20-store."
+ },
+ {
+  "id": "S13-067",
+  "verdict": "PASS",
+  "evidence": "Launch 0.32-0.39s xfce4-terminal+tmux+zsh, Pro dark/Basic config, close/reopen. Xvfb :94 1280x720, taskset -c 0,1, demo Alex /tmp/auditD/home; NOT true 2-core/4GB QEMU, timings warm unless stated.",
+  "notes": "Window title 'Terminal -'. xfce4-terminal only Recommends in packaging - --no-install-recommends breaks Terminal, no fallback."
+ },
+ {
+  "id": "S13-068",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+T under WM, Dock click, Minder Open Terminal Here correct cwd.",
+  "notes": ""
+ },
+ {
+  "id": "S13-069",
+  "verdict": "PASS",
+  "evidence": "Settings termprof:basic (#ffffff/#1d1d1f) and pro (#000000/#f5f5f7, darkness0.720) written terminalrc+xfconf+terminal.toml.",
+  "notes": ""
+ },
+ {
+  "id": "S13-070",
+  "verdict": "PASS",
+  "evidence": "Settings termmenu -> show_menubar=true, new terminal 755x479 vs 452, menubar 82-terminal-menubar; hidden default proven earlier.",
+  "notes": ""
+ },
+ {
+  "id": "S13-071",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+T new tab, 2 tmux sessions, 62-terminal-tab.",
+  "notes": "Tabs titled 'Untitled', first tab red text."
+ },
+ {
+  "id": "S13-072",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Alt+D 40x24+39x24 panes; Ctrl+Alt+E 3 panes 39x12/39x11 (tmux list-panes).",
+  "notes": ""
+ },
+ {
+  "id": "S13-073",
+  "verdict": "PASS",
+  "evidence": "Paste PASTED_OK file, copy Ctrl+Shift+A/C clipboard contained session, scrollback, resize 700x400, red colour+checkmark unicode, seq output.",
+  "notes": ""
+ },
+ {
+  "id": "S13-074",
+  "verdict": "FAIL",
+  "evidence": "zsh prompt+Last login, commands ok; bash rcfile BASH_OK PS1 mac-style.",
+  "notes": "zsh HISTFILE empty (ZDOTDIR=assets/shell) => no history persistence; ttys000 always (tty basename never pts/*)."
+ },
+ {
+  "id": "S13-075",
+  "verdict": "FAIL",
+  "evidence": "Config cursor_blink=false padding_px=24 -> MiscCursorBlinks=FALSE, gtk.css vte padding24px after reapply.",
+  "notes": "No Settings UI for cursor blink or padding (only profile+menubar); config-file only."
+ },
+ {
+  "id": "S13-076",
+  "verdict": "PASS",
+  "evidence": "sleep30 Ctrl+C -> AFTER_CTRLC; close with sleep60 clean, no tmux server/orphan sleep.",
+  "notes": "No 'process running' warning on close."
+ },
+ {
+  "id": "S13-077",
+  "verdict": "PASS",
+  "evidence": "Resize, WM framed, Dark Pro, scrollbar; close clean.",
+  "notes": "Per-app maximise/Place/font20 not re-driven; terminal font from profile metrics."
+ },
+ {
+  "id": "S13-078",
+  "verdict": "PASS",
+  "evidence": "Launch 0.13s RSS32MB NOTES_READY, Light/Dark, close/reopen. Xvfb :94 1280x720, taskset -c 0,1, demo Alex /tmp/auditD/home; NOT true 2-core/4GB QEMU, timings warm unless stated.",
+  "notes": ""
+ },
+ {
+  "id": "S13-079",
+  "verdict": "FAIL",
+  "evidence": "Ctrl+N, type, autosave to disk, reopen, delete->.trash, CLI --list.",
+  "notes": "New note prefilled 'Untitled Note\\n' cursor at end: every note title stays Untitled Note unless manually deleted 51c."
+ },
+ {
+  "id": "S13-080",
+  "verdict": "PASS",
+  "evidence": "Work, Work/Projects subfolder, rename Work->Job, move note NOTES_MOVE, delete folder notes to .trash.",
+  "notes": ""
+ },
+ {
+  "id": "S13-081",
+  "verdict": "PASS",
+  "evidence": "Ctrl+Shift+P NOTES_PIN pinned=true, meta persisted, PINNED section.",
+  "notes": ""
+ },
+ {
+  "id": "S13-082",
+  "verdict": "PASS",
+  "evidence": "Ctrl+F zebra content search live 51b, Esc.",
+  "notes": ""
+ },
+ {
+  "id": "S13-083",
+  "verdict": "PASS",
+  "evidence": "Meta sort created/title/edited each rendered alive shots 55b-*; global-menu code-wiring labelled.",
+  "notes": "No in-window sort control; panel global menu not driven."
+ },
+ {
+  "id": "S13-084",
+  "verdict": "PASS",
+  "evidence": "Bold **, italic *, heading ##, checklist - [ ], bullet, table inserted+rendered, image ![sunset] rendered; Markdown on disk verified.",
+  "notes": "Font20 toolbar He.../Ch.../Bul.../Ta.../Exp... and sidebar overlaps 81."
+ },
+ {
+  "id": "S13-085",
+  "verdict": "FAIL",
+  "evidence": "24 grid clicks on checkbox: no toggle, file unchanged.",
+  "notes": "HIGH dead feature: editor hit pushed last, hits.at() rev => editor always wins over check:<offset>. markhor-notes main.rs:3115 vs 3046."
+ }
+]

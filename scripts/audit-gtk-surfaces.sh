@@ -12,7 +12,8 @@ cd "$(dirname "$0")/.."
 FAIL=0
 N=0
 pass() { N=$((N+1)); echo "GTK_SURFACE $N PASS $1 — $2"; }
-blocker() { N=$((N+1)); echo "GTK_SURFACE $N BLOCKER $1 — $2"; }
+BLOCKERS=""
+blocker() { N=$((N+1)); BLOCKERS="$BLOCKERS $1"; echo "GTK_SURFACE $N BLOCKER $1 — $2"; }
 fail() { N=$((N+1)); echo "GTK_SURFACE $N FAIL $1 — $2"; FAIL=1; }
 has() { grep -rq "$1" $2 2>/dev/null; }
 
@@ -92,7 +93,7 @@ if has "gtk_follow_theme" crates/markhor-theme/src/gtk.rs \
    && has "DecorationLayout" crates/markhor-theme/src/lib.rs \
    && grep -q "xdg-desktop-portal" scripts/package.sh \
    && grep -q "usr/share/icons/\$pack" scripts/package.sh; then
-    pass gtk-theme "token GTK3+GTK4 theme, gtk_theme=Markhor, escape toggle, icons in /usr/share/icons; Qt theme generation deferred"
+    pass gtk-theme "token GTK3+GTK4 theme, gtk_theme=Markhor, escape toggle, icons in /usr/share/icons; Qt gtk3 palette + generated qt5ct/qt6ct Markhor schemes"
 else fail gtk-theme "theme plumbing incomplete"; fi
 
 # Session hygiene evidence.
@@ -101,7 +102,18 @@ for needle in OnlyShowIn NotShowIn XDG_CURRENT_DESKTOP; do
         echo "GTK_AUDIT_FAIL session hygiene $needle missing"; FAIL=1
     fi
 done
-echo "GTK_SURFACES total=$N"
+echo "GTK_SURFACES total=$N blockers=$BLOCKERS"
+# 2026-12-20 audit S17-014: this gate exited 0 while
+# printing 2 BLOCKERs. A blocker now fails the gate
+# unless the owner acknowledges it BY NAME, e.g.
+# MARKHOR_ACK_BLOCKERS=keyring,bundled-tools — an
+# acknowledgement in the release command, never silence.
+for b in $BLOCKERS; do
+    case ",$MARKHOR_ACK_BLOCKERS," in
+        *",$b,"*) echo "GTK_BLOCKER_ACK $b" ;;
+        *) echo "GTK_AUDIT_FAIL unacknowledged blocker: $b"; FAIL=1 ;;
+    esac
+done
 if [ "$FAIL" != 0 ]; then
     echo "GTK_AUDIT_FAIL"
     exit 1

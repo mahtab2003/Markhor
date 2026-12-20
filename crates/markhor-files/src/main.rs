@@ -96,7 +96,7 @@ const QL_TEXT_CAP: usize = 4 * 1024 * 1024;
 /// clamped at both ends. Layout is identical when
 /// four or fewer apps exist (no thumb).
 const INFO_OW_VISIBLE: i32 = 4;
-fn info_ow_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
+fn info_ow_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height.min(30) }
 
 fn info_ow_max(total: usize) -> i32 {
     (total as i32 - INFO_OW_VISIBLE).max(0)
@@ -495,7 +495,15 @@ fn toolbar_text_geometry(
         ws.copy_from_slice(&bounded);
         (ws, w - pad - total)
     };
-    let row2_avail = (w - tx - pad).max(0);
+    // Audit S13-014: the scope chip only appeared >=1024 and
+    // the field vanished <900 (invisible Ctrl+F filtering).
+    // From 820 px the chip + field are reserved FIRST and the
+    // action buttons bound into what is left; below that the
+    // painter shows a full-row search overlay while searching.
+    let search_reserve = if w >= 820 {
+        chip_w + gap + if w >= 1024 { 190 } else { 132 } + gap
+    } else { 0 };
+    let row2_avail = (w - tx - pad - search_reserve).max(0);
     let row2: Vec<i32> = if has_selection {
         markhor_appkit::bounded_button_row_gap(
             &natural_row2, row2_avail, gap, m)
@@ -516,20 +524,9 @@ fn toolbar_text_geometry(
     } else {
         tx + new_folder_w
     };
-    let (mut search_w, mut chip_shown) = (0, false);
-    if w >= 900 {
-        let wide = w >= 1024;
-        search_w = if wide { 190 } else { 150 };
-        if wide {
-            let avail = w - pad - (buttons_end + gap);
-            if avail >= chip_w + gap + 96 {
-                chip_shown = true;
-                search_w = search_w.min(avail - chip_w - gap);
-            } else {
-                search_w = search_w.min(avail.max(0));
-            }
-        }
-    }
+    let (search_w, chip_shown) = if w >= 820 {
+        (if w >= 1024 { 190 } else { 132 }, true)
+    } else { (0, false) };
     ToolbarText {
         view_ws,
         view_x0,
@@ -673,6 +670,140 @@ fn ql_wrap_lines(raw: &[String], max_w: f64, measure: &dyn Fn(&str) -> f64) -> V
     out
 }
 
+
+/// Audit 2026-12-20 D: a rename must never replace another
+/// item. `fs::rename` on Unix silently unlinks an existing
+/// destination, so existence (including a dangling symlink,
+/// hence symlink_metadata) is checked here and every invalid
+/// name gets a user-visible reason instead of silence.
+fn rename_target(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let name = new_name.trim();
+    if name.is_empty() { return Err("Name cannot be empty".into()); }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(format!("“{}” is not a valid file name", name));
+    }
+    let target = path.parent().map(|d| d.join(name))
+        .ok_or_else(|| "This item cannot be renamed".to_string())?;
+    if target != path && std::fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("“{}” already exists — rename cancelled, nothing was replaced", name));
+    }
+    Ok(target)
+}
+
+/// Binary sniff for Quick Peek / content search: a NUL in the
+/// first chunk, or a high share of control bytes, means the
+/// bytes are not text worth painting as glyphs.
+fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.is_empty() { return false; }
+    if sample.contains(&0) { return true; }
+    let ctrl = sample.iter().filter(|b| **b < 0x09 || (0x0e..0x20).contains(*b)).count();
+    ctrl * 10 > sample.len()
+}
+
+/// Column view folders: every ancestor folder ITSELF (the old
+/// code pushed each ancestor's parent, so the immediate parent
+/// column was missing), each selecting the next folder down,
+/// then the current folder selecting the current entry.
+fn column_dirs(dir: &Path, selected: Option<PathBuf>) -> Vec<(PathBuf, Option<PathBuf>, bool)> {
+    let mut cumulative: Vec<PathBuf> = Vec::new();
+    let mut current = PathBuf::new();
+    for c in dir.components() { current.push(c.as_os_str()); cumulative.push(current.clone()); }
+    if cumulative.is_empty() { cumulative.push(dir.to_path_buf()); }
+    let n = cumulative.len();
+    cumulative.iter().enumerate().map(|(i, d)| {
+        if i + 1 < n { (d.clone(), Some(cumulative[i + 1].clone()), false) }
+        else { (d.clone(), selected.clone(), true) }
+    }).collect()
+}
+
+/// Human kind for Get Info (was the raw mime subtype: "plain").
+fn friendly_kind(mime: &str) -> String {
+    let known = match mime {
+        "text/plain" => "Plain text", "text/markdown" => "Markdown",
+        "text/html" => "Web page", "application/pdf" => "PDF document",
+        "image/png" => "PNG image", "image/jpeg" => "JPEG image",
+        "image/gif" => "GIF image", "image/svg+xml" => "SVG image",
+        "audio/mpeg" => "MP3 audio", "video/mp4" => "MP4 video",
+        "application/zip" => "ZIP archive",
+        "application/octet-stream" => "File",
+        "inode/directory" => "Folder",
+        _ => "",
+    };
+    if !known.is_empty() { return format!("{} ({})", known, mime); }
+    let sub = mime.rsplit('/').next().unwrap_or(mime)
+        .trim_start_matches("x-").replace(['-', '_', '+'], " ");
+    let mut c = sub.chars();
+    let title = match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => "File".into() };
+    format!("{} ({})", title, mime)
+}
+
+/// Get Info height that fits the screen with the panel, title
+/// bar and Dock (fixed 620 ran off a 720p screen: Close and
+/// Open With were unreachable). Content is laid out to fit the
+/// compact height; taller screens just get breathing room.
+fn info_height(screen_h: i32) -> i32 { (screen_h - 200).clamp(500, 620) }
+
+/// Sidebar minimum that keeps "Documents"/"Smart Folders"
+/// whole at large text (190 px truncated them at font 20).
+fn min_sidebar_w(font_size: f64, floor: i32) -> i32 {
+    floor.max(190 + ((font_size - 11.0).max(0.0) * 8.0).round() as i32)
+}
+
+/// Move a pinned favourite one step; order is the Vec order,
+/// persisted as-is (was a HashSet re-sorted on every paint).
+fn move_favourite(favs: &mut Vec<PathBuf>, path: &Path, delta: i32) -> bool {
+    let Some(i) = favs.iter().position(|p| p == path) else { return false };
+    let j = i as i32 + delta;
+    if j < 0 || j as usize >= favs.len() { return false; }
+    favs.swap(i, j as usize); true
+}
+
+/// Rubber-band rect (normalised) and hit intersection.
+fn lasso_rect(a: (i32, i32), b: (i32, i32)) -> (i32, i32, i32, i32) {
+    (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
+}
+fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Content search supplement: text files under `base` whose
+/// contents contain the query (case-insensitive). Bounded —
+/// depth, file size, scanned count and result limit — so a
+/// keystroke in a big tree cannot hang the window; binary
+/// files and (unless shown) dotfiles are skipped.
+fn content_matches(base: &Path, query: &str, limit: usize, show_hidden: bool) -> Vec<PathBuf> {
+    let q = query.to_lowercase();
+    if q.chars().count() < 2 { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut stack = vec![(base.to_path_buf(), 0u32)];
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= limit || scanned >= 4000 { break; }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if out.len() >= limit || scanned >= 4000 { break; }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !show_hidden && name.starts_with('.') { continue; }
+            let path = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
+            if md.file_type().is_symlink() { continue; }
+            if md.is_dir() {
+                if depth < 6 { stack.push((path, depth + 1)); }
+            } else if md.len() <= 1_048_576 {
+                scanned += 1;
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if !looks_binary(&bytes)
+                        && String::from_utf8_lossy(&bytes).to_lowercase().contains(&q) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Load the full Quick Peek preview text for `path`
 /// (PDF via pdftotext, all pages), as raw lines. Capped
 /// at QL_TEXT_CAP bytes with an honest truncation line
@@ -688,6 +819,15 @@ fn ql_load_text(path: &Path, ext: &str) -> Vec<String> {
         let read = std::fs::File::open(path)
             .and_then(|f| f.take((QL_TEXT_CAP + 1) as u64).read_to_end(&mut buf));
         match read {
+            // Binary files get an honest no-preview state, not
+            // a page of replacement glyphs (audit S13-022).
+            Ok(_) if looks_binary(&buf) => return vec![
+                "No preview available for this kind of file.".into(),
+                String::new(),
+                format!("{} · {} — press Cmd+O to open it in its app.",
+                    friendly_kind(&mime_of(path)),
+                    fmt_bytes(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))),
+            ],
             Ok(_) => String::from_utf8_lossy(&buf).to_string(),
             Err(_) => String::new(),
         }
@@ -758,15 +898,15 @@ fn meta_path() -> PathBuf {
     markhor_core::data_dir().join("files.json")
 }
 
-fn load_meta() -> (std::collections::HashSet<PathBuf>, std::collections::BTreeMap<String, Vec<String>>) {
-    let mut favourites = std::collections::HashSet::new();
+fn load_meta() -> (Vec<PathBuf>, std::collections::BTreeMap<String, Vec<String>>) {
+    let mut favourites: Vec<PathBuf> = Vec::new(); // ordered: pin order / user reorder
     let mut tags = std::collections::BTreeMap::new();
     if let Ok(text) = std::fs::read_to_string(meta_path()) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(items) = value.get("favourites").and_then(|v| v.as_array()) {
                 for item in items {
                     if let Some(path) = item.as_str() {
-                        favourites.insert(PathBuf::from(path));
+                        let p = PathBuf::from(path); if !favourites.contains(&p) { favourites.push(p); }
                     }
                 }
             }
@@ -786,12 +926,12 @@ fn load_meta() -> (std::collections::HashSet<PathBuf>, std::collections::BTreeMa
     (favourites, tags)
 }
 
-fn read_entries_for(dir: &Path) -> Vec<Entry> {
+fn read_entries_for(dir: &Path, show_hidden: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
+            if !show_hidden && name.starts_with('.') {
                 continue;
             }
             entries.push(Entry { is_dir: e.path().is_dir(), name, path: e.path(), size: 0, mtime: 0 });
@@ -1102,11 +1242,29 @@ fn fmt_unix_time(secs: i64) -> String {
     if secs <= 0 {
         return "—".into();
     }
+    // Local wall clock via libc localtime_r (honours TZ and
+    // DST for the timestamp itself; the old civil-from-days
+    // math showed UTC — 17:36 PKT read 12:36). Falls back to
+    // UTC civil only if localtime_r refuses the value.
+    #[repr(C)]
+    struct Tm { tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32,
+        tm_year: i32, tm_wday: i32, tm_yday: i32, tm_isdst: i32,
+        tm_gmtoff: i64, tm_zone: *const std::ffi::c_char }
+    extern "C" { fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm; }
+    let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0,
+        tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0,
+        tm_zone: std::ptr::null() };
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if unsafe { !localtime_r(&secs, &mut tm).is_null() } {
+        return format!("{} {} {}, {:02}:{:02}",
+            months[(tm.tm_mon.clamp(0, 11)) as usize], tm.tm_mday, tm.tm_year + 1900,
+            tm.tm_hour, tm.tm_min);
+    }
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (h, mi) = (rem / 3600, (rem % 3600) / 60);
     let d = markhor_appkit::civil_from_days(days);
-    format!("{} {} {}, {:02}:{:02}", ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(d.m.clamp(1, 12) - 1) as usize], d.d, d.y, h, mi)
+    format!("{} {} {}, {:02}:{:02}", months[(d.m.clamp(1, 12) - 1) as usize], d.d, d.y, h, mi)
 }
 
 /// Apps that declare a mime type in their .desktop (Open With).
@@ -1614,7 +1772,7 @@ struct Files {
     last_side_scroll: std::time::Instant,
     side_log: String,
     view: FilesView,
-    favourites: std::collections::HashSet<PathBuf>,
+    favourites: Vec<PathBuf>,
     tags: std::collections::BTreeMap<String, Vec<String>>,
     // Item I1/I2 state.
     menu: markhor_appkit::ContextMenu,
@@ -1626,6 +1784,10 @@ struct Files {
     search_cursor: usize,
     search_focus: bool,
     search_recursive: bool,
+    show_hidden: bool,
+    search_all_selected: bool,
+    info_h: i32,
+    lasso: Option<((i32, i32), (i32, i32), std::collections::BTreeSet<usize>)>,
     rename: Option<(usize, markhor_appkit::TextEdit)>,
     info_win: Option<x11rb::protocol::xproto::Window>,
     info_path: Option<PathBuf>,
@@ -2107,6 +2269,9 @@ enum Dialog {
     /// (blank = Everywhere), tag (blank = none). Tab cycles
     /// the fields, Enter saves, Esc cancels.
     Smart { idx: Option<usize>, fields: Vec<markhor_appkit::TextEdit>, focus: usize, error: String },
+    /// Read-only reference sheet (Keyboard Shortcuts): rows in
+    /// two columns with one Done button — not a delete confirm.
+    Info { title: String, rows: Vec<(String, String)> },
 }
 
 /// Column-view entry hit actions: `colentry:<idx>` for the
@@ -2158,6 +2323,9 @@ struct Drag {
     /// Column click deferred to release: run this action on a
     /// plain click that never became an active drag.
     pending_click: Option<String>,
+    /// Plain press inside a multi-selection: collapse to this
+    /// item on release if the press never became a drag.
+    pending_single: Option<usize>,
     /// Pointer position in root coordinates (XDND speaks root
     /// coords; `cur` stays window-local for intra-window hits).
     root_cur: (i32, i32),
@@ -3009,13 +3177,29 @@ impl Files {
         let Some((idx, edit)) = self.rename.take() else { return };
         let Some(e) = self.entries.get(idx).cloned() else { return };
         let new_name = edit.text.trim().to_string();
-        if new_name.is_empty() || new_name == e.name || new_name.contains('/') {
+        if new_name == e.name {
             return;
         }
-        let target = e.path.parent().map(|p| p.join(&new_name)).unwrap_or_default();
+        // Collision / invalid names are refused with a visible
+        // reason — never a silent
+        // overwrite (audit S13-017, live data loss) or a
+        // silent no-op.
+        let target = match rename_target(&e.path, &new_name) {
+            Ok(t) => t,
+            Err(why) => {
+                println!("FILES_RENAME_REFUSED name={} why={}", new_name, why);
+                self.set_status(why);
+                let _ = edit;
+                return;
+            }
+        };
         match std::fs::rename(&e.path, &target) {
             Ok(()) => {
                 println!("FILES_RENAMED {} -> {}", e.name, new_name);
+                if let Some(f) = self.favourites.iter_mut().find(|p| **p == e.path) {
+                    *f = target.clone();
+                    self.save_meta();
+                }
                 self.push_undo("rename", Undo::Rename { from: e.path.clone(), to: target.clone() });
                 self.set_status(format!("Renamed to {}", new_name));
                 self.refresh();
@@ -3277,6 +3461,14 @@ impl Files {
         } else {
             vec![e.path.clone()]
         };
+        // Fit the screen (panel + title bar + Dock): fixed
+        // 620 at y=140 ran off 720p and under the Dock.
+        let (_, screen_h) = markhor_x11::screen_size(&self.conn, self.screen);
+        self.info_h = info_height(screen_h as i32);
+        if let Some(win) = self.info_win {
+            let _ = self.conn.configure_window(win, &ConfigureWindowAux::new()
+                .x(240).y(36).width(440u32).height(self.info_h as u32));
+        }
         if self.info_win.is_none() {
             let root = markhor_x11::root(&self.conn, 0);
             // Screen index: the Files window lives on the
@@ -3285,9 +3477,9 @@ impl Files {
                 &self.conn,
                 root,
                 240,
-                140,
+                36,
                 440,
-                620,
+                self.info_h as u16,
                 EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION | EventMask::KEY_PRESS
                     | EventMask::EXPOSURE,
@@ -3428,7 +3620,7 @@ impl Files {
         }
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let (iw, ih) = (440, 620);
+        let (iw, ih) = (440, self.info_h);
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, iw, ih).expect("info surface");
         self.info_hits.clear();
         let items: Vec<InfoItem> = paths
@@ -3494,11 +3686,11 @@ impl Files {
             let vx = info_value_x(key_w, m.label_control_gap);
             let log = format!("key_w={} value_x={} font_size_x10={}", key_w, vx, (m.font_size * 10.0).round() as i32);
             if log != self.info_keys_log { println!("FILES_INFO_KEYS {}", log); self.info_keys_log = log; }
-            let mut y = 112.0;
+            let mut y = 100.0;
             for (k, v) in rows {
                 markhor_render::draw_text_box_vcenter(&ctx, 20.0, y - 14.0, info_header_max_w(vx, 20.0, m.spacing_sm), 28.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &k, false);
                 markhor_render::draw_text_box(&ctx, vx as f64, y - 13.0, (420 - vx) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &v, false);
-                y += m.list_row_height as f64;
+                y += (m.list_row_height.min(28)) as f64;
             }
             y += m.spacing_sm as f64;
             markhor_render::draw_text_box(&ctx, 20.0, y, info_header_max_w(iw, 20.0, m.spacing_lg), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Selected", false);
@@ -3546,7 +3738,7 @@ impl Files {
         let Some(path) = self.info_path.clone() else { return };
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let (iw, ih) = (440, 620);
+        let (iw, ih) = (440, self.info_h);
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, iw, ih).expect("info surface");
         self.info_hits.clear();
         {
@@ -3575,7 +3767,7 @@ impl Files {
             }
             markhor_render::draw_text_box(&ctx, 84.0, 24.0, 336.0, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &name, false);
             let mime = mime_of(&path);
-            let kind = if is_dir { "Folder".to_string() } else { format!("{} ({})", mime.rsplit('/').next().unwrap_or("file"), mime) };
+            let kind = if is_dir { "Folder".to_string() } else { friendly_kind(&mime) };
             // v0.0.111: boxed kind line (was unbounded
             // draw_text; a long mime kind ran past the
             // window edge).
@@ -3621,20 +3813,21 @@ impl Files {
             let vx = info_value_x(key_w, m.label_control_gap);
             let log = format!("key_w={} value_x={} font_size_x10={}", key_w, vx, (m.font_size * 10.0).round() as i32);
             if log != self.info_keys_log { println!("FILES_INFO_KEYS {}", log); self.info_keys_log = log; }
-            let mut y = 104.0;
+            let mut y = 92.0;
+            let row_pitch = (m.list_row_height.min(27)) as f64;
             for (k, v) in rows {
                 markhor_render::draw_text_box(&ctx, 20.0, y, info_header_max_w(vx, 20.0, m.spacing_sm), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &k, false);
                 markhor_render::draw_text_box(&ctx, vx as f64, y - 13.0, (420 - vx) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &v, false);
-                y += m.list_row_height as f64;
+                y += row_pitch;
             }
             // Full path + Copy Path.
             markhor_render::draw_text_box(&ctx, 20.0, y, info_header_max_w(vx, 20.0, m.spacing_sm), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Path", false);
             markhor_render::draw_text_box(&ctx, vx as f64, y - 13.0, (420 - vx) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &path.to_string_lossy(), false);
-            y += m.comfortable_row_height as f64;
+            y += (m.comfortable_row_height.min(30)) as f64;
             markhor_render::fill_rounded(&ctx, vx as f64, y - 16.0, 110.0, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
             markhor_render::draw_text_box_vcenter(&ctx, vx as f64, y - 16.0, 110.0, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Copy Path", true);
             self.info_hits.push(Hit { x: vx, y: (y - 16.0) as i32, w: 110, h: 26, action: "info:copy-path".into() });
-            y += m.list_row_height as f64;
+            y += 24.0;
             // Open With chooser: real apps for the mime type first,
             // then other installed apps; choosing persists the
             // default to mimeapps.list. v0.0.100: the full list
@@ -3642,7 +3835,7 @@ impl Files {
             // scrolling in row units with a gutter thumb.
             if !is_dir {
                 markhor_render::draw_text_box(&ctx, 20.0, y, info_header_max_w(iw, 20.0, m.spacing_lg), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Open With", false);
-                y += m.spacing_md as f64;
+                y += 8.0;
                 let apps = merge_open_with(
                     open_with_apps(&mime).into_iter().map(|(_, a)| a).collect(),
                     all_apps(),
@@ -3698,7 +3891,7 @@ impl Files {
                     self.info_ow_list_y as f64
                         + (apps.len().min(INFO_OW_VISIBLE as usize) as f64) * info_ow_pitch(&m) as f64
                 };
-                markhor_render::draw_text_box(&ctx, 128.0, note_y + 12.0, info_header_max_w(iw, 128.0, m.spacing_lg), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Choosing sets the default for this kind.", false);
+                markhor_render::draw_text_box(&ctx, 128.0, note_y + 6.0, info_header_max_w(iw, 128.0, m.spacing_lg), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Choosing sets the default for this kind.", false);
             }
             // Close button.
             markhor_render::fill_rounded(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, m.control_radius, t.colors.c(&t.colors.accent));
@@ -3808,6 +4001,32 @@ impl Files {
         println!("FILES_MENU_TAB index={}", idx);
     }
 
+    /// Sidebar row menu (audit S13-038: Places used to get the
+    /// empty-space file menu). Pinned rows also reorder/remove.
+    fn open_sidebar_menu(&mut self, action: &str, rx: i32, ry: i32) {
+        use markhor_appkit::MenuItem;
+        let mut items = vec![MenuItem::new("Open", &format!("ctx:side-open:{}", action))];
+        if let Some(path) = action.strip_prefix("favgo:") {
+            let p = PathBuf::from(path);
+            if self.favourites.contains(&p) {
+                let i = self.favourites.iter().position(|x| x == &p).unwrap_or(0);
+                items.push(MenuItem::separator());
+                items.push(if i > 0 { MenuItem::new("Move Up", &format!("ctx:fav-up:{}", path)) } else { MenuItem::disabled("Move Up", "noop") });
+                items.push(if i + 1 < self.favourites.len() { MenuItem::new("Move Down", &format!("ctx:fav-down:{}", path)) } else { MenuItem::disabled("Move Down", "noop") });
+                items.push(MenuItem::new("Remove from Pinned", &format!("ctx:fav-remove:{}", path)));
+            }
+            if p.is_dir() {
+                items.push(MenuItem::new("Open Terminal Here", &format!("ctx:side-terminal:{}", path)));
+            }
+        }
+        if action == "place:Trash" {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Empty Trash…", "ctx:empty-trash"));
+        }
+        self.menu.open(&self.conn, rx, ry, items);
+        println!("FILES_MENU_SIDEBAR action={}", action);
+    }
+
     fn open_space_menu(&mut self, rx: i32, ry: i32) {
         use markhor_appkit::MenuItem;
         if self.in_trash {
@@ -3869,6 +4088,7 @@ impl Files {
             MenuItem::submenu("View Options", sizes),
             MenuItem::submenu("Sort By", self.sort_items()),
             MenuItem::submenu("Group By", self.group_items()),
+            MenuItem::checked("Show Hidden Files", "toggle-hidden", self.show_hidden),
             MenuItem::new("Get Info", "ctx:info-dir"),
         ];
         self.menu.open(&self.conn, rx, ry, items);
@@ -3903,6 +4123,21 @@ impl Files {
 
     fn files_menu_action(&mut self, action: &str) {
         let Some(a) = action.strip_prefix("ctx:") else { return };
+        if let Some(rest) = a.strip_prefix("side-open:") { self.act(&rest.to_string()); return; }
+        if let Some(rest) = a.strip_prefix("side-terminal:") { self.open_terminal_here(PathBuf::from(rest)); return; }
+        for (prefix, delta) in [("fav-up:", -1), ("fav-down:", 1)] {
+            if let Some(rest) = a.strip_prefix(prefix) {
+                if move_favourite(&mut self.favourites, &PathBuf::from(rest), delta) {
+                    self.save_meta();
+                    println!("FILES_FAVOURITE_ORDER {}", self.favourites.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join(","));
+                }
+                self.draw(); return;
+            }
+        }
+        if let Some(rest) = a.strip_prefix("fav-remove:") {
+            self.favourites.retain(|p| p != &PathBuf::from(rest));
+            self.save_meta(); self.draw(); return;
+        }
         if a == "new-tab" {
             self.new_tab();
             return;
@@ -4190,14 +4425,23 @@ impl Files {
         } else if !self.search_text.is_empty() && (self.search_recursive || self.search_everywhere) {
             // Recursive search: This Folder, or Everywhere (home).
             let base = if self.search_everywhere { home() } else { self.dir.clone() };
-            for p in markhor_search::search_files(&base, &self.search_text, 200) {
+            let mut found = markhor_search::search_files(&base, &self.search_text, 200);
+            if !self.show_hidden {
+                found.retain(|p| !p.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.') && c.as_os_str().len() > 1));
+            }
+            // Content matches too (audit: filename-only search
+            // missed the word inside the file), bounded.
+            for p in content_matches(&base, &self.search_text, 200, self.show_hidden) {
+                if !found.contains(&p) { found.push(p); }
+            }
+            for p in found {
                 self.entries.push(mk(p));
             }
             println!("FILES_SEARCH_RECURSIVE dir={} q={} results={} everywhere={}", base.to_string_lossy(), self.search_text, self.entries.len(), self.search_everywhere);
         } else if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
+                if !self.show_hidden && name.starts_with('.') {
                     continue;
                 }
                 if !self.search_text.is_empty() && !name.to_lowercase().contains(&self.search_text.to_lowercase()) {
@@ -4245,9 +4489,7 @@ impl Files {
 
     fn save_meta(&self) {
         let favourites: Vec<String> = {
-            let mut values: Vec<String> = self.favourites.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            values.sort();
-            values
+            self.favourites.iter().map(|p| p.to_string_lossy().to_string()).collect()
         };
         let value = serde_json::json!({
             "favourites": favourites,
@@ -4269,6 +4511,7 @@ impl Files {
             "sort_asc": self.sort_asc,
             "icon_size": self.icon_size,
             "group": self.group.map(|g| g.name()).unwrap_or("none"),
+            "show_hidden": self.show_hidden,
         });
         if let (Some(obj), Some(tabs)) = (value.as_object_mut(), self.tabset.ui_json().as_object()) {
             for (k, v) in tabs {
@@ -4587,9 +4830,7 @@ impl Files {
             for (label, path) in self.places() {
                 v.str(&label).str(&path.to_string_lossy());
             }
-            let mut favs: Vec<&PathBuf> = self.favourites.iter().collect();
-            favs.sort();
-            for p in favs {
+            for p in &self.favourites {
                 v.str(&p.to_string_lossy()).bool(p.is_dir());
             }
             for def in &self.smart.folders {
@@ -4612,7 +4853,7 @@ impl Files {
             v.i32(sw).i32(w).str(&self.dir.to_string_lossy()).bool(self.in_trash)
                 .str(self.view.name())
                 .str(&self.search_text).u64(self.search_cursor as u64)
-                .bool(self.search_focus).bool(self.search_everywhere);
+                .bool(self.search_focus).bool(self.search_everywhere).bool(self.search_all_selected).bool(self.show_hidden);
             match self.selected.and_then(|i| self.entries.get(i)) {
                 Some(e) => {
                     v.str(&e.path.to_string_lossy())
@@ -4807,7 +5048,7 @@ impl Files {
                 current.push(component.as_os_str());
                 if current != self.dir {
                     if let Some(parent) = current.parent() {
-                        for e in read_entries_for(parent) {
+                        for e in read_entries_for(parent, self.show_hidden) {
                             Self::hash_entry(&mut v, &e);
                         }
                     }
@@ -4881,7 +5122,15 @@ impl Files {
                     v.str(&f.text).u64(f.cursor as u64);
                 }
             }
+            Some(Dialog::Info { title, rows }) => {
+                v.str("info").str(title).u64(rows.len() as u64);
+            }
             None => { v.str(""); }
+        }
+        // Lasso rect repaints the overlay as it moves.
+        match &self.lasso {
+            Some((a, b, _)) => { v.i32(a.0).i32(a.1).i32(b.0).i32(b.1); }
+            None => { v.i32(-1); }
         }
         v.finish()
     }
@@ -5171,22 +5420,8 @@ impl Files {
         let col_w = 216;
         let gap = 8;
         let max_cols = ((w - gx0 - 8) / (col_w + gap)).max(1) as usize;
-        let mut cumulative: Vec<PathBuf> = Vec::new();
-        let mut current = PathBuf::new();
-        for component in self.dir.components() {
-            current.push(component.as_os_str());
-            cumulative.push(current.clone());
-        }
-        let mut cols: Vec<(PathBuf, Option<PathBuf>, bool)> = Vec::new();
-        for ancestor in cumulative {
-            if ancestor != self.dir {
-                if let Some(parent) = ancestor.parent() {
-                    cols.push((parent.to_path_buf(), Some(ancestor), false));
-                }
-            }
-        }
         let selected_path = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
-        cols.push((self.dir.clone(), selected_path, true));
+        let mut cols = column_dirs(&self.dir, selected_path);
         if cols.len() > max_cols {
             cols.drain(0..(cols.len() - max_cols));
         }
@@ -5194,7 +5429,7 @@ impl Files {
         let visible_rows = ((bottom - top) / 34).max(1) as usize;
         for (col_idx, (list_dir, selected_in_column, is_final)) in cols.into_iter().enumerate() {
             let x = gx0 + col_idx as i32 * (col_w + gap);
-            let entries = if is_final { self.entries.clone() } else { read_entries_for(&list_dir) };
+            let entries = if is_final { self.entries.clone() } else { read_entries_for(&list_dir, self.show_hidden) };
             let selected_row = selected_in_column.as_ref().and_then(|path| entries.iter().position(|e| &e.path == path));
             let start = match selected_row {
                 Some(row) if row >= visible_rows => row + 1 - visible_rows,
@@ -5672,8 +5907,7 @@ impl Files {
             ctx.clip();
             let mut y = sg.top - side_off;
             // Pinned user favourites (files.json), only when any.
-            let mut favourite_paths: Vec<PathBuf> = self.favourites.iter().cloned().collect();
-            favourite_paths.sort();
+            let favourite_paths: Vec<PathBuf> = self.favourites.clone();
             if !favourite_paths.is_empty() {
                 y += SIDEBAR_SECTION_LEAD;
                 section(&ctx, y, "Pinned");
@@ -5971,6 +6205,10 @@ impl Files {
                 let mut vx = tb.view_x0;
                 for (vi, (view, label)) in views.iter().enumerate() {
                     let (view, label) = (*view, *label);
+                    // Narrow: whole short labels, never "Colu…".
+                    let label = if tb.view_ws[vi] < 76 {
+                        match label { "Columns" => "Cols", "Gallery" => "Gal.", _ => label }
+                    } else { label };
                     let vw = tb.view_ws[vi];
                     let active = self.view == view;
                     markhor_render::fill_rounded(
@@ -6043,15 +6281,21 @@ impl Files {
                 // the "This Folder" recursive-scope chip. The
                 // scope is labelled in the status bar while a
                 // search runs.
-                if w >= 900 {
+                if tb.chip_shown || self.search_focus || !self.search_text.is_empty() {
                     // Wide windows get the full field + the
                     // "This Folder" scope chip; at 900–1023 px the
                     // field narrows and the chip is omitted so
                     // nothing overlaps the action buttons (the
                     // scope still shows in the status bar).
-                    let fw = tb.search_w;
+                    // Narrow overlay: search owns row 2 while
+                    // active, so filtering is never invisible.
+                    let overlay = !tb.chip_shown;
+                    if overlay {
+                        fill_rect(&ctx, tx as f64, ay as f64, (w - tx - tpad).max(0) as f64, 26.0, t.colors.c(&t.colors.background));
+                    }
+                    let fw = if overlay { (w - tx - tpad - tb.chip_w - tgap).max(80) } else { tb.search_w };
                     let fx = w - tpad - fw;
-                    if tb.chip_shown {
+                    if tb.chip_shown || overlay {
                         let chip_w = tb.chip_w;
                         let chip_x = fx - chip_w - tgap;
                         markhor_render::fill_rounded(&ctx, chip_x as f64, ay as f64, chip_w as f64, 26.0, m.control_radius, if self.search_everywhere { t.colors.c(&t.colors.selection).with_alpha(0.45) } else { t.colors.c(&t.colors.surface) });
@@ -6063,6 +6307,10 @@ impl Files {
                     if self.search_text.is_empty() && !self.search_focus {
                         markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Search", false);
                     } else {
+                        if self.search_all_selected && !self.search_text.is_empty() {
+                            let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &self.search_text);
+                            markhor_render::fill_rounded(&ctx, (fx + 8) as f64, (ay + 4) as f64, (tw + 4.0).min((fw - 16).max(0) as f64), 18.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.55));
+                        }
                         markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &self.search_text, false);
                         if self.search_focus {
                             let before: String = self.search_text.chars().take(self.search_cursor).collect();
@@ -6167,7 +6415,34 @@ impl Files {
             "goto" => { self.prompt(PromptKind::GoTo, "~/"); return; }
             "connect" => { self.prompt(PromptKind::Connect, "smb://"); return; }
             "shortcuts" => {
-                self.confirm("Keyboard Shortcuts", "Cmd/Ctrl+A select all · C/X/V copy/cut/paste · D duplicate · I Get Info · O open · Enter rename · Space Quick Peek · Delete trash · Shift+Cmd+Delete empty trash · Cmd+Shift+N new folder · Cmd+Shift+G go to folder · Cmd+F search · Cmd+Z undo · Cmd+1-4 views · Cmd+T new tab · Cmd+W close tab · Ctrl+Tab next tab · Cmd+Shift+S save search as smart folder · Cmd+Option+C copy path".into(), "noop");
+                let rows: Vec<(String, String)> = [
+                    ("Ctrl+A", "Select all"), ("Ctrl+C / X / V", "Copy / cut / paste"),
+                    ("Ctrl+D", "Duplicate"), ("Ctrl+I", "Get Info"),
+                    ("Ctrl+O", "Open"), ("Enter", "Rename"),
+                    ("Space", "Quick Peek"), ("Delete", "Move to Trash"),
+                    ("Shift+Ctrl+Delete", "Empty Trash"), ("Ctrl+Shift+N", "New folder"),
+                    ("Ctrl+Shift+G", "Go to folder"), ("Ctrl+K", "Connect to server"),
+                    ("Ctrl+F", "Search"), ("Ctrl+Z", "Undo"),
+                    ("Ctrl+1–4", "Icons / List / Columns / Gallery"),
+                    ("Ctrl+T / Ctrl+W", "New / close tab"), ("Ctrl+Tab", "Next tab"),
+                    ("Ctrl+Up", "Enclosing folder"), ("Ctrl+[ / Ctrl+]", "Back / forward"),
+                    ("Ctrl+Shift+.", "Show / hide hidden files"),
+                    ("Ctrl+H", "Show / hide hidden files"),
+                    ("Ctrl+Shift+S", "Save search as smart folder"),
+                    ("Ctrl+Alt+C", "Copy path"), ("Esc", "Clear search / selection"),
+                ].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+                self.dialog = Some(Dialog::Info { title: "Keyboard Shortcuts".into(), rows });
+                println!("FILES_SHORTCUTS");
+                self.draw();
+                return;
+            }
+            "toggle-hidden" => {
+                self.show_hidden = !self.show_hidden;
+                self.save_ui();
+                self.refresh();
+                self.set_status(if self.show_hidden { "Hidden files shown" } else { "Hidden files hidden" });
+                println!("FILES_HIDDEN shown={}", self.show_hidden);
+                self.draw();
                 return;
             }
             "noop" => { self.draw(); return; }
@@ -6345,10 +6620,10 @@ impl Files {
         } else if action == "fav-selected" {
             if let Some(entry) = self.selected.and_then(|i| self.entries.get(i)).cloned() {
                 let now_favourite = if self.favourites.contains(&entry.path) {
-                    self.favourites.remove(&entry.path);
+                    self.favourites.retain(|p| p != &entry.path);
                     false
                 } else {
-                    self.favourites.insert(entry.path.clone());
+                    self.favourites.push(entry.path.clone());
                     true
                 };
                 self.save_meta();
@@ -6361,9 +6636,7 @@ impl Files {
                     // v0.0.167: pinning reveals the new
                     // Pinned row (it can sort past the
                     // sidebar fold).
-                    let mut sorted: Vec<PathBuf> =
-                        self.favourites.iter().cloned().collect();
-                    sorted.sort();
+                    let sorted: Vec<PathBuf> = self.favourites.clone();
                     if let Some(idx) = sorted.iter().position(|p| p == &entry.path) {
                         let m = self.theme.metrics.clone();
                         self.side_scroll = sidebar_reveal_pinned(
@@ -6453,7 +6726,7 @@ impl Files {
         } else if action == "new-file" && !self.in_trash {
             let name = unique_name(&self.dir, "Untitled");
             let target = self.dir.join(&name);
-            if std::fs::File::create(&target).is_ok() {
+            match std::fs::File::create_new(&target) { Ok(_) => {
                 println!("FILES_NEW_FILE {}", target.display());
                 self.push_undo("new file", Undo::Created { paths: vec![target.clone()] });
                 self.refresh();
@@ -6461,12 +6734,15 @@ impl Files {
                     self.set_single(pos);
                     self.rename_begin(pos);
                 }
-            }
+            } Err(err) => {
+                println!("FILES_NEW_FILE_ERROR {}", err);
+                self.set_status(format!("Could not create file here: {}", err));
+            } }
             self.draw();
         } else if action == "new-folder" && !self.in_trash {
             let name = unique_name(&self.dir, "Untitled Folder");
             let target = self.dir.join(&name);
-            if std::fs::create_dir(&target).is_ok() {
+            match std::fs::create_dir(&target) { Ok(()) => {
                 println!("FILES_NEW_FOLDER {}", target.display());
                 self.push_undo("new folder", Undo::Created { paths: vec![target.clone()] });
                 self.refresh();
@@ -6474,7 +6750,10 @@ impl Files {
                     self.set_single(pos);
                     self.rename_begin(pos);
                 }
-            }
+            } Err(err) => {
+                println!("FILES_NEW_FOLDER_ERROR {}", err);
+                self.set_status(format!("Could not create folder here: {}", err));
+            } }
             self.draw();
         } else if action == "trash-selected" && !self.in_trash {
             let paths = self.selected_paths();
@@ -6760,7 +7039,12 @@ impl Files {
 
     // ---- paste with progress / keep-both ----
     fn paste_into(&mut self, dest_dir: PathBuf) {
-        let Some((cut, paths)) = clip_read() else {
+        // S12-003: the X selection first (a copy in Thunar/
+        // Nautilus/GTK, or another Minder window, which also
+        // sets it); the JSON clipboard is the fallback for
+        // when the copying window has since closed.
+        let Some((cut, paths)) = self.clip.get_files(&self.conn)
+            .or_else(clip_read) else {
             self.set_status("Nothing to paste — the clipboard is empty");
             self.draw();
             return;
@@ -8199,6 +8483,11 @@ impl Files {
             return;
         }
         clip_write(cut, &paths);
+        // S12-003/S16-021: also own the real X CLIPBOARD as
+        // text/uri-list + x-special/gnome-copied-files, so a
+        // foreign file manager (or GTK app) can paste what
+        // Minder copied, cut flag included.
+        self.clip.set_files(&self.conn, cut, &paths);
         for p in &paths {
             println!("FILES_CLIP {} {}", if cut { "cut" } else { "copy" }, p.to_string_lossy());
         }
@@ -8228,6 +8517,7 @@ impl Files {
                 println!("FILES_CONFIRM_YES action={}", action);
                 self.act(&action);
             }
+            Dialog::Info { .. } => { self.draw(); }
             Dialog::Smart { idx, fields, .. } => {
                 self.smart_dialog_submit(idx, fields);
             }
@@ -8415,6 +8705,8 @@ impl Files {
         for s in [32, 48, 64, 96] {
             view.push((format!("Icon Size {} px{}", s, if self.icon_size == s { " ✓" } else { "" }), format!("ctx:iconsize:{}", s)));
         }
+        view.push(("-".into(), "".into()));
+        view.push((format!("Show Hidden Files{}", if self.show_hidden { " ✓" } else { "" }), "toggle-hidden".into()));
         let mut go: Vec<(String, String)> = vec![
             ("Back".into(), "back".into()),
             ("Forward".into(), "forward".into()),
@@ -8449,6 +8741,45 @@ impl Files {
             ("Help".into(), help),
         ]
     }
+    /// S5-011 real menu-bar enabled state: selection, Trash,
+    /// undo/history stacks, the file clipboard and archive
+    /// kind decide, never "always on". Paste here reads the
+    /// shared JSON clipboard only — asking the X selection
+    /// every 500 ms would pump (and swallow) events; a
+    /// foreign copy still pastes with Ctrl+V / context menu.
+    fn menu_enabled(&self, action: &str) -> bool {
+        let paths = self.selected_paths();
+        let sel = !paths.is_empty();
+        let archive = paths.iter().any(|p| {
+            let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            [".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2",
+             ".gz", ".xz", ".bz2", ".7z", ".rar"]
+                .iter().any(|e| n.ends_with(e))
+        });
+        match action {
+            "close-tab" => self.tabset.tabs.len() > 1,
+            "new-folder" | "new-file" => !self.in_trash,
+            "smart-save" => !self.search_text.trim().is_empty(),
+            "menu:open" | "menu:open-with-other" | "menu:info"
+            | "menu:quicklook" | "menu:rename" | "ctx:copy-path"
+            | "ctx:cut" | "ctx:copy" => sel,
+            "ctx:duplicate" | "ctx:alias" | "ctx:compress"
+            | "trash-selected" => sel && !self.in_trash,
+            "ctx:extract" => archive && !self.in_trash,
+            "ctx:print" => paths.iter().any(|p| p.is_file()),
+            "restore" => sel && self.in_trash,
+            "empty-trash" => !self.in_trash || !self.entries.is_empty(),
+            "undo" => !self.undo_stack.is_empty(),
+            "ctx:paste" => !self.in_trash && clip_read().is_some(),
+            "select-all" => !self.entries.is_empty(),
+            "back" => !self.back_stack.is_empty(),
+            "forward" => !self.fwd_stack.is_empty(),
+            "parent" => self.dir.parent().is_some(),
+            a if a.starts_with("ctx:open-with:") => sel,
+            _ => true,
+        }
+    }
     fn publish_menus(&mut self) {
         // Keep the Open With stash in sync for menu dispatch.
         if let Some(p) = self.selected_path() {
@@ -8457,17 +8788,32 @@ impl Files {
             }
         }
         let menus = self.build_menus();
-        let json = format!("{:?}", menus);
+        // S5-011: enabled state is part of the freshness key,
+        // so selecting a file republishes even when the
+        // labels did not change.
+        let disabled: Vec<&str> = menus.iter()
+            .flat_map(|(_, items)| items.iter().map(|(_, a)| a.as_str()))
+            .filter(|a| !a.is_empty() && !self.menu_enabled(a)).collect();
+        let json = format!("{:?}|{:?}", menus, disabled);
         if json != self.menubar_json {
             self.menubar_json = json;
+            let disabled: Vec<String> = disabled.iter().map(|s| s.to_string()).collect();
             self.menubar = menus;
-            markhor_appkit::appmenu::publish(&self.conn, self.win, &self.menubar);
+            markhor_appkit::appmenu::publish_state(&self.conn, self.win,
+                &self.menubar, &|a| !disabled.iter().any(|d| d == a));
             println!("FILES_MENUBAR menus={}", self.menubar.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(","));
         }
     }
 
     // ---- overlays: dialog / quick look / progress / drag ghost ----
     fn draw_overlay(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
+        if let Some((a, b, _)) = &self.lasso {
+            let (rx, ry, rw, rh) = lasso_rect(*a, *b);
+            if rw > 2 && rh > 2 {
+                markhor_render::fill_rounded(ctx, rx as f64, ry as f64, rw as f64, rh as f64, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.25));
+                markhor_render::stroke_rounded(ctx, rx as f64, ry as f64, rw as f64, rh as f64, 4.0, t.colors.c(&t.colors.accent), 1.5);
+            }
+        }
         // Incoming XDND drag: highlight the destination (folder
         // entry / place / whole content area) in the accent
         // when accepting, the traffic-close colour when not.
@@ -8612,13 +8958,14 @@ impl Files {
             let hint_w = match dialog {
                 Dialog::Smart { .. } => markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, "Tab moves between fields \u{00b7} Enter saves \u{00b7} Esc cancels").0.round() as i32,
                 Dialog::Prompt { kind, .. } => markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, match kind { PromptKind::GoTo => "Type a path, e.g. ~/Documents", PromptKind::Connect => "smb://server/share, sftp://host, ftp://host" }).0.round() as i32,
-                Dialog::Confirm { .. } => 0,
+                Dialog::Confirm { .. } | Dialog::Info { .. } => 0,
             };
-            let bw = dialog_width(w, hint_w);
-            let bh = if smart_dialog { 372 } else { 190 };
+            let info_dialog = matches!(dialog, Dialog::Info { .. });
+            let bw = if info_dialog { 760.min((w - 32).max(320)) } else { dialog_width(w, hint_w) };
+            let bh = if smart_dialog { 372 } else if info_dialog { 460.min((h - 24).max(300)) } else { 190 };
             let log = format!("bw={} hint_w={} font_size_x10={}", bw, hint_w, (m.font_size * 10.0).round() as i32);
             if log != self.dialog_log { println!("FILES_DIALOG {}", log); self.dialog_log = log; }
-            let (bx, by) = ((w - bw) / 2, if smart_dialog { ((h - bh) / 2).max(8) } else { (h - bh) / 2 - 30 });
+            let (bx, by) = ((w - bw) / 2, if smart_dialog || info_dialog { ((h - bh) / 2).max(8) } else { (h - bh) / 2 - 30 });
             fill_rect(ctx, 0.0, 0.0, w as f64, h as f64, Rgba(0.0, 0.0, 0.0, 0.35));
             markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.background));
             markhor_render::stroke_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.7), 1.0);
@@ -8636,6 +8983,24 @@ impl Files {
                     markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, Rgba::rgb("#ff3b30"));
                     markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), confirm_label, true);
                     self.hits.push(Hit { x: bx + confirm_off, y: by + bh - 52, w: confirm_w, h: 32, action: "dialog-confirm".into() });
+                }
+                Dialog::Info { title, rows } => {
+                    markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 24) as f64, (bw - 56) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, false);
+                    // Two columns of whole rows; pitch from the
+                    // sheet height so every row fits (was one
+                    // truncated paragraph in a delete confirm).
+                    let per_col = (rows.len() + 1) / 2;
+                    let pitch = ((bh - 130) as f64 / per_col.max(1) as f64).clamp(18.0, 30.0);
+                    let col_w = (bw - 72) / 2;
+                    for (i, (keys, what)) in rows.iter().enumerate() {
+                        let cx = bx + 28 + (i / per_col) as i32 * (col_w + 16);
+                        let ry = by as f64 + 62.0 + (i % per_col) as f64 * pitch;
+                        markhor_render::draw_text_box_vcenter(ctx, cx as f64, ry, (col_w * 45 / 100) as f64, pitch, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), keys, false);
+                        markhor_render::draw_text_box_vcenter(ctx, (cx + col_w * 47 / 100) as f64, ry, (col_w * 53 / 100) as f64, pitch, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), what, false);
+                    }
+                    markhor_render::fill_rounded(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, m.control_radius, t.colors.c(&t.colors.accent));
+                    markhor_render::draw_text_box_vcenter(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Done", true);
+                    self.hits.push(Hit { x: bx + bw - 128, y: by + bh - 52, w: 100, h: 32, action: "dialog-cancel".into() });
                 }
                 Dialog::Smart { idx, fields, focus, error } => {
                     let title = if idx.is_some() { "Edit Smart Folder" } else { "New Smart Folder" };
@@ -8950,7 +9315,9 @@ fn main() {
         }
     };
     let root = markhor_x11::root(&conn, screen);
-    let arg_dir = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
+    let want_trash = args.iter().any(|a| a == "--trash" || a == "trash://" || a == "--place=trash");
+    let arg_dir = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.contains("://"))
+        .map(PathBuf::from).filter(|p| p.is_dir());
     // Default fitted to the usable screen (appkit);
     // explicit proof geometry honoured exactly.
     let fitted = {
@@ -8996,7 +9363,8 @@ fn main() {
     markhor_appkit::advertise_wm_delete(&conn, win);
     let theme = LiveTheme::new();
     let ui = markhor_core::read_toml_json(&markhor_core::config_file("files-ui.toml"));
-    let sidebar_w = (ui.get("sidebar_width").and_then(|v| v.as_i64()).unwrap_or(theme.metrics.files_sidebar_width as i64) as i32).clamp(theme.metrics.sidebar_min_width, theme.metrics.sidebar_max_width);
+    let sidebar_w = (ui.get("sidebar_width").and_then(|v| v.as_i64()).unwrap_or(theme.metrics.files_sidebar_width as i64) as i32)
+        .clamp(min_sidebar_w(theme.metrics.font_size, theme.metrics.sidebar_min_width), theme.metrics.sidebar_max_width);
     let initial_view = FilesView::from_name(ui.get("view").and_then(|v| v.as_str()).unwrap_or("icon"));
     let initial_sort = SortKey::from_name(ui.get("sort").and_then(|v| v.as_str()).unwrap_or("name"));
     let initial_sort_asc = ui.get("sort_asc").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -9043,6 +9411,19 @@ fn main() {
                 None => tab.smart = None,
             }
         }
+    }
+    if want_trash {
+        // Dock Trash execs `markhor-files --trash` (audit B:
+        // it was never parsed, so Trash opened Documents).
+        if let Some(i) = tabset.tabs.iter().position(|t| t.in_trash) {
+            tabset.active = i;
+        } else {
+            let mut t = TabState::new(trash_dirs().0, initial_view, initial_sort, initial_sort_asc, initial_group);
+            t.in_trash = true;
+            tabset.tabs.push(t);
+            tabset.active = tabset.tabs.len() - 1;
+        }
+        println!("FILES_TRASH_ARG");
     }
     let active_tab = tabset.active_state().clone();
     let (initial_favourites, initial_tags) = load_meta();
@@ -9099,6 +9480,10 @@ fn main() {
         search_cursor: 0,
         search_focus: false,
         search_recursive: true,
+        show_hidden: ui.get("show_hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+        search_all_selected: false,
+        info_h: 520,
+        lasso: None,
         rename: None,
         info_win: None,
         info_path: None,
@@ -9577,6 +9962,10 @@ fn main() {
                             let idx: usize = a[9..].parse().unwrap_or(0);
                             files.open_entry_menu(idx, e.root_x as i32, e.root_y as i32);
                         }
+                        Some(a) if a.starts_with("place:") || a.starts_with("favgo:") || a.starts_with("tagfilter:") => {
+                            let a = a.to_string();
+                            files.open_sidebar_menu(&a, e.root_x as i32, e.root_y as i32);
+                        }
                         _ => files.open_space_menu(e.root_x as i32, e.root_y as i32),
                     }
                     files.draw();
@@ -9676,6 +10065,7 @@ fn main() {
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
                             let prev_click = files.last_click.0;
                             files.last_click = (now, x, y);
+                            let mut pending_single: Option<usize> = None;
                             let paths = if let Some(idx) = idx_opt {
                                 if idx >= files.entries.len() {
                                     let _ = files.conn.flush();
@@ -9702,6 +10092,7 @@ fn main() {
                                     files.click_select(idx, state);
                                 } else {
                                     files.selected = Some(idx);
+                                    pending_single = Some(idx);
                                 }
                                 files.selected_paths()
                             } else if let Some(path) = ancestor_path {
@@ -9734,6 +10125,7 @@ fn main() {
                                     target: None,
                                     column,
                                     pending_click,
+                                    pending_single,
                                     root_cur: (e.root_x as i32, e.root_y as i32),
                                     grabbed: false,
                                     spring: None,
@@ -9759,6 +10151,18 @@ fn main() {
                         files.dragging_iconsize = true;
                         let track_x = files.w - 150;
                         files.icon_size = (32 + (x - track_x) * 64 / 90).clamp(32, 96);
+                        files.draw();
+                        let _ = files.conn.flush();
+                        continue;
+                    }
+                    // Rubber band: plain press on empty content.
+                    // Ctrl keeps the existing selection as the base.
+                    if hit.is_none() && x >= files.sidebar_w + 4
+                        && y >= files.content_top() && y < files.h - 36 {
+                        let state = u16::from(e.state);
+                        let base = if state & (4 | 64) != 0 { files.selection.clone() } else { Default::default() };
+                        if state & (4 | 64) == 0 { files.clear_selection(); }
+                        files.lasso = Some(((x, y), (x, y), base));
                         files.draw();
                         let _ = files.conn.flush();
                         continue;
@@ -9862,7 +10266,25 @@ fn main() {
                     let theme = files.theme.theme.clone();
                     markhor_appkit::apply_cursor_name(&files.conn, files.win, &name, &theme, &mut files.cursors, &mut files.applied_cursor);
                 }
-                if files.drag.is_some() {
+                if files.lasso.is_some() {
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let (start, base) = files.lasso.as_ref().map(|(a, _, b)| (*a, b.clone())).unwrap();
+                    if let Some((_, cur, _)) = &mut files.lasso { *cur = (x, y); }
+                    let rect = lasso_rect(start, (x, y));
+                    let mut sel = base;
+                    for hh in &files.hits {
+                        let idx = hh.action.strip_prefix("entry:")
+                            .or_else(|| hh.action.strip_prefix("colentry:"))
+                            .and_then(|v| v.parse::<usize>().ok());
+                        if let Some(i) = idx {
+                            if rects_intersect(rect, (hh.x, hh.y, hh.w, hh.h)) { sel.insert(i); }
+                        }
+                    }
+                    files.selection = sel;
+                    files.selected = files.selection.iter().next().copied();
+                    files.anchor = files.selected;
+                    files.draw();
+                } else if files.drag.is_some() {
                     let root_pos = (e.root_x as i32, e.root_y as i32);
                     // Window-local coords from root coords: with
                     // the pointer grabbed, motion is reported
@@ -9970,6 +10392,12 @@ fn main() {
                 }
             }
             Event::ButtonRelease(e) => {
+                if e.detail == 1 && files.lasso.take().is_some() {
+                    println!("FILES_LASSO selected={}", files.selection.len());
+                    files.draw();
+                    let _ = files.conn.flush();
+                    continue;
+                }
                 // Cross-window release: an external XDND target
                 // under the pointer owns the drop; only when
                 // there is none does the intra-window logic run.
@@ -10061,6 +10489,12 @@ fn main() {
                         // became a drag, so run the deferred
                         // click (navigate into a folder, select
                         // a file) — only if released inside.
+                        if d.pending_click.is_none() {
+                            if let Some(idx) = d.pending_single {
+                                files.set_single(idx);
+                                files.draw();
+                            }
+                        }
                         if let Some(pending) = d.pending_click {
                             let (lx, ly) = files.conn
                                 .translate_coordinates(files.root, files.win, e.root_x, e.root_y)
@@ -10194,7 +10628,7 @@ fn main() {
                                 None => {}
                             }
                         }
-                        Some(Dialog::Confirm { .. }) => match e.detail {
+                        Some(Dialog::Confirm { .. }) | Some(Dialog::Info { .. }) => match e.detail {
                             9 => {
                                 files.dialog = None;
                                 println!("FILES_CONFIRM_NO");
@@ -10339,7 +10773,34 @@ fn main() {
                     let _ = files.conn.flush();
                     continue;
                 }
+                if files.search_focus && cmd {
+                    // Ctrl+A selects the SEARCH text (was: entries,
+                    // then Backspace deleted one char).
+                    if let Some(markhor_appkit::Key::Char(c)) = markhor_appkit::decode_key(e.detail, state) {
+                        if c.to_ascii_lowercase() == 'a' {
+                            files.search_all_selected = true;
+                            files.search_cursor = files.search_text.chars().count();
+                            files.draw();
+                            let _ = files.conn.flush();
+                            continue;
+                        }
+                    }
+                }
                 if files.search_focus && !cmd {
+                    if files.search_all_selected {
+                        files.search_all_selected = false;
+                        match markhor_appkit::decode_key(e.detail, state) {
+                            Some(markhor_appkit::Key::Backspace) | Some(markhor_appkit::Key::Delete) => {
+                                files.search_text.clear(); files.search_cursor = 0;
+                                files.smart_active = None; files.refresh(); files.draw();
+                                let _ = files.conn.flush(); continue;
+                            }
+                            Some(markhor_appkit::Key::Char(_)) => {
+                                files.search_text.clear(); files.search_cursor = 0;
+                            }
+                            _ => {}
+                        }
+                    }
                     match markhor_appkit::decode_key(e.detail, state) {
                         Some(markhor_appkit::Key::Escape) => {
                             files.search_focus = false;
@@ -10372,12 +10833,21 @@ fn main() {
                 }
                 // Cmd/Ctrl shortcuts (macOS Cmd = Super, Ctrl also accepted).
                 if cmd {
+                    if e.detail == 111 { // Ctrl+Up: enclosing folder
+                        files.act("parent");
+                        let _ = files.conn.flush(); continue;
+                    }
+                    if e.detail == 60 && shift { // Ctrl+Shift+.
+                        files.act("toggle-hidden");
+                        let _ = files.conn.flush(); continue;
+                    }
                     if let Some(markhor_appkit::Key::Char(c)) = markhor_appkit::decode_key(e.detail, state) {
                         let c = c.to_ascii_lowercase();
                         match c {
                             't' if !shift => files.new_tab(),
                             'w' if !shift => files.close_tab(None),
                             'a' => files.select_all(),
+                            'h' => files.act("toggle-hidden"),
                             'c' if alt => files.copy_path_selected(),
                             'c' => files.clip_selection(false),
                             'x' => files.clip_selection(true),
@@ -10494,7 +10964,11 @@ fn main() {
                     119 | 22 => {
                         // Delete / Backspace: trash (or Put Back undo in Trash via Cmd+Z)
                         if files.in_trash {
-                            files.act("restore");
+                            // Delete in Trash deletes (with confirm);
+                            // Put Back is its own button/menu item.
+                            if !files.selected_paths().is_empty() {
+                                files.files_menu_action("ctx:delete-now");
+                            }
                         } else {
                             files.act("trash-selected");
                         }
@@ -10961,10 +11435,10 @@ mod tests {
         assert!(info_ow_scrollbar(388, 4, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = info_ow_scrollbar(388, 11, 0, &markhor_theme::Metrics::default()).expect("scrollbar");
         assert_eq!((sb.track_x, sb.track_y, sb.track_h, sb.max_off, sb.page),
-                   (426, 388, 124, 7, 4));
+                   (426, 388, 116, 7, 4)); // pitch capped 30 (compact Get Info)
         assert_eq!(sb.thumb_y, 388);
         let end = info_ow_scrollbar(388, 11, 7, &markhor_theme::Metrics::default()).expect("scrollbar");
-        assert_eq!(end.thumb_y + end.thumb_h, 388 + 124);
+        assert_eq!(end.thumb_y + end.thumb_h, 388 + 116);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(
             end.thumb_y + 5, 5, sb.track_y, sb.track_h, sb.thumb_h, sb.max_off), 7);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(
@@ -11131,11 +11605,13 @@ mod tests {
         // padding spacing_lg: 980-16-(320+36)=608.
         assert_eq!(tb.view_x0, 608);
         assert_eq!((tb.new_folder_w, tb.move_w, tb.chip_w), (104, 110, 92));
-        assert_eq!(tb.search_w, 150);
+        // Audit D: chip+field reserved from 820px (field 132).
+        assert_eq!(tb.search_w, 132);
+        assert!(tb.chip_shown);
         let tb = toolbar_text_geometry(
             1100, 202, [62, 46, 86, 86], 105, 108, 75, 131, 101, true, &m);
         assert_eq!(tb.view_ws, [82, 80, 106, 106]);
-        assert_eq!(tb.move_w, 151);
+        assert!(tb.move_w >= 131, "label fits: {}", tb.move_w);
         assert_eq!(tb.chip_w, 121);
         assert!(tb.chip_shown && tb.search_w >= 96);
         // Dialog widens to its hint, buttons size;
@@ -11171,7 +11647,7 @@ mod tests {
         assert_eq!(
             (tb.new_folder_w, tb.favourite_w, tb.tag_w,
              tb.move_w, tb.row2_end, tb.search_w),
-            (104, 104, 128, 110, 688, 150));
+            (104, 104, 128, 110, 688, 132));
         // Narrow 480 bounded, default labels: view
         // buttons shrink right of the reserved
         // 64 px breadcrumb, row 2 fills to w-16.
@@ -11193,10 +11669,12 @@ mod tests {
             101, true, &m);
         assert_eq!(tb.view_ws, [82, 80, 106, 106]);
         assert_eq!(tb.view_x0, 554);
-        assert_eq!(
-            (tb.new_folder_w, tb.favourite_w, tb.tag_w,
-             tb.move_w),
-            (125, 128, 128, 151));
+        // Audit D: chip+search reserved first, so large-text
+        // action buttons bound into the rest instead of the
+        // chip disappearing; nothing overlaps the chip.
+        assert!(tb.chip_shown && tb.search_w == 132);
+        assert!(tb.row2_end <= 980 - 16 - 132 - 12 - tb.chip_w - 12);
+        assert!(tb.new_folder_w > 80 && tb.move_w > 100);
         // Narrow 480 bounded, font_size 17 labels:
         // same reserve, every control present,
         // nothing past w-16, no overlap with
@@ -11247,7 +11725,8 @@ mod tests {
         assert_eq!(
             tb.view_x0 + tb.view_ws.iter().sum::<i32>() + 3 * 20,
             980 - 28);
-        assert_eq!(tb.row2_end, 218 + 446 + 3 * 20);
+        // Bounded before the reserved chip+search (audit D).
+        assert!(tb.row2_end <= 980 - 28 - 132 - 20 - tb.chip_w - 20);
         // Narrow 480 with the custom tokens still
         // bounds inside w-padding, crumbs reserved.
         let tb = toolbar_text_geometry(
@@ -11353,5 +11832,58 @@ mod tests {
         std::fs::write(dir.join("a copy.txt"), "x").unwrap();
         assert_eq!(unique_name(&dir, "a.txt"), "a copy 2.txt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn audit_d_rename_never_replaces_and_hidden_content() {
+        let dir = std::env::temp_dir().join(format!("markhor-files-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("one.txt"), "ONE").unwrap();
+        std::fs::write(dir.join("two.txt"), "TWO-ORIGINAL").unwrap();
+        std::fs::write(dir.join(".secret"), "x").unwrap();
+        std::fs::write(dir.join("sub/note.txt"), "a zebra here").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 0, 9]).unwrap();
+        assert!(rename_target(&dir.join("one.txt"), "two.txt").is_err());
+        assert!(rename_target(&dir.join("one.txt"), "  ").is_err());
+        assert!(rename_target(&dir.join("one.txt"), "bad/name").is_err());
+        assert!(rename_target(&dir.join("one.txt"), "..").is_err());
+        assert_eq!(rename_target(&dir.join("one.txt"), "three.txt").unwrap(), dir.join("three.txt"));
+        assert_eq!(std::fs::read_to_string(dir.join("two.txt")).unwrap(), "TWO-ORIGINAL");
+        assert!(!read_entries_for(&dir, false).iter().any(|e| e.name == ".secret"));
+        assert!(read_entries_for(&dir, true).iter().any(|e| e.name == ".secret"));
+        assert_eq!(content_matches(&dir, "zebra", 10, false), vec![dir.join("sub/note.txt")]);
+        assert!(looks_binary(&[0, 1, 2]));
+        assert!(!looks_binary(b"plain text\n"));
+        assert!(ql_load_text(&dir.join("bin.dat"), "dat")[0].contains("No preview"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_d_columns_info_favourites_lasso_time() {
+        let cols = column_dirs(Path::new("/home/alex/Documents/Many"), None);
+        let dirs: Vec<String> = cols.iter().map(|c| c.0.to_string_lossy().to_string()).collect();
+        assert!(dirs.contains(&"/home/alex/Documents".to_string()), "{:?}", dirs);
+        assert_eq!(dirs.last().unwrap(), "/home/alex/Documents/Many");
+        assert_eq!(cols[cols.len() - 2].1.as_deref(), Some(Path::new("/home/alex/Documents/Many")));
+        assert!(info_height(720) <= 520 && 36 + info_height(720) < 720 - 80);
+        assert_eq!(friendly_kind("text/plain"), "Plain text (text/plain)");
+        let mut favs = vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
+        assert!(move_favourite(&mut favs, Path::new("/c"), -1));
+        assert_eq!(favs[1], PathBuf::from("/c"));
+        assert!(!move_favourite(&mut favs, Path::new("/a"), -1));
+        assert_eq!(lasso_rect((100, 80), (20, 10)), (20, 10, 80, 70));
+        assert!(rects_intersect((0, 0, 50, 50), (49, 49, 10, 10)));
+        assert!(!rects_intersect((0, 0, 50, 50), (50, 0, 10, 10)));
+        assert!(min_sidebar_w(20.0, 140) >= 250);
+        assert_eq!(min_sidebar_w(11.0, 140), 190);
+        // Local time: whatever TZ the test host has, it must
+        // agree with `date -d @secs` (UTC math would not, in PKT).
+        let secs = 1_766_000_000i64;
+        if let Ok(o) = std::process::Command::new("date")
+            .args(["-d", &format!("@{}", secs), "+%b %-d %Y, %H:%M"]).output() {
+            if o.status.success() {
+                assert_eq!(fmt_unix_time(secs), String::from_utf8_lossy(&o.stdout).trim());
+            }
+        }
     }
 }

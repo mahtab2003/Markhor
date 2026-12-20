@@ -70,25 +70,21 @@ struct PasswordSheet {
 }
 
 impl PasswordSheet {
-    fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
-             m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
-        let w = m.auth_sheet_width.max(360);
-        let h = m.card_padding * 2
+    fn preferred_size(&self, m: &markhor_theme::Metrics) -> (i32, i32) {
+        (m.auth_sheet_width.max(380), m.card_padding * 2
             + markhor_render::line_height(m, m.heading_font_size) as i32
             + m.spacing_sm
             + markhor_render::line_height(m, m.font_size) as i32 * 3
             + m.spacing_md + m.field_height + m.spacing_lg
-            + m.button_height;
-        let w = w.min((win_w - 32).max(240));
-        let h = h.min((win_h - 32).max(180));
-        let (cx, cy) = ((win_w - w) / 2, (win_h - h) / 2);
-        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
+            + m.button_height)
+    }
+    fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32,
+             m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        // S12-010: standalone window IS the sheet.
+        let (w, h, cx, cy) = (win_w, win_h, 0, 0);
+        markhor_render::set(ctx, t.colors.c(&t.colors.surface));
         ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
         let _ = ctx.fill();
-        markhor_render::fill_rounded(ctx, cx as f64, cy as f64, w as f64,
-            h as f64, m.card_radius, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, cx as f64, cy as f64, w as f64,
-            h as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
         let x = cx + m.card_padding;
         let cw = w - 2 * m.card_padding;
         let mut y = cy + m.card_padding;
@@ -168,9 +164,36 @@ impl PasswordSheet {
 fn run_host(mut host: Host, title: &str) -> Option<String> {
     // WM_DELETE cancels the sheet properly (SHEET_RESULT still prints).
     markhor_appkit::manual_close();
-    let (conn, win, mut w, mut h) = markhor_appkit::open_window_sized(
-        "markhor-portal", title, "MARKHOR_PORTAL_GEOMETRY", (200, 90, 860, 600), markhor_appkit::WindowSize::new(560, 400));
     let mut theme = LiveTheme::new();
+    // S12-007..010: window sized to the sheet, centred by
+    // the WM fit, no 860x600 grey slab. Panels keep a real
+    // browsing size; sheets are exact.
+    match &mut host {
+        Host::Panel(p) => p.standalone = true,
+        Host::Alert(a) => a.standalone = true,
+        Host::Colour(c) => c.standalone = true,
+        Host::Print(p) => p.standalone = true,
+        Host::Password(_) => {}
+    }
+    let (want_w, want_h) = {
+        let m = &theme.metrics;
+        let surf = markhor_render::new_surface(4, 4);
+        let ctx = cairo::Context::new(&surf).expect("cairo");
+        match &host {
+            Host::Panel(_) => (860, 560),
+            Host::Alert(a) => a.preferred_size(&ctx, m),
+            Host::Colour(c) => c.preferred_size(m),
+            Host::Print(p) => p.preferred_size(m),
+            Host::Password(p) => p.preferred_size(m),
+        }
+    };
+    markhor_appkit::explicit_geometry_next();
+    markhor_appkit::dialog_next(); // S16-014: no Dock tile for a sheet
+    let (conn, win, mut w, mut h) = markhor_appkit::open_window_sized(
+        "markhor-portal", title, "MARKHOR_PORTAL_GEOMETRY",
+        (200, 90, want_w, want_h),
+        markhor_appkit::WindowSize::new(want_w.min(560), want_h.min(400)));
+    println!("PORTAL_HOST size={}x{} title={:?}", w, h, title);
     let draw = |host: &mut Host, theme: &LiveTheme, w: i32, h: i32| {
         let mut surf = markhor_render::new_surface(w, h);
         {
@@ -221,11 +244,18 @@ fn run_host(mut host: Host, title: &str) -> Option<String> {
             }
             Event::ButtonPress(e) => {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
+                if let Host::Panel(p) = &mut host {
+                    let st = u16::from(e.state);
+                    p.set_modifiers(st & 4 != 0, st & 1 != 0);
+                }
                 let m = theme.metrics.clone();
                 let outcome: SheetOutcome<String> = match &mut host {
                     Host::Panel(p) => match p.press(x, y, e.detail, w, h, &m) {
                         Some(PanelOutcome::Chosen(path)) =>
-                            SheetOutcome::Done(path.to_string_lossy().to_string()),
+                            SheetOutcome::Done(serde_json::json!(
+                                p.chosen_paths(&path).iter()
+                                    .map(|q| q.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>()).to_string()),
                         Some(PanelOutcome::Cancelled) => SheetOutcome::Cancelled,
                         None => SheetOutcome::Pending,
                     },
@@ -259,11 +289,18 @@ fn run_host(mut host: Host, title: &str) -> Option<String> {
                 let Some(key) = markhor_appkit::decode_key(e.detail, u16::from(e.state))
                 else { continue };
                 let cmd = u16::from(e.state) & 0x40 != 0;
+                if let Host::Panel(p) = &mut host {
+                    let st = u16::from(e.state);
+                    p.set_modifiers(st & 4 != 0, st & 1 != 0);
+                }
                 let m = theme.metrics.clone();
                 let outcome: SheetOutcome<String> = match &mut host {
                     Host::Panel(p) => match p.key(&key, cmd, w, h, &m) {
                         Some(PanelOutcome::Chosen(path)) =>
-                            SheetOutcome::Done(path.to_string_lossy().to_string()),
+                            SheetOutcome::Done(serde_json::json!(
+                                p.chosen_paths(&path).iter()
+                                    .map(|q| q.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>()).to_string()),
                         Some(PanelOutcome::Cancelled) => SheetOutcome::Cancelled,
                         None => SheetOutcome::Pending,
                     },
@@ -336,6 +373,18 @@ fn sheet_mode(args: &[String]) -> bool {
                 spec.kind = PanelKind::SaveFile;
                 spec.choose_label = "Save".into();
                 spec.save_name = get(4);
+            }
+            // arg 6: comma flags (multiple,directory,hidden)
+            for flag in get(6).split(',') {
+                match flag {
+                    "multiple" => spec.multiple = true,
+                    "hidden" => spec.show_hidden = true,
+                    "directory" if !save => {
+                        spec.kind = PanelKind::OpenFolder;
+                        spec.choose_label = "Choose Folder".into();
+                    }
+                    _ => {}
+                }
             }
             if !get(5).is_empty() {
                 spec.extensions = get(5).split(',')
@@ -423,6 +472,13 @@ fn opt_filters(opts: &Options) -> Vec<(String, Vec<(u32, String)>)> {
         .unwrap_or_default()
 }
 
+/// Panel SHEET_RESULT is a JSON path array (multiple);
+/// a plain string still parses as one path.
+fn result_paths(v: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(v)
+        .unwrap_or_else(|_| vec![v.to_string()])
+}
+
 fn results_uris(paths: &[String]) -> HashMap<String, OwnedValue> {
     let uris: Vec<String> = paths.iter()
         .map(|p| markhor_portal::path_to_uri(std::path::Path::new(p)))
@@ -449,13 +505,15 @@ impl Portal {
             } else { s }
         };
         let exts = markhor_portal::filter_extensions(&opt_filters(&options));
-        let _multiple = opt_bool(&options, "multiple");
-        let _directory = opt_bool(&options, "directory");
+        // S16-005: multiple/directory were read then ignored.
+        let mut flags = Vec::new();
+        if opt_bool(&options, "multiple") { flags.push("multiple"); }
+        if opt_bool(&options, "directory") { flags.push("directory"); }
         markhor_core::log("markhor-portal", &format!(
-            "PORTAL_OPEN_FILE title={:?} exts={:?}", title, exts));
+            "PORTAL_OPEN_FILE title={:?} exts={:?} flags={:?}", title, exts, flags));
         match spawn_sheet(&["--open-panel", title, &start, "",
-                            &exts.join(",")]) {
-            Some(path) => (0, results_uris(&[path])),
+                            &exts.join(","), &flags.join(",")]) {
+            Some(v) => (0, results_uris(&result_paths(&v))),
             None => (1, HashMap::new()),
         }
     }
@@ -476,7 +534,7 @@ impl Portal {
         let exts = markhor_portal::filter_extensions(&opt_filters(&options));
         match spawn_sheet(&["--save-panel", title, &start, &name,
                             &exts.join(",")]) {
-            Some(path) => (0, results_uris(&[path])),
+            Some(v) => (0, results_uris(&result_paths(&v))),
             None => (1, HashMap::new()),
         }
     }
@@ -488,21 +546,61 @@ impl Portal {
         let files: Vec<Vec<u8>> = options.get("files")
             .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
             .unwrap_or_default();
+        // Names only: a portal client must not be able to
+        // smuggle ../ paths out of the chosen folder.
         let names: Vec<String> = files.iter()
-            .map(|b| String::from_utf8_lossy(b)
-                .trim_end_matches('\0').to_string())
+            .filter_map(|b| {
+                let raw = String::from_utf8_lossy(b)
+                    .trim_end_matches('\0').to_string();
+                std::path::Path::new(&raw).file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .filter(|n| !n.is_empty() && n != "." && n != "..")
             .collect();
-        match spawn_sheet(&["--open-panel", title,
-                            &markhor_portal::home_dir().to_string_lossy(),
-                            "", ""]) {
-            Some(dir) => {
-                let paths: Vec<String> = names.iter()
-                    .map(|n| format!("{}/{}", dir.trim_end_matches('/'), n))
-                    .collect();
-                (0, results_uris(&paths))
-            }
-            None => (1, HashMap::new()),
+        if names.is_empty() {
+            return (2, HashMap::new());
         }
+        let start = {
+            let b = opt_bytes(&options, "current_folder");
+            let s = String::from_utf8_lossy(&b)
+                .trim_end_matches('\0').to_string();
+            if s.is_empty() {
+                markhor_portal::home_dir().to_string_lossy().to_string()
+            } else { s }
+        };
+        // S16-006: a FOLDER chooser (was a file open panel
+        // whose chosen file was treated as a directory),
+        // then one overwrite confirmation naming collisions.
+        let Some(v) = spawn_sheet(&["--open-panel", title, &start,
+                                    "", "", "directory"]) else {
+            return (1, HashMap::new());
+        };
+        let Some(dir) = result_paths(&v).into_iter().next() else {
+            return (1, HashMap::new());
+        };
+        let dir = PathBuf::from(dir);
+        if !dir.is_dir() {
+            return (2, HashMap::new());
+        }
+        let existing: Vec<&String> = names.iter()
+            .filter(|n| dir.join(n).exists()).collect();
+        if !existing.is_empty() {
+            let body = format!(
+                "{} already exist{} in this folder: {}. Replacing overwrites them.",
+                existing.len(),
+                if existing.len() == 1 { "s" } else { "" },
+                existing.iter().map(|n| n.as_str())
+                    .collect::<Vec<_>>().join(", "));
+            match spawn_sheet(&["--confirm", "Replace existing files?",
+                                &body, "Replace"]) {
+                Some(v) if v == "confirmed" => {}
+                _ => return (1, HashMap::new()),
+            }
+        }
+        let paths: Vec<String> = names.iter()
+            .map(|n| dir.join(n).to_string_lossy().to_string())
+            .collect();
+        (0, results_uris(&paths))
     }
 
     #[zbus(property)]

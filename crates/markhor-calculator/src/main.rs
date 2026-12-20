@@ -303,6 +303,31 @@ fn key_font(base: f64, key_h: i32) -> f64 {
     base * (key_h as f64 / 48.0).clamp(0.8, 1.7)
 }
 
+/// 2026-12-20 audit S13-134: key labels were sized from
+/// the key HEIGHT only, so at large text / narrow keys
+/// "sin\u{207b}\u{b9}" ellipsised to "si\u{2026}" -- a
+/// calculator key you cannot read is a dead key. The
+/// label now shrinks to fit its key (measured), like a
+/// real calculator's printed legends.
+fn key_font_fit(ctx: &cairo::Context, m: &markhor_theme::Metrics,
+                label: &str, base: f64, key_w: i32) -> f64 {
+    let avail = (key_w - 6).max(8) as f64;
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family, base,
+        markhor_render::Weight::Semibold, label);
+    if tw <= avail || tw <= 0.0 { base } else { (base * avail / tw).max(8.0) }
+}
+
+/// Minimum window for the pad that is showing (S13-134):
+/// scientific needs its three extra columns, and both
+/// grow with the user's text size.
+fn calc_min(scientific: bool) -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    if scientific { (mix(600, 700), mix(470, 540)) }
+    else { (mix(340, 400), mix(470, 540)) }
+}
+
 /// Scale an x/width inside the main pad (display,
 /// convert panel, memory label) by the bounded
 /// pad ratio; identity at full size, so wide
@@ -739,10 +764,13 @@ impl Calc {
                 // keeping whatever width (and history column)
                 // the user had — never jump to a fixed huge
                 // window.
+                let (mw, mh) = calc_min(self.scientific);
+                markhor_appkit::set_size_hints(&self.conn, self.win,
+                    markhor_appkit::WindowSize::capped(mw, mh, 1152, 880));
                 let nw = if self.scientific {
-                    (self.w + 240).clamp(600, 1152)
+                    (self.w + 240).clamp(mw, 1152)
                 } else {
-                    (self.w - 240).clamp(360, 1152)
+                    (self.w - 240).clamp(mw, 1152)
                 };
                 let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().width(nw as u32));
                 self.w = nw; println!("CALCULATOR_SCIENTIFIC on={}", self.scientific); }
@@ -1249,8 +1277,8 @@ impl Calc {
                     let x = gx + c * (bw + 5);
                     let y = gy + r as i32 * g.key_pitch;
                     let (mut bg, fg) = match kind {
-                        2 => (markhor_theme::Rgba::rgb("#ff9f0a"), markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)),
-                        3 => (t.colors.c(&t.colors.accent), markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)),
+                        2 => (markhor_theme::Rgba::rgb("#ff9f0a"), markhor_theme::readable_on("#ff9f0a")), // S17-012
+                        3 => (t.colors.c(&t.colors.accent), t.colors.on_accent()), // S17-012: white failed on orange/yellow
                         1 => (t.colors.c(&t.colors.border).with_alpha(0.55), t.colors.c(&t.colors.text)),
                         _ => (t.colors.c(&t.colors.surface), t.colors.c(&t.colors.text)),
                     };
@@ -1273,7 +1301,7 @@ impl Calc {
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, bg);
                     if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }
                     let fg = if live { fg } else { fg.with_alpha(0.35) };
-                    let kf = key_font(m.font_size + 4.0, bh);
+                    let kf = key_font_fit(&ctx, &m, label, key_font(m.font_size + 4.0, bh), cellw);
                     markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (bh as f64 - kf * 1.35) / 2.0, cellw as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
                         self.hits.push(x, y, cellw, bh, &format!("key:{}", action));
@@ -1298,7 +1326,7 @@ impl Calc {
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, bg);
                     if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }
                     let fg = t.colors.c(&t.colors.text).with_alpha(if live { 1.0 } else { 0.35 });
-                    let kf = key_font(m.font_size + 1.0, g.sci_key_h);
+                    let kf = key_font_fit(&ctx, &m, label, key_font(m.font_size + 1.0, g.sci_key_h), g.sci_key_w);
                     markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (g.sci_key_h as f64 - kf * 1.35) / 2.0, g.sci_key_w as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
                         self.hits.push(x, y, g.sci_key_w, g.sci_key_h, &full);
@@ -1510,7 +1538,7 @@ fn main() {
     // history column in; the cap stops a drag turning it
     // back into an empty slab, and the layout fills
     // whatever a maximised window gives it.
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (240, 110, if scientific { 608 } else { 368 }, 512), markhor_appkit::WindowSize::capped(320, 420, 1152, 880));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (240, 110, if scientific { 608 } else { 368 }, 512), { let (mw, mh) = calc_min(scientific); markhor_appkit::WindowSize::capped(mw, mh, 1152, 880) });
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY

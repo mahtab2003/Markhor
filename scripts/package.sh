@@ -126,6 +126,14 @@ install -m 0644 docs/USER-GUIDE.md "$STAGE/usr/share/doc/markhor/USER-GUIDE.md"
 install -m 0644 docs/CUSTOMISATION.md "$STAGE/usr/share/doc/markhor/CUSTOMISATION.md"
 install -m 0644 CONTRIBUTING.md "$STAGE/usr/share/doc/markhor/CONTRIBUTING.md"
 
+# 2026-12-20 audit S11-006 + settings batch: Depends are
+# the commands Markhor code spawns on core paths (xclip
+# screenshot copy, notify-send test notification, xinput/
+# setxkbmap input settings, curl weather/store, gio,
+# fc-list fonts, xfce4-terminal+xfconf the Terminal app).
+# Recommends are service-bound (udisks2 disks, nmcli,
+# bluetoothctl, pactl, lp/lpstat, playerctl, archives):
+# absent, those pages say so honestly instead of breaking.
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: markhor
 Version: $VERSION
@@ -136,8 +144,8 @@ Maintainer: NXTSDEV
 Provides: nxdesk
 Replaces: nxdesk
 Conflicts: nxdesk
-Depends: fonts-inter, libpam0g, x11-xserver-utils, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64
-Recommends: xdg-desktop-portal, xfce4-terminal, xfconf, tmux, mousepad, ristretto, libnotify-bin, ffmpeg, mpv, poppler-utils, imagemagick, qt5-gtk-platformtheme, qt6-gtk-platformtheme, polkitd, lxpolkit | mate-polkit | polkit-kde-agent-1
+Depends: fonts-inter, libpam0g, x11-xserver-utils, x11-xkb-utils, xinput, xclip, libnotify-bin, curl, xdg-utils, libglib2.0-bin, fontconfig, xfce4-terminal, xfconf, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64
+Recommends: xdg-desktop-portal, udisks2, network-manager, bluez, pulseaudio-utils, alsa-utils, playerctl, cups-client, zip, unzip, file, power-profiles-daemon, tmux, mousepad, ristretto, ffmpeg, mpv, poppler-utils, imagemagick, qt5-gtk-platformtheme, qt6-gtk-platformtheme, polkitd, lxpolkit | mate-polkit | polkit-kde-agent-1
 Description: Markhor — macOS-inspired desktop environment for Linux (X11)
  A framing window manager with an integrated compositor, menu-bar
  panel, Dock, Markpad, Moonlight, Mission Deck with Places,

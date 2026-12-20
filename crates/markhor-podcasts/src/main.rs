@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 use markhor_appkit::Hits;
 use markhor_theme::LiveTheme;
@@ -989,7 +990,7 @@ fn header_geom(w: i32, ex: i32, refresh_natural: i32,
                m: &markhor_theme::Metrics) -> HeaderGeom {
     let pw = (w - 14 - ex).max(0);
     let widths = markhor_appkit::bounded_button_row_gap(
-        &[210, 122.max(refresh_natural.max(0))], pw, 10, m);
+        &[210 + (m.font_size-11.0).max(0.0) as i32*12, 122.max(refresh_natural.max(0))], pw, 10, m);
     let refresh_w = widths[1];
     let search_w = widths[0];
     let refresh_x = w - 14 - refresh_w;
@@ -1040,7 +1041,7 @@ fn player_geom(w: i32, speed_natural: i32,
                pause_natural: i32, stop_natural: i32,
                m: &markhor_theme::Metrics) -> PlayerGeom {
     let avail = (w - 48).max(0);
-    let vol_full = m.volume_slider_width.max(0).min(avail);
+    let vol_full = (m.volume_slider_width + (m.font_size-11.0).max(0.0) as i32*7).max(0).min(avail);
     let widths = markhor_appkit::bounded_button_row(
         &[speed_natural.max(0), 90.max(pause_natural.max(0)),
           86.max(stop_natural.max(0))],
@@ -1195,7 +1196,7 @@ impl Pods {
         if !self.sidebar_scrollbar_shown(&m) {
             return false;
         }
-        let sw = m.podcasts_sidebar_width.min(self.w);
+        let sw = sidebar_w(&m).min(self.w);
         let Some(sb) = sub_scrollbar(sw, self.h, self.subs.len(), self.scroll_sub, &self.theme.metrics)
         else {
             return false;
@@ -1703,7 +1704,7 @@ impl Pods {
         self.dir_scroll = self.dir_scroll.clamp(0, dir_max_off);
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let gen = self.theme.generation;
-        let sw = m.podcasts_sidebar_width.min(w);
+        let sw = sidebar_w(&m).min(w);
         let caret = markhor_appkit::caret_visible(&m, markhor_appkit::monotonic_ms());
         let base = |id: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
             let mut v = VersionBuilder::new();
@@ -1714,7 +1715,7 @@ impl Pods {
         let mut specs: Vec<NodeSpec> = Vec::new();
         specs.push(base(1, Bounds::new(0, 0, w, h), &|_| {}));
         {
-            let b = Bounds::new(0, 0, sw, (h - 64).max(0));
+            let b = Bounds::new(0, 0, sw, (h - bar_h(&m)).max(0));
             let ctl = self.ctl_fp(b);
             let subs: Vec<String> = self.subs.iter().map(|s| s.title.clone()).collect();
             let side = (subs.join(";"),
@@ -1730,7 +1731,7 @@ impl Pods {
             }));
         }
         {
-            let b = Bounds::new(sw, 0, (w - sw).max(0), (h - 64).max(0));
+            let b = Bounds::new(sw, 0, (w - sw).max(0), (h - bar_h(&m)).max(0));
             let ctl = self.ctl_fp(b);
             let eps: Vec<String> = episodes.iter().map(|ep| {
                 let played = self.progress.get(&ep.url).copied().unwrap_or(0.0);
@@ -1777,7 +1778,7 @@ impl Pods {
             }));
         }
         {
-            let b = Bounds::new(0, (h - 64).max(0), w, 64.min(h));
+            let b = Bounds::new(0, (h - bar_h(&m)).max(0), w, bar_h(&m).min(h));
             let ctl = self.ctl_fp(b);
             let now = match &self.player.current {
                 Some(url) => episodes.iter().find(|e| &e.url == url)
@@ -1882,7 +1883,7 @@ impl Pods {
             // v0.0.190: clamp inside the window (a
             // sidebar token wider than the window
             // painted past the edge, ex past w).
-            let sw = m.podcasts_sidebar_width.clamp(0, w.max(0));
+            let sw = sidebar_w(&m).clamp(0, w.max(0));
             markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
             ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
             let _ = ctx.fill();
@@ -1931,7 +1932,16 @@ impl Pods {
             // inside the bar's band, so the field was cut by the
             // bar's divider and the buttons collided with the
             // bar's title (v0.0.10 screenshot audit).
-            markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - 140, pane_text_w(sw, 24), &self.url_text, self.url_c, self.focus == 1, "Feed URL (https://…)", "field:url", &m, &t);
+            // S13-214: at large text "Add Feed" +
+            // "Unsubscribe" do not fit the sidebar side by
+            // side; they stack (the field moves up) instead
+            // of ellipsising to "Add F\u{2026} Unsubs\u{2026}".
+            let add_nat0 = markhor_appkit::button_width(&ctx, "Add Feed", &m);
+            let unsub_nat0 = markhor_appkit::button_width(&ctx, "Unsubscribe", &m);
+            let stack = self.selected_feed.is_some()
+                && add_nat0 + m.spacing_sm + unsub_nat0 > pane_text_w(sw, 24);
+            let stack_h = if stack { m.button_height + m.spacing_sm } else { 0 };
+            markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - bar_h(&m) - 76 - stack_h, pane_text_w(sw, 24), &self.url_text, self.url_c, self.focus == 1, "Feed URL (https://…)", "field:url", &m, &t);
             // v0.0.49: measured widths ("Unsubscribe"
             // ellipsised at the guessed 106).
             // v0.0.190: the row is bounded inside
@@ -1947,9 +1957,14 @@ impl Pods {
                     &[add_nat], pane_text_w(sw, 24), &m)
             };
             let add_w = side_btns[0];
-            markhor_appkit::button(&ctx, &mut self.hits, 12, h - 104, add_w, "Add Feed", false, "addfeed", &m, &t);
-            if self.selected_feed.is_some() {
-                markhor_appkit::button(&ctx, &mut self.hits, 12 + add_w + m.spacing_sm, h - 104, side_btns[1], "Unsubscribe", false, "unsub", &m, &t);
+            if stack {
+                markhor_appkit::button(&ctx, &mut self.hits, 12, h - bar_h(&m) - 40 - stack_h, pane_text_w(sw, 24), "Add Feed", false, "addfeed", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, 12, h - bar_h(&m) - 40, pane_text_w(sw, 24), "Unsubscribe", false, "unsub", &m, &t);
+            } else {
+                markhor_appkit::button(&ctx, &mut self.hits, 12, h - bar_h(&m) - 40, add_w, "Add Feed", false, "addfeed", &m, &t);
+                if self.selected_feed.is_some() {
+                    markhor_appkit::button(&ctx, &mut self.hits, 12 + add_w + m.spacing_sm, h - bar_h(&m) - 40, side_btns[1], "Unsubscribe", false, "unsub", &m, &t);
+                }
             }
             // Episodes / Discover.
             // v0.0.190: pane-bounded empty states
@@ -2035,7 +2050,13 @@ impl Pods {
                     if is_current {
                         markhor_render::fill_rounded(&ctx, (ex - 8) as f64, ey as f64 - 4.0, pane_text_w(w - ex, 12) as f64, (m.card_row_height - 16) as f64, m.selection_radius, t.colors.c(&t.colors.surface));
                     }
-                    markhor_render::draw_text_box_vcenter(&ctx, ex as f64, (ey - 2) as f64, row_text_w as f64, (m.list_row_height - 8) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &ep.title, false);
+                    // S13-214: two real line bands. The title
+                    // band used to be list_row_height-8 tall
+                    // with the date fixed at +18, so at large
+                    // text the date painted through the title.
+                    let title_h = (m.font_size * m.line_height_factor).ceil() as i32;
+                    let sub_h = (m.small_font_size * m.line_height_factor).ceil() as i32;
+                    markhor_render::draw_text_box_vcenter(&ctx, ex as f64, (ey - 2) as f64, row_text_w as f64, title_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &ep.title, false);
                     let mut sub = ep.date.chars().take(16).collect::<String>();
                     if ep.duration > 0.0 {
                         sub += &format!(" · {}", fmt_t(ep.duration));
@@ -2048,7 +2069,7 @@ impl Pods {
                     if self.downloads.get(&ep.url).map(|p| std::path::Path::new(p).exists()).unwrap_or(false) {
                         sub += " · downloaded";
                     }
-                    markhor_render::draw_text_box_vcenter(&ctx, ex as f64, (ey + 18) as f64, row_text_w as f64, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, ex as f64, (ey - 2 + title_h) as f64, row_text_w as f64, sub_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
                     self.hits.push(ex - 8, ey - 4, pane_text_w(w - ex, 12), m.card_row_height - 16, &format!("eprow:{}", i));
                     markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, if is_current && !self.player.paused { "Pause" } else { "Play" }, false, &format!("play:{}", i), &m, &t);
                     ey += list_row_pitch(&m);
@@ -2075,7 +2096,7 @@ impl Pods {
                 }
             }
             // Player bar.
-            let by = h - 64;
+            let by = h - bar_h(&m);
             markhor_render::set(&ctx, t.colors.c(&t.colors.border));
             ctx.rectangle(0.0, by as f64, w as f64, 1.0);
             let _ = ctx.fill();
@@ -2104,11 +2125,11 @@ impl Pods {
             };
             let sx = m.spacing_xl;
             let swd = pane_text_w(w, 2 * sx);
-            markhor_render::fill_rounded(&ctx, sx as f64, (by + 50) as f64, swd as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.5));
+            markhor_render::fill_rounded(&ctx, sx as f64, (h - 14) as f64, swd as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.5));
             if frac > 0.0 {
-                markhor_render::fill_rounded(&ctx, sx as f64, (by + 50) as f64, swd as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
+                markhor_render::fill_rounded(&ctx, sx as f64, (h - 14) as f64, swd as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
             }
-            self.hits.push_kind(sx, by + 42, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
+            self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
             // v0.0.49: Speed measured at its widest label
             // ("Speed 1.5×" ellipsised at the guessed 96);
             // the group stays right-aligned.
@@ -2541,6 +2562,36 @@ impl Pods {
     }
 }
 
+
+/// 2026-12-20 audit S13-214: at 520x380 (and 640x420) with
+/// the largest text this window clipped and overlapped its
+/// own controls. The minimum is now a size the layout is
+/// actually engineered and screenshot-tested for, and it
+/// GROWS with the user's text size -- 20 pt text in a
+/// window sized for 11 pt cannot be made honest by
+/// ellipsising every label. The WM clamps resize/restore
+/// to these hints (and a screen smaller than the minimum
+/// still wins, wmcore::clamp_size); a live text-size
+/// change re-publishes them and grows the window.
+fn window_min() -> (i32, i32) {
+    let f = markhor_theme::Theme::load().metrics().font_size;
+    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(680, 1120), mix(520, 650))
+}
+
+fn window_size() -> markhor_appkit::WindowSize {
+    let (mw, mh) = window_min();
+    markhor_appkit::WindowSize::new(mw, mh)
+}
+
+/// S13-173/214 class: sidebar grows with text size
+/// (fixed token ellipsised Favourites/collections at 20 pt).
+fn sidebar_w(m: &markhor_theme::Metrics) -> i32 {
+    m.podcasts_sidebar_width + (m.font_size - 11.0).max(0.0) as i32 * 8
+}
+
+fn bar_h(m: &markhor_theme::Metrics) -> i32 { 64 + (m.font_size-11.0).max(0.0) as i32 * 3 }
 fn main() {
     // Stop the media child on WM_DELETE (appkit).
     markhor_appkit::manual_close();
@@ -2711,7 +2762,7 @@ fn main() {
     // v0.0.164 first-paint clock: window open + first
     // draw must not wait on any feed fetch.
     let paint_t0 = std::time::Instant::now();
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-podcasts", "Podcasts", "MARKHOR_PODCASTS_GEOMETRY", (130, 80, 880, 600), markhor_appkit::WindowSize::new(520, 380));
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-podcasts", "Podcasts", "MARKHOR_PODCASTS_GEOMETRY", (130, 80, 880, 600), window_size());
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel::<FetchMsg>();
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
@@ -2820,6 +2871,9 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
             app.draw();
         }
         if app.theme.poll() {
+            { let (mw, mh) = window_min();
+              markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
+              if app.w < mw || app.h < mh { let _ = app.conn.configure_window(app.win, &x11rb::protocol::xproto::ConfigureWindowAux::new().width(app.w.max(mw) as u32).height(app.h.max(mh) as u32)); } }
             app.icons.set_theme(&app.theme.theme.icon_theme.clone());
             app.draw();
         }
@@ -3002,7 +3056,7 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                 if e.detail == 4 || e.detail == 5 {
                     // Wheel: 3 rows/notch, sidebar vs main list.
                     let d = if e.detail == 5 { 3 } else { -3 };
-                    if (e.event_x as i32) < app.theme.metrics.podcasts_sidebar_width {
+                    if (e.event_x as i32) < sidebar_w(&app.theme.metrics) {
                         // v0.0.75: clamped at both ends (was
                         // clamped only at the top).
                         let max_off = (app.subs.len() as i32
