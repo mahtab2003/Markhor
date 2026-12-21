@@ -620,18 +620,22 @@ impl ContextMenu {
                         return;
                     }
                     let hot = hover == i as i32 && item.enabled;
+                    // 2026-12-21: filled pair, not raw accent +
+                    // readable_on (that put black ink on the
+                    // dark-mode blue).
+                    let (hot_fill, hot_ink) = t.colors.accent_pair();
                     if hot {
-                        markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, t.colors.c(&t.colors.accent));
+                        markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, hot_fill);
                     }
                     let col = if !item.enabled {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.5)
                     } else if hot {
-                        t.colors.on_accent()
+                        hot_ink
                     } else {
                         t.colors.c(&t.colors.text)
                     };
                     if item.checked {
-                        let check_fg = if hot { t.colors.on_accent() } else { t.colors.c(&t.colors.text) };
+                        let check_fg = if hot { hot_ink } else { t.colors.c(&t.colors.text) };
                         markhor_render::draw_text_vcenter(ctx, row.icon_x, row.bubble_y, row.bubble_h, &m.font_family, m.menu_font_size, markhor_render::Weight::Semibold, check_fg, "\u{2713}");
                     }
                     let chevron_room = if item.submenu.is_empty() { 0.0 } else { m.spacing_md as f64 + check_col(&m) };

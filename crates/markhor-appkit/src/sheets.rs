@@ -165,14 +165,17 @@ impl AlertSheet {
         let by = c.1 + c.3 - m.card_padding - m.button_height;
         for (i, b) in self.buttons.clone().iter().enumerate() {
             if b.destructive {
+                // 2026-12-21: white ink on a minimally
+                // deepened red (readable_on chose black).
+                let (fill, ink) = markhor_theme::filled_pair("#ff3b30");
                 markhor_render::fill_rounded(ctx, bx as f64, by as f64,
                     widths[i] as f64, m.button_height as f64,
-                    m.control_radius, markhor_theme::Rgba::rgb("#ff3b30"));
+                    m.control_radius, fill);
                 markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64,
                     widths[i] as f64, m.button_height as f64,
                     &m.font_family, m.font_size,
                     markhor_render::Weight::Semibold,
-                    markhor_theme::readable_on("#ff3b30"), &b.label, true);
+                    ink, &b.label, true);
                 self.hits.push(bx, by, widths[i], m.button_height,
                     &format!("alert:{}", i));
             } else {

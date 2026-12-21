@@ -622,12 +622,16 @@ impl Lock {
                         let bx = pad as f64 + l.pill_w - bw - 6.0;
                         let bh = (l.pill_h as f64 - 10.0).max(16.0);
                         let by = pad as f64 + (l.pill_h as f64 - bh) / 2.0;
+                        // 2026-12-21: filled pair — white on a
+                        // deepened orange, not black on raw.
+                        let (fill, badge_ink) =
+                            markhor_theme::filled_pair("#ff9500");
                         markhor_render::fill_rounded(ctx, bx, by, bw, bh,
-                            bh / 2.0, markhor_theme::Rgba::rgb("#ff9500"));
+                            bh / 2.0, fill);
                         markhor_render::draw_text_box_vcenter(ctx, bx, by,
                             bw, bh, &m.font_family, m.small_font_size,
                             markhor_render::Weight::Semibold,
-                            markhor_theme::readable_on("#ff9500"), label, true);
+                            badge_ink, label, true);
                     }
                 }
                 8 => {

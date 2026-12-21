@@ -79,6 +79,17 @@ impl Colors {
     pub fn on_selection(&self) -> Rgba {
         readable_on(&self.selection)
     }
+    /// Accent fill + ink for text-bearing surfaces — white
+    /// ink on a minimally deepened accent (see
+    /// [`filled_pair`]). Use this pair, never the raw accent
+    /// with a guessed ink, wherever words sit on the accent.
+    pub fn accent_pair(&self) -> (Rgba, Rgba) {
+        filled_pair(&self.accent)
+    }
+    /// Selection-colour twin of [`Colors::accent_pair`].
+    pub fn selection_pair(&self) -> (Rgba, Rgba) {
+        filled_pair(&self.selection)
+    }
 }
 
 /// All geometry/typography tokens. Defaults below are the macOS-measured
@@ -1530,6 +1541,54 @@ pub fn readable_on_hex(hex: &str) -> &'static str {
     }
 }
 
+/// Fill + ink for a TEXT-BEARING filled surface (default /
+/// primary / destructive button, menu highlight, calendar
+/// today, selection bubble): white ink, like macOS, with the
+/// fill deepened the minimum amount (hue preserved, sRGB
+/// channels scaled toward black) until white measures
+/// >= 4.6:1. 2026-12-21 owner screenshot: [`readable_on`]
+/// alone put BLACK text on the dark-mode blue Log Out button
+/// (black 5.76:1 beats white 3.65:1 on #0a84ff) — readable
+/// by the numbers, wrong to look at, and white unadjusted
+/// would have failed WCAG. Deepening the fill is the only
+/// answer that is both: #0a84ff -> ~#0973dc, white >= 4.6:1;
+/// light #0071e3 already measures 4.70:1 and is untouched.
+/// Genuinely light colours (white <= 1.6:1 — yellow swatch,
+/// high-contrast yellow) keep their fill and black ink:
+/// deepening yellow to olive to force white on it would
+/// destroy the colour the user picked.
+pub fn filled_pair(hex: &str) -> (Rgba, Rgba) {
+    let c = Rgba::rgb(hex);
+    let white = Rgba(1.0, 1.0, 1.0, 1.0);
+    if contrast_ratio(hex, "#ffffff") <= 1.6 {
+        return (c, Rgba(0.0, 0.0, 0.0, 1.0));
+    }
+    let lum = |v: Rgba| {
+        let f = |x: f64| if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(v.0) + 0.7152 * f(v.1) + 0.0722 * f(v.2)
+    };
+    let on_white = |s: f64| 1.05 / (lum(Rgba(c.0 * s, c.1 * s, c.2 * s, 1.0)) + 0.05);
+    if on_white(1.0) >= 4.6 {
+        return (c, white);
+    }
+    // Largest scale whose fill still clears 4.6:1 on white
+    // (4.6, not 4.5, so 8-bit rounding cannot dip it under).
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..48 {
+        let mid = (lo + hi) / 2.0;
+        if on_white(mid) >= 4.6 { lo = mid; } else { hi = mid; }
+    }
+    (Rgba(c.0 * lo, c.1 * lo, c.2 * lo, 1.0), white)
+}
+
+/// [`filled_pair`] as hex strings (generated GTK/Qt themes).
+pub fn filled_pair_hex(hex: &str) -> (String, &'static str) {
+    let (fill, ink) = filled_pair(hex);
+    let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (format!("#{:02x}{:02x}{:02x}", q(fill.0), q(fill.1), q(fill.2)),
+     if ink.0 > 0.5 { "#ffffff" } else { "#000000" })
+}
+
 /// Log a config file that exists but does not parse, once
 /// per distinct (path, error) per process. 2026-12-20 audit
 /// S17-007: corrupt theme/metrics silently fell back to
@@ -2142,6 +2201,41 @@ mod tests {
         }
         assert_eq!(readable_on_hex("#ffff00"), "#000000");
         assert_eq!(readable_on_hex("#0071e3"), "#ffffff");
+    }
+
+    #[test]
+    fn filled_buttons_white_ink_and_wcag_every_accent() {
+        // 2026-12-21 owner screenshot: black "Log Out" on the
+        // dark blue default button. Every shipped accent /
+        // swatch / destructive red / calculator orange, both
+        // builtin modes: the filled pair must measure >= 4.5:1
+        // AFTER 8-bit rounding, and everything but genuinely
+        // light yellow must carry WHITE ink.
+        let mut cases: Vec<String> = ["#0071e3", "#0a84ff", "#bf5af2",
+            "#ff375f", "#ff9500", "#ff9f0a", "#30d158", "#34c759",
+            "#64d2ff", "#5e5ce6", "#8e8e93", "#ff3b30", "#ff6482"]
+            .iter().map(|s| s.to_string()).collect();
+        for mode in ["light", "dark"] {
+            cases.push(Theme::builtin(mode).colors.accent.clone());
+            cases.push(Theme::builtin(mode).colors.selection.clone());
+        }
+        for a in &cases {
+            let (fill, ink) = filled_pair_hex(a);
+            assert_eq!(ink, "#ffffff", "{a} must carry white ink");
+            assert!(contrast_ratio(&fill, ink) >= 4.5,
+                "white on {fill} (from {a}) = {:.2}",
+                contrast_ratio(&fill, ink));
+        }
+        // Light blue already passes: fill untouched.
+        assert_eq!(filled_pair_hex("#0071e3").0, "#0071e3");
+        // Yellow / HC yellow: fill kept, black ink, still WCAG.
+        for a in ["#ffff00", "#ffd60a"] {
+            let (fill, ink) = filled_pair_hex(a);
+            assert_eq!((fill.as_str(), ink), (a, "#000000"));
+            assert!(contrast_ratio(&fill, ink) >= 4.5);
+        }
+        assert_eq!(Theme::builtin("high-contrast").colors.accent_pair().1,
+                   Rgba(0.0, 0.0, 0.0, 1.0));
     }
 
     #[test]

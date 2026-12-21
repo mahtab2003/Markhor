@@ -13,7 +13,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
-use markhor_theme::{LiveTheme, Rgba};
+use markhor_theme::LiveTheme;
 
 type Conn = markhor_x11::Conn;
 
@@ -2518,8 +2518,11 @@ fn create_editor_main() {
             markhor_render::fill_rounded(&ctx, 250.0, 282.0 * s, 90.0, 30.0, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.7));
             markhor_render::stroke_rounded(&ctx, 250.0, 282.0 * s, 90.0, 30.0, m.control_radius, t.colors.c(&t.colors.border), 1.0);
             markhor_render::draw_text_box_vcenter(&ctx, 250.0, 282.0 * s, 90.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Cancel", true);
-            markhor_render::fill_rounded(&ctx, 350.0, 282.0 * s, 96.0, 30.0, m.control_radius, t.colors.c(&t.colors.accent));
-            markhor_render::draw_text_box_vcenter(&ctx, 350.0, 282.0 * s, 96.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Create", true);
+            // 2026-12-21: filled pair (hardcoded white on
+            // the raw dark blue measured 3.65:1).
+            let (create_fill, create_ink) = t.colors.accent_pair();
+            markhor_render::fill_rounded(&ctx, 350.0, 282.0 * s, 96.0, 30.0, m.control_radius, create_fill);
+            markhor_render::draw_text_box_vcenter(&ctx, 350.0, 282.0 * s, 96.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, create_ink, "Create", true);
             if !status.is_empty() {
                 // v0.0.129: boxed status line (was
                 // unbounded draw_text; it ran under

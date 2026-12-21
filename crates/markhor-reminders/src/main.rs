@@ -27,7 +27,8 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 
 use common::{
-    dialog_geometry, draw_dialog, draw_field, shortcut_letter, swatch_rgba, Dialog, Field,
+    dialog_geometry, draw_dialog, draw_field, shortcut_letter, swatch_hex, swatch_rgba, Dialog,
+    Field,
     SWATCHES,
 };
 use markhor_appkit::{
@@ -1306,13 +1307,19 @@ impl Rem {
     }
 
     fn list_colour(&self, name: &str) -> markhor_theme::Rgba {
+        markhor_theme::Rgba::rgb(self.list_colour_hex(name))
+    }
+
+    /// Hex twin, for text-bearing fills that need
+    /// `markhor_theme::filled_pair` (deepened fill + ink).
+    fn list_colour_hex(&self, name: &str) -> &'static str {
         let c = self
             .lists
             .iter()
             .find(|l| l.name == name)
             .map(|l| l.colour.as_str())
             .unwrap_or("blue");
-        swatch_rgba(c)
+        swatch_hex(c)
     }
 
     fn matches_filter(&self, r: &Reminder) -> bool {
@@ -2023,9 +2030,14 @@ impl Rem {
                         t.colors.c(&t.colors.selection).with_alpha(0.4),
                     );
                 }
+                // List disc carries the ≡ glyph: the
+                // filled pair, not raw swatch + white
+                // (1.4:1 yellow, ~2:1 orange/green).
+                let (disc_fill, disc_ink) =
+                    markhor_theme::filled_pair(swatch_hex(&list.colour));
                 ctx.new_path();
                 ctx.arc(26.0, (y + row_h / 2) as f64, 8.0, 0.0, std::f64::consts::TAU);
-                markhor_render::set(&ctx, swatch_rgba(&list.colour));
+                markhor_render::set(&ctx, disc_fill);
                 let _ = ctx.fill();
                 markhor_render::draw_text_box_vcenter(
                     &ctx,
@@ -2036,7 +2048,7 @@ impl Rem {
                     &m.font_family,
                     10.0,
                     markhor_render::Weight::Bold,
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                    disc_ink,
                     "≡",
                     true,
                 );
@@ -2315,8 +2327,14 @@ impl Rem {
                         t.colors.c(&t.colors.selection).with_alpha(0.35),
                     );
                 }
-                // Checkbox circle in the list colour.
+                // Checkbox circle in the list colour. Done
+                // (and done subtasks below) carry a
+                // checkmark, so the filled state takes the
+                // filled pair; the empty ring keeps the
+                // true colour as a stroke.
                 let col = self.list_colour(&r.list);
+                let (box_fill, box_ink) =
+                    markhor_theme::filled_pair(self.list_colour_hex(&r.list));
                 ctx.new_path();
                 ctx.arc(
                     (px + 12) as f64,
@@ -2326,7 +2344,7 @@ impl Rem {
                     std::f64::consts::TAU,
                 );
                 if r.done {
-                    markhor_render::set(&ctx, col);
+                    markhor_render::set(&ctx, box_fill);
                     let _ = ctx.fill();
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
@@ -2337,7 +2355,7 @@ impl Rem {
                         &m.font_family,
                         m.caption_font_size,
                         markhor_render::Weight::Bold,
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                        box_ink,
                         "✓",
                         true,
                     );
@@ -2553,7 +2571,7 @@ impl Rem {
                             std::f64::consts::TAU,
                         );
                         if sub_task.done {
-                            markhor_render::set(&ctx, col);
+                            markhor_render::set(&ctx, box_fill);
                             let _ = ctx.fill();
                             markhor_render::draw_text_box_vcenter(
                                 &ctx,
@@ -2564,7 +2582,7 @@ impl Rem {
                                 &m.font_family,
                                 m.caption_font_size,
                                 markhor_render::Weight::Bold,
-                                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                                box_ink,
                                 "\u{2713}",
                                 true,
                             );

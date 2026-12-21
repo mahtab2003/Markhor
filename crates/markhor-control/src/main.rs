@@ -32,6 +32,15 @@ fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64
     }
 }
 
+/// 2026-12-21: [`markhor_theme::filled_pair`] for a tile's
+/// stored Rgba (blue/orange/purple/grey disc colours are
+/// Rgba, the central API takes hex). White glyph on the raw
+/// orange disc measured 2.06:1, purple 3.52, blue 3.65.
+fn tile_pair(c: Rgba) -> (Rgba, Rgba) {
+    let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    markhor_theme::filled_pair(&format!("#{:02x}{:02x}{:02x}", q(c.0), q(c.1), q(c.2)))
+}
+
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
     m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
@@ -982,6 +991,11 @@ impl Control {
                     let text = t.colors.c(&t.colors.text);
                     let secondary = t.colors.c(&t.colors.text_secondary);
                     let accent = t.colors.c(&t.colors.accent);
+                    // 2026-12-21: text-bearing fills (selected
+                    // row, Connect) use the pair; raw accent
+                    // stays for the switch pill, field stroke
+                    // and accent text/wash on the surface.
+                    let (accent_fill, accent_ink) = t.colors.accent_pair();
                     // Header: back chevron, title, radio switch.
                     glyphs.draw(ctx, "lucide:chevron-left", (l.back.0 + 8) as f64, (l.back.1 + (l.header_h - 16) / 2) as f64, 16.0, text);
                     let title = if view == View::Wifi { "Wi-Fi" } else { "Bluetooth" };
@@ -1001,13 +1015,17 @@ impl Control {
                         let ry = l.rows_y + vi as i32 * l.row_h;
                         let selected = row.actionable && list_sel == idx as i32;
                         let pill = if selected {
-                            accent
+                            accent_fill
                         } else {
                             t.colors.c(&t.colors.surface).with_alpha(0.5)
                         };
                         markhor_render::fill_rounded(ctx, pad as f64, (ry + 2) as f64, (w - 2 * pad) as f64, (l.row_h - 4) as f64, m.selection_radius, pill);
-                        let fg = if selected { Rgba(1.0, 1.0, 1.0, 1.0) } else { text };
-                        let sub = if selected { fg.with_alpha(0.8) } else { secondary };
+                        let fg = if selected { accent_ink } else { text };
+                        // Full ink on the fill, not 0.8 alpha:
+                        // translucent white on a 4.6:1 blue
+                        // measures 3.50:1. Size/weight still
+                        // carry the hierarchy.
+                        let sub = if selected { fg } else { secondary };
                         if row.active {
                             glyphs.draw(ctx, "lucide:check", (pad + m.spacing_md) as f64, (ry + (l.row_h - 16) / 2) as f64, 16.0, fg);
                         }
@@ -1023,8 +1041,12 @@ impl Control {
                         markhor_render::draw_text_box_vcenter(ctx, title_x as f64, (ry + l.row_h / 2) as f64, title_w as f64, (l.row_h / 2 - 3) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &row.subtitle, false);
                         if let Some(btn) = &row.button {
                             let btn_y = ry + (l.row_h - m.menu_item_height) / 2;
+                            // Shade away from the ink: the old
+                            // white-0.25 button under white text
+                            // lightened its own fill to ~3.1:1.
                             let btn_bg = if selected {
-                                Rgba(1.0, 1.0, 1.0, 0.25)
+                                if fg.0 > 0.5 { Rgba(0.0, 0.0, 0.0, 0.20) }
+                                else { Rgba(1.0, 1.0, 1.0, 0.35) }
                             } else {
                                 accent.with_alpha(0.15)
                             };
@@ -1054,8 +1076,8 @@ impl Control {
                         let col = if pw_len == 0 { secondary } else { text };
                         markhor_render::draw_text_box_vcenter(ctx, (field.0 + m.spacing_md) as f64, field.1 as f64, (field.2 - 2 * m.spacing_md) as f64, field.3 as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown, false);
                         for (rect, label, primary) in [(l.pw_cancel, "Cancel", false), (l.pw_connect, "Connect", true)] {
-                            let bgc = if primary { accent } else { t.colors.c(&t.colors.surface).with_alpha(0.7) };
-                            let fgc = if primary { Rgba(1.0, 1.0, 1.0, 1.0) } else { text };
+                            let bgc = if primary { accent_fill } else { t.colors.c(&t.colors.surface).with_alpha(0.7) };
+                            let fgc = if primary { accent_ink } else { text };
                             markhor_render::fill_rounded(ctx, rect.0 as f64, rect.1 as f64, rect.2 as f64, rect.3 as f64, m.selection_radius, bgc);
                             markhor_render::draw_text_box_vcenter(ctx, rect.0 as f64, rect.1 as f64, rect.2 as f64, rect.3 as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, fgc, label, true);
                         }
@@ -1075,10 +1097,17 @@ impl Control {
                     fo.set_antialias(cairo::Antialias::Gray);
                     ctx.set_font_options(&fo);
                     ctx.translate(-x as f64, -y as f64);
+                    // 2026-12-21: an on-tile carries name +
+                    // state, so it is an opaque filled pair.
+                    // Accent at 0.9 alpha over the light card
+                    // lightened #0071e3 to 4.06:1 under the
+                    // hardcoded white; dark blue was 3.65:1
+                    // before the alpha, yellow invisible.
+                    let (accent_fill, accent_ink) = t.colors.accent_pair();
                     let bgc = if !tile.available {
                         t.colors.c(&t.colors.surface).with_alpha(0.35)
                     } else if tile.on {
-                        t.colors.c(&t.colors.accent).with_alpha(0.9)
+                        accent_fill
                     } else {
                         t.colors.c(&t.colors.surface).with_alpha(0.75)
                     };
@@ -1088,11 +1117,17 @@ impl Control {
                         markhor_render::stroke_rounded(ctx, x as f64 + 1.5, y as f64 + 1.5, tw as f64 - 3.0, th as f64 - 3.0, m.control_tile_radius, t.colors.c(&t.colors.accent), 2.5);
                     }
                     let fg = if tile.on && tile.available {
-                        Rgba(1.0, 1.0, 1.0, 1.0)
+                        accent_ink
                     } else {
                         t.colors.c(&t.colors.text)
                     };
-                    let sub = if tile.available {
+                    // State line + chevron at full ink on the
+                    // filled tile (0.75-alpha white on a
+                    // 4.6:1 blue = 3.26:1); off-tiles keep
+                    // the translucent secondary on surface.
+                    let sub = if tile.on && tile.available {
+                        fg
+                    } else if tile.available {
                         fg.with_alpha(0.75)
                     } else {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.8)
@@ -1107,19 +1142,24 @@ impl Control {
                     // Glyph disc (v0.0.8): coloured circle + white
                     // glyph silhouette. Off = grey disc;
                     // unavailable = faint disc + faint glyph.
+                    // Disc/glyph are the tile colour's pair,
+                    // inverted when on (ink disc, deepened-
+                    // colour glyph — same >= 4.6:1 both ways;
+                    // raw orange glyph on white was 2.06:1).
+                    let (tile_fill, tile_ink) = tile_pair(tile.color);
                     let disc_col = if !tile.available {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.25)
                     } else if tile.on {
-                        Rgba(1.0, 1.0, 1.0, 1.0)
+                        tile_ink
                     } else {
-                        tile.color
+                        tile_fill
                     };
                     let glyph_col = if !tile.available {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.6)
                     } else if tile.on {
-                        tile.color
+                        tile_fill
                     } else {
-                        Rgba(1.0, 1.0, 1.0, 1.0)
+                        tile_ink
                     };
                     ctx.arc((x + geo.disc_cx) as f64, cy as f64, 16.0, 0.0, std::f64::consts::TAU);
                     markhor_render::set(ctx, disc_col);
@@ -1182,8 +1222,10 @@ impl Control {
                         markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, 6.0, m.radius_xs, fg.with_alpha(0.35));
                         let knob_x = slider_knob_x(pct, track_x, track_w);
                         if knob_x > track_x {
+                            // Pair ink on the filled tile
+                            // (white slider vanished on yellow).
                             let fill = if tile.on && tile.available {
-                                Rgba(1.0, 1.0, 1.0, 1.0)
+                                fg
                             } else {
                                 t.colors.c(&t.colors.accent)
                             };

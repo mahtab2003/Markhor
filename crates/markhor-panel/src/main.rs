@@ -1496,13 +1496,17 @@ impl Panel {
                     fo.set_antialias(cairo::Antialias::Gray);
                     ctx.set_font_options(&fo);
                     let ih = item_h(item, &m);
+                    // 2026-12-21: filled pair — hardcoded white
+                    // on the raw dark blue measured 3.65:1 (and
+                    // vanished on a yellow accent).
+                    let (hot_fill, hot_ink) = t.colors.accent_pair();
                     if hover == i as i32 && item.enabled {
-                        markhor_render::fill_rounded(ctx, m.menu_padding_y as f64, iy as f64, (w - 2 * m.menu_padding_y.max(0)) as f64, ih as f64, m.selection_radius, t.colors.c(&t.colors.accent));
+                        markhor_render::fill_rounded(ctx, m.menu_padding_y as f64, iy as f64, (w - 2 * m.menu_padding_y.max(0)) as f64, ih as f64, m.selection_radius, hot_fill);
                     }
                     let col = if !item.enabled {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.5)
                     } else if hover == i as i32 {
-                        Rgba(1.0, 1.0, 1.0, 1.0)
+                        hot_ink
                     } else {
                         t.colors.c(&t.colors.text)
                     };
@@ -1516,8 +1520,12 @@ impl Panel {
                         markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, 6.0, m.radius_xs, col.with_alpha(0.35));
                         let knob_x = slider_knob_x(pct, track_x, track_w);
                         if knob_x > track_x {
-                            let fill = if hover == i as i32 {
-                                Rgba(1.0, 1.0, 1.0, 1.0)
+                            // On the highlight the slider fill is
+                            // the pair ink (white was invisible
+                            // on yellow; a disabled hovered row
+                            // has no bubble, so it keeps accent).
+                            let fill = if hover == i as i32 && item.enabled {
+                                hot_ink
                             } else {
                                 t.colors.c(&t.colors.accent)
                             };

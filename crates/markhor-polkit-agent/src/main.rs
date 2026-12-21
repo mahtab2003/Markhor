@@ -1026,13 +1026,23 @@ impl App {
             return;
         }
         // Initials disc (macOS account-picture fallback).
-        // On the selection bubble it inverts to white so
-        // the initial never vanishes into the accent fill.
+        // 2026-12-21: on the selection bubble the initial
+        // is the pair ink and the disc shades AWAY from it
+        // (black wash under white ink, white under black).
+        // The old white-0.25 disc under a white initial
+        // lightened the fill it sat on to ~3.1:1 even after
+        // the bubble itself was deepened to 4.6:1.
+        let (_, sel_ink) = t.colors.selection_pair();
+        let sel_shade = if sel_ink.0 > 0.5 {
+            markhor_theme::Rgba(0.0, 0.0, 0.0, 0.20)
+        } else {
+            markhor_theme::Rgba(1.0, 1.0, 1.0, 0.35)
+        };
         ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
         markhor_render::set(
             ctx,
             if on_selection {
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 0.25)
+                sel_shade
             } else {
                 t.colors.c(&t.colors.accent).with_alpha(0.18)
             },
@@ -1055,7 +1065,7 @@ impl App {
             size,
             markhor_render::Weight::Semibold,
             if on_selection {
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                sel_ink
             } else {
                 t.colors.c(&t.colors.accent)
             },
@@ -1137,7 +1147,11 @@ impl App {
                 0.0,
                 std::f64::consts::TAU,
             );
-            markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
+            // 2026-12-21: lock disc is a filled pair
+            // (hardcoded white glyph on the raw accent:
+            // 3.65:1 dark blue, invisible on yellow).
+            let (disc_fill, disc_ink) = t.colors.accent_pair();
+            markhor_render::set(&ctx, disc_fill);
             let _ = ctx.fill();
             let gs = id as f64 * 0.52;
             let gx = ix as f64 + (id as f64 - gs) / 2.0;
@@ -1148,13 +1162,13 @@ impl App {
                 gx,
                 gy,
                 gs,
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                disc_ink,
             ) {
                 // Glyph rasteriser unavailable: draw the
                 // lock with cairo so the sheet never blanks.
                 markhor_render::set(
                     &ctx,
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                    disc_ink,
                 );
                 ctx.set_line_width(gs * 0.09);
                 ctx.arc(
@@ -1172,7 +1186,7 @@ impl App {
                     gs * 0.64,
                     gs * 0.48,
                     gs * 0.08,
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                    disc_ink,
                 );
             }
         }
@@ -1247,6 +1261,9 @@ impl App {
                 }
             }
         } else {
+            // 2026-12-21: selected row is a filled pair
+            // (raw selection + hardcoded white name/check).
+            let (sel_fill, sel_ink) = t.colors.selection_pair();
             let rows = g.identity_rows_visible;
             for row in 0..rows {
                 let idx = d.list_scroll + row;
@@ -1262,7 +1279,7 @@ impl App {
                         g.identity_block.2 as f64,
                         m.comfortable_row_height as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection),
+                        sel_fill,
                     );
                 }
                 if d.hover.focused.as_deref() == Some(action.as_str()) {
@@ -1307,7 +1324,7 @@ impl App {
                     m.font_size,
                     markhor_render::Weight::Semibold,
                     if idx == d.selected {
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                        sel_ink
                     } else {
                         t.colors.c(&t.colors.text)
                     },
@@ -1324,7 +1341,7 @@ impl App {
                             - gs,
                         acy - gs / 2.0,
                         gs,
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                        sel_ink,
                     );
                 }
                 d.hits.push(

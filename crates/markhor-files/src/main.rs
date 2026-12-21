@@ -3721,8 +3721,12 @@ impl Files {
             markhor_render::fill_rounded(&ctx, vx as f64, y, 130.0, 28.0, m.control_radius, t.colors.c(&t.colors.surface));
             markhor_render::draw_text_box_vcenter(&ctx, vx as f64, y, 130.0, 28.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Copy Paths", true);
             self.info_hits.push(Hit { x: vx, y: y as i32, w: 130, h: 28, action: "info:copy-path".into() });
-            markhor_render::fill_rounded(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, m.control_radius, t.colors.c(&t.colors.accent));
-            markhor_render::draw_text_box_vcenter(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Close", true);
+            // accent_pair: white ink on a minimally
+            // deepened accent (raw dark blue + white
+            // was 3.65:1; 2026-12-21 owner screenshot).
+            let (fill, ink) = t.colors.accent_pair();
+            markhor_render::fill_rounded(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, m.control_radius, fill);
+            markhor_render::draw_text_box_vcenter(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, "Close", true);
             self.info_hits.push(Hit { x: 160, y: ih - 48, w: 120, h: 30, action: "info:close".into() });
         }
         markhor_render::present(&self.conn, win, &mut surface, 0, 0);
@@ -3894,8 +3898,12 @@ impl Files {
                 markhor_render::draw_text_box(&ctx, 128.0, note_y + 6.0, info_header_max_w(iw, 128.0, m.spacing_lg), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Choosing sets the default for this kind.", false);
             }
             // Close button.
-            markhor_render::fill_rounded(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, m.control_radius, t.colors.c(&t.colors.accent));
-            markhor_render::draw_text_box_vcenter(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Close", true);
+            // accent_pair: white ink on a minimally
+            // deepened accent (raw dark blue + white
+            // was 3.65:1; 2026-12-21 owner screenshot).
+            let (fill, ink) = t.colors.accent_pair();
+            markhor_render::fill_rounded(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, m.control_radius, fill);
+            markhor_render::draw_text_box_vcenter(&ctx, 160.0, (ih - 48) as f64, 120.0, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, "Close", true);
             self.info_hits.push(Hit { x: 160, y: ih - 48, w: 120, h: 30, action: "info:close".into() });
         }
         markhor_render::present(&self.conn, win, &mut surface, 0, 0);
@@ -6139,8 +6147,9 @@ impl Files {
                 markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, empty_w as f64, 24.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Empty Trash", true);
                 self.hits.push(Hit { x: bx, y: 10, w: empty_w, h: 24, action: "empty-trash".into() });
                 if self.selected.is_some() {
-                    markhor_render::fill_rounded(&ctx, bx2 as f64, 10.0, put_w as f64, 24.0, m.control_radius, t.colors.c(&t.colors.accent));
-                    markhor_render::draw_text_box_vcenter(&ctx, bx2 as f64, 10.0, put_w as f64, 24.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Put Back", true);
+                    let (fill, ink) = t.colors.accent_pair();
+                    markhor_render::fill_rounded(&ctx, bx2 as f64, 10.0, put_w as f64, 24.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(&ctx, bx2 as f64, 10.0, put_w as f64, 24.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, ink, "Put Back", true);
                     self.hits.push(Hit { x: bx2, y: 10, w: put_w, h: 24, action: "restore".into() });
                 }
             } else {
@@ -6211,6 +6220,7 @@ impl Files {
                     } else { label };
                     let vw = tb.view_ws[vi];
                     let active = self.view == view;
+                    let (accent_fill, accent_ink) = t.colors.accent_pair();
                     markhor_render::fill_rounded(
                         &ctx,
                         vx as f64,
@@ -6218,7 +6228,7 @@ impl Files {
                         vw as f64,
                         24.0,
                         m.control_radius,
-                        if active { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.surface) },
+                        if active { accent_fill } else { t.colors.c(&t.colors.surface) },
                     );
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
@@ -6229,7 +6239,7 @@ impl Files {
                         &m.font_family,
                         m.caption_font_size,
                         markhor_render::Weight::Semibold,
-                        if active { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) },
+                        if active { accent_ink } else { t.colors.c(&t.colors.text) },
                         label,
                         true,
                     );
@@ -8372,13 +8382,15 @@ impl Files {
             let label_w = (w as f64 - label_x - badge_slots as f64 * (badge + m.spacing_xs as f64) - m.spacing_sm as f64).max(1.0);
             markhor_render::draw_text_box_vcenter(&ctx, label_x, 0.0, label_w, h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &label, false);
             // Badges at the right edge: count (multi-drag) and
-            // the copy '+', accent discs with white glyphs.
+            // the copy '+', accent discs carrying a glyph, so
+            // the filled pair (not raw accent + white).
             let mut bx = w as f64 - m.spacing_sm as f64 - badge;
+            let (badge_fill, badge_ink) = t.colors.accent_pair();
             let draw_badge = |ctx: &cairo::Context, bx: f64, text: &str| {
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                markhor_render::set(ctx, badge_fill);
                 ctx.arc(bx + badge / 2.0, h as f64 / 2.0, badge / 2.0, 0.0, std::f64::consts::TAU);
                 let _ = ctx.fill();
-                markhor_render::draw_text_box_vcenter(ctx, bx, 0.0, badge, h as f64, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), text, true);
+                markhor_render::draw_text_box_vcenter(ctx, bx, 0.0, badge, h as f64, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, badge_ink, text, true);
             };
             if copy {
                 draw_badge(&ctx, bx, "+");
@@ -8988,8 +9000,11 @@ impl Files {
                     markhor_render::fill_rounded(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::draw_text_box_vcenter(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Cancel", true);
                     self.hits.push(Hit { x: bx + cancel_off, y: by + bh - 52, w: cancel_w, h: 32, action: "dialog-cancel".into() });
-                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, Rgba::rgb("#ff3b30"));
-                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), confirm_label, true);
+                    // Destructive red through the same pair:
+                    // white on raw #ff3b30 fails WCAG too.
+                    let (fill, ink) = markhor_theme::filled_pair("#ff3b30");
+                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, confirm_label, true);
                     self.hits.push(Hit { x: bx + confirm_off, y: by + bh - 52, w: confirm_w, h: 32, action: "dialog-confirm".into() });
                 }
                 Dialog::Info { title, rows } => {
@@ -9006,8 +9021,9 @@ impl Files {
                         markhor_render::draw_text_box_vcenter(ctx, cx as f64, ry, (col_w * 45 / 100) as f64, pitch, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), keys, false);
                         markhor_render::draw_text_box_vcenter(ctx, (cx + col_w * 47 / 100) as f64, ry, (col_w * 53 / 100) as f64, pitch, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), what, false);
                     }
-                    markhor_render::fill_rounded(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, m.control_radius, t.colors.c(&t.colors.accent));
-                    markhor_render::draw_text_box_vcenter(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), "Done", true);
+                    let (fill, ink) = t.colors.accent_pair();
+                    markhor_render::fill_rounded(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(ctx, (bx + bw - 128) as f64, (by + bh - 52) as f64, 100.0, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, "Done", true);
                     self.hits.push(Hit { x: bx + bw - 128, y: by + bh - 52, w: 100, h: 32, action: "dialog-cancel".into() });
                 }
                 Dialog::Smart { idx, fields, focus, error } => {
@@ -9043,8 +9059,9 @@ impl Files {
                     markhor_render::fill_rounded(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::draw_text_box_vcenter(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Cancel", true);
                     self.hits.push(Hit { x: bx + cancel_off, y: by + bh - 52, w: cancel_w, h: 32, action: "dialog-cancel".into() });
-                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, t.colors.c(&t.colors.accent));
-                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), confirm_label, true);
+                    let (fill, ink) = t.colors.accent_pair();
+                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, confirm_label, true);
                     self.hits.push(Hit { x: bx + confirm_off, y: by + bh - 52, w: confirm_w, h: 32, action: "dialog-confirm".into() });
                 }
                 Dialog::Prompt { kind, edit, error } => {
@@ -9070,8 +9087,9 @@ impl Files {
                     markhor_render::fill_rounded(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::draw_text_box_vcenter(ctx, (bx + cancel_off) as f64, (by + bh - 52) as f64, cancel_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Cancel", true);
                     self.hits.push(Hit { x: bx + cancel_off, y: by + bh - 52, w: cancel_w, h: 32, action: "dialog-cancel".into() });
-                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, t.colors.c(&t.colors.accent));
-                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0), confirm_label, true);
+                    let (fill, ink) = t.colors.accent_pair();
+                    markhor_render::fill_rounded(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(ctx, (bx + confirm_off) as f64, (by + bh - 52) as f64, confirm_w as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, confirm_label, true);
                     self.hits.push(Hit { x: bx + confirm_off, y: by + bh - 52, w: confirm_w, h: 32, action: "dialog-confirm".into() });
                 }
             }

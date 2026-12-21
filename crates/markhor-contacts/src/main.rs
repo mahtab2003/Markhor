@@ -43,7 +43,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-use common::{draw_dialog, draw_field, shortcut_letter, swatch_rgba, Dialog, Field, SWATCHES};
+use common::{draw_dialog, draw_field, shortcut_letter, swatch_hex, Dialog, Field, SWATCHES};
 use markhor_appkit::{decode_key, Hits, Key};
 use markhor_theme::LiveTheme;
 
@@ -2126,7 +2126,7 @@ impl Contacts {
         cy: f64,
         d: i32,
         font_size: f64,
-        active: bool,
+        _active: bool,
         m: &markhor_theme::Metrics,
         t: &markhor_theme::Theme,
     ) {
@@ -2168,9 +2168,18 @@ impl Contacts {
                 let hue = SWATCHES[(c.full_name().bytes().map(|b| b as usize).sum::<usize>())
                     % SWATCHES.len()]
                 .0;
+                // Initials on the hue: the filled pair at
+                // full strength. The old raw swatch at
+                // 0.85 (0.55 on the selected row) + white
+                // measured 1.4:1 on yellow, ~2:1 on
+                // orange/green, and the alpha let the row
+                // behind it eat what contrast was left —
+                // so `active` no longer dims the disc.
+                let (disc_fill, disc_ink) =
+                    markhor_theme::filled_pair(swatch_hex(hue));
                 ctx.new_path();
                 ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, swatch_rgba(hue).with_alpha(if active { 0.55 } else { 0.85 }));
+                markhor_render::set(ctx, disc_fill);
                 let _ = ctx.fill();
                 markhor_render::draw_text_box_vcenter(
                     ctx,
@@ -2181,7 +2190,7 @@ impl Contacts {
                     &m.font_family,
                     font_size,
                     markhor_render::Weight::Bold,
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                    disc_ink,
                     &c.initials(),
                     true,
                 );
@@ -2379,6 +2388,14 @@ impl Contacts {
                     false,
                 );
             }
+            // Selected row carries name + sub-line:
+            // filled pair, never raw accent + white
+            // (dark blue 3.65:1, yellow 1.4:1). The
+            // sub-line takes the full ink too — white
+            // at 0.75 alpha over a 4.6:1 fill drops
+            // back under 4.5:1; size/weight keep the
+            // hierarchy.
+            let (row_fill, row_ink) = t.colors.accent_pair();
             for (idx, c) in vis.iter().enumerate() {
                 if idx < self.scroll.max(0) as usize {
                     continue;
@@ -2395,7 +2412,7 @@ impl Contacts {
                         pane_text_w(sw, 16) as f64,
                         (list_row_pitch(&m) - 4) as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.accent),
+                        row_fill,
                     );
                 }
                 // Avatar: photo or initials (token size).
@@ -2407,12 +2424,12 @@ impl Contacts {
                     m.caption_font_size, active, &m, &t,
                 );
                 let col = if active {
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                    row_ink
                 } else {
                     t.colors.c(&t.colors.text)
                 };
                 let sub_col = if active {
-                    markhor_theme::Rgba(1.0, 1.0, 1.0, 0.75)
+                    row_ink
                 } else {
                     t.colors.c(&t.colors.text_secondary)
                 };

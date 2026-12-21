@@ -5939,8 +5939,14 @@ impl Settings {
                 ctx.translate(0.0, -(top as f64));
                 // v0.0.31 shared row layout (see git history).
                 let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, sidebar_bubble_h(m) as f64, true, 20.0);
+                // Selected row carries the page label, so the
+                // filled pair SOLID: raw accent at 0.85 alpha
+                // over the sidebar + white text failed WCAG
+                // (white on raw #0a84ff alone is 3.65:1, and
+                // the alpha lightened it further in light mode).
+                let (sel_fill, sel_ink) = t.colors.accent_pair();
                 if self.page == pid {
-                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, t.colors.c(&t.colors.accent).with_alpha(0.85));
+                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, sel_fill);
                 }
                 // v0.0.235 rail: icon centred, label
                 // hidden (bubble/hit unchanged).
@@ -5957,7 +5963,7 @@ impl Settings {
                     }
                 }
                 if !rail {
-                    let col = if self.page == pid { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                    let col = if self.page == pid { sel_ink } else { t.colors.c(&t.colors.text) };
                     markhor_render::draw_text_box_vcenter(ctx, row.text_x, row.bubble_y, row.text_max_w.max(40.0), row.bubble_h, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, label, false);
                 }
             }
@@ -6371,10 +6377,14 @@ impl Settings {
         let w = w.max(need).min((edge - x).max(0));
         if w <= 0 { return; }
         let ch = m.settings_control_height;
-        let col = if active { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.background) };
+        // Active = filled pair (white ink, accent minimally
+        // deepened to >=4.6:1; yellow keeps black), like the
+        // shared appkit button — this bespoke copy painted
+        // white on the raw accent (3.65:1 dark blue).
+        let (col, fg) = if active { t.colors.accent_pair() }
+            else { (t.colors.c(&t.colors.background), t.colors.c(&t.colors.text)) };
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, col);
         markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, t.colors.c(&t.colors.border), 1.0);
-        let fg = if active { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
         let label_w = markhor_render::text_size(ctx, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, label).0;
         let pad = markhor_appkit::button_label_pad(w, label_w, m.row_padding_x);
@@ -7292,12 +7302,11 @@ let mut bx = x;
         // dark); drawn monitor tile only if the asset is absent.
         if !markhor_render::draw_logo(ctx, x as f64, y as f64,
             tile as f64, t.mode == "dark") {
+            let (fill, ink) = t.colors.accent_pair();
             markhor_render::fill_rounded(ctx, x as f64, y as f64,
-                tile as f64, tile as f64, m.card_radius,
-                t.colors.c(&t.colors.accent));
+                tile as f64, tile as f64, m.card_radius, fill);
             let _ = self.glyphs.draw(ctx, "lucide:monitor",
-                x as f64 + 14.0, y as f64 + 14.0, 36.0,
-                Rgba(1.0, 1.0, 1.0, 1.0));
+                x as f64 + 14.0, y as f64 + 14.0, 36.0, ink);
         }
         let hx = x + tile + m.spacing_md;
         let hw = (cw - tile - m.spacing_md).max(0) as f64;
@@ -8171,12 +8180,13 @@ let mut bx = x;
             if is_live {
                 let bx = tx + tile_w - 22;
                 let by = row_y + 4;
+                let (fill, ink) = t.colors.accent_pair();
                 ctx.arc((bx + 9) as f64, (by + 9) as f64, 9.0, 0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                markhor_render::set(ctx, fill);
                 let _ = ctx.fill();
                 markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, 18.0, 18.0,
                     &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
-                    Rgba(1.0, 1.0, 1.0, 1.0), "✓", true);
+                    ink, "✓", true);
             }
             markhor_render::draw_text_box(ctx, tx as f64, (row_y + tile_h + m.spacing_xs) as f64,
                 tile_w as f64, &m.font_family, m.small_font_size,
@@ -11694,13 +11704,14 @@ let mut bx = x;
                 let initials: String = cur_full.split_whitespace()
                     .filter_map(|w| w.chars().next()).take(2)
                     .collect::<String>().to_uppercase();
+                let (fill, ink) = t.colors.accent_pair();
                 ctx.arc(x as f64 + 24.0, y as f64 + 24.0, 24.0,
                     0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                markhor_render::set(ctx, fill);
                 let _ = ctx.fill();
                 markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
                     48.0, 48.0, &m.font_family, m.font_size,
-                    markhor_render::Weight::Semibold, Rgba(1.0, 1.0, 1.0, 1.0),
+                    markhor_render::Weight::Semibold, ink,
                     &initials, true);
             }
         }
@@ -13064,14 +13075,16 @@ let mut bx = x;
             let option = &modal.options[oi];
             let ry = ly + row as i32 * geom.row_h;
             let highlighted = fi == sel;
+            // Label + checkmark sit on this bubble: filled
+            // pair solid (was raw accent at 0.85 + white).
+            let (sel_fill, sel_ink) = t.colors.accent_pair();
             if highlighted {
                 markhor_render::draw_selection_bubble(ctx,
                     (lx + 4) as f64, (ry + 2) as f64, (lw - 8) as f64,
-                    (geom.row_h - 4) as f64, m.selection_radius,
-                    t.colors.c(&t.colors.accent).with_alpha(0.85));
+                    (geom.row_h - 4) as f64, m.selection_radius, sel_fill);
             }
             let fg = if highlighted {
-                Rgba(1.0, 1.0, 1.0, 1.0)
+                sel_ink
             } else {
                 t.colors.c(&t.colors.text)
             };
@@ -13164,21 +13177,16 @@ let mut bx = x;
             (geom.cancel, "Cancel", false),
             (geom.apply, "Apply", true),
         ] {
-            let col = if active {
-                t.colors.c(&t.colors.accent)
+            let (col, fg) = if active {
+                t.colors.accent_pair()
             } else {
-                t.colors.c(&t.colors.background)
+                (t.colors.c(&t.colors.background), t.colors.c(&t.colors.text))
             };
             markhor_render::fill_rounded(ctx, rect.0 as f64, rect.1 as f64,
                 rect.2 as f64, rect.3 as f64, m.control_radius, col);
             markhor_render::stroke_rounded(ctx, rect.0 as f64, rect.1 as f64,
                 rect.2 as f64, rect.3 as f64, m.control_radius,
                 t.colors.c(&t.colors.border), 1.0);
-            let fg = if active {
-                Rgba(1.0, 1.0, 1.0, 1.0)
-            } else {
-                t.colors.c(&t.colors.text)
-            };
             markhor_render::draw_text_box_vcenter(ctx, rect.0 as f64, rect.1 as f64,
                 rect.2 as f64, rect.3 as f64, &m.font_family, m.font_size,
                 markhor_render::Weight::Semibold, fg, label, true);
@@ -13387,10 +13395,11 @@ let mut bx = x;
                     markhor_render::fill_rounded(ctx, wx as f64, (wy + 38) as f64,
                         sb_w as f64, (wh - 46).max(0) as f64, m.radius_sm,
                         bt.colors.c(&bt.colors.surface));
+                    // Mirrors the real selected row (filled
+                    // pair solid), though no label sits here.
                     markhor_render::draw_selection_bubble(ctx, (wx + 6) as f64,
                         (wy + 46) as f64, (sb_w - 12).max(0) as f64, 22.0,
-                        m.selection_radius,
-                        bt.colors.c(&bt.colors.accent).with_alpha(0.85));
+                        m.selection_radius, bt.colors.accent_pair().0);
                     let card_x = wx + sb_w + m.spacing_sm;
                     let card_w = (wx + ww - m.spacing_sm - card_x).max(0);
                     markhor_render::fill_rounded(ctx, card_x as f64, (wy + 38) as f64,
@@ -13409,14 +13418,17 @@ let mut bx = x;
                     // Accent button.
                     let bw = 84.min(card_w - 24).max(0);
                     if bw > 0 && wh > 130 {
+                        // The preview must show the button the
+                        // user will actually get (filled pair).
+                        let (fill, ink) = bt.colors.accent_pair();
                         markhor_render::fill_rounded(ctx, (card_x + 12) as f64,
                             (wy + wh - 44) as f64, bw as f64, 26.0,
-                            m.control_radius, bt.colors.c(&bt.colors.accent));
+                            m.control_radius, fill);
                         markhor_render::draw_text_box_vcenter(ctx,
                             (card_x + 12) as f64, (wy + wh - 44) as f64,
                             bw as f64, 26.0, &m.font_family, m.small_font_size,
                             markhor_render::Weight::Semibold,
-                            Rgba(1.0, 1.0, 1.0, 1.0), "Button", true);
+                            ink, "Button", true);
                     }
                 }
                 ModalKind::CursorTheme => {
@@ -17623,8 +17635,9 @@ fn run_about_app(id: &str) {
             markhor_render::draw_text_box(&ctx, 24.0, lay.footer_y as f64, footer_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Part of the Markhor desktop environment.", false);
             markhor_render::draw_text_box(&ctx, 24.0, lay.licence_y as f64, footer_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Licence: GPL-3.0-or-later", false);
             // Close button.
-            markhor_render::fill_rounded(&ctx, (w - 124) as f64, (h - 48) as f64, 100.0, 28.0, m.control_radius, t.colors.c(&t.colors.accent));
-            markhor_render::draw_text_box_vcenter(&ctx, (w - 124) as f64, (h - 48) as f64, 100.0, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, Rgba(1.0, 1.0, 1.0, 1.0), "Close", true);
+            let (fill, ink) = t.colors.accent_pair();
+            markhor_render::fill_rounded(&ctx, (w - 124) as f64, (h - 48) as f64, 100.0, 28.0, m.control_radius, fill);
+            markhor_render::draw_text_box_vcenter(&ctx, (w - 124) as f64, (h - 48) as f64, 100.0, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, ink, "Close", true);
         }
         markhor_render::present(conn, win, &mut surface, 0, 0);
     };

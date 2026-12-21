@@ -1891,19 +1891,24 @@ impl Pods {
             // subscriptions; feed rows keep their geometry.
             {
                 let dh = m.list_row_height;
+                // Selected sidebar rows carry their labels:
+                // filled pair, never raw accent + white
+                // (dark blue 3.65:1, yellow 1.4:1).
+                let (row_fill, row_ink) = t.colors.accent_pair();
                 if self.discover {
-                    markhor_render::fill_rounded(&ctx, 8.0, 10.0, pane_text_w(sw, 16) as f64, dh as f64, m.selection_radius, t.colors.c(&t.colors.accent));
+                    markhor_render::fill_rounded(&ctx, 8.0, 10.0, pane_text_w(sw, 16) as f64, dh as f64, m.selection_radius, row_fill);
                 }
-                let col = if self.discover { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                let col = if self.discover { row_ink } else { t.colors.c(&t.colors.text) };
                 markhor_render::draw_text_box_vcenter(&ctx, 16.0, 10.0, pane_text_w(sw, 28) as f64, dh as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, col, "Discover", false);
                 self.hits.push(8, 10, pane_text_w(sw, 16), dh, "discover");
             }
             let mut y = SUB_TOP;
+            let (row_fill, row_ink) = t.colors.accent_pair();
             for (i, sub) in self.subs.iter().enumerate().skip(self.scroll_sub.max(0) as usize) {
                 if !self.discover && self.selected_feed == Some(i) {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64 - 4.0, pane_text_w(sw, 16) as f64, 40.0, m.selection_radius, t.colors.c(&t.colors.accent));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64 - 4.0, pane_text_w(sw, 16) as f64, 40.0, m.selection_radius, row_fill);
                 }
-                let col = if !self.discover && self.selected_feed == Some(i) { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                let col = if !self.discover && self.selected_feed == Some(i) { row_ink } else { t.colors.c(&t.colors.text) };
                 markhor_render::draw_text_box_vcenter(&ctx, 16.0, (y - 4) as f64, pane_text_w(sw, 28) as f64, 40.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, col, &sub.title, false);
                 self.hits.push(8, y - 4, pane_text_w(sw, 16), 40, &format!("feed:{}", i));
                 y += sub_row_pitch(&m);

@@ -31,7 +31,9 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 
-use common::{draw_dialog, draw_field, shortcut_letter, swatch_rgba, Dialog, Field, SWATCHES};
+use common::{
+    draw_dialog, draw_field, shortcut_letter, swatch_hex, swatch_rgba, Dialog, Field, SWATCHES,
+};
 use markhor_appkit::{decode_key, fmt_date, fmt_time, parse_date, parse_time, Date, Hits, Key};
 use markhor_theme::LiveTheme;
 
@@ -1501,13 +1503,19 @@ impl Cal {
     }
 
     fn cal_colour(&self, id: &str) -> markhor_theme::Rgba {
+        markhor_theme::Rgba::rgb(self.cal_colour_hex(id))
+    }
+
+    /// Hex twin, for text-bearing fills that need
+    /// `markhor_theme::filled_pair` (deepened fill + ink).
+    fn cal_colour_hex(&self, id: &str) -> &'static str {
         let name = self
             .calendars
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.colour.as_str())
             .unwrap_or("blue");
-        swatch_rgba(name)
+        swatch_hex(name)
     }
 
     fn day_events(&self, d: Date) -> Vec<CalEvent> {
@@ -2069,7 +2077,14 @@ impl Cal {
     ) {
         let col = self.cal_colour(&e.calendar);
         // All-day: solid full-width bar in the calendar colour
-        // (macOS month all-day chip); timed: tint + dot.
+        // (macOS month all-day chip); timed: tint + dot. The
+        // all-day bar carries the title, so it takes the
+        // filled pair (fill deepened until its ink clears
+        // 4.6:1, yellow keeps black) at full strength — the
+        // old raw colour at 0.9 alpha + white measured as
+        // low as 1.4:1 (yellow) / 2.0:1 (orange, green).
+        let (chip_fill, chip_ink) =
+            markhor_theme::filled_pair(self.cal_colour_hex(&e.calendar));
         markhor_render::fill_rounded(
             ctx,
             x as f64,
@@ -2078,7 +2093,7 @@ impl Cal {
             20.0,
             m.radius_sm,
             if e.all_day {
-                col.with_alpha(0.9)
+                chip_fill
             } else {
                 col.with_alpha(0.28)
             },
@@ -2113,7 +2128,7 @@ impl Cal {
                 markhor_render::Weight::Normal
             },
             if e.all_day {
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                chip_ink
             } else {
                 t.colors.c(&t.colors.text)
             },
@@ -2388,6 +2403,12 @@ impl Cal {
                     1.3,
                 );
                 if cal.visible {
+                    // Checkmark on the calendar colour: the
+                    // filled pair, not raw swatch + white
+                    // (1.4-3.7:1 across the palette). The dot
+                    // beside it keeps the true colour.
+                    let (box_fill, box_ink) =
+                        markhor_theme::filled_pair(swatch_hex(&cal.colour));
                     markhor_render::fill_rounded(
                         &ctx,
                         16.0,
@@ -2395,7 +2416,7 @@ impl Cal {
                         16.0,
                         16.0,
                         m.radius_xs,
-                        swatch_rgba(&cal.colour),
+                        box_fill,
                     );
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
@@ -2406,7 +2427,7 @@ impl Cal {
                         &m.font_family,
                         10.0,
                         markhor_render::Weight::Bold,
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                        box_ink,
                         "✓",
                         true,
                     );
@@ -2928,6 +2949,10 @@ impl Cal {
         let grid_start = add_days(first, -(markhor_appkit::weekday(first.y, first.m, 1) as i64));
         let rows = 6;
         let today = markhor_appkit::now_local().date;
+        // Today circle carries the day number: filled
+        // pair, never raw accent + white (dark blue
+        // #0a84ff measured 3.65:1, yellow 1.4:1).
+        let (today_fill, today_ink) = t.colors.accent_pair();
         for i in 0..(rows * 7) {
             let date = add_days(grid_start, i as i64);
             let cx = px + (i % 7) * cell_w;
@@ -2963,11 +2988,11 @@ impl Cal {
                     0.0,
                     std::f64::consts::TAU,
                 );
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                markhor_render::set(ctx, today_fill);
                 let _ = ctx.fill();
             }
             let num_col = if date == today {
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                today_ink
             } else if in_month {
                 t.colors.c(&t.colors.text)
             } else {
@@ -3031,6 +3056,8 @@ impl Cal {
     ) {
         let ws = self.week_start();
         let today = markhor_appkit::now_local().date;
+        // Today circle: filled pair (see draw_month).
+        let (today_fill, today_ink) = t.colors.accent_pair();
         // Shared all-day row under the day headers (macOS): its
         // height fits the busiest day, capped so timed events
         // keep room; overflow shows as "+n more".
@@ -3154,11 +3181,11 @@ impl Cal {
                     0.0,
                     std::f64::consts::TAU,
                 );
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                markhor_render::set(ctx, today_fill);
                 let _ = ctx.fill();
             }
             let num_col = if is_today {
-                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                today_ink
             } else {
                 t.colors.c(&t.colors.text)
             };
@@ -3588,6 +3615,8 @@ impl Cal {
             self.year_log = ylog;
         }
         let today = markhor_appkit::now_local().date;
+        // Today circle: filled pair (see draw_month).
+        let (today_fill, today_ink) = t.colors.accent_pair();
         let year = self.selected.y;
         for month in 1..=12u32 {
             let bx = px + ((month - 1) % 4) as i32 * (block_w + gap);
@@ -3667,7 +3696,7 @@ impl Cal {
                         0.0,
                         std::f64::consts::TAU,
                     );
-                    markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                    markhor_render::set(ctx, today_fill);
                     let _ = ctx.fill();
                 }
                 markhor_render::draw_text_box_vcenter(
@@ -3684,7 +3713,7 @@ impl Cal {
                         markhor_render::Weight::Normal
                     },
                     if date == today {
-                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0)
+                        today_ink
                     } else if weekend {
                         t.colors.c(&t.colors.text_secondary)
                     } else {

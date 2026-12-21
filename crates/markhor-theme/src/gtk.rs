@@ -63,12 +63,38 @@ struct Palette {
     min: String,
     max: String,
     dark: bool,
+    // Text-bearing fills + their inks (filled_pair_hex:
+    // white ink, fill minimally deepened to >= 4.6:1;
+    // a genuinely light accent keeps black). `accent` /
+    // `selection` above stay the TRUE tokens for borders,
+    // links, focus rings, switches and progress — only
+    // surfaces with words or glyphs on them deepen.
+    // 2026-12-21: readable_on_hex alone put BLACK text
+    // on the dark-mode blue (black beats white on raw
+    // #0a84ff), in GTK suggested-action buttons, menu
+    // hover and selection exactly as in the shell.
+    accent_fill: String,
     on_accent: String,
+    selection_fill: String,
     on_selection: String,
+    destructive_fill: String,
+    on_destructive: String,
 }
+
+/// The one destructive red; text on it goes through
+/// filled_pair_hex (#ff3b30 + white is 3.55:1, and the
+/// old hardcoded black ink was the same defect as the
+/// blue default button).
+const DESTRUCTIVE: &str = "#ff3b30";
 
 fn palette(t: &Theme) -> Palette {
     let c = &t.colors;
+    let (accent_fill, on_accent) =
+        crate::filled_pair_hex(&hex(&c.accent, "#0071e3"));
+    let (selection_fill, on_selection) =
+        crate::filled_pair_hex(&hex(&c.selection, "#0071e3"));
+    let (destructive_fill, on_destructive) =
+        crate::filled_pair_hex(DESTRUCTIVE);
     Palette {
         bg: hex(&c.background, "#f5f5f7"),
         surface: hex(&c.surface, "#fcfcfd"),
@@ -82,8 +108,12 @@ fn palette(t: &Theme) -> Palette {
         min: hex(&c.traffic_min, "#febc2e"),
         max: hex(&c.traffic_max, "#28c840"),
         dark: t.mode != "light",
-        on_accent: crate::readable_on_hex(&hex(&c.accent, "#0071e3")).into(),
-        on_selection: crate::readable_on_hex(&hex(&c.selection, "#0071e3")).into(),
+        accent_fill,
+        on_accent: on_accent.into(),
+        selection_fill,
+        on_selection: on_selection.into(),
+        destructive_fill,
+        on_destructive: on_destructive.into(),
     }
 }
 
@@ -94,6 +124,10 @@ fn defines(p: &Palette) -> String {
     // black hamburger menu with dark text), and Qt's gtk3
     // platform theme builds the whole Qt palette from
     // them, so this one block themes Firefox AND Qt.
+    // theme_selected_* is the filled PAIR (it carries
+    // selected text in Firefox menus and becomes Qt's
+    // Highlight/HighlightedText); markhor_accent and
+    // markhor_selection stay true for strokes/links.
     format!(
         "@define-color markhor_bg {bg};\n@define-color markhor_surface {surface};\n\
          @define-color markhor_text {text};\n@define-color markhor_secondary {secondary};\n\
@@ -101,8 +135,12 @@ fn defines(p: &Palette) -> String {
          @define-color markhor_selection {selection};\n@define-color markhor_menu {menu};\n\
          @define-color theme_bg_color {bg};\n@define-color theme_fg_color {text};\n\
          @define-color theme_base_color {surface};\n@define-color theme_text_color {text};\n\
-         @define-color theme_selected_bg_color {selection};\n\
+         @define-color theme_selected_bg_color {selection_fill};\n\
          @define-color theme_selected_fg_color {on_selection};\n\
+         @define-color markhor_accent_fill {accent_fill};\n\
+         @define-color markhor_selection_fill {selection_fill};\n\
+         @define-color markhor_destructive_fill {destructive_fill};\n\
+         @define-color markhor_on_destructive {on_destructive};\n\
          @define-color markhor_on_accent {on_accent};\n\
          @define-color markhor_on_selection {on_selection};\n\
          @define-color insensitive_bg_color {bg};\n@define-color insensitive_fg_color {secondary};\n\
@@ -125,6 +163,9 @@ fn defines(p: &Palette) -> String {
         secondary = p.secondary, accent = p.accent,
         border = p.border, selection = p.selection, menu = p.menu,
         on_accent = p.on_accent, on_selection = p.on_selection,
+        accent_fill = p.accent_fill, selection_fill = p.selection_fill,
+        destructive_fill = p.destructive_fill,
+        on_destructive = p.on_destructive,
     )
 }
 
@@ -143,10 +184,10 @@ pub fn user_overrides(theme: &Theme, gtk4: bool) -> String {
     let p = palette(theme);
     let mut out = format!(
         "textview, textview text, .view {{ background-color: {surface}; color: {text}; }}\n\
-         textview text selection {{ background-color: {selection}; color: {on_selection}; }}\n\
+         textview text selection {{ background-color: {selection_fill}; color: {on_selection}; }}\n\
          textview border {{ background-color: {bg}; color: {secondary}; }}\n",
         surface = p.surface, text = p.text, bg = p.bg,
-        secondary = p.secondary, selection = p.selection,
+        secondary = p.secondary, selection_fill = p.selection_fill,
         on_selection = p.on_selection);
     if gtk4 {
         // Compositor-off GTK4 popovers showed a black slab:
@@ -195,9 +236,9 @@ button {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; padding: 4px 12px; \
   min-height: {bh}px; box-shadow: none; }}\n\
 button:hover {{ border-color: @markhor_accent; }}\n\
-button:active, button:checked {{ background-color: @markhor_accent; color: @markhor_on_accent; }}\n\
-button.suggested-action {{ background-color: @markhor_accent; color: @markhor_on_accent; border-color: @markhor_accent; }}\n\
-button.destructive-action {{ background-color: #ff3b30; color: #000000; border-color: #ff3b30; }}\n\
+button:active, button:checked {{ background-color: @markhor_accent_fill; color: @markhor_on_accent; }}\n\
+button.suggested-action {{ background-color: @markhor_accent_fill; color: @markhor_on_accent; border-color: @markhor_accent; }}\n\
+button.destructive-action {{ background-color: @markhor_destructive_fill; color: @markhor_on_destructive; border-color: #ff3b30; }}\n\
 button:disabled, entry:disabled {{ opacity: 0.45; }}\n\
 entry, spinbutton, combobox button {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; min-height: {fh}px; padding: 2px 8px; }}\n\
@@ -205,10 +246,10 @@ entry:focus {{ border-color: @markhor_accent; box-shadow: 0 0 0 2px alpha(@markh
 menu, .menu, popover, popover.background {{ background-color: @markhor_menu; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {mr}px; padding: 4px; }}\n\
 menuitem, modelbutton {{ border-radius: {sr}px; padding: 4px 10px; min-height: {mh}px; }}\n\
-menuitem:hover, modelbutton:hover {{ background-color: @markhor_accent; color: @markhor_on_accent; }}\n\
+menuitem:hover, modelbutton:hover {{ background-color: @markhor_accent_fill; color: @markhor_on_accent; }}\n\
 treeview, list, iconview {{ background-color: @markhor_surface; color: @markhor_text; }}\n\
-treeview:selected, list row:selected, iconview:selected, \
-textview selection, entry selection {{ background-color: @markhor_selection; color: @markhor_on_selection; }}\n\
+treeview:selected, list row:selected, iconview:selected, calendar:selected, \
+textview selection, entry selection {{ background-color: @markhor_selection_fill; color: @markhor_on_selection; }}\n\
 notebook > header {{ background-color: @markhor_bg; border-color: @markhor_border; }}\n\
 notebook tab {{ border-radius: {r}px {r}px 0 0; padding: 4px 12px; }}\n\
 notebook tab:checked {{ background-color: @markhor_surface; color: @markhor_text; }}\n\
@@ -224,7 +265,7 @@ check, radio {{ min-width: 16px; min-height: 16px; \
   border: 1px solid @markhor_border; border-radius: 4px; \
   background-color: @markhor_surface; color: @markhor_on_accent; }}
 radio {{ border-radius: 50%; }}
-check:checked, radio:checked {{ background-color: @markhor_accent; \
+check:checked, radio:checked {{ background-color: @markhor_accent_fill; \
   border-color: @markhor_accent; color: @markhor_on_accent; }}\n\
 progressbar progress, scale highlight {{ background-color: @markhor_accent; }}\n\
 infobar, .app-notification {{ background-color: @markhor_surface; color: @markhor_text; \
@@ -278,7 +319,7 @@ button {{ background-color: @card_bg_color; color: @card_fg_color; \
 button:hover {{ border-color: @accent_color; }}\n\
 button:active, button:checked, button.suggested-action {{ \
   background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
-button.destructive-action {{ background-color: #ff3b30; color: #000000; }}\n\
+button.destructive-action {{ background-color: @destructive_bg_color; color: @destructive_fg_color; }}\n\
 entry, spinbutton {{ background-color: @view_bg_color; color: @view_fg_color; \
   border: 1px solid @markhor_border; border-radius: {r}px; min-height: {fh}px; padding: 2px 8px; }}\n\
 entry:focus-within {{ border-color: @accent_color; }}\n\
@@ -288,17 +329,18 @@ popover > contents, menu {{ background-color: @popover_bg_color; \
 modelbutton {{ border-radius: {sr}px; padding: 4px 10px; min-height: {mh}px; }}\n\
 modelbutton:hover {{ background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
 listview, columnview, gridview, textview, textview text, .view {{ background-color: @view_bg_color; color: @view_fg_color; }}\n\
-listview row:selected, columnview row:selected, gridview child:selected {{ \
-  background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
+listview row:selected, columnview row:selected, gridview child:selected, \
+list row:selected {{ background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
+text selection {{ background-color: @markhor_selection_fill; color: @markhor_on_selection; }}\n\
 scrollbar slider {{ background-color: alpha(@markhor_secondary, 0.55); \
   border-radius: 4px; min-width: 6px; min-height: 24px; }}\n\
 switch {{ min-width: 40px; min-height: 22px; }}
 switch slider {{ min-width: 18px; min-height: 18px; border-radius: 50%; }}
-switch:checked {{ background-color: @accent_bg_color; }}\n\
+switch:checked {{ background-color: @accent_color; }}\n\
 check, radio {{ min-width: 16px; min-height: 16px; \
   border: 1px solid @markhor_border; border-radius: 4px; }}
 check:checked, radio:checked {{ background-color: @accent_bg_color; color: @accent_fg_color; }}\n\
-progressbar progress, scale highlight {{ background-color: @accent_bg_color; }}\n\
+progressbar progress, scale highlight {{ background-color: @accent_color; }}\n\
 .dim-label {{ color: @markhor_secondary; }}\n\
 separator {{ background-color: @markhor_border; }}\n",
         defines = defines(&p),
@@ -319,8 +361,12 @@ separator {{ background-color: @markhor_border; }}\n",
 pub fn libadwaita_defines(theme: &Theme) -> String {
     let p = palette(theme);
     format!(
+        // accent_color is the true token (foreground,
+        // links, focus); accent_bg_color carries
+        // accent_fg_color text in libadwaita, so the
+        // bg/fg two are the filled pair.
         "@define-color accent_color {accent};\n\
-         @define-color accent_bg_color {accent};\n\
+         @define-color accent_bg_color {accent_fill};\n\
          @define-color accent_fg_color {on_accent};\n\
          @define-color window_bg_color {bg};\n\
          @define-color window_fg_color {text};\n\
@@ -336,10 +382,13 @@ pub fn libadwaita_defines(theme: &Theme) -> String {
          @define-color dialog_fg_color {text};\n\
          @define-color sidebar_bg_color {bg};\n\
          @define-color sidebar_fg_color {text};\n\
-         @define-color destructive_bg_color #ff3b30;\n\
-         @define-color destructive_fg_color #000000;\n",
-        accent = p.accent, bg = p.bg, text = p.text,
+         @define-color destructive_bg_color {destructive_fill};\n\
+         @define-color destructive_fg_color {on_destructive};\n",
+        accent = p.accent, accent_fill = p.accent_fill,
+        bg = p.bg, text = p.text,
         surface = p.surface, menu = p.menu, on_accent = p.on_accent,
+        destructive_fill = p.destructive_fill,
+        on_destructive = p.on_destructive,
     )
 }
 
@@ -559,11 +608,13 @@ pub fn qt_color_scheme(theme: &Theme) -> String {
     // BrightText, ButtonText, Base, Window, Shadow,
     // Highlight, HighlightedText, Link, LinkVisited,
     // AlternateBase, NoRole, ToolTipBase, ToolTipText,
-    // PlaceholderText
+    // PlaceholderText. Highlight carries
+    // HighlightedText, so those two are the filled
+    // pair; Link/LinkVisited keep the true accent.
     let active = [
         &p.text, &p.surface, &p.surface, &p.border, &p.border,
         &p.border, &p.text, &p.surface, &p.text, &p.surface,
-        &p.bg, &p.border, &p.accent, &p.on_accent, &p.accent,
+        &p.bg, &p.border, &p.accent_fill, &p.on_accent, &p.accent,
         &p.accent, &p.bg, &p.bg, &p.menu, &p.text, &p.secondary,
     ];
     let disabled: Vec<&String> = active.iter().enumerate()
@@ -723,7 +774,14 @@ mod tests {
         let mut t = Theme::builtin("light");
         t.colors.accent = "#bf5af2".into();
         assert!(gtk3_css(&t, &m).contains("#bf5af2"));
-        assert!(libadwaita_defines(&t).contains("accent_bg_color #bf5af2"));
+        // True token as the foreground colour; the
+        // text-bearing bg is the deepened filled pair
+        // (#bf5af2 + white is only 3.52:1).
+        let adw = libadwaita_defines(&t);
+        assert!(adw.contains("accent_color #bf5af2"), "{}", adw);
+        assert!(adw.contains(&format!(
+            "accent_bg_color {}", crate::filled_pair_hex("#bf5af2").0)), "{}", adw);
+        assert!(!adw.contains("accent_bg_color #bf5af2"));
     }
 
     #[test]
@@ -772,6 +830,91 @@ mod tests {
     }
 
     #[test]
+    fn text_bearing_fills_are_the_filled_pair_not_raw_accent() {
+        // 2026-12-21 defect, GTK/Qt side: readable_on_hex
+        // put black text on the dark blue #0a84ff, and
+        // destructive hardcoded black on #ff3b30.
+        let m = Metrics::default();
+        for accent in ["#0a84ff", "#0071e3", "#ff453a", "#ff9f0a",
+                       "#ffd60a", "#30d158", "#64d2ff", "#bf5af2",
+                       "#ff375f", "#ffff00"] {
+            let mut t = Theme::builtin("dark");
+            t.colors.accent = accent.into();
+            t.colors.selection = accent.into();
+            let p = palette(&t);
+            for (fill, ink) in [(&p.accent_fill, &p.on_accent),
+                                (&p.selection_fill, &p.on_selection),
+                                (&p.destructive_fill, &p.on_destructive)] {
+                assert!(crate::contrast_ratio(fill, ink) >= 4.5,
+                    "{} {} on {}", accent, ink, fill);
+            }
+            // White ink except genuinely light accents,
+            // which keep their fill and black ink.
+            let light = crate::contrast_ratio(accent, "#ffffff") <= 1.6;
+            assert_eq!(p.on_accent, if light { "#000000" } else { "#ffffff" },
+                "{}", accent);
+            if light { assert_eq!(p.accent_fill, accent); }
+            assert_eq!(p.on_destructive, "#ffffff");
+            let g3 = gtk3_css(&t, &m);
+            for rule in ["button:active, button:checked { background-color: @markhor_accent_fill;",
+                         "button.suggested-action { background-color: @markhor_accent_fill;",
+                         "menuitem:hover, modelbutton:hover { background-color: @markhor_accent_fill;",
+                         "textview selection, entry selection { background-color: @markhor_selection_fill;",
+                         "check:checked, radio:checked { background-color: @markhor_accent_fill;",
+                         "button.destructive-action { background-color: @markhor_destructive_fill; color: @markhor_on_destructive;"] {
+                assert!(g3.contains(rule), "{} missing {}", accent, rule);
+            }
+            // Borders, links, focus, switch and progress
+            // keep the TRUE accent, and it is defined.
+            assert!(g3.contains(&format!("@define-color markhor_accent {};", accent)));
+            for rule in ["button:hover { border-color: @markhor_accent; }",
+                         "entry:focus { border-color: @markhor_accent;",
+                         "switch:checked { background-color: @markhor_accent; }",
+                         "progressbar progress, scale highlight { background-color: @markhor_accent; }",
+                         "link, *:link { color: @markhor_accent; }"] {
+                assert!(g3.contains(rule), "{} missing {}", accent, rule);
+            }
+            assert!(g3.contains(&format!(
+                "@define-color theme_selected_bg_color {};", p.selection_fill)));
+            assert!(g3.contains(&format!(
+                "@define-color theme_selected_fg_color {};", p.on_selection)));
+            assert!(g3.contains(&format!("@define-color link_color {};", accent)));
+            let g4 = gtk4_css(&t, &m);
+            assert!(g4.contains(&format!(
+                "@define-color accent_bg_color {};", p.accent_fill)));
+            assert!(g4.contains(&format!(
+                "@define-color accent_fg_color {};", p.on_accent)));
+            assert!(g4.contains("switch:checked { background-color: @accent_color; }"));
+            assert!(g4.contains(
+                "progressbar progress, scale highlight { background-color: @accent_color; }"));
+            assert!(g4.contains("text selection { background-color: @markhor_selection_fill;"));
+            assert!(!g3.contains("color: #000000; border-color: #ff3b30"));
+            assert!(!g4.contains("#ff3b30; color: #000000"));
+            // USER-priority textview selection too.
+            assert!(user_overrides(&t, false).contains(&format!(
+                "selection {{ background-color: {}; color: {}; }}",
+                p.selection_fill, p.on_selection)));
+            // Qt: Highlight/HighlightedText (12/13) are
+            // the pair, Link (14) the true accent.
+            let qt = qt_color_scheme(&t);
+            let active: Vec<&str> = qt.lines()
+                .find(|l| l.starts_with("active_colors=")).unwrap()
+                .trim_start_matches("active_colors=")
+                .split(", ").collect();
+            assert_eq!(active.len(), 21);
+            assert_eq!(active[12], format!("#ff{}", &p.accent_fill[1..]));
+            assert_eq!(active[13], format!("#ff{}", &p.on_accent[1..]));
+            assert_eq!(active[14], format!("#ff{}", &accent[1..]));
+        }
+        // Light blue already clears 4.6:1: untouched.
+        assert_eq!(palette(&Theme::builtin("light")).accent_fill, "#0071e3");
+        // Dark blue deepens, ink is white not black.
+        let dark = palette(&Theme::builtin("dark"));
+        assert_ne!(dark.accent_fill, "#0a84ff");
+        assert_eq!(dark.on_accent, "#ffffff");
+    }
+
+    #[test]
     fn install_writes_and_escape_removes() {
         let home = std::env::temp_dir()
             .join(format!("markhor-gtk-theme-test-{}", std::process::id()));
@@ -788,7 +931,9 @@ mod tests {
             assert!(home.join(".local/share/themes/Markhor").join(f).exists(), "{}", f);
         }
         let cfg = std::fs::read_to_string(home.join(".config/gtk-4.0/gtk.css")).unwrap();
-        assert!(cfg.contains("/* user */") && cfg.contains("accent_bg_color #0a84ff"));
+        assert!(cfg.contains("/* user */") && cfg.contains("accent_color #0a84ff"));
+        assert!(cfg.contains(&format!(
+            "accent_bg_color {}", crate::filled_pair_hex("#0a84ff").0)), "{}", cfg);
         m.gtk_follow_theme = false;
         let log = install_gtk_theme(&home, &t, &m).unwrap();
         assert!(log.contains("GTK_THEME_OFF"));

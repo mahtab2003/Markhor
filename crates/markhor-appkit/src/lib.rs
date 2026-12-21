@@ -1367,11 +1367,18 @@ pub fn button_state_inset(
 ) {
     let h = m.button_height as f64;
     let (mut bg, mut fg) = if active {
-        (t.colors.c(&t.colors.accent), t.colors.on_accent())
+        // White ink on a minimally deepened accent
+        // (filled_pair) — raw dark blue + readable_on gave
+        // black text (owner screenshot 2026-12-21).
+        t.colors.accent_pair()
     } else {
         (t.colors.c(&t.colors.surface), t.colors.c(&t.colors.text))
     };
-    let ink = t.colors.c(&t.colors.text);
+    // Hover/pressed on a filled button DARKEN it (macOS);
+    // tinting toward the text colour lightened the blue in
+    // dark mode and ate the white ink's contrast.
+    let ink = if active { markhor_theme::Rgba(0.0, 0.0, 0.0, 1.0) }
+              else { t.colors.c(&t.colors.text) };
     if !state.disabled {
         if state.pressed {
             bg = tint(bg, ink, m.pressed_tint_alpha);

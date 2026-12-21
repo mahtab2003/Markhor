@@ -3079,9 +3079,12 @@ impl Notes {
                             1.4,
                         );
                         if checked {
+                            // Checkmark on the accent: filled
+                            // pair, not raw accent + white.
+                            let (box_fill, box_ink) = t.colors.accent_pair();
                             ctx.new_path();
                             ctx.arc(bx2 + 7.5, by2 + 7.5, 7.5, 0.0, std::f64::consts::TAU);
-                            markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
+                            markhor_render::set(&ctx, box_fill);
                             let _ = ctx.fill();
                             markhor_render::draw_text_box_vcenter(
                                 &ctx,
@@ -3092,7 +3095,7 @@ impl Notes {
                                 &m.font_family,
                                 10.0,
                                 markhor_render::Weight::Bold,
-                                markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0),
+                                box_ink,
                                 "✓",
                                 true,
                             );

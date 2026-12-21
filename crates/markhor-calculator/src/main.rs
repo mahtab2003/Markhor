@@ -1277,8 +1277,14 @@ impl Calc {
                     let x = gx + c * (bw + 5);
                     let y = gy + r as i32 * g.key_pitch;
                     let (mut bg, fg) = match kind {
-                        2 => (markhor_theme::Rgba::rgb("#ff9f0a"), markhor_theme::readable_on("#ff9f0a")), // S17-012
-                        3 => (t.colors.c(&t.colors.accent), t.colors.on_accent()), // S17-012: white failed on orange/yellow
+                        // 2026-12-21 filled pairs (supersedes
+                        // S17-012's readable_on, which put
+                        // black on the orange operators and
+                        // the dark-blue equals key): white ink,
+                        // fill deepened to >= 4.6:1; a yellow
+                        // accent keeps its fill + black ink.
+                        2 => markhor_theme::filled_pair("#ff9f0a"),
+                        3 => t.colors.accent_pair(),
                         1 => (t.colors.c(&t.colors.border).with_alpha(0.55), t.colors.c(&t.colors.text)),
                         _ => (t.colors.c(&t.colors.surface), t.colors.c(&t.colors.text)),
                     };
@@ -1295,8 +1301,18 @@ impl Calc {
                         || label.chars().all(|c| c.is_ascii_digit())
                         || matches!(*label, "." | "AC" | "⌫" | "±" | "=");
                     let st = self.tracker.state(&self.prev_hits, &format!("key:{}", action));
-                    if live && st.pressed { bg = tint(bg, t.colors.c(&t.colors.text), m.pressed_tint_alpha); }
-                    else if live && st.hovered { bg = tint(bg, t.colors.c(&t.colors.text), m.hover_tint_alpha); }
+                    // Hover/pressed on a FILLED key move the
+                    // fill away from its ink (darken under
+                    // white, lighten under black): tinting
+                    // toward the text colour lightened the
+                    // blue/orange in dark mode and ate the
+                    // contrast the pair just bought.
+                    let shade = if matches!(*kind, 2 | 3) {
+                        if fg.0 > 0.5 { markhor_theme::Rgba(0.0, 0.0, 0.0, 1.0) }
+                        else { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) }
+                    } else { t.colors.c(&t.colors.text) };
+                    if live && st.pressed { bg = tint(bg, shade, m.pressed_tint_alpha); }
+                    else if live && st.hovered { bg = tint(bg, shade, m.hover_tint_alpha); }
                     if !live { bg = bg.with_alpha(0.35); }
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, bg);
                     if live && st.focused { markhor_render::stroke_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.accent), m.focus_ring_width); }

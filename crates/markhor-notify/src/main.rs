@@ -812,9 +812,12 @@ impl Daemon {
                 action_rects(w, h, buttons.len()).iter().enumerate()
             {
                 let primary = i == 0;
+                // 2026-12-21: filled pair (raw accent +
+                // on_accent gave black ink on dark blue).
+                let (accent_fill, accent_ink) = t.colors.accent_pair();
                 markhor_render::fill_rounded(ctx, *bx2 as f64, *by2 as f64,
                     *bw2 as f64, *bh2 as f64, m.control_radius,
-                    if primary { t.colors.c(&t.colors.accent) }
+                    if primary { accent_fill }
                     else { t.colors.c(&t.colors.background) });
                 if !primary {
                     markhor_render::stroke_rounded(ctx, *bx2 as f64, *by2 as f64,
@@ -824,7 +827,7 @@ impl Daemon {
                 markhor_render::draw_text_box_vcenter(ctx, *bx2 as f64,
                     *by2 as f64, *bw2 as f64, *bh2 as f64, &m.font_family,
                     m.small_font_size + 1.0, markhor_render::Weight::Semibold,
-                    if primary { t.colors.on_accent() }
+                    if primary { accent_ink }
                     else { t.colors.c(&t.colors.text) },
                     &buttons[i].1, true);
             }

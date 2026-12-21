@@ -826,12 +826,16 @@ impl Fonts {
             let rows = list_visible_rows(h, &m);
             let start = self.scroll.max(0).min((visible.len() as i32 - rows).max(0));
             let mut ry = list_y;
+            // Selected family carries its name: filled
+            // pair, never raw accent + white (dark
+            // blue 3.65:1, yellow 1.4:1).
+            let (row_fill, row_ink) = t.colors.accent_pair();
             for &i in visible.iter().skip(start as usize).take(rows as usize) {
                 let fam = &self.families[i];
                 if i == self.selected {
-                    markhor_render::fill_rounded(&ctx, 8.0, ry as f64 - 4.0, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, t.colors.c(&t.colors.accent));
+                    markhor_render::fill_rounded(&ctx, 8.0, ry as f64 - 4.0, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, row_fill);
                 }
-                let col = if i == self.selected { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                let col = if i == self.selected { row_ink } else { t.colors.c(&t.colors.text) };
                 let label = if fam.user { format!("{} ★", fam.name) } else { fam.name.clone() };
                 markhor_render::draw_text_box_vcenter(&ctx, 16.0, (ry - 4) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &fam.name, m.font_size, markhor_render::Weight::Normal, col, &label, false);
                 self.hits.push(8, ry - 4, pane_text_w(sw, 16), m.list_row_height - 4, &format!("fam:{}", i));

@@ -1596,15 +1596,19 @@ impl Widgets {
             let dim = days_in_month(today.y, today.m);
             let mut x = first_wd;
             let mut y = days_y as f64;
+            // 2026-12-21: today circle is a filled pair
+            // (raw accent + on_accent gave a black numeral
+            // on the dark-mode blue).
+            let (today_fill, today_ink) = t.colors.accent_pair();
             for day in 1..=dim {
                 if day == today.d {
                     ctx.new_path();
                     ctx.arc((grid_x + x as i32 * col_step) as f64 + circle_cx_x10 as f64 / 10.0, y + circle_cy_x10 as f64 / 10.0, circle_r as f64, 0.0, std::f64::consts::TAU);
-                    markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                    markhor_render::set(ctx, today_fill);
                     let _ = ctx.fill();
                 }
                 let col = if day == today.d {
-                    t.colors.on_accent()
+                    today_ink
                 } else {
                     t.colors.c(&t.colors.text)
                 };

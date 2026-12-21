@@ -1282,6 +1282,11 @@ impl Wm {
                 accent.with_alpha(1.0),
                 border as f64,
             );
+            // 2026-12-21: the chip carries a label, so it
+            // is a filled pair; the border/wash above keep
+            // the raw accent (no ink on them). Hardcoded
+            // white on raw dark blue measured 3.65:1.
+            let (chip_fill, chip_ink) = t.colors.accent_pair();
             markhor_render::fill_rounded(
                 &ctx,
                 chip.0 as f64,
@@ -1289,7 +1294,7 @@ impl Wm {
                 chip.2 as f64,
                 chip.3 as f64,
                 m.radius_lg,
-                accent.with_alpha(1.0),
+                chip_fill,
             );
             markhor_render::draw_text_box_vcenter(
                 &ctx,
@@ -1300,7 +1305,7 @@ impl Wm {
                 &m.font_family,
                 m.font_size,
                 markhor_render::Weight::Semibold,
-                Rgba(1.0, 1.0, 1.0, 1.0),
+                chip_ink,
                 &label,
                 true,
             );
@@ -1724,11 +1729,15 @@ impl Wm {
             markhor_render::draw_text_box(&ctx, 24.0, 62.0, 352.0, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
                 "Unsaved work in open apps may be lost.", true);
+            // 2026-12-21: filled pair — this hand-rolled
+            // Log Out hardcoded white on the raw accent
+            // (3.65:1 on the dark blue, invisible on yellow).
+            let (accent_fill, accent_ink) = t.colors.accent_pair();
             for (x, label, accent) in [(64.0, "Cancel", false), (216.0, "Log Out", true)] {
-                let bg = if accent { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.surface) };
+                let bg = if accent { accent_fill } else { t.colors.c(&t.colors.surface) };
                 markhor_render::fill_rounded(&ctx, x, 122.0, 120.0, 36.0, 9.0, bg);
                 markhor_render::stroke_rounded(&ctx, x + 0.5, 122.5, 119.0, 35.0, 9.0, t.colors.c(&t.colors.border), 1.0);
-                let fg = if accent { Rgba(1.0,1.0,1.0,1.0) } else { t.colors.c(&t.colors.text) };
+                let fg = if accent { accent_ink } else { t.colors.c(&t.colors.text) };
                 markhor_render::draw_text_box_vcenter(&ctx, x, 122.0, 120.0, 36.0, &m.font_family,
                     m.font_size, markhor_render::Weight::Semibold, fg, label, true);
             }
@@ -4737,13 +4746,16 @@ impl Wm {
                     let Some(&i) = pill_by_id.get(&id) else { return };
                     let d = pills[i].4;
                     let active = d == current_desktop;
+                    // 2026-12-21: active pill is a filled
+                    // pair (hardcoded white on raw accent).
+                    let (accent_fill, accent_ink) = t.colors.accent_pair();
                     let col = if active {
-                        t.colors.c(&t.colors.accent)
+                        accent_fill
                     } else {
                         t.colors.c(&t.colors.surface).with_alpha(0.7)
                     };
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, pill_h as f64 / 2.0, col);
-                    let fg = if active { Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+                    let fg = if active { accent_ink } else { t.colors.c(&t.colors.text) };
                     gray(ctx);
                     // Ink-centred, same audit: origin y+7 left the
                     // label ink 11 px from the pill top, 5 from

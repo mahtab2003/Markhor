@@ -3548,17 +3548,22 @@ impl Photos {
         let toolbar = viewer_toolbar(w, lines.tb_btn, lines.tb_gap, fav, self.edit_open, self.show_info, self.slideshow);
         markhor_render::draw_text_box_vcenter(ctx, lines.title_x as f64, TB_Y as f64, lines.title_max, TB_BTN as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, title_col, &name, false);
         markhor_render::draw_text_box_vcenter(ctx, lines.count_x as f64, TB_Y as f64, lines.count_max, TB_BTN as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &count, false);
+        // Active tool carries its glyph: filled
+        // pair, never raw accent + white (dark
+        // blue 3.65:1, yellow 1.4:1). Hover stays
+        // a selection wash.
+        let (tool_fill, tool_ink) = t.colors.accent_pair();
         for (bx, icon, action, _tip, active) in &toolbar {
             let hovered = self.tracker.pointer.map(|(px, py)| px >= *bx && px < bx + lines.tb_btn && py >= TB_Y && py < TB_Y + TB_BTN).unwrap_or(false);
             let bg = if *active {
-                t.colors.c(&t.colors.accent)
+                tool_fill
             } else if hovered {
                 t.colors.c(&t.colors.selection).with_alpha(0.55)
             } else {
                 t.colors.c(&t.colors.surface)
             };
             markhor_render::fill_rounded(ctx, *bx as f64, TB_Y as f64, lines.tb_btn as f64, TB_BTN as f64, m.control_radius, bg);
-            let fg = if *active { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) } else { t.colors.c(&t.colors.text) };
+            let fg = if *active { tool_ink } else { t.colors.c(&t.colors.text) };
             draw_toolbar_icon(&mut self.glyphs, ctx, icon, *bx as f64 + lines.tb_btn as f64 / 2.0, TB_Y as f64 + TB_BTN as f64 / 2.0, 18.0_f64.min(lines.tb_btn as f64), fg, fav && *action == "favourite");
             self.hits.push(*bx, TB_Y, lines.tb_btn, TB_BTN, action);
         }
