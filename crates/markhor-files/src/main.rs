@@ -8339,10 +8339,18 @@ impl Files {
         let mut surface = markhor_render::new_surface(w, h);
         {
             let ctx = cairo::Context::new(&surface).unwrap();
-            if markhor_x11::comp_off(&self.conn, self.root) {
-                fill_rect(&ctx, 0.0, 0.0, w as f64, h as f64, t.colors.c(&t.colors.background));
+            // 2026-12-21 grey-slab audit: comp-off this used
+            // to flood the full rect with the background
+            // colour under the rounded card — square opaque
+            // corners. The window is shaped to the card
+            // instead (bounding only; INPUT stays empty) and
+            // the card goes opaque, like every other popup.
+            let comp_off = markhor_x11::comp_off(&self.conn, self.root);
+            if comp_off {
+                markhor_render::shape_window_rounded_bounding(&self.conn, win, 0, 0, w, h, m.radius_md);
             }
-            markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64, m.radius_md, t.colors.surface_rgba());
+            markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64, m.radius_md,
+                if comp_off { t.colors.c(&t.colors.surface).with_alpha(1.0) } else { t.colors.surface_rgba() });
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64, m.radius_md, t.colors.c(&t.colors.accent), 1.0);
             let icon = m.spacing_xl as f64;
             let icon_name = if count == 1 {

@@ -13006,10 +13006,11 @@ let mut bx = x;
         let Some(modal) = self.modal.clone() else { return };
         let geom = self.modal_geom(&modal);
         let (cx, cy, cw, ch) = geom.card;
-        // Scrim.
-        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
-        ctx.rectangle(0.0, 0.0, self.w as f64, self.h as f64);
-        let _ = ctx.fill();
+        // Scrim: shared black, never colors.text (near-white
+        // in dark mode washed the window grey instead of
+        // dimming it, 2026-12-21 grey-slab defect).
+        markhor_render::paint_scrim(ctx, 0.0, 0.0,
+            self.w as f64, self.h as f64);
         markhor_render::draw_shadow(ctx, m, cx as f64, cy as f64, cw as f64, ch as f64, m.card_radius);
         markhor_render::fill_rounded(ctx, cx as f64, cy as f64, cw as f64, ch as f64,
                                 m.card_radius, t.colors.c(&t.colors.surface));

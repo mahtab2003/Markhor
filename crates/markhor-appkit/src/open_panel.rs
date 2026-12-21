@@ -1091,14 +1091,17 @@ impl OpenPanel {
     pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32, m: &Metrics, t: &Theme) {
         let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let pad = m.card_padding.max(8);
-        // Scrim + card (standalone: surface only).
-        markhor_render::set(ctx, if self.standalone {
-            t.colors.c(&t.colors.surface)
+        // Scrim + card (standalone: surface only). Shared
+        // black scrim, never colors.text (near-white in
+        // dark mode, the 2026-12-21 grey-slab defect).
+        if self.standalone {
+            markhor_render::set(ctx, t.colors.c(&t.colors.surface));
+            ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
+            let _ = ctx.fill();
         } else {
-            t.colors.c(&t.colors.text).with_alpha(0.32)
-        });
-        ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
-        let _ = ctx.fill();
+            markhor_render::paint_scrim(ctx, 0.0, 0.0,
+                win_w as f64, win_h as f64);
+        }
         markhor_render::fill_rounded(
             ctx,
             geom.card.0 as f64,
@@ -1108,16 +1111,20 @@ impl OpenPanel {
             m.card_radius,
             t.colors.c(&t.colors.surface),
         );
-        markhor_render::stroke_rounded(
-            ctx,
-            geom.card.0 as f64,
-            geom.card.1 as f64,
-            geom.card.2 as f64,
-            geom.card.3 as f64,
-            m.card_radius,
-            t.colors.c(&t.colors.border),
-            1.0,
-        );
+        if !self.standalone {
+            // Standalone the card IS the (WM-framed) window:
+            // its own edge stroke would double-border.
+            markhor_render::stroke_rounded(
+                ctx,
+                geom.card.0 as f64,
+                geom.card.1 as f64,
+                geom.card.2 as f64,
+                geom.card.3 as f64,
+                m.card_radius,
+                t.colors.c(&t.colors.border),
+                1.0,
+            );
+        }
         // Title + search.
         markhor_render::draw_text_box_vcenter(
             ctx,
@@ -1386,9 +1393,8 @@ impl OpenPanel {
         // S12-006 overwrite confirmation, modal over the card.
         if let Some(path) = self.confirm_overwrite.clone() {
             let (c, cancel, replace) = self.confirm_rects(win_w, win_h, m);
-            markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
-            ctx.rectangle(0.0, 0.0, win_w as f64, win_h as f64);
-            let _ = ctx.fill();
+            markhor_render::paint_scrim(ctx, 0.0, 0.0,
+                win_w as f64, win_h as f64);
             markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64,
                 c.2 as f64, c.3 as f64, m.card_radius,
                 t.colors.c(&t.colors.surface));

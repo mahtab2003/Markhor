@@ -41,6 +41,29 @@ pub fn stroke_rounded(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, c: 
     let _ = ctx.stroke();
 }
 
+/// The one modal scrim for the whole shell: BLACK at 0.32,
+/// never a theme colour. 2026-12-21 owner screenshot (dark,
+/// RDP/comp-off): the Log Out dialog sat in a thick opaque
+/// grey slab, because four call sites scrimmed with
+/// `colors.text` at 0.32 — near-white (#f5f5f7) in dark
+/// mode, so "dimming" washed everything grey instead, and
+/// in the panel's own override-redirect window that wash
+/// was the only thing in the 16 px around the card. A scrim
+/// dims what is under it in BOTH modes, so its colour is
+/// not a token and not per-caller. In-window overlays only:
+/// a dialog in its OWN window has nothing painted under a
+/// scrim (comp-off there is no blending at all), so it must
+/// be sized to its card and paint no scrim — see the panel
+/// Log Out confirm and appkit's standalone sheets.
+pub const SCRIM: Rgba = Rgba(0.0, 0.0, 0.0, 0.32);
+
+/// Paint [`SCRIM`] over a rect of already-painted content.
+pub fn paint_scrim(ctx: &Context, x: f64, y: f64, w: f64, h: f64) {
+    set(ctx, SCRIM);
+    ctx.rectangle(x, y, w, h);
+    let _ = ctx.fill();
+}
+
 /// Soft drop shadow, drawn the way every macOS surface gets one:
 /// the surface's silhouette is rendered once, blurred with a REAL
 /// blur (the shared downscale blur, radius = the shadow_radius
@@ -4224,6 +4247,32 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrim_is_black_and_dims_both_modes() {
+        // 2026-12-21 grey slab: scrims were colors.text at
+        // 0.32, near-white in dark mode. The shared scrim is
+        // black, so it dims a dark surface AND a light one.
+        assert_eq!((SCRIM.0, SCRIM.1, SCRIM.2), (0.0, 0.0, 0.0));
+        assert!((0.2..0.5).contains(&SCRIM.3));
+        for bg in [44u8, 252] {
+            let mut surf = new_surface(20, 20);
+            {
+                let ctx = Context::new(&surf).unwrap();
+                let v = bg as f64 / 255.0;
+                set(&ctx, Rgba(v, v, v, 1.0));
+                ctx.rectangle(0.0, 0.0, 20.0, 20.0);
+                let _ = ctx.fill();
+                paint_scrim(&ctx, 0.0, 0.0, 20.0, 20.0);
+            }
+            surf.flush();
+            let data = surf.data().unwrap();
+            let got = data[2] as i32; // BGRA: red channel
+            let want = (bg as f64 * (1.0 - SCRIM.3)).round() as i32;
+            assert!(got < bg as i32, "scrim must dim bg {bg}, got {got}");
+            assert!((got - want).abs() <= 2, "bg {bg}: got {got} want {want}");
+        }
+    }
 
     #[test]
     fn load_png_surface_handles_16bit_rgba() {

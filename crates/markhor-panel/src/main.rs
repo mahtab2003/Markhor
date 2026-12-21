@@ -1667,7 +1667,31 @@ impl Panel {
         }
         let m = self.theme.metrics.clone();
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let (w, h) = ((m.auth_sheet_width.max(320) + 32).min(sw as i32 - 16), 174.min(sh as i32 - 16));
+        // 2026-12-21 owner screenshot (dark, RDP/comp-off): a
+        // thick opaque grey slab around the card. This window
+        // was sized card+32 with a NON-standalone sheet, so
+        // the sheet scrimmed the whole window with
+        // colors.text at 0.32 — near-white in dark mode — and
+        // comp-off nothing blends, so the 16 px margin was a
+        // solid grey frame. A dialog in its own window IS the
+        // card (the S12-007 portal rule): standalone sheet,
+        // window exactly preferred_size, no scrim, no margin,
+        // no shadow on either path — the Alt+Tab switcher's
+        // clean shaped card, with the 1 px border stroked by
+        // this host in draw_confirm (sheet_card must not, or
+        // WM-framed portal sheets would double-border).
+        let mut sheet = markhor_appkit::sheets::AlertSheet::confirm(
+            "Are you sure you want to log out?",
+            "All applications will quit. Unsaved changes may be lost.",
+            "Log Out", false);
+        sheet.standalone = true;
+        let (pw, ph) = {
+            let surf = markhor_render::new_surface(4, 4);
+            let ctx = cairo::Context::new(&surf).unwrap();
+            sheet.preferred_size(&ctx, &m)
+        };
+        let (w, h) = (pw.min((sw as i32 - 16).max(1)),
+                      ph.min((sh as i32 - 16).max(1)));
         let (x, y) = ((sw as i32 - w) / 2, (sh as i32 - h) / 3);
         let Ok(win) = markhor_x11::create_argb_window_bg(
             &self.conn, self.screen, self.root, x as i16, y as i16,
@@ -1676,10 +1700,6 @@ impl Panel {
             true, 0xff00_0000 | self.theme.theme.colors.surface_pixel(),
         ) else { return };
         markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-logout-confirm");
-        let sheet = markhor_appkit::sheets::AlertSheet::confirm(
-            "Are you sure you want to log out?",
-            "All applications will quit. Unsaved changes may be lost.",
-            "Log Out", false);
         self.confirm = Some((win, sheet, w, h));
         let _ = self.conn.map_window(win);
         let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -1701,10 +1721,19 @@ impl Panel {
         let mut surf = markhor_render::new_surface(w, h);
         {
             let ctx = cairo::Context::new(&surf).unwrap();
-            markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(1.0));
-            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
-            let _ = ctx.fill();
+            // The standalone sheet fills the full rect; clip
+            // it to the card radius so the corners are
+            // transparent comp-on too (the X shape below is
+            // what makes them real wallpaper comp-off), then
+            // the host strokes the 1 px card border the
+            // shadow would otherwise carry.
+            markhor_render::rounded_rect(&ctx, 0.0, 0.0,
+                w as f64, h as f64, m.card_radius);
+            ctx.clip();
             sheet.paint(&ctx, w, h, &m, &t);
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0,
+                w as f64, h as f64, m.card_radius,
+                t.colors.c(&t.colors.border), 1.0);
         }
         markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h, m.card_radius);
         markhor_render::present(&self.conn, win, &mut surf, 0, 0);
@@ -1720,7 +1749,12 @@ impl Panel {
         if logout {
             println!("PANEL_LOGOUT_CONFIRMED");
             markhor_core::log("markhor-panel", "PANEL_LOGOUT_CONFIRMED");
-            let _ = markhor_ipc::call("session", &serde_json::json!({"cmd": "logout"}));
+            // confirmed:true — this dialog WAS the
+            // confirmation. Without it the session treated
+            // the call as unconfirmed and raised the WM's
+            // own confirm-logout dialog as a second prompt
+            // (found in the 2026-12-21 grey-slab audit).
+            let _ = markhor_ipc::call("session", &serde_json::json!({"cmd": "logout", "confirmed": true}));
         } else {
             println!("PANEL_LOGOUT_CANCELLED");
         }

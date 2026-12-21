@@ -1710,8 +1710,15 @@ impl Wm {
         let mut surf = markhor_render::new_surface(400, 180);
         {
             let ctx = cairo::Context::new(&surf).unwrap();
+            // 2026-12-21 grey-slab audit: the window was
+            // never shaped, so the surface fill showed square
+            // opaque corners outside the rounded border.
+            // Clip + shape (below) to the card radius, like
+            // every other own-window card.
+            markhor_render::rounded_rect(&ctx, 0.0, 0.0, 400.0, 180.0, m.card_radius);
+            ctx.clip();
             markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(1.0)); let _ = ctx.paint();
-            markhor_render::stroke_rounded(&ctx, 0.5, 0.5, 399.0, 179.0, 12.0, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0, 400.0, 180.0, m.card_radius, t.colors.c(&t.colors.border), 1.0);
             markhor_render::draw_text_box(&ctx, 24.0, 24.0, 352.0, &m.font_family, m.font_size + 3.0,
                 markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Log out of Markhor?", true);
             markhor_render::draw_text_box(&ctx, 24.0, 62.0, 352.0, &m.font_family, m.font_size,
@@ -1726,6 +1733,7 @@ impl Wm {
                     m.font_size, markhor_render::Weight::Semibold, fg, label, true);
             }
         }
+        markhor_render::shape_window_rounded(&self.conn, win, 0, 0, 400, 180, m.card_radius);
         markhor_render::present(&self.conn, win, &mut surf, 0, 0);
         let _ = self.conn.flush();
     }
@@ -4807,8 +4815,14 @@ impl Wm {
             true, 0xff00_0000 | self.theme.theme.colors.surface_pixel(),
         ) else { return };
         // Rounded card on both paths: shape comp-off, alpha comp-on.
+        // Shape at the CARD radius (window_radius + 6, what
+        // draw_switcher fills): shape_frame_rect's plain
+        // window_radius left transparent corner crescents
+        // inside the shape, which a bare server shows black
+        // (2026-12-21 grey-slab audit).
         if self.comp.is_none() {
-            self.shape_frame_rect(win, w as u32, h as u32);
+            markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h,
+                self.theme.metrics.window_radius + 6.0);
         }
         let _ = self.conn.map_window(win);
         let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));

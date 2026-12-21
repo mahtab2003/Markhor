@@ -32,9 +32,10 @@ fn card_in(r: (i32, i32, i32, i32), w: i32, h: i32)
 
 fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
                  c: (i32, i32, i32, i32), m: &Metrics, t: &Theme) {
-    markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.32));
-    ctx.rectangle(r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
-    let _ = ctx.fill();
+    // Shared black scrim (never colors.text: near-white in
+    // dark mode, the 2026-12-21 grey-slab defect).
+    markhor_render::paint_scrim(ctx, r.0 as f64, r.1 as f64,
+        r.2 as f64, r.3 as f64);
     markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
         c.3 as f64, m.card_radius, t.colors.c(&t.colors.surface));
     markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
@@ -842,6 +843,80 @@ mod tests {
         let sheet = PrintSheet::with_printers(
             PathBuf::from("/tmp/doc.pdf"), Vec::new());
         assert!(sheet.lp_argv().is_none());
+    }
+
+    /// ARGB32 pixel as (r, g, b), little-endian BGRA.
+    fn px(surf: &mut cairo::ImageSurface, x: i32, y: i32) -> (i32, i32, i32) {
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let i = y as usize * stride + x as usize * 4;
+        (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32)
+    }
+
+    #[test]
+    fn dark_scrim_dims_and_standalone_alert_has_no_grey_frame() {
+        // 2026-12-21 owner screenshot: dark-mode Log Out
+        // dialog in a thick opaque grey slab. The scrim was
+        // colors.text (#f5f5f7 dark) at 0.32 in a window
+        // 32 px larger than the card, comp-off. Two halves,
+        // measured in pixels on the real painters:
+        let m = Metrics::default();
+        let t = Theme::builtin("dark");
+        let surface = t.colors.c(&t.colors.surface);
+        let surf_rgb = ((surface.0 * 255.0).round() as i32,
+                        (surface.1 * 255.0).round() as i32,
+                        (surface.2 * 255.0).round() as i32);
+
+        // (1) Overlay alert over a dark window: the scrim
+        // corner must be DARKER than the content under it
+        // (black 0.32 -> 0.68x), never the old grey wash
+        // (0.32 * 245 + 0.68 * 44 ~= 108).
+        let mut surf = markhor_render::new_surface(800, 600);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            markhor_render::set(&ctx, surface.with_alpha(1.0));
+            ctx.rectangle(0.0, 0.0, 800.0, 600.0);
+            let _ = ctx.fill();
+            let mut a = AlertSheet::confirm(
+                "Are you sure you want to log out?",
+                "All applications will quit. Unsaved changes may be lost.",
+                "Log Out", false);
+            a.paint(&ctx, 800, 600, &m, &t);
+        }
+        let corner = px(&mut surf, 4, 4);
+        for (got, bg) in [corner.0, corner.1, corner.2].iter()
+            .zip([surf_rgb.0, surf_rgb.1, surf_rgb.2])
+        {
+            assert!(*got < bg, "scrim must dim: corner {corner:?} bg {surf_rgb:?}");
+            assert!((got - (bg as f64 * 0.68).round() as i32).abs() <= 2,
+                "scrim must be black 0.32: corner {corner:?} bg {surf_rgb:?}");
+        }
+
+        // (2) Standalone alert at exactly preferred_size
+        // (the panel Log Out window): the card reaches every
+        // edge — edge pixels are the surface colour, with no
+        // scrim margin of any colour around it.
+        let mut a = AlertSheet::confirm(
+            "Are you sure you want to log out?",
+            "All applications will quit. Unsaved changes may be lost.",
+            "Log Out", false);
+        a.standalone = true;
+        let (w, h) = {
+            let s = markhor_render::new_surface(4, 4);
+            let ctx = cairo::Context::new(&s).unwrap();
+            a.preferred_size(&ctx, &m)
+        };
+        let mut surf = markhor_render::new_surface(w, h);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            a.paint(&ctx, w, h, &m, &t);
+        }
+        for (x, y) in [(2, h / 2), (w - 3, 2), (w / 2, 2), (2, h - 3)] {
+            let got = px(&mut surf, x, y);
+            assert_eq!(got, surf_rgb,
+                "standalone card must reach the window edge at {x},{y} of {w}x{h}");
+        }
     }
 
     #[test]
