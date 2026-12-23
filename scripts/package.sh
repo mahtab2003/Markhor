@@ -9,6 +9,12 @@
 #   No argument = native architecture (the historical behaviour).
 #   A foreign architecture cross-compiles against a Debian sysroot
 #   (see docs/MULTI-ARCH.md; create one with scripts/make-sysroot.sh).
+#   The native architecture also builds against a sysroot when one
+#   exists (MARKHOR_SYSROOT set, or ~/workspace/multiarch-sysroots/
+#   <arch> present): the 0.1.4 amd64 release is built that way
+#   against bookworm, so its required symbols stay at bookworm's
+#   level (only markhor-session keeps weak GLIBC_2.39 pidfd refs
+#   from Rust std; see docs/MULTI-ARCH.md).
 # Environment:
 #   MARKHOR_SYSROOT  sysroot dir for cross builds
 #                    (default: ~/workspace/multiarch-sysroots/<arch>,
@@ -39,7 +45,12 @@ STAGE=$(mktemp -d "${TMPDIR:-/tmp}/markhor-pkg.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
-if [ "$ARCH" = "$(dpkg --print-architecture)" ]; then
+USE_SYSROOT=1
+if [ "$ARCH" = "$(dpkg --print-architecture)" ] && [ -z "${MARKHOR_SYSROOT:-}" ] \
+   && [ ! -e "$HOME/workspace/multiarch-sysroots/$ARCH/usr/lib/$TRIPLET/libcairo.so" ]; then
+    USE_SYSROOT=0
+fi
+if [ "$USE_SYSROOT" = 0 ]; then
     cargo build --release
     BIN="$TARGET_DIR/release"
 else

@@ -20,18 +20,23 @@ compositor, a menu bar, a Dock, and a full set of first-party apps —
 with every size, colour, radius, duration and spacing value living in
 live-reloaded TOML tokens instead of hard-coded numbers.
 
-> **Markhor 0.1.1** (2026-12-17) — the current release, fixing the
-> fresh-install bugs a real server caught in 0.1 (a dependency that
-> blocked Ubuntu, black Dock corners on older Xorg, hidden desktop
-> widgets). **0.1.4 is in development** on `dev`: the Dock rebuilt
-> to a measured 60 fps (pointer lag ~0, was up to 0.9 s in debug),
-> animations back everywhere including compositor-off/RDP (window
-> open/maximise, Places, Notice Center, lock, Settings pages), and
-> real Settings sliders for animation speed/intensity, Dock opacity,
-> magnification and bounce — on top of 0.1.2/0.1.3 (Minimal login,
-> widget switches, spacing fixes, six logo wallpapers). Not a
-> published download yet; 0.1.1 below is the release.
-> Versioning continues upward: **0.1, 0.1.1, 0.1.2, 0.1.3, 0.1.4, 0.2, …**
+> **Markhor 0.1.4** (23 December 2026) — the current release. It
+> batches everything since 0.1.1 (17 December): the Minimal login
+> redesign, desktop-widget switches, six Markhor logo wallpapers
+> with **Markhor Highlands** as the fresh-profile default, Dock at a
+> measured 60 fps with animations everywhere again and real
+> motion/opacity options, a full 885-row one-by-one audit and its
+> fix rounds, a profile-first performance round (idle shell
+> ~100 ms CPU and ~114 MB RSS per 10 s on 2 cores, compositor off),
+> and packages for **four architectures — amd64, arm64, armhf
+> (Raspberry Pi) and i386**. 671 unit tests pass; the daily-driver
+> gate and all 21 GUI apps launching and interacting were verified
+> before release. Honest limits are below and in the
+> [0.1.4 release notes](docs/RELEASE-0.1.4.md): the ARM/i386
+> packages are qemu-smoke-tested, not yet run on real Pi or 32-bit
+> hardware, and 96 hardware audit rows remain untestable here.
+> Versioning goes slowly upward: **0.1, 0.1.1, 0.1.4, then small
+> 0.1.4.1-style steps**; 0.2 is a bigger milestone, not a few fixes.
 > Website: https://markhor.nxtsdev.com/
 > The long 0.0.x series before it is development history,
 > recorded version by version in `STATUS.md`, known limits
@@ -60,30 +65,17 @@ are fixes: see [`CONTRIBUTING.md`](CONTRIBUTING.md). If you need
 a desktop that never surprises you, use a mature one and try
 Markhor in a VM or a second session first.
 
-## Watch the elements
-
-[![Markhor Desktop — Elements: 85-second animated tour of the design system (click to play)](docs/video/markhor-elements-poster.jpg)](https://github.com/mahtab2003/Markhor/blob/dev/docs/video/markhor-elements-720p.mp4)
-
-**[Markhor Desktop — Elements](https://github.com/mahtab2003/Markhor/blob/dev/docs/video/markhor-elements-720p.mp4)**
-(1:25, 720p, 5.2 MB, voiceover with captions burned in) — tokens,
-the glass Dock assembling, Settings, wallpapers and apps, animated
-from Markhor's real tokens, logo, icons and wallpapers. Honestly a
-motion-graphics explainer, not a live screen recording. Also on the
-[website](https://markhor.nxtsdev.com/#video).
-
 ## Screenshots
 
 | Light | Dark (compositor off, as in a remote session) |
 |---|---|
-| ![Markhor desktop, light](docs/screenshots/dev-highlands-website/desktop-light.png) | ![Markhor desktop, dark](docs/screenshots/dev-highlands-website/desktop-dark-comp-off.png) |
-| ![Settings — About (current development build)](docs/screenshots/dev-highlands-website/about-light.png) | ![Lock screen, dark](docs/screenshots/dev-highlands-website/lock-dark.png) |
+| ![Markhor 0.1.4 desktop, light, Highlands wallpaper](docs/screenshots/v0.1.4/desktop-light.png) | ![Markhor 0.1.4 desktop, dark, compositor off](docs/screenshots/v0.1.4/desktop-dark-comp-off.png) |
+| ![Settings — About, Markhor 0.1.4](docs/screenshots/v0.1.4/about-light.png) | ![Lock screen, dark, demo user Alex](docs/screenshots/v0.1.4/lock-dark.png) |
 
-Screenshots above were re-captured on 18 December 2026 from the
-current development build (0.1.4 in development, Markhor Highlands
-default wallpaper, demo user Alex); 0.1.1 is the current release
-and still opens on Aurora. More, including the customisable login
-screen, in `docs/screenshots/dev-highlands-website/` (historical sets kept alongside). These are scripted proof screenshots of the
-real session, not mock-ups.
+More, including the customisable login screen, in
+`docs/screenshots/`. These are scripted proof screenshots of the
+real 0.1.4 session (demo user Alex, Markhor Highlands default
+wallpaper), not mock-ups.
 
 
 ## What's inside
@@ -138,16 +130,22 @@ familiar, ours enough to be honest: **Minder** (files), **Moonlight**
 
 ## Install (Debian / Ubuntu, .deb)
 
-Download `markhor_0.1.1_amd64.deb` (25,029,046 bytes, SHA-256
-`92d43fcc4d111d862dc341fec3aa88afcccd62d66d9dbc5e21339889efe20fa9`)
-and `SHA256SUMS-0.1.1` from the
-[v0.1.1 release](https://github.com/mahtab2003/Markhor/releases/tag/v0.1.1)
-— do not use a 0.1 package; its dependency bug made it not
-installable on Ubuntu — verify, and install:
+0.1.4 ships four packages — `amd64`, `arm64`, `armhf`
+(Raspberry Pi 2/3/4/5 with a 32-bit OS) and `i386`. Check yours
+with `dpkg --print-architecture`, then download
+`markhor_0.1.4_<arch>.deb`, `SHA256SUMS-0.1.4` and
+`markhor-manual.pdf` from the
+[v0.1.4 release](https://github.com/mahtab2003/Markhor/releases/tag/v0.1.4)
+(package sizes and SHA-256 values are listed there and on the
+[downloads page](https://markhor.nxtsdev.com/downloads.html);
+they are deliberately not printed in this README, because this
+README ships inside the .deb). Do not use a 0.1 package; its
+dependency bug made it not installable on Ubuntu. Verify, then
+install:
 
 ```sh
-sha256sum -c SHA256SUMS-0.1.1
-sudo apt install ./markhor_0.1.1_amd64.deb
+sha256sum -c SHA256SUMS-0.1.4   # your package must say OK
+sudo apt install ./markhor_0.1.4_amd64.deb   # or _arm64 / _armhf / _i386
 ```
 
 `apt install ./…` pulls the dependencies (fonts-inter, libpam,
@@ -159,11 +157,13 @@ desktop stays installed and selectable. From a TTY, `markhor`
 starts the supervisor. To remove it: `sudo apt remove markhor`
 (your `~/.config/markhor` is left alone).
 
-The 0.1.1 .deb is amd64. From 0.1.4 there are also `arm64`,
-`armhf` (Raspberry Pi) and `i386` packages — see
-[docs/MULTI-ARCH.md](docs/MULTI-ARCH.md) for the support matrix
-and Pi install notes. Or, if you would rather see what you are
-running, build it:
+System floor: Debian **bookworm** (12) or newer / Ubuntu 24.04+
+on every architecture; the packages are linked against bookworm
+libraries. Pi 1 / Zero / Zero W (ARMv6) cannot run Markhor — see
+[docs/MULTI-ARCH.md](docs/MULTI-ARCH.md) for the support matrix,
+which package a Pi needs, and the honest status (ARM/i386 are
+qemu-smoke-tested, not yet run on real Pi/32-bit hardware).
+Or, if you would rather see what you are running, build it:
 
 ## Build from source
 
@@ -196,7 +196,7 @@ presets, positioning, the login screen, recipes), the
 [user guide](docs/USER-GUIDE.md) and
 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 
-## Known issues in 0.1.1
+## Known issues in 0.1.4
 
 Honest list, not exhaustive — `STATUS.md` has the full record.
 
@@ -215,7 +215,16 @@ Honest list, not exhaustive — `STATUS.md` has the full record.
   polkit correct-password on every setup) are probe-, fixture- or
   simulation-proved rather than proved on a wide range of real
   machines. Tiles appear only when the hardware does, and say so
-  when it does not.
+  when it does not. Of the 885-row one-by-one audit, 96 rows are
+  hardware paths that could not be tested in this environment at
+  all, and 18 rows are partial (including the StatusNotifier
+  tray, ScreenCast portal and CJK IME — see
+  `docs/KNOWN-LIMITS.md`).
+- **ARM and i386 packages are not yet hardware-tested.** They are
+  cross-built against bookworm and smoke-tested under qemu-user;
+  GPU/Xorg behaviour, performance and thermals on a real
+  Raspberry Pi are unproven until someone runs it there. Keep
+  your existing session installed and report what you find.
 - Tested mainly on Debian/Ubuntu, including compositor-off remote
   (RDP/Xvfb) sessions. Other distros, HiDPI mixes and multi-GPU
   setups will find bugs. Please report them.
@@ -260,12 +269,14 @@ build time.
 
 One document, five books: **Getting Started Guide, Instruction Manual
 and Guide, Operating Instructions, Reference Manual** (every
-configuration file, all 220 metric tokens, `markhorctl`) and
+configuration file, all 232 metric tokens, `markhorctl`) and
 **Service and Repair Manual** — plus the licence and the no-liability
-terms. 46 pages, A4, for Markhor 0.1.1 (screenshots refreshed 18 December 2026 from current development):
+terms. 47 pages, A4, for Markhor 0.1.4 (multi-arch /
+Raspberry Pi install, Highlands default, performance notes):
 
 **[Download markhor-manual.pdf](https://raw.githubusercontent.com/mahtab2003/markhor-website/dev/assets/markhor-manual.pdf)**
-(2.5 MB, linked from the website's Downloads and Guides pages).
+(2.6 MB, the same clean PDF attached to the v0.1.4 release and
+linked from the website's Downloads and Guides pages).
 Read the notice on page 3 before installing.
 
 ## No warranty and no liability

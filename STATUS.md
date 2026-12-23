@@ -22794,3 +22794,46 @@ A/B/C/D/EF/GH plus integration. Final record with every row:
   Service, ScreenCast, CJK IME, Dock left/right, i18n) in the record
   and `docs/KNOWN-LIMITS.md`. **Release still held** — owner retest
   and a new explicit order are the gate.
+
+## Markhor 0.1.4 — RELEASED 2026-12-23 (multi-arch, audit + perf + verify rounds)
+
+Owner's explicit conditional release order (2026-12-23): fresh
+video, performance tweaks, 32-bit/ARM/Raspberry Pi support, and
+publish only if everything works properly. Verification PASS
+(`docs/verify-2026-12-23.md`): **671 tests / 0 failed**,
+DAILY_DRIVER_OK end to end, 21/21 GUI apps launch + interact,
+idle shell 100 ms CPU / 1489 ctxt / 114 MB RSS per 10 s
+(comp-off, 1920x1080, 2 cores), clean Debian bookworm .deb
+install. Release notes: `docs/RELEASE-0.1.4.md`.
+
+- **Four packages**, all linked against bookworm (strongest
+  required symbol GLIBC_2.34; amd64 built against a bookworm
+  sysroot — `scripts/make-sysroot.sh amd64`, `package.sh` uses a
+  native sysroot when present — so only amd64 `markhor-session`
+  keeps weak GLIBC_2.39 pidfd refs from Rust std, a harmless
+  loader warning on bookworm only):
+  - `markhor_0.1.4_amd64.deb` 28,946,586 bytes, SHA-256
+    a3d42f42636cb9781ff237976b05287a4de3db57479a0b5b771581c59e24862a
+  - `markhor_0.1.4_arm64.deb` 30,044,730 bytes, SHA-256
+    e90c1b296c9458a68ca20db301abf6af7902eeb18211158983b088206d8dc2ae
+  - `markhor_0.1.4_armhf.deb` 25,395,816 bytes, SHA-256
+    9b13bee9af338abf60c2469a3e8924198468e795f7d16d31f11eaf46e50df561
+  - `markhor_0.1.4_i386.deb` 31,427,226 bytes, SHA-256
+    d07130928eada14b8e57816cd19764dba0eb33b8b548f6c45c0f486b67a87222
+  - `markhor-manual.pdf` 47 pages, 2,717,596 bytes, SHA-256
+    033ea46202b20dc0538df3078b8c08f54fb9e61091ec831b677a6b8edc27dd1f
+  - `SHA256SUMS-0.1.4` covers all five files; `sha256sum -c` OK.
+- ARM/i386 rebuilt after the verify round's Settings Ctrl+Q fix;
+  qemu-user smoke (`markhor --version`, `markhorctl version`) OK
+  on arm64/armhf/i386. **Not tested on real Pi/32-bit hardware.**
+- Audit final: 569 PASS + 196 PASS-retested, 18 PARTIAL, 96
+  UNTESTABLE (hardware), 5 NA, of 885; the 1 FAIL
+  (release-notes mapping) is closed by `docs/RELEASE-0.1.4.md`.
+- Surfaces updated together per `docs/RELEASE-CHECKLIST.md`:
+  README (0.1.4, multi-arch, Highlands shots demo Alex), website
+  (home/news/downloads/releases/archives/preview/guides/FAQ),
+  manual (47 pages, 0.1.4, multi-arch/Pi, Highlands, perf),
+  tag `v0.1.4` moved from the in-development marker to the
+  release commit on `dev`.
+- Owner playtest remains the acceptance gate; a release never
+  claims acceptance. Next small steps are 0.1.4.1-style.

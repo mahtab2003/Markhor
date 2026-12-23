@@ -154,9 +154,10 @@ not run.
 
 ## Versioning
 
-Markhor is versioned **0.1, 0.1.1, 0.2, …** and continues upward
-from 0.1 (released 2026-12-17). The long 0.0.x series before it is
-development history, recorded version by version in `STATUS.md`.
-Cargo carries full semver internally (`0.1.0`); the user-facing
-version drops a trailing `.0`, so About, the CLI and the `.deb`
-all say `0.1`.
+Markhor is versioned slowly upward in 0.x.x steps: **0.1, 0.1.1,
+0.1.4** (released 2026-12-23), then small 0.1.4.1-style steps;
+0.1.5 only for a bigger batch, 0.2 only for a genuinely big
+milestone. Work is batched unversioned on `dev` and the version
+bumps only when publishing a release. The long 0.0.x series
+before 0.1 is development history, recorded version by version
+in `STATUS.md`.

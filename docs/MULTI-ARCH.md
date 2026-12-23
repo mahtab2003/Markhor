@@ -45,11 +45,20 @@ architectures and all exist in Debian bookworm for each of them.
 Then log out and pick **Markhor** in your display manager's
 session menu. To remove: `sudo apt remove markhor`.
 
-System floor: the ARM and i386 packages are linked against
-Debian **bookworm** (glibc 2.36), so they install on bookworm
-and anything newer — Debian trixie, Raspberry Pi OS bookworm or
-trixie, Ubuntu 24.04+. They will not run on Debian bullseye or
-Ubuntu 22.04.
+System floor: all four packages, amd64 included, are linked
+against Debian **bookworm** (glibc 2.36; the strongest symbol any
+binary requires is `GLIBC_2.34`), so they install and run on
+bookworm and anything newer — Debian trixie, Raspberry Pi OS
+bookworm or trixie, Ubuntu 24.04+. They will not run on Debian
+bullseye or Ubuntu 22.04. One honest wart: the amd64 `markhor-session`
+carries weak `GLIBC_2.39` pidfd references from the Rust standard
+library, so on bookworm the loader may print a
+`weak version GLIBC_2.39 not found` warning when the session
+starts. It is harmless — the session runs on bookworm, verified
+in a clean bookworm install — and it does not appear on trixie or
+Ubuntu 24.04+. The amd64 release package is built against a
+bookworm sysroot to keep the floor there; a native build on a
+newer distro would spread that warning to every binary.
 
 ## Raspberry Pi notes
 
@@ -94,7 +103,7 @@ rustup target add i686-unknown-linux-gnu         # i386
 sudo apt install gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf \
                  gcc-i686-linux-gnu debootstrap qemu-user-static
 
-sh scripts/make-sysroot.sh arm64   # or armhf / i386
+sh scripts/make-sysroot.sh arm64   # or armhf / i386 / amd64 (release floor)
 sh scripts/package.sh arm64        # -> markhor_<version>_arm64.deb
 ```
 
@@ -105,7 +114,9 @@ packages with `debootstrap --foreign` and extracts them into
 no foreign code runs. `package.sh` then cross-compiles with the
 sysroot's pkg-config files, links against the sysroot libraries,
 and refuses to stage the package if any binary's ELF machine
-does not match the requested architecture.
+does not match the requested architecture. The native architecture
+uses its sysroot too when one exists — that is how the 0.1.4 amd64
+release package keeps the bookworm floor.
 
 Smoke-test a cross binary without hardware:
 

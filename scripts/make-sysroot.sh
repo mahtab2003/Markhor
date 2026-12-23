@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Create a Debian cross-compile sysroot for scripts/package.sh.
 #
-# Usage: sh scripts/make-sysroot.sh <arm64|armhf|i386> [dest] [suite]
+# Usage: sh scripts/make-sysroot.sh <amd64|arm64|armhf|i386> [dest] [suite]
+#   amd64 too: the release amd64 .deb is linked against a bookworm
+#   sysroot so it runs cleanly on bookworm (no GLIBC_2.39 warnings).
 #   dest   default: ~/workspace/multiarch-sysroots/<arch>
 #   suite  default: bookworm (glibc 2.36, so the resulting binaries
 #          also run on trixie / Raspberry Pi OS trixie; a trixie
@@ -21,8 +23,8 @@
 set -e
 ARCH=${1:-}
 case "$ARCH" in
-    arm64|armhf|i386) ;;
-    *) echo "usage: sh scripts/make-sysroot.sh <arm64|armhf|i386> [dest] [suite]" >&2; exit 2 ;;
+    amd64|arm64|armhf|i386) ;;
+    *) echo "usage: sh scripts/make-sysroot.sh <amd64|arm64|armhf|i386> [dest] [suite]" >&2; exit 2 ;;
 esac
 DEST=${2:-"$HOME/workspace/multiarch-sysroots/$ARCH"}
 SUITE=${3:-bookworm}

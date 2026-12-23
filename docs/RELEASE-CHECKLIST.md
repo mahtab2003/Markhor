@@ -25,8 +25,9 @@ unchecked box plainly instead.
 - **Batch changes, version only on release** (Mehtab, 2026-12-18):
   work stays unversioned in dev, no bump per fix round; the version
   bumps only when publishing a release, with one real changelog for
-  the whole batch. Next public release is 0.1.4 after Mehtab's RDP
-  playtest.
+  the whole batch. 0.1.4 released 2026-12-23 on the owner's
+  conditional order after verification PASS; next small steps are
+  0.1.4.1-style.
 - **Slow 0.x.x** (Mehtab, 2026-12-18: "it shall go slow with
   0.x.x, don't directly jump a major number because of a few
   updates"): releases go 0.1.4, 0.1.5, 0.1.6, … Do not jump to
@@ -159,7 +160,8 @@ sheets). Item | Test steps | Pass/Fail | Evidence, per row.
 Check for an existing draft/release first — never duplicate.
 
 - [ ] Release for the existing tag, marked Latest when it is.
-- [ ] Assets attached: `markhor_<version>_amd64.deb`,
+- [ ] Assets attached: `markhor_<version>_<arch>.deb` for every
+      shipped architecture (amd64/arm64/armhf/i386 since 0.1.4),
       `SHA256SUMS-<version>`, `markhor-manual.pdf` (clean, current).
 - [ ] Notes: what changed, install commands, size + SHA-256, known
       issues, hobby/AI-assisted note, no-warranty/no-liability,
