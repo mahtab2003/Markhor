@@ -23,6 +23,13 @@ mod wmcore;
 
 type Conn = markhor_x11::Conn;
 
+/// First-party = WM_CLASS class or instance starts with
+/// "markhor" (Settings: class=Settings, instance=markhor-settings).
+fn first_party(class: &str, instance: &str) -> bool {
+    class.to_lowercase().starts_with("markhor")
+        || instance.to_lowercase().starts_with("markhor")
+}
+
 #[derive(Clone, Debug)]
 struct Client {
     win: Window,
@@ -58,6 +65,11 @@ struct Client {
     grips: [Window; 4],
     /// WM_CLASS (class, else instance): saved-geometry key.
     class: String,
+    /// WM_CLASS instance (first string). Settings sets
+    /// instance=markhor-settings, class=Settings, so the
+    /// first-party check must look at both (verify 2026-12-23:
+    /// Ctrl+Q never grabbed for Settings).
+    instance: String,
     /// 2026-12-19 toolkit round: client-side decorations.
     /// _MOTIF_WM_HINTS decorations=none (gedit, GNOME Text
     /// Editor, Firefox, Qt frameless) means the app draws
@@ -2052,9 +2064,10 @@ impl Wm {
                 }
             }
         }
-        let class = {
+        let (instance, class) = {
             let (instance, class) = markhor_x11::window_class(&self.conn, win);
-            if class.is_empty() { instance } else { class }
+            let class = if class.is_empty() { instance.clone() } else { class };
+            (instance, class)
         };
         // Saved size/position per app (2026-12-19): restored
         // unless the app asked for an explicit geometry
@@ -2301,6 +2314,7 @@ impl Wm {
             max_h,
             grips,
             class,
+            instance,
             csd, above: init_above, transient_for, tiled: None,
         };
         self.set_wm_state(&client);
@@ -2408,7 +2422,8 @@ impl Wm {
     /// on the client window itself (foreign apps/terminals keep
     /// their own Ctrl+Q). WM_DELETE = the app's clean exit path.
     fn grab_ctrl_q(&mut self, win: Window, class: &str) {
-        if !class.to_lowercase().starts_with("markhor") { return; }
+        let (instance, _) = markhor_x11::window_class(&self.conn, win);
+        if !first_party(class, &instance) { return; }
         if self.kb_keymap.is_empty() { self.load_keymap(); }
         if let Some(code) = self.keycode_for('q' as u32) {
             for extra in [0u16, self.mod_masks.2, u16::from(ModMask::LOCK), self.mod_masks.2 | u16::from(ModMask::LOCK)] {
@@ -6130,7 +6145,7 @@ fn main() {
                 if wm.confirm_logout.is_some() && syms.first() == Some(&0xff1b) {
                     wm.close_confirm_logout();
                 } else if state == markhor_core::keybinds::MOD_CTRL && syms.first() == Some(&('q' as u32))
-                    && wm.clients.get(&e.event).map(|c| c.class.to_lowercase().starts_with("markhor")).unwrap_or(false) {
+                    && wm.clients.get(&e.event).map(|c| first_party(&c.class, &c.instance)).unwrap_or(false) {
                     wm.close_client(e.event); // S15-019 Ctrl+Q
                 } else if wm.switcher.is_some() {
                     match syms.first().copied() {
@@ -6897,6 +6912,22 @@ fn main() {
         }
         wm.paint_compositor();
         let _ = wm.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod first_party_tests {
+    use super::first_party;
+
+    #[test]
+    fn settings_instance_counts_as_first_party() {
+        // Verify 2026-12-23: Settings WM_CLASS is
+        // instance=markhor-settings, class=Settings; the
+        // class-only check left Ctrl+Q ungrabbed for it.
+        assert!(first_party("Settings", "markhor-settings"));
+        assert!(first_party("markhor-calculator", "markhor-calculator"));
+        assert!(!first_party("Firefox", "firefox"));
+        assert!(!first_party("", ""));
     }
 }
 
