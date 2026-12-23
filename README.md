@@ -159,8 +159,11 @@ desktop stays installed and selectable. From a TTY, `markhor`
 starts the supervisor. To remove it: `sudo apt remove markhor`
 (your `~/.config/markhor` is left alone).
 
-The .deb is amd64. On another architecture, or if you would
-rather see what you are running, build it:
+The 0.1.1 .deb is amd64. From 0.1.4 there are also `arm64`,
+`armhf` (Raspberry Pi) and `i386` packages — see
+[docs/MULTI-ARCH.md](docs/MULTI-ARCH.md) for the support matrix
+and Pi install notes. Or, if you would rather see what you are
+running, build it:
 
 ## Build from source
 

@@ -4,6 +4,17 @@
 # (Deviation recorded in STATUS.md: cargo-deb is not installed on the
 # build machine, so the package is staged by hand; the layout is the
 # one cargo-deb would produce.)
+#
+# Usage: sh scripts/package.sh [amd64|arm64|armhf|i386]
+#   No argument = native architecture (the historical behaviour).
+#   A foreign architecture cross-compiles against a Debian sysroot
+#   (see docs/MULTI-ARCH.md; create one with scripts/make-sysroot.sh).
+# Environment:
+#   MARKHOR_SYSROOT  sysroot dir for cross builds
+#                    (default: ~/workspace/multiarch-sysroots/<arch>,
+#                     falling back to ./sysroots/<arch>)
+#   MARKHOR_OUT_DIR  where the .deb lands (default: repo root)
+#   CARGO_TARGET_DIR honoured as usual
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -12,13 +23,57 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 # 0.1 scheme: Cargo 0.1.0 -> package 0.1 (0.1.1 unchanged)
 VERSION=${VERSION%.0}
-ARCH=$(dpkg --print-architecture)
-OUT="markhor_${VERSION}_${ARCH}.deb"
+ARCH=${1:-$(dpkg --print-architecture)}
+# Debian arch -> Rust target, GNU triplet (linker + multiarch lib
+# dir), and the ELF Machine string readelf must report, so a
+# wrong-architecture binary can never be staged silently.
+case "$ARCH" in
+    amd64) TARGET=x86_64-unknown-linux-gnu;   TRIPLET=x86_64-linux-gnu; GCC=x86_64-linux-gnu-gcc; ELF_MACHINE="Advanced Micro Devices X86-64" ;;
+    arm64) TARGET=aarch64-unknown-linux-gnu;  TRIPLET=aarch64-linux-gnu; GCC=aarch64-linux-gnu-gcc; ELF_MACHINE="AArch64" ;;
+    armhf) TARGET=armv7-unknown-linux-gnueabihf; TRIPLET=arm-linux-gnueabihf; GCC=arm-linux-gnueabihf-gcc; ELF_MACHINE="ARM" ;;
+    i386)  TARGET=i686-unknown-linux-gnu;     TRIPLET=i386-linux-gnu; GCC=i686-linux-gnu-gcc; ELF_MACHINE="Intel 80386" ;;
+    *) echo "package.sh: unsupported architecture '$ARCH' (amd64|arm64|armhf|i386)" >&2; exit 2 ;;
+esac
+OUT="${MARKHOR_OUT_DIR:-.}/markhor_${VERSION}_${ARCH}.deb"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/markhor-pkg.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
+TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
-cargo build --release
-BIN=target/release
+if [ "$ARCH" = "$(dpkg --print-architecture)" ]; then
+    cargo build --release
+    BIN="$TARGET_DIR/release"
+else
+    SYSROOT=${MARKHOR_SYSROOT:-}
+    if [ -z "$SYSROOT" ]; then
+        if [ -d "$HOME/workspace/multiarch-sysroots/$ARCH" ]; then
+            SYSROOT="$HOME/workspace/multiarch-sysroots/$ARCH"
+        else
+            SYSROOT="$(pwd)/sysroots/$ARCH"
+        fi
+    fi
+    if [ ! -e "$SYSROOT/usr/lib/$TRIPLET/libcairo.so" ]; then
+        echo "package.sh: no $ARCH sysroot at $SYSROOT" >&2
+        echo "  create one: sh scripts/make-sysroot.sh $ARCH $SYSROOT" >&2
+        echo "  (needs the $GCC cross compiler + rustup target $TARGET)" >&2
+        exit 1
+    fi
+    command -v "$GCC" >/dev/null || {
+        echo "package.sh: $GCC not installed" >&2; exit 1; }
+    # Linker wrapper: cross gcc against the Debian sysroot, so the
+    # binaries link the target's cairo/pango/glib/PAM and glibc
+    # (bookworm sysroot = runs on bookworm and newer).
+    LINKER="$STAGE/link-$ARCH.sh"
+    printf '#!/bin/sh\nexec %s --sysroot=%s "$@"\n' "$GCC" "$SYSROOT" > "$LINKER"
+    chmod +x "$LINKER"
+    # Cargo wants the linker env var upper-cased with _ for -.
+    LINKER_VAR=$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')
+    env "CARGO_TARGET_${LINKER_VAR}_LINKER=$LINKER" \
+        PKG_CONFIG_ALLOW_CROSS=1 \
+        PKG_CONFIG_SYSROOT_DIR="$SYSROOT" \
+        PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/$TRIPLET/pkgconfig:$SYSROOT/usr/share/pkgconfig" \
+        cargo build --release --target "$TARGET"
+    BIN="$TARGET_DIR/$TARGET/release"
+fi
 mkdir -p "$STAGE/usr/bin" \
          "$STAGE/usr/share/xsessions" \
          "$STAGE/usr/share/markhor/icons" \
@@ -37,6 +92,18 @@ for b in markhor markhor-session markhor-wm markhor-panel markhor-dock markhor-l
          markhor-fonts markhor-player markhor-polkit-agent markhor-portal; do
     install -m 0755 "$BIN/$b" "$STAGE/usr/bin/$b"
 done
+# Multi-arch guard: every staged ELF must really be $ARCH.
+# (markhor-terminal below is a shell script, checked by eye.)
+if command -v readelf >/dev/null; then
+    for f in "$STAGE"/usr/bin/markhor*; do
+        machine=$(readelf -h "$f" 2>/dev/null | sed -n 's/.*Machine:[[:space:]]*//p')
+        if [ "$machine" != "$ELF_MACHINE" ]; then
+            echo "package.sh: $f is '$machine', expected '$ELF_MACHINE' ($ARCH)" >&2
+            exit 1
+        fi
+    done
+    echo "ELF_ARCH_OK $ARCH ($ELF_MACHINE)"
+fi
 # Ecosystem apps (v0.0.8): .desktop entries in the system
 # applications dir so Dock/Markpad/Moonlight find them.
 mkdir -p "$STAGE/usr/share/applications"
@@ -123,6 +190,7 @@ install -m 0644 LICENSE "$STAGE/usr/share/doc/markhor/copyright"
 install -m 0644 README.md "$STAGE/usr/share/doc/markhor/README.md"
 install -m 0644 THIRD_PARTY.md "$STAGE/usr/share/doc/markhor/THIRD_PARTY.md"
 install -m 0644 docs/USER-GUIDE.md "$STAGE/usr/share/doc/markhor/USER-GUIDE.md"
+install -m 0644 docs/MULTI-ARCH.md "$STAGE/usr/share/doc/markhor/MULTI-ARCH.md"
 install -m 0644 docs/CUSTOMISATION.md "$STAGE/usr/share/doc/markhor/CUSTOMISATION.md"
 install -m 0644 CONTRIBUTING.md "$STAGE/usr/share/doc/markhor/CONTRIBUTING.md"
 

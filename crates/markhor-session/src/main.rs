@@ -1037,9 +1037,17 @@ fn start_fallback_polkit_agent() -> bool {
         "/usr/libexec/polkit-mate-authentication-agent-1",
         "/usr/lib/polkit-mate/polkit-mate-authentication-agent-1",
         "/usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1",
+        // Multi-arch (0.1.4): Debian multiarch triplet dirs for
+        // arm64 / armhf (Raspberry Pi) / i386 installs.
+        "/usr/lib/aarch64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1",
+        "/usr/lib/arm-linux-gnueabihf/polkit-mate/polkit-mate-authentication-agent-1",
+        "/usr/lib/i386-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1",
         "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
         "/usr/libexec/polkit-gnome-authentication-agent-1",
         "/usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1",
+        "/usr/lib/aarch64-linux-gnu/libexec/polkit-kde-authentication-agent-1",
+        "/usr/lib/arm-linux-gnueabihf/libexec/polkit-kde-authentication-agent-1",
+        "/usr/lib/i386-linux-gnu/libexec/polkit-kde-authentication-agent-1",
         "/usr/lib/polkit-kde-authentication-agent-1",
         "/usr/bin/polkit-mate-authentication-agent-1",
         "/usr/bin/polkit-gnome-authentication-agent-1",
