@@ -62,7 +62,11 @@ else
     # Linker wrapper: cross gcc against the Debian sysroot, so the
     # binaries link the target's cairo/pango/glib/PAM and glibc
     # (bookworm sysroot = runs on bookworm and newer).
-    LINKER="$STAGE/link-$ARCH.sh"
+    # Stable wrapper path (not in the mktemp stage): cargo's
+    # fingerprint includes the linker path, so a random stage
+    # path would recompile the whole workspace on every package.
+    mkdir -p target
+    LINKER="$(pwd)/target/markhor-link-$ARCH.sh"
     printf '#!/bin/sh\nexec %s --sysroot=%s "$@"\n' "$GCC" "$SYSROOT" > "$LINKER"
     chmod +x "$LINKER"
     # Cargo wants the linker env var upper-cased with _ for -.
@@ -225,7 +229,10 @@ EOF
 
 # Normalise permissions: the build VM's umask (0007) would otherwise
 # ship 770 directories that non-root users cannot read.
-find "$STAGE" -type d -exec chmod 0755 {} +
+# 00755, not 0755: staging under a setgid directory (e.g. a
+# workspace TMPDIR) inherits the setgid bit, plain 0755 does not
+# clear it, and dpkg-deb rejects a 2755 control directory.
+find "$STAGE" -type d -exec chmod 00755 {} +
 find "$STAGE/usr/share" "$STAGE/etc" -type f -exec chmod 0644 {} +
 chmod 0755 "$STAGE/usr/bin"/*
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT"
