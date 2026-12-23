@@ -3833,6 +3833,8 @@ impl IconCache {
             "markhor-maps" => "gnome-maps",
             "markhor-podcasts" => "accessories-podcast",
             "markhor-screenshot" => "accessories-screenshot",
+            // Annotator window class (S13-252): same icon.
+            "markhor-screenshot-annotate" => "accessories-screenshot",
             "markhor-preview" => "accessories-document-viewer",
             "markhor-notes" => "accessories-text-editor",
             "markhor-reminders" => "gnome-todo",

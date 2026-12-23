@@ -118,7 +118,24 @@ impl Default for LoginCfg {
 
 impl LoginCfg {
     pub fn load() -> LoginCfg {
-        Self::from_value(&crate::read_toml_json(&crate::config_file("login.toml")))
+        let mut cfg = Self::from_value(&crate::read_toml_json(&crate::config_file("login.toml")));
+        // S14-243: Settings > Date & Time is the one clock
+        // format choice (panel.toml clock_24h, the token
+        // the menu bar/saver/widgets/Clock read). When the
+        // user has made that choice the lock follows it;
+        // login.toml's own clock_format only stands until
+        // then, so a lock-only customisation is not
+        // silently reset by a default nobody picked.
+        cfg.apply_clock_setting(crate::clock_24h_setting());
+        cfg
+    }
+
+    /// Overlay the explicit Date & Time clock choice
+    /// (None = never chosen, keep clock_format as-is).
+    pub fn apply_clock_setting(&mut self, h24: Option<bool>) {
+        if let Some(h24) = h24 {
+            self.clock_format = if h24 { "24".into() } else { "12".into() };
+        }
     }
 
     pub fn from_value(v: &serde_json::Value) -> LoginCfg {
@@ -703,6 +720,14 @@ mod tests {
         assert_eq!(LoginCfg::from_value(&c.to_value()), c);
         c.clock_seconds = true; c.clock_format = "12".into();
         assert_eq!(c.clock_strftime(), "+%-I:%M:%S %p");
+        // S14-243: an explicit Date & Time choice wins
+        // over login.toml; no choice keeps login.toml.
+        c.apply_clock_setting(None);
+        assert_eq!(c.clock_format, "12");
+        c.apply_clock_setting(Some(true));
+        assert_eq!(c.clock_strftime(), "+%H:%M:%S");
+        c.apply_clock_setting(Some(false));
+        assert_eq!(c.clock_format, "12");
         c.date_format = "numeric".into();
         assert_eq!(c.date_strftime(), "+%Y-%m-%d");
         let bad = LoginCfg::from_value(&serde_json::json!({

@@ -1164,6 +1164,37 @@ fn calendar_widget_geometry(
     )
 }
 
+/// Standing card width; the Calendar card grows past
+/// it at large text sizes (S0-010, calendar_card_width).
+const CARD_W: i32 = 248;
+
+/// S0-010: Calendar card width from the measured ink.
+/// The fixed 248 card cannot hold 7 columns at 20 pt
+/// text (small_font_size 18: widest weekday 37, widest
+/// day 30, header "December 2026" 217): the column box
+/// widened to 37 but the step capped at 28, so weekday
+/// labels overlapped their neighbours by 9 px and the
+/// header ellipsised. The card now widens so the step
+/// holds the widest ink plus the spacing_xs gap inside the
+/// spacing_lg+spacing_xs side margins, and the header
+/// fits after its 20 px inset + spacing_lg right
+/// margin. Never below the standing 248; capped at
+/// 400 so a huge spacing token cannot eat the screen
+/// (past the cap the step caps as before).
+fn calendar_card_width(
+    spacing_lg: i32, spacing_xs: i32,
+    header_w: i32, weekday_w: i32, day_w: i32,
+) -> i32 {
+    let ink_w = weekday_w.max(day_w);
+    let col_box = 30.max(ink_w);
+    // Step must hold the widest ink plus its gap:
+    // (avail - col_box)/6 >= ink_w + spacing_xs.
+    let grid_need = 2 * (spacing_lg + spacing_xs)
+        + col_box + 6 * (ink_w + spacing_xs);
+    let header_need = 20 + header_w + spacing_lg;
+    CARD_W.max(grid_need).max(header_need).min(400)
+}
+
 /// Measured Calendar geometry for the live metrics
 /// and the current month exactly as drawn:
 /// (header_max_w, grid_x, col_box, col_step,
@@ -1172,11 +1203,11 @@ fn calendar_widget_geometry(
 /// weekday_w, day_w, header_ink_bottom,
 /// weekday_ink_top_abs, weekday_ink_bottom_abs,
 /// day_ink_top_abs, day_ink_bottom_abs,
-/// last_ink_bottom_abs, rows).
+/// last_ink_bottom_abs, rows, card_w).
 fn calendar_geometry(
     m: &markhor_theme::Metrics,
     today: &Date,
-) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, u16, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
+) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, u16, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
     let surf = markhor_render::new_surface(4, 4);
     let ctx = cairo::Context::new(&surf).unwrap();
     let header = format!("{} {}", MONTHS[(today.m - 1) as usize], today.y);
@@ -1223,10 +1254,16 @@ fn calendar_geometry(
         }
     }
     let rows = ((weekday(today.y, today.m, 1) as i32 + dim as i32 + 6) / 7).max(1);
+    // S0-010: width from the measured ink (248 at the
+    // default text size, wider at 20 pt).
+    let card_w = calendar_card_width(
+        m.spacing_lg, m.spacing_xs,
+        header_w.ceil() as i32, weekday_w, day_w,
+    );
     let (header_max_w, grid_x, col_box, col_step, weekday_y, days_y,
          row_step, circle_cx_x10, circle_cy_x10, circle_r, card_h) =
         calendar_widget_geometry(
-            248, m.spacing_lg, m.spacing_sm, m.spacing_xs, m.spacing_md,
+            card_w, m.spacing_lg, m.spacing_sm, m.spacing_xs, m.spacing_md,
             rows, header_ink_bottom, weekday_w, day_w,
             wd_ink_top, wd_ink_bottom, day_ink_top, day_ink_bottom,
             today_w, today_ink_x, today_ink_w,
@@ -1239,8 +1276,19 @@ fn calendar_geometry(
         header_w.ceil() as i32, weekday_w, day_w, header_ink_bottom,
         weekday_y + wd_ink_top, weekday_y + wd_ink_bottom,
         days_y + day_ink_top, days_y + day_ink_bottom,
-        last_ink_bottom, rows,
+        last_ink_bottom, rows, card_w,
     )
+}
+
+/// Card width per kind: the standing 248, except the
+/// Calendar at large text sizes (S0-010). The stack is
+/// right-aligned, so a wider card extends left and
+/// every card's right edge stays put.
+fn kind_width(kind: Kind, m: &markhor_theme::Metrics) -> i32 {
+    match kind {
+        Kind::Calendar => calendar_geometry(m, &today()).21,
+        _ => CARD_W,
+    }
 }
 
 fn kind_height(kind: Kind, m: &markhor_theme::Metrics) -> u16 {
@@ -1298,7 +1346,7 @@ struct Widgets {
     /// selection); `kinds` is its effective card list.
     cfg: markhor_core::widgets::WidgetsConfig,
     kinds: Vec<Kind>,
-    wins: Vec<(Kind, Window, u16)>,
+    wins: Vec<(Kind, Window, u16, i32)>, // kind, window, card_h, card_w
     cfg_stamp: Option<std::time::SystemTime>,
     last_upnext: String,
     /// v0.0.132: last Clock geometry logged
@@ -1344,10 +1392,10 @@ impl Widgets {
     /// the right edge. The card and its visible shadow
     /// (<=20 px) fit inside the clamped width; the left/top
     /// margins are unchanged.
-    fn win_w(&self, mg: i32) -> i32 {
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        let x = sw as i32 - 264 - mg;
-        (248 + 2 * mg).min((sw as i32 - x).max(1))
+    fn win_w(&self, mg: i32, card_w: i32) -> i32 {
+        // Card right edge is sw-16 (S0-010: a wider
+        // Calendar card extends left from there).
+        (card_w + 2 * mg).min(card_w + mg + 16).max(1)
     }
 
     /// Top edge of the Dock's band, from the same metrics the
@@ -1377,7 +1425,8 @@ impl Widgets {
         if !e.due(self.theme.metrics.frame_interval_ms(false)) { return true; }
         e.note_frame();
         // Slide in from the right edge (card width x intensity).
-        let off = e.travel(264.0, &self.theme.metrics).round() as i32;
+        let travel = self.wins.iter().map(|(_, _, _, w)| *w).max().unwrap_or(CARD_W) + 16;
+        let off = e.travel(travel as f64, &self.theme.metrics).round() as i32;
         for (win, x, y) in &self.positions {
             markhor_appkit::slide_window(&self.conn, *win, x + off, *y);
         }
@@ -1389,11 +1438,15 @@ impl Widgets {
     fn rebuild(&mut self) {
         self.scenes.clear();
         self.positions.clear();
-        for (_, win, _) in self.wins.drain(..) {
+        for (_, win, _, _) in self.wins.drain(..) {
             let _ = self.conn.destroy_window(win);
         }
         let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        let x = sw as i32 - 264;
+        // Right-aligned stack: card right edge sw-16,
+        // a wider Calendar card extends left (S0-010).
+        let right = sw as i32 - 16;
+        let widths: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let pitch = widths.iter().max().copied().unwrap_or(CARD_W) + 16;
         // Item K1: each widget window is its card + the popup
         // margin; (x, y) track the CARD position, the window sits
         // one margin up-left so the card lands unchanged.
@@ -1401,9 +1454,9 @@ impl Widgets {
         // v0.0.31: keep the stack out of the Dock's band.
         let dock_top = self.dock_top();
         let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
-        // S9-008: columns that fit the screen width (card
-        // column pitch 264), never a silent drop at 720p.
-        let max_cols = ((sw as i32 - 16) / 264).clamp(1, 3) as usize;
+        // S9-008: columns that fit the screen width,
+        // never a silent drop at 720p.
+        let max_cols = ((sw as i32 - 16) / pitch).clamp(1, 3) as usize;
         let layout = stack_layout(&heights, 36, dock_top, max_cols);
         if layout.len() < self.kinds.len() {
             println!(
@@ -1419,13 +1472,14 @@ impl Widgets {
         for &(i, col, y) in &layout {
             let kind = self.kinds[i];
             let h = kind_height(kind, &self.theme.metrics);
-            let cx = x - col as i32 * 264;
-            let win = make_widget_window(&self.conn, self.screen, self.root, cx - mg, y - mg, self.win_w(mg) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
+            let card_w = widths[i];
+            let cx = right - card_w - col as i32 * pitch;
+            let win = make_widget_window(&self.conn, self.screen, self.root, cx - mg, y - mg, self.win_w(mg, card_w) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
             if self.visible {
                 let _ = self.conn.map_window(win);
                 stack_on_desktop(&self.conn, self.root, win);
             }
-            self.wins.push((kind, win, h));
+            self.wins.push((kind, win, h, card_w));
             self.positions.push((win, cx - mg, y - mg));
         }
         let _ = self.conn.flush();
@@ -1445,25 +1499,27 @@ impl Widgets {
         markhor_core::log("markhor-widgets", "WIDGETS_SET");
     }
 
-    fn layout_signature(&self) -> Vec<(Kind, u16)> {
+    fn layout_signature(&self) -> Vec<(Kind, u16, i32)> {
         // Only the widgets that fit above the Dock (rebuild
         // clamps the same way), or the minute tick would see a
         // permanent mismatch and rebuild every minute.
         let dock_top = self.dock_top();
         let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        let max_cols = ((sw as i32 - 16) / 264).clamp(1, 3) as usize;
+        let widths: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let pitch = widths.iter().max().copied().unwrap_or(CARD_W) + 16;
+        let max_cols = ((sw as i32 - 16) / pitch).clamp(1, 3) as usize;
         let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
-        stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], kind_height(self.kinds[i], &self.theme.metrics))).collect()
+        stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], kind_height(self.kinds[i], &self.theme.metrics), widths[i])).collect()
     }
 
-    fn card(ctx: &cairo::Context, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32) {
+    fn card(ctx: &cairo::Context, card_w: i32, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32) {
         // v0.0.53: comp-off card fills its window opaque and the
         // window is shaped to it; comp-on inset + shadow.
         if mg > 0 {
-            markhor_render::draw_shadow(ctx, &m, 6.0, 6.0, 236.0, (h - 12) as f64, m.widget_radius);
-            markhor_render::fill_rounded(ctx, 6.0, 6.0, 236.0, (h - 12) as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(0.88));
+            markhor_render::draw_shadow(ctx, &m, 6.0, 6.0, (card_w - 12) as f64, (h - 12) as f64, m.widget_radius);
+            markhor_render::fill_rounded(ctx, 6.0, 6.0, (card_w - 12) as f64, (h - 12) as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(0.88));
         } else {
-            markhor_render::fill_rounded(ctx, 0.0, 0.0, 248.0, h as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(1.0));
+            markhor_render::fill_rounded(ctx, 0.0, 0.0, card_w as f64, h as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(1.0));
         }
     }
 
@@ -1478,6 +1534,7 @@ impl Widgets {
     fn present_card(
         &mut self,
         win: Window,
+        card_w: i32,
         card_h: u16,
         data_version: u64,
         content: &mut dyn FnMut(&mut markhor_render::IconCache, &cairo::Context, &markhor_theme::Metrics, &markhor_theme::Theme),
@@ -1486,7 +1543,7 @@ impl Widgets {
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let mg = self.mg();
-        let win_w = self.win_w(mg);
+        let win_w = self.win_w(mg, card_w);
         let win_h = card_h as i32 + 2 * mg;
         let comp_off = markhor_x11::comp_off(&self.conn, self.root);
         // v0.0.53: shaped opaque card comp-off, no backdrop.
@@ -1518,7 +1575,7 @@ impl Widgets {
                 markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, geo_xy.0, geo_xy.1, win_w, win_h);
             }
             ctx.translate(mg as f64, mg as f64);
-            Self::card(ctx, card_h, &m, &t, mg);
+            Self::card(ctx, card_w, card_h, &m, &t, mg);
             content(icons, ctx, &m, &t);
         });
     }
@@ -1550,7 +1607,7 @@ impl Widgets {
             println!("CLOCK_WIDGET {}", log);
         }
         let version = VersionBuilder::new().str(&time).str(&date).finish();
-        self.present_card(win, card_h, version, &mut |_icons, ctx, m, t| {
+        self.present_card(win, CARD_W, card_h, version, &mut |_icons, ctx, m, t| {
             // v0.0.132: both lines ellipsise into max_w
             // (was unbounded draw_text); the date y
             // derives from the time ink bottom.
@@ -1567,13 +1624,13 @@ impl Widgets {
         let (header_max_w, grid_x, col_box, col_step, weekday_y, days_y,
              row_step, circle_cx_x10, circle_cy_x10, circle_r, card_h,
              header_w, weekday_w, day_w, h_ink_b, wd_ink_t, wd_ink_b,
-             day_ink_t, day_ink_b, last_ink_b, rows) =
+             day_ink_t, day_ink_b, last_ink_b, rows, card_w) =
             calendar_geometry(&m, &today);
         let log = format!(
-            "header_w={} weekday_w={} day_w={} header_max_w={} grid_x={} col_box={} col_step={} weekday_y={} days_y={} row_step={} circle_cx_x10={} circle_cy_x10={} circle_r={} card_h={} rows={} header_ink_bottom={} weekday_ink_top={} weekday_ink_bottom={} day_ink_top={} day_ink_bottom={} last_ink_bottom={} font_size_x10={}",
+            "header_w={} weekday_w={} day_w={} header_max_w={} grid_x={} col_box={} col_step={} weekday_y={} days_y={} row_step={} circle_cx_x10={} circle_cy_x10={} circle_r={} card_w={} card_h={} rows={} header_ink_bottom={} weekday_ink_top={} weekday_ink_bottom={} day_ink_top={} day_ink_bottom={} last_ink_bottom={} font_size_x10={}",
             header_w, weekday_w, day_w, header_max_w, grid_x, col_box,
             col_step, weekday_y, days_y, row_step, circle_cx_x10,
-            circle_cy_x10, circle_r, card_h, rows, h_ink_b, wd_ink_t,
+            circle_cy_x10, circle_r, card_w, card_h, rows, h_ink_b, wd_ink_t,
             wd_ink_b, day_ink_t, day_ink_b, last_ink_b,
             (m.font_size * 10.0).round() as i32
         );
@@ -1581,7 +1638,7 @@ impl Widgets {
             self.last_calendar_geo = log.clone();
             println!("CALENDAR_WIDGET {}", log);
         }
-        self.present_card(win, card_h, version, &mut |_icons, ctx, m, t| {
+        self.present_card(win, card_w, card_h, version, &mut |_icons, ctx, m, t| {
             // v0.0.137: the header ellipsises into
             // header_max_w (was unbounded draw_text)
             // and the grid columns/rows derive from
@@ -1690,7 +1747,7 @@ impl Widgets {
             }
         }
         let _ = h;
-        self.present_card(win, card_h, version, &mut |icons, ctx, m, t| {
+        self.present_card(win, CARD_W, card_h, version, &mut |icons, ctx, m, t| {
             match &primary {
                 Some((name, temp, sub, icon)) => {
                     icons.draw_icon(ctx, icon, "", 20.0, 20.0, 52.0);
@@ -1761,7 +1818,7 @@ impl Widgets {
             self.last_reminders_geo = log.clone();
             println!("REMINDERS_WIDGET {}", log);
         }
-        self.present_card(win, card_h, version, &mut |_icons, ctx, m, t| {
+        self.present_card(win, CARD_W, card_h, version, &mut |_icons, ctx, m, t| {
             // v0.0.136: header and empty-state lines
             // ellipsise into their measured bounds
             // (were unbounded draw_text); the content
@@ -1835,7 +1892,7 @@ impl Widgets {
                 println!("UPNEXT_WIDGET {}", log);
             }
         }
-        self.present_card(win, card_h, version, &mut |_icons, ctx, m, t| {
+        self.present_card(win, CARD_W, card_h, version, &mut |_icons, ctx, m, t| {
             // v0.0.135: every line ellipsises into
             // max_w (header/when/empty-state were
             // unbounded draw_text); the title/when y
@@ -1858,7 +1915,7 @@ impl Widgets {
             return;
         }
         let wins = self.wins.clone();
-        for (kind, win, h) in wins {
+        for (kind, win, h, _) in wins {
             match kind {
                 Kind::Clock => self.draw_clock(win),
                 Kind::Calendar => self.draw_calendar(win),
@@ -1871,7 +1928,7 @@ impl Widgets {
 
     fn set_visible(&mut self, on: bool) {
         self.visible = on;
-        for (_, win, _) in &self.wins {
+        for (_, win, _, _) in &self.wins {
             if on {
                 let _ = self.conn.map_window(*win);
                 stack_on_desktop(&self.conn, self.root, *win);
@@ -2054,7 +2111,7 @@ fn main() {
             // v0.0.132: a text-size change can grow the
             // Clock card; rebuild so window geometry
             // follows, else just repaint.
-            let current: Vec<(Kind, u16)> = widgets.wins.iter().map(|(k, _, h)| (*k, *h)).collect();
+            let current: Vec<(Kind, u16, i32)> = widgets.wins.iter().map(|(k, _, h, w)| (*k, *h, *w)).collect();
             if widgets.visible && current != widgets.layout_signature() {
                 widgets.rebuild();
             } else {
@@ -2083,7 +2140,7 @@ fn main() {
         let minute = now_ms() / 60000;
         if minute != widgets.last_minute {
             widgets.last_minute = minute;
-            let current: Vec<(Kind, u16)> = widgets.wins.iter().map(|(k, _, h)| (*k, *h)).collect();
+            let current: Vec<(Kind, u16, i32)> = widgets.wins.iter().map(|(k, _, h, w)| (*k, *h, *w)).collect();
             if widgets.visible && current != widgets.layout_signature() {
                 widgets.rebuild();
             } else {
@@ -2509,6 +2566,25 @@ mod tests {
         // and step to at least 1.
         let g = calendar_widget_geometry(60, 16, 8, 4, 12, 5, 38, 31, 25, 5, 20, 5, 20, 21, 0, 20, 5, 20);
         assert!(g.0 >= 1 && g.2 >= 1 && g.3 >= 1, "{g:?}");
+        // S0-010, 20 pt text (measured live: header
+        // "December 2026" 217 wide, ink bottom 42;
+        // widest weekday 37 ink 6..24, widest day 30
+        // ink 5..24, today 30 wide ink 6..24): the
+        // card widens to 323 so the step (41) holds
+        // the 37 box plus its gap — in the fixed 248
+        // card the step capped at 28 and weekday
+        // labels overlapped by 9 px — the header
+        // fits its 287 bound, and the grid ends at
+        // 303, the spacing_lg+spacing_xs right margin.
+        assert_eq!(calendar_card_width(16, 4, 217, 37, 30), 323);
+        assert_eq!(calendar_card_width(16, 4, 120, 21, 17), 248);
+        assert_eq!(
+            calendar_widget_geometry(323, 16, 8, 4, 12, 5, 42, 37, 30, 6, 24, 5, 24, 30, 0, 30, 6, 24),
+            (287, 20, 37, 41, 48, 79, 28, 185, 150, 13, 240)
+        );
+        let g = calendar_widget_geometry(323, 16, 8, 4, 12, 6, 42, 37, 30, 6, 24, 5, 24, 30, 0, 30, 6, 24);
+        assert!(g.3 >= g.2 + 4 && g.1 + 6 * g.3 + g.2 <= 323 - 20, "{g:?}");
+        assert!(g.10 >= 79 + 5 * 28 + 24 + 12, "6-row card holds last row: {g:?}");
     }
 
     #[test]

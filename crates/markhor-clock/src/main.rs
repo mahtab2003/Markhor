@@ -134,6 +134,44 @@ fn time_in(tz: &str) -> Option<(u32, u32, u32, String)> {
     }
 }
 
+/// S14-243: an alarm time as shown/edited — the chosen
+/// 12/24-hour format (panel.toml clock_24h via core).
+/// Storage stays canonical 24-hour HH:MM (fmt_time), so
+/// flipping the setting never rewrites clock.toml.
+fn alarm_time_text(h: u32, mi: u32) -> String {
+    markhor_core::fmt_clock(h, mi, None)
+}
+
+/// Parse an edited alarm time in either format:
+/// "19:30", "7:30 PM", "7:30pm", "12:00 AM". A bare
+/// hour is 24-hour (the old editor's meaning), so an
+/// existing habit never silently shifts by 12 hours.
+fn parse_alarm_time(s: &str) -> Option<(u32, u32)> {
+    let t = s.trim().to_ascii_uppercase();
+    let (body, pm) = if let Some(b) = t.strip_suffix("PM") {
+        (b.trim_end(), Some(true))
+    } else if let Some(b) = t.strip_suffix("AM") {
+        (b.trim_end(), Some(false))
+    } else {
+        (t.as_str(), None)
+    };
+    let (h, mi) = parse_time(body)?;
+    match pm {
+        None => Some((h, mi)),
+        Some(pm) => {
+            if !(1..=12).contains(&h) {
+                return None;
+            }
+            Some((match (h, pm) {
+                (12, false) => 0,
+                (12, true) => 12,
+                (h, true) => h + 12,
+                (h, false) => h,
+            }, mi))
+        }
+    }
+}
+
 /// Fire any alarm due this minute. Returns how many fired.
 fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
     let now = markhor_appkit::now_local();
@@ -145,7 +183,7 @@ fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
         let due = a.enabled && a.time == (now.h, now.mi) && a.fired_date != today
             && (a.repeat.is_empty() || a.repeat.contains(&wd));
         if due || snoozed_due {
-            if markhor_appkit::notify("markhor-clock", &a.label, &format!("Alarm — {} (Snooze/Dismiss in Clock)", fmt_time(a.time.0, a.time.1)), "preferences-system-time") {
+            if markhor_appkit::notify("markhor-clock", &a.label, &format!("Alarm — {} (Snooze/Dismiss in Clock)", alarm_time_text(a.time.0, a.time.1)), "preferences-system-time") {
                 play_sound(&a.sound.clone());
                 a.fired_date = today.clone();
                 a.snooze_until = 0;
@@ -1181,9 +1219,13 @@ impl Clock {
         let (w, h) = (self.w, self.h);
         let gen = self.theme.generation;
         self.prev_hits = self.hits.clone();
+        // S14-243: the 12/24-hour choice is a version
+        // input everywhere — flipping Settings > Date &
+        // Time repaints hero/city/alarm times live.
+        let h24 = markhor_core::clock_24h();
         let base = |id: u64, b: Bounds, extra: &dyn Fn(&mut VersionBuilder)| -> NodeSpec {
             let mut v = VersionBuilder::new();
-            v.u64(gen).str(&t.mode).u64(id);
+            v.u64(gen).str(&t.mode).u64(id).bool(h24);
             extra(&mut v);
             NodeSpec::new(id, b, v.finish())
         };
@@ -1712,7 +1754,7 @@ impl Clock {
             // time width (was fixed x=110; at font_size 17
             // the 99 px time ended at 128 under the
             // label). The time ellipsises before the label.
-            let time_line = fmt_time(a.time.0, a.time.1);
+            let time_line = alarm_time_text(a.time.0, a.time.1); // S14-243
             let (time_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size * 1.7, markhor_render::Weight::Bold, &time_line);
             let (label_x, label_max) = alarm_row_geometry(w, m.spacing_lg, m.spacing_sm, time_w);
             markhor_render::draw_text_box(ctx, 24.0, y as f64, (label_x - 24 - m.spacing_sm).max(0) as f64, &m.font_family, m.font_size * 1.7, markhor_render::Weight::Bold, if a.enabled { t.colors.c(&t.colors.text) } else { t.colors.c(&t.colors.text_secondary) }, &time_line, false);
@@ -1781,8 +1823,14 @@ impl Clock {
             self.new_alarm_log.push(head_log);
         }
         markhor_render::draw_text_box(ctx, 24.0, heading_y as f64, head_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "New alarm", false);
-        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, fy + 24, 90, &self.f_alarm_time, self.f_alarm_time_c, self.focus == 2, "07:30", "field:atime", m, t);
-        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 122, fy + 24, 240, &self.f_alarm_label, self.f_alarm_label_c, self.focus == 3, "Label", "field:alabel", m, t);
+        // S14-243: placeholder + field width follow the
+        // format ("7:30 PM" is wider than "07:30"); the
+        // label field takes the slack, Add stays at 370.
+        let time_hint = alarm_time_text(7, 30);
+        let time_field_w = if markhor_core::clock_24h() { 90 } else { 118 };
+        let label_x = 24 + time_field_w + m.spacing_sm;
+        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, fy + 24, time_field_w, &self.f_alarm_time, self.f_alarm_time_c, self.focus == 2, &time_hint, "field:atime", m, t);
+        field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, label_x, fy + 24, (370 - m.spacing_sm - label_x).max(60), &self.f_alarm_label, self.f_alarm_label_c, self.focus == 3, "Label", "field:alabel", m, t);
         btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 370, fy + 24, 90, if self.editing_alarm.is_some() { "Update" } else { "Add" }, true, "alarm:add", m, t);
         // v0.0.142: day/Sound widths derive from the
         // measured labels (was fixed 46/52/396/110;
@@ -2004,7 +2052,7 @@ impl Clock {
                 if let Some(i) = self.menu_city {
                     if let Some(c) = self.cities.get(i).cloned() {
                         if let Some((h, mi, _, _)) = time_in(&c.tz) {
-                            let text = format!("{} {:02}:{:02}", c.name, h, mi);
+                            let text = format!("{} {}", c.name, alarm_time_text(h, mi)); // S14-243
                             self.clip.set_text(&self.conn, &text);
                             println!("CLOCK_COPY kind=time value={}", text);
                             self.status = "Time copied".into();
@@ -2057,7 +2105,7 @@ impl Clock {
             // alarm into the form; Add then saves it back.
             if let Ok(i) = i.parse::<usize>() {
                 if let Some(a) = self.alarms.get(i).cloned() {
-                    self.f_alarm_time = fmt_time(a.time.0, a.time.1);
+                    self.f_alarm_time = alarm_time_text(a.time.0, a.time.1); // S14-243: edit in the chosen format
                     self.f_alarm_time_c = self.f_alarm_time.len();
                     self.f_alarm_label = a.label.clone();
                     self.f_alarm_label_c = self.f_alarm_label.len();
@@ -2111,7 +2159,7 @@ impl Clock {
                         self.status = "Unknown time zone".into();
                     }
                 }
-                "alarm:add" => match parse_time(self.f_alarm_time.trim()) {
+                "alarm:add" => match parse_alarm_time(self.f_alarm_time.trim()) {
                     Some(time) => {
                         let label = if self.f_alarm_label.trim().is_empty() { "Alarm".into() } else { self.f_alarm_label.trim().to_string() };
                         if let Some(i) = self.editing_alarm.take() {
@@ -2141,7 +2189,7 @@ impl Clock {
                             self.status = "Alarm added".into();
                         }
                     }
-                    None => self.status = "Alarm time must look like 07:30".into(),
+                    None => self.status = format!("Alarm time must look like {}", alarm_time_text(7, 30)),
                 },
                 "alarm:sound" => {
                     let i = SOUNDS.iter().position(|s| *s == self.form_sound).unwrap_or(0);
@@ -2155,7 +2203,7 @@ impl Clock {
                     }
                 }
                 "alarm:dismiss" => { self.ringing = None; self.status = "Alarm dismissed".into(); }
-                "copy-time" => { if let Some(c) = self.cities.first().cloned() { if let Some((h, mi, _, _)) = time_in(&c.tz) { let text = format!("{} {:02}:{:02}", c.name, h, mi); self.clip.set_text(&self.conn, &text); self.status = "Time copied".into(); } } }
+                "copy-time" => { if let Some(c) = self.cities.first().cloned() { if let Some((h, mi, _, _)) = time_in(&c.tz) { let text = format!("{} {}", c.name, alarm_time_text(h, mi)); self.clip.set_text(&self.conn, &text); self.status = "Time copied".into(); } } }
                 "sw:toggle" => {
                     if let Some(s) = self.sw_start.take() {
                         self.sw_elapsed += s.elapsed();
@@ -2344,6 +2392,7 @@ fn main() {
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let (cities, alarms, timer_secs) = load_state();
+    let alarm_default = alarm_time_text(7, 30); // S14-243
     let mut app = Clock {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -2360,8 +2409,8 @@ fn main() {
         alarms,
         f_city: String::new(),
         f_city_c: 0,
-        f_alarm_time: "07:30".into(),
-        f_alarm_time_c: 5,
+        f_alarm_time_c: alarm_default.len(),
+        f_alarm_time: alarm_default,
         f_alarm_label: String::new(),
         f_alarm_label_c: 0,
         focus: 0,
@@ -2685,6 +2734,31 @@ println!("CLOCK_READY cities={} alarms={}", app.cities.len(), app.alarms.len());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alarm_editor_parses_both_clock_formats() {
+        // S14-243: 12-hour editor text, 24-hour store.
+        assert_eq!(parse_alarm_time("7:30 PM"), Some((19, 30)));
+        assert_eq!(parse_alarm_time("7:30pm"), Some((19, 30)));
+        assert_eq!(parse_alarm_time("12:00 AM"), Some((0, 0)));
+        assert_eq!(parse_alarm_time("12:00 PM"), Some((12, 0)));
+        assert_eq!(parse_alarm_time("12:30 am"), Some((0, 30)));
+        // Bare times keep their old 24-hour meaning.
+        assert_eq!(parse_alarm_time("19:30"), Some((19, 30)));
+        assert_eq!(parse_alarm_time("07:30"), Some((7, 30)));
+        assert_eq!(parse_alarm_time("0:05"), Some((0, 5)));
+        // Nonsense stays nonsense.
+        assert_eq!(parse_alarm_time("19:30 PM"), None);
+        assert_eq!(parse_alarm_time("0:30 AM"), None);
+        assert_eq!(parse_alarm_time("7:60 PM"), None);
+        assert_eq!(parse_alarm_time(""), None);
+        // Round trip through the display format core
+        // provides for each setting.
+        for h24 in [true, false] {
+            let text = markhor_core::fmt_clock_as(19, 30, None, h24);
+            assert_eq!(parse_alarm_time(&text), Some((19, 30)), "{text}");
+        }
+    }
 
     #[test]
     fn alarm_scrollbar_geometry_and_drag_math() {

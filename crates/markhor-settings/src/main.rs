@@ -11092,6 +11092,16 @@ let mut bx = x;
                 if probe.set_str(key, value)
                     && login_choices(key).1.iter().any(|(v, _, _)| *v == value) {
                     self.cfg_set("login.toml", key, serde_json::json!(value));
+                    // S14-243 follow-up: clock format is the
+                    // one system choice (panel.toml clock_24h,
+                    // read by menu bar/saver/widgets/Clock and,
+                    // via LoginCfg::load, the lock itself).
+                    // Writing only login.toml here was silently
+                    // overridden once Date & Time had been set.
+                    if key == "clock_format" {
+                        self.cfg_set("panel.toml", "clock_24h",
+                            serde_json::json!(value == "24"));
+                    }
                     self.status = format!("{}: {}",
                         login_choices(key).0, login_value_label(key, value));
                     println!("SETTINGS_LOGIN set {}={}", key, value);
@@ -12016,8 +12026,8 @@ let mut bx = x;
             "panelitem:clock_seconds", m, t);
         y += pitch;
         self.info_lines(ctx, x, y, &[
-            "This format is the menu-bar clock's; the lock screen has \
-             its own clock format on the Login Screen page. Changing \
+            "This format is every clock's: menu bar, lock screen, \
+             screen saver, desktop widgets and Clock. Changing \
              the time zone, automatic time or the clock needs \
              administrator authentication.".into(),
         ], m, t);
@@ -16538,7 +16548,7 @@ let mut bx = x;
             t.cursor_theme = name.to_string();
             let label = t.cursor_theme.clone();
             let _ = t.save();
-            self.status = format!("Cursor theme {} — new windows use it; open apps may need a restart",
+            self.status = format!("Cursor theme {} — applied live",
                 markhor_core::names::theme_friendly(&label));
             println!("SETTINGS_CURSOR_THEME {}", label);
         } else if action.starts_with("cursor-size:") {
@@ -16546,7 +16556,7 @@ let mut bx = x;
             let next = (t.cursor_size + if action.ends_with('+') { 4 } else { -4 }).clamp(16, 48);
             t.cursor_size = next;
             let _ = t.save();
-            self.status = format!("Cursor size {} px — new windows use it; open apps may need a restart", next);
+            self.status = format!("Cursor size {} px — applied live", next);
             println!("SETTINGS_CURSOR_SIZE {}", next);
         } else if let Some(file) = action.strip_prefix("loginitem:")
             .filter(|f| *f == "markhor-polkit-agent.desktop"

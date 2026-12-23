@@ -97,11 +97,12 @@ fn panel_log(action: &str, detail: &str) {
 /// average colour like the Dock does, clamped to >= 0.55 so
 /// bar text stays readable over any wallpaper. The old code
 /// forced alpha 1.0 comp-off — a dead Settings stepper
-/// (0.3 vs 1.0 pixel diff 0.0). `alpha` <= 0 = theme default.
-fn bar_colour(surface: Rgba, theme_rgba: Rgba, alpha: f64, comp_off: bool, wallpaper_avg: Option<(f64, f64, f64)>) -> Rgba {
-    if alpha <= 0.0 {
-        return if comp_off { surface.with_alpha(1.0) } else { theme_rgba };
-    }
+/// (0.3 vs 1.0 pixel diff 0.0). `alpha` is the EFFECTIVE
+/// alpha (Metrics::effective_panel_alpha): S14-024, when
+/// Menu bar opacity is Theme the theme's surface_alpha
+/// reaches here too, so the Theme Editor's Surface opacity
+/// moves the bar comp-off instead of painting it opaque.
+fn bar_colour(surface: Rgba, alpha: f64, comp_off: bool, wallpaper_avg: Option<(f64, f64, f64)>) -> Rgba {
     if !comp_off {
         return surface.with_alpha(alpha.clamp(0.0, 1.0));
     }
@@ -814,13 +815,24 @@ impl Panel {
         // Versions: every input the pixels depend on. Theme
         // generation covers theme+metrics reloads; comp-off and
         // the wallpaper path cover the backdrop slice.
-        // S5-029: comp-off opacity blends toward the wallpaper
-        // average (Dock rule), never a forced-opaque dead control.
+        // S5-029 + S14-024: comp-off opacity blends toward
+        // the wallpaper average (Dock rule), never a
+        // forced-opaque dead control — for an explicit
+        // Menu bar opacity AND for Theme (the theme's
+        // surface_alpha). A solid/gradient wallpaper has
+        // no image to average; blend toward the theme's
+        // wallpaper_fallback colour so the control still
+        // moves instead of silently going opaque.
+        let bar_alpha = m.effective_panel_alpha(t.colors.surface_alpha);
         let bar_col = bar_colour(
-            t.colors.c(&t.colors.surface), t.colors.surface_rgba(), m.panel_alpha, comp_off,
-            if comp_off && m.panel_alpha > 0.0 {
+            t.colors.c(&t.colors.surface), bar_alpha, comp_off,
+            if comp_off && bar_alpha < 1.0 {
                 markhor_theme::desktop_wallpaper_path(&t)
                     .and_then(|p| markhor_render::image_average_rgb(&p))
+                    .or_else(|| {
+                        let c = t.colors.c(&t.colors.wallpaper_fallback);
+                        Some((c.0, c.1, c.2))
+                    })
             } else { None });
         let common = {
             let mut v = VersionBuilder::new();
@@ -2583,11 +2595,22 @@ mod tests {
     fn audit_20261220_opacity_typeahead_neighbour() {
         // S5-029: comp-off 0.3 vs 1.0 must differ, clamped >=0.55.
         let surface = Rgba(1.0, 1.0, 1.0, 1.0);
-        let dim = bar_colour(surface, surface, 0.3, true, Some((0.0, 0.0, 0.0)));
-        let full = bar_colour(surface, surface, 1.0, true, Some((0.0, 0.0, 0.0)));
+        let dim = bar_colour(surface, 0.3, true, Some((0.0, 0.0, 0.0)));
+        let full = bar_colour(surface, 1.0, true, Some((0.0, 0.0, 0.0)));
         assert!((dim.0 - 0.55).abs() < 1e-9 && full.0 == 1.0 && dim.3 == 1.0);
-        assert_eq!(bar_colour(surface, surface, 0.3, false, None).3, 0.3);
-        assert_eq!(bar_colour(surface, surface, 0.0, true, Some((0.0,0.0,0.0))).0, 1.0);
+        assert_eq!(bar_colour(surface, 0.3, false, None).3, 0.3);
+        // S14-024: panel_alpha Theme (0) resolves to the
+        // theme's surface_alpha, and that alpha moves the
+        // comp-off bar (0.72 blends, 1.0 is the surface).
+        let mut m = markhor_theme::Metrics::default();
+        assert_eq!(m.panel_alpha, 0.0);
+        let theme_dim = bar_colour(surface, m.effective_panel_alpha(0.72), true, Some((0.0, 0.0, 0.0)));
+        assert!((theme_dim.0 - 0.72).abs() < 1e-9, "{theme_dim:?}");
+        let theme_full = bar_colour(surface, m.effective_panel_alpha(1.0), true, Some((0.0, 0.0, 0.0)));
+        assert_eq!(theme_full.0, 1.0);
+        // Reduce Transparency pins the bar opaque comp-off.
+        m.reduce_transparency = true;
+        assert_eq!(bar_colour(surface, m.effective_panel_alpha(0.3), true, Some((0.0, 0.0, 0.0))).0, 1.0);
         // S5-017
         let items = vec![
             Item { label: "About".into(), action: "a".into(), enabled: true },

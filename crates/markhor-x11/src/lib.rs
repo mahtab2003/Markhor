@@ -148,6 +148,7 @@ atoms! {
     markhor_damage_count => b"_MARKHOR_DAMAGE_COUNT",
     markhor_last_paint_area => b"_MARKHOR_LAST_PAINT_AREA",
     markhor_cursor => b"_MARKHOR_CURSOR",
+    markhor_cursor_size => b"_MARKHOR_CURSOR_SIZE",
     markhor_cmd => b"_MARKHOR_CMD",
     markhor_app_name => b"_MARKHOR_APP_NAME",
     markhor_last_anim_ms => b"_MARKHOR_LAST_ANIM_MS",
@@ -660,7 +661,10 @@ pub fn parse_xcursor(data: &[u8], want_size: u32) -> Option<CursorImage> {
 /// A loaded cursor theme: maps cursor names to X cursor resources.
 pub struct CursorTheme {
     pub name: String,
-    cache: std::collections::HashMap<String, Cursor>,
+    /// S14-140/171: keyed by (name, size) — keying by name
+    /// alone returned the OLD-size cursor resource forever,
+    /// so even a re-apply at a new size changed nothing.
+    cache: std::collections::HashMap<(String, u32), Cursor>,
     dirs: Vec<std::path::PathBuf>,
 }
 
@@ -698,7 +702,7 @@ impl CursorTheme {
     /// "left_ptr", "pointer", "text", "ns-resize", "nwse-resize".
     /// Falls back to the X cursor-font glyphs when the theme lacks the name.
     pub fn get(&mut self, conn: &Conn, name: &str, size: u32) -> Option<Cursor> {
-        if let Some(c) = self.cache.get(name) {
+        if let Some(c) = self.cache.get(&(name.to_string(), size)) {
             return Some(*c);
         }
         let aliases: &[&str] = match name {
@@ -744,7 +748,7 @@ impl CursorTheme {
             cursor = create_font_cursor(conn, glyph);
         }
         if let Some(c) = cursor {
-            self.cache.insert(name.to_string(), c);
+            self.cache.insert((name.to_string(), size), c);
         }
         cursor
     }
@@ -762,6 +766,19 @@ impl CursorTheme {
                 8,
                 name.len() as u32,
                 name.as_bytes(),
+            );
+            // S14-140/171: publish the applied size too, so a
+            // live size change is observable (proofs assert it)
+            // instead of inferred from the name alone.
+            let size_s = size.to_string();
+            let _ = conn.change_property(
+                PropMode::REPLACE,
+                win,
+                atoms.markhor_cursor_size,
+                atoms.utf8_string,
+                8,
+                size_s.len() as u32,
+                size_s.as_bytes(),
             );
             let _ = conn.flush();
         }

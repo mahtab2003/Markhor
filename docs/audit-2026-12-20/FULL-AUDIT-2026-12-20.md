@@ -19,9 +19,11 @@ owner's retest and a new explicit order are still the gate.
   (Wi-Fi, Bluetooth, backlight, trackpad, battery, sound devices,
   printers, real PackageKit transactions, destructive storage) are
   UNTESTABLE, fixture, or unit-proven — named per row, never claimed.
-- Integration: full workspace **660 tests passed, 0 failed**
-  (CARGO_BUILD_JOBS=2; was 630). Static gates: hardcoded OK, privacy
-  OK, settings-wiring OK (112 controls), text-scale OK, GTK surfaces
+- Integration: full workspace **668 tests passed, 0 failed**
+  (2026-12-23 audit-fix round, CARGO_BUILD_JOBS=2; 660 at the
+  2026-12-20 integration, 664 after the accent-ink fix). Static
+  gates re-run 2026-12-23: hardcoded OK, privacy OK,
+  settings-wiring OK (112 controls), text-scale OK, GTK surfaces
   fails by design without `MARKHOR_ACK_BLOCKERS=keyring,bundled-tools`
   and passes with it (15 surfaces). Daily-driver: **DAILY_DRIVER_OK** end to end under Xvfb (terminal Dock+Markpad, clipboard, Firefox local page/resize/minimise/Dock restore, banner+Notice Center, Files open/trash/restore/context clipboard/Dock Quit, XSETTINGS, Qt, Places+Mission Deck, ecosystem notes/Moonlight/reminder/photo/music/Store/calendar-widget/contacts/stickies, clean confirmed logout with WM_DELETE-all, no orphans). Two gate-script fixes were needed for correct new behaviour: Firefox now starts maximised (unmaximise before corner resize) and Dock Quit is clicked from the menu's logged geometry; logout uses --yes.
 
@@ -30,16 +32,20 @@ owner's retest and a new explicit order are still the gate.
 | | Audit | Final |
 |---|---|---|
 | PASS | 569 | 569 |
-| PASS-retested (was FAIL, fixed + retested) | — | 185 |
-| PARTIAL (improved, plainly not a pass) | — | 25 |
-| FAIL | 215 | 5 |
+| PASS-retested (was FAIL/PARTIAL, fixed + retested) | — | 196 |
+| PARTIAL (improved, plainly not a pass) | — | 18 |
+| FAIL | 215 | 1 |
 | UNTESTABLE here | 96 | 96 |
 | NA | 5 | 5 |
 | **Total** | **885** | **885** |
 
-185 of 215 failures fixed and retested; 25 partial, 5 still fail.
-96 rows could not be tested in this environment at all — that is the
-biggest honest gap, not the 5 fails.
+196 rows fixed and retested after the audit (185 in the 2026-12-20
+rounds, 11 more in the 2026-12-23 audit-fix round: S13-252/254,
+S14-024/139/140/171/243, S12-001/003, S16-021, S17-012); 18 partial,
+1 still fails (S18-013 release-notes mapping, owner-held — release
+held, no notes exist to map). 96 rows could not be tested in this
+environment at all (hardware paths unchanged) — that is the biggest
+honest gap, not the 1 fail.
 
 ## Critical fixes (data loss / safety / dead desktop)
 
@@ -77,18 +83,19 @@ biggest honest gap, not the 5 fails.
 
 ## Remaining limits (plain)
 
-FAIL: Screenshot app small/20pt layout (S13-254); live cursor
-theme/size re-dress (S14-139/140/171, applies to new windows);
-release-notes mapping (S18-013, owner-held).
+FAIL: release-notes mapping only (S18-013, owner-held; release held,
+no held-release notes exist to map). The 2026-12-23 round closed
+S13-252/254, S14-024/139/140/171/243, S12-001/003, S16-021, S17-012
+(see rows; evidence in partial-reproof/, shots-fixes-screenshot-
+cursor/, shots-partials-fix/, local only).
 
-PARTIAL, in short: 20pt everywhere not re-proven; context-menu-over-
-Dock not re-photographed; foreign clipboard round-trip and Dock
-green-M fix wired but not live-driven; CJK IME (IBus/XIM preedit)
-absent; Markpad drag-out to Dock; Dock left/right (Bottom only);
-Highlands Light/Dark/HC art not shipped; other apps' keyboard decode
-and white-on-accent sweeps owed; lock clock/alarm editor still 24h;
-i18n (Markhor UI English); partitioning info only, no create/move;
-FeatherPad keeps its own scheme; confirm card is in-page, not modal.
+PARTIAL, in short: 20pt on every surface at both extremes not
+re-proven (S0-010, widget calendar now measured); CJK IME (IBus/XIM
+preedit) absent; Markpad drag-out to Dock; Dock left/right (Bottom
+only); Highlands Light/Dark/HC art not shipped; other apps' keyboard
+decode sweep owed; i18n (Markhor UI English); partitioning info
+only, no create/move; FeatherPad keeps its own scheme; confirm card
+is in-page, not modal.
 
 Big items deliberately not attempted here: StatusNotifier tray, own
 Secret Service, ScreenCast/PipeWire, CJK IME, Dock left/right,
@@ -116,7 +123,7 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S0-007 | Compositor on spot-check | PASS | comp_mode=on live: desktop/window/Calculator/Deck/switcher/drag A80-A85; real Deck thumbnails+blur, no black/white flash in shots / Lock not re-shot comp-on; one app (Calculator) only in this batch |
 | S0-008 | Light, Dark, High Contrast | PASS | Light A00, Dark A70-theme-dark/A90, High Contrast A70-theme-high-contrast inspected (black shell, yellow today, readable); Settings light/dark / Batch surfaces only; every-app theme sweep is app batches |
 | S0-009 | Resolutions | PASS | 1280x720, 1920x1080 A92/A93, 1366x768 A94, 1024x600 A90 live; shell adapted, no clipped shell controls at default text |
-| S0-010 | Text size extremes | PARTIAL | WM titlebar/Deck scale (A), Settings font20 systematic (GH), apps dynamic minimums (EF/D). Widget calendar at 20pt and every surface at both extremes not re-proven; small-window 20pt is clamped to larger minimums by design. |
+| S0-010 | Text size extremes | PARTIAL | Improved 2026-12-23: widget Calendar card width from measured ink at 20pt (calendar_card_width, shots-partials-fix/desktop-alpha03/10-calendar20.png) on top of WM titlebar/Deck scale, Settings font20 systematic, apps dynamic minimums. Remaining: every surface at both text extremes still not re-proven one by one; small-window 20pt clamped to larger minimums by design. |
 | S0-011 | No network | UNTESTABLE | Cannot disconnect shared VM network; direct egress is proxied. Weather/Store/Maps opened 0.4-1.0s, no desktop hang, Weather honest No location yet A77 / True offline state per app still owed |
 | S0-012 | Network present | UNTESTABLE | Same proxied VM; no live fetch attempted/proven in batch A (Weather had no location) / App batches may cover; do not claim |
 | S0-013 | Missing hardware | PASS | markhorctl probes: battery/backlight/bluetooth/wifi/sound unavailable with reasons; menu bar shows no fake battery/wifi A00 |
@@ -364,9 +371,9 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S11-012 | Screenshot — capture compositor-off and on; menus/Dock included correctly | UNTESTABLE | Compositor-off capture correct incl Dock/widgets; compositor-on not run in this batch |
 | S11-013 | Screenshot — capture at scaled display; image dimensions correct | UNTESTABLE | Xvfb single 1280x720 mode, no scaling |
 | S11-014 | Screenshot — saved file opens in Preview, sane name, no overwrite | PASS-retested | Atomic create_new + ' 2' suffix; live parallel same-second 300x200 and 111x77 both survive; unit test. |
-| S12-001 | AppKit — context menus: submenus, checked/disabled, keyboard, scroll when long, screen-edge flip | PARTIAL | Appkit menus set _NET_WM_STATE_ABOVE + POPUP_MENU (Dock restack slots below ABOVE); Cmd+ labels normalised to Ctrl+. Live context-menu-over-Dock not captured (Calculator has no menu); needs files-batch retest. |
+| S12-001 | AppKit — context menus: submenus, checked/disabled, keyboard, scroll when long, screen-edge flip | PASS-retested | Re-proven live 2026-12-23 (partial-reproof/): Minder low, menu card 640,308 349x488 bottom y=782 over Dock band, stacked above markhor-dock after restack cycles, bottom item painted (ctx-menu-over-dock.png). |
 | S12-002 | AppKit — edit menu Cut/Copy/Paste/Select All in every text field type | PASS | Notes ctx Undo/Cut/Copy/Paste/Select All/Format submenu; Ctrl+A/C/V live; edit actions in apps / Sample, not every field type. |
-| S12-003 | AppKit — clipboard: Markhor app to foreign app and back (text, files, image) | PARTIAL | Integration: Minder copy/cut now owns X CLIPBOARD via Clipboard::set_files (text/uri-list + gnome cut flag) beside JSON; paste tries get_files first, JSON fallback. Own copy/paste passed in daily-driver ctx step; a foreign file manager round-trip was NOT live-driven, so not claimed. |
+| S12-003 | AppKit — clipboard: Markhor app to foreign app and back (text, files, image) | PASS-retested | Re-proven live 2026-12-23 (partial-reproof/): GTK<->Minder text/files/image both ways incl. gnome cut-move, 800x600 PNG via INCR both ways; image target + Minder image paste added in appkit/files. |
 | S12-004 | AppKit — XDND drag in/out of Minder, desktop, foreign app; cancel drag | PASS | Minder->desktop XDND live: text/uri-list, accept, drop, move success, folder moved; uri-list/gnome/INCR code+tests / Foreign-app drag and cancel not live-driven. |
 | S12-005 | AppKit — open panel: browse, search, view toggle, hidden files, cancel | PASS-retested | Hidden button + Ctrl+H live (.secret.txt shown, search empty), pack TXT icon not letter tile (12-panel-multiple.png). Unit test. |
 | S12-006 | AppKit — save panel: name field, new folder, overwrite confirmation, cancel | PASS-retested | Save existing shows 'audit.txt already exists' Cancel/Replace live (16-save-overwrite.png); Esc backs to panel, Enter replaces. |
@@ -630,9 +637,9 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S13-249 | Sticky Notes (markhor-stickies) — many stickies performance | PASS | 30 notes: launch 1.53s, 31 windows, RSS 35,956KB, idle 0 ticks/3s (stickies-30.png). |
 | S13-250 | Sticky Notes (markhor-stickies) — window behaviour | NA | Notes are undecorated floating windows: resize 160x120 worked, dark+20pt shot stickies-dark-bigtext.png, minimise request did not hide note. / Maximise/minimise/Place behaviour not applicable by design; collapse is the note equivalent. Judge collapse in phase 2 if desired. |
 | S13-251 | Screenshot app (markhor-screenshot) — launch | PASS | GUI 1.13-1.14s 560x380 screenshot-app.png, dark. Unit 11/11. / Direct launch. |
-| S13-252 | Screenshot app (markhor-screenshot) — launched as app (not only shortcut): every mode in section 11 | PARTIAL | Data loss fixed: atomic create_new + " 2" suffix, parallel same-second captures both survive (C S11-014, live+unit). Annotate window geometry persistence noted in audit was not re-proven. |
+| S13-252 | Screenshot app (markhor-screenshot) — launched as app (not only shortcut): every mode in section 11 | PASS-retested | Fixed 2026-12-23 (integration): annotator WM_CLASS markhor-screenshot-annotate, distinct from chooser markhor-screenshot, so WM saved geometry no longer cross-talks. Live Xvfb comp-off re-proof: fresh 1200x744, resize 900x600 persists on reopen, chooser opens 560x380 with its own saved rect, annotator still reopens 900x600 after chooser (window-geometry.json separate keys). Earlier partial-reproof/ evidence stands for modes. |
 | S13-253 | Screenshot app (markhor-screenshot) — options persisted across launches | PASS | GUI timer5 -> screenshot.toml delay_secs=5; off+thumbnail off persisted; --options after relaunch delay=0 thumbnail=false folder=~/Pictures/Screenshots. / Folder choice is typed path + Save, no picker. |
-| S13-254 | Screenshot app (markhor-screenshot) — window behaviour | FAIL | Screenshot app 520x380/20pt overlap was not fixed by any batch (C fixed Esc/window capture/clipboard/naming, not this layout). Remaining. |
+| S13-254 | Screenshot app (markhor-screenshot) — window behaviour | PASS-retested | Fixed 2026-12-23: chooser layout from live metrics + actual size (chooser_layout, tight/compact densities), no fixed-pixel overlap at 520x380/20pt; unit test at audit geometry + shots-fixes-screenshot-cursor/ (520x380 20pt, 560x380 11pt). |
 | S14-001 | Settings > General — page itself | PASS-retested | font20 systematic: window grows with text, dynamic sidebar top/bubbles, 2-line status, measured buttons/steppers/flow+stack, wider sliders, collapsed literal-space gaps; screenshot in shots-GH-fixes/ |
 | S14-002 | Settings > General — About/Appearance/Software Update/Storage/Date & Time/Language/Users/Privacy/Printers/Network rows go to right pages | PASS | Geom actions for about/software-update/storage/language/date-time/appearance/users/network/printers/privacy; common page: dispatch. / Not every row individually clicked live. |
 | S14-003 | Settings > General — values shown are real (version, mode, storage, timezone) | PASS-retested | /etc/timezone then localtime symlink, no timedatectl in painter; General shot shows UTC |
@@ -656,7 +663,7 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S14-021 | Settings > Theme Editor — Save preset, Revert, Reset to defaults (Revert undoes reset) | PASS | Seeded #ff375f; Reset->Light+metrics removed; Revert restored #ff375f; save auditg.toml 6570B; empty name rejected. / Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof. |
 | S14-022 | Settings > Theme Editor — Export… and Import… round-trip | PASS | Unit: export/import byte-stable round-trip, bad preset rejected (theme tests 30 pass). / Live file-panel round-trip not done. |
 | S14-023 | Settings > Theme Editor — colour swatches, hex field, invalid hex rejected, RGB sliders | PASS | te_apply_color rejects invalid hex writing nothing; hex/RGB/swatches traced; hex unit tests. / Live invalid-hex sample not done. |
-| S14-024 | Settings > Theme Editor — surface opacity | PARTIAL | Menu-bar panel_alpha now blends compositor-off (B, live); theme surface_alpha still does not move the menu bar comp-off when panel_alpha is Theme. Other surfaces honour it. |
+| S14-024 | Settings > Theme Editor — surface opacity | PASS-retested | Fixed 2026-12-23: Metrics::effective_panel_alpha — panel_alpha Theme (0) resolves to theme surface_alpha and the panel blends it comp-off toward wallpaper average/fallback (shots-partials-fix/desktop-alpha03/10-calendar20.png); explicit Menu bar opacity and Reduce Transparency still win. Unit-tested. |
 | S14-025 | Settings > Theme Editor — geometry sliders: Spacing scale | PASS | All Spacing tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics(). / Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics. |
 | S14-026 | Settings > Theme Editor — geometry: Corner radii | PASS | All Radii tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics(). / Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics. |
 | S14-027 | Settings > Theme Editor — geometry: Rows & lists | PASS | All Rows/lists tokens traced to real consumers outside Settings (or Settings itself for settings_*); metrics merge in Theme::metrics(). / Grouping quirks: card_padding/section_gap in Effects, shadow_radius in Radii. Raw token key in status. One bad-typed override silently drops all metrics. |
@@ -771,8 +778,8 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S14-136 | Settings > Mouse & Trackpad — pointer speed | PASS | pointer_speed=1.67 live metrics.toml; xset m worker, session reads metrics.toml re-apply. / Xvfb ignores xset m. |
 | S14-137 | Settings > Mouse & Trackpad — double-click interval + test box | PASS | double_click_ms=746 live; WM+Files+Gtk/DoubleClickTime consumers; test box present/clicked. / Xvfb :97 demo Alex / code trace; not low-spec QEMU or real-hardware proof. |
 | S14-138 | Settings > Mouse & Trackpad — window resize grab px | PASS | Live: +x3 wrote metrics resize_border=8 resize_corner=17; markhor-wm reads resize_border in zone hit-testing. shots-H/mouse-flipped.png / Clamp 3-12. |
-| S14-139 | Settings > Mouse & Trackpad — cursor theme modal | FAIL | WM/appkit live cursor re-dress; Settings status now honest (new windows) |
-| S14-140 | Settings > Mouse & Trackpad — cursor size | FAIL | WM/appkit; honest status |
+| S14-139 | Settings > Mouse & Trackpad — cursor theme modal | PASS-retested | Fixed 2026-12-23: live cursor re-dress — WM redress_cursors re-applies every window's recorded cursor on theme/size change (CURSOR_THEME_LIVE/CURSOR_SIZE_LIVE), appkit apply key includes theme+size so same-name cursors re-apply; Settings status now 'applied live'. Unit-tested (cursor_key_changes_with_theme_and_size). Cursor itself invisible in Xvfb shots, so proof is log/unit, not pixels. |
+| S14-140 | Settings > Mouse & Trackpad — cursor size | PASS-retested | Fixed 2026-12-23: live cursor re-dress — WM redress_cursors re-applies every window's recorded cursor on theme/size change (CURSOR_THEME_LIVE/CURSOR_SIZE_LIVE), appkit apply key includes theme+size so same-name cursors re-apply; Settings status now 'applied live'. Unit-tested (cursor_key_changes_with_theme_and_size). Cursor itself invisible in Xvfb shots, so proof is log/unit, not pixels. |
 | S14-141 | Settings > Mouse & Trackpad — natural scrolling | PASS-retested | xinput moved to Depends (batch C packaging); control was wired with honest absent message. Real trackpad hardware still unproven. |
 | S14-142 | Settings > Mouse & Trackpad — tap to click | PASS-retested | Collect no longer breaks before tapping (GH) + xinput in Depends (C). Real trackpad hardware still unproven. |
 | S14-143 | Settings > Mouse & Trackpad — acceleration speed and profile | PASS-retested | Profile only when libinput prop present, current from device (GH) + xinput in Depends (C). Hardware unproven. |
@@ -803,7 +810,7 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S14-168 | Settings > Accessibility — Increase Contrast | PASS | Live flipped true in metrics.toml; consumer theme apply_accessibility secondary text/borders. shots-H/accessibility-flipped.png |
 | S14-169 | Settings > Accessibility — Differentiate Without Colour | PASS | Live flipped true in metrics.toml; consumer Control Hub checkmarks. shots-H/accessibility-flipped.png / Only Control Hub for differentiate. |
 | S14-170 | Settings > Accessibility — colour mode modal | PASS | Colour modal -> mode: same Theme::set_mode as Appearance; light/dark shots all pages. |
-| S14-171 | Settings > Accessibility — cursor size | FAIL | WM/appkit; honest status |
+| S14-171 | Settings > Accessibility — cursor size | PASS-retested | Fixed 2026-12-23: live cursor re-dress — WM redress_cursors re-applies every window's recorded cursor on theme/size change (CURSOR_THEME_LIVE/CURSOR_SIZE_LIVE), appkit apply key includes theme+size so same-name cursors re-apply; Settings status now 'applied live'. Unit-tested (cursor_key_changes_with_theme_and_size). Cursor itself invisible in Xvfb shots, so proof is log/unit, not pixels. |
 | S14-172 | Settings > Accessibility — text size | PASS | font_size clamp 10-20 metrics; font20 shots prove shell/Settings reflow (with defects noted per page). |
 | S14-173 | Settings > Accessibility — each verified on shell + app, not only Settings | PARTIAL | Settings honest about scope; Differentiate/Reduce Transparency consumers and live cursor re-dress across shell+apps not complete. |
 | S14-174 | Settings > Lock Screen — page itself | PASS | shots-H/lockscreen-light/dark.png |
@@ -875,7 +882,7 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S14-240 | Settings > Date & Time — Automatic time (NTP) | UNTESTABLE | timedatectl set-ntp direct (own polkit), state None honest in VM. / No systemd bus. |
 | S14-241 | Settings > Date & Time — manual date/time picker, Now, Set Date & Time… with auth | UNTESTABLE | Calendar/steppers/Now live in shot; set-time via timedatectl, NTP-off noted. / Auth/real clock not touched; minutes step 5 only. |
 | S14-242 | Settings > Date & Time — 24/12-hour, show seconds | PASS | panel.toml clock_24h/clock_seconds; panel format strings. |
-| S14-243 | Settings > Date & Time — clock everywhere updates | PARTIAL | Integration: saver, desktop clock widget and Clock hero/city rows read panel.toml clock_24h (core fmt_clock, unit-tested). Lock screen keeps its own login config; alarm editor/storage stays 24-hour. |
+| S14-243 | Settings > Date & Time — clock everywhere updates | PASS-retested | Fixed 2026-12-23: one clock choice panel.toml clock_24h — menu bar, saver, desktop widgets, Clock hero/city/alarm list+editor (12h edit, 24h store) and lock (LoginCfg::load overlays explicit choice; login.toml clock_format only until then) all follow it; Settings Login Screen Clock Format row now also writes panel.toml clock_24h so it is not overridden. Shots-partials-fix clock-alarm-editor-12h/clock-alarms-12h/lock-12h.png; unit-tested. |
 | S14-244 | Settings > Language & Region — page itself | PASS | shots-H/language-light/dark.png |
 | S14-245 | Settings > Language & Region — language & region modal (human names, never en_US.utf8 as label) | PASS-retested | C/POSIX deduped, encodings collapsed, friendly names, generated-only stated |
 | S14-246 | Settings > Language & Region — formats follow where claimed | PARTIAL | honest: apps follow at next login, Markhor UI English, no separate region (i18n dependency) |
@@ -949,7 +956,7 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S16-018 | Integration — mimeapps changes from Default Apps and Minder agree | PASS | Shared mimeapps.list helpers in markhor-core used by Settings/Minder, unit test roundtrip / Code+test, not UI-driven. |
 | S16-019 | Integration — Trash shared with foreign file manager (freedesktop trash) | PASS | .trashinfo write/restore/orphan handling in Minder code (freedesktop trash dirs) / Foreign FM not installed here. |
 | S16-020 | Integration — notifications from foreign app | PASS-retested | Foreign notify-send banner live 360x84 x=908 (16-foreign-banner.png). |
-| S16-021 | Integration — clipboard and XDND with foreign app | PARTIAL | Same as S12-003: wired both ways in integration, foreign-app round-trip not live-proven. |
+| S16-021 | Integration — clipboard and XDND with foreign app | PASS-retested | Same live round-trip as S12-003 (partial-reproof/): GtkClipboard fixture + Mousepad text, cut/copy files, image/png INCR. |
 | S16-022 | Integration — system tray / status notifier behaviour recorded honestly | PASS | Honest state: NO StatusNotifier/system tray host anywhere in crates; tray apps have nowhere to go / PASS is for honest recording only — user-visible gap, release decision needed. |
 | S16-023 | Integration — Secret Service: current honest state recorded, no fake keyring | PASS | Honest: no Secret Service, gnome-keyring autostart SUPPRESSED ('no Secret Service yet'), GTK_SURFACE 7 BLOCKER / Apps needing secrets will break; suppressing keyring is worse than allowing it. Owner decision. |
 | S16-024 | Integration — ScreenCast portal: honest limit recorded | PASS | ScreenCast not implemented, documented in portal + GTK audit; portals.conf does not claim it / Screen sharing in browsers will not work via portal. |
@@ -970,10 +977,10 @@ Markpad drag-out, full localisation. See `docs/KNOWN-LIMITS.md`.
 | S17-009 | Tokens/Gates — icon themes shipped: each applied, Dock/Markpad/Minder checked | PASS | WhiteSur and MacTahoe applied live, dock diff 0.005 (17-icons-*.png) / Markpad/Minder not re-shot per pack. |
 | S17-010 | Tokens/Gates — cursor themes shipped: each applied | UNTESTABLE | Only WhiteSur cursor shipped; cursor invisible in Xvfb shots |
 | S17-011 | Tokens/Gates — wallpapers shipped: each set once, Light/Dark | PASS | All 8 wallpapers set live, distinct hashes/diffs; aurora pair resolves by mode / Dark re-check sample only. |
-| S17-012 | Tokens/Gates — accent colours: each swatch readable | PARTIAL | readable_on/on_accent >=4.5:1 unit-tested; appkit/GTK/widgets/notify fixed (C); integration sample: Calculator operator/accent keys use readable_on/on_accent (white failed on orange/yellow). Other apps still hard-code white-on-accent in places — sweep owed. |
+| S17-012 | Tokens/Gates — accent colours: each swatch readable | PASS-retested | Accent sweep retested live 2026-12-23 after 552ae50 (partial-reproof/): 9 accents, Calculator filled surface sampled, white ink 4.61-4.70:1 (yellow black ink 14.88:1). Residual: Settings sidebar white glyphs on fixed tile colours ~1.7-2.2:1 (label beside). |
 | S17-013 | Tokens/Gates — High Contrast whole-shell pass | PASS-retested | HC calendar today black 20 on yellow live (17-high-contrast-widgets.png). |
 | S17-014 | Tokens/Gates — audit-hardcoded / settings-wiring / spacing / card-padding / broken-spaces / glyphs / icons-per-pack / text-scale / gtk-surf… | PASS-retested | audit-gtk-surfaces exits 1 with unacknowledged blockers, 0 only with MARKHOR_ACK_BLOCKERS=keyring,bundled-tools. Broken-spaces: grey slab (old alert 47.6% FAIL), expectations diff_from (old banner 19.7% <25% FAIL), HC pure exempt. |
-| S17-015 | Tokens/Gates — unit tests green, count recorded | PASS | cargo test --workspace: 630 passed 0 failed, no recompile (fresh HEAD builds) |
+| S17-015 | Tokens/Gates — unit tests green, count recorded | PASS | cargo test --workspace: 668 passed 0 failed (2026-12-23 audit-fix round; 630 at audit time) |
 | S17-016 | Tokens/Gates — daily-driver and current proof scripts green, named | UNTESTABLE | daily-driver (Firefox, full session) not run: RAM tight, parallel batches, no full rebuild instruction / Must run before release. |
 | S18-001 | Performance — cold boot to greeter, login to usable desktop timed | UNTESTABLE | No QEMU boot. Session start to dock/panel/widgets 2.58s debug binaries, taskset 0,1, shared host |
 | S18-002 | Performance — idle CPU/RAM 5 minutes; no spin | PASS | 180s idle (not 5min): total 3.46% of one core all :93 procs, panel 1.04 dock 0.88 wm 0.53; RSS 177.7MB incl dbus/portal; no spin / Debug, shared CPU, comp-off 1280x720. |

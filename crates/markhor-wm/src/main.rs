@@ -253,6 +253,10 @@ struct Wm {
     /// Item P4: the cursor theme the cache was built from —
     /// reloaded live when Settings changes it.
     cursor_theme_name: String,
+    /// S14-140/171: cursor size last re-dressed live. The old
+    /// trigger compared the theme name only, so a size-only
+    /// change never reached root/frames/apps.
+    cursor_size_applied: i32,
     last_click: (u64, i32, i32),
     ignore_unmap: HashSet<Window>,
     /// Last (window, cursor name) applied for hover zones, so motion
@@ -3812,6 +3816,79 @@ impl Wm {
         }
     }
 
+    /// S14-139/140/171: re-dress every cursor live after a
+    /// theme and/or size change. The old code re-dressed the
+    /// root only (and only on a theme-name change), so frames,
+    /// shell windows and running apps kept the old theme/size
+    /// until a hover-zone change or restart.
+    ///
+    /// Every Markhor surface that sets a cursor does it via
+    /// CursorTheme::apply, which records the logical name in
+    /// `_MARKHOR_CURSOR`; walk the window tree and re-apply
+    /// that same name at the new theme/size, so a text field
+    /// keeps its I-beam and a resize edge keeps its arrows.
+    /// Managed clients/frames/grips without the property get
+    /// their zone/default cursor. Other windows (panel,
+    /// control centre, menus...) never set a cursor and
+    /// inherit the root's, so re-dressing the root covers
+    /// them. A foreign app that set a contextual cursor
+    /// without the property gets left_ptr until its next
+    /// motion re-asserts its own — theme/size still apply
+    /// live, which is the audit requirement.
+    fn redress_cursors(&mut self) {
+        let theme_name = self.theme.theme.cursor_theme.clone();
+        let size = self.theme.theme.cursor_size.max(1);
+        if theme_name != self.cursor_theme_name {
+            self.cursors = markhor_x11::CursorTheme::load(&theme_name);
+            self.cursor_theme_name = theme_name.clone();
+        }
+        self.cursor_size_applied = self.theme.theme.cursor_size;
+        // Next motion re-asserts the hover zone at the new
+        // theme/size instead of trusting the stale guard.
+        self.hover_cursor = None;
+        self.cursors.apply(&self.conn, self.root, "left_ptr", size as u32, &self.atoms);
+        // Breadth-first walk of the whole tree (shell windows
+        // are root children, clients sit under frames).
+        let mut queue: Vec<(Window, u32)> = vec![(self.root, 0)];
+        let mut seen: HashSet<Window> = HashSet::new();
+        let mut dressed = 0usize;
+        while let Some((parent, depth)) = queue.pop() {
+            if depth > 6 || seen.len() > 1024 {
+                continue;
+            }
+            let Ok(cookie) = self.conn.query_tree(parent) else { continue };
+            let Ok(tree) = cookie.reply() else { continue };
+            for win in tree.children {
+                if !seen.insert(win) {
+                    continue;
+                }
+                queue.push((win, depth + 1));
+                let recorded = markhor_x11::get_text_property(
+                    &self.conn, win, self.atoms.markhor_cursor, &self.atoms)
+                    .filter(|n| !n.is_empty()
+                        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+                let name: Option<String> = recorded.or_else(|| {
+                    if let Some((_, zone)) = self.grip_of.get(&win) {
+                        Some(self.zone_cursor(*zone).to_string())
+                    } else if self.frame_of.contains_key(&win)
+                        || self.clients.contains_key(&win)
+                    {
+                        Some("left_ptr".to_string())
+                    } else {
+                        None // inherits root/parent: already live
+                    }
+                });
+                if let Some(name) = name {
+                    self.cursors.apply(&self.conn, win, &name, size as u32, &self.atoms);
+                    dressed += 1;
+                }
+            }
+        }
+        println!("CURSOR_THEME_LIVE {}", self.cursor_theme_name);
+        println!("CURSOR_LIVE theme={} size={} windows={}",
+            self.cursor_theme_name, size, dressed);
+    }
+
     fn traffic_hit(&self, c: &Client, fx: i32, fy: i32) -> Option<usize> {
         if c.csd { return None; }
         let m = &self.theme.metrics;
@@ -5390,6 +5467,7 @@ fn main() {
     let xdnd_atoms = markhor_appkit::xdnd::Atoms::load(&conn);
     let theme = LiveTheme::new();
     let cursor_theme_name = theme.theme.cursor_theme.clone();
+    let cursor_size_applied = theme.theme.cursor_size;
     let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
     let menu = markhor_appkit::context_menu(&conn, screen);
     let mut wm = Wm {
@@ -5412,6 +5490,7 @@ fn main() {
         theme,
         cursors: markhor_x11::CursorTheme::load(&cursor_theme_name),
         cursor_theme_name: cursor_theme_name.clone(),
+        cursor_size_applied,
         last_click: (0, 0, 0),
         ignore_unmap: HashSet::new(),
         hover_cursor: None,
@@ -5665,14 +5744,13 @@ fn main() {
                 false
             };
         if theme_changed {
-            // Item P4: a cursor-theme change applies live —
-            // rebuild the cursor cache and re-dress the root.
-            if wm.theme.theme.cursor_theme != wm.cursor_theme_name {
-                wm.cursor_theme_name = wm.theme.theme.cursor_theme.clone();
-                wm.cursors = markhor_x11::CursorTheme::load(&wm.cursor_theme_name);
-                let size = wm.theme.theme.cursor_size;
-                wm.cursors.apply(&wm.conn, wm.root, "left_ptr", size as u32, &wm.atoms);
-                println!("CURSOR_THEME_LIVE {}", wm.cursor_theme_name);
+            // Item P4 + S14-139/140/171: a cursor theme OR
+            // size change applies live to root, frames, shell
+            // and running apps — not only new windows.
+            if wm.theme.theme.cursor_theme != wm.cursor_theme_name
+                || wm.theme.theme.cursor_size != wm.cursor_size_applied
+            {
+                wm.redress_cursors();
             }
             if let Some(c) = &mut wm.comp {
                 c.request_full();

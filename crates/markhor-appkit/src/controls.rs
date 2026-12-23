@@ -357,9 +357,23 @@ pub enum FocusKey {
     Activate(String),
 }
 
+/// S14-139/140/171: identity of one applied cursor — logical
+/// name AND cursor theme AND size. The old guard compared the
+/// name alone, so a live theme/size change in Settings was a
+/// no-op in every running app (same "left_ptr", old pixels)
+/// and the cached CursorTheme was never invalidated either.
+/// `applied` is caller-owned scratch (HoverTracker/Settings/
+/// Files), so the composite key rides in it; nothing reads it
+/// back except this comparison.
+pub fn cursor_apply_key(name: &str, cursor_theme: &str, cursor_size: i32) -> String {
+    format!("{name}\0{cursor_theme}\0{}", cursor_size.max(1))
+}
+
 /// Apply a named cursor to `win`, caching the theme and the last
-/// applied name (records `_MARKHOR_CURSOR` via CursorTheme::apply).
-/// Shared by HoverTracker and the own-Hit apps (Settings/Files).
+/// applied (name, theme, size) (records `_MARKHOR_CURSOR` via
+/// CursorTheme::apply). Shared by HoverTracker and the own-Hit
+/// apps (Settings/Files). A theme/size change re-applies the
+/// SAME logical name live and reloads the cached theme.
 pub fn apply_cursor_name(
     conn: &Conn,
     win: u32,
@@ -368,14 +382,19 @@ pub fn apply_cursor_name(
     cache: &mut Option<markhor_x11::CursorTheme>,
     applied: &mut String,
 ) {
+    let key = cursor_apply_key(name, &theme.cursor_theme, theme.cursor_size);
     if std::env::var_os("MARKHOR_CURSOR_DEBUG").is_some() {
-        eprintln!("CURSOR_APPLY win={win} name={name} applied={applied}");
+        eprintln!("CURSOR_APPLY win={win} name={name} theme={} size={} applied={applied:?}",
+            theme.cursor_theme, theme.cursor_size);
     }
-    if name == applied {
+    if key == *applied {
         return;
     }
-    *applied = name.to_string();
-    let cursors = cache.get_or_insert_with(|| markhor_x11::CursorTheme::load(&theme.cursor_theme));
+    *applied = key;
+    if cache.as_ref().map(|c| c.name.as_str()) != Some(theme.cursor_theme.as_str()) {
+        *cache = Some(markhor_x11::CursorTheme::load(&theme.cursor_theme));
+    }
+    let cursors = cache.as_mut().expect("cursor cache just loaded");
     if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
         cursors.apply(conn, win, name, theme.cursor_size.max(1) as u32, &atoms);
     }
@@ -436,6 +455,17 @@ mod tests {
         tr.on_motion(&h, 120, 10);
         assert_eq!(tr.cursor_name(&h), "text"); // I-beam
         assert!(!tr.state(&h, "ok").hovered);
+    }
+
+    #[test]
+    fn cursor_key_changes_with_theme_and_size() {
+        // S14-139/140/171: same logical name must re-apply
+        // when only the theme or only the size changes.
+        let base = cursor_apply_key("left_ptr", "WhiteSur", 24);
+        assert_eq!(base, cursor_apply_key("left_ptr", "WhiteSur", 24));
+        assert_ne!(base, cursor_apply_key("left_ptr", "Adwaita", 24));
+        assert_ne!(base, cursor_apply_key("left_ptr", "WhiteSur", 28));
+        assert_ne!(base, cursor_apply_key("text", "WhiteSur", 24));
     }
 
     #[test]

@@ -1032,7 +1032,12 @@ fn annotate(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, path: Pa
     markhor_appkit::manual_close();
     markhor_x11::set_str_property(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "Annotate Screenshot");
     markhor_appkit::set_size_hints(conn, win, markhor_appkit::WindowSize::new(520, 380));
-    markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot\0markhor-screenshot\0");
+    // S13-252: distinct WM_CLASS from the chooser
+    // (markhor-screenshot). The WM keys saved geometry by
+    // class, so sharing one let the 760x480-capped chooser
+    // overwrite the annotator's saved rect and the
+    // annotator reopened shrunk.
+    markhor_x11::set_str_property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-screenshot-annotate\0markhor-screenshot-annotate\0");
     let _ = conn.map_window(win);
     let _ = conn.flush();
     let mut st = AnnotState::new();
@@ -1688,6 +1693,172 @@ fn window_at(conn: &markhor_x11::Conn, screen: usize, x: i32, y: i32,
 }
 
 // --- Chooser -------------------------------------------------------------------
+//
+// S13-254: the chooser used fixed pixel geometry (cards at
+// y=84 h=92, label/subtitle 20px apart, OPTIONS/Timer/Save
+// rows at fixed y, timer buttons at fixed x=90+i*64, Save
+// fixed 94 wide) and ConfigureNotify never redrew, so at
+// 520x380 with 20pt text the card labels overlapped their
+// subtitles, OPTIONS/Timer overlapped the Off button, the
+// 5s/10s buttons were painted over, and Thumbnail/Save ran
+// off the right edge (stale 560-wide layout in a 520 window).
+//
+// The layout below is computed from the live metrics and the
+// actual window size: line boxes are real pixel lines
+// (text_line_px), card labels wrap to two lines when they
+// cannot fit one, subtitles show only when they fit, the
+// Copy/Thumbnail toggles wrap to their own row when the
+// timer row cannot hold them, and when the full layout
+// (title + section labels) cannot fit the height, the
+// redundant in-window title/section labels drop (the title
+// bar already says Screenshot; every control is labelled)
+// so all controls stay visible, un-overlapped, inside the
+// window at 520x380/20pt and at the 500x360 minimum.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChooserLayout {
+    pad: i32,
+    compact: bool,
+    title_y: Option<i32>,
+    card_y: i32,
+    card_w: i32,
+    card_h: i32,
+    card_pad: i32,
+    icon: i32,
+    label_lines: i32,
+    show_sub: bool,
+    options_label_y: Option<i32>,
+    timer_y: i32,
+    /// Toggle row: == timer_y when one row holds everything.
+    toggle_y: i32,
+    save_label_y: Option<i32>,
+    field_y: i32,
+    status_y: i32,
+    status_lines: i32,
+    /// Scene band boundaries (partition of the height).
+    options_band_y: i32,
+    save_band_y: i32,
+    content_bottom: i32,
+}
+
+/// Conservative text-width estimate (px) for layout decisions
+/// made before a cairo context exists: 0.55em average glyph
+/// at 96dpi. The painter re-measures and clamps, so an
+/// underestimate ellipsises a button label instead of
+/// overlapping (never the reverse).
+fn est_text_w(text: &str, size_pt: f64) -> i32 {
+    (text.chars().count() as f64 * size_pt * 96.0 / 72.0 * 0.55).ceil() as i32
+}
+
+fn chooser_layout(w: i32, h: i32, m: &markhor_theme::Metrics) -> ChooserLayout {
+    let line = |size: f64| markhor_appkit::text_line_px(size, m.line_height_factor);
+    let title_line = line(m.title_font_size);
+    let label_line = line(m.font_size);
+    let small_line = line(m.small_font_size);
+    let btn_h = m.button_height.max(1);
+    let field_h = m.field_height.max(1);
+
+    // One attempt at a given density; `compact` tightens
+    // padding/icon/gaps, `title`/`labels` keep the in-window
+    // title / section labels when the height affords them.
+    let attempt = |compact: bool, title: bool, labels: bool, status_lines: i32| -> ChooserLayout {
+        let pad = if compact { m.spacing_lg } else { m.spacing_xl }.max(8);
+        let inner = (w - 2 * pad).max(1);
+        let gap = m.spacing_md.max(4);
+        let card_w = ((inner - 2 * gap) / 3).max(1);
+        let card_pad = if compact { 10 } else { m.spacing_md }.max(6);
+        let card_inner = (card_w - 2 * card_pad).max(1);
+        // Label wraps to two lines ("Select / Region") when
+        // one line cannot hold the longest label; subtitle
+        // only when it fits one line inside the card.
+        let label_lines = if est_text_w("Select Region", m.font_size) <= card_inner { 1 } else { 2 };
+        let show_sub = label_lines == 1
+            && est_text_w("Click a window", m.small_font_size) <= card_inner;
+        let icon = if compact { 28 } else { 30 };
+        let card_h = card_pad + icon + m.spacing_xs.max(2)
+            + label_lines * label_line
+            + if show_sub { small_line } else { 0 }
+            + card_pad;
+        let title_y = if title { Some(pad) } else { None };
+        let card_y = if title {
+            pad + title_line + m.spacing_md.max(4)
+        } else {
+            pad
+        };
+        let section_gap = if compact { m.spacing_md } else { m.spacing_lg }.max(6);
+        let mut y = card_y + card_h + section_gap;
+        let options_label_y = if !labels { None } else {
+            let v = y;
+            y += small_line + m.spacing_xs.max(2);
+            Some(v)
+        };
+        let timer_y = y;
+        // Can one row hold Timer + 3 delay buttons + both
+        // toggles at this font/width?
+        let est_btn = |label: &str| (est_text_w(label, m.font_size)
+            + 2 * m.row_padding_x).max(56);
+        let one_row_w = est_text_w("Timer", m.font_size) + gap
+            + est_btn("Off") + m.spacing_sm + est_btn("5s")
+            + m.spacing_sm + est_btn("10s")
+            + m.spacing_lg
+            + est_btn("Copy to Clipboard") + m.spacing_sm
+            + est_btn("Thumbnail");
+        let toggle_y = if one_row_w <= inner {
+            timer_y
+        } else {
+            timer_y + btn_h + m.spacing_sm.max(4)
+        };
+        y = toggle_y + btn_h + section_gap;
+        let save_label_y = if !labels { None } else {
+            let v = y;
+            y += small_line + m.spacing_xs.max(2);
+            Some(v)
+        };
+        let field_y = y;
+        let status_y = field_y + field_h + m.spacing_sm.max(4);
+        let content_bottom = status_y + status_lines * small_line;
+        ChooserLayout {
+            pad,
+            compact,
+            title_y,
+            card_y,
+            card_w,
+            card_h,
+            card_pad,
+            icon,
+            label_lines,
+            show_sub,
+            options_label_y,
+            timer_y,
+            toggle_y,
+            save_label_y,
+            field_y,
+            status_y,
+            status_lines,
+            options_band_y: (options_label_y.unwrap_or(timer_y) - section_gap / 2).max(0),
+            save_band_y: (save_label_y.unwrap_or(field_y) - section_gap / 2).max(0),
+            content_bottom,
+        }
+    };
+
+    let full = attempt(false, true, true, 2);
+    if full.content_bottom + m.spacing_md <= h {
+        return full;
+    }
+    // Tight density but keep the title (760x480 at 20pt:
+    // dropping it there would leave a slab of empty space).
+    let titled = attempt(true, true, false, 2);
+    if titled.content_bottom + m.spacing_sm <= h {
+        return titled;
+    }
+    let compact = attempt(true, false, false, 2);
+    if compact.content_bottom + m.spacing_sm <= h {
+        return compact;
+    }
+    // Minimum window (500x360) at maximum text: one status
+    // line (ellipsised) keeps every control inside.
+    attempt(true, false, false, 1)
+}
 
 fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
     let root = markhor_x11::root(conn, screen);
@@ -1726,17 +1897,28 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
         let m = theme.metrics.clone();
         let t = theme.theme.clone();
         let caret = markhor_appkit::caret_visible(&m, markhor_appkit::monotonic_ms());
+        // S13-254: geometry from live metrics + actual size.
+        let l = chooser_layout(w, h, &m);
         use markhor_render::scene::Bounds;
         let specs = vec![
-            node_spec(theme.generation, &t.mode, 1, Bounds::new(0, 0, w, h), &|_| {}),
-            node_spec(theme.generation, &t.mode, 2, Bounds::new(0, 0, w, 188.min(h)), &|_| {}),
-            node_spec(theme.generation, &t.mode, 3, Bounds::new(0, 188.min(h), w, 80.min(h)), &|v| {
-                v.u64(cfg.delay_secs as u64).bool(cfg.copy_to_clipboard)
+            node_spec(theme.generation, &t.mode, 1, Bounds::new(0, 0, w, h), &|v| {
+                v.i32(w).i32(h);
+            }),
+            node_spec(theme.generation, &t.mode, 2,
+                Bounds::new(0, 0, w, l.options_band_y.min(h)), &|v| {
+                v.i32(w).i32(h);
+            }),
+            node_spec(theme.generation, &t.mode, 3,
+                Bounds::new(0, l.options_band_y.min(h), w,
+                    (l.save_band_y - l.options_band_y).max(0).min(h)), &|v| {
+                v.i32(w).i32(h)
+                    .u64(cfg.delay_secs as u64).bool(cfg.copy_to_clipboard)
                     .bool(cfg.show_thumbnail);
             }),
             node_spec(theme.generation, &t.mode, 4,
-                Bounds::new(0, 268.min(h), w, (h - 268).max(0)), &|v| {
-                v.str(folder).u64(folder_c as u64).bool(focus)
+                Bounds::new(0, l.save_band_y.min(h), w, (h - l.save_band_y).max(0)), &|v| {
+                v.i32(w).i32(h)
+                    .str(folder).u64(folder_c as u64).bool(focus)
                     .bool(caret && focus).str(last);
             }),
         ];
@@ -1749,45 +1931,94 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
             markhor_render::set(&ctx, t.colors.c(&t.colors.background));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
-            heading(&ctx, 24, 22, &m, &t, "Screenshot");
+            if let Some(title_y) = l.title_y {
+                heading(&ctx, l.pad, title_y, &m, &t, "Screenshot");
+            }
             let modes: [(&str, &str, &str, &str); 3] = [
                 ("full", "Full Screen", "Entire display", "accessories-screenshot"),
                 ("region", "Select Region", "Drag to select", "edit-select"),
                 ("window", "Select Window", "Click a window", "preferences-system-windows"),
             ];
             icons.set_theme(&t.icon_theme);
-            // Three mode cards fill the width at any size.
-            let card_w = ((w - 48 - 24) / 3).max(1);
-            let mut x = 24;
+            let label_line = markhor_appkit::text_line_px(m.font_size, m.line_height_factor);
+            let mut x = l.pad;
             for (act, label, sub, icon) in modes {
-                markhor_render::fill_rounded(&ctx, x as f64, 84.0, card_w as f64, 92.0, m.card_radius, t.colors.c(&t.colors.surface).with_alpha(0.85));
-                icons.draw_icon(&ctx, icon, "", (x + 12) as f64, 96.0, 30.0);
-                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 134.0, (card_w - 24) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, false);
-                markhor_render::draw_text_box(&ctx, (x + 12) as f64, 154.0, (card_w - 24) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), sub, false);
-                hits.push(x, 84, card_w, 92, act);
-                x += card_w + 12;
+                markhor_render::fill_rounded(&ctx, x as f64, l.card_y as f64, l.card_w as f64, l.card_h as f64, m.card_radius, t.colors.c(&t.colors.surface).with_alpha(0.85));
+                icons.draw_icon(&ctx, icon, "", (x + l.card_pad) as f64, (l.card_y + l.card_pad) as f64, l.icon as f64);
+                let label_y = l.card_y + l.card_pad + l.icon + m.spacing_xs.max(2);
+                // Wraps inside the card (two lines at large
+                // text) instead of ellipsising over the
+                // subtitle; subtitle only when layout fits it.
+                markhor_render::draw_text_multiline(&ctx, (x + l.card_pad) as f64, label_y as f64, (l.card_w - 2 * l.card_pad).max(1) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, l.label_lines, false);
+                if l.show_sub {
+                    markhor_render::draw_text_box(&ctx, (x + l.card_pad) as f64, (label_y + label_line) as f64, (l.card_w - 2 * l.card_pad).max(1) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), sub, false);
+                }
+                hits.push(x, l.card_y, l.card_w, l.card_h, act);
+                x += l.card_w + m.spacing_md.max(4);
             }
-            markhor_render::draw_text(&ctx, 24.0, 196.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "OPTIONS");
-            markhor_render::draw_text(&ctx, 24.0, 224.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Timer");
-            for (i, secs) in [0u32, 5, 10].iter().enumerate() {
-                let label = if *secs == 0 { "Off".to_string() } else { format!("{}s", secs) };
-                markhor_appkit::button(&ctx, hits, 90 + i as i32 * 64, 206, 56, &label, cfg.delay_secs == *secs, &format!("delay:{}", secs), &m, &t);
+            if let Some(y) = l.options_label_y {
+                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "OPTIONS");
             }
-            // v0.0.49: measured widths, right-aligned to the
-            // card edge ("Thumbnail" ellipsised at 86).
+            // Timer label vertically centred on its buttons;
+            // buttons measured, laid out after the label —
+            // never at fixed x under the label (S13-254).
+            let timer_w = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, "Timer").0.ceil() as i32;
+            markhor_render::draw_text_box_vcenter(&ctx, l.pad as f64, l.timer_y as f64, timer_w as f64, m.button_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Timer", false);
+            let mut bx = l.pad + timer_w + m.spacing_md.max(4);
+            for secs in [0u32, 5, 10] {
+                let label = if secs == 0 { "Off".to_string() } else { format!("{}s", secs) };
+                let bw = markhor_appkit::button_width(&ctx, &label, &m).max(56);
+                markhor_appkit::button(&ctx, hits, bx, l.timer_y, bw, &label, cfg.delay_secs == secs, &format!("delay:{}", secs), &m, &t);
+                bx += bw + m.spacing_sm.max(4);
+            }
+            let timer_end = bx - m.spacing_sm.max(4);
+            // Measured toggle widths. One-row layout right-
+            // aligns them, clamped so they can never overlap
+            // the timer buttons or leave the window (a label
+            // ellipsises inside its button instead); wrapped
+            // layout left-aligns them on their own row.
             let thumb_w = markhor_appkit::button_width(&ctx, "Thumbnail", &m);
             let copy_w = markhor_appkit::button_width(&ctx, "Copy to Clipboard", &m);
-            let thumb_x = w - 24 - thumb_w;
-            markhor_appkit::button(&ctx, hits, thumb_x - m.spacing_sm - copy_w, 206, copy_w, "Copy to Clipboard", cfg.copy_to_clipboard, "opt:copy", &m, &t);
-            markhor_appkit::button(&ctx, hits, thumb_x, 206, thumb_w, "Thumbnail", cfg.show_thumbnail, "opt:thumb", &m, &t);
-            markhor_render::draw_text(&ctx, 24.0, 258.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "SAVE TO");
-            text_field(&ctx, hits, 24, 276, w - 150, folder, folder_c, focus, "Folder", "field:folder", &m, &t);
-            markhor_appkit::button(&ctx, hits, w - 118, 276, 94, "Save", false, "savefolder", &m, &t);
-            if !last.is_empty() {
-                markhor_render::draw_text_multiline(&ctx, 24.0, 322.0, (w - 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), last, 2, false);
+            if l.toggle_y == l.timer_y {
+                let avail = (w - l.pad - timer_end - m.spacing_lg.max(8)).max(1);
+                let (copy_w, thumb_w) = if copy_w + m.spacing_sm + thumb_w <= avail {
+                    (copy_w, thumb_w)
+                } else {
+                    let thumb_w = thumb_w.min(avail / 2).max(1);
+                    ((avail - m.spacing_sm - thumb_w).max(1), thumb_w)
+                };
+                let thumb_x = w - l.pad - thumb_w;
+                markhor_appkit::button(&ctx, hits, thumb_x - m.spacing_sm - copy_w, l.toggle_y, copy_w, "Copy to Clipboard", cfg.copy_to_clipboard, "opt:copy", &m, &t);
+                markhor_appkit::button(&ctx, hits, thumb_x, l.toggle_y, thumb_w, "Thumbnail", cfg.show_thumbnail, "opt:thumb", &m, &t);
             } else {
-                markhor_render::draw_text_multiline(&ctx, 24.0, 322.0, (w - 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Choose a capture mode above. Options are saved automatically.", 2, false);
+                let avail = (w - 2 * l.pad).max(1);
+                let (copy_w, thumb_w) = if copy_w + m.spacing_sm + thumb_w <= avail {
+                    (copy_w, thumb_w)
+                } else {
+                    let thumb_w = thumb_w.min(avail / 2).max(1);
+                    ((avail - m.spacing_sm - thumb_w).max(1), thumb_w)
+                };
+                markhor_appkit::button(&ctx, hits, l.pad, l.toggle_y, copy_w, "Copy to Clipboard", cfg.copy_to_clipboard, "opt:copy", &m, &t);
+                markhor_appkit::button(&ctx, hits, l.pad + copy_w + m.spacing_sm, l.toggle_y, thumb_w, "Thumbnail", cfg.show_thumbnail, "opt:thumb", &m, &t);
             }
+            if let Some(y) = l.save_label_y {
+                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "SAVE TO");
+            }
+            // Save measured; the field takes what remains —
+            // neither runs off the right edge at large text.
+            let save_w = markhor_appkit::button_width(&ctx, "Save", &m).max(72);
+            let field_w = (w - 2 * l.pad - m.spacing_sm.max(4) - save_w).max(1);
+            text_field(&ctx, hits, l.pad, l.field_y, field_w, folder, folder_c, focus, "Folder", "field:folder", &m, &t);
+            // Button height is button_height, field is
+            // field_height: centre the button on the field.
+            let save_y = l.field_y + (m.field_height - m.button_height) / 2;
+            markhor_appkit::button(&ctx, hits, w - l.pad - save_w, save_y, save_w, "Save", false, "savefolder", &m, &t);
+            let status = if last.is_empty() {
+                "Choose a capture mode above. Options are saved automatically."
+            } else {
+                last
+            };
+            markhor_render::draw_text_multiline(&ctx, l.pad as f64, l.status_y as f64, (w - 2 * l.pad).max(1) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), status, l.status_lines, false);
         }
             });
     };
@@ -1853,9 +2084,14 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                 }
             }
             Event::ConfigureNotify(e) => {
-                if e.window == win {
+                if e.window == win && (e.width as i32 != w || e.height as i32 != h) {
                     w = e.width as i32;
                     h = e.height as i32;
+                    // S13-254: redraw at the new size — the
+                    // old code kept the 560-wide layout (and
+                    // hit list) in a 520-wide window, cutting
+                    // Thumbnail/Save off the right edge.
+                    draw(&theme, &mut hits, &cfg, &folder, folder_c, focus_folder, &last, w, h, true);
                 }
             }
             Event::ButtonPress(e) => {
@@ -2305,6 +2541,61 @@ mod annotate_tests {
         assert!((style.line_w - 2.75).abs() < 1e-9);
         assert_eq!(style.arrow_head, 16.0);
     }
+    fn metrics_at(font_size: f64) -> markhor_theme::Metrics {
+        let mut m = m();
+        m.font_size = font_size;
+        markhor_theme::derive_text_roles(&mut m, &[]);
+        m
+    }
+
+    #[test]
+    fn chooser_layout_520x380_at_20pt_fits_without_overlap() {
+        // S13-254 audit geometry: 520x380, font_size 20
+        // (Settings maximum).
+        let m = metrics_at(20.0);
+        let l = chooser_layout(520, 380, &m);
+        assert!(l.compact, "full layout cannot fit 380px at 20pt");
+        assert_eq!(l.label_lines, 2, "card labels wrap, not ellipsise/overlap");
+        assert!(!l.show_sub);
+        assert!(l.toggle_y > l.timer_y, "toggles wrap below the timer row");
+        // Rows are ordered and disjoint.
+        assert!(l.card_y + l.card_h <= l.timer_y);
+        assert!(l.timer_y + m.button_height <= l.toggle_y);
+        assert!(l.toggle_y + m.button_height <= l.field_y);
+        assert!(l.field_y + m.field_height <= l.status_y);
+        assert!(l.content_bottom <= 380, "bottom {} > 380", l.content_bottom);
+        // Cards fill the width inside the padding.
+        assert!(l.pad + 3 * l.card_w + 2 * m.spacing_md <= 520 - l.pad + 2);
+        // Scene bands partition the height in order.
+        assert!(0 < l.options_band_y && l.options_band_y < l.save_band_y);
+        assert!(l.save_band_y < 380);
+    }
+
+    #[test]
+    fn chooser_layout_minimum_and_default_and_large() {
+        // Minimum window at maximum text still fits.
+        let m20 = metrics_at(20.0);
+        let l = chooser_layout(500, 360, &m20);
+        assert!(l.content_bottom <= 360, "bottom {} > 360", l.content_bottom);
+        assert!(l.toggle_y > l.timer_y);
+        // Default size/font: full layout, subtitle, one
+        // options row.
+        let m11 = metrics_at(11.0);
+        let l = chooser_layout(560, 380, &m11);
+        assert!(!l.compact && l.title_y.is_some());
+        assert_eq!(l.label_lines, 1);
+        assert!(l.show_sub);
+        assert_eq!(l.toggle_y, l.timer_y);
+        assert!(l.content_bottom <= 380);
+        // Maximised at 20pt: title returns (tight density),
+        // labels fit one line with subtitles.
+        let l = chooser_layout(760, 480, &m20);
+        assert!(l.title_y.is_some(), "760x480 at 20pt keeps the title");
+        assert_eq!(l.label_lines, 1);
+        assert!(l.show_sub);
+        assert!(l.content_bottom <= 480);
+    }
+
     #[test]
     fn unique_shot_names_never_overwrite() {
         let dir = std::env::temp_dir()

@@ -32,6 +32,12 @@ pub struct Clipboard {
     files: std::cell::RefCell<Option<(bool, Vec<std::path::PathBuf>)>>,
     uri_list: Atom,
     gnome_files: Atom,
+    /// S12-003 image leg: PNG bytes served as image/png
+    /// (a single copied .png file, or set_image_png), so a
+    /// foreign GTK app can paste the picture itself, not
+    /// only its path; get_image_png reads a foreign one.
+    image_png: std::cell::RefCell<Option<Vec<u8>>>,
+    png: Atom,
 }
 
 fn intern(conn: &Conn, name: &[u8]) -> Atom {
@@ -40,7 +46,7 @@ fn intern(conn: &Conn, name: &[u8]) -> Atom {
 
 impl Clipboard {
     pub fn new(conn: &Conn, screen: usize, root: Window) -> Option<Clipboard> {
-        let win = markhor_x11::create_window(conn, root, -10, -10, 1, 1, EventMask::NO_EVENT, false).ok()?;
+        let win = markhor_x11::create_window(conn, root, -10, -10, 1, 1, EventMask::PROPERTY_CHANGE, false).ok()?;
         Some(Clipboard {
             win,
             clipboard: intern(conn, b"CLIPBOARD"),
@@ -51,6 +57,8 @@ impl Clipboard {
             files: std::cell::RefCell::new(None),
             uri_list: intern(conn, b"text/uri-list"),
             gnome_files: intern(conn, b"x-special/gnome-copied-files"),
+            image_png: std::cell::RefCell::new(None),
+            png: intern(conn, b"image/png"),
         })
     }
 
@@ -60,6 +68,7 @@ impl Clipboard {
 
     pub fn set_text(&self, conn: &Conn, text: &str) {
         *self.files.borrow_mut() = None;
+        *self.image_png.borrow_mut() = None;
         *self.text.borrow_mut() = text.to_string();
         let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
         let _ = conn.flush();
@@ -76,11 +85,24 @@ impl Clipboard {
                      paths: &[std::path::PathBuf]) {
         *self.text.borrow_mut() = crate::xdnd::format_plain(paths);
         *self.files.borrow_mut() = Some((cut, paths.to_vec()));
+        // One copied PNG also serves image/png (capped: a
+        // clipboard payload, not a file transfer channel).
+        *self.image_png.borrow_mut() = if paths.len() == 1
+            && paths[0].extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false)
+        {
+            std::fs::read(&paths[0]).ok()
+                .filter(|b| b.len() <= 32 * 1024 * 1024
+                    && b.starts_with(b"\x89PNG\r\n\x1a\n"))
+        } else { None };
         let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
         let _ = conn.flush();
     }
 
     fn get_target(&self, conn: &Conn, target: Atom) -> Option<String> {
+        String::from_utf8(self.get_target_bytes(conn, target)?).ok()
+    }
+
+    fn get_target_bytes(&self, conn: &Conn, target: Atom) -> Option<Vec<u8>> {
         let _ = conn.convert_selection(self.win, self.clipboard, target, self.prop, Time::CURRENT_TIME);
         let _ = conn.flush();
         let start = std::time::Instant::now();
@@ -92,9 +114,43 @@ impl Clipboard {
                         if e.requestor != self.win || e.property == 0 {
                             return None;
                         }
-                        let reply = conn.get_property(false, self.win, self.prop, AtomEnum::ANY, 0, 1_000_000).ok()?.reply().ok()?;
+                        // 16M u32 words = 64 MiB ceiling (image/png).
+                        let reply = conn.get_property(false, self.win, self.prop, AtomEnum::ANY, 0, 16_000_000).ok()?.reply().ok()?;
+                        if reply.type_ != intern(conn, b"INCR") {
+                            let _ = conn.delete_property(self.win, self.prop);
+                            return Some(reply.value);
+                        }
+                        // ICCCM INCR: a foreign GTK owner serves a
+                        // large image/png in chunks. Deleting the
+                        // property starts the transfer; each chunk
+                        // lands as PropertyNotify(NewValue) on our
+                        // helper, we read+delete it, a zero-length
+                        // chunk ends it. (Measured 2026-12-23: an
+                        // 800x600 noisy PNG from GtkClipboard.)
                         let _ = conn.delete_property(self.win, self.prop);
-                        return String::from_utf8(reply.value).ok();
+                        let _ = conn.flush();
+                        let mut out: Vec<u8> = Vec::new();
+                        let incr_start = std::time::Instant::now();
+                        while incr_start.elapsed().as_millis() < 5000 {
+                            match conn.poll_for_event() {
+                                Ok(Some(ev)) => {
+                                    if self.handle_event(conn, &ev) { continue; }
+                                    if let Event::PropertyNotify(e) = ev {
+                                        if e.window != self.win || e.atom != self.prop
+                                            || e.state != Property::NEW_VALUE { continue; }
+                                        let chunk = conn.get_property(true, self.win, self.prop, AtomEnum::ANY, 0, 16_000_000).ok()?.reply().ok()?;
+                                        if chunk.value.is_empty() {
+                                            return Some(out);
+                                        }
+                                        out.extend_from_slice(&chunk.value);
+                                        if out.len() > 64 * 1024 * 1024 { return None; }
+                                    }
+                                }
+                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                                Err(_) => return None,
+                            }
+                        }
+                        return None;
                     }
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -120,6 +176,22 @@ impl Clipboard {
         if paths.is_empty() { None } else { Some((false, paths)) }
     }
 
+    /// Own CLIPBOARD as a PNG image (image/png only).
+    pub fn set_image_png(&self, conn: &Conn, bytes: Vec<u8>) {
+        *self.text.borrow_mut() = String::new();
+        *self.files.borrow_mut() = None;
+        *self.image_png.borrow_mut() = Some(bytes);
+        let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+
+    /// PNG bytes on CLIPBOARD from ANY owner (a foreign GTK
+    /// app's copied picture). None when it holds no image.
+    pub fn get_image_png(&self, conn: &Conn) -> Option<Vec<u8>> {
+        self.get_target_bytes(conn, self.png)
+            .filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
+    }
+
     /// Answer SelectionRequest events for our helper window.
     /// Returns true when the event was ours.
     pub fn handle_event(&self, conn: &Conn, event: &Event) -> bool {
@@ -134,10 +206,20 @@ impl Clipboard {
                     list.push(self.uri_list);
                     list.push(self.gnome_files);
                 }
+                if self.image_png.borrow().is_some() {
+                    list.push(self.png);
+                }
                 let atoms: Vec<u8> = list.iter()
                     .flat_map(|a| a.to_ne_bytes())
                     .collect();
                 let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, 32, list.len() as u32, &atoms);
+            } else if e.target == self.png {
+                match &*self.image_png.borrow() {
+                    Some(bytes) => {
+                        let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, bytes.len() as u32, bytes);
+                    }
+                    None => prop = 0,
+                }
             } else if e.target == self.uri_list || e.target == self.gnome_files {
                 match &*self.files.borrow() {
                     Some((cut, paths)) => {
@@ -173,6 +255,7 @@ impl Clipboard {
             if e.selection == self.clipboard {
                 self.text.borrow_mut().clear();
                 *self.files.borrow_mut() = None;
+                *self.image_png.borrow_mut() = None;
             }
             return true;
         }

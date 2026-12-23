@@ -3520,14 +3520,22 @@ fn main() {
                     // cursor. v0.0.28: apply only on zone change
                     // (was an X round-trip per motion event).
                     thread_local! {
-                        static LAST_CURSOR: std::cell::Cell<&'static str> =
-                            std::cell::Cell::new("");
+                        // S14-139/140: guard on (name, size,
+                        // theme generation), not name alone —
+                        // a live theme/size change must re-apply
+                        // even inside the same hover zone. (The
+                        // WM also re-dresses this window via
+                        // _MARKHOR_CURSOR; this keeps the Dock
+                        // correct standalone too.)
+                        static LAST_CURSOR: std::cell::Cell<(&'static str, i32, u64)> =
+                            std::cell::Cell::new(("", 0, 0));
                     }
                     // Resize strip is the card's top edge only;
                     // y < 0 is a protruding magnified icon.
                     let want = if (0..=4).contains(&y) { "ns-resize" } else { "pointer" };
-                    if LAST_CURSOR.with(|c| c.get()) != want {
-                        LAST_CURSOR.with(|c| c.set(want));
+                    let want_key = (want, dock.theme.theme.cursor_size, dock.theme.generation);
+                    if LAST_CURSOR.with(|c| c.get()) != want_key {
+                        LAST_CURSOR.with(|c| c.set(want_key));
                         let size = dock.theme.theme.cursor_size;
                         dock.cursors.apply(&dock.conn, dock.win, want, size as u32, &dock.atoms);
                     }

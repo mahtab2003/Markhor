@@ -189,6 +189,22 @@ pub fn explicit_geometry_next() {
     EXPLICIT_NEXT.with(|c| c.set(true));
 }
 
+/// Mark an own-created window's geometry exact: the WM must
+/// not restore the saved per-class size over it. For windows
+/// created outside open_window_sized whose size is derived
+/// from content (Screenshot annotate: image-fit size; it has
+/// its own WM_CLASS since S13-252 so the chooser's saved size
+/// no longer shrinks it) or from an explicit
+/// proof env (Minder MARKHOR_FILES_GEOMETRY). Call before
+/// mapping.
+pub fn mark_explicit_geometry(conn: &Conn, win: Window) {
+    if let Ok(c) = conn.intern_atom(false, b"_MARKHOR_EXPLICIT_GEOMETRY") {
+        if let Ok(r) = c.reply() {
+            markhor_x11::set_cardinal(conn, win, r.atom, &[1]);
+        }
+    }
+}
+
 thread_local! {
     static DIALOG_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -282,11 +298,7 @@ pub fn open_window_sized(
     if std::env::var(geo_env).is_ok() || EXPLICIT_NEXT.with(|c| c.replace(false)) {
         // Explicit geometry (proofs): the WM must not replace
         // it with the saved per-app size.
-        if let Ok(c) = conn.intern_atom(false, b"_MARKHOR_EXPLICIT_GEOMETRY") {
-            if let Ok(r) = c.reply() {
-                markhor_x11::set_cardinal(&conn, win, r.atom, &[1]);
-            }
-        }
+        mark_explicit_geometry(&conn, win);
     }
     let _ = conn.map_window(win);
     let _ = conn.flush();

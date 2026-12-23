@@ -1143,6 +1143,22 @@ impl Metrics {
         }
     }
 
+    /// Effective menu-bar alpha given the theme's own
+    /// surface_alpha (panel_alpha 0 = Theme, S14-024),
+    /// honouring Reduce Transparency. The panel blends
+    /// this toward the wallpaper average compositor-off,
+    /// so the Theme Editor's Surface opacity moves the
+    /// bar exactly like an explicit Menu bar opacity.
+    pub fn effective_panel_alpha(&self, theme_alpha: f64) -> f64 {
+        if self.reduce_transparency {
+            1.0
+        } else if self.panel_alpha > 0.0 {
+            self.panel_alpha.clamp(0.0, 1.0)
+        } else {
+            theme_alpha.clamp(0.0, 1.0)
+        }
+    }
+
     /// One named duration token through the same rules as
     /// motion_ms (off/reduce = 0, x animation_scale) for
     /// durations that are not a MotionKind (Dock slide,
@@ -2303,6 +2319,18 @@ mod tests {
         assert_eq!(m.effective_dock_alpha(0.72), 0.35);
         m.reduce_transparency = true;
         assert_eq!(m.effective_dock_alpha(0.72), 1.0);
+        // Panel alpha (S14-024): 0 = the theme's
+        // surface_alpha, explicit wins, Reduce
+        // Transparency wins over both.
+        m.reduce_transparency = false;
+        assert_eq!(m.effective_panel_alpha(0.72), 0.72);
+        assert_eq!(m.effective_panel_alpha(0.3), 0.3);
+        m.panel_alpha = 0.85;
+        assert_eq!(m.effective_panel_alpha(0.3), 0.85);
+        m.reduce_transparency = true;
+        assert_eq!(m.effective_panel_alpha(0.3), 1.0);
+        m.reduce_transparency = false;
+        m.panel_alpha = 0.0;
         // Easing: instant at 0, monotonic, ~95% in settle_ms.
         assert_eq!(smoothing_alpha(16.0, 0), 1.0);
         let mut v = 0.0;

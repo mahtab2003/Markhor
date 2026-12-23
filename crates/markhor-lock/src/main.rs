@@ -324,9 +324,10 @@ impl Lock {
         let lkey = format!("{:?}|{}x{}|{}", c, w, h, m.font_size);
         if self.layout_key != lkey {
             self.layout_key = lkey;
-            println!("LOCK_LAYOUT box={},{},{},{} avatar_y={} greeting_y={} user_y={} pill={},{},{} clock_bottom={} message_y={} logo={},{} power_y={} pad={} avatar_gap={} text_gap={} field_gap={} block_gap={} content_x={} align={}",
+            println!("LOCK_LAYOUT box={},{},{},{} avatar_y={} greeting_y={} user_y={} pill={},{},{} clock_bottom={} clock_format={} message_y={} logo={},{} power_y={} pad={} avatar_gap={} text_gap={} field_gap={} block_gap={} content_x={} align={}",
                 l.box_x, l.box_y, l.box_w, l.box_h, l.avatar_y, l.greeting_y,
                 l.user_y, l.pill_y, l.pill_w as i32, l.pill_h, l.clock_bottom,
+                c.clock_format,
                 l.message_y, l.logo_x, l.logo_y, l.power_y, l.spacing.pad_y,
                 l.spacing.avatar_gap, l.spacing.text_gap, l.spacing.field_gap,
                 l.spacing.block_gap, l.content_x, c.alignment);

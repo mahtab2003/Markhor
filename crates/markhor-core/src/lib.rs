@@ -446,8 +446,16 @@ pub fn terminal_font_family() -> String {
 /// Clock read the SAME token the panel does, so flipping
 /// Settings > Date & Time changes every clock, not one.
 pub fn clock_24h() -> bool {
+    clock_24h_setting().unwrap_or(true)
+}
+
+/// The explicit Settings > Date & Time choice, or None
+/// when the user has never made one (S14-243: the lock
+/// screen follows this when present and keeps its own
+/// login.toml clock_format only until then).
+pub fn clock_24h_setting() -> Option<bool> {
     read_toml_json(&config_file("panel.toml"))
-        .get("clock_24h").and_then(|v| v.as_bool()).unwrap_or(true)
+        .get("clock_24h").and_then(|v| v.as_bool())
 }
 
 /// `date` format for the chosen clock (HH:MM or h:MM AM).
@@ -463,7 +471,9 @@ pub fn fmt_clock(h: u32, mi: u32, sec: Option<u32>) -> String {
 pub fn fmt_clock_as(h: u32, mi: u32, sec: Option<u32>, h24: bool) -> String {
     let secs = sec.map(|s| format!(":{s:02}")).unwrap_or_default();
     if h24 {
-        format!("{h}:{mi:02}{secs}")
+        // Zero-padded like the menu bar's +%H:%M and the
+        // alarm store's HH:MM (S14-243).
+        format!("{h:02}:{mi:02}{secs}")
     } else {
         let ampm = if h % 24 < 12 { "AM" } else { "PM" };
         let h12 = match h % 12 { 0 => 12, x => x };
@@ -3052,7 +3062,8 @@ mod version_tests {
 mod clock_format_tests {
     #[test]
     fn twelve_and_twenty_four_hour() {
-        assert_eq!(super::fmt_clock_as(0, 5, None, true), "0:05");
+        assert_eq!(super::fmt_clock_as(0, 5, None, true), "00:05");
+        assert_eq!(super::fmt_clock_as(7, 30, None, true), "07:30");
         assert_eq!(super::fmt_clock_as(0, 5, None, false), "12:05 AM");
         assert_eq!(super::fmt_clock_as(12, 0, Some(9), false), "12:00:09 PM");
         assert_eq!(super::fmt_clock_as(18, 42, None, false), "6:42 PM");

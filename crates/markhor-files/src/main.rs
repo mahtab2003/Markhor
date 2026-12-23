@@ -7053,8 +7053,30 @@ impl Files {
         // Nautilus/GTK, or another Minder window, which also
         // sets it); the JSON clipboard is the fallback for
         // when the copying window has since closed.
-        let Some((cut, paths)) = self.clip.get_files(&self.conn)
-            .or_else(clip_read) else {
+        if let Some((cut, paths)) = self.clip.get_files(&self.conn) {
+            self.transfer_into(cut, paths, dest_dir);
+            return;
+        }
+        // S12-003 image leg: a picture copied in a foreign
+        // app (image/png, no file list) pastes as a new PNG
+        // file here, before the stale-JSON fallback.
+        if let Some(bytes) = self.clip.get_image_png(&self.conn) {
+            let target = dest_dir.join(unique_name(&dest_dir, "Pasted Image.png"));
+            match std::fs::write(&target, &bytes) {
+                Ok(()) => {
+                    println!("FILES_PASTE_IMAGE {} bytes={}",
+                        target.to_string_lossy(), bytes.len());
+                    self.push_undo("paste image",
+                        Undo::Created { paths: vec![target] });
+                    self.set_status("Pasted image");
+                    self.refresh();
+                }
+                Err(e) => self.set_status(format!("Could not paste image: {}", e)),
+            }
+            self.draw();
+            return;
+        }
+        let Some((cut, paths)) = clip_read() else {
             self.set_status("Nothing to paste — the clipboard is empty");
             self.draw();
             return;
@@ -9386,6 +9408,13 @@ fn main() {
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-files");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), "markhor-files\0Markhor-files\0");
     markhor_appkit::set_size_hints(&conn, win, markhor_appkit::WindowSize::new(520, 360));
+    if std::env::var("MARKHOR_FILES_GEOMETRY").is_ok() {
+        // Proof geometry is exact: WM saved-size restore must
+        // not replace it (measured S12-001 re-proof: a low
+        // window for the Dock-menu capture came back at the
+        // previous session's rect).
+        markhor_appkit::mark_explicit_geometry(&conn, win);
+    }
     markhor_appkit::advertise_wm_delete(&conn, win);
     let theme = LiveTheme::new();
     let ui = markhor_core::read_toml_json(&markhor_core::config_file("files-ui.toml"));
