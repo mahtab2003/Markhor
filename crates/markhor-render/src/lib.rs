@@ -715,15 +715,23 @@ pub fn present_region(
     // per present (unix_ms pid drawable w h) for scripts/perf-suite.py.
     // Env lookup is cached; zero cost when unset.
     {
-        use std::sync::OnceLock;
-        static STATS: OnceLock<Option<String>> = OnceLock::new();
-        if let Some(path) = STATS.get_or_init(|| std::env::var("MARKHOR_PERF_STATS").ok()) {
+        // Cached append handle: opening the stats file per
+        // present distorted the very frame times it measures
+        // (perf 2026-12-23, 1225 presents in one Files scroll).
+        use std::sync::{Mutex, OnceLock};
+        static STATS: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+        if let Some(f) = STATS.get_or_init(|| {
+            std::env::var("MARKHOR_PERF_STATS").ok().and_then(|path| {
+                std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    .ok().map(Mutex::new)
+            })
+        }) {
             use std::io::Write;
             let ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = f.lock() {
                 let line = format!("{} {} {:#x} {} {}\n", ms, std::process::id(), drawable, w, h);
                 let _ = f.write_all(line.as_bytes());
             }
@@ -776,11 +784,35 @@ pub fn present_region(
     if let Some(rects) = &shape_rects {
         let _ = conn.set_clip_rectangles(ClipOrdering::UNSORTED, gc, 0, 0, rects);
     }
+    // Staging pixmap cached per drawable (perf 2026-12-23):
+    // create+free per present region was two extra X requests
+    // on every frame of every comp-off surface (1225 in one
+    // Files scroll). Reused while it covers the region at the
+    // same depth; grown on demand. The pixmap is a server
+    // resource owned by this connection, so it stays valid
+    // even if the drawable is recreated; depth is rechecked.
+    thread_local! {
+        static STAGING: std::cell::RefCell<std::collections::HashMap<u32, (u32, i32, i32, u8)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let staging: u32 = if atomic {
-        match conn.generate_id() {
-            Ok(pix) if conn.create_pixmap(depth, pix, drawable, w as u16, h as u16).is_ok() => pix,
-            _ => 0,
-        }
+        STAGING.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(&(pix, pw, ph, pd)) = c.get(&drawable) {
+                if pd == depth && pw >= w && ph >= h {
+                    return pix;
+                }
+                let _ = conn.free_pixmap(pix);
+                c.remove(&drawable);
+            }
+            match conn.generate_id() {
+                Ok(pix) if conn.create_pixmap(depth, pix, drawable, w as u16, h as u16).is_ok() => {
+                    c.insert(drawable, (pix, w, h, depth));
+                    pix
+                }
+                _ => 0,
+            }
+        })
     } else {
         0
     };
@@ -828,9 +860,9 @@ pub fn present_region(
         row += rows;
     }
     if staging != 0 {
-        // The single visible update for this region.
+        // The single visible update for this region. The
+        // staging pixmap itself is cached (above), not freed.
         let _ = conn.copy_area(staging, drawable, gc, 0, 0, dx, dy, w as u16, h as u16);
-        let _ = conn.free_pixmap(staging);
     }
     if shape_rects.is_some() {
         let _ = conn.change_gc(gc, &ChangeGCAux::new().clip_mask(0u32));
@@ -1944,12 +1976,11 @@ fn calendar_recheck_secs(h: u32, mi: u32, s: u32) -> u64 {
 }
 
 /// The local date the Calendar icon paints, (year, month, day).
-/// Read from the system `date` like markhor-appkit's now_local
-/// (honours TZ; no chrono in the tree), UTC civil as the
-/// fallback — but CACHED, because the Dock asks in its 40 ms
-/// housekeeping and magnification repaints ask per frame: the
-/// subprocess runs at most once a minute and once just past
-/// midnight (calendar_recheck_secs), never per frame.
+/// In-process local time (honours TZ; no chrono in the
+/// tree), UTC civil as the fallback — and CACHED, because
+/// the Dock asks in its housekeeping and magnification
+/// repaints ask per frame: recomputed at most once a minute
+/// and once just past midnight (calendar_recheck_secs).
 pub fn calendar_icon_date() -> (i32, u32, u32) {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Option<((i32, u32, u32), std::time::Instant)>>> =
@@ -1969,17 +2000,12 @@ pub fn calendar_icon_date() -> (i32, u32, u32) {
             return date;
         }
     }
-    let mut found = None;
-    if let Ok(out) = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let p: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        if p.len() == 6 && (1..=12).contains(&p[1]) && (1..=31).contains(&p[2]) {
-            found = Some((
-                (p[0] as i32, p[1] as u32, p[2] as u32),
-                calendar_recheck_secs(p[3] as u32, p[4] as u32, p[5] as u32),
-            ));
-        }
-    }
+    // In-process local time (perf 2026-12-23; was a `date`
+    // subprocess, cached but still a fork a minute per shell
+    // component).
+    let found = markhor_core::local_time_parts().map(|p| {
+        ((p.y, p.m, p.d), calendar_recheck_secs(p.h, p.mi, p.s))
+    });
     let (date, secs) = found.unwrap_or_else(|| {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

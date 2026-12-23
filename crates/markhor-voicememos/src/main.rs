@@ -46,7 +46,7 @@ fn probe_device() -> Option<(&'static str, &'static str)> {
         }
         let _ = src;
     }
-    if parec_ok && Command::new("parec").arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+    if parec_ok && markhor_core::which("parec") {
         return Some(("parec", "Default microphone"));
     }
     None
@@ -175,9 +175,8 @@ fn fmt_dur(s: f64) -> String {
 // out of scope (no speech stack), named in FEATURE-MATRIX.
 
 fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map(|s| s.success()).unwrap_or(false)
+    // PATH lookup, not an execution probe (perf 2026-12-23).
+    markhor_core::which("ffmpeg")
 }
 
 /// Validate a trim range against the memo duration.

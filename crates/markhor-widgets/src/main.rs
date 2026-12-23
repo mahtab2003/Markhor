@@ -93,12 +93,27 @@ const MONTHS: &[&str] = &[
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
 ];
 
+const WEEKDAYS: &[&str] = &["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// The four formats the widgets ask for, formatted
+/// in-process (perf 2026-12-23: was a `date` subprocess per
+/// call — the Clock card forked twice per paint and the
+/// geometry pass twice more).
 fn date_cmd(fmt: &str) -> String {
-    std::process::Command::new("date")
-        .arg(fmt)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    let Some(p) = markhor_core::local_time_parts() else { return String::new() };
+    match fmt {
+        "+%F" => format!("{:04}-{:02}-{:02}", p.y, p.m, p.d),
+        "+%H:%M" => format!("{:02}:{:02}", p.h, p.mi),
+        "+%-I:%M %p" => {
+            let h12 = match p.h % 12 { 0 => 12, h => h };
+            format!("{}:{:02} {}", h12, p.mi, if p.h < 12 { "AM" } else { "PM" })
+        }
+        "+%A, %e %B" => format!(
+            "{}, {:2} {}",
+            WEEKDAYS[p.wday], p.d, MONTHS[(p.m - 1) as usize]
+        ),
+        _ => String::new(),
+    }
 }
 
 fn load_json(path: &std::path::Path) -> serde_json::Value {
@@ -2015,11 +2030,16 @@ fn main() {
     conn.flush().unwrap();
 
     let queue: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Wake pipe (perf 2026-12-23): show/hide IPC cuts the
+    // 200 ms idle wait short.
+    let wake_pipe = markhor_x11::WakePipe::new();
     {
         let q = queue.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
         markhor_ipc::serve_background("widgets", move |req| {
             let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
             q.lock().unwrap().push(cmd);
+            if let Some(w) = waker { w.wake(); }
             serde_json::json!({"ok": true})
         });
     }
@@ -2151,8 +2171,13 @@ fn main() {
         let event = match widgets.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    if animating { widgets.theme.metrics.frame_interval_ms(false) } else { 200 }));
+                let wait = if animating { widgets.theme.metrics.frame_interval_ms(false) } else { 200 };
+                let extra: &[i32] = match &wake_pipe {
+                    Some(p) => &[p.read_fd()],
+                    None => &[],
+                };
+                markhor_x11::wait_readable_fds(&widgets.conn, extra, wait);
+                if let Some(p) = &wake_pipe { p.drain(); }
                 continue;
             }
             Err(_) => break,

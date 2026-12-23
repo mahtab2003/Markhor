@@ -16,6 +16,92 @@ pub fn connect() -> Result<(Conn, usize), String> {
     Ok((conn, screen))
 }
 
+/// Block until the X connection is readable or `timeout_ms`
+/// elapses (perf round 2026-12-23). Every shell/app loop used
+/// to `poll_for_event` + `sleep(8..30 ms)`: idle wakeups
+/// measured 183/s (Dock), 135/s (panel), 57/s (WM), 45/s
+/// (launcher) on a 2-core box, and input still waited out the
+/// sleep on average half its length. Waiting on the socket
+/// makes input land immediately AND lets idle timeouts grow
+/// to the cadence of the periodic work behind them (theme
+/// poll, clock minute, housekeeping) instead of the frame
+/// cadence. Callers must drain `poll_for_event` first: x11rb
+/// buffers events internally, so a buffered event does not
+/// make the socket readable (the loops all poll first, then
+/// wait only on an empty queue).
+pub fn wait_readable(conn: &Conn, timeout_ms: u64) {
+    wait_readable_fds(conn, &[], timeout_ms);
+}
+
+/// [`wait_readable`] plus extra fds (a [`WakePipe`] read end,
+/// so an IPC thread can cut the wait short the instant a
+/// command lands instead of at the next timeout).
+pub fn wait_readable_fds(conn: &Conn, extra_fds: &[i32], timeout_ms: u64) {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    extern "C" { fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32; }
+    const POLLIN: i16 = 0x1;
+    let mut fds: Vec<PollFd> = Vec::with_capacity(extra_fds.len() + 1);
+    fds.push(PollFd { fd: conn.stream().as_raw_fd(), events: POLLIN, revents: 0 });
+    for fd in extra_fds {
+        if *fd >= 0 {
+            fds.push(PollFd { fd: *fd, events: POLLIN, revents: 0 });
+        }
+    }
+    let _ = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, timeout_ms.min(i32::MAX as u64) as i32) };
+}
+
+/// Self-pipe an IPC/background thread uses to wake a loop
+/// blocked in [`wait_readable_fds`]. `wake` is callable from
+/// any thread; the loop calls `drain` after each wait.
+pub struct WakePipe {
+    read_fd: i32,
+    write_fd: i32,
+}
+
+impl WakePipe {
+    pub fn new() -> Option<WakePipe> {
+        extern "C" { fn pipe2(fds: *mut i32, flags: i32) -> i32; }
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_CLOEXEC: i32 = 0o2000000;
+        let mut fds = [-1i32; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } != 0 {
+            return None;
+        }
+        Some(WakePipe { read_fd: fds[0], write_fd: fds[1] })
+    }
+
+    pub fn read_fd(&self) -> i32 {
+        self.read_fd
+    }
+
+    /// A write-end handle for another thread. The pipe stays
+    /// open for the process lifetime (shell components never
+    /// close it), so the raw fd remains valid.
+    pub fn waker(&self) -> WakeHandle {
+        WakeHandle(self.write_fd)
+    }
+
+    pub fn drain(&self) {
+        extern "C" { fn read(fd: i32, buf: *mut u8, n: usize) -> isize; }
+        let mut buf = [0u8; 64];
+        while unsafe { read(self.read_fd, buf.as_mut_ptr(), buf.len()) } > 0 {}
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct WakeHandle(i32);
+
+impl WakeHandle {
+    pub fn wake(&self) {
+        extern "C" { fn write(fd: i32, buf: *const u8, n: usize) -> isize; }
+        let byte = [1u8];
+        // Full pipe = already awake; EAGAIN is fine.
+        let _ = unsafe { write(self.0, byte.as_ptr(), 1) };
+    }
+}
+
 /// Milliseconds since the last user input, from the MIT-SCREEN-SAVER
 /// extension's QueryInfo (v0.0.9 — drives the markhor-session idle watcher
 /// for the screen saver and the idle lock). None when the extension
@@ -837,6 +923,17 @@ fn create_cursor_from_image(conn: &Conn, img: &CursorImage) -> Result<Cursor, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_pipe_wakes_and_drains() {
+        let pipe = WakePipe::new().expect("pipe2");
+        assert!(pipe.read_fd() >= 0);
+        pipe.waker().wake();
+        pipe.waker().wake();
+        pipe.drain();
+        // Drained: a second drain returns at once (nonblocking).
+        pipe.drain();
+    }
 
     #[test]
     fn xcursor_rejects_garbage() {

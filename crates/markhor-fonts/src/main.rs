@@ -1367,8 +1367,10 @@ fn main() {
     }
     let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-fonts", "Fonts", "MARKHOR_FONTS_GEOMETRY", (140, 80, 880, 600), window_size());
     let theme = LiveTheme::new();
-    let families = load_fonts();
-    let count = families.len();
+    // First paint before fc-list (perf 2026-12-23: fc-list
+    // measured ~120 ms; the window + chrome appear at once
+    // and the family list lands a beat later, before READY).
+    let families: Vec<Family> = Vec::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let mut app = Fonts {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
@@ -1401,6 +1403,9 @@ fn main() {
         hits_painted: false,
         empty_log: String::new(),
     };
+    app.draw();
+    app.families = load_fonts();
+    let count = app.families.len();
     app.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![

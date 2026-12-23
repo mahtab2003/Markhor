@@ -539,7 +539,7 @@ impl Player {
             paused: false,
             speed: 1.0,
             volume: 80,
-            backend: Command::new("ffplay").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false),
+            backend: markhor_core::which("ffplay"), // PATH lookup, not an execution probe (perf 2026-12-23)
         }
     }
 

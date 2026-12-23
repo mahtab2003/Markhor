@@ -5708,11 +5708,16 @@ fn main() {
     // report ok:false instead of a lying queued ack.
     let queue: std::sync::Arc<std::sync::Mutex<Vec<(serde_json::Value, std::sync::mpsc::Sender<serde_json::Value>)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Wake pipe (perf 2026-12-23): IPC cuts the idle socket
+    // wait short instead of landing at the next timeout.
+    let wake_pipe = markhor_x11::WakePipe::new();
     {
         let q = queue.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
         markhor_ipc::serve_background("wm", move |req| {
             let (tx, rx) = std::sync::mpsc::channel();
             q.lock().unwrap().push((req, tx));
+            if let Some(w) = waker { w.wake(); }
             rx.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "wm did not reply"}))
         });
@@ -5983,14 +5988,22 @@ fn main() {
             None => match wm.conn.poll_for_event() {
                 Ok(Some(e)) => e,
                 Ok(None) => {
-                    // 8 ms while motion/paint is pending, 20 ms
-                    // truly idle (125 -> 50 wakeups/s on a
-                    // 2-core guest; input still lands inside a
-                    // frame or two).
+                    // Block on the X socket + IPC wake pipe
+                    // (perf 2026-12-23): 8 ms while
+                    // motion/paint is pending, 50 ms truly
+                    // idle — input and IPC wake instantly, so
+                    // the longer idle timeout only sets the
+                    // periodic-poll cadence (corner 150 ms,
+                    // theme 250 ms, size 500 ms gates).
                     let busy = wm.anim.is_some() || wm.switch_anim.is_some()
                         || wm.comp.as_ref().map(|c| c.dirty).unwrap_or(false)
                         || !matches!(wm.drag, Drag::None);
-                    std::thread::sleep(std::time::Duration::from_millis(if busy { 8 } else { 20 }));
+                    let extra: &[i32] = match &wake_pipe {
+                        Some(p) => &[p.read_fd()],
+                        None => &[],
+                    };
+                    markhor_x11::wait_readable_fds(&wm.conn, extra, if busy { 8 } else { 50 });
+                    if let Some(p) = &wake_pipe { p.drain(); }
                     // v0.0.151: a paced compositor paint or a
                     // settle expiry must not wait for input.
                     wm.paint_compositor();

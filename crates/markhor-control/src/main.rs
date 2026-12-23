@@ -1853,11 +1853,16 @@ fn main() {
 
     let visible = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let toggle_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Wake pipe (perf 2026-12-23): toggle IPC cuts the idle
+    // socket wait short.
+    let wake_pipe = markhor_x11::WakePipe::new();
     {
         let toggle_flag = toggle_flag.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
         markhor_ipc::serve_background("control", move |req| {
             if req.get("cmd").and_then(|c| c.as_str()) == Some("toggle") {
                 toggle_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(w) = waker { w.wake(); }
                 serde_json::json!({"ok": true})
             } else {
                 serde_json::json!({"ok": false})
@@ -2036,7 +2041,22 @@ fn main() {
         let event = match control.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(if animating { control.theme.metrics.frame_interval_ms(control.theme.metrics.reduced_performance(markhor_x11::comp_off(&control.conn, control.root))) } else { 30 }));
+                // Hidden: only theme/status-expiry polls, so
+                // 250 ms; visible idle 100 ms for async
+                // backend results. Input/IPC wake instantly.
+                let wait = if animating {
+                    control.theme.metrics.frame_interval_ms(control.theme.metrics.reduced_performance(markhor_x11::comp_off(&control.conn, control.root)))
+                } else if visible.load(std::sync::atomic::Ordering::SeqCst) {
+                    100
+                } else {
+                    250
+                };
+                let extra: &[i32] = match &wake_pipe {
+                    Some(p) => &[p.read_fd()],
+                    None => &[],
+                };
+                markhor_x11::wait_readable_fds(&control.conn, extra, wait);
+                if let Some(p) = &wake_pipe { p.drain(); }
                 continue;
             }
             Err(_) => break,

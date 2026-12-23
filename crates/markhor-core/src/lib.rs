@@ -2346,6 +2346,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn local_parts_and_which() {
+        // Epoch in UTC terms: parts must be a sane date in any
+        // TZ (1969-12-31 .. 1970-01-01) with a valid weekday.
+        let p = local_time_parts_at(0).expect("localtime_r(0)");
+        assert!((1969..=1970).contains(&p.y), "{p:?}");
+        assert!((1..=12).contains(&p.m) && (1..=31).contains(&p.d));
+        assert!(p.h < 24 && p.mi < 60 && p.s < 61 && p.wday < 7);
+        // Now: minutes agree with parts.
+        let now = local_time_parts().expect("now");
+        assert_eq!(local_minutes(), Some(now.h as i64 * 60 + now.mi as i64));
+        assert!(which("sh"), "sh is on PATH");
+        assert!(!which("markhor-no-such-binary-xyz"));
+        assert!(which("/bin/sh"));
+        assert!(!which("/bin/markhor-no-such-binary-xyz"));
+    }
+
     fn entry(id: &str, name: &str, exec: &str) -> apps::AppEntry {
         apps::AppEntry::simple(id, name, vec![exec.into()], "", "")
     }
@@ -2835,18 +2852,87 @@ pub fn focus_schedule_active(enabled: bool, start_min: i64,
     else { m >= s || m < e }
 }
 
-/// Local minutes past midnight via `date +%H%M` (no chrono
-/// in the tree; called on notification / page paint paths,
-/// never per frame).
+/// Local wall-clock parts, in-process via libc `localtime_r`
+/// (honours TZ and DST exactly like the `date` subprocess this
+/// replaces — perf round 2026-12-23: the panel forked `date`
+/// every 30 ms loop pass, 33 forks/s forever, and Clock /
+/// Calendar / widgets forked it per paint; on the owner's
+/// 2-core box that churn alone was a visible slice of idle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalParts {
+    pub y: i32,
+    pub m: u32,
+    pub d: u32,
+    pub h: u32,
+    pub mi: u32,
+    pub s: u32,
+    /// 0 = Monday .. 6 = Sunday.
+    pub wday: usize,
+}
+
+pub fn local_time_parts() -> Option<LocalParts> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    local_time_parts_at(secs)
+}
+
+pub fn local_time_parts_at(secs: i64) -> Option<LocalParts> {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32,
+        tm_year: i32, tm_wday: i32, tm_yday: i32, tm_isdst: i32,
+        tm_gmtoff: i64, tm_zone: *const std::ffi::c_char,
+    }
+    extern "C" { fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm; }
+    let mut tm = Tm {
+        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0,
+        tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0,
+        tm_gmtoff: 0, tm_zone: std::ptr::null(),
+    };
+    if unsafe { localtime_r(&secs, &mut tm).is_null() } {
+        return None;
+    }
+    Some(LocalParts {
+        y: tm.tm_year + 1900,
+        m: (tm.tm_mon + 1).clamp(1, 12) as u32,
+        d: tm.tm_mday.clamp(1, 31) as u32,
+        h: tm.tm_hour.clamp(0, 23) as u32,
+        mi: tm.tm_min.clamp(0, 59) as u32,
+        s: tm.tm_sec.clamp(0, 60) as u32,
+        // tm_wday: 0 = Sunday; convert to Monday-first.
+        wday: ((tm.tm_wday + 6) % 7) as usize,
+    })
+}
+
+/// Local minutes past midnight (notification / page paint paths).
 pub fn local_minutes() -> Option<i64> {
-    let out = std::process::Command::new("date").arg("+%H%M")
-        .output().ok()?;
-    let t = String::from_utf8_lossy(&out.stdout);
-    let t = t.trim();
-    if t.len() != 4 { return None; }
-    let h: i64 = t[..2].parse().ok()?;
-    let m: i64 = t[2..].parse().ok()?;
-    Some(h * 60 + m)
+    let p = local_time_parts()?;
+    Some(p.h as i64 * 60 + p.mi as i64)
+}
+
+/// Is `cmd` an executable on PATH? A PATH lookup, never an
+/// execution probe — perf round 2026-12-23 measured
+/// `ffplay -version` at ~300 ms wall, paid before first paint
+/// by Music, Podcasts and Player (which probed twice) just to
+/// learn the backend exists. A present-but-broken binary now
+/// fails at play time, where the error is reported, instead
+/// of taxing every launch.
+pub fn which(cmd: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if cmd.contains('/') {
+        return std::fs::metadata(cmd)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| {
+        let p = dir.join(cmd);
+        std::fs::metadata(&p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
 }
 
 /// Caps Lock keycode from `xmodmap -pke` output

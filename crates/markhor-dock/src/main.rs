@@ -653,6 +653,16 @@ struct Dock {
     /// v0.0.249: unmapped because the lock screen is up.
     lock_hidden: bool,
     lock_check_at: std::time::Instant,
+    /// Perf 2026-12-23: last root child list + the subset
+    /// carrying _MARKHOR_LOCK. The 300 ms lock check used to
+    /// query the property on EVERY root child (~15 X round
+    /// trips, the Dock's biggest idle ctxt source); now a
+    /// full scan runs only when the child list changes, and
+    /// between changes only known candidates' map state is
+    /// checked (a lock window's creation changes the list,
+    /// so it is always discovered on the next check).
+    lock_children: Vec<Window>,
+    lock_candidates: Vec<Window>,
     launchpad_atom: Atom,
     /// Last stale-property check while launchpad_hidden (a
     /// crashed launcher must not leave the Dock unmapped).
@@ -2154,16 +2164,23 @@ impl Dock {
     fn sync_lock(&mut self) {
         if self.lock_check_at.elapsed().as_millis() < 300 { return; }
         self.lock_check_at = std::time::Instant::now();
-        let locked = self.conn.query_tree(self.root).ok()
+        let children = self.conn.query_tree(self.root).ok()
             .and_then(|c| c.reply().ok())
-            .map(|tree| tree.children.iter().any(|w| {
-                *w != self.win
-                    && !markhor_x11::get_cardinals(&self.conn, *w, self.atoms.markhor_lock).is_empty()
-                    && self.conn.get_window_attributes(*w).ok()
-                        .and_then(|c| c.reply().ok())
-                        .map(|a| a.map_state == MapState::VIEWABLE)
-                        .unwrap_or(false)
-            })).unwrap_or(false);
+            .map(|tree| tree.children)
+            .unwrap_or_default();
+        if children != self.lock_children {
+            self.lock_candidates = children.iter().copied()
+                .filter(|w| *w != self.win
+                    && !markhor_x11::get_cardinals(&self.conn, *w, self.atoms.markhor_lock).is_empty())
+                .collect();
+            self.lock_children = children;
+        }
+        let locked = self.lock_candidates.iter().any(|w| {
+            self.conn.get_window_attributes(*w).ok()
+                .and_then(|c| c.reply().ok())
+                .map(|a| a.map_state == MapState::VIEWABLE)
+                .unwrap_or(false)
+        });
         if locked && !self.lock_hidden {
             self.lock_hidden = true;
             self.hide_label();
@@ -2961,6 +2978,8 @@ fn main() {
         launchpad_hidden: false,
         lock_hidden: false,
         lock_check_at: std::time::Instant::now(),
+        lock_children: Vec::new(),
+        lock_candidates: Vec::new(),
         launchpad_atom,
         lp_check_at: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),
@@ -3023,6 +3042,14 @@ fn main() {
     // reasoning as band_cache).
     let mut fs_cache: Option<(std::time::Instant, bool)> = None;
     let mut last_restack = std::time::Instant::now();
+    // Perf 2026-12-23: restack scan cache — root child list
+    // at the last full scan + when it ran. Unchanged stacking
+    // re-scans at most every 2 s (an ABOVE flip with no
+    // stacking change), changed stacking scans at once; the
+    // per-window attribute/property queries were ~20 X round
+    // trips every 400 ms at idle.
+    let mut restack_children: Vec<Window> = Vec::new();
+    let mut last_full_restack = std::time::Instant::now() - std::time::Duration::from_secs(10);
     // v0.1.4 frame loop (measured root cause, scripts/
     // dock-perf.sh): the old loop ran FULL housekeeping
     // (launchpad/lock round-trips, theme poll, stat,
@@ -3332,7 +3359,16 @@ fn main() {
             // Center, menus) stay above the Dock.
             if let Ok(tree) = dock.conn.query_tree(dock.root) {
                 if let Ok(reply) = tree.reply() {
-                    if let Some(pos) = reply.children.iter().position(|w| *w == dock.win) {
+                    let stacking_changed = reply.children != restack_children;
+                    if stacking_changed {
+                        restack_children = reply.children.clone();
+                    }
+                    if (stacking_changed
+                        || last_full_restack.elapsed() >= std::time::Duration::from_secs(2))
+                        && reply.children.iter().position(|w| *w == dock.win).is_some()
+                    {
+                        last_full_restack = std::time::Instant::now();
+                        let pos = reply.children.iter().position(|w| *w == dock.win).unwrap();
                         let mut bury: Option<Window> = None;
                         for w in &reply.children[pos + 1..] {
                             if Some(*w) == dock.label_win {
@@ -3639,11 +3675,17 @@ fn main() {
             next_frame = if next_frame + interval > now { next_frame + interval } else { now + interval };
         } else if dock.dirty || animating {
             // Frame owed but not due: nap briefly so fresh
-            // motion still lands in the same frame.
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            // motion still lands in the same frame. Blocking
+            // on the socket (perf 2026-12-23) wakes the
+            // instant that motion arrives.
+            markhor_x11::wait_readable(&dock.conn, 1);
         } else {
             last_step = now;
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            // Settled: housekeeping cadence is 120 ms, so a
+            // 25 ms socket wait (was 8 ms sleep, 183 ctxt/s
+            // measured) loses nothing — pointer/property
+            // events wake it immediately.
+            markhor_x11::wait_readable(&dock.conn, 25);
         }
     }
 }

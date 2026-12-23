@@ -1888,11 +1888,16 @@ fn main() {
 
     let cmd_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Wake pipe (perf 2026-12-23): Markpad/Moonlight open
+    // commands cut the idle socket wait short.
+    let wake_pipe = markhor_x11::WakePipe::new();
     {
         let q = cmd_queue.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
         markhor_ipc::serve_background("launcher", move |req| {
             let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
             q.lock().unwrap().push(cmd);
+            if let Some(w) = waker { w.wake(); }
             serde_json::json!({"ok": true})
         });
     }
@@ -2037,12 +2042,28 @@ fn main() {
                 let frame = launcher.theme.metrics.frame_interval_ms(
                     launcher.theme.metrics.reduced_performance(markhor_x11::comp_off(&launcher.conn, launcher.root)),
                 );
+                // Block on the X socket + IPC wake pipe
+                // (perf 2026-12-23). Hidden and settled the
+                // only periodic work is the 200 ms-gated
+                // theme poll, so 250 ms; icon prewarm still
+                // progressing keeps the old 25 ms tick.
+                let prewarming = !launcher.visible && !launcher.spot_visible
+                    && launcher.prewarm_idx < launcher.apps.len();
                 let wait = if launcher.slide.is_some() || lp_animating || spot_animating {
                     frame
-                } else {
+                } else if prewarming {
                     25
+                } else if !launcher.visible && !launcher.spot_visible {
+                    250
+                } else {
+                    100
                 };
-                std::thread::sleep(std::time::Duration::from_millis(wait));
+                let extra: &[i32] = match &wake_pipe {
+                    Some(p) => &[p.read_fd()],
+                    None => &[],
+                };
+                markhor_x11::wait_readable_fds(&launcher.conn, extra, wait);
+                if let Some(p) = &wake_pipe { p.drain(); }
                 continue;
             }
             Err(_) => break,

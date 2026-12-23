@@ -487,7 +487,7 @@ impl Player {
             eq_filter: None,
             last_exit_ok: true,
             started_at: None,
-            backend: Command::new("ffplay").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false),
+            backend: markhor_core::which("ffplay"), // PATH lookup; executing ffplay -version cost ~300 ms before first paint (perf 2026-12-23)
         }
     }
 
@@ -3084,7 +3084,10 @@ fn main() {
     }
     let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-music", "Music", "MARKHOR_MUSIC_GEOMETRY", (130, 80, 880, 580), window_size());
     let theme = LiveTheme::new();
-    let library = scan_library();
+    // First paint before the library scan (perf 2026-12-23:
+    // a recursive ~/Music walk must not delay the window;
+    // the list lands before READY, same total time).
+    let library: Vec<PathBuf> = Vec::new();
     let store = load_store();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let mut app = Music {
@@ -3146,6 +3149,8 @@ fn main() {
         empty_log: String::new(),
         header_log: String::new(),
     };
+    app.draw();
+    app.library = scan_library();
     app.draw();
     if let Some(first) = app.library.first().cloned() {
         let tg = app.tags_for(&first);

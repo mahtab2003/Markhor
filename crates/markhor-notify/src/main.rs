@@ -1249,6 +1249,7 @@ fn emit_action(id: u32, key: &str) {
 struct NotifyService {
     tx: Sender<Msg>,
     next_id: Arc<Mutex<u32>>,
+    wake: Option<markhor_x11::WakeHandle>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -1284,18 +1285,18 @@ impl NotifyService {
             },
             actions: parse_actions(&actions),
             icon: if app_icon.is_empty() { "dialog-information".into() } else { app_icon.into() },
-            time: std::process::Command::new("date")
-                .arg("+%H:%M")
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            time: markhor_core::local_time_parts()
+                .map(|p| format!("{:02}:{:02}", p.h, p.mi))
                 .unwrap_or_default(),
         };
         let _ = self.tx.send(Msg::New(notif, expire_timeout));
+        if let Some(w) = self.wake { w.wake(); }
         id
     }
 
     fn close_notification(&self, id: u32) {
         let _ = self.tx.send(Msg::Close(id));
+        if let Some(w) = self.wake { w.wake(); }
     }
 
     fn get_capabilities(&self) -> Vec<String> {
@@ -1344,15 +1345,21 @@ fn main() {
     let theme = LiveTheme::new();
 
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = std::sync::mpsc::channel();
+    // Wake pipe (perf 2026-12-23): D-Bus/IPC messages cut the
+    // idle socket wait short; banner expiry granularity is
+    // the 250 ms timeout.
+    let wake_pipe = markhor_x11::WakePipe::new();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     // D-Bus thread.
     {
         let tx = tx.clone();
+        let wake = wake_pipe.as_ref().map(|p| p.waker());
         std::thread::spawn(move || {
             let service = NotifyService {
                 tx,
                 next_id: Arc::new(Mutex::new(0)),
+                wake,
             };
             let built: zbus::Result<zbus::blocking::Connection> = (|| {
                 zbus::blocking::connection::Builder::session()?
@@ -1393,14 +1400,17 @@ fn main() {
     // IPC thread.
     {
         let tx = tx.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
         markhor_ipc::serve_background("notify", move |req| {
             match req.get("cmd").and_then(|c| c.as_str()) {
                 Some("toggle-center") => {
                     let _ = tx.send(Msg::ToggleCenter);
+                    if let Some(w) = waker { w.wake(); }
                     serde_json::json!({"ok": true})
                 }
                 Some("clear-history") => {
                     let _ = tx.send(Msg::ClearHistory);
+                    if let Some(w) = waker { w.wake(); }
                     serde_json::json!({"ok": true})
                 }
                 _ => serde_json::json!({"ok": false, "error": "unknown cmd"}),
@@ -1504,7 +1514,13 @@ fn main() {
         let event = match daemon.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(if animating.is_empty() && !center_animating { 40 } else { daemon.theme.metrics.frame_interval_ms(daemon.theme.metrics.reduced_performance(markhor_x11::comp_off(&daemon.conn, daemon.root))) }));
+                let wait = if animating.is_empty() && !center_animating { 250 } else { daemon.theme.metrics.frame_interval_ms(daemon.theme.metrics.reduced_performance(markhor_x11::comp_off(&daemon.conn, daemon.root))) };
+                let extra: &[i32] = match &wake_pipe {
+                    Some(p) => &[p.read_fd()],
+                    None => &[],
+                };
+                markhor_x11::wait_readable_fds(&daemon.conn, extra, wait);
+                if let Some(p) = &wake_pipe { p.drain(); }
                 continue;
             }
             Err(_) => break,

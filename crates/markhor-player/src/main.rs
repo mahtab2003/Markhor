@@ -58,8 +58,10 @@ fn save_store(st: &Store) {
 }
 
 fn which(cmd: &str) -> bool {
-    Command::new(cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-        || Command::new(cmd).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    // PATH lookup, never an execution probe: ffplay -version
+    // measured ~300 ms wall before first paint (perf
+    // 2026-12-23), and this probed mpv AND ffplay.
+    markhor_core::which(cmd)
 }
 
 /// Backend: mpv when present (embedded subtitle selection,

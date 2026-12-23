@@ -9756,7 +9756,9 @@ fn main() {
         let event = match files.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                // Socket wait, not sleep (perf 2026-12-23):
+                // scroll-easing cadence kept, input instant.
+                markhor_x11::wait_readable(&files.conn, 25);
                 continue;
             }
             Err(_) => break,

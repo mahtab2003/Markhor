@@ -152,6 +152,11 @@ struct Settings {
     /// live in draw() (0 until first frame) + deduped
     /// SETTINGS_SIDEBAR geometry log.
     sidebar_label_w: i32,
+    /// Font key sidebar_label_w was measured at (perf
+    /// 2026-12-23: re-measuring ~30 labels via pango on
+    /// every draw was pure waste; it only moves with the
+    /// font family/size).
+    sidebar_label_key: (String, i32),
     sidebar_log: String,
     /// v0.0.158 Theme Editor state: selected colour token,
     /// hex/path/name text fields + focus, pre-edit snapshot
@@ -319,8 +324,20 @@ fn config_fingerprint() -> u64 {
     names.sort();
     for name in names {
         v.str(&name);
-        if let Ok(bytes) = std::fs::read(markhor_core::config_dir().join(&name)) {
-            v.bytes(&bytes);
+        // Stat stamp, not contents (perf 2026-12-23: this ran
+        // on EVERY draw — animation frames included — reading
+        // and hashing every config file each time). Name +
+        // length + mtime-nanos catches every real edit; a
+        // same-length rewrite inside one mtime tick is the
+        // only miss, and the next draw after any other change
+        // repaints anyway.
+        if let Ok(md) = std::fs::metadata(markhor_core::config_dir().join(&name)) {
+            v.u64(md.len());
+            let nanos = md.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            v.u64(nanos);
         }
     }
     v.finish()
@@ -5378,11 +5395,15 @@ impl Settings {
         // fit it whole (responsive_sidebar_w).
         if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
             if let Ok(ctx) = cairo::Context::new(&surf) {
-                self.sidebar_label_w = PAGES.iter()
-                    .map(|(_, label, _)| markhor_render::text_size(
-                        &ctx, &m.font_family, m.font_size,
-                        markhor_render::Weight::Normal, label).0.ceil() as i32)
-                    .max().unwrap_or(0);
+                let key = (m.font_family.clone(), (m.font_size * 100.0) as i32);
+                if self.sidebar_label_key != key {
+                    self.sidebar_label_key = key;
+                    self.sidebar_label_w = PAGES.iter()
+                        .map(|(_, label, _)| markhor_render::text_size(
+                            &ctx, &m.font_family, m.font_size,
+                            markhor_render::Weight::Normal, label).0.ceil() as i32)
+                        .max().unwrap_or(0);
+                }
                 self.log_settings_lines(&ctx, &m);
             }
         }
@@ -17662,7 +17683,7 @@ fn run_about_app(id: &str) {
         let event = match conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                markhor_x11::wait_readable(&conn, 100);
                 continue;
             }
             Err(_) => break,
@@ -18363,6 +18384,7 @@ fn main() {
         viewport_log: String::new(),
         layout_log: String::new(),
         sidebar_label_w: 0,
+        sidebar_label_key: (String::new(), 0),
         sidebar_log: String::new(),
         te_selected: "accent".to_string(),
         te_hex: theme_color(&Theme::load(), "accent").unwrap_or_default(),
@@ -18441,8 +18463,10 @@ fn main() {
         let event = match settings.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    if animating { settings.theme.metrics.frame_interval_ms(false) } else { 30 }));
+                // Socket wait, not sleep (perf 2026-12-23):
+                // input wakes instantly, tick cadence kept.
+                markhor_x11::wait_readable(&settings.conn,
+                    if animating { settings.theme.metrics.frame_interval_ms(false) } else { 30 });
                 continue;
             }
             Err(_) => break,

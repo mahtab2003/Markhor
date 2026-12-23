@@ -401,7 +401,10 @@ pub fn poll_event(conn: &Conn) -> Option<Event> {
             Some(e)
         }
         Ok(None) => {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Block on the X socket (perf 2026-12-23): input
+            // wakes instantly instead of waiting out a 20 ms
+            // sleep; the timeout keeps caller tick cadence.
+            markhor_x11::wait_readable(conn, 20);
             None
         }
         Err(e) => {
@@ -802,20 +805,18 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Local wall-clock now, from the system `date` (honours TZ like
-/// every other program on the machine); falls back to UTC civil.
+/// Local wall-clock now, in-process via libc localtime_r
+/// (honours TZ/DST; perf 2026-12-23 — this forked `date` on
+/// paint paths in Clock/Calendar/Reminders). Falls back to
+/// UTC civil only if localtime_r refuses.
 pub fn now_local() -> DateTime {
-    if let Ok(out) = std::process::Command::new("date").arg("+%Y %m %d %H %M %S").output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let p: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        if p.len() == 6 {
-            return DateTime {
-                date: Date { y: p[0] as i32, m: p[1] as u32, d: p[2] as u32 },
-                h: p[3] as u32,
-                mi: p[4] as u32,
-                s: p[5] as u32,
-            };
-        }
+    if let Some(p) = markhor_core::local_time_parts() {
+        return DateTime {
+            date: Date { y: p.y, m: p.m, d: p.d },
+            h: p.h,
+            mi: p.mi,
+            s: p.s,
+        };
     }
     let secs = now_unix();
     let days = secs.div_euclid(86400);

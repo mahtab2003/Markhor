@@ -432,18 +432,21 @@ fn panel_toml_mtime() -> Option<std::time::SystemTime> {
 }
 
 fn now_clock(items: &PanelItems) -> String {
-    // Format like macOS: "Tue 8 Dec  21:37" using local time via `date`.
-    let fmt = match (items.clock_24h, items.clock_seconds) {
-        (true, true) => "+%a %e %b  %H:%M:%S",
-        (true, false) => "+%a %e %b  %H:%M",
-        (false, true) => "+%a %e %b  %I:%M:%S %p",
-        (false, false) => "+%a %e %b  %I:%M %p",
+    // Format like macOS: "Tue 8 Dec  21:37". In-process local
+    // time (perf 2026-12-23: this forked `date` on every 30 ms
+    // loop pass — 33 subprocesses/s at idle).
+    let Some(p) = markhor_core::local_time_parts() else { return String::new() };
+    const WD: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MO: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let sec = if items.clock_seconds { format!(":{:02}", p.s) } else { String::new() };
+    let time = if items.clock_24h {
+        format!("{:02}:{:02}{}", p.h, p.mi, sec)
+    } else {
+        let h12 = match p.h % 12 { 0 => 12, h => h };
+        format!("{:02}:{:02}{} {}", h12, p.mi, sec, if p.h < 12 { "AM" } else { "PM" })
     };
-    std::process::Command::new("date")
-        .arg(fmt)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    format!("{} {:2} {}  {}", WD[p.wday], p.d, MO[(p.m - 1) as usize], time)
 }
 
 impl Panel {
@@ -2167,7 +2170,12 @@ fn main() {
         let event = match panel.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(if menu_animating { panel.theme.metrics.frame_interval_ms(panel.theme.metrics.reduced_performance(markhor_x11::comp_off(&panel.conn, panel.root))) } else { 30 }));
+                // Block on the X socket (perf 2026-12-23):
+                // menu clicks wake instantly; idle timeout
+                // 100 ms still lands clock/config changes
+                // imperceptibly (was a 30 ms sleep loop).
+                let wait = if menu_animating { panel.theme.metrics.frame_interval_ms(panel.theme.metrics.reduced_performance(markhor_x11::comp_off(&panel.conn, panel.root))) } else { 100 };
+                markhor_x11::wait_readable(&panel.conn, wait);
                 continue;
             }
             Err(_) => break,
