@@ -11,7 +11,7 @@
 #   (see docs/MULTI-ARCH.md; create one with scripts/make-sysroot.sh).
 #   The native architecture also builds against a sysroot when one
 #   exists (MARKHOR_SYSROOT set, or ~/workspace/multiarch-sysroots/
-#   <arch> present): the 0.1.4 amd64 release is built that way
+#   <arch> present): the 0.1.4/0.1.4.1 amd64 releases are built that way
 #   against bookworm, so its required symbols stay at bookworm's
 #   level (only markhor-session keeps weak GLIBC_2.39 pidfd refs
 #   from Rust std; see docs/MULTI-ARCH.md).
@@ -26,9 +26,11 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 
-VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-# 0.1 scheme: Cargo 0.1.0 -> package 0.1 (0.1.1 unchanged)
-VERSION=${VERSION%.0}
+# Single version source: repo-root VERSION (0.1.4.1-style small
+# steps are not Cargo semver; Cargo.toml keeps the 0.1.4 base).
+# markhor_core::version() reads the same file.
+VERSION=$(tr -d ' \t\r\n' < VERSION)
+[ -n "$VERSION" ] || { echo "package.sh: empty VERSION file" >&2; exit 1; }
 ARCH=${1:-$(dpkg --print-architecture)}
 # Debian arch -> Rust target, GNU triplet (linker + multiarch lib
 # dir), and the ELF Machine string readelf must report, so a

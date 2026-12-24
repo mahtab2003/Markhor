@@ -3831,7 +3831,7 @@ impl Files {
             markhor_render::fill_rounded(&ctx, vx as f64, y - 16.0, 110.0, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
             markhor_render::draw_text_box_vcenter(&ctx, vx as f64, y - 16.0, 110.0, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Copy Path", true);
             self.info_hits.push(Hit { x: vx, y: (y - 16.0) as i32, w: 110, h: 26, action: "info:copy-path".into() });
-            y += 24.0;
+            y += m.spacing_xl as f64;
             // Open With chooser: real apps for the mime type first,
             // then other installed apps; choosing persists the
             // default to mimeapps.list. v0.0.100: the full list
@@ -3839,7 +3839,7 @@ impl Files {
             // scrolling in row units with a gutter thumb.
             if !is_dir {
                 markhor_render::draw_text_box(&ctx, 20.0, y, info_header_max_w(iw, 20.0, m.spacing_lg), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Open With", false);
-                y += 8.0;
+                y += m.spacing_sm as f64;
                 let apps = merge_open_with(
                     open_with_apps(&mime).into_iter().map(|(_, a)| a).collect(),
                     all_apps(),

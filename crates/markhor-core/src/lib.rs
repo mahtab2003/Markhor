@@ -10,11 +10,17 @@ pub mod widgets;
 
 pub type MarkhorResult<T> = Result<T, String>;
 
-/// User-facing version (0.1 release, 2026-12-17). Cargo needs
-/// full semver (0.1.0); Markhor is versioned 0.1, 0.1.1, 0.2 ...
-/// so a trailing ".0" patch is not shown. 0.1.1 stays 0.1.1.
+/// User-facing / package version: the single source is the
+/// repo-root VERSION file (0.1.4.1, 2026-12-24). Cargo semver
+/// cannot express the four-part 0.1.4.1-style small steps the
+/// owner chose (dpkg ordering 0.1.4 < 0.1.4.1 < 0.1.4.2 < 0.1.5
+/// verified), so Cargo.toml stays at the 0.1.4 semver base and
+/// VERSION is consumed here, by scripts/package.sh and by the
+/// version test below — one file to bump per release.
+pub const DISPLAY_VERSION: &str = include_str!("../../../VERSION");
+
 pub fn version() -> &'static str {
-    display_version(env!("CARGO_PKG_VERSION"))
+    DISPLAY_VERSION.trim()
 }
 
 pub fn display_version(v: &str) -> &str {
@@ -3159,7 +3165,7 @@ mod version_tests {
         assert_eq!(crate::display_version("0.1.0"), "0.1");
         assert_eq!(crate::display_version("0.1.1"), "0.1.1");
         assert_eq!(crate::display_version("0.2.0"), "0.2");
-        assert_eq!(crate::version(), "0.1.4");
+        assert_eq!(crate::version(), "0.1.4.1");
     }
 }
 

@@ -9,10 +9,10 @@ source files.
 
 | Debian arch | Package | Machines | Status |
 |---|---|---|---|
-| `amd64` | `markhor_0.1.4_amd64.deb` | 64-bit PCs | **Works** — the daily-tested build (proof suite, XRDP test server) |
-| `arm64` | `markhor_0.1.4_arm64.deb` | Raspberry Pi 3 / 4 / 5 / Zero 2 W with 64-bit OS, other ARM64 boards/servers | **Built + smoke-tested** under qemu-user; not yet tested on real Pi hardware |
-| `armhf` | `markhor_0.1.4_armhf.deb` | Raspberry Pi 2 / 3 / 4 / 5 with 32-bit OS, other ARMv7 hard-float boards | **Built + smoke-tested** under qemu-user; not yet tested on real Pi hardware |
-| `i386` | `markhor_0.1.4_i386.deb` | 32-bit PCs (i686 and later) | **Built + smoke-tested** under qemu-user; not yet tested on real 32-bit hardware |
+| `amd64` | `markhor_0.1.4.1_amd64.deb` | 64-bit PCs | **Works** — the daily-tested build (proof suite, XRDP test server) |
+| `arm64` | `markhor_0.1.4.1_arm64.deb` | Raspberry Pi 3 / 4 / 5 / Zero 2 W with 64-bit OS, other ARM64 boards/servers | **Built + smoke-tested** under qemu-user; not yet tested on real Pi hardware |
+| `armhf` | `markhor_0.1.4.1_armhf.deb` | Raspberry Pi 2 / 3 / 4 / 5 with 32-bit OS, other ARMv7 hard-float boards | **Built + smoke-tested** under qemu-user; not yet tested on real Pi hardware |
+| `i386` | `markhor_0.1.4.1_i386.deb` | 32-bit PCs (i686 and later) | **Built + smoke-tested** under qemu-user; not yet tested on real 32-bit hardware |
 
 Not supported:
 
@@ -31,11 +31,11 @@ dpkg --print-architecture
 ```
 
 Download the `.deb` whose name ends in that architecture, plus
-`SHA256SUMS-0.1.4`, then:
+`SHA256SUMS-0.1.4.1`, then:
 
 ```sh
-sha256sum -c SHA256SUMS-0.1.4
-sudo apt install ./markhor_0.1.4_<arch>.deb
+sha256sum -c SHA256SUMS-0.1.4.1
+sudo apt install ./markhor_0.1.4.1_<arch>.deb
 ```
 
 Use `apt install ./…`, not `dpkg -i`, so the dependencies
@@ -75,7 +75,7 @@ newer distro would spread that warning to every binary.
   login screen. If the session menu does not offer it, switch
   the Pi to X11 first (`sudo raspi-config` → Advanced Options →
   Wayland → X11), reboot, then choose Markhor.
-- Honest limit: as of 0.1.4 the ARM packages are verified by
+- Honest limit: as of 0.1.4.1 the ARM packages are verified by
   cross-compilation, ELF/dependency checks and running the
   binaries under qemu-user emulation — **not** on a real Pi.
   GPU/Xorg driver behaviour, performance and thermals on Pi
@@ -115,7 +115,7 @@ no foreign code runs. `package.sh` then cross-compiles with the
 sysroot's pkg-config files, links against the sysroot libraries,
 and refuses to stage the package if any binary's ELF machine
 does not match the requested architecture. The native architecture
-uses its sysroot too when one exists — that is how the 0.1.4 amd64
+uses its sysroot too when one exists — that is how the 0.1.4/0.1.4.1 amd64
 release package keeps the bookworm floor.
 
 Smoke-test a cross binary without hardware:

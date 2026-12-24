@@ -333,7 +333,7 @@ are a good guide).
 | `contacts_editor_min_width` | i32 | `304` | Minimum usable Contacts editor-pane width (px; reserved at narrow widths, the sidebar shrinks 1:1 below it so field labels, heading and footer buttons stay readable) |
 | `contacts_empty_max_width` | i32 | `600` | Maximum Contacts empty-state text-box width (px; capped to the pane and centred on it) |
 | `voicememos_empty_max_width` | i32 | `600` | Maximum Voice Notes empty-state text-box width (px; capped to the window and centred on it) |
-| `player_empty_max_width` | i32 | `600` | Maximum Player empty-state text-box width (px; capped to the window and centred on it) |
+| `player_empty_max_width` | i32 | `600` | Maximum Player empty-state text-box width (px; capped to the video stage and centred in it) |
 | `maps_actions_max_width` | i32 | `792` | Maximum Maps actions-row backing-pill width (px; capped to the window, buttons shrink inside it) |
 | `contacts_avatar_size` | i32 | `32` | Contacts list avatar diameter (px) |
 | `contacts_avatar_detail_size` | i32 | `56` | Contacts detail avatar diameter (px) |

@@ -131,7 +131,10 @@ for path in sorted(ROOT.glob("crates/markhor-*/src/*.rs")):
                 if float(val) not in SCALE:
                     offscale[app] += 1
         for var, _val in re.findall(r"let mut (\w+) = (\d+(?:\.\d+)?);", src):
-            if var in GEO_VARS or var.endswith(("_y", "_x")):
+            # 0.1.4.1: a zero initial offset is an accumulator
+            # origin, not a spacing literal (Notes y/x/cx = 0
+            # tripped the ceiling with no geometry involved).
+            if float(_val) != 0 and (var in GEO_VARS or var.endswith(("_y", "_x"))):
                 init[app] += 1
     if app == "markhor-theme":
         continue

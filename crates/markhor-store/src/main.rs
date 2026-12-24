@@ -471,7 +471,7 @@ fn load_installed_apps() -> Vec<InstalledApp> {
                 exec: a.exec.clone(),
                 entry: a.clone(),
                 pkg: "markhor".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: markhor_core::version().into(),
                 size_kb: 0,
                 local: true,
             });

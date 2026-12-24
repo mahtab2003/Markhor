@@ -1,16 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! markhor-player — Player for Markhor (v0.0.10, H1).
+//! markhor-player — Player for Markhor.
 //!
-//! A QuickTime-style video player: ffplay renders the video in
-//! its own window (ffplay has no embed mode — stated honestly in
-//! the UI), while this window is the control surface: open a
-//! file (argument, or the path field), play/pause (SIGSTOP /
-//! SIGCONT like markhor-music), stop, and a seek bar (restart at the
-//! target offset). Position and duration come from ffplay's
-//! status stream, or — under mpv, whose --no-terminal silences
-//! that stream entirely — from mpv's JSON IPC socket
-//! (get_property time-pos / duration), the interface mpv
-//! documents for other programs.
+//! A QuickTime-style video player with ONE window (owner
+//! verdict 2026-12-24: integrated controls, not a separate
+//! playback window). The video stage is a child window of
+//! this window and every control — play/pause, seek bar +
+//! clock, volume/mute, fullscreen, open file/URL, playlist,
+//! recents, chapters, subtitles, speed — lives in this
+//! window around it. Clicking the video toggles pause
+//! (double-click: fullscreen); Space/K, arrows/J/L, M, F
+//! and Esc drive playback from the keyboard.
+//!
+//! Backends render into the stage: mpv via its documented
+//! `--wid` embedding (OSC and mpv key bindings off, so our
+//! controls are the only ones), ffplay by reparenting its
+//! SDL window into the stage (SDL_WINDOWID is ignored by
+//! ffplay 9.1 — measured 2026-12-24 — so the window is
+//! found by _NET_WM_PID and adopted; it can be visible as
+//! a separate window for the fraction of a second before
+//! adoption). An input-only overlay above the stage routes
+//! clicks/wheel to this app, never to the backend.
+//! Play/pause is SIGSTOP/SIGCONT (like markhor-music);
+//! seek/volume/speed/subtitle changes restart the backend
+//! at the current position, preserving paused. Position
+//! and duration come from ffplay's status stream, or —
+//! under mpv, whose --no-terminal silences that stream
+//! entirely — from mpv's JSON IPC socket (get_property
+//! time-pos / duration).
 //! Files opens videos here by default (video mime types are
 //! also registered in markhor-player.desktop).
 
@@ -31,6 +47,7 @@ struct Store {
     playlist: Vec<String>,
     speed: f64,
     volume: i32,
+    muted: bool,
     fullscreen: bool,
 }
 
@@ -46,6 +63,7 @@ fn load_store() -> Store {
         playlist: arr("playlist"),
         speed: v.get("speed").and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.25, 3.0),
         volume: v.get("volume").and_then(|x| x.as_i64()).unwrap_or(80).clamp(0, 100) as i32,
+        muted: v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false),
         fullscreen: v.get("fullscreen").and_then(|x| x.as_bool()).unwrap_or(false),
     }
 }
@@ -53,7 +71,7 @@ fn load_store() -> Store {
 fn save_store(st: &Store) {
     markhor_appkit::save_json(&store_path(), &serde_json::json!({
         "recents": st.recents, "playlist": st.playlist, "speed": st.speed,
-        "volume": st.volume, "fullscreen": st.fullscreen,
+        "volume": st.volume, "muted": st.muted, "fullscreen": st.fullscreen,
     }));
 }
 
@@ -176,21 +194,29 @@ fn next_sub_sel(sel: Option<usize>, tracks: usize) -> Option<usize> {
     }
 }
 
-/// The mpv command line (without argv[0]). `--sid` carries
-/// the per-type mpv track ID; `--no-terminal` silences mpv's
-/// terminal status line completely, so position/duration are
-/// read over the JSON IPC socket at `ipc_path` instead of
-/// being parsed from stderr (which stays empty under mpv).
-fn mpv_args(speed: f64, volume: i32, fullscreen: bool, seek: f64, sub: Option<&SubtitleTrack>, ipc_path: &str, src: &str) -> Vec<String> {
+/// The mpv command line (without argv[0]). `--wid` embeds
+/// mpv's video into our stage child window (the documented
+/// embedding interface); `--osc=no` and
+/// `--input-default-bindings=no` keep mpv's own controls
+/// out — this window's controls are the only ones.
+/// `--force-window=yes` gives audio-only files a stage
+/// surface too. `--sid` carries the per-type mpv track ID;
+/// `--no-terminal` silences mpv's terminal status line
+/// completely, so position/duration are read over the JSON
+/// IPC socket at `ipc_path` instead of being parsed from
+/// stderr (which stays empty under mpv). Fullscreen is
+/// this window's state, never the backend's.
+fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleTrack>, ipc_path: &str, src: &str) -> Vec<String> {
     let mut a = vec![
         "--no-terminal".to_string(),
+        format!("--wid={}", wid),
+        "--osc=no".to_string(),
+        "--input-default-bindings=no".to_string(),
+        "--force-window=yes".to_string(),
         format!("--input-ipc-server={}", ipc_path),
         format!("--speed={}", speed),
         format!("--volume={}", volume),
     ];
-    if fullscreen {
-        a.push("--fullscreen".to_string());
-    }
     if seek > 0.5 {
         a.push(format!("--start={:.1}", seek));
     }
@@ -200,6 +226,73 @@ fn mpv_args(speed: f64, volume: i32, fullscreen: bool, seek: f64, sub: Option<&S
     }
     a.push(src.to_string());
     a
+}
+
+/// The ffplay command line (without argv[0]). ffplay has
+/// no embed option and ignores SDL_WINDOWID (measured
+/// 2026-12-24, ffplay 9.1), so it starts at the stage size
+/// borderless and its window is adopted into the stage by
+/// _NET_WM_PID (see Player::try_embed). `-x/-y` only set
+/// the initial size; later stage resizes configure the
+/// adopted window and SDL scales the video (letterboxed).
+fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, srt_sidecar: Option<&str>, src: &str) -> Vec<String> {
+    let mut a = vec![
+        "-autoexit".to_string(), "-loglevel".to_string(), "info".to_string(),
+        "-noborder".to_string(),
+        "-x".to_string(), stage_w.max(1).to_string(),
+        "-y".to_string(), stage_h.max(1).to_string(),
+        "-window_title".to_string(), "Player".to_string(),
+    ];
+    if seek > 0.5 {
+        a.push("-ss".to_string());
+        a.push(format!("{:.1}", seek));
+    }
+    a.push("-volume".to_string());
+    a.push(volume.clamp(0, 100).to_string());
+    if (speed - 1.0).abs() > 0.01 {
+        a.push("-vf".to_string());
+        a.push(format!("setpts=PTS/{:.2}", speed));
+        a.push("-af".to_string());
+        a.push(format!("atempo={:.2}", speed.clamp(0.5, 2.0)));
+    }
+    // ffplay cannot select embedded subtitle streams; an
+    // external .srt sidecar is burned via the subtitles
+    // filter when subtitles are on. A speed filter and the
+    // subtitles filter cannot both ride -vf; subtitles win
+    // (the previous behaviour, kept honest in the status).
+    if let Some(srt) = srt_sidecar {
+        if let Some(i) = a.iter().position(|x| x == "-vf") {
+            a[i + 1] = format!("subtitles={}", srt.replace(':', "\\:"));
+        } else {
+            a.push("-vf".to_string());
+            a.push(format!("subtitles={}", srt.replace(':', "\\:")));
+        }
+    }
+    a.push(src.to_string());
+    a
+}
+
+/// Volume actually sent to the backend: mute wins, the
+/// slider value is kept for unmute.
+fn effective_volume(volume: i32, muted: bool) -> i32 {
+    if muted { 0 } else { volume.clamp(0, 100) }
+}
+
+/// Seek-by-seconds target, clamped inside the media (a
+/// forward seek past the end lands just before it, never
+/// past it, so the backend does not instantly finish).
+fn seek_target(pos: f64, delta: f64, dur: f64) -> f64 {
+    if dur <= 0.0 {
+        return (pos + delta).max(0.0);
+    }
+    (pos + delta).clamp(0.0, (dur - 0.5).max(0.0))
+}
+
+/// Which root child is the backend's window: the one whose
+/// _NET_WM_PID is the spawned child pid. Pure selection so
+/// the adoption rule is testable without an X server.
+fn embed_candidate<'a>(windows: &'a [(u32, Option<u32>)], pid: u32) -> Option<u32> {
+    windows.iter().find(|(_, p)| *p == Some(pid)).map(|(w, _)| *w)
 }
 
 /// One JSON IPC get_property request line. request_id 1 is
@@ -381,25 +474,66 @@ fn chapter_step(chapters: &[Chapter], pos: f64, dir: i32) -> Option<usize> {
     }
 }
 
-/// Y of the Playlist/Recent/Chapters headings; the lists scene
-/// node starts here and the status line owns the bottom 34px.
-const LIST_HEADING_Y: i32 = 292;
-
-/// S13-242: headings were pinned at 292 while the path,
-/// seek, transport and volume rows above grew with text,
-/// so at 20 pt everything stacked into the lists.
-fn list_heading_y(m: &markhor_theme::Metrics) -> i32 {
-    LIST_HEADING_Y + (m.font_size - 11.0).max(0.0) as i32 * 5
-}
 fn player_d(m: &markhor_theme::Metrics) -> i32 { (m.font_size - 11.0).max(0.0) as i32 }
+
+/// Integrated single-window layout (2026-12-24): header
+/// (title + path field), name line, the video STAGE (a
+/// child window the backend renders into), then seek bar
+/// + clock, transport row, volume row, the three list
+/// columns and the status line — all in this one window.
+/// The stage takes the height left after reserving the
+/// control rows and a minimum list area, so a taller
+/// window means a bigger picture first. Fullscreen hides
+/// header/lists/status: stage fills the window above the
+/// same control rows. Pure; painting, hit rects, the
+/// stage child windows and the scene nodes all read this
+/// one geometry so they can never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    stage_x: i32, stage_y: i32, stage_w: i32, stage_h: i32,
+    seek_y: i32, transport_y: i32, volume_y: i32, lists_y: i32,
+}
+
+fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics, fullscreen: bool) -> Layout {
+    let (w, h) = (w.max(0), h.max(0));
+    let bh = m.button_height.max(20);
+    if fullscreen {
+        // Control bar: seek row, transport, volume, status.
+        let controls = 26 + bh + 8 + bh + 28;
+        let stage_h = (h - controls).max(0);
+        let seek_y = stage_h + 8;
+        return Layout {
+            stage_x: 0, stage_y: 0, stage_w: w, stage_h,
+            seek_y, transport_y: seek_y + 26,
+            volume_y: seek_y + 26 + bh + 8, lists_y: (h - 20).max(0),
+        };
+    }
+    let stage_y = 124 + player_d(m) * 2;
+    // Below the stage: seek row + transport + volume +
+    // heading gap, a minimum list area, the status line.
+    let below = 26 + bh + 8 + bh + 18;
+    let stage_h = (h - stage_y - below - 168 - 34).clamp(120, 620);
+    let seek_y = stage_y + stage_h + 10;
+    Layout {
+        stage_x: 24, stage_y, stage_w: (w - 48).max(0), stage_h,
+        seek_y, transport_y: seek_y + 26,
+        volume_y: seek_y + 26 + bh + 8,
+        lists_y: seek_y + 26 + bh + 8 + bh + 18,
+    }
+}
+
+/// Seek track geometry: full width minus the clock box
+/// ("0:04 / 2:00") at its right. Shared by painting, the
+/// drag handlers and the scene hash.
+fn seek_track(w: i32) -> (i32, i32) {
+    (24, (w - 48 - 140).max(0))
+}
 
 /// Geometry of the three list columns, shared by painting, the
 /// wheel handler and the scene-version hash so they can never
-/// disagree. Columns are the existing layout: 24px margins,
-/// 16px gutters, rows starting 22px below the heading with the
-/// row rect 3px above the text baseline (at 860x560 with the
-/// default 28px row height: col_w=260, text x=24/300/576, row
-/// area y=311..526, 7 fully visible rows).
+/// disagree. Columns: 24px margins, 16px gutters, rows
+/// starting 22px below the heading (the layout's lists_y)
+/// with the row rect 3px above the text baseline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ColumnGeometry {
     col_w: i32,
@@ -417,14 +551,13 @@ struct ColumnGeometry {
     visible: usize,
 }
 
-fn column_geometry(w: i32, h: i32, row_h: i32) -> ColumnGeometry {
+fn column_geometry(w: i32, h: i32, row_h: i32, heading_y: i32) -> ColumnGeometry {
     let col_w = ((w - 48 - 32) / 3).max(80);
     let col2_x = 24 + col_w + 16;
     let col3_x = col2_x + col_w + 16;
     let row_h = row_h.max(20);
     let step = row_h + 2;
-    let heading_y = LIST_HEADING_Y + (row_h - 28).max(0) * 5;
-    let top = heading_y + 22 + (row_h - 28).max(0) * 2 - 3;
+    let top = heading_y + 22 - 3;
     let bottom = (h - 34 - (row_h - 28).max(0)).max(heading_y);
     let area = (bottom - top).max(0);
     // n rows need n*step - 2 px (no gap after the last row).
@@ -563,65 +696,27 @@ fn seek_frac_at_x(x: i32, px: i32, pw: i32) -> f64 {
 }
 
 
-/// v0.0.195 bounded Player geometry. Audit:
-/// the No Video Open empty state was the last
-/// fixed-600 px empty_state caller, centred at
-/// w/2, so at narrow 480 the box ran -60..540
-/// and the hint clipped at both window edges
-/// (at the default 860 cx 430, box 130..730,
-/// exact). Neighbour audit at narrow/font 17:
-/// the heading painted unbounded toward the
-/// Backend label (fixed x w-220, negative
-/// under 220 wide), the path field width
-/// (w-280) went negative under 280, the
-/// transport row ran to x=832 and the
-/// subtitles/Restart row to 528, the volume
-/// label painted unbounded toward the slider,
-/// and name/subtitle/status boxes (w-48) and
-/// the seek bar (w-2*spacing_xl) could go
-/// negative. Now the empty box is capped at
-/// player_empty_max_width and centred on the
-/// window (480 box exact-width, cx 240), the
-/// heading ellipsises clear of a boxed
-/// Backend label, the path row keeps its
-/// buttons inside the window while the field
-/// shrinks, transport and subtitles rows
-/// shrink proportionally inside the window
-/// (exact at 860), and neighbour widths clamp
-/// at 0. Pure; PLAYER_EMPTY logs it (shown=1
-/// only with no source open).
+/// Bounded Player geometry (v0.0.195 neighbour audit,
+/// kept): the empty-state box is capped at
+/// player_empty_max_width and centred in the stage, the
+/// heading ellipsises clear of a boxed Backend label, the
+/// path row keeps its buttons inside the window while the
+/// field shrinks, transport and volume rows shrink
+/// proportionally inside the window, and neighbour widths
+/// clamp at 0. Pure; PLAYER_EMPTY logs it (shown=1 only
+/// with no source open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EmptyGeom { cx: i32, cy: i32, w: i32 }
 
-fn player_empty_geom(w: i32, m: &markhor_theme::Metrics) -> EmptyGeom {
-    let w = w.max(0);
-    // Vertical neighbour (seen in the narrow/
-    // font_size 17 proof captures): the hint
-    // wraps to two lines and its second line
-    // sat on the Playlist/Recent/Chapters
-    // headings (LIST_HEADING_Y). Cap cy so a
-    // two-line hint bottom clears the headings
-    // by spacing_xs (exact cy 186 at default
-    // text; 164 at font_size 17).
-    let base_cy = 210 - m.spacing_xl;
-    let cy_max = (list_heading_y(m) - m.spacing_xs - 36 - m.spacing_md
-        - markhor_render::line_height(m, m.heading_font_size).ceil() as i32
-        - m.spacing_xs
-        - (2.0 * markhor_render::line_height(m, m.font_size)).ceil() as i32)
-        .max(0);
+fn player_empty_geom(w: i32, h: i32, m: &markhor_theme::Metrics) -> EmptyGeom {
+    // Centred in the stage: the empty state sits where the
+    // video will, bounded by the stage width.
+    let l = player_layout(w, h, m, false);
     EmptyGeom {
-        cx: w / 2,
-        cy: base_cy.min(cy_max).max(0),
-        w: m.player_empty_max_width.max(0).min(w),
+        cx: l.stage_x + l.stage_w / 2,
+        cy: l.stage_y + l.stage_h / 2,
+        w: m.player_empty_max_width.max(0).min(l.stage_w),
     }
-}
-
-/// Seek clock baseline: exact by+16 at
-/// default text, lifted at large text so the
-/// clock ink clears the transport row (204).
-fn seek_clock_y(m: &markhor_theme::Metrics) -> f64 {
-    184.0_f64.min(
-        204.0 - markhor_render::line_height(m, m.small_font_size) - 2.0)
 }
 
 /// Width past a fixed inset, clamped at 0.
@@ -690,24 +785,27 @@ fn transport_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VolumeGeom {
-    label_max: i32, slider_x: i32, slider_w: i32,
+    mute_x: i32, mute_w: i32,
+    label_x: i32, label_max: i32, slider_x: i32, slider_w: i32,
     sub_x: i32, sub_w: i32, restart_x: i32, restart_w: i32,
 }
 
-/// Volume label + slider + Subtitles +
-/// Restart (exact at 860: label box 78,
-/// slider 110/120, Subtitles 240/170,
-/// Restart 418/110, right edge 528; at 480
-/// the buttons shrink to 127/81 ending 456).
+/// Mute button + volume label + slider + Subtitles +
+/// Restart (exact at 940: Mute 24/84, label 116, slider
+/// 202/120, Subtitles 332/170, Restart 510/110, right
+/// edge 620; narrow windows shrink the buttons).
 fn volume_geom(w: i32, m: &markhor_theme::Metrics) -> VolumeGeom {
     let w = w.max(0);
     let d = player_d(m);
-    let slider_x = (110 + d * 9).min(w);
+    let mute_w = 84 + d * 5;
+    let label_x = (24 + mute_w + 8).min(w);
+    let slider_x = (label_x + 86 + d * 9).min(w);
     let slider_w = m.volume_slider_width.max(0)
         .min(pane_w(pane_w(w, 24), slider_x));
-    let row = bounded_row(w, slider_x + m.volume_slider_width.max(0) + 10, if d > 0 { w } else { 528 }, &[170 + d * 10, 110 + d * 6], m);
+    let row = bounded_row(w, slider_x + m.volume_slider_width.max(0) + 10, if d > 0 { w } else { 620 }, &[170 + d * 10, 110 + d * 6], m);
     VolumeGeom {
-        label_max: pane_w(slider_x, 24 + 8),
+        mute_x: 24.min(w), mute_w,
+        label_x, label_max: pane_w(slider_x, label_x + 8),
         slider_x, slider_w,
         sub_x: row.xs[0], sub_w: row.ws[0],
         restart_x: row.xs[1], restart_w: row.ws[1],
@@ -733,7 +831,23 @@ struct Player {
     backend: &'static str,
     speed: f64,
     volume: i32,
+    muted: bool,
     fullscreen: bool,
+    /// Stage child window the backend renders into, and
+    /// the input-only overlay above it that routes clicks
+    /// and wheel to this app (never to the backend).
+    video_win: x11rb::protocol::xproto::Window,
+    overlay_win: x11rb::protocol::xproto::Window,
+    /// ffplay's adopted window (child of video_win), once
+    /// reparented; mpv creates its own under video_win.
+    embedded: Option<x11rb::protocol::xproto::Window>,
+    /// ffplay pid + adoption deadline while its window has
+    /// not appeared yet.
+    pending_embed: Option<(u32, std::time::Instant)>,
+    pid_atom: Option<x11rb::protocol::xproto::Atom>,
+    last_stage_click: Option<std::time::Instant>,
+    /// Window geometry before a no-WM fullscreen fallback.
+    fs_restore: Option<(i32, i32, i32, i32)>,
     subs: Vec<SubtitleTrack>,
     sub_sel: Option<usize>, // index into subs; None = off
     chapters: Vec<Chapter>,
@@ -754,9 +868,10 @@ struct Player {
     /// when the current chapter changes, so manual wheel
     /// scrolling within a chapter is left alone.
     last_followed_chapter: Option<usize>,
-    /// ffplay's clock restarts at 0 after -ss, so its reported
-    /// position is relative to the seek point; this base makes
-    /// position() absolute (mpv reports absolute, base 0).
+    /// Kept for position() shape; always 0 since 2026-12-24:
+    /// ffplay's status clock is ABSOLUTE after -ss (measured:
+    /// -ss 45 reports ~39.9 at the keyframe, then counts up),
+    /// so the old seek base double-counted every seek.
     pos_base: f64,
     /// v0.0.63: seek-bar drag preview fraction (None = not
     /// dragging); the seek commits once, on release.
@@ -780,8 +895,165 @@ impl Player {
             playlist: self.playlist.clone(),
             speed: self.speed,
             volume: self.volume,
+            muted: self.muted,
             fullscreen: self.fullscreen,
         });
+    }
+
+    fn layout(&self) -> Layout {
+        player_layout(self.w, self.h, &self.theme.metrics, self.fullscreen)
+    }
+
+    fn columns(&self) -> ColumnGeometry {
+        column_geometry(self.w, self.h, self.theme.metrics.list_row_height, self.layout().lists_y)
+    }
+
+    /// Place/map the stage child windows for the current
+    /// layout and playback state. The stage is mapped only
+    /// while a backend is running (its video fills it);
+    /// stopped, the parent paints the black stage + hint.
+    /// The overlay is raised above the video so clicks and
+    /// wheel land here, not in mpv/ffplay.
+    fn sync_stage_windows(&mut self) {
+        use x11rb::protocol::xproto::ConfigureWindowAux;
+        let l = self.layout();
+        let aux = ConfigureWindowAux::new()
+            .x(l.stage_x).y(l.stage_y)
+            .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32);
+        let _ = self.conn.configure_window(self.video_win, &aux);
+        let _ = self.conn.configure_window(self.overlay_win, &aux);
+        if let Some(ew) = self.embedded {
+            let _ = self.conn.configure_window(ew, &ConfigureWindowAux::new()
+                .x(0).y(0)
+                .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32));
+        }
+        if self.child.is_some() {
+            let _ = self.conn.map_window(self.video_win);
+            let _ = self.conn.map_window(self.overlay_win);
+            let _ = self.conn.configure_window(self.overlay_win,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE));
+        } else {
+            let _ = self.conn.unmap_window(self.overlay_win);
+            let _ = self.conn.unmap_window(self.video_win);
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Adopt ffplay's window into the stage. ffplay ignores
+    /// SDL_WINDOWID (measured), so its top-level window is
+    /// found by _NET_WM_PID and reparented; until it
+    /// appears (usually well under a second) this retries
+    /// each event-loop tick. If it never appears, playback
+    /// honestly continues in ffplay's own window and the
+    /// status says so — never a silent separate window.
+    fn try_embed(&mut self) {
+        let Some((pid, deadline)) = self.pending_embed else { return };
+        if self.child.is_none() {
+            self.pending_embed = None;
+            return;
+        }
+        let root = self.conn.setup().roots[0].root;
+        let atom = match self.pid_atom {
+            Some(a) => a,
+            None => {
+                let a = self.conn.intern_atom(false, b"_NET_WM_PID")
+                    .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+                self.pid_atom = Some(a);
+                a
+            }
+        };
+        let mut windows: Vec<(u32, Option<u32>)> = Vec::new();
+        if atom != 0 {
+            if let Ok(tree) = self.conn.query_tree(root) {
+                if let Ok(tree) = tree.reply() {
+                    for w in tree.children {
+                        let pid_of = self.conn.get_property(false, w, atom,
+                                x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1)
+                            .ok().and_then(|c| c.reply().ok())
+                            .and_then(|r| r.value32().and_then(|mut v| v.next()));
+                        windows.push((w, pid_of));
+                    }
+                }
+            }
+        }
+        if let Some(ew) = embed_candidate(&windows, pid) {
+            let l = self.layout();
+            let _ = self.conn.reparent_window(ew, self.video_win, 0, 0);
+            let _ = self.conn.configure_window(ew,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(0).y(0)
+                    .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32));
+            let _ = self.conn.map_window(ew);
+            self.embedded = Some(ew);
+            self.pending_embed = None;
+            self.sync_stage_windows();
+            println!("PLAYER_EMBED backend=ffplay win={:#x} stage={}x{}", ew, l.stage_w, l.stage_h);
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            self.pending_embed = None;
+            self.status = "Playing in ffplay's own window — embedding failed".into();
+            println!("PLAYER_EMBED_FAILED backend=ffplay pid={}", pid);
+            self.draw();
+        }
+    }
+
+    /// Fullscreen is THIS window's state (EWMH request to
+    /// the WM; markhor-wm honours it). With no WM (bare
+    /// Xvfb) fall back to sizing the window to the screen
+    /// and restoring the old geometry on exit. The backend
+    /// is never restarted: the stage simply grows.
+    fn set_fullscreen(&mut self, on: bool) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        self.save();
+        let root = self.conn.setup().roots[0].root;
+        let atom = |name: &[u8]| self.conn.intern_atom(false, name)
+            .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        let wm_check = atom(b"_NET_SUPPORTING_WM_CHECK");
+        let has_wm = wm_check != 0 && self.conn.get_property(false, root, wm_check,
+                x11rb::protocol::xproto::AtomEnum::WINDOW, 0, 1)
+            .ok().and_then(|c| c.reply().ok())
+            .map(|r| r.value_len > 0).unwrap_or(false);
+        if has_wm {
+            let state = atom(b"_NET_WM_STATE");
+            let fs = atom(b"_NET_WM_STATE_FULLSCREEN");
+            if state != 0 && fs != 0 {
+                let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+                    32, self.win, state,
+                    [if on { 1 } else { 0 }, fs, 0, 1, 0]);
+                let _ = self.conn.send_event(false, root,
+                    x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                        | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                    ev);
+            }
+        } else if on {
+            if let Ok(g) = self.conn.get_geometry(self.win) {
+                if let Ok(g) = g.reply() {
+                    self.fs_restore = Some((g.x as i32, g.y as i32, g.width as i32, g.height as i32));
+                }
+            }
+            let (sw, sh) = self.conn.get_geometry(root)
+                .ok().and_then(|c| c.reply().ok())
+                .map(|g| (g.width as u32, g.height as u32)).unwrap_or((1280, 720));
+            let _ = self.conn.configure_window(self.win,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(0).y(0).width(sw).height(sh));
+            self.w = sw as i32;
+            self.h = sh as i32;
+        } else if let Some((x, y, w, h)) = self.fs_restore.take() {
+            let _ = self.conn.configure_window(self.win,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(x).y(y).width(w.max(1) as u32).height(h.max(1) as u32));
+            self.w = w;
+            self.h = h;
+        }
+        println!("PLAYER_FULLSCREEN on={} wm={}", on, has_wm);
+        self.status = if on { "Fullscreen — Esc or F to exit".into() } else { "Fullscreen off".into() };
+        self.sync_stage_windows();
+        self.draw();
     }
 
     fn open_source(&mut self, src: &str, autoplay: bool) {
@@ -838,7 +1110,7 @@ impl Player {
         // the position stream restarting at the seek point
         // cannot bounce the list back to chapter 0.
         self.last_followed_chapter = Some(i);
-        let g = column_geometry(self.w, self.h, self.theme.metrics.list_row_height);
+        let g = self.columns();
         if g.visible > 0 {
             let next = follow_offset(self.scroll_chapters, i, self.chapters.len(), g.visible);
             if next != self.scroll_chapters {
@@ -891,6 +1163,10 @@ impl Player {
             println!("PLAYER_UNPLAYABLE src={} reason={}", src, reason);
             return;
         }
+        // Integrated stage: map it before spawning so the
+        // backend's first frame lands inside this window.
+        let l = self.layout();
+        let vol = effective_volume(self.volume, self.muted);
         let mut ipc_path: Option<std::path::PathBuf> = None;
         let mut cmd = if self.backend == "mpv" {
             static IPC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -902,33 +1178,16 @@ impl Player {
             let _ = std::fs::remove_file(&path);
             let sub = self.sub_sel.and_then(|i| self.subs.get(i));
             let mut c = Command::new("mpv");
-            c.args(mpv_args(self.speed, self.volume, self.fullscreen, seek, sub, &path.to_string_lossy(), &src));
+            c.args(mpv_args(self.speed, vol, self.video_win, seek, sub, &path.to_string_lossy(), &src));
             ipc_path = Some(path);
             c
         } else {
+            let sidecar = if self.sub_sel.is_some() {
+                let p = std::path::PathBuf::from(&src).with_extension("srt");
+                if p.exists() { Some(p.to_string_lossy().to_string()) } else { None }
+            } else { None };
             let mut c = Command::new("ffplay");
-            c.arg("-autoexit").arg("-loglevel").arg("info");
-            if self.fullscreen {
-                c.arg("-fs");
-            }
-            if seek > 0.5 {
-                c.arg("-ss").arg(format!("{:.1}", seek));
-            }
-            c.arg("-volume").arg(self.volume.to_string());
-            if (self.speed - 1.0).abs() > 0.01 {
-                c.arg("-vf").arg(format!("setpts=PTS/{:.2}", self.speed));
-                c.arg("-af").arg(format!("atempo={:.2}", self.speed.clamp(0.5, 2.0)));
-            }
-            // ffplay cannot select embedded subtitle streams; an
-            // external .srt sidecar is burned via the subtitles
-            // filter when subtitles are on.
-            if self.sub_sel.is_some() {
-                let sidecar = std::path::PathBuf::from(&src).with_extension("srt");
-                if sidecar.exists() {
-                    c.arg("-vf").arg(format!("subtitles={}", sidecar.to_string_lossy().replace(':', "\\:")));
-                }
-            }
-            c.arg(&src);
+            c.args(ffplay_args(self.speed, vol, seek, l.stage_w, l.stage_h, sidecar.as_deref(), &src));
             c
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -958,15 +1217,23 @@ impl Player {
             if let Some(path) = ipc_path.take() {
                 spawn_mpv_ipc(path, self.state.clone());
             }
+            let pid = child.id();
             self.child = Some(child);
             self.paused = false;
+            // mpv embeds itself via --wid; ffplay's window
+            // is adopted by try_embed on the next ticks.
+            self.embedded = None;
+            self.pending_embed = if self.backend == "ffplay" {
+                Some((pid, std::time::Instant::now() + std::time::Duration::from_secs(5)))
+            } else { None };
+            self.sync_stage_windows();
+            self.try_embed();
             let dur = self.state.lock().unwrap().1;
-            self.pos_base = if self.backend == "ffplay" { seek } else { 0.0 };
-            *self.state.lock().unwrap() =
-                (if self.backend == "ffplay" { 0.0 } else { seek }, dur);
-            self.status = format!("Playing via {} (video in the {} window)", self.backend, self.backend);
+            self.pos_base = 0.0;
+            *self.state.lock().unwrap() = (seek, dur);
+            self.status = format!("Playing via {} — Space pause, F fullscreen, M mute", self.backend);
             let sid = self.sub_sel.and_then(|i| self.subs.get(i)).map(|t| t.mpv_sid.to_string()).unwrap_or_else(|| "no".into());
-            println!("PLAYER_PLAY src={} backend={} sid={} speed={} volume={} fullscreen={}", src, self.backend, sid, self.speed, self.volume, self.fullscreen);
+            println!("PLAYER_PLAY src={} backend={} sid={} speed={} volume={} muted={} fullscreen={} stage={}x{} wid={:#x}", src, self.backend, sid, self.speed, self.volume, self.muted, self.fullscreen, l.stage_w, l.stage_h, self.video_win);
         }
     }
 
@@ -976,6 +1243,9 @@ impl Player {
             let _ = c.wait();
         }
         self.paused = false;
+        self.embedded = None;
+        self.pending_embed = None;
+        self.sync_stage_windows();
     }
 
     fn toggle_pause(&mut self) {
@@ -983,7 +1253,41 @@ impl Player {
             let sig = if self.paused { "CONT" } else { "STOP" };
             let _ = Command::new("kill").arg(format!("-{}", sig)).arg(c.id().to_string()).status();
             self.paused = !self.paused;
+            let (pos, dur) = self.position();
+            self.status = if self.paused {
+                format!("Paused at {} / {}", fmt_t(pos), fmt_t(dur))
+            } else {
+                "Playing".into()
+            };
+            println!("PLAYER_PAUSE paused={} position={:.1}", self.paused, pos);
         }
+    }
+
+    /// Seek by seconds (arrow keys, J/L, menu), preserving
+    /// paused; from stopped it starts playback at the target.
+    fn seek_by(&mut self, delta: f64) {
+        if self.source.is_none() {
+            self.status = "Open a file first".into();
+            return;
+        }
+        let (pos, dur) = self.position();
+        let target = seek_target(pos, delta, dur);
+        let was_paused = self.paused;
+        self.play(target);
+        if was_paused {
+            self.toggle_pause();
+        }
+        println!("PLAYER_SEEK_BY delta={:.0} position={:.1} duration={:.1} paused={}", delta, target, dur, self.paused);
+        self.draw();
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.save();
+        println!("PLAYER_MUTE muted={} volume={}", self.muted, self.volume);
+        self.status = if self.muted { "Muted".into() } else { format!("Volume {}%", self.volume) };
+        self.restart_in_place();
+        self.draw();
     }
 
     fn position(&self) -> (f64, f64) {
@@ -998,7 +1302,7 @@ impl Player {
     /// chapter steps bring it into view without fighting
     /// manual wheel scrolling frame after frame.
     fn sync_list_scroll(&mut self) {
-        let g = column_geometry(self.w, self.h, self.theme.metrics.list_row_height);
+        let g = self.columns();
         self.scroll_playlist = clamp_scroll_offset(self.scroll_playlist, self.playlist.len(), g.visible);
         self.scroll_recent = clamp_scroll_offset(self.scroll_recent, self.recents.len(), g.visible);
         self.scroll_chapters = clamp_scroll_offset(self.scroll_chapters, self.chapters.len(), g.visible);
@@ -1023,7 +1327,7 @@ impl Player {
     /// Mouse wheel over a list column scrolls that column
     /// only (X11 buttons 4/5, scroll tokens via scroll_factor).
     fn wheel(&mut self, x: i32, y: i32, detail: u8) {
-        let g = column_geometry(self.w, self.h, self.theme.metrics.list_row_height);
+        let g = self.columns();
         let Some(col) = g.column_at(x, y) else { return };
         let rows = wheel_rows(detail, self.theme.metrics.scroll_factor());
         let (name, offset, len) = match col {
@@ -1063,7 +1367,7 @@ impl Player {
     /// before row hits so the gutter strip cannot be stolen.
     fn scrollbar_press(&mut self, x: i32, y: i32) -> bool {
         let m = self.theme.metrics.clone();
-        let g = column_geometry(self.w, self.h, m.list_row_height);
+        let g = self.columns();
         for col in 0..3 {
             let (name, offset, len) = self.column_state(col);
             let max = max_scroll_offset(len, g.visible);
@@ -1089,15 +1393,15 @@ impl Player {
         false
     }
 
-    /// v0.0.47: retained-scene draw. Nodes: backdrop /
-    /// header (title, backend, path field, Open/Add) /
-    /// stage (source, seek bar, transport, volume) /
-    /// lists (playlist, recents, chapters) / status.
-    /// Path typing repaints the header only; transport and
-    /// volume the stage (+status); playlist edits the
-    /// lists (+status); playback progress the stage only;
-    /// an unchanged frame paints/presents 0. Playback,
-    /// probing and the store are untouched.
+    /// Retained-scene draw. Nodes: backdrop / header
+    /// (title, backend, path field, Open/Add, name line) /
+    /// stage+controls (video stage backdrop, seek bar +
+    /// clock, transport, volume/mute) / lists (playlist,
+    /// recents, chapters) / status. The video itself is a
+    /// child window above the stage backdrop; the parent
+    /// never paints frames. Path typing repaints the
+    /// header only; playback progress the stage node only;
+    /// an unchanged frame paints/presents 0.
     fn draw(&mut self) {
         self.sync_list_scroll();
         let m = self.theme.metrics.clone();
@@ -1112,19 +1416,28 @@ impl Player {
             extra(&mut v);
             NodeSpec::new(id, b, v.finish())
         };
+        let l = self.layout();
+        let header_h = if self.fullscreen { 0 } else { l.stage_y };
+        let status_h = if self.fullscreen { 20 } else { 34 };
         let mut specs: Vec<NodeSpec> = Vec::new();
         specs.push(base(1, Bounds::new(0, 0, w, h), &|_| {}));
         {
-            let b = Bounds::new(0, 0, w, 96.min(h));
+            let b = Bounds::new(0, 0, w, header_h.min(h));
             let ctl = self.ctl_fp(b);
-            let head = (self.backend, self.path_text.clone(), self.path_c, self.focus_path);
+            let sub_label = match self.sub_sel.and_then(|i| self.subs.get(i)) {
+                Some(t) => t.label.clone(),
+                None => "Off".to_string(),
+            };
+            let head = (self.backend, self.path_text.clone(), self.path_c, self.focus_path,
+                self.fullscreen, self.source.clone().unwrap_or_default(), sub_label, self.subs.len());
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(head.0).str(&head.1).u64(head.2 as u64)
-                    .bool(head.3).bool(caret && head.3);
+                    .bool(head.3).bool(caret && head.3).bool(head.4)
+                    .str(&head.5).str(&head.6).u64(head.7 as u64);
             }));
         }
         {
-            let b = Bounds::new(0, 96, w, (292 - 96).min((h - 96).max(0)));
+            let b = Bounds::new(0, header_h, w, (l.lists_y - header_h).max(0));
             let ctl = self.ctl_fp(b);
             let (pos, dur) = self.position();
             let sub_label = match self.sub_sel.and_then(|i| self.subs.get(i)) {
@@ -1142,19 +1455,21 @@ impl Player {
                 .map(|c| format!("{:.1}", c.start)).collect();
             let stage = (self.source.clone().unwrap_or_default(), self.backend,
                 sub_label, self.subs.len(), fmt_t(shown_pos), fmt_t(dur),
-                ((w - 2 * m.spacing_xl) as f64 * frac) as i32, ticks.join(";"),
+                (seek_track(w).1 as f64 * frac) as i32, ticks.join(";"),
                 self.child.is_some() && !self.paused, self.fullscreen,
                 self.speed, self.vol_drag.unwrap_or(self.volume), self.sub_sel.is_some(),
-                self.seek_drag.map(|f| (f * 1000.0) as i32).unwrap_or(-1));
+                self.seek_drag.map(|f| (f * 1000.0) as i32).unwrap_or(-1),
+                self.muted, l.stage_h, self.child.is_some(), self.paused);
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&stage.0).str(stage.1).str(&stage.2)
                     .u64(stage.3 as u64).str(&stage.4).str(&stage.5)
                     .i32(stage.6).str(&stage.7).bool(stage.8).bool(stage.9)
-                    .f64(stage.10).i32(stage.11).bool(stage.12).i32(stage.13);
+                    .f64(stage.10).i32(stage.11).bool(stage.12).i32(stage.13)
+                    .bool(stage.14).i32(stage.15).bool(stage.16).bool(stage.17);
             }));
         }
         {
-            let b = Bounds::new(0, list_heading_y(&m), w, (h - list_heading_y(&m) - 34).max(0));
+            let b = Bounds::new(0, l.lists_y, w, (h - status_h - l.lists_y).max(0));
             let ctl = self.ctl_fp(b);
             let (pos, _) = self.position();
             let chapters: Vec<String> = self.chapters.iter()
@@ -1164,19 +1479,20 @@ impl Player {
                 self.recents.join(";"), chapters.join(";"),
                 self.source.is_some(),
                 current_chapter(&self.chapters, pos).map(|i| i as i64).unwrap_or(-1),
-                self.scroll_playlist, self.scroll_recent, self.scroll_chapters);
+                self.scroll_playlist, self.scroll_recent, self.scroll_chapters, self.fullscreen);
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&lists.0).i64(lists.1).str(&lists.2)
                     .str(&lists.3).bool(lists.4).i64(lists.5)
-                    .u64(lists.6 as u64).u64(lists.7 as u64).u64(lists.8 as u64);
+                    .u64(lists.6 as u64).u64(lists.7 as u64).u64(lists.8 as u64)
+                    .bool(lists.9);
             }));
         }
         {
-            let b = Bounds::new(0, (h - 34).max(0), w, 34.min(h));
+            let b = Bounds::new(0, (h - status_h).max(0), w, status_h.min(h));
             let ctl = self.ctl_fp(b);
-            let status = self.status.clone();
+            let status = (self.status.clone(), self.fullscreen);
             specs.push(base(5, b, &move |v: &mut VersionBuilder| {
-                v.u64(ctl).str(&status);
+                v.u64(ctl).str(&status.0).bool(status.1);
             }));
         }
         self.hits_painted = false;
@@ -1249,101 +1565,119 @@ impl Player {
 
     fn draw_body(&mut self, ctx: cairo::Context, m: markhor_theme::Metrics, t: markhor_theme::Theme) {
         let (w, h) = (self.w, self.h);
+        let l = self.layout();
         self.hits.clear();
         {
-            markhor_render::set(&ctx, t.colors.c(&t.colors.background));
+            // Fullscreen: black everywhere, stage + control
+            // bar + status only. Normal: theme background.
+            if self.fullscreen {
+                ctx.set_source_rgb(0.0, 0.0, 0.0);
+            } else {
+                markhor_render::set(&ctx, t.colors.c(&t.colors.background));
+            }
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
-            // v0.0.195: bounded geometry for the
-            // empty state and its neighbours
-            // (exact at the default 860).
-            let eg = player_empty_geom(w, &m);
+            let eg = player_empty_geom(w, h, &m);
             let hg = header_geom(w, &m);
             let pg = path_geom(w, &m);
             let tg = transport_geom(w, &m);
             let vg = volume_geom(w, &m);
             let empty_log = format!(
-                "shown={} cx={} cy={} w={} win_w={} backend_x={} path_right={} transport_right={} volume_right={} heading_max={}",
-                if self.source.is_none() { 1 } else { 0 },
+                "shown={} cx={} cy={} w={} win_w={} backend_x={} path_right={} transport_right={} volume_right={} heading_max={} stage={},{},{}x{} fullscreen={}",
+                if self.source.is_none() && !self.fullscreen { 1 } else { 0 },
                 eg.cx, eg.cy, eg.w, w, hg.backend_x,
                 pg.add_x + pg.add_w, tg.xs[7] + tg.ws[7],
-                vg.restart_x + vg.restart_w, hg.heading_max);
+                vg.restart_x + vg.restart_w, hg.heading_max,
+                l.stage_x, l.stage_y, l.stage_w, l.stage_h, self.fullscreen);
             if self.empty_log != empty_log {
                 println!("PLAYER_EMPTY {}", empty_log);
                 self.empty_log = empty_log;
             }
-            markhor_appkit::heading_box(&ctx, 24, 16, hg.heading_max, &m, &t, "Player");
-            markhor_render::draw_text_box(&ctx, hg.backend_x as f64, 24.0, hg.backend_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Backend: {}", self.backend), false);
-            markhor_appkit::text_field(&ctx, &mut self.hits, 24, 58, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://…)", "field:path", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 59, pg.open_w, "Open", false, "open", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 59, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
-            if let Some(src) = &self.source {
-                let name = src.rsplit('/').next().unwrap_or(src).to_string();
-                markhor_render::draw_text_box(&ctx, 24.0, 100.0, pane_w(w, 48) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
-                let sub_label = match self.sub_sel.and_then(|i| self.subs.get(i)) {
-                    Some(t) => t.label.clone(),
-                    None => "Off".to_string(),
-                };
-                markhor_render::draw_text_box(&ctx, 24.0, 128.0, pane_w(w, 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &if self.backend == "none" {
-                        "No player backend installed \u{2014} install mpv or ffmpeg (ffplay) to play this.".to_string()
+            let sub_label = match self.sub_sel.and_then(|i| self.subs.get(i)) {
+                Some(t) => t.label.clone(),
+                None => "Off".to_string(),
+            };
+            if !self.fullscreen {
+                markhor_appkit::heading_box(&ctx, 24, 16, hg.heading_max, &m, &t, "Player");
+                markhor_render::draw_text_box(&ctx, hg.backend_x as f64, 24.0, hg.backend_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Backend: {}", self.backend), false);
+                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 58, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 59, pg.open_w, "Open", false, "open", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 59, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
+                // Name line: file name left, subtitle state right.
+                if let Some(src) = &self.source {
+                    let name = src.rsplit('/').next().unwrap_or(src).to_string();
+                    markhor_render::draw_text_box(&ctx, 24.0, (l.stage_y - 22) as f64, pane_w(w, 48 + 300) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
+                    let right = if self.backend == "none" {
+                        "No backend \u{2014} install mpv or ffmpeg".to_string()
                     } else {
-                        format!("Video plays in the {} window; this is the remote. Subtitles: {} ({} tracks)", self.backend, sub_label, self.subs.len())
-                    }, false);
-                let (pos, dur) = self.position();
-                // v0.0.63: while seek-dragging the bar +
-                // clock preview the drag target; the seek
-                // itself happens once, on release. Track
-                // geometry from the spacing_xl token.
-                let shown_pos = match self.seek_drag {
-                    Some(f) if dur > 0.0 => f * dur,
-                    _ => pos,
-                };
-                let bx = m.spacing_xl as f64;
-                let bw = pane_w(w, 2 * m.spacing_xl) as f64;
-                let by = 168.0;
-                markhor_render::fill_rounded(&ctx, bx, by, bw, 8.0, m.radius_xs, t.colors.c(&t.colors.border));
-                if dur > 0.0 {
-                    let frac = match self.seek_drag {
-                        Some(f) => f,
-                        None => (pos / dur).clamp(0.0, 1.0),
+                        format!("Subtitles: {} ({} tracks)", sub_label, self.subs.len())
                     };
-                    markhor_render::fill_rounded(&ctx, bx, by, bw * frac, 8.0, m.radius_xs, t.colors.c(&t.colors.accent));
-                    // Chapter tick marks across the seek bar.
-                    for c in &self.chapters {
-                        if c.start > 0.0 && c.start < dur {
-                            let tx = bx + bw * (c.start / dur);
-                            markhor_render::fill_rounded(&ctx, tx - 1.0, by - 2.0, 2.0, 12.0, m.radius_xs, t.colors.c(&t.colors.text));
-                        }
+                    markhor_render::draw_text_box(&ctx, (w - 24 - 300) as f64, (l.stage_y - 18) as f64, 300.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &right, false);
+                }
+            }
+            // ---- Video stage (backdrop; the backend's child
+            // window covers this rect while playing) ----
+            if self.source.is_none() && !self.fullscreen {
+                // Empty stage is a surface, not a black hole:
+                // the empty-state ink is theme text.
+                markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
+            } else {
+                ctx.set_source_rgb(0.0, 0.0, 0.0);
+            }
+            ctx.rectangle(l.stage_x as f64, l.stage_y as f64, l.stage_w as f64, l.stage_h as f64);
+            let _ = ctx.fill();
+            if self.child.is_none() {
+                if self.source.is_none() && !self.fullscreen {
+                    markhor_appkit::empty_state_w(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recents below.", eg.cx as f64, eg.cy as f64, eg.w as f64, &m, &t);
+                } else {
+                    // Stopped/finished: honest stage label.
+                    let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No Video Open" };
+                    markhor_render::draw_text_box(&ctx, l.stage_x as f64, (l.stage_y + l.stage_h / 2 - 10) as f64, l.stage_w as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);
+                }
+            }
+            // ---- Seek bar + clock ----
+            let (pos, dur) = self.position();
+            let shown_pos = match self.seek_drag {
+                Some(f) if dur > 0.0 => f * dur,
+                _ => pos,
+            };
+            let (bx, bw) = seek_track(w);
+            let by = l.seek_y + 6;
+            markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64, 8.0, m.radius_xs, t.colors.c(&t.colors.border));
+            if dur > 0.0 {
+                let frac = match self.seek_drag {
+                    Some(f) => f,
+                    None => (pos / dur).clamp(0.0, 1.0),
+                };
+                markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64 * frac, 8.0, m.radius_xs, t.colors.c(&t.colors.accent));
+                for c in &self.chapters {
+                    if c.start > 0.0 && c.start < dur {
+                        let tx = bx as f64 + bw as f64 * (c.start / dur);
+                        markhor_render::fill_rounded(&ctx, tx - 1.0, by as f64 - 2.0, 2.0, 12.0, m.radius_xs, t.colors.c(&t.colors.text));
                     }
                 }
-                self.hits.push_kind(m.spacing_xl, 160, pane_w(w, 2 * m.spacing_xl), 24, "seek", markhor_appkit::HitKind::DividerV);
-                markhor_render::draw_text(&ctx, bx, seek_clock_y(&m), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_t(shown_pos), fmt_t(dur)));
-                let ty = 204 + player_d(&m) * 2;
-                let vy = ty + m.button_height + 8;
-                // Transport row.
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], ty, tg.ws[0], "|‹", false, "prev", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], ty, tg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], ty, tg.ws[2], "Stop", false, "stop", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[3], ty, tg.ws[3], "›|", false, "next", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[4], ty, tg.ws[4], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[5], ty, tg.ws[5], &format!("Speed {}×", self.speed), false, "speed", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[6], ty, tg.ws[6], "‹ Chapter", false, "chapter:prev", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, tg.xs[7], ty, tg.ws[7], "Chapter ›", false, "chapter:next", &m, &t);
-                // Volume + subtitles row. v0.0.64: macOS-style
-                // volume slider (drag, live preview, commit on
-                // release) replaces the +/- step buttons; menu
-                // Volume Up/Down remain.
-                let shown_vol = self.vol_drag.unwrap_or(self.volume);
-                markhor_render::draw_text_box(&ctx, 24.0, (vy + 6) as f64, vg.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
-                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, vg.slider_x, vy, shown_vol, vg.slider_w, &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, vg.sub_x, vy, vg.sub_w, &format!("Subtitles: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, vg.restart_x, vy, vg.restart_w, "Restart", false, "restart", &m, &t);
-            } else {
-                // v0.0.49: centred a spacing_xl higher — at
-                // 210 the hint line sat on the Playlist/
-                // Recent/Chapters headings (ly = 292).
-                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recents below.", eg.cx as f64, eg.cy as f64, eg.w as f64, &m, &t);
             }
+            self.hits.push_kind(bx, l.seek_y, bw, 20, "seek", markhor_appkit::HitKind::DividerV);
+            markhor_render::draw_text_box(&ctx, (bx + bw + 12) as f64, (l.seek_y + 2) as f64, 128.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_t(shown_pos), fmt_t(dur)), false);
+            // ---- Transport row ----
+            let ty = l.transport_y;
+            let vy = l.volume_y;
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], ty, tg.ws[0], "|\u{2039}", false, "prev", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], ty, tg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], ty, tg.ws[2], "Stop", false, "stop", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[3], ty, tg.ws[3], "\u{203a}|", false, "next", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[4], ty, tg.ws[4], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[5], ty, tg.ws[5], &format!("Speed {}\u{d7}", self.speed), false, "speed", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[6], ty, tg.ws[6], "\u{2039} Chapter", false, "chapter:prev", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[7], ty, tg.ws[7], "Chapter \u{203a}", false, "chapter:next", &m, &t);
+            // ---- Volume / mute / subtitles row ----
+            let shown_vol = self.vol_drag.unwrap_or(self.volume);
+            markhor_appkit::button(&ctx, &mut self.hits, vg.mute_x, vy, vg.mute_w, if self.muted { "Unmute" } else { "Mute" }, self.muted, "mute", &m, &t);
+            markhor_render::draw_text_box(&ctx, vg.label_x as f64, (vy + 6) as f64, vg.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
+            markhor_appkit::volume_slider_w(&ctx, &mut self.hits, vg.slider_x, vy, shown_vol, vg.slider_w, &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, vg.sub_x, vy, vg.sub_w, &format!("Subtitles: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, vg.restart_x, vy, vg.restart_w, "Restart", false, "restart", &m, &t);
+            if !self.fullscreen {
             // Playlist / Recent / Chapters: three equal columns
             // (24px margins, 16px gutters; at 860 wide each column
             // is 260px: x = 24, 300, 576). Each column scrolls
@@ -1352,8 +1686,8 @@ impl Player {
             // paints over the headings or status line, and only
             // visible rows get hit rects. A scrollbar track/thumb
             // sits in the gutter, only when the list overflows.
-            let ly = list_heading_y(&m);
-            let g = column_geometry(w, h, m.list_row_height);
+            let ly = l.lists_y;
+            let g = self.columns();
             let (col_w, row_h) = (g.col_w, g.row_h);
             let (col2_x, col3_x) = (g.xs[1], g.xs[2]);
             markhor_render::draw_text(&ctx, 24.0, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Playlist ({})", self.playlist.len()));
@@ -1428,7 +1762,16 @@ impl Player {
                 ctx.restore().unwrap();
                 scrollbar(2, self.chapters.len(), self.scroll_chapters);
             }
-            markhor_render::draw_text_box(&ctx, 24.0, (h - 24) as f64, pane_w(w, 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+            }
+            let status_y = if self.fullscreen { h - 18 } else { h - 24 };
+            // Fullscreen control bar is black in both themes:
+            // status ink must stay light there.
+            let status_color = if self.fullscreen {
+                markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0)
+            } else {
+                t.colors.c(&t.colors.text_secondary)
+            };
+            markhor_render::draw_text_box(&ctx, 24.0, status_y as f64, pane_w(w, 48) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, status_color, &self.status, false);
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
     }
@@ -1438,6 +1781,7 @@ impl Player {
     /// place preserving position/paused.
     fn set_volume(&mut self, v: i32) {
         self.volume = v.clamp(0, 100);
+        self.muted = false;
         self.save();
         println!("PLAYER_VOLUME volume={} paused={}", self.volume, self.paused);
         self.status = format!("Volume {}%", self.volume);
@@ -1456,11 +1800,11 @@ impl Player {
         }
     }
 
-    /// v0.0.63 seek drag geometry (shared press/motion/
-    /// release): track x/width from the spacing_xl token.
+    /// Seek drag geometry (shared press/motion/release):
+    /// the seek_track rect (clock box excluded).
     fn seek_frac(&self, x: i32) -> f64 {
-        let px = self.theme.metrics.spacing_xl;
-        seek_frac_at_x(x, px, self.w - 2 * px)
+        let (px, pw) = seek_track(self.w);
+        seek_frac_at_x(x, px, pw)
     }
 
     /// Commit a seek exactly once (release of a drag, or a
@@ -1581,12 +1925,14 @@ impl Player {
             "next" => self.step(1),
             "prev" => self.step(-1),
             "fullscreen" => {
-                self.fullscreen = !self.fullscreen;
-                self.save();
-                println!("PLAYER_FULLSCREEN on={}", self.fullscreen);
-                self.status = if self.fullscreen { "Fullscreen on (applies to playback window)".into() } else { "Fullscreen off".into() };
-                self.restart_in_place();
+                // This window goes fullscreen; the embedded
+                // stage grows with it, backend untouched.
+                let on = !self.fullscreen;
+                self.set_fullscreen(on);
             }
+            "mute" => self.toggle_mute(),
+            "seek:fwd" => self.seek_by(10.0),
+            "seek:back" => self.seek_by(-10.0),
             "speed" => {
                 let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                 let cur = speeds.iter().position(|x| (x - self.speed).abs() < 0.01).unwrap_or(2);
@@ -1634,6 +1980,9 @@ impl Player {
             items.push(MenuItem::new("Previous Chapter", "ctx:chapter:prev"));
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Add to Playlist", "ctx:add-list"));
+            items.push(MenuItem::new(if self.muted { "Unmute" } else { "Mute" }, "ctx:mute"));
+            items.push(MenuItem::new("Seek Forward 10s", "ctx:seek:fwd"));
+            items.push(MenuItem::new("Seek Back 10s", "ctx:seek:back"));
             items.push(MenuItem::new("Fullscreen", "ctx:fullscreen"));
             items.push(MenuItem::new("Subtitles", "ctx:subtitles"));
             items.push(MenuItem::separator());
@@ -1654,6 +2003,9 @@ impl Player {
             "ctx:chapter:next" => self.act("chapter:next", 0),
             "ctx:chapter:prev" => self.act("chapter:prev", 0),
             "ctx:fullscreen" => self.act("fullscreen", 0),
+            "ctx:mute" => self.act("mute", 0),
+            "ctx:seek:fwd" => self.act("seek:fwd", 0),
+            "ctx:seek:back" => self.act("seek:back", 0),
             "ctx:subtitles" => self.act("subtitles", 0),
             "ctx:add-list" => {
                 if let Some(src) = self.source.clone() {
@@ -1768,13 +2120,24 @@ impl Player {
             }
             return;
         }
+        // Integrated-player keys (QuickTime/VLC shape):
+        // Space/K play-pause, arrows seek 5s (Shift 30s),
+        // J/L seek 10s, M mute, F fullscreen, Esc leaves
+        // fullscreen, N/P next/previous, Up/Down volume.
+        let step = if state & 1 != 0 { 30.0 } else { 5.0 };
         match key {
-            markhor_appkit::Key::Char(' ') => self.act("playpause", 0),
+            markhor_appkit::Key::Char(' ') | markhor_appkit::Key::Char('k') => self.act("playpause", 0),
             markhor_appkit::Key::Char('f') => self.act("fullscreen", 0),
-            markhor_appkit::Key::Right => self.act("next", 0),
-            markhor_appkit::Key::Left => self.act("prev", 0),
+            markhor_appkit::Key::Char('m') => self.act("mute", 0),
+            markhor_appkit::Key::Char('j') => self.seek_by(-10.0),
+            markhor_appkit::Key::Char('l') => self.seek_by(10.0),
+            markhor_appkit::Key::Char('n') => self.act("next", 0),
+            markhor_appkit::Key::Char('p') => self.act("prev", 0),
+            markhor_appkit::Key::Right => self.seek_by(step),
+            markhor_appkit::Key::Left => self.seek_by(-step),
             markhor_appkit::Key::Up => self.act("vol:+", 0),
             markhor_appkit::Key::Down => self.act("vol:-", 0),
+            markhor_appkit::Key::Escape if self.fullscreen => self.set_fullscreen(false),
             _ => {}
         }
     }
@@ -1862,7 +2225,7 @@ fn window_min() -> (i32, i32) {
     let f = markhor_theme::Theme::load().metrics().font_size;
     let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
     let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
-    (mix(680, 1040), mix(520, 650))
+    (mix(700, 1060), mix(580, 700))
 }
 
 fn window_size() -> markhor_appkit::WindowSize {
@@ -1880,11 +2243,32 @@ fn main() {
     let src_arg = args.get(1).cloned().filter(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.starts_with("file://") || std::path::Path::new(a).is_file()
     });
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (140, 80, 820, 540), window_size());
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (110, 50, 940, 740), window_size());
     let theme = LiveTheme::new();
     let backend = backend_name();
     let store = load_store();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    // Integrated stage: video child window + input-only
+    // overlay above it, both unmapped until playback.
+    let stage0 = player_layout(w, h, &theme.metrics, false);
+    let video_win = markhor_x11::create_window_bg(&conn, win,
+        stage0.stage_x as i16, stage0.stage_y as i16,
+        stage0.stage_w.max(1) as u16, stage0.stage_h.max(1) as u16,
+        x11rb::protocol::xproto::EventMask::NO_EVENT, false, Some(0))
+        .expect("player stage window");
+    let overlay_win = {
+        let id = conn.generate_id().expect("overlay id");
+        let aux = x11rb::protocol::xproto::CreateWindowAux::new()
+            .event_mask(x11rb::protocol::xproto::EventMask::BUTTON_PRESS
+                | x11rb::protocol::xproto::EventMask::BUTTON_RELEASE
+                | x11rb::protocol::xproto::EventMask::KEY_PRESS);
+        conn.create_window(0, id, win,
+            stage0.stage_x as i16, stage0.stage_y as i16,
+            stage0.stage_w.max(1) as u16, stage0.stage_h.max(1) as u16,
+            0, x11rb::protocol::xproto::WindowClass::INPUT_ONLY, 0, &aux)
+            .expect("player overlay window");
+        id
+    };
     let mut app = Player {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -1904,7 +2288,17 @@ fn main() {
         backend,
         speed: store.speed,
         volume: store.volume,
-        fullscreen: store.fullscreen,
+        muted: store.muted,
+        // Fullscreen is a live window state, never restored
+        // at launch (the stored flag is kept for compat).
+        fullscreen: false,
+        video_win,
+        overlay_win,
+        embedded: None,
+        pending_embed: None,
+        pid_atom: None,
+        last_stage_click: None,
+        fs_restore: None,
         subs: Vec::new(),
         sub_sel: None,
         chapters: Vec::new(),
@@ -1957,8 +2351,11 @@ fn main() {
             ("Previous Chapter".into(), "chapter:prev".into()),
             ("-".into(), "-".into()),
             ("Playback Speed".into(), "speed".into()),
+            ("Seek Forward 10s".into(), "seek:fwd".into()),
+            ("Seek Back 10s".into(), "seek:back".into()),
             ("Volume Up".into(), "vol:+".into()),
             ("Volume Down".into(), "vol:-".into()),
+            ("Mute".into(), "mute".into()),
             ("Subtitles".into(), "subtitles".into()),
         ]),
         ("Help".into(), vec![("About Player".into(), "about".into())]),
@@ -1971,6 +2368,7 @@ fn main() {
         app.draw();
     }
     loop {
+        app.try_embed();
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -1982,6 +2380,9 @@ fn main() {
             if let Ok(Some(status)) = c.try_wait() {
                 app.child = None;
                 app.paused = false;
+                app.embedded = None;
+                app.pending_embed = None;
+                app.sync_stage_windows();
                 let (pos, dur) = app.position();
                 if !status.success() || (dur == 0.0 && pos == 0.0) {
                     // S13-241: a backend that could not decode
@@ -2060,6 +2461,9 @@ fn main() {
                     app.w = e.width as i32;
                     app.h = e.height as i32;
                     if resized {
+                        // Stage + embedded video follow the
+                        // window (backend scales/letterboxes).
+                        app.sync_stage_windows();
                         app.draw();
                     }
                 }
@@ -2069,7 +2473,7 @@ fn main() {
                 app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
                 // v0.0.66: scrollbar thumb drag scrolls live.
                 if let Some((col, grab, track_y, track_h, thumb_h)) = app.sb_drag {
-                    let g = column_geometry(app.w, app.h, app.theme.metrics.list_row_height);
+                    let g = app.columns();
                     let (name, offset, len) = app.column_state(col);
                     let max = max_scroll_offset(len, g.visible);
                     let next = sb_drag_offset(e.event_y as i32, grab, track_y, track_h, thumb_h, max);
@@ -2080,7 +2484,7 @@ fn main() {
                     }
                 } else if app.vol_drag.is_some() {
                     // v0.0.63/64: live drag previews (no commit).
-                    let v = markhor_appkit::volume_at_x(e.event_x as i32, 110, app.theme.metrics.volume_slider_width);
+                    let v = markhor_appkit::volume_at_x(e.event_x as i32, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
                     if app.vol_drag != Some(v) {
                         app.vol_drag = Some(v);
                         println!("PLAYER_VOLUME_DRAG volume={}", v);
@@ -2099,7 +2503,7 @@ fn main() {
                 // v0.0.66: release ends a scrollbar thumb drag.
                 if e.detail == 1 {
                     if let Some((col, ..)) = app.sb_drag.take() {
-                        let g = column_geometry(app.w, app.h, app.theme.metrics.list_row_height);
+                        let g = app.columns();
                         let (name, offset, len) = app.column_state(col);
                         println!("PLAYER_SB_DRAG_END column={} offset={} max={}",
                             name, offset, max_scroll_offset(len, g.visible));
@@ -2108,11 +2512,42 @@ fn main() {
                 }
                 // v0.0.63/64: commit a drag exactly once.
                 if e.detail == 1 && app.vol_drag.take().is_some() {
-                    let v = markhor_appkit::volume_at_x(e.event_x as i32, 110, app.theme.metrics.volume_slider_width);
+                    let v = markhor_appkit::volume_at_x(e.event_x as i32, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
                     app.set_volume(v);
                 } else if e.detail == 1 && app.seek_drag.take().is_some() {
                     let frac = app.seek_frac(e.event_x as i32);
                     app.seek_to(frac);
+                }
+            }
+            Event::ButtonPress(e) if e.event == app.overlay_win || e.event == app.video_win => {
+                // Clicks on the video land here (input-only
+                // overlay), never in the backend: click =
+                // play/pause, double-click = fullscreen,
+                // right-click = menu, wheel = volume.
+                let _ = app.conn.set_input_focus(
+                    x11rb::protocol::xproto::InputFocus::PARENT, app.win,
+                    x11rb::CURRENT_TIME);
+                app.focus_path = false;
+                match e.detail {
+                    1 => {
+                        let now = std::time::Instant::now();
+                        let double = app.last_stage_click
+                            .map(|t| now.duration_since(t).as_millis() < 400)
+                            .unwrap_or(false);
+                        app.last_stage_click = Some(now);
+                        if double {
+                            app.last_stage_click = None;
+                            println!("PLAYER_STAGE_DOUBLE_CLICK");
+                            app.act("fullscreen", 0);
+                        } else {
+                            println!("PLAYER_STAGE_CLICK");
+                            app.act("playpause", 0);
+                        }
+                    }
+                    3 => app.open_player_menu(e.root_x as i32, e.root_y as i32),
+                    4 => app.act("vol:+", 0),
+                    5 => app.act("vol:-", 0),
+                    _ => {}
                 }
             }
             Event::ButtonPress(e) => {
@@ -2129,7 +2564,7 @@ fn main() {
                     } else if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
                         let x = e.event_x as i32;
                         if action == "volume" {
-                            let v = markhor_appkit::volume_at_x(x, 110, app.theme.metrics.volume_slider_width);
+                            let v = markhor_appkit::volume_at_x(x, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
                             app.vol_drag = Some(v);
                             println!("PLAYER_VOLUME_DRAG volume={}", v);
                             app.draw();
@@ -2268,32 +2703,39 @@ mod tests {
 
     #[test]
     fn column_geometry_at_default_size() {
-        // 860x560, default 28px rows: the pre-scroll layout.
-        let g = column_geometry(860, 560, 28);
-        assert_eq!(g.col_w, 260);
-        assert_eq!(g.xs, [24, 300, 576]);
-        assert_eq!(g.clip_xs, [16, 292, 568]);
-        assert_eq!((g.top, g.bottom, g.row_h, g.step), (311, 526, 28, 30));
-        assert_eq!(g.visible, 7);
-        assert_eq!(g.rows_h(), 208);
-        // Smaller proof geometry and a too-short window.
-        assert_eq!(column_geometry(720, 420, 28).visible, 2);
-        assert_eq!(column_geometry(860, 360, 28).visible, 0);
+        // 940x740 default window, 28px rows, lists heading
+        // from the integrated layout (below stage+controls).
+        let m = markhor_theme::Metrics::default();
+        let l = player_layout(940, 740, &m, false);
+        assert_eq!(l.lists_y, 548);
+        let g = column_geometry(940, 740, 28, l.lists_y);
+        assert_eq!(g.col_w, 286);
+        assert_eq!(g.xs, [24, 326, 628]);
+        assert_eq!(g.clip_xs, [16, 318, 620]);
+        assert_eq!((g.top, g.bottom, g.row_h, g.step), (567, 706, 28, 30));
+        assert_eq!(g.visible, 4);
+        assert_eq!(g.rows_h(), 118);
+        // Minimum window still shows list rows; a too-short
+        // window shows none rather than overlapping controls.
+        let l = player_layout(700, 580, &m, false);
+        assert_eq!(column_geometry(700, 580, 28, l.lists_y).visible, 4);
+        let l = player_layout(720, 420, &m, false);
+        assert_eq!(column_geometry(720, 420, 28, l.lists_y).visible, 0);
         // Row height token floor.
-        assert_eq!(column_geometry(860, 560, 10).row_h, 20);
+        assert_eq!(column_geometry(940, 740, 10, 548).row_h, 20);
     }
 
     #[test]
     fn column_at_routes_wheel_by_column() {
-        let g = column_geometry(860, 560, 28);
-        assert_eq!(g.column_at(100, 400), Some(0));
-        assert_eq!(g.column_at(400, 400), Some(1));
-        assert_eq!(g.column_at(700, 400), Some(2));
+        let g = column_geometry(940, 740, 28, 548);
+        assert_eq!(g.column_at(100, 600), Some(0));
+        assert_eq!(g.column_at(400, 600), Some(1));
+        assert_eq!(g.column_at(700, 600), Some(2));
         // Heading scrolls its column; gutter/status do not.
-        assert_eq!(g.column_at(700, 292), Some(2));
-        assert_eq!(g.column_at(284, 400), None); // gutter + scrollbar
-        assert_eq!(g.column_at(700, 526), None); // status line
-        assert_eq!(g.column_at(700, 200), None); // stage
+        assert_eq!(g.column_at(700, 548), Some(2));
+        assert_eq!(g.column_at(310, 600), None); // gutter + scrollbar
+        assert_eq!(g.column_at(700, 706), None); // status line
+        assert_eq!(g.column_at(700, 300), None); // video stage
     }
 
     #[test]
@@ -2390,16 +2832,94 @@ mod tests {
     #[test]
     fn mpv_args_carry_sid_and_ipc_socket() {
         let t = SubtitleTrack { stream_index: 3, mpv_sid: 2, label: "urd (subrip)".into() };
-        let a = mpv_args(1.5, 60, true, 4.0, Some(&t), "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.5, 60, 0x1234, 4.0, Some(&t), "/run/x.sock", "/v.mkv");
         assert!(a.contains(&"--sid=2".to_string()), "{a:?}");
         assert!(!a.contains(&"--sid=3".to_string()), "{a:?}");
         assert!(a.contains(&"--input-ipc-server=/run/x.sock".to_string()));
         assert!(a.contains(&"--no-terminal".to_string()));
         assert!(a.contains(&"--start=4.0".to_string()));
+        // Integrated stage: embedded via --wid, mpv's own
+        // OSC/bindings off, never backend fullscreen.
+        assert!(a.contains(&"--wid=4660".to_string()), "{a:?}");
+        assert!(a.contains(&"--osc=no".to_string()), "{a:?}");
+        assert!(a.contains(&"--input-default-bindings=no".to_string()), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("fullscreen")), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mkv"));
-        let a = mpv_args(1.0, 80, false, 0.0, None, "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.0, 80, 0x1234, 0.0, None, "/run/x.sock", "/v.mkv");
         assert!(a.contains(&"--sid=no".to_string()), "{a:?}");
         assert!(!a.iter().any(|x| x.starts_with("--start")), "{a:?}");
+    }
+
+    #[test]
+    fn ffplay_args_stage_sized_no_fullscreen() {
+        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, "/v.mp4");
+        assert!(a.windows(2).any(|w| w == ["-x", "892"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-y", "310"]), "{a:?}");
+        assert!(a.contains(&"-noborder".to_string()), "{a:?}");
+        assert!(!a.contains(&"-fs".to_string()), "{a:?}");
+        assert_eq!(a.last().map(String::as_str), Some("/v.mp4"));
+        // Seek + mute volume + speed filters + srt sidecar.
+        let a = ffplay_args(1.5, 0, 12.0, 892, 310, Some("/v.srt"), "/v.mp4");
+        assert!(a.windows(2).any(|w| w == ["-ss", "12.0"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-volume", "0"]), "{a:?}");
+        assert!(a.iter().any(|x| x.starts_with("subtitles=")), "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn mute_and_seek_by_math() {
+        assert_eq!(effective_volume(80, false), 80);
+        assert_eq!(effective_volume(80, true), 0);
+        assert_eq!(effective_volume(140, false), 100);
+        assert_eq!(seek_target(10.0, 5.0, 120.0), 15.0);
+        assert_eq!(seek_target(10.0, -30.0, 120.0), 0.0);
+        assert_eq!(seek_target(118.0, 30.0, 120.0), 119.5);
+        assert_eq!(seek_target(10.0, 5.0, 0.0), 15.0);
+    }
+
+    #[test]
+    fn embed_candidate_matches_child_pid_only() {
+        let wins = [(0x100, Some(111)), (0x200, None), (0x300, Some(222))];
+        assert_eq!(embed_candidate(&wins, 222), Some(0x300));
+        assert_eq!(embed_candidate(&wins, 999), None);
+        assert_eq!(embed_candidate(&[], 222), None);
+    }
+
+    #[test]
+    fn integrated_layout_stage_controls_lists_stack() {
+        let m = markhor_theme::Metrics::default();
+        // Default window: stage, then seek/transport/volume,
+        // then lists, status at the bottom — one window.
+        let l = player_layout(940, 740, &m, false);
+        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 124, 892, 310));
+        assert_eq!((l.seek_y, l.transport_y, l.volume_y, l.lists_y), (444, 470, 504, 548));
+        // Taller window: the stage grows first.
+        assert!(player_layout(940, 940, &m, false).stage_h > l.stage_h);
+        // Fullscreen: stage fills the width, controls below
+        // it, no lists area.
+        let f = player_layout(1280, 720, &m, true);
+        assert_eq!((f.stage_x, f.stage_y, f.stage_w), (0, 0, 1280));
+        assert!(f.stage_h > 560, "{f:?}");
+        assert!(f.seek_y >= f.stage_h && f.transport_y > f.seek_y && f.volume_y > f.transport_y);
+        assert_eq!(f.lists_y, 700);
+        // Sweep: rows never overlap or leave the window.
+        for w in (480..=1600).step_by(40) {
+            for h in (420..=1000).step_by(40) {
+                for fs in [false, true] {
+                    let l = player_layout(w, h, &m, fs);
+                    assert!(l.stage_x >= 0 && l.stage_x + l.stage_w <= w, "{w}x{h} fs={fs} {l:?}");
+                    assert!(l.stage_y + l.stage_h <= l.seek_y, "{w}x{h} fs={fs} {l:?}");
+                    assert!(l.seek_y < l.transport_y && l.transport_y < l.volume_y, "{w}x{h} fs={fs} {l:?}");
+                    assert!(l.volume_y + m.button_height <= h, "{w}x{h} fs={fs} {l:?}");
+                    if !fs {
+                        assert!(l.volume_y + m.button_height < l.lists_y, "{w}x{h} {l:?}");
+                    }
+                }
+            }
+        }
+        // Seek track leaves room for the clock box.
+        assert_eq!(seek_track(940), (24, 752));
+        assert_eq!(seek_track(480), (24, 292));
     }
 
     #[test]
@@ -2467,29 +2987,26 @@ mod tests {
         assert_eq!(sb_click_offset(518, ty, th, 0, max, 7, false), 7);
         assert_eq!(sb_click_offset(400, ty, th, 0, 0, 7, false), 0);
         // Track x shared with painting at the default size.
-        let g = column_geometry(860, 560, 28);
-        assert_eq!(scrollbar_track_x(&g, 0, 860, 4, 8), 280);
-        assert_eq!(scrollbar_track_x(&g, 1, 860, 4, 8), 556);
-        assert_eq!(scrollbar_track_x(&g, 2, 860, 4, 8), 832);
+        let g = column_geometry(940, 740, 28, 548);
+        assert_eq!(scrollbar_track_x(&g, 0, 940, 4, 8), 306);
+        assert_eq!(scrollbar_track_x(&g, 1, 940, 4, 8), 608);
+        assert_eq!(scrollbar_track_x(&g, 2, 940, 4, 8), 910);
     }
     #[test]
     fn player_empty_state_window_bounded() {
         let m = markhor_theme::Metrics::default();
-        // Exact at the default 860: cx 430, box
-        // 130..730; neighbours exact.
-        let eg = player_empty_geom(860, &m);
-        assert_eq!((eg.cx, eg.cy, eg.w), (430, 186, 600));
-        assert_eq!(seek_clock_y(&m), 184.0);
+        // Empty state centred in the stage at default size.
+        let eg = player_empty_geom(940, 740, &m);
+        assert_eq!((eg.cx, eg.cy, eg.w), (470, 279, 600));
         let mut big = m.clone();
         big.font_size = 17.0;
         big.heading_font_size = 19.0;
         big.small_font_size = 15.0;
-        // S13-242: headings now move down with text
-        // (322 at 17 pt), so the empty state keeps its
-        // base centre and still clears them.
-        assert_eq!(list_heading_y(&big), 322);
-        assert_eq!(player_empty_geom(480, &big).cy, 186);
-        assert!(seek_clock_y(&big) < 184.0);
+        // Large text: stage moves down, empty state stays
+        // inside it.
+        let l = player_layout(940, 740, &big, false);
+        let eg = player_empty_geom(940, 740, &big);
+        assert!(eg.cy > l.stage_y && eg.cy < l.stage_y + l.stage_h, "{eg:?} {l:?}");
         let hg = header_geom(860, &m);
         assert_eq!((hg.backend_x, hg.backend_w), (640, 196));
         assert_eq!(hg.heading_max, 640 - 24 - m.spacing_sm);
@@ -2499,27 +3016,31 @@ mod tests {
         let tg = transport_geom(860, &m);
         assert_eq!(tg.xs, vec![24, 96, 208, 300, 372, 498, 616, 728]);
         assert_eq!(tg.ws, vec![64, 104, 84, 64, 118, 110, 104, 104]);
-        let vg = volume_geom(860, &m);
-        assert_eq!((vg.label_max, vg.slider_x, vg.slider_w), (78, 110, 120));
+        // Volume row with mute button, exact at 940.
+        let vg = volume_geom(940, &m);
+        assert_eq!((vg.mute_x, vg.mute_w, vg.label_x), (24, 84, 116));
+        assert_eq!((vg.slider_x, vg.slider_w), (202, 120));
         assert_eq!((vg.sub_x, vg.sub_w, vg.restart_x, vg.restart_w),
-                   (240, 170, 418, 110));
-        // Narrow 480: box exact-width centred,
-        // every neighbour row inside the window.
-        let eg = player_empty_geom(480, &m);
-        assert_eq!((eg.cx, eg.cy, eg.w), (240, 186, 480));
+                   (332, 170, 510, 110));
+        // Narrow 480: empty box bounded by the stage, every
+        // neighbour row inside the window.
+        let eg = player_empty_geom(480, 580, &m);
+        assert_eq!((eg.cx, eg.w), (240, 432));
         let pg = path_geom(480, &m);
         assert_eq!((pg.field_w, pg.open_x, pg.add_x, pg.add_x + pg.add_w),
                    (200, 234, 346, 456));
         let tg = transport_geom(480, &m);
         assert_eq!(tg.xs[7] + tg.ws[7], 456);
         let vg = volume_geom(480, &m);
-        assert_eq!((vg.sub_w, vg.restart_w, vg.restart_x + vg.restart_w),
-                   (127, 81, 456));
-        // Invariant sweep: box and rows never
-        // leave the window, widths never negative.
+        assert_eq!(vg.restart_x + vg.restart_w, 456);
+        assert!(vg.sub_w > 0 && vg.restart_w > 0);
+        // Invariant sweep: box and rows never leave the
+        // window, widths never negative.
         for w in (0..=1200).step_by(7) {
-            let eg = player_empty_geom(w, &m);
-            assert!(eg.w >= 0 && eg.cx - eg.w / 2 >= 0 && eg.cx + eg.w / 2 <= w.max(0), "w={w}");
+            let eg = player_empty_geom(w, 740, &m);
+            let l = player_layout(w, 740, &m, false);
+            assert!(eg.w >= 0 && eg.cx - eg.w / 2 >= l.stage_x - 1
+                && eg.cx + eg.w / 2 <= l.stage_x + l.stage_w + 1, "w={w}");
             let hg = header_geom(w, &m);
             assert!(hg.heading_max >= 0 && hg.backend_x + hg.backend_w <= w.max(0), "w={w}");
             let pg = path_geom(w, &m);

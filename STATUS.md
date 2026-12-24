@@ -22837,3 +22837,63 @@ install. Release notes: `docs/RELEASE-0.1.4.md`.
   release commit on `dev`.
 - Owner playtest remains the acceptance gate; a release never
   claims acceptance. Next small steps are 0.1.4.1-style.
+
+## Markhor 0.1.4.1 — RELEASED 2026-12-24 (perf round + Player integrated window)
+
+Owner verdict 2026-12-24: overall good; Player single integrated
+window fix done (ba2fd788 on the 5f31b660 performance round);
+proceed with the minor release without asking. Release notes:
+`docs/RELEASE-0.1.4.1.md`.
+
+- **Version source:** repo-root `VERSION` file (0.1.4.1) is the
+  single display/package version, consumed by
+  `markhor_core::version()`, `scripts/package.sh` and the version
+  test; Cargo.toml stays at the 0.1.4 semver base (Cargo cannot
+  express 0.1.4.1; dpkg order 0.1.4 < 0.1.4.1 < 0.1.4.2 < 0.1.5
+  verified). Store's seeded-app version now reads the same source.
+- **Performance round** (`docs/perf-2026-12-24.md`): in-process
+  librsvg glyph/icon raster (Settings execve 129 -> 1), no `which`
+  forks, stripped opt3 binaries, session token applies off the
+  startup path, remote motion 0.65. Wall-clock quiet-box rerun
+  still owed; owner retest is the gate.
+- **Player:** one integrated window, stage embedded, all controls
+  in-window; proof re-run 2026-12-24, PLAYER_PROOF_OK. Proof
+  screenshots show a build-machine path in the open-file field, so
+  they stay local and are not published.
+- **Verified:** 676 tests / 0 failed, DAILY_DRIVER_OK, audits
+  green (privacy, spacing — Files literals tokenised and the
+  zero-origin false positive fixed — card-padding, hardcoded,
+  settings-wiring, glyphs, icon packs, text scale; GTK surfaces
+  with keyring/bundled-tools acknowledged by name). Broken-spaces
+  on the Player proof shots flags the video letterbox black bars
+  (legitimate content, inspected visually).
+- **Four packages**, bookworm-linked (strongest required symbol
+  GLIBC_2.34; only amd64 markhor-session keeps weak GLIBC_2.39
+  pidfd refs):
+  - `markhor_0.1.4.1_amd64.deb` 23,735,166 bytes, SHA-256
+    dad0b23ee540e41dcd7895a8308a54622330bf1af618a85dbbd3fcc92cbcdb5d
+  - `markhor_0.1.4.1_arm64.deb` 22,831,398 bytes, SHA-256
+    76099b11ed4b10bd2df67c698ca75f386a98bbe399bdf47397176f786bad7ff2
+  - `markhor_0.1.4.1_armhf.deb` 20,185,104 bytes, SHA-256
+    7b671e911644f67fde2bc9e2b5a3bb5e7453c7b7fc26ad9196f30951e8315ab0
+  - `markhor_0.1.4.1_i386.deb` 26,069,582 bytes, SHA-256
+    9d825727574960bff4d2e7b0f8c83375ea1e95d5d4f05c94518542c175ce6558
+  - `markhor-manual.pdf` 47 pages, 2,720,908 bytes, SHA-256
+    f608acf8729055042e79278773bce0eac4dd04e8ae9491d7a0674b7200029c76
+  - `SHA256SUMS-0.1.4.1` covers all five files; `sha256sum -c` OK.
+- amd64 installed with dpkg into a fresh Debian bookworm (12.15)
+  tree, full Depends closure resolved from bookworm (225
+  packages), 38 binaries / 22 .desktop / xsessions present,
+  `markhor --version` runs in the chroot. arm64/armhf/i386
+  qemu-user smoke OK (markhor/markhorctl report 0.1.4.1).
+  **Not tested on real Pi/32-bit hardware.**
+- Audit state carried: 885 rows, 569 PASS + 196 PASS-retested,
+  18 PARTIAL, 96 UNTESTABLE (hardware), 5 NA; release-notes FAIL
+  resolved by 0.1.4; Player integrated-window row retested.
+- Surfaces updated together per `docs/RELEASE-CHECKLIST.md`:
+  README/MULTI-ARCH/CONTRIBUTING (finalised before packaging, as
+  they ship inside the .deb), manual (47 pages, 0.1.4.1), website
+  (home/downloads/releases/archives/preview/guides/FAQ/blog),
+  public tree scrubbed, tag `v0.1.4.1` on `dev`. GitHub Release
+  published by parent via cloud browser. Next small steps are
+  0.1.4.2-style.
