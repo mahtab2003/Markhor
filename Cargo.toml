@@ -27,8 +27,14 @@ pangocairo = "0.20"
 png = "0.17"
 zbus = { version = "5", features = ["blocking-api"] }
 [profile.release]
-opt-level = 2
+# 2026-12-24 perf round (owner: apps slow to open on the
+# 2-core/956 MB RDP box): opt-level 3, and strip symbols —
+# shipped binaries were unstripped (calculator 3.73 MB ->
+# 2.63 MB stripped), so every cold app start paged in ~30%
+# dead symbol bytes on a swap-pressured box.
+opt-level = 3
 debug = false
+strip = "symbols"
 # Image decoders are 5-10x slower unoptimised: in a dev
 # build the Settings Wallpaper gallery (2560x1440 PNGs)
 # took seconds per first paint and, before the source

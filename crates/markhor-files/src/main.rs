@@ -3133,7 +3133,7 @@ impl Files {
         } else {
             "Archive".to_string()
         };
-        let has_zip = std::process::Command::new("which").arg("zip").output().map(|o| o.status.success()).unwrap_or(false);
+        let has_zip = markhor_core::which("zip");
         let names: Vec<String> = paths.iter().map(|p| {
             if p.parent() == Some(parent.as_path()) {
                 p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()

@@ -429,10 +429,31 @@ pub fn apply_terminal_profile(
 /// The terminal font family: JetBrains Mono when fontconfig has
 /// it, else DejaVu Sans Mono (H2's font stack).
 pub fn terminal_font_family() -> String {
-    let has_jb = std::process::Command::new("fc-list")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("JetBrains Mono"))
-        .unwrap_or(false);
+    // Font-dir filename scan, never an fc-list fork dumping
+    // every installed font (2026-12-24 perf round: this ran
+    // at session start and on Settings terminal apply).
+    fn has_jetbrains(dir: &std::path::Path, depth: u32) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.contains("jetbrains") && name.contains("mono") {
+                return true;
+            }
+            if depth > 0 && e.path().is_dir() && has_jetbrains(&e.path(), depth - 1) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut roots = vec![
+        std::path::PathBuf::from("/usr/share/fonts"),
+        std::path::PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(std::path::PathBuf::from(&home).join(".local/share/fonts"));
+        roots.push(std::path::PathBuf::from(&home).join(".fonts"));
+    }
+    let has_jb = roots.iter().any(|r| has_jetbrains(r, 3));
     if has_jb {
         "JetBrains Mono".to_string()
     } else {
@@ -542,11 +563,9 @@ pub mod probe {
     }
 
     fn cmd_exists(name: &str) -> bool {
-        std::process::Command::new("which")
-            .arg(name)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        // PATH lookup, never a `which` fork (2026-12-24 perf
+        // round: panel startup forked which 10x).
+        crate::which(name)
     }
 
     fn system_bus_present() -> bool {
@@ -998,7 +1017,7 @@ pub mod hw {
         }
     }
     fn exists(cmd: &str) -> bool {
-        std::process::Command::new("which").arg(cmd).output().map(|o| o.status.success()).unwrap_or(false)
+        crate::which(cmd)
     }
 
     pub fn wifi_list() -> Vec<WifiNetwork> {

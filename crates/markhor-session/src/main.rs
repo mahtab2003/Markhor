@@ -1308,19 +1308,30 @@ fn main() {
     // v0.0.217: Night Mode after the display mode/scale apply
     // (which can reset gamma), before components start.
     apply_night_mode();
-    apply_sound_tokens();
-    apply_terminal_tokens();
-    // v0.0.219: saved pointer acceleration profile, before
-    // components start (devices exist by now; xinput list
-    // failing is logged, never fatal).
-    apply_accel_profile();
-    apply_pointer_keyboard_tokens();
-    // Item J2: degraded-mode logging — one line per hardware
-    // feature (found via what source / unavailable why) so
-    // proot-style failures are diagnosable from the session log.
-    for line in markhor_core::probe::summary_lines() {
-        markhor_core::log("markhor-session", &line);
-    }
+    // 2026-12-24 perf round: sound/terminal/pointer tokens
+    // and the hardware probe are subprocess chains (pactl,
+    // fc-list + xfconf-query, xinput list + per-device
+    // xinput, nmcli/bluetoothctl/...) that ran sequentially
+    // BEFORE the WM/panel/Dock were even spawned — on the
+    // weak RDP box that is seconds of blank desktop at
+    // login. None of them gates a component's first paint
+    // (keyboard layout + display above do), so they run on
+    // a side thread while components start. Sequential
+    // within the thread: accel and pointer/keyboard both
+    // drive xinput/xset and must not interleave.
+    std::thread::spawn(|| {
+        apply_sound_tokens();
+        apply_terminal_tokens();
+        apply_accel_profile();
+        apply_pointer_keyboard_tokens();
+        // Item J2: degraded-mode logging — one line per
+        // hardware feature (found via what source /
+        // unavailable why) so proot-style failures are
+        // diagnosable from the session log.
+        for line in markhor_core::probe::summary_lines() {
+            markhor_core::log("markhor-session", &line);
+        }
+    });
     let components = markhor_session::load_components();
     let state: Arc<Mutex<HashMap<String, Running>>> = Arc::new(Mutex::new(HashMap::new()));
 

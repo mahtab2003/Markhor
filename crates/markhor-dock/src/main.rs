@@ -556,13 +556,7 @@ fn pin_spec(id: &str) -> Option<DockItem> {
         "terminal" => {
             let term = ["markhor-terminal", "xfce4-terminal", "gnome-terminal", "kgx", "xterm"]
                 .iter()
-                .find(|t| {
-                    std::process::Command::new("which")
-                        .arg(t)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false)
-                })
+                .find(|t| markhor_core::which(t))
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "xterm".into());
             Some(item("Terminal", "markhor-terminal", Some(vec![term]), None))
@@ -572,7 +566,7 @@ fn pin_spec(id: &str) -> Option<DockItem> {
             // (v0.0.161: the VPS had none installed and the pin
             // exec'd a missing binary). Fall back to "firefox"
             // so the failure notification can name it.
-            // v0.0.249 (server smoke): no Firefox installed =
+            // v0.0.249 (.67 smoke): no Firefox installed =
             // no pin at all, never a dead icon. Installing
             // it later brings the pin back on the next
             // items rebuild.
@@ -3181,7 +3175,7 @@ fn main() {
             let co = markhor_x11::comp_off(&dock.conn, dock.root);
             if co != last_comp_off {
                 last_comp_off = co;
-                // v0.0.249 (server smoke: black Dock corners
+                // v0.0.249 (.67 smoke: black Dock corners
                 // comp-off on a fresh install, clean in
                 // local comp-off proofs): the startup race
                 // can leave a comp-on halo/full shape cached

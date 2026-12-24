@@ -2477,6 +2477,166 @@ fn load_remap() -> std::collections::HashMap<String, String> {
 /// theme makes with its largest shipped size.
 const ICON_RASTER_PX: u32 = 128;
 
+/// In-process SVG rasterisation through librsvg, dlopen'd at
+/// runtime (no link dependency: the .so ships with the
+/// librsvg2-bin Depends, and a system without it falls back
+/// to the rsvg-convert subprocess path below).
+///
+/// Perf round 2026-12-24 (owner: "desktop still feels slow
+/// and takes too much time to open apps"): every glyph and
+/// SVG icon used to fork rsvg-convert before first paint —
+/// strace counted ~8 spawns in Settings, ~6 in Files, ~4 in
+/// the panel, each paying process start + librsvg/cairo
+/// init + a full PATH search, sequentially, on the weak
+/// RDP box. Worse, when rsvg-convert was missing/failing
+/// the disk cache never filled, so every app paid the
+/// failed-fork storm on every launch forever. Rendering
+/// in-process costs ~1-3 ms per glyph/icon and cannot
+/// fork-storm.
+mod rsvg {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct RsvgRectangle {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+    type HandleNew = unsafe extern "C" fn(*const u8, usize, *mut *mut c_void) -> *mut c_void;
+    type RenderDoc =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const RsvgRectangle, *mut *mut c_void) -> c_int;
+    type Unref = unsafe extern "C" fn(*mut c_void);
+    type ErrorFree = unsafe extern "C" fn(*mut c_void);
+
+    pub struct Lib {
+        new_from_data: HandleNew,
+        render_document: RenderDoc,
+        unref: Unref,
+        error_free: Option<ErrorFree>,
+    }
+    // Function pointers into a dlopen'd library that is never
+    // unloaded; safe to share.
+    unsafe impl Sync for Lib {}
+    unsafe impl Send for Lib {}
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    pub fn lib() -> Option<&'static Lib> {
+        static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            const RTLD_NOW: c_int = 2;
+            let mut handle = std::ptr::null_mut();
+            for name in ["librsvg-2.so.2\0", "librsvg-2.so\0"] {
+                handle = dlopen(name.as_ptr() as *const c_char, RTLD_NOW);
+                if !handle.is_null() {
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return None;
+            }
+            let sym = |s: &str| dlsym(handle, s.as_ptr() as *const c_char);
+            let new_from_data = sym("rsvg_handle_new_from_data\0");
+            let render_document = sym("rsvg_handle_render_document\0");
+            let unref = sym("g_object_unref\0");
+            if new_from_data.is_null() || render_document.is_null() || unref.is_null() {
+                return None;
+            }
+            let error_free = sym("g_error_free\0");
+            Some(Lib {
+                new_from_data: std::mem::transmute::<*mut c_void, HandleNew>(new_from_data),
+                render_document: std::mem::transmute::<*mut c_void, RenderDoc>(render_document),
+                unref: std::mem::transmute::<*mut c_void, Unref>(unref),
+                error_free: if error_free.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, ErrorFree>(error_free))
+                },
+            })
+        })
+        .as_ref()
+    }
+
+    /// Render SVG bytes into a fresh ARgb32 surface of w x h.
+    pub fn render(data: &[u8], w: i32, h: i32) -> Option<super::ImageSurface> {
+        let lib = lib()?;
+        unsafe {
+            let mut err: *mut c_void = std::ptr::null_mut();
+            let handle = (lib.new_from_data)(data.as_ptr(), data.len(), &mut err);
+            if handle.is_null() {
+                if !err.is_null() {
+                    if let Some(free) = lib.error_free {
+                        free(err);
+                    }
+                }
+                return None;
+            }
+            let surf = super::new_surface(w, h);
+            let ok = {
+                let ctx = super::Context::new(&surf).ok()?;
+                let viewport = RsvgRectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f64,
+                    height: h as f64,
+                };
+                let mut err: *mut c_void = std::ptr::null_mut();
+                let ok = (lib.render_document)(
+                    handle,
+                    ctx.to_raw_none() as *mut c_void,
+                    &viewport,
+                    &mut err,
+                );
+                if !err.is_null() {
+                    if let Some(free) = lib.error_free {
+                        free(err);
+                    }
+                }
+                ok != 0
+            };
+            (lib.unref)(handle);
+            if ok {
+                surf.flush();
+                Some(surf)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Rasterise SVG bytes in-process when librsvg is present.
+fn rasterize_svg_bytes(data: &[u8], px: u32) -> Option<ImageSurface> {
+    rsvg::render(data, px as i32, px as i32)
+}
+
+/// rsvg-convert resolved ONCE per process (absolute path, or
+/// None). Command::new("rsvg-convert") re-searches PATH on
+/// every spawn (~16 execve attempts in strace), and when the
+/// tool is missing every glyph/icon retried that storm on
+/// every launch because the disk cache never filled
+/// (2026-12-24 perf round).
+fn rsvg_convert_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|dir| {
+            let p = dir.join("rsvg-convert");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&p)
+                .ok()
+                .filter(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .map(|_| p)
+        })
+    })
+    .as_deref()
+}
+
 /// Directory holding rasterised SVG icons for one theme:
 /// ~/.cache/markhor/icons/<theme>/ (XDG_CACHE_HOME honoured).
 fn icon_raster_cache_dir(theme: &str) -> std::path::PathBuf {
@@ -2520,7 +2680,7 @@ fn rasterize_svg(svg: &std::path::Path, theme: &str, name: &str) -> Option<std::
         return None;
     }
     let tmp = dir.join(format!(".tmp-{}-{}.png", safe, std::process::id()));
-    let status = std::process::Command::new("rsvg-convert")
+    let status = std::process::Command::new(rsvg_convert_path()?)
         .args(["-w", &ICON_RASTER_PX.to_string(), "-h", &ICON_RASTER_PX.to_string()])
         .arg(svg)
         .args(["-o"])
@@ -3614,6 +3774,13 @@ impl IconCache {
     fn load_icon_file(&self, path: &std::path::Path, name: &str) -> Option<ImageSurface> {
         match path.extension().and_then(|e| e.to_str()) {
             Some("svg") => {
+                // In-process first (2026-12-24 perf round): no
+                // rsvg-convert fork per icon before first paint.
+                if let Ok(data) = std::fs::read(path) {
+                    if let Some(s) = rasterize_svg_bytes(&data, ICON_RASTER_PX) {
+                        return Some(s);
+                    }
+                }
                 let png = rasterize_svg(path, &self.theme, name)?;
                 load_png_surface(&png)
             }
@@ -4205,8 +4372,12 @@ impl GlyphCache {
         let svg_path = svg_path?;
         let text = std::fs::read_to_string(&svg_path).ok()?;
         let tinted = text.replace("currentColor", &format!("#{}", hex));
-        // Rasterise through the same rsvg-convert path as app icons,
-        // cached on disk per (glyph, colour).
+        // In-process first (2026-12-24 perf round): glyphs were
+        // one rsvg-convert fork each before first paint.
+        if let Some(s) = rasterize_svg_bytes(tinted.as_bytes(), 96) {
+            return Some(s);
+        }
+        // Fallback: rsvg-convert, cached on disk per (glyph, colour).
         let dir = icon_raster_cache_dir("glyphs");
         if std::fs::create_dir_all(&dir).is_err() {
             return None;
@@ -4226,7 +4397,7 @@ impl GlyphCache {
         };
         if !fresh {
             std::fs::write(&svg_tmp, tinted).ok()?;
-            let status = std::process::Command::new("rsvg-convert")
+            let status = std::process::Command::new(rsvg_convert_path()?)
                 .args(["-w", "96", "-h", "96"])
                 .arg(&svg_tmp)
                 .args(["-o"])
@@ -4300,6 +4471,35 @@ mod tests {
             assert!(got < bg as i32, "scrim must dim bg {bg}, got {got}");
             assert!((got - want).abs() <= 2, "bg {bg}: got {got} want {want}");
         }
+    }
+
+    #[test]
+    fn rsvg_in_process_renders_or_falls_back_cleanly() {
+        // 2026-12-24 perf round: glyph/icon rasterisation must
+        // not fork rsvg-convert per item. Where librsvg is
+        // present the in-process render must produce real
+        // pixels; where it is absent it must return None so
+        // the subprocess fallback runs — never panic.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" fill="#ff0000"/></svg>"##;
+        match rasterize_svg_bytes(svg, 96) {
+            Some(mut surf) => {
+                assert_eq!((surf.width(), surf.height()), (96, 96));
+                surf.flush();
+                let stride = surf.stride() as usize;
+                let data = surf.data().unwrap();
+                // Centre pixel BGRA: red rect => B~0 G~0 R~255 A~255.
+                let i = 48 * stride + 48 * 4;
+                assert!(data[i] < 40 && data[i + 1] < 40, "B/G low: {:?}", &data[i..i + 4]);
+                assert!(data[i + 2] > 200 && data[i + 3] > 200, "R/A high: {:?}", &data[i..i + 4]);
+            }
+            None => {
+                // No librsvg on this host: fallback path is the
+                // contract. rsvg_convert_path must still answer.
+                let _ = rsvg_convert_path();
+            }
+        }
+        // Garbage bytes never panic.
+        assert!(rasterize_svg_bytes(b"not svg", 32).is_none());
     }
 
     #[test]

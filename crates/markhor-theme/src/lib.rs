@@ -1384,13 +1384,16 @@ impl Default for Metrics {
             remote_frame_fps: 30,
             frame_fps: 60,
             compositor_settle_ms: 300,
-            // v0.1.4 stage 2 (owner: "add animations to
-            // everything again"): 1.0 — the reduced/remote
-            // profile keeps FULL durations; remote_frame_fps
-            // is the cost control (fewer frames, same motion).
-            // 0.45 made a 120 ms menu 54 ms = 1-2 frames at
-            // 30 fps, i.e. no visible animation on XRDP.
-            remote_motion_scale: 1.0,
+            // v0.1.4 stage 2 set 1.0 (owner: "add animations
+            // to everything again"); 2026-12-24 owner verdict
+            // "still feels slow ... somewhat glitchy" on the
+            // RDP box: full 240 ms window-open at 30 fps is
+            // 8 full-window geometry steps the pipe must
+            // re-encode, so apps feel late and steppy. 0.65
+            // keeps visible motion (menu 120->78 ms = 2-3
+            // frames, window 240->156 ms) with a third fewer
+            // remote frames. Still a Settings token.
+            remote_motion_scale: 0.65,
             repaint_block_px: 32,
             line_height_factor: 1.35,
             row_padding_x: 10,
@@ -2382,10 +2385,10 @@ mod tests {
         assert_eq!(Metrics::default().compositor_settle_ms, 300);
         assert_eq!(Theme::builtin("light").colors.surface_pixel(), 0xfcfcfd);
         assert_eq!(Theme::builtin("dark").colors.surface_pixel(), 0x2c2c2e);
-        // v0.1.4 stage 2: reduced/remote keeps FULL
-        // durations (frame fps is the cost control); the
-        // token can still shorten when a user sets it.
-        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 420);
+        // 2026-12-24 perf round: reduced/remote durations
+        // scale by remote_motion_scale (default 0.65);
+        // full profile keeps the designed duration.
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 273);
         assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, false), 420);
         m.remote_motion_scale = 0.5;
         assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 210);
