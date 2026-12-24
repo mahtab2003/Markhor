@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest something Markhor should do
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: What are you trying to do today, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried
+      description: How do other desktops handle this, if you know?
+  - type: input
+    id: version
+    attributes:
+      label: Markhor version you tried, if any
+      placeholder: 0.1.4.1 amd64

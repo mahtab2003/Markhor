@@ -1,0 +1,56 @@
+name: Bug report
+description: Something in Markhor does not work as expected
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Markhor. It is early hobby software, so clear
+        reports help a lot. Please do not include passwords or private files.
+  - type: input
+    id: version
+    attributes:
+      label: Markhor version and package
+      description: For example 0.1.4.1 amd64, arm64, armhf or i386
+      placeholder: 0.1.4.1 amd64
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro and session
+      description: Distro and version, VM or real hardware, local or RDP, compositor on or off
+      placeholder: Debian 13, VM, local, compositor off
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware
+      description: CPU, RAM, GPU, display size if relevant
+      placeholder: 2 cores, 4 GB RAM, integrated GPU, 1280x720
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What did you do, step by step?
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshot, video or logs
+      description: Attach a screenshot/video for visual bugs, paste logs for crashes. Remove private details first.

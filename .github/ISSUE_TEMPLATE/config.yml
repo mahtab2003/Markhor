@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Markhor website and downloads
+    url: https://markhor.nxtsdev.com
+    about: Install notes, screenshots, video and honest limits before you install
+  - name: Latest release
+    url: https://github.com/mahtab2003/Markhor/releases
+    about: Packages and checksums for amd64, arm64, armhf/Raspberry Pi and i386

@@ -1,0 +1,54 @@
+name: Tester feedback
+description: You tried Markhor and want to share how it felt
+title: "[feedback] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying Markhor. Honest feedback is exactly what this
+        stage needs, good and bad.
+  - type: input
+    id: version
+    attributes:
+      label: Markhor version and package
+      placeholder: 0.1.4.1 amd64
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: Distro, VM or real hardware, CPU/RAM, local or RDP
+      placeholder: Ubuntu 24.04 VM, 2 cores, 4 GB RAM, local
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install result
+      options:
+        - Installed and logged in fine
+        - Installed with problems
+        - Could not install
+        - Only looked at screenshots/video
+    validations:
+      required: true
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked well
+  - type: textarea
+    id: rough
+    attributes:
+      label: What felt rough, slow or confusing
+      description: App-open speed, Dock behaviour, Settings, anything that did nothing
+  - type: textarea
+    id: missing
+    attributes:
+      label: What is missing for you
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshot or video
+      description: Optional. Remove private details first.
