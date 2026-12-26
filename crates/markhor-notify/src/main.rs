@@ -595,6 +595,24 @@ impl Daemon {
             println!("BANNER_HELD id={} reason=dnd urgency={}", n.id, n.urgency);
             return;
         }
+        // Batch 4 Focus modes: work/personal/sleep hold
+        // banners except allowed apps (critical breaks
+        // through inside focus_holds). Held banners still
+        // land in history, like DND.
+        {
+            let v = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+            let mode = v.get("focus_mode").and_then(|x| x.as_str()).unwrap_or("");
+            if !mode.is_empty() && mode != "dnd" {
+                let allow: Vec<String> = v.get(&format!("focus_allow_{}", mode))
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                if markhor_core::focus_holds(mode, &n.app, n.urgency, &allow) {
+                    println!("BANNER_HELD id={} reason=focus:{} app={} urgency={}", n.id, mode, n.app, n.urgency);
+                    return;
+                }
+            }
+        }
         let idx = self.banners.len();
         let (bh, truncated) = self.banner_height(n);
         let (x, y, w, _) = self.banner_geom(idx);

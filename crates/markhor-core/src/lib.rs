@@ -2877,6 +2877,35 @@ pub fn focus_schedule_active(enabled: bool, start_min: i64,
     else { m >= s || m < e }
 }
 
+/// Focus modes (mac-resemblance batch 4): notify.toml
+/// `focus_mode` is one of these ids or "" (off). Each mode
+/// silences banners except critical urgency and apps in its
+/// allow list (`focus_allow_<id>` array in notify.toml).
+/// "dnd" is the classic Do Not Disturb (allow list normally
+/// empty); work/personal/sleep are named modes with their
+/// own allow lists. The legacy `dnd` bool stays in sync for
+/// older readers (true exactly when mode == "dnd").
+pub const FOCUS_MODES: &[(&str, &str, &str)] = &[
+    ("dnd", "Do Not Disturb", "Silence all notifications"),
+    ("work", "Work", "Only allowed apps break through"),
+    ("personal", "Personal", "Only allowed apps break through"),
+    ("sleep", "Sleep", "Only allowed apps break through"),
+];
+
+pub fn focus_mode_label(id: &str) -> Option<&'static str> {
+    FOCUS_MODES.iter().find(|(m, _, _)| *m == id).map(|(_, l, _)| *l)
+}
+
+/// Should a banner be held under this Focus mode? Critical
+/// urgency always breaks through; allowed apps (case-
+/// insensitive) break through; no/unknown mode holds nothing.
+pub fn focus_holds(mode: &str, app: &str, urgency: u8, allow: &[String]) -> bool {
+    if urgency >= 2 || focus_mode_label(mode).is_none() {
+        return false;
+    }
+    !allow.iter().any(|a| a.eq_ignore_ascii_case(app))
+}
+
 /// Local wall-clock parts, in-process via libc `localtime_r`
 /// (honours TZ and DST exactly like the `date` subprocess this
 /// replaces — perf round 2026-12-23: the panel forked `date`
@@ -3051,6 +3080,19 @@ mod v232_tests {
         assert!(!focus_schedule_active(true, 9*60, 17*60, 17*60));
         assert!(!focus_schedule_active(true, 9*60, 9*60, 9*60));
         assert!(!focus_schedule_active(false, 0, 1439, 600));
+    }
+
+    #[test]
+    fn focus_modes_hold_and_allow() {
+        let allow = vec!["Calendar".to_string()];
+        assert!(focus_holds("work", "Chat", 1, &allow));
+        assert!(!focus_holds("work", "calendar", 1, &allow));
+        assert!(!focus_holds("work", "Chat", 2, &allow)); // critical breaks through
+        assert!(focus_holds("dnd", "Chat", 1, &[]));
+        assert!(!focus_holds("", "Chat", 1, &[]));
+        assert!(!focus_holds("bogus", "Chat", 1, &[]));
+        assert_eq!(focus_mode_label("sleep"), Some("Sleep"));
+        assert_eq!(focus_mode_label(""), None);
     }
 
     #[test]

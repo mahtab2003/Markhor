@@ -227,6 +227,32 @@ enum View {
     Tiles,
     Wifi,
     Bluetooth,
+    Focus,
+}
+
+/// Batch 4: current Focus mode id from notify.toml ("" = off;
+/// legacy dnd=true without a mode reads as "dnd").
+fn focus_mode() -> String {
+    let v = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+    let mode = v.get("focus_mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if mode.is_empty() && v.get("dnd").and_then(|b| b.as_bool()).unwrap_or(false) {
+        "dnd".to_string()
+    } else {
+        mode
+    }
+}
+
+/// Set/clear the Focus mode, keeping the legacy dnd bool in
+/// sync (true exactly for the dnd mode).
+fn set_focus_mode(mode: &str) {
+    let path = markhor_core::config_file("notify.toml");
+    let mut v = markhor_core::read_toml_json(&path);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("focus_mode".into(), serde_json::json!(mode));
+        obj.insert("dnd".into(), serde_json::json!(mode == "dnd"));
+    }
+    let _ = markhor_core::write_toml_json(&path, &v);
+    cc_log("focus", &format!("mode={}", if mode.is_empty() { "off" } else { mode }));
 }
 
 /// One rendered list row (owned display data; the backend
@@ -462,10 +488,10 @@ fn build_tiles() -> Vec<Tile> {
     let sound = markhor_core::probe::sound();
     let bright = markhor_core::probe::backlight();
     let dark = markhor_theme::Theme::load().mode == "dark";
-    let dnd = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"))
-        .get("dnd")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let focus = focus_mode();
+    let dnd = !focus.is_empty();
+    let stage = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+        .get("stage_manager").and_then(|v| v.as_bool()).unwrap_or(false);
     let blue = Rgba::rgb("#0a84ff");
     // v0.0.213: tile on/state come from the real backends,
     // never hardcoded. The probe decides existence (and
@@ -536,12 +562,21 @@ fn build_tiles() -> Vec<Tile> {
             // v0.0.16: macOS calls this tile "Focus"; the long
             // name ellipsised at tile width.
             "Focus",
-            if dnd { "Do Not Disturb".into() } else { "Off".into() },
+            if dnd { markhor_core::focus_mode_label(&focus).unwrap_or("On").into() } else { "Off".into() },
             dnd,
             true,
             "dnd",
             "notification-disabled-symbolic",
             Rgba::rgb("#bf5af2"),
+        ),
+        mk(
+            "stage", "Stage Mgr",
+            if stage { "On".into() } else { "Off".into() },
+            stage,
+            true,
+            "stage",
+            "view-grid-symbolic",
+            Rgba::rgb("#5e5ce6"),
         ),
         mk(
             "night", "Night Mode",
@@ -701,6 +736,26 @@ impl Control {
                         .collect()
                 }
             }
+            View::Focus => {
+                let cur = focus_mode();
+                let mut rows = vec![ListRow {
+                    title: "Off".into(),
+                    subtitle: "All notifications show".into(),
+                    button: Some(if cur.is_empty() { "On".into() } else { "Select".into() }),
+                    active: cur.is_empty(),
+                    actionable: true,
+                }];
+                for (id, label, desc) in markhor_core::FOCUS_MODES {
+                    rows.push(ListRow {
+                        title: label.to_string(),
+                        subtitle: desc.to_string(),
+                        button: Some(if cur == *id { "On".into() } else { "Select".into() }),
+                        active: cur == *id,
+                        actionable: true,
+                    });
+                }
+                rows
+            }
             View::Tiles => Vec::new(),
         }
     }
@@ -709,6 +764,7 @@ impl Control {
         match self.view {
             View::Wifi => self.wifi_nets.len(),
             View::Bluetooth => self.bt_devs.len(),
+            View::Focus => markhor_core::FOCUS_MODES.len() + 1,
             View::Tiles => 0,
         }
     }
@@ -998,7 +1054,7 @@ impl Control {
                     let (accent_fill, accent_ink) = t.colors.accent_pair();
                     // Header: back chevron, title, radio switch.
                     glyphs.draw(ctx, "lucide:chevron-left", (l.back.0 + 8) as f64, (l.back.1 + (l.header_h - 16) / 2) as f64, 16.0, text);
-                    let title = if view == View::Wifi { "Wi-Fi" } else { "Bluetooth" };
+                    let title = match view { View::Wifi => "Wi-Fi", View::Focus => "Focus", _ => "Bluetooth" };
                     markhor_render::draw_text_box_vcenter(ctx, (l.back.0 + l.back.2 + m.spacing_sm) as f64, pad as f64, (l.toggle.0 - l.back.0 - l.back.2 - 2 * m.spacing_sm) as f64, l.header_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, text, title, false);
                     // Switch pill: accent + knob right when on,
                     // border grey + knob left when off.
@@ -1283,6 +1339,9 @@ impl Control {
                 let connected = self.bt_devs.iter().find(|d| d.connected).map(|d| d.name.as_str());
                 self.list_on = bt_tile_state(powered, connected, self.bt_devs.len()).0;
             }
+            View::Focus => {
+                self.list_on = !focus_mode().is_empty();
+            }
             View::Tiles => {}
         }
         let len = self.list_len();
@@ -1459,6 +1518,14 @@ impl Control {
                     );
                 }
             }
+            View::Focus => {
+                // Row 0 = Off; rows 1.. = FOCUS_MODES in order.
+                let mode = if idx == 0 { "" } else { markhor_core::FOCUS_MODES[idx - 1].0 };
+                set_focus_mode(mode);
+                self.list_on = !mode.is_empty();
+                self.tiles = build_tiles();
+                self.draw();
+            }
             View::Tiles => {}
         }
     }
@@ -1519,6 +1586,13 @@ impl Control {
             "wifi" => self.open_list(View::Wifi),
             "bluetooth" if x < disc_right => self.toggle_radio("bluetooth", !tile.on),
             "bluetooth" => self.open_list(View::Bluetooth),
+            "focus" if x < disc_right => {
+                let next = if focus_mode().is_empty() { "dnd" } else { "" };
+                set_focus_mode(next);
+                self.tiles = build_tiles();
+                self.draw();
+            }
+            "focus" => self.open_list(View::Focus),
             "sound" => {
                 let muted = markhor_core::sound_muted();
                 match markhor_core::sound_set_mute(!muted) {
@@ -1589,8 +1663,15 @@ impl Control {
             return;
         }
         if in_rect(x, y, self.hit_toggle) {
-            let kind = if self.view == View::Wifi { "wifi" } else { "bluetooth" };
-            self.toggle_radio(kind, !self.list_on);
+            if self.view == View::Focus {
+                set_focus_mode(if self.list_on { "" } else { "dnd" });
+                self.refresh_list();
+                self.tiles = build_tiles();
+                self.draw();
+            } else {
+                let kind = if self.view == View::Wifi { "wifi" } else { "bluetooth" };
+                self.toggle_radio(kind, !self.list_on);
+            }
             return;
         }
         if self.password.is_some() {
@@ -1774,14 +1855,14 @@ impl Control {
                 cc_log("dark-mode", &format!("on={}", next == "dark"));
             }
             "dnd" => {
-                let path = markhor_core::config_file("notify.toml");
-                let mut v = markhor_core::read_toml_json(&path);
-                let cur = v.get("dnd").and_then(|b| b.as_bool()).unwrap_or(false);
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("dnd".into(), serde_json::json!(!cur));
-                }
-                let _ = markhor_core::write_toml_json(&path, &v);
-                cc_log("focus", &format!("dnd={}", !cur));
+                let next = if focus_mode().is_empty() { "dnd" } else { "" };
+                set_focus_mode(next);
+            }
+            "stage" => {
+                let cur = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+                    .get("stage_manager").and_then(|b| b.as_bool()).unwrap_or(false);
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "stage-manager", "on": !cur}));
+                cc_log("stage-manager", &format!("on={}", !cur));
             }
             "night" => {
                 let on = !night_mode_on();

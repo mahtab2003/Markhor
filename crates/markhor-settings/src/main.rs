@@ -9312,6 +9312,7 @@ let mut bx = x;
                     ("show_brightness", "Brightness"),
                     ("show_dark", "Dark Mode"),
                     ("show_focus", "Focus"),
+                    ("show_stage", "Stage Manager"),
                     ("show_night", "Night Mode"),
                 ] {
                     y += m.form_row_height + self.switch_row(ctx, x, y, label, getb(key),

@@ -106,3 +106,32 @@ Proof: `scripts/mac-resemblance-batch3-proof.sh` —
 batch3-wm-{two-apps,traffic-hover,stage-manager}.png,
 visually verified (glyphs on hover; Files hidden leaving
 Calculator on stage).
+
+## Batch 4 — Control Hub Focus modes + Stage Manager tile ✅
+
+Already present: Wi-Fi/Bluetooth/Sound/Brightness/Dark/
+Focus(DND)/Night tiles wired to real backends, Focus schedule.
+
+Added:
+- **Focus modes**: Do Not Disturb, Work, Personal, Sleep
+  (`notify.toml focus_mode`; legacy `dnd` bool kept in sync).
+  Work/Personal/Sleep hold banners except critical urgency
+  and apps in `focus_allow_<mode>` (case-insensitive); held
+  banners still land in history. Pure decision in
+  markhor-core (`focus_holds`, tested); markhor-notify
+  enforces it (`BANNER_HELD reason=focus:<mode>`).
+- **Control Hub**: Focus tile shows the active mode; disc
+  click toggles DND/off, body click opens the Focus list
+  (Off + 4 modes, header switch). New **Stage Mgr** tile
+  toggles Stage Manager via WM IPC (batch 3), hideable in
+  Settings → Control Hub (`show_stage`). Moonlight's Do Not
+  Disturb action now syncs `focus_mode` too.
+- Honest limit: allow lists are config-edited
+  (`focus_allow_work = ["Calendar"]` in notify.toml); no
+  per-mode app-picker UI yet.
+
+Tests: markhor-core 55, markhor-control 7, markhor-notify 9
+passed (1 new core test).
+Proof: `scripts/mac-resemblance-batch4-proof.sh` —
+batch4-control-{tiles,focus}.png, visually verified (Focus
+tile "Work"; Focus list with Work On).

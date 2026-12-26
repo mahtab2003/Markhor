@@ -1879,9 +1879,11 @@ fn run_moonlight_action(id: &str) {
         "dnd" => {
             let path = markhor_core::config_file("notify.toml");
             let mut v = markhor_core::read_toml_json(&path);
-            let cur = v.get("dnd").and_then(|b| b.as_bool()).unwrap_or(false);
+            let cur = v.get("focus_mode").and_then(|b| b.as_str()).unwrap_or("");
+            let next = if cur.is_empty() { "dnd" } else { "" };
             if let Some(obj) = v.as_object_mut() {
-                obj.insert("dnd".into(), serde_json::json!(!cur));
+                obj.insert("focus_mode".into(), serde_json::json!(next));
+                obj.insert("dnd".into(), serde_json::json!(next == "dnd"));
             }
             let _ = markhor_core::write_toml_json(&path, &v);
         }
