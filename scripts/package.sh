@@ -144,6 +144,8 @@ cp -r assets/glyphs "$STAGE/usr/share/markhor/glyphs"
 mkdir -p "$STAGE/usr/share/markhor/themes"
 cp assets/themes/*.toml "$STAGE/usr/share/markhor/themes/"
 install -m 0644 assets/icon-remap.json "$STAGE/usr/share/markhor/icon-remap.json"
+mkdir -p "$STAGE/usr/share/markhor/sounds"
+install -m 0644 assets/sounds/*.wav "$STAGE/usr/share/markhor/sounds/"
 # Mac-styled terminal (v0.0.10): profiles, shell styling, launcher.
 mkdir -p "$STAGE/usr/share/markhor/terminal" "$STAGE/usr/share/markhor/shell"
 install -m 0644 assets/terminal/pro.terminalrc assets/terminal/basic.terminalrc assets/terminal/markhor.tmux.conf "$STAGE/usr/share/markhor/terminal/"

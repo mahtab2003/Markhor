@@ -158,3 +158,26 @@ Tests: markhor-dock 12, markhor-wm 21 passed (1 new).
 Proof: `scripts/mac-resemblance-batch5-proof.sh` —
 batch5-dock{,-stack}.png, visually verified (stack icon +
 full Trash; popup newest-first).
+
+## Batch 6 — UI sounds + startup chime (off by default) ✅
+
+Added:
+- Original synthesized WAVs (`assets/sounds/`: click, pop,
+  trash, screenshot, error, startup arpeggio — no vendor
+  sounds), installed to `/usr/share/markhor/sounds` by
+  package.sh.
+- `markhor_core::play_ui_sound`: gated by `sound.toml`
+  `ui_sounds` / `startup_chime`, **both default off** —
+  silence unless the user opts in, setting respected
+  exactly. Playback via paplay/pw-play/aplay; missing
+  player/file is a logged no-op.
+- Wired events: Empty Trash (Dock), screenshot saved.
+  Startup chime plays at session start only when enabled.
+- Settings → Sound: "User interface sounds" and "Startup
+  chime" switches + Play Chime preview.
+
+Tests: markhor-core 56 passed (1 new).
+Proof: `scripts/mac-resemblance-batch6-proof.sh` —
+batch6-settings-sound.png (both toggles off by default).
+Audio itself is unproven on real hardware (Xvfb has no
+sound service; stated, not faked).

@@ -2688,6 +2688,7 @@ impl Dock {
             "empty-trash" => {
                 let n = empty_trash();
                 println!("DOCK_EMPTY_TRASH removed={}", n);
+                markhor_core::play_ui_sound("trash");
                 self.rebuild_items();
                 self.draw();
             }

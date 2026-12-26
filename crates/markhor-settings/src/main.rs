@@ -10833,6 +10833,16 @@ let mut bx = x;
         let bell = sv.get("bell").and_then(|v| v.as_bool()).unwrap_or(true);
         self.switch_row(ctx, x, y, "Audible bell", bell, "bell", m, t);
         y += pitch;
+        // Batch 6: UI sounds + startup chime, both off by
+        // default (opt-in; silence unless enabled).
+        let ui_sounds = sv.get("ui_sounds").and_then(|v| v.as_bool()).unwrap_or(false);
+        self.switch_row(ctx, x, y, "User interface sounds", ui_sounds, "ui-sounds", m, t);
+        y += pitch;
+        let chime = sv.get("startup_chime").and_then(|v| v.as_bool()).unwrap_or(false);
+        self.switch_row(ctx, x, y, "Startup chime", chime, "startup-chime", m, t);
+        y += pitch;
+        self.button(ctx, x, y, 170, "Play Chime", false, "host:chime-play", m, t);
+        y += pitch;
         self.info_lines(ctx, x, y, &[
             "Volume, devices, ports and app levels use the system \
              sound service. The alert sound is saved in sound.toml \
@@ -17046,6 +17056,27 @@ let mut bx = x;
                                 .trim_end_matches(".wav")))
                 };
                 println!("SETTINGS_ALERT_SOUND {}", name);
+            }
+        } else if action == "ui-sounds" {
+            let now = self.cfg_bool_toggle("sound.toml", "ui_sounds", false);
+            self.status = format!("User interface sounds {}", if now { "on" } else { "off" });
+            if now { markhor_core::play_ui_sound("pop"); }
+        } else if action == "startup-chime" {
+            let now = self.cfg_bool_toggle("sound.toml", "startup_chime", false);
+            self.status = format!("Startup chime {}", if now { "on" } else { "off" });
+        } else if action == "host:chime-play" {
+            // Preview regardless of the toggle: temporarily
+            // honour the file if present via direct player.
+            if let Some(path) = markhor_core::ui_sound_path("startup") {
+                for player in ["paplay", "pw-play", "aplay"] {
+                    if markhor_core::which(player) {
+                        let _ = std::process::Command::new(player).arg(&path).spawn();
+                        break;
+                    }
+                }
+                self.status = "Playing startup chime".into();
+            } else {
+                self.status = "Startup chime sound not installed".into();
             }
         } else if action == "bell" {
             let now = self.cfg_bool_toggle("sound.toml", "bell", true);

@@ -637,6 +637,11 @@ fn apply_sound_tokens() {
         .args(["b", if bell { "on" } else { "off" }])
         .status();
     markhor_core::log("markhor-session", &format!("BELL_APPLIED {}", if bell { "on" } else { "off" }));
+    // Batch 6 startup chime: off by default, played only
+    // when the user opted in (sound.toml startup_chime).
+    if markhor_core::play_ui_sound("startup") {
+        markhor_core::log("markhor-session", "STARTUP_CHIME played");
+    }
 }
 
 /// Export the saved language (language.toml, Settings →

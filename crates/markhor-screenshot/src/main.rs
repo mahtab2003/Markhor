@@ -1625,6 +1625,7 @@ fn finish_capture(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, cf
     if let Some(img) = crop(snap, x, y, w, h) {
         if let Some(path) = save_surface(&img, cfg) {
             println!("SCREENSHOT_SAVED {}", path.display());
+        markhor_core::play_ui_sound("screenshot");
             after_capture(cfg, &path);
             if cfg.show_thumbnail {
                 show_thumbnail(conn, screen, theme, img, &path);
@@ -2172,6 +2173,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                         if let Some(path) = save_surface(&snap, &cfg) {
                             last = format!("Saved {}", path.display());
                             println!("SCREENSHOT_SAVED {}", path.display());
+        markhor_core::play_ui_sound("screenshot");
                             after_capture(&cfg, &path);
                             if cfg.show_thumbnail {
                                 show_thumbnail(conn, screen, &theme, snap, &path);
@@ -2304,6 +2306,7 @@ fn main() {
                 Some(img) => match save_surface(&img, &cfg) {
                     Some(path) => {
                         println!("SCREENSHOT_SAVED {} width={} height={}", path.display(), nums[2], nums[3]);
+                        markhor_core::play_ui_sound("screenshot");
                         after_capture(&cfg, &path);
                     }
                     None => println!("SCREENSHOT_ERROR could not save"),
@@ -2322,6 +2325,7 @@ fn main() {
                     if let Some(snap) = snapshot_screen(&conn, screen) {
                         if let Some(path) = save_surface(&snap, &cfg) {
                             println!("SCREENSHOT_SAVED {}", path.display());
+        markhor_core::play_ui_sound("screenshot");
                             after_capture(&cfg, &path);
                             if cfg.show_thumbnail && !args.iter().any(|a| a == "--no-thumb") {
                                 show_thumbnail(&conn, screen, &theme, snap, &path);

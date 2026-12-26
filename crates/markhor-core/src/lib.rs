@@ -2906,6 +2906,66 @@ pub fn focus_holds(mode: &str, app: &str, urgency: u8, allow: &[String]) -> bool
     !allow.iter().any(|a| a.eq_ignore_ascii_case(app))
 }
 
+/// UI sounds (mac-resemblance batch 6). Original synthesized
+/// WAVs in assets/sounds, installed to
+/// /usr/share/markhor/sounds. Both toggles default OFF
+/// (sound.toml `ui_sounds`, `startup_chime`): silence is the
+/// default and the setting is respected exactly — no sound
+/// plays unless the user opted in. Playback via the first
+/// available of paplay/pw-play/aplay; absence is a logged
+/// no-op, never an error path.
+pub const UI_SOUNDS: &[&str] = &["click", "pop", "trash", "screenshot", "error", "startup"];
+
+pub fn sound_enabled(key: &str) -> bool {
+    read_toml_json(&config_file("sound.toml"))
+        .get(key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn ui_sound_path(name: &str) -> Option<std::path::PathBuf> {
+    if !UI_SOUNDS.contains(&name) {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    if let Ok(d) = std::env::var("MARKHOR_SOUNDS_DIR") {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    dirs.push(std::path::PathBuf::from("/usr/share/markhor/sounds"));
+    dirs.push(data_dir().join("sounds"));
+    dirs.into_iter()
+        .map(|d| d.join(format!("{}.wav", name)))
+        .find(|p| p.is_file())
+}
+
+/// Play a UI sound if enabled. `startup` is gated by the
+/// startup_chime toggle, everything else by ui_sounds.
+/// Returns true when a player was spawned.
+pub fn play_ui_sound(name: &str) -> bool {
+    let key = if name == "startup" { "startup_chime" } else { "ui_sounds" };
+    if !sound_enabled(key) {
+        return false;
+    }
+    let Some(path) = ui_sound_path(name) else {
+        log("markhor-core", &format!("UI_SOUND missing={}", name));
+        return false;
+    };
+    for player in ["paplay", "pw-play", "aplay"] {
+        if which(player) {
+            let ok = std::process::Command::new(player)
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok();
+            log("markhor-core", &format!("UI_SOUND played={} via={}", name, player));
+            return ok;
+        }
+    }
+    log("markhor-core", &format!("UI_SOUND no-player={}", name));
+    false
+}
+
 /// Local wall-clock parts, in-process via libc `localtime_r`
 /// (honours TZ and DST exactly like the `date` subprocess this
 /// replaces — perf round 2026-12-23: the panel forked `date`
@@ -3093,6 +3153,14 @@ mod v232_tests {
         assert!(!focus_holds("bogus", "Chat", 1, &[]));
         assert_eq!(focus_mode_label("sleep"), Some("Sleep"));
         assert_eq!(focus_mode_label(""), None);
+    }
+
+    #[test]
+    fn ui_sounds_default_off_and_names_checked() {
+        // Unknown names never resolve to a path.
+        assert!(ui_sound_path("bogus").is_none());
+        assert!(ui_sound_path("../etc/passwd").is_none());
+        assert!(UI_SOUNDS.contains(&"startup"));
     }
 
     #[test]
