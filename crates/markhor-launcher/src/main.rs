@@ -1588,6 +1588,8 @@ impl Launcher {
                 ),
                 "calc" => SpotRowIcon::Icon("markhor-spotlight-calc".into(), "=".into()),
                 "convert" => SpotRowIcon::Icon("markhor-spotlight-convert".into(), "⇄".into()),
+                "define" => SpotRowIcon::Icon("markhor-spotlight-define".into(), "Aa".into()),
+                "action" => SpotRowIcon::Icon("markhor-spotlight-action".into(), "⚡".into()),
                 _ => SpotRowIcon::Icon("markhor-spotlight-result".into(), r.title.clone()),
             })
             .collect();
@@ -1805,8 +1807,90 @@ impl Launcher {
                 self.spot_hide();
                 let _ = std::process::Command::new("xdg-open").arg(&r.action).spawn();
             }
+            // Mac-resemblance batch 1: Enter on a calc/convert/
+            // dictionary result copies it (Spotlight behaviour);
+            // action results run the real mechanism named in
+            // markhor_search::ACTIONS.
+            "calc" | "convert" => {
+                self.spot_hide();
+                copy_to_clipboard(r.title.trim_start_matches("= ").trim());
+            }
+            "define" => {
+                self.spot_hide();
+                copy_to_clipboard(&format!("{} — {}", r.title, r.subtitle));
+            }
+            "action" => {
+                self.spot_hide();
+                run_moonlight_action(&r.action);
+            }
             _ => {}
         }
+    }
+}
+
+/// Copy text via xclip/xsel (the session clipboard owner must
+/// outlive Moonlight hiding; xclip forks into background by
+/// default). No-op with a log line when neither is installed.
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    for (cmd, args) in [("xclip", vec!["-selection", "clipboard"]), ("xsel", vec!["--clipboard", "--input"])] {
+        if let Ok(mut child) = std::process::Command::new(cmd)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            println!("SPOTLIGHT_COPY via={} bytes={}", cmd, text.len());
+            return;
+        }
+    }
+    println!("SPOTLIGHT_COPY_FAIL no xclip/xsel");
+}
+
+/// Execute a Moonlight system action (markhor_search::ACTIONS).
+/// Each arm is the same mechanism the panel/control/dock use.
+fn run_moonlight_action(id: &str) {
+    println!("SPOTLIGHT_ACTION id={}", id);
+    match id {
+        "lock" => { let _ = std::process::Command::new("markhor-lock").spawn(); }
+        "sleep" => { let _ = std::process::Command::new("systemctl").arg("suspend").spawn(); }
+        "empty-trash" => {
+            // Same store/semantics as the Dock's empty_trash().
+            let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".local/share/Trash");
+            let mut n = 0usize;
+            for sub in ["files", "info"] {
+                if let Ok(entries) = std::fs::read_dir(base.join(sub)) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                        if ok { n += 1; }
+                    }
+                }
+            }
+            println!("SPOTLIGHT_ACTION empty-trash removed={}", n);
+        }
+        "dark-mode" => { let _ = markhor_theme::Theme::set_mode("dark"); }
+        "light-mode" => { let _ = markhor_theme::Theme::set_mode("light"); }
+        "dnd" => {
+            let path = markhor_core::config_file("notify.toml");
+            let mut v = markhor_core::read_toml_json(&path);
+            let cur = v.get("dnd").and_then(|b| b.as_bool()).unwrap_or(false);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("dnd".into(), serde_json::json!(!cur));
+            }
+            let _ = markhor_core::write_toml_json(&path, &v);
+        }
+        "screenshot" => { let _ = std::process::Command::new("markhor-screenshot").spawn(); }
+        "settings" => { let _ = std::process::Command::new("markhor-settings").spawn(); }
+        "mission-deck" => {
+            let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "mission-control"}));
+        }
+        _ => {}
     }
 }
 

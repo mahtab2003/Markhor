@@ -1,0 +1,85 @@
+# Markhor Moonlight built-in dictionary (original short definitions,
+# GPL-3.0-or-later). Users may extend/override it with
+# ~/.local/share/markhor/dictionary.tsv in the same word<TAB>definition
+# format; user entries win. This is a small starter lexicon, not a
+# full English dictionary — see docs/MAC-RESEMBLANCE.md.
+serendipity	noun — finding something good by chance when you were not looking for it
+ephemeral	adjective — lasting for a very short time
+ubiquitous	adjective — present or found everywhere
+pragmatic	adjective — dealing with problems in a practical rather than theoretical way
+ambiguous	adjective — open to more than one interpretation; unclear
+meticulous	adjective — showing great attention to detail; very careful
+resilient	adjective — able to recover quickly from difficulty
+candid	adjective — truthful and straightforward; frank
+diligent	adjective — showing care and effort in one's work
+eloquent	adjective — fluent and persuasive in speaking or writing
+frugal	adjective — careful with money or resources; not wasteful
+humble	adjective — modest; not proud or arrogant
+innovative	adjective — introducing new ideas or methods
+jubilant	adjective — feeling or expressing great happiness
+keen	adjective — eager or enthusiastic; sharp
+lucid	adjective — clear and easy to understand
+modest	adjective — not large in amount; unassuming
+notorious	adjective — famous for something bad
+obsolete	adjective — no longer used; out of date
+pristine	adjective — in its original condition; unspoiled
+quaint	adjective — attractively old-fashioned
+robust	adjective — strong and healthy; sturdy
+serene	adjective — calm, peaceful and untroubled
+tangible	adjective — able to be touched; clear and definite
+unique	adjective — being the only one of its kind
+vivid	adjective — producing powerful feelings or strong, clear images
+wary	adjective — cautious about possible dangers
+zealous	adjective — showing great energy or enthusiasm for a cause
+algorithm	noun — a step-by-step set of rules for solving a problem
+archive	noun — a collection of records or files kept for reference
+backup	noun — a copy of data kept in case the original is lost
+browser	noun — a program used to access and view websites
+cache	noun — a store of data kept for quick access
+clipboard	noun — a temporary store for copied text or files
+compiler	noun — a program that translates source code into machine code
+desktop	noun — the main screen area of a computer, or a desk computer
+directory	noun — a folder that contains files and other folders
+encryption	noun — encoding information so only authorised parties can read it
+firewall	noun — a system that controls network traffic for security
+folder	noun — a container used to organise files
+gesture	noun — a movement of the hand or fingers used as a command
+kernel	noun — the core part of an operating system
+latency	noun — the delay before a transfer of data begins
+metadata	noun — data that describes other data
+notification	noun — a message that alerts you about something
+password	noun — a secret word or phrase used to gain access
+pixel	noun — the smallest unit of a digital image
+protocol	noun — a set of rules governing communication between systems
+screenshot	noun — an image of what is shown on a screen
+server	noun — a computer or program that provides services to others
+shortcut	noun — a quicker way of doing something; a key combination
+software	noun — the programs used by a computer
+terminal	noun — a text-based interface for entering commands
+wallpaper	noun — a background image on a computer screen
+widget	noun — a small application or control on a screen
+window	noun — a framed area on a screen showing an application
+workspace	noun — a separate area for organising windows and work
+abundant	adjective — existing in large quantities; plentiful
+brief	adjective — lasting a short time; using few words
+curious	adjective — eager to know or learn something
+deliberate	adjective — done consciously and intentionally
+essential	adjective — absolutely necessary; very important
+frequent	adjective — occurring often
+genuine	adjective — truly what something is said to be; authentic
+harmony	noun — a pleasing arrangement of parts; agreement
+insight	noun — a clear, deep understanding of something
+journey	noun — an act of travelling from one place to another
+knowledge	noun — facts, information and skills acquired through experience
+liberty	noun — freedom from oppressive restriction
+memory	noun — the faculty by which the mind stores information
+novel	adjective — new or unusual in an interesting way
+opportunity	noun — a time or set of circumstances that makes something possible
+patience	noun — the ability to accept delay without becoming annoyed
+quality	noun — the standard of something as measured against other things
+reason	noun — a cause or explanation for an action or event
+silence	noun — complete absence of sound
+tradition	noun — a custom passed down through generations
+utility	noun — the state of being useful or beneficial
+victory	noun — success in a battle or competition
+wisdom	noun — the quality of having experience, knowledge and good judgement

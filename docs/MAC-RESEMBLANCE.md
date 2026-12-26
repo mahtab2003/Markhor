@@ -1,0 +1,48 @@
+# Mac-resemblance programme (owner order, 2026-12-26)
+
+Checkpointed batches, X11 only, **no release until the owner
+says so** — no version bump, no .deb release, no announcement
+from this programme. Each batch: implementation, unit tests,
+Xvfb screenshot proof (demo identity Alex), local commit, push
+to public `dev`. Honest scope per batch: what is real, what is
+bounded, what is not claimed.
+
+Proof screenshots: `docs/screenshots/mac-resemblance/` (local
+tree; proof scripts regenerate them, per the public screenshots
+policy). Proof scripts: `scripts/mac-resemblance-batchN-proof.sh`.
+
+## Batch 1 — Moonlight: content search, calculator, units, dictionary, actions ✅
+
+Already present before this batch: app/file-name/notes-content/
+contacts search, shared calculator engine, basic unit conversion.
+
+Added:
+- **File content search**: bounded live scan of text-like files
+  under home (≤512 KiB/file, ≤200 reads, ≤4000 visited, hidden
+  and build dirs skipped, binary sniffed out), shown after name
+  hits as `Contents · <matching line>`, deduped. This is not an
+  index daemon; on a very large home the caps bound the query
+  instead of hanging it. Queries under 3 chars do not scan.
+- **Calculator**: `15% of 200`, `20 percent of 50`, bare
+  function calls (`sqrt(144)`), on top of the existing engine.
+  Enter copies the result (xclip/xsel; logged no-op if absent).
+- **Units**: long-form aliases (`5 feet to metres`,
+  `72 fahrenheit in celsius`), `in` separator, speed/area/
+  energy/power kinds. No currency (no live rates — not faked).
+- **Dictionary**: `define serendipity`, `serendipity
+  definition`, or a bare known word. Built-in starter lexicon
+  (~80 original short definitions, `dictionary.tsv` in
+  markhor-search) — **not** a full English dictionary; users
+  extend/override via `~/.local/share/markhor/dictionary.tsv`
+  (word<TAB>definition, user entries win). Enter copies.
+- **System actions**: Lock Screen, Sleep (systemctl suspend),
+  Empty Trash (same store as Dock), Dark/Light Mode, Do Not
+  Disturb toggle (notify.toml), Take Screenshot, Open Settings,
+  Mission Deck (WM IPC). Each runs the real mechanism.
+- Settings → Moonlight gained Dictionary and System Actions
+  toggles (search.toml `dictionary`/`actions`, read live).
+
+Tests: `cargo test -p markhor-search` 11 passed (5 new).
+Proof: `scripts/mac-resemblance-batch1-proof.sh` —
+batch1-moonlight-{dictionary,content,action}.png, visually
+verified (definition row; content hit with snippet).

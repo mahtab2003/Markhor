@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! markhor-search — Moonlight's brain: one query in, ranked results out.
 //! Providers: applications (.desktop), calculator (a real recursive
-//! descent evaluator, not eval), unit conversion, and files (a bounded
-//! walk of the home directory). Pure and unit-tested; the UI lives in
-//! markhor-launcher's Moonlight mode.
+//! descent evaluator, not eval), unit conversion, files (a bounded
+//! walk of the home directory, by name AND by text content),
+//! dictionary definitions, and system actions (lock, sleep, empty
+//! trash, appearance, Do Not Disturb, screenshot, settings).
+//! Pure and unit-tested; the UI lives in markhor-launcher's
+//! Moonlight mode, which also executes the action results.
 
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ResultItem {
-    pub kind: String, // "app" | "calc" | "convert" | "file"
+    pub kind: String, // "app" | "calc" | "convert" | "file" | "define" | "action"
     pub title: String,
     pub subtitle: String,
     /// What to do on activation: for apps, the argv joined with
@@ -26,8 +29,21 @@ pub struct ResultItem {
 /// and the Calculator app always agree.
 pub fn calculate(expr: &str) -> Option<f64> {
     let expr = expr.trim();
+    // "15% of 200" / "15 percent of 200" (Spotlight-style).
+    let lower = expr.to_lowercase();
+    for sep in ["% of ", " percent of "] {
+        if let Some((a, b)) = lower.split_once(sep) {
+            let pct: f64 = a.trim().parse().ok()?;
+            let base = markhor_core::calc::calculate(b.trim())?;
+            return Some(pct / 100.0 * base);
+        }
+    }
     if expr.len() < 3 || !expr.chars().any(|c| "+-*/%^".contains(c)) {
-        return None;
+        // Bare function calls ("sqrt(2)", "log(100)") are calc too.
+        let fns = ["sqrt(", "sin(", "cos(", "tan(", "log(", "ln(", "abs(", "exp("];
+        if !fns.iter().any(|f| lower.starts_with(f)) {
+            return None;
+        }
     }
     markhor_core::calc::calculate(expr)
 }
@@ -70,7 +86,60 @@ const UNITS: &[(&str, &str, f64)] = &[
     ("s", "time", 1.0),
     ("min", "time", 60.0),
     ("h", "time", 3600.0),
+    ("mph", "speed", 0.44704),
+    ("kmh", "speed", 1000.0 / 3600.0),
+    ("ms", "speed", 1.0),
+    ("sqm", "area", 1.0),
+    ("sqft", "area", 0.09290304),
+    ("acre", "area", 4046.8564224),
+    ("ha", "area", 10000.0),
+    ("j", "energy", 1.0),
+    ("kj", "energy", 1000.0),
+    ("cal", "energy", 4.184),
+    ("kcal", "energy", 4184.0),
+    ("kwh", "energy", 3600000.0),
+    ("w", "power", 1.0),
+    ("kw", "power", 1000.0),
+    ("hp", "power", 745.699872),
 ];
+
+/// Long-form unit names -> canonical UNITS key (temperature
+/// included). "5 feet to metres" and "72 fahrenheit in celsius"
+/// work, not only the abbreviations.
+fn unit_alias(u: &str) -> &str {
+    match u {
+        "millimetre" | "millimetres" | "millimeter" | "millimeters" => "mm",
+        "centimetre" | "centimetres" | "centimeter" | "centimeters" => "cm",
+        "metre" | "metres" | "meter" | "meters" => "m",
+        "kilometre" | "kilometres" | "kilometer" | "kilometers" => "km",
+        "inch" | "inches" => "in",
+        "foot" | "feet" => "ft",
+        "yard" | "yards" => "yd",
+        "mile" | "miles" => "mi",
+        "gram" | "grams" => "g",
+        "kilogram" | "kilograms" | "kilo" | "kilos" => "kg",
+        "pound" | "pounds" | "lbs" => "lb",
+        "ounce" | "ounces" => "oz",
+        "millilitre" | "millilitres" | "milliliter" | "milliliters" => "ml",
+        "litre" | "litres" | "liter" | "liters" => "l",
+        "gallon" | "gallons" => "gal",
+        "second" | "seconds" | "sec" | "secs" => "s",
+        "minute" | "minutes" | "mins" => "min",
+        "hour" | "hours" | "hr" | "hrs" => "h",
+        "celsius" | "centigrade" => "c",
+        "fahrenheit" => "f",
+        "kelvin" => "k",
+        "km/h" | "kph" => "kmh",
+        "m/s" => "ms",
+        "acres" => "acre",
+        "hectare" | "hectares" => "ha",
+        "joule" | "joules" => "j",
+        "calorie" | "calories" => "cal",
+        "watt" | "watts" => "w",
+        "kilowatt" | "kilowatts" => "kw",
+        other => other,
+    }
+}
 
 fn convert_temperature(v: f64, from: &str, to: &str) -> Option<f64> {
     let celsius = match from {
@@ -90,14 +159,14 @@ fn convert_temperature(v: f64, from: &str, to: &str) -> Option<f64> {
 /// Parse "10 km to mi" / "72 f to c" style queries.
 pub fn convert(query: &str) -> Option<(f64, String, f64, String)> {
     let q = query.trim().to_lowercase();
-    let (lhs, rhs) = q.split_once(" to ")?;
+    let (lhs, rhs) = q.split_once(" to ").or_else(|| q.split_once(" in "))?;
     let mut parts = lhs.split_whitespace();
     let value: f64 = parts.next()?.parse().ok()?;
-    let from = parts.next()?;
+    let from = unit_alias(parts.next()?);
     if parts.next().is_some() {
         return None;
     }
-    let to = rhs.trim();
+    let to = unit_alias(rhs.trim());
     if ["c", "f", "k"].contains(&from) && ["c", "f", "k"].contains(&to) {
         return convert_temperature(value, from, to).map(|r| (value, from.to_string(), r, to.to_string()));
     }
@@ -283,6 +352,150 @@ fn search_contacts(arr: &[serde_json::Value], ql: &str) -> Vec<ResultItem> {
     out
 }
 
+// --- File content search -------------------------------------------------------
+
+/// Extensions Moonlight reads for content search. Bounded hard:
+/// <=512 KiB per file, <=4000 files visited, <=200 content reads,
+/// hidden/build dirs skipped, NUL byte = binary = skipped. This
+/// is a live bounded scan, not an index daemon — stated honestly
+/// in docs/MAC-RESEMBLANCE.md; on a huge home it favours recent
+/// stack order and caps rather than hanging the query.
+const CONTENT_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "rs", "py", "js", "ts", "json", "toml", "yaml", "yml",
+    "html", "css", "csv", "log", "sh", "c", "h", "cpp", "java", "go", "rb", "php",
+    "xml", "ini", "cfg", "conf", "tex", "org", "rst",
+];
+
+pub fn search_content(base: &std::path::Path, query: &str, limit: usize) -> Vec<(std::path::PathBuf, String)> {
+    let ql = query.to_lowercase();
+    if ql.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+    let (mut visited, mut reads) = (0usize, 0usize);
+    while let Some(dir) = stack.pop() {
+        if visited > 4000 || reads >= 200 || out.len() >= limit {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if !name.starts_with('.') && !["target", "node_modules", ".git"].contains(&name.as_str()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if name.starts_with('.') {
+                continue;
+            }
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !CONTENT_EXTS.contains(&ext.as_str()) {
+                continue;
+            }
+            if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 512 * 1024 {
+                continue;
+            }
+            reads += 1;
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if bytes.iter().take(4096).any(|b| *b == 0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(line) = text.lines().find(|l| l.to_lowercase().contains(&ql)) {
+                let snippet: String = line.trim().chars().take(80).collect();
+                out.push((path, snippet));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Dictionary ------------------------------------------------------------------
+
+const DICTIONARY: &str = include_str!("dictionary.tsv");
+
+fn dictionary_lookup(word: &str, extra: &str) -> Option<String> {
+    // User entries (extra) win over the built-in lexicon.
+    for src in [extra, DICTIONARY] {
+        for line in src.lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((w, def)) = line.split_once('\t') {
+                if w.trim().eq_ignore_ascii_case(word) {
+                    return Some(def.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// "define serendipity", "serendipity definition", or a bare
+/// single word present in the dictionary. Returns (word, def).
+pub fn define(query: &str, home: &std::path::Path) -> Option<(String, String)> {
+    let q = query.trim().to_lowercase();
+    let word = if let Some(w) = q.strip_prefix("define ") {
+        w.trim()
+    } else if let Some(w) = q.strip_suffix(" definition") {
+        w.trim()
+    } else if !q.contains(char::is_whitespace) && q.chars().all(|c| c.is_alphabetic() || c == '-') {
+        q.as_str()
+    } else {
+        return None;
+    };
+    if word.len() < 3 {
+        return None;
+    }
+    let extra = std::fs::read_to_string(home.join(".local/share/markhor/dictionary.tsv")).unwrap_or_default();
+    dictionary_lookup(word, &extra).map(|d| (word.to_string(), d))
+}
+
+// --- System actions ---------------------------------------------------------------
+
+/// (id, title, subtitle, keywords). Activation is executed by
+/// markhor-launcher (kind == "action", action == id); every id
+/// maps to a real Markhor mechanism there, none is decorative.
+pub const ACTIONS: &[(&str, &str, &str, &str)] = &[
+    ("lock", "Lock Screen", "Action · markhor-lock", "lock screen secure"),
+    ("sleep", "Sleep", "Action · suspend this computer", "sleep suspend standby"),
+    ("empty-trash", "Empty Trash", "Action · permanently delete trashed items", "empty trash bin delete"),
+    ("dark-mode", "Dark Mode", "Action · switch appearance", "dark mode appearance night"),
+    ("light-mode", "Light Mode", "Action · switch appearance", "light mode appearance day"),
+    ("dnd", "Do Not Disturb", "Action · toggle notification silencing", "do not disturb dnd focus silence notifications"),
+    ("screenshot", "Take Screenshot", "Action · markhor-screenshot", "screenshot capture screen picture"),
+    ("settings", "Open Settings", "Action · Markhor Settings", "settings preferences system"),
+    ("mission-deck", "Mission Deck", "Action · show all windows", "mission deck control windows overview expose"),
+];
+
+pub fn search_actions(query: &str) -> Vec<ResultItem> {
+    let ql = query.trim().to_lowercase();
+    if ql.len() < 3 {
+        return Vec::new();
+    }
+    ACTIONS
+        .iter()
+        .filter(|(_, title, _, kw)| {
+            title.to_lowercase().contains(&ql)
+                || kw.split_whitespace().any(|w| w.starts_with(&ql))
+                || ql.split_whitespace().all(|w| kw.contains(w) || title.to_lowercase().contains(w))
+        })
+        .map(|(id, title, sub, _)| ResultItem {
+            kind: "action".into(),
+            title: title.to_string(),
+            subtitle: sub.to_string(),
+            action: id.to_string(),
+        })
+        .collect()
+}
+
 // --- Combined search -------------------------------------------------------------
 
 pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::path::Path) -> Vec<ResultItem> {
@@ -296,6 +509,7 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
     let toggles = markhor_core::read_toml_json(&markhor_core::config_file("search.toml"));
     let on = |k: &str| toggles.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
     let (want_apps, want_files, want_calc) = (on("apps"), on("files"), on("calculator"));
+    let (want_define, want_actions) = (on("dictionary"), on("actions"));
     if want_calc {
         if let Some(v) = calculate(q) {
             out.push(ResultItem {
@@ -315,6 +529,19 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
         }
     }
     let ql = q.to_lowercase();
+    if want_define {
+        if let Some((word, def)) = define(q, home) {
+            out.push(ResultItem {
+                kind: "define".into(),
+                title: word,
+                subtitle: def,
+                action: String::new(),
+            });
+        }
+    }
+    if want_actions {
+        out.extend(search_actions(q).into_iter().take(3));
+    }
     if want_apps {
         // S6-020: rank ALL matching apps (exact/prefix/word/
         // substring), never scan order; cap apps at 6 on their
@@ -369,12 +596,27 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
                 }
             }
         }
-        for path in search_files(home, q, 5) {
+        let named = search_files(home, q, 5);
+        let named_paths: Vec<String> = named.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        for path in named {
             out.push(ResultItem {
                 kind: "file".into(),
                 title: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
                 subtitle: path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                 action: path.to_string_lossy().to_string(),
+            });
+        }
+        // Content hits (bounded scan) after name hits, deduped.
+        for (path, snippet) in search_content(home, q, 4) {
+            let ps = path.to_string_lossy().to_string();
+            if named_paths.contains(&ps) {
+                continue;
+            }
+            out.push(ResultItem {
+                kind: "file".into(),
+                title: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                subtitle: format!("Contents · {}", snippet),
+                action: ps,
             });
         }
     }
@@ -447,6 +689,67 @@ mod tests {
         assert!(hits[1].0.ends_with("zebra-ideas.md"));
         assert!(hits[1].1.contains("secretcontentword"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_of_and_bare_function_calc() {
+        assert_eq!(calculate("15% of 200"), Some(30.0));
+        assert_eq!(calculate("20 percent of 50"), Some(10.0));
+        assert_eq!(calculate("sqrt(144)"), Some(12.0));
+    }
+
+    #[test]
+    fn unit_aliases_and_in_separator() {
+        let (_, from, r, to) = convert("5 feet to metres").unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("ft", "m"));
+        assert!((r - 1.524).abs() < 0.001);
+        let (_, _, r, _) = convert("72 fahrenheit in celsius").unwrap();
+        assert!((r - 22.222).abs() < 0.01);
+        let (_, _, r, _) = convert("60 mph to kmh").unwrap();
+        assert!((r - 96.56).abs() < 0.1);
+    }
+
+    #[test]
+    fn content_search_finds_body_text() {
+        let dir = std::env::temp_dir().join(format!("markhor-content-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/report.txt"), "line one\nthe quixoticneedle is here\n").unwrap();
+        std::fs::write(dir.join("blob.bin"), b"quixoticneedle\0binary").unwrap();
+        std::fs::write(dir.join(".hidden.txt"), "quixoticneedle").unwrap();
+        let hits = search_content(&dir, "quixoticneedle", 4);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].1.contains("quixoticneedle"));
+        assert!(search_content(&dir, "qu", 4).is_empty()); // <3 chars: no scan
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictionary_builtin_user_override_and_forms() {
+        let dir = std::env::temp_dir().join(format!("markhor-dict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".local/share/markhor")).unwrap();
+        let (w, d) = define("define serendipity", &dir).unwrap();
+        assert_eq!(w, "serendipity");
+        assert!(d.contains("by chance"));
+        assert!(define("ephemeral definition", &dir).is_some());
+        assert!(define("serendipity", &dir).is_some());
+        assert!(define("define zzznotaword", &dir).is_none());
+        assert!(define("two words here", &dir).is_none());
+        std::fs::write(dir.join(".local/share/markhor/dictionary.tsv"),
+                       "serendipity\tcustom user definition\nflurbo\ta made-up test word\n").unwrap();
+        assert_eq!(define("serendipity", &dir).unwrap().1, "custom user definition");
+        assert!(define("define flurbo", &dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_match_by_title_and_keyword() {
+        assert!(search_actions("lock").iter().any(|r| r.action == "lock"));
+        assert!(search_actions("empty trash").iter().any(|r| r.action == "empty-trash"));
+        assert!(search_actions("dark").iter().any(|r| r.action == "dark-mode"));
+        assert!(search_actions("zz").is_empty());
+        assert!(search_actions("zzzznope").is_empty());
     }
 
     #[test]

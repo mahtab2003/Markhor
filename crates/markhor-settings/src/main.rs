@@ -9081,7 +9081,11 @@ let mut bx = x;
                 extra += e; shift += pitch - 44 + e;
                 let e = self.switch_row(ctx, x, 152 + shift, "Calculator & Conversions", on("calculator"), "spot:calc", m, t);
                 extra += e; shift += pitch - 44 + e;
-                self.info_lines(ctx, x, 204 + shift, &["Moonlight shows these result kinds; changes apply to the next search.".to_string()], m, t);
+                let e = self.switch_row(ctx, x, 196 + shift, "Dictionary", on("dictionary"), "spot:dictionary", m, t);
+                extra += e; shift += pitch - 44 + e;
+                let e = self.switch_row(ctx, x, 240 + shift, "System Actions", on("actions"), "spot:actions", m, t);
+                extra += e; shift += pitch - 44 + e;
+                self.info_lines(ctx, x, 292 + shift, &["Moonlight shows these result kinds; changes apply to the next search. File search matches names and text contents.".to_string()], m, t);
                 self.log_fixed_switch(ctx, "spotlight", pitch, extra, m);
             }
             "network" => self.page_network(ctx, x, cw, m, t),
