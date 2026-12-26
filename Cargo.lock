@@ -806,6 +806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-clipboard"
+version = "0.1.4"
+dependencies = [
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-x11",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-clock"
 version = "0.1.4"
 dependencies = [

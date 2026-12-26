@@ -1,0 +1,11 @@
+[package]
+name = "markhor-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-x11 = { path = "../markhor-x11" }
+markhor-appkit = { path = "../markhor-appkit" }
+x11rb.workspace = true

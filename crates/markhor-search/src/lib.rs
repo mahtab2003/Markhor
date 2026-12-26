@@ -12,7 +12,7 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ResultItem {
-    pub kind: String, // "app" | "calc" | "convert" | "file" | "define" | "action"
+    pub kind: String, // "app" | "calc" | "convert" | "file" | "define" | "action" | "clipboard"
     pub title: String,
     pub subtitle: String,
     /// What to do on activation: for apps, the argv joined with
@@ -510,6 +510,7 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
     let on = |k: &str| toggles.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
     let (want_apps, want_files, want_calc) = (on("apps"), on("files"), on("calculator"));
     let (want_define, want_actions) = (on("dictionary"), on("actions"));
+    let want_clipboard = on("clipboard");
     if want_calc {
         if let Some(v) = calculate(q) {
             out.push(ResultItem {
@@ -541,6 +542,37 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
     }
     if want_actions {
         out.extend(search_actions(q).into_iter().take(3));
+    }
+    // Batch 10 local clipboard history. Explicit queries
+    // ("clipboard", "clip …", "paste …") list recent
+    // entries; other queries match entry text. Activation
+    // copies the entry back (launcher kind == "clipboard").
+    // History recording itself is privacy-gated in
+    // clipboard.toml; this only reads what was recorded.
+    if want_clipboard {
+        let explicit = ql == "clipboard" || ql == "paste"
+            || ql.starts_with("clipboard ")
+            || ql.starts_with("clip ")
+            || ql.starts_with("paste ");
+        let needle = if explicit {
+            ql.trim_start_matches("clipboard")
+                .trim_start_matches("clip")
+                .trim_start_matches("paste")
+                .trim()
+        } else {
+            ql.as_str()
+        };
+        if explicit || q.len() >= 3 {
+            let history = markhor_core::clipboard::History::load();
+            for entry in history.search(needle, if explicit { 8 } else { 3 }) {
+                out.push(ResultItem {
+                    kind: "clipboard".into(),
+                    title: markhor_core::clipboard::preview(&entry.text, 72),
+                    subtitle: "Clipboard history · Enter copies".into(),
+                    action: entry.text.clone(),
+                });
+            }
+        }
     }
     if want_apps {
         // S6-020: rank ALL matching apps (exact/prefix/word/

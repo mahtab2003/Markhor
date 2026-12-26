@@ -9194,7 +9194,26 @@ let mut bx = x;
                 extra += e; shift += pitch - 44 + e;
                 let e = self.switch_row(ctx, x, 240 + shift, "System Actions", on("actions"), "spot:actions", m, t);
                 extra += e; shift += pitch - 44 + e;
-                self.info_lines(ctx, x, 292 + shift, &["Moonlight shows these result kinds; changes apply to the next search. File search matches names and text contents.".to_string()], m, t);
+                let e = self.switch_row(ctx, x, 284 + shift, "Clipboard History", on("clipboard"), "spot:clipboard", m, t);
+                extra += e; shift += pitch - 44 + e;
+                // Batch 10 local clipboard history privacy
+                // controls (clipboard.toml, read live by
+                // markhor-clipboard). No phone sync exists:
+                // no companion app, pairing or transport.
+                let clip_cfg = markhor_core::clipboard::Config::load();
+                let clip_count = markhor_core::clipboard::History::load().entries.len();
+                let e = self.switch_row(ctx, x, 328 + shift, "Record Clipboard History", clip_cfg.enabled, "clip-history", m, t);
+                extra += e; shift += pitch - 44 + e;
+                let e = self.switch_row(ctx, x, 372 + shift, "Pause Clipboard History", clip_cfg.paused, "clip-pause", m, t);
+                extra += e; shift += pitch - 44 + e;
+                self.button(ctx, x, 416 + shift, 260,
+                    &format!("Clear Clipboard History ({})", clip_count),
+                    false, "clip-clear", m, t);
+                self.info_lines(ctx, x, 468 + shift, &[
+                    "Moonlight shows these result kinds; changes apply to the next search. File search matches names and text contents.".to_string(),
+                    "Clipboard history is local text only (newest 50, owner-only file). Search Moonlight for \u{201c}clipboard\u{201d} to recall an entry.".to_string(),
+                    "Phone clipboard sync and phone notifications are not available: Markhor has no phone companion app, pairing or transport, so nothing here pretends to sync.".to_string(),
+                ], m, t);
                 self.log_fixed_switch(ctx, "spotlight", pitch, extra, m);
             }
             "network" => self.page_network(ctx, x, cw, m, t),
@@ -17315,6 +17334,23 @@ let mut bx = x;
             }
             let _ = markhor_core::write_toml_json(&path, &nv);
             println!("SETTINGS_NOTIF_APP app={} on={}", app, now_on);
+        } else if action == "clip-history" {
+            let now = self.cfg_bool_toggle("clipboard.toml", "history_enabled", true);
+            self.status = format!("Clipboard history recording {}", if now { "on" } else { "off" });
+            println!("SETTINGS_CLIPBOARD_HISTORY {}", now);
+        } else if action == "clip-pause" {
+            let now = self.cfg_bool_toggle("clipboard.toml", "history_paused", false);
+            self.status = format!("Clipboard history {}", if now { "paused" } else { "resumed" });
+            println!("SETTINGS_CLIPBOARD_PAUSED {}", now);
+        } else if action == "clip-clear" {
+            let mut history = markhor_core::clipboard::History::load();
+            let n = history.entries.len();
+            history.clear();
+            self.status = match history.save() {
+                Ok(()) => format!("Clipboard history cleared ({} entries)", n),
+                Err(e) => format!("Could not clear clipboard history: {}", e),
+            };
+            println!("SETTINGS_CLIPBOARD_CLEARED {}", n);
         } else if let Some(key) = action.strip_prefix("spot:") {
             let real_key = if key == "calc" { "calculator" } else { key };
             let now = self.cfg_bool_toggle("search.toml", real_key, true);

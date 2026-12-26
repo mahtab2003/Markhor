@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 pub mod calc;
+pub mod clipboard;
 pub mod login;
 pub mod names;
 pub mod widgets;

@@ -272,3 +272,60 @@ batch9-settings-trackpad.png, visually verified.
 Fixture disclosed in the script: stub xinput reporting a
 trackpad (this host has none); real trackpad hardware
 remains unproven.
+
+## Batch 10 — Clipboard history + sync codec; phone sync honestly absent ✅
+
+Already present: ICCCM clipboard text/files/image in
+markhor-appkit, Minder file clipboard, Moonlight
+copy-on-Enter, local notification daemon/history.
+
+Added:
+- **Local clipboard history**: new `markhor-clipboard`
+  session component polls the X11 CLIPBOARD selection
+  for text changes (dedicated process, so selection
+  event pumping cannot steal launcher/notify events)
+  and records into
+  `~/.local/share/markhor/clipboard-history.json`.
+  Privacy limits: text only, newest 50, 64 KiB/entry,
+  dedupe/move-to-front, empty/NUL/oversized rejected,
+  owner-only 0600 file, write-then-rename.
+- **Controls**: Settings → Moonlight gains Clipboard
+  History result toggle, Record Clipboard History,
+  Pause Clipboard History and Clear Clipboard History
+  (with live count), backed by clipboard.toml and read
+  live by the watcher. Pausing forgets the current
+  selection so stale paused-period text is not recorded
+  on resume.
+- **Recall**: Moonlight searches history (`clipboard`,
+  `clip …`, `paste …`, or entry-text match); Enter
+  copies the entry back via xclip/xsel.
+- **Sync codec only**: versioned JSON `SyncMessage`
+  (clipboard-text/notification) with strict validation,
+  exercised by `markhor-clipboard --export/--import`
+  through a local file. This is a real codec seam, not
+  a network protocol.
+- **Honest limit**: phone clipboard sync and phone
+  notifications are NOT available — Markhor has no
+  phone companion app, pairing flow, authentication,
+  encryption or transport. Settings states this plainly;
+  no fake pairing UI was built.
+
+Tests: markhor-core 62 passed (4 new clipboard tests),
+markhor-search 11, markhor-session 15; clipboard/
+launcher/settings build.
+Proof: `scripts/mac-resemblance-batch10-proof.sh` —
+real xclip text recorded by the watcher, export/clear/
+import round-trip asserted, and
+batch10-settings-moonlight-clipboard.png visually
+verified (Clear shows the 1 recorded entry).
+
+## Programme status
+
+All 10 batches implemented, checkpointed in this file,
+committed locally and pushed to public `dev` per batch.
+No version bump and no release were made; that remains
+Mehtab's call. Remaining honest limits are recorded per
+batch above (no full dictionary/currency, no Stage
+Manager strip, no Dock fan animation, audio/trackpad/
+real-hardware unproven, no multitouch gestures on X11,
+no phone sync/notifications).

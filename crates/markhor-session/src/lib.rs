@@ -45,6 +45,7 @@ pub fn default_components() -> Vec<Component> {
         // session start guarantees agent registration.
         mk("portal", &["markhor-portal"]),
         mk("launcher", &["markhor-launcher"]),
+        mk("clipboard", &["markhor-clipboard"]),
         mk("widgets", &["markhor-widgets"]),
         mk_opt("stickies", &["markhor-stickies"]),
     ]

@@ -1590,6 +1590,7 @@ impl Launcher {
                 "convert" => SpotRowIcon::Icon("markhor-spotlight-convert".into(), "⇄".into()),
                 "define" => SpotRowIcon::Icon("markhor-spotlight-define".into(), "Aa".into()),
                 "action" => SpotRowIcon::Icon("markhor-spotlight-action".into(), "⚡".into()),
+                "clipboard" => SpotRowIcon::Icon("markhor-spotlight-result".into(), "⧉".into()),
                 _ => SpotRowIcon::Icon("markhor-spotlight-result".into(), r.title.clone()),
             })
             .collect();
@@ -1822,6 +1823,10 @@ impl Launcher {
             "action" => {
                 self.spot_hide();
                 run_moonlight_action(&r.action);
+            }
+            "clipboard" => {
+                self.spot_hide();
+                copy_to_clipboard(&r.action);
             }
             _ => {}
         }

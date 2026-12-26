@@ -107,7 +107,7 @@ for b in markhor markhor-session markhor-wm markhor-panel markhor-dock markhor-l
          markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot \
          markhor-contacts markhor-stickies markhor-maps markhor-podcasts markhor-voicememos \
          markhor-fonts markhor-player markhor-polkit-agent markhor-portal \
-         markhor-secrets markhor-greeter; do
+         markhor-secrets markhor-greeter markhor-clipboard; do
     install -m 0755 "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 # Multi-arch guard: every staged ELF must really be $ARCH.
