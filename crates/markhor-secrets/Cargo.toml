@@ -1,0 +1,21 @@
+[package]
+name = "markhor-secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "markhor-secrets"
+path = "src/main.rs"
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+zbus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Audited RustCrypto primitives, pure Rust (multi-arch
+# packaging needs no extra system libraries): Argon2id
+# key derivation + XChaCha20-Poly1305 AEAD at rest.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = "1"

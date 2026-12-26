@@ -509,10 +509,11 @@ the accent colour. **Lock Now** previews it for real; **Reset
 Defaults** restores the classic screen.
 
 Honest scope: this shapes Markhor's own PAM lock screen. Markhor
-ships no display-manager greeter yet, so the screen *before* you
-log in still belongs to LightDM (or xrdp). Opt-in styling files
-for those ship in `/usr/share/markhor/greeter` — read its README;
-they are never applied automatically. There is deliberately no
+ships its own LightDM greeter (`markhor-greeter`, native X11) for
+the screen *before* you log in, but it is opt-in: an administrator
+enables it in LightDM's config — read
+`/usr/share/markhor/greeter/README.md`; it is never applied
+automatically, and it does not read `login.toml` yet. There is deliberately no
 log-out button on the lock screen: that would be an
 unauthenticated session action.
 

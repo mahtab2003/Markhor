@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Markhor Greeter
+Comment=Markhor's own LightDM greeter (native X11)
+Exec=markhor-greeter
+Icon=markhor
+Type=Application
+X-LightDM-Greeter=true

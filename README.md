@@ -122,8 +122,8 @@ and performance), not mock-ups.
   Settings -> Login Screen: login box position and offsets,
   card / minimal / no box, user picture, clock, own wallpaper,
   logo, greeting, accent and power buttons, with a live preview.
-  (Markhor ships no display-manager greeter yet, so the LightDM
-  greeter before login stays LightDM's.)
+  (Markhor's own LightDM greeter ships opt-in; an administrator
+  enables it, the package never switches it on.)
 - **Authentication**: polkit authentication sheet in
   Markhor's own style, xdg-desktop-portal backend, notifications
   service, screen saver, plugins, and `markhorctl` for scripting the

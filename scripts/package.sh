@@ -106,7 +106,8 @@ for b in markhor markhor-session markhor-wm markhor-panel markhor-dock markhor-l
          markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store \
          markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot \
          markhor-contacts markhor-stickies markhor-maps markhor-podcasts markhor-voicememos \
-         markhor-fonts markhor-player markhor-polkit-agent markhor-portal; do
+         markhor-fonts markhor-player markhor-polkit-agent markhor-portal \
+         markhor-secrets markhor-greeter; do
     install -m 0755 "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 # Multi-arch guard: every staged ELF must really be $ARCH.
@@ -202,6 +203,21 @@ cp assets/logo/*.svg assets/logo/*.png "$STAGE/usr/share/markhor/logo/"
 # v0.0.249 opt-in LightDM/xrdp login styling (never auto-applied).
 mkdir -p "$STAGE/usr/share/markhor/greeter"
 cp packaging/greeter/* "$STAGE/usr/share/markhor/greeter/"
+# Own LightDM greeter (opt-in): xgreeters entry so LightDM
+# can select it, but greeter-session is never changed by
+# the package — the admin copies the snippet in
+# /usr/share/markhor/greeter (see its README). The greeter
+# dlopens liblightdm-gobject-1, so no hard Depends.
+mkdir -p "$STAGE/usr/share/xgreeters"
+install -m 0644 packaging/markhor-greeter.desktop \
+    "$STAGE/usr/share/xgreeters/markhor-greeter.desktop"
+# Own Secret Service: markhor-session starts
+# markhor-secrets. No /usr/share/dbus-1/services file:
+# gnome-keyring owns org.freedesktop.secrets.service
+# there (dpkg file conflict); the opt-in user-level
+# activation override ships as a snippet instead.
+mkdir -p "$STAGE/usr/share/markhor/secrets"
+cp packaging/secrets/* "$STAGE/usr/share/markhor/secrets/"
 cp -r assets/licences "$STAGE/usr/share/doc/markhor/licences"
 install -m 0644 LICENSE "$STAGE/usr/share/doc/markhor/copyright"
 install -m 0644 README.md "$STAGE/usr/share/doc/markhor/README.md"

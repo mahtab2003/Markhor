@@ -11091,13 +11091,12 @@ let mut bx = x;
         ], m, t);
         let lines = [
             "These settings shape Markhor's own lock screen,".to_string(),
-            "  applied live. The LightDM".to_string(),
-            "  greeter shown before you log in is LightDM's —".to_string(),
-            "  Markhor does not ship a greeter of its own yet,".to_string(),
-            "  so that first screen is not restyled here.".to_string(),
-            "  Optional LightDM and xrdp styling files ship".to_string(),
-            "  in /usr/share/markhor/greeter (see its README);".to_string(),
-            "  they are opt-in, never applied behind your back.".to_string(),
+            "  applied live. Markhor also ships its own".to_string(),
+            "  LightDM greeter (markhor-greeter) for the".to_string(),
+            "  screen before you log in, but it is opt-in:".to_string(),
+            "  an administrator enables it in LightDM's".to_string(),
+            "  config (see /usr/share/markhor/greeter/README);".to_string(),
+            "  it is never switched on behind your back.".to_string(),
         ];
         let end = self.info_lines(ctx, x, y, &lines, m, t);
         self.content_bottom = self.content_bottom.max(end);

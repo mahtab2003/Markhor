@@ -3,10 +3,11 @@
 //!
 //! One config file, `~/.config/markhor/login.toml`, read by
 //! markhor-lock (the screen Markhor actually owns) and written by
-//! Settings -> Login Screen. Honest scope: Markhor has no
-//! display-manager greeter of its own yet, so the LightDM greeter
-//! shown before login is LightDM's; everything here applies to
-//! the Markhor lock screen, and the Settings page says so.
+//! Settings -> Login Screen. Honest scope: Markhor ships
+//! its own LightDM greeter (markhor-greeter) but it is
+//! opt-in and does not read this file yet; everything
+//! here applies to the Markhor lock screen, and the
+//! Settings page says so.
 //!
 //! The layout maths lives here, pure, so the Settings live
 //! preview and the real lock screen can never disagree about

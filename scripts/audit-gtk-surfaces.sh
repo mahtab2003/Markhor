@@ -61,7 +61,9 @@ if has "AlertSheet" crates/markhor-appkit/src/sheets.rs; then
     pass alert "shared markhor-appkit alert sheet; foreign GtkMessageDialog theme-only"
 else fail alert "alert sheet missing"; fi
 # 7 Keyring
-blocker keyring "no own Secret Service (XL security product, deferred owner decision); gnome-keyring autostart suppressed in Markhor"
+if has "org.freedesktop.Secret.Service" crates/markhor-secrets/src/main.rs; then
+    pass keyring "own Secret Service (markhor-secrets, encrypted keyring, prompt unlock); plain sessions only, no gnome-keyring import"
+else fail keyring "own Secret Service missing"; fi
 # 8 Network password
 if has "NetworkManager.SecretAgent" crates/markhor-portal/src/main.rs; then
     pass network-secret "own NM SecretAgent mac sheet; VPN plugin dialogs theme-only"

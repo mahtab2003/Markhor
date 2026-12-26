@@ -29,6 +29,12 @@ pub fn default_components() -> Vec<Component> {
         restart: false,
     };
     vec![
+        // Own Secret Service first: it must own
+        // org.freedesktop.secrets before any app can
+        // D-Bus-activate gnome-keyring for the name
+        // (no activation file ships — gnome-keyring owns
+        // that path; see docs/SECRET-SERVICE-AND-GREETER.md).
+        mk("secrets", &["markhor-secrets"]),
         mk("theme", &["markhor-theme"]),
         mk("wm", &["markhor-wm"]),
         mk("panel", &["markhor-panel"]),
@@ -125,11 +131,11 @@ pub const FOREIGN_AGENTS: &[(&str, &str)] = &[
     ("nm-applet", "replaced by Markhor"),
     ("blueman-applet", "replaced by Markhor"),
     ("blueman", "replaced by Markhor"),
-    // v0.0.234 sweep honesty: Markhor has NO Secret
-    // Service yet (audit-gtk-surfaces BLOCKER), so the
-    // keyring is suppressed, not replaced.
-    ("gnome-keyring", "no Secret Service yet"),
-    ("gnome-keyring-daemon", "no Secret Service yet"),
+    // markhor-secrets is Markhor's own Secret Service
+    // (org.freedesktop.secrets); gnome-keyring would race
+    // it for the bus name.
+    ("gnome-keyring", "replaced by Markhor"),
+    ("gnome-keyring-daemon", "replaced by Markhor"),
     ("update-notifier", "replaced by Markhor"),
     ("gnome-software", "replaced by Markhor"),
     ("xfce4-power-manager", "replaced by Markhor"),
@@ -742,11 +748,11 @@ mod tests {
         }
         assert!(autostart_hidden_reason("custom.desktop",
             &ex("/usr/bin/blueman-applet"), None, None, "Markhor").is_some());
-        // Keyring honesty (v0.0.234): suppressed, not
-        // replaced — no Secret Service exists yet.
+        // Keyring: replaced by markhor-secrets (own
+        // Secret Service), so gnome-keyring is hidden.
         let why = autostart_hidden_reason("gnome-keyring.desktop",
             &ex("gnome-keyring-daemon"), None, None, "Markhor").unwrap();
-        assert!(why.contains("no Secret Service"), "{}", why);
+        assert!(why.contains("replaced by Markhor"), "{}", why);
         // Our own entries run.
         assert!(autostart_hidden_reason("markhor-polkit-agent.desktop",
             &ex("markhor-polkit-agent"), Some("Markhor;"), None, "Markhor").is_none());

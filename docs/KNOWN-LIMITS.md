@@ -10,11 +10,18 @@ this file is what is true **now**. Update it in every release round
 
 - **No system tray / StatusNotifier host.** Tray apps have nowhere to
   put an icon.
-- **No own Secret Service**, and gnome-keyring autostart is suppressed
-  in Markhor — apps that need a keyring will fail to store secrets.
-  Suppressing the keyring is arguably worse than allowing it; the
-  owner decision is pending (`scripts/audit-gtk-surfaces.sh` fails
-  until blockers are acknowledged by name).
+- **Secret Service is Markhor's own now** (`markhor-secrets`,
+  org.freedesktop.secrets; Argon2id + XChaCha20-Poly1305 keyring,
+  prompt-sheet unlock). Limits: plain sessions only (DH-negotiated
+  clients refused), one password for all collections, no
+  gnome-keyring/KWallet import, labels/attributes readable in the
+  0600 keyring file (secrets are not). See
+  `docs/SECRET-SERVICE-AND-GREETER.md`.
+- **LightDM greeter is Markhor's own but opt-in**
+  (`markhor-greeter`, native X11 via liblightdm-gobject): the
+  package never switches `greeter-session`; an admin enables it
+  per `packaging/greeter/README.md`. Not yet proven on a real
+  LightDM seat.
 - **No ScreenCast portal** (PipeWire project). Browser screen sharing
   through the portal does not work; the Screenshot portal does.
 - **GTK3 built-in choosers** (file/print/colour inside GTK3 apps)
