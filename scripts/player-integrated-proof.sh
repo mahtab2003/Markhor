@@ -8,14 +8,38 @@
 #   track), prove the backend window is INSIDE the Player
 #   window (window tree), then drive the integrated
 #   controls for real: stage click pause, Space resume,
-#   Right seek, M mute/unmute, seek-bar click, Play/Pause
-#   button, F fullscreen + Esc, window resize (stage and
-#   embedded video follow), Open via the path field.
+#   Right seek, M mute/unmute, Speed/Subtitles/volume
+#   slider, seek-bar click, Play/Pause button, F
+#   fullscreen + Esc, window resize (stage and embedded
+#   video follow), Open via the path field.
+#   PLAYER_PROOF_BACKEND=mpv|ffplay forces the backend
+#   (default: player detection). Under mpv every control
+#   must be LIVE IPC on the same pid (PLAYER_LIVE +
+#   PLAYER_IPC_OK, zero PLAYER_RESTART_IN_PLACE, one
+#   PLAYER_PLAY); under ffplay the restart-in-place
+#   fallback is asserted instead, plus pre-map adoption:
+#   every PLAYER_EMBED was_mapped=false and the WM log
+#   shows WM_ADOPT_HOLD (never a separate visible window).
+#   PLAYER_PROOF_MPV_DIR prepends a workspace-local mpv
+#   (bin/ + lib/) to PATH/LD_LIBRARY_PATH.
 # Screenshots land in docs/screenshots/dev-fixes/.
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PWD/target/apt-tools/root/usr/bin:$PATH"
 export LD_LIBRARY_PATH="$PWD/target/apt-tools/root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ -n "${PLAYER_PROOF_MPV_DIR:-}" ]; then
+  export PATH="$PLAYER_PROOF_MPV_DIR/bin:$PATH"
+  export LD_LIBRARY_PATH="$PLAYER_PROOF_MPV_DIR/lib:$LD_LIBRARY_PATH"
+fi
+BACKEND="${PLAYER_PROOF_BACKEND:-}"
+if [ -n "$BACKEND" ]; then export MARKHOR_PLAYER_BACKEND="$BACKEND"; fi
+# ffplay: delay adoption 800ms so the WM pre-map hold is
+# exercised deterministically instead of raced (the player
+# tick usually adopts before the WM maps; the hold is the
+# guarantee when the WM wins). was_mapped=false + the WM
+# log line then prove no separate window was ever visible.
+if [ "$BACKEND" = "ffplay" ]; then export MARKHOR_PLAYER_EMBED_DELAY_MS=800; fi
+SHOT_PREFIX="player-integrated${BACKEND:+-$BACKEND}"
 export CARGO_BUILD_JOBS=2 LIBRARY_PATH="$PWD/tools/lib"
 export TMPDIR="$PWD/target/tmp-build"; mkdir -p "$TMPDIR"
 [ -n "${PLAYER_PROOF_SKIP_BUILD:-}" ] || {
@@ -116,8 +140,18 @@ grep -q "PLAYER_READY" "$PROOF_TMP/player.log" || fail "player not ready: $(cat 
 grep -q "PLAYER_PLAY" "$PROOF_TMP/player.log" || fail "no playback start"
 if grep -q "PLAYER_EMBED_FAILED" "$PROOF_TMP/player.log"; then fail "embedding failed"; fi
 grep -q "PLAYER_EMBED" "$PROOF_TMP/player.log" || grep -q "backend=mpv" "$PROOF_TMP/player.log" || fail "no embed evidence"
+if [ -n "$BACKEND" ]; then
+  grep -q "PLAYER_READY backend=$BACKEND" "$PROOF_TMP/player.log" || fail "backend not $BACKEND: $(grep PLAYER_READY "$PROOF_TMP/player.log")"
+  grep -q "PLAYER_PLAY .*backend=$BACKEND" "$PROOF_TMP/player.log" || fail "playback backend not $BACKEND"
+fi
+if [ "$BACKEND" = "ffplay" ]; then
+  grep -q "PLAYER_EMBED backend=ffplay .*was_mapped=false" "$PROOF_TMP/player.log" || fail "ffplay window was mapped before adoption (flash): $(grep PLAYER_EMBED "$PROOF_TMP/player.log")"
+  for i in $(seq 1 20); do grep -q "WM_ADOPT_HOLD" "$PROOF_TMP/session.log" && break; sleep 0.25; done
+  grep -q "WM_ADOPT_HOLD" "$PROOF_TMP/session.log" || fail "WM did not hold ffplay window pre-map"
+  echo "PREMAP_OK ffplay held unmapped by WM, adopted into stage"
+fi
 sleep 3
-shot player-integrated-playing.png
+shot "$SHOT_PREFIX-playing.png"
 
 # --- single top-level window; backend window inside it ---
 xwininfo -root -tree > "$PROOF_TMP/tree.txt"
@@ -164,6 +198,9 @@ print(f"STAGE_CX={x + w//2} STAGE_CY={y + 124 + stage_h//2}")
 print(f"SEEK_X={x + 24 + (w - 48 - 140)//2} SEEK_Y={y + seek_y + 10}")
 print(f"PLAY_X={x + 148} PLAY_Y={y + transport_y + 13}")
 print(f"MUTE_X={x + 66} MUTE_Y={y + volume_y + 13}")
+print(f"SPEED_X={x + 563} SPEED_Y={y + transport_y + 13}")
+print(f"SUB_X={x + 417} SUB_Y={y + volume_y + 13}")
+print(f"VOL_X={x + 292} VOL_Y={y + volume_y + 13}")
 print(f"FIELD_X={x + 200} FIELD_Y={y + 71}")
 print(f"OPEN_X={x + w - 24 - 110 - 8 - 52} OPEN_Y={y + 72}")
 PYEOF
@@ -175,7 +212,7 @@ echo "CLICKS stage=$STAGE_CX,$STAGE_CY seek=$SEEK_X,$SEEK_Y play=$PLAY_X,$PLAY_Y
 xdotool mousemove $STAGE_CX $STAGE_CY click 1; sleep 1
 grep -q "PLAYER_STAGE_CLICK" "$PROOF_TMP/player.log" || fail "stage click not received"
 grep -q "PLAYER_PAUSE paused=true" "$PROOF_TMP/player.log" || fail "stage click did not pause"
-shot player-integrated-paused.png
+shot "$SHOT_PREFIX-paused.png"
 xdotool key space; sleep 1
 grep -q "PLAYER_PAUSE paused=false" "$PROOF_TMP/player.log" || fail "Space did not resume"
 
@@ -187,10 +224,19 @@ grep -q "PLAYER_MUTE muted=true" "$PROOF_TMP/player.log" || fail "M did not mute
 xdotool mousemove $MUTE_X $MUTE_Y click 1; sleep 1.5
 grep -q "PLAYER_MUTE muted=false" "$PROOF_TMP/player.log" || fail "Mute button did not unmute"
 
+# --- Speed button, Subtitles button, volume slider ---
+xdotool mousemove $SPEED_X $SPEED_Y click 1; sleep 1.5
+grep -q "PLAYER_SPEED speed=1.25" "$PROOF_TMP/player.log" || fail "Speed button did not set 1.25x: $(tail -5 "$PROOF_TMP/player.log")"
+xdotool mousemove $SUB_X $SUB_Y click 1; sleep 1.5
+grep -q "PLAYER_SUBTITLES sel=Some(0)" "$PROOF_TMP/player.log" || fail "Subtitles button did not select track 0: $(tail -5 "$PROOF_TMP/player.log")"
+xdotool mousemove $VOL_X $VOL_Y click 1; sleep 1.5
+grep -q "PLAYER_VOLUME volume=" "$PROOF_TMP/player.log" || fail "volume slider did not commit: $(tail -5 "$PROOF_TMP/player.log")"
+shot "$SHOT_PREFIX-controls.png"
+
 # --- seek-bar click, Play/Pause button ---
 xdotool mousemove $SEEK_X $SEEK_Y click 1; sleep 1.5
 grep -q "PLAYER_SEEK frac=" "$PROOF_TMP/player.log" || fail "seek bar click did not seek"
-shot player-integrated-seeked.png
+shot "$SHOT_PREFIX-seeked.png"
 xdotool mousemove $PLAY_X $PLAY_Y click 1; sleep 1
 tail -5 "$PROOF_TMP/player.log" | grep -q "PLAYER_PAUSE paused=true" || fail "Play/Pause button did not pause"
 # Position after the 50% seek must be ~45s, not double-counted.
@@ -202,13 +248,47 @@ print(f"POSITION_OK paused at {pauses[-1]}s after 50% seek")
 PYEOF
 xdotool mousemove $PLAY_X $PLAY_Y click 1; sleep 1
 
+# --- backend control mechanism: live IPC vs restart ---
+python3 - "$PROOF_TMP/player.log" "$BACKEND" <<'PYEOF' || fail "backend control mechanism assertion"
+import re, sys
+log = open(sys.argv[1]).read()
+backend = sys.argv[2]
+plays = re.findall(r'PLAYER_PLAY .*backend=(\w+) pid=(\d+)', log)
+assert plays, "no PLAYER_PLAY"
+first_backend, first_pid = plays[0]
+if backend:
+    assert first_backend == backend, plays
+if first_backend == "mpv":
+    # One process the whole time: every control live IPC.
+    assert len(plays) == 1, f"mpv restarted: {plays}"
+    assert "PLAYER_RESTART_IN_PLACE" not in log, "mpv fell back to restart"
+    live = re.findall(r'PLAYER_LIVE backend=mpv action=(\w+) id=(\d+) pid=(\d+)', log)
+    actions = {a for a, _, _ in live}
+    for need in ("pause", "seek", "mute", "volume", "speed", "sid"):
+        assert need in actions, f"no live {need}: {live}"
+    assert all(pid == first_pid for _, _, pid in live), f"live pid changed: {live} vs {first_pid}"
+    ok_ids = {int(i) for i in re.findall(r'PLAYER_IPC_OK id=(\d+)', log)}
+    sent_ids = {int(i) for _, i, _ in live}
+    assert sent_ids <= ok_ids, f"unacked IPC commands: sent {sorted(sent_ids)} ok {sorted(ok_ids)}"
+    assert "PLAYER_IPC_ERR" not in log, "mpv rejected a live command"
+    print(f"LIVE_OK mpv pid={first_pid} actions={sorted(actions)} ipc_ok={len(ok_ids)} restarts=0")
+else:
+    # ffplay has no control channel: restart-in-place is
+    # the documented fallback, and every re-embed must
+    # again be pre-map held (was_mapped=false).
+    assert "PLAYER_RESTART_IN_PLACE backend=ffplay" in log, "ffplay fallback not exercised"
+    embeds = re.findall(r'PLAYER_EMBED backend=ffplay .*was_mapped=(\w+) delay_ms=(\d+)', log)
+    assert embeds and all(m == "false" for m, _ in embeds), f"flash on re-embed: {embeds}"
+    print(f"FFPLAY_OK restarts={log.count('PLAYER_RESTART_IN_PLACE')} embeds={embeds} all pre-map held")
+PYEOF
+
 # --- fullscreen via F, Esc exits ---
 xdotool key f; sleep 1.5
 grep -q "PLAYER_FULLSCREEN on=true" "$PROOF_TMP/player.log" || fail "F did not fullscreen"
 geom
 echo "FULLSCREEN_GEOM X=$X Y=$Y WIDTH=$WIDTH HEIGHT=$HEIGHT"
 [ "$WIDTH" -ge 1200 ] || fail "fullscreen width $WIDTH"
-shot player-integrated-fullscreen.png
+shot "$SHOT_PREFIX-fullscreen.png"
 xdotool key Escape; sleep 1.5
 grep -q "PLAYER_FULLSCREEN on=false" "$PROOF_TMP/player.log" || fail "Esc did not exit fullscreen"
 
@@ -217,7 +297,7 @@ WID=$(xdotool search --name '^Player$' | head -1)
 xdotool windowactivate $WID; xdotool windowsize --sync $WID 760 600; sleep 2
 geom
 echo "RESIZED_GEOM X=$X Y=$Y WIDTH=$WIDTH HEIGHT=$HEIGHT"
-shot player-integrated-resized.png
+shot "$SHOT_PREFIX-resized.png"
 xwininfo -root -tree > "$PROOF_TMP/tree2.txt"
 python3 - "$PROOF_TMP/tree2.txt" "$WIDTH" <<'PYEOF' || fail "embedded video did not follow resize"
 import re, sys
@@ -242,11 +322,11 @@ OPEN_X=$((X + WIDTH - 24 - 110 - 8 - 52)); OPEN_Y=$((Y + 72))
 xdotool mousemove $FIELD_X $FIELD_Y click 1; sleep 0.5
 xdotool key End; xdotool key --repeat 140 --delay 5 BackSpace; sleep 0.3
 xdotool type --delay 10 "$SAMPLE2"; sleep 0.5
-shot player-integrated-open-typed.png
+shot "$SHOT_PREFIX-open-typed.png"
 xdotool mousemove $OPEN_X $OPEN_Y click 1; sleep 2.5
 grep -q "PLAYER_OPEN src=$SAMPLE2" "$PROOF_TMP/player.log" || fail "Open via path field failed: $(tail -5 "$PROOF_TMP/player.log")"
-shot player-integrated-opened-second.png
+shot "$SHOT_PREFIX-opened-second.png"
 
 echo "--- player log ---"
-grep -E "PLAYER_(READY|OPEN|PLAY|EMBED|STAGE|PAUSE|SEEK|MUTE|FULLSCREEN)" "$PROOF_TMP/player.log" | tail -25
-echo "PLAYER_PROOF_OK screenshots in $OUT"
+grep -E "PLAYER_(READY|OPEN|PLAY|EMBED|STAGE|PAUSE|SEEK|MUTE|FULLSCREEN|LIVE|IPC|RESTART|SPEED|SUBTITLES|VOLUME)" "$PROOF_TMP/player.log" | tail -40
+echo "PLAYER_PROOF_OK backend=${BACKEND:-auto} screenshots in $OUT"

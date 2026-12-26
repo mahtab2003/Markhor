@@ -225,6 +225,14 @@ impl MotionPacer {
     }
 }
 
+/// Pure pre-map adoption match: root property values
+/// [backend_pid, player_window] claim `win` only when its
+/// _NET_WM_PID is exactly the backend pid, the pid is
+/// nonzero, and the window is not the player itself.
+fn adopt_match(vals: &[u32], win_pid: u32, win: Window) -> bool {
+    vals.len() >= 2 && vals[0] != 0 && win_pid == vals[0] && win != vals[1]
+}
+
 struct Wm {
     conn: Conn,
     screen: usize,
@@ -271,6 +279,12 @@ struct Wm {
     cursor_size_applied: i32,
     last_click: (u64, i32, i32),
     ignore_unmap: HashSet<Window>,
+    /// Windows held unmapped for Player pre-map adoption:
+    /// (window, player window, held since). See adopt_hold.
+    adopt_held: Vec<(Window, Window, std::time::Instant)>,
+    /// Held windows being released to normal framing; the
+    /// next frame_client call must not re-hold them.
+    adopt_release: HashSet<Window>,
     /// Last (window, cursor name) applied for hover zones, so motion
     /// events only touch the server when the zone actually changes.
     hover_cursor: Option<(Window, &'static str)>,
@@ -1992,6 +2006,12 @@ impl Wm {
     fn frame_client(&mut self, win: Window) {
         let dbg = std::env::var("MARKHOR_WM_DEBUG").is_ok();
         if self.clients.contains_key(&win) {
+            return;
+        }
+        // Pre-map adoption hold: a backend window the Player
+        // is about to reparent into its stage stays unmapped
+        // and unframed (never a separate visible window).
+        if self.adopt_hold(win) {
             return;
         }
         if dbg {
@@ -5245,6 +5265,80 @@ impl Wm {
         }
     }
 
+    /// Pre-map adoption hold (Player/ffplay): markhor-player
+    /// publishes _MARKHOR_ADOPT_WINDOW=[backend_pid,
+    /// player_window] on the root the instant it spawns
+    /// ffplay, before SDL maps its window. When that window
+    /// asks to map, hold it UNMAPPED (no frame, no map) so
+    /// it is never visible as a separate window; the player
+    /// reparents it into its stage and maps it there. The
+    /// hold is bounded: adopt_hold_tick releases the window
+    /// to normal framing if the player vanishes or 5 s pass
+    /// without adoption, so a dead player can never strand
+    /// an invisible playing window. Returns true when held.
+    fn adopt_hold(&mut self, win: Window) -> bool {
+        if self.adopt_release.remove(&win) {
+            return false;
+        }
+        let atom = self.conn.intern_atom(true, b"_MARKHOR_ADOPT_WINDOW")
+            .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        if atom == 0 {
+            return false;
+        }
+        let vals = markhor_x11::get_cardinals(&self.conn, self.root, atom);
+        let pid = self.client_pid(win);
+        if !adopt_match(&vals, pid, win) {
+            return false;
+        }
+        let player = vals[1];
+        // The adopter must still exist; a stale property
+        // from a dead player must not hide a new window
+        // that happens to reuse the pid.
+        if markhor_x11::geometry(&self.conn, player).is_none() {
+            return false;
+        }
+        if !self.adopt_held.iter().any(|(w, _, _)| *w == win) {
+            self.adopt_held.push((win, player, std::time::Instant::now()));
+        }
+        println!("WM_ADOPT_HOLD win={:#x} pid={} player={:#x}", win, pid, player);
+        markhor_core::log("markhor-wm",
+            &format!("WM_ADOPT_HOLD win={:#x} pid={} player={:#x}", win, pid, player));
+        true
+    }
+
+    /// Release/forget held adoption windows (see adopt_hold).
+    /// Adopted (reparented away from root), mapped, or gone
+    /// windows are simply forgotten; a window still unmapped
+    /// at the root after the deadline — or whose player
+    /// died — is framed and mapped normally.
+    fn adopt_hold_tick(&mut self) {
+        if self.adopt_held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.adopt_held);
+        for (win, player, since) in held {
+            let attrs = self.conn.get_window_attributes(win)
+                .ok().and_then(|c| c.reply().ok());
+            let Some(attrs) = attrs else { continue }; // gone
+            let parent = self.conn.query_tree(win).ok()
+                .and_then(|c| c.reply().ok()).map(|r| r.parent).unwrap_or(0);
+            if parent != self.root
+                || attrs.map_state != MapState::UNMAPPED {
+                println!("WM_ADOPT_DONE win={:#x} player={:#x}", win, player);
+                continue;
+            }
+            let player_gone = markhor_x11::geometry(&self.conn, player).is_none();
+            if player_gone || since.elapsed() > std::time::Duration::from_secs(5) {
+                println!("WM_ADOPT_RELEASE win={:#x} player={:#x} player_gone={} held_ms={}",
+                    win, player, player_gone, since.elapsed().as_millis());
+                self.adopt_release.insert(win);
+                self.frame_client(win);
+            } else {
+                self.adopt_held.push((win, player, since));
+            }
+        }
+    }
+
     /// _NET_WM_PID of a client window (0 when unreadable).
     fn client_pid(&self, win: Window) -> u32 {
         let atom = self
@@ -5508,6 +5602,8 @@ fn main() {
         cursor_size_applied,
         last_click: (0, 0, 0),
         ignore_unmap: HashSet::new(),
+        adopt_held: Vec::new(),
+        adopt_release: HashSet::new(),
         hover_cursor: None,
         traffic_hover: None,
         pending_event: None,
@@ -5986,6 +6082,7 @@ fn main() {
             }
         }
         wm.desktop_xdnd_tick();
+        wm.adopt_hold_tick();
         wm.tick_anim();
         // v0.0.36: a paced drag position parked by the reduced
         // profile applies as soon as its interval elapses. The
@@ -7124,6 +7221,19 @@ mod place_name_tests {
         assert!(super::titlebar_for_font(28, 20.0) >= 40);
         assert!(super::pill_for_font(20.0).0 > super::pill_for_font(11.0).0 + 50);
         assert!(super::pill_for_font(20.0).1 >= 44);
+    }
+    #[test]
+    fn adopt_hold_matches_only_claimed_backend_pid() {
+        // [backend_pid, player_window] claims exactly the
+        // window whose _NET_WM_PID is the backend pid.
+        assert!(super::adopt_match(&[4242, 0x100], 4242, 0x200));
+        assert!(!super::adopt_match(&[4242, 0x100], 9999, 0x200));
+        // The player window itself is never held, a zero pid
+        // claims nothing, short properties claim nothing.
+        assert!(!super::adopt_match(&[4242, 0x100], 4242, 0x100));
+        assert!(!super::adopt_match(&[0, 0x100], 0, 0x200));
+        assert!(!super::adopt_match(&[4242], 4242, 0x200));
+        assert!(!super::adopt_match(&[], 4242, 0x200));
     }
     #[test]
     fn places_are_never_spaces() {

@@ -14,18 +14,32 @@
 //! Backends render into the stage: mpv via its documented
 //! `--wid` embedding (OSC and mpv key bindings off, so our
 //! controls are the only ones), ffplay by reparenting its
-//! SDL window into the stage (SDL_WINDOWID is ignored by
-//! ffplay 9.1 — measured 2026-12-24 — so the window is
-//! found by _NET_WM_PID and adopted; it can be visible as
-//! a separate window for the fraction of a second before
-//! adoption). An input-only overlay above the stage routes
+//! SDL window into the stage (SDL_WINDOWID and
+//! SDL_VIDEO_WINDOW_POS are both ignored by ffplay 9.1 —
+//! measured 2026-12-24/26 — so the window is found by
+//! _NET_WM_PID and adopted). Before ffplay is spawned its
+//! pid is published in the root property
+//! _MARKHOR_ADOPT_WINDOW=[pid, player-window]; markhor-wm
+//! holds that window UNMAPPED at MapRequest (pre-map
+//! adoption), so on the Markhor desktop it is never visible
+//! as a separate window — it first appears inside the
+//! stage. Under a foreign WM there is no hold: the window
+//! is unmapped on sight and reparented on the next event
+//! tick, so a brief separate-window flash remains possible
+//! there (honest limit; ffplay offers no embed/hide flag).
+//! An input-only overlay above the stage routes
 //! clicks/wheel to this app, never to the backend.
-//! Play/pause is SIGSTOP/SIGCONT (like markhor-music);
-//! seek/volume/speed/subtitle changes restart the backend
-//! at the current position, preserving paused. Position
+//! Under mpv every control is LIVE over the JSON IPC
+//! socket — pause, seek, volume, mute, speed and subtitle
+//! selection are set_property/seek commands on the running
+//! process, never a restart. ffplay has no control channel,
+//! so there pause is SIGSTOP/SIGCONT (like markhor-music)
+//! and seek/volume/speed/subtitle restart ffplay at the
+//! current position, preserving paused (documented
+//! fallback, logged as PLAYER_RESTART_IN_PLACE). Position
 //! and duration come from ffplay's status stream, or —
 //! under mpv, whose --no-terminal silences that stream
-//! entirely — from mpv's JSON IPC socket (get_property
+//! entirely — from the same IPC socket (get_property
 //! time-pos / duration).
 //! Files opens videos here by default (video mime types are
 //! also registered in markhor-player.desktop).
@@ -82,9 +96,19 @@ fn which(cmd: &str) -> bool {
     markhor_core::which(cmd)
 }
 
-/// Backend: mpv when present (embedded subtitle selection,
-/// speed, fullscreen), else ffplay (external .srt sidecar only).
+/// Backend: mpv when present (live IPC controls, embedded
+/// subtitle selection), else ffplay (external .srt sidecar
+/// only, restart-in-place controls). MARKHOR_PLAYER_BACKEND
+/// =mpv|ffplay forces a backend when it is installed (the
+/// proof script drives both paths on one machine); an
+/// unavailable forced backend falls through to detection,
+/// never to a spawn that cannot work.
 fn backend_name() -> &'static str {
+    match std::env::var("MARKHOR_PLAYER_BACKEND").ok().as_deref() {
+        Some("mpv") if which("mpv") => return "mpv",
+        Some("ffplay") if which("ffplay") => return "ffplay",
+        _ => {}
+    }
     if which("mpv") {
         "mpv"
     } else if which("ffplay") {
@@ -200,7 +224,14 @@ fn next_sub_sel(sel: Option<usize>, tracks: usize) -> Option<usize> {
 /// `--input-default-bindings=no` keep mpv's own controls
 /// out — this window's controls are the only ones.
 /// `--force-window=yes` gives audio-only files a stage
-/// surface too. `--sid` carries the per-type mpv track ID;
+/// surface too. `--vo=gpu,x11` is load-bearing: with the
+/// default VO, a machine where the GPU context fails
+/// (Xvfb, RDP, no DRI3 — measured 2026-12-26, mpv 0.37)
+/// falls back through VOs and the fallback window is a
+/// separate top-level window, --wid ignored. The explicit
+/// list keeps GPU rendering where it works and embeds via
+/// the x11 VO where it does not. `--sid` carries the
+/// per-type mpv track ID;
 /// `--no-terminal` silences mpv's terminal status line
 /// completely, so position/duration are read over the JSON
 /// IPC socket at `ipc_path` instead of being parsed from
@@ -213,6 +244,7 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
         "--osc=no".to_string(),
         "--input-default-bindings=no".to_string(),
         "--force-window=yes".to_string(),
+        "--vo=gpu,x11".to_string(),
         format!("--input-ipc-server={}", ipc_path),
         format!("--speed={}", speed),
         format!("--volume={}", volume),
@@ -296,9 +328,58 @@ fn embed_candidate<'a>(windows: &'a [(u32, Option<u32>)], pid: u32) -> Option<u3
 }
 
 /// One JSON IPC get_property request line. request_id 1 is
-/// time-pos, 2 is duration (see parse_ipc_response).
+/// time-pos, 2 is duration (see parse_ipc_response); live
+/// control commands use ids >= 100 (see ipc_command_line).
 fn ipc_request(prop: &str, request_id: i64) -> String {
     format!("{{\"command\":[\"get_property\",\"{}\"],\"request_id\":{}}}\n", prop, request_id)
+}
+
+/// One live-control JSON IPC command line: `command` is the
+/// mpv command array (["seek", 42.0, "absolute+exact"],
+/// ["set_property", "volume", 60], ...). Built through
+/// serde_json so strings/bools/numbers are escaped and
+/// typed exactly as mpv expects (sid takes a number or
+/// the string "no"; pause/mute take booleans).
+fn ipc_command_line(command: serde_json::Value, request_id: i64) -> String {
+    let mut line = serde_json::json!({"command": command, "request_id": request_id}).to_string();
+    line.push('\n');
+    line
+}
+
+/// mpv command arrays for every live control. Pure, so the
+/// exact wire shape is unit-tested without mpv installed.
+fn mpv_seek_command(target: f64) -> serde_json::Value {
+    serde_json::json!(["seek", target.max(0.0), "absolute+exact"])
+}
+fn mpv_pause_command(paused: bool) -> serde_json::Value {
+    serde_json::json!(["set_property", "pause", paused])
+}
+fn mpv_volume_command(volume: i32) -> serde_json::Value {
+    serde_json::json!(["set_property", "volume", volume.clamp(0, 100)])
+}
+fn mpv_mute_command(muted: bool) -> serde_json::Value {
+    serde_json::json!(["set_property", "mute", muted])
+}
+fn mpv_speed_command(speed: f64) -> serde_json::Value {
+    serde_json::json!(["set_property", "speed", speed.clamp(0.25, 3.0)])
+}
+fn mpv_sid_command(sel: Option<&SubtitleTrack>) -> serde_json::Value {
+    match sel {
+        Some(t) => serde_json::json!(["set_property", "sid", t.mpv_sid]),
+        None => serde_json::json!(["set_property", "sid", "no"]),
+    }
+}
+
+/// Parse one JSON IPC reply line into (request_id, ok) for
+/// live-control commands (ids >= 100). Events and the
+/// position replies (ids 1/2) yield None here.
+fn parse_ipc_command_reply(line: &str) -> Option<(i64, bool)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let id = v.get("request_id").and_then(|i| i.as_i64())?;
+    if id < 100 {
+        return None;
+    }
+    Some((id, v.get("error").and_then(|e| e.as_str()) == Some("success")))
 }
 
 /// Parse one JSON IPC reply line into (request_id, value).
@@ -314,11 +395,19 @@ fn parse_ipc_response(line: &str) -> Option<(i64, f64)> {
     Some((id, data))
 }
 
-/// Poll mpv's IPC socket for time-pos/duration into the
-/// shared (position, duration) state until mpv exits or the
-/// socket closes. Connect retries cover mpv still starting;
-/// a read timeout (e.g. SIGSTOP pause) just re-polls.
-fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>) {
+/// mpv JSON IPC thread: owns the socket, polls
+/// time-pos/duration into the shared state, and writes
+/// live-control command lines queued by the UI thread on
+/// `rx` (seek/volume/mute/speed/sid/pause — the running
+/// mpv applies them, no restart). Command replies are
+/// logged as PLAYER_IPC_OK/PLAYER_IPC_ERR with their
+/// request_id so a proof can tell "queued" from "applied".
+/// Connect retries cover mpv still starting. The thread
+/// ends when mpv exits (EOF), the socket fails, or the UI
+/// drops the sender (stop/new source); it removes the
+/// socket file on the way out.
+fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>,
+                 rx: std::sync::mpsc::Receiver<String>) {
     std::thread::spawn(move || {
         let mut stream = None;
         for _ in 0..50 {
@@ -328,36 +417,49 @@ fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>) {
             }
         }
         if let Some(stream) = stream {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
             let mut writer = match stream.try_clone() { Ok(w) => w, Err(_) => return };
             let mut reader = std::io::BufReader::new(stream);
             let mut line = String::new();
-            loop {
-                if writer.write_all(ipc_request("time-pos", 1).as_bytes()).is_err()
-                    || writer.write_all(ipc_request("duration", 2).as_bytes()).is_err() {
-                    break;
-                }
-                // Drain replies until both arrive or the read
-                // times out; events interleave and are skipped.
-                let mut got = 0;
-                while got < 2 {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => { got = usize::MAX; break; } // mpv exited
-                        Ok(_) => {
-                            if let Some((id, val)) = parse_ipc_response(&line) {
-                                let mut st = state.lock().unwrap();
-                                if id == 1 && val >= 0.0 { st.0 = val; got += 1; }
-                                if id == 2 && val > 0.0 { st.1 = val; got += 1; }
+            let mut next_poll = std::time::Instant::now();
+            'outer: loop {
+                // Drain queued live-control commands first:
+                // a seek must not wait behind a position poll.
+                loop {
+                    match rx.try_recv() {
+                        Ok(cmd) => {
+                            if writer.write_all(cmd.as_bytes()).is_err() {
+                                break 'outer;
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut => break,
-                        Err(_) => { got = usize::MAX; break; }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
                     }
                 }
-                if got == usize::MAX { break; }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                if std::time::Instant::now() >= next_poll {
+                    next_poll = std::time::Instant::now()
+                        + std::time::Duration::from_millis(250);
+                    if writer.write_all(ipc_request("time-pos", 1).as_bytes()).is_err()
+                        || writer.write_all(ipc_request("duration", 2).as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break, // mpv exited
+                    Ok(_) => {
+                        if let Some((id, val)) = parse_ipc_response(&line) {
+                            let mut st = state.lock().unwrap();
+                            if id == 1 && val >= 0.0 { st.0 = val; }
+                            if id == 2 && val > 0.0 { st.1 = val; }
+                        } else if let Some((id, ok)) = parse_ipc_command_reply(&line) {
+                            println!("PLAYER_IPC_{} id={}", if ok { "OK" } else { "ERR" }, id);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
             }
         }
         let _ = std::fs::remove_file(&ipc_path);
@@ -841,10 +943,21 @@ struct Player {
     /// ffplay's adopted window (child of video_win), once
     /// reparented; mpv creates its own under video_win.
     embedded: Option<x11rb::protocol::xproto::Window>,
-    /// ffplay pid + adoption deadline while its window has
-    /// not appeared yet.
-    pending_embed: Option<(u32, std::time::Instant)>,
+    /// ffplay pid + adoption deadline + spawn instant +
+    /// earliest adoption instant while its window has not
+    /// appeared yet. The last is normally the spawn
+    /// instant; MARKHOR_PLAYER_EMBED_DELAY_MS pushes it out
+    /// so the proof can deterministically exercise the WM
+    /// pre-map hold instead of racing it.
+    pending_embed: Option<(u32, std::time::Instant, std::time::Instant, std::time::Instant)>,
     pid_atom: Option<x11rb::protocol::xproto::Atom>,
+    adopt_atom: Option<x11rb::protocol::xproto::Atom>,
+    /// Live-control queue into the mpv IPC thread (None
+    /// under ffplay, or after the thread died — controls
+    /// then fall back to restart-in-place).
+    mpv_tx: Option<std::sync::mpsc::Sender<String>>,
+    /// Next IPC request_id for live commands (>= 100).
+    mpv_seq: i64,
     last_stage_click: Option<std::time::Instant>,
     /// Window geometry before a no-WM fullscreen fallback.
     fs_restore: Option<(i32, i32, i32, i32)>,
@@ -939,17 +1052,63 @@ impl Player {
         let _ = self.conn.flush();
     }
 
+    /// _MARKHOR_ADOPT_WINDOW root property: [ffplay_pid,
+    /// player_window]. Set the instant ffplay is spawned —
+    /// before SDL creates its window — so markhor-wm can
+    /// hold that window unmapped at MapRequest (pre-map
+    /// adoption: it is never visible as a separate window).
+    /// Cleared on adoption, failure, stop and child exit.
+    fn adopt_atom(&mut self) -> u32 {
+        match self.adopt_atom {
+            Some(a) => a,
+            None => {
+                let a = self.conn.intern_atom(false, b"_MARKHOR_ADOPT_WINDOW")
+                    .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+                self.adopt_atom = Some(a);
+                a
+            }
+        }
+    }
+    fn publish_adopt(&mut self, pid: u32) {
+        let atom = self.adopt_atom();
+        if atom != 0 {
+            let root = self.conn.setup().roots[0].root;
+            markhor_x11::set_cardinal(&self.conn, root, atom, &[pid, self.win]);
+            let _ = self.conn.flush();
+            println!("PLAYER_ADOPT_PUBLISH pid={} player={:#x}", pid, self.win);
+        }
+    }
+    fn clear_adopt(&mut self) {
+        let atom = self.adopt_atom();
+        if atom != 0 {
+            let root = self.conn.setup().roots[0].root;
+            let _ = self.conn.delete_property(root, atom);
+            let _ = self.conn.flush();
+        }
+    }
+
     /// Adopt ffplay's window into the stage. ffplay ignores
-    /// SDL_WINDOWID (measured), so its top-level window is
-    /// found by _NET_WM_PID and reparented; until it
-    /// appears (usually well under a second) this retries
-    /// each event-loop tick. If it never appears, playback
-    /// honestly continues in ffplay's own window and the
-    /// status says so — never a silent separate window.
+    /// SDL_WINDOWID/SDL_VIDEO_WINDOW_POS (measured), so its
+    /// window is found by _NET_WM_PID and reparented; until
+    /// it appears this retries each event-loop tick. The
+    /// scan covers root children AND their children: under
+    /// markhor-wm the pre-map hold keeps it an unmapped root
+    /// child, but a foreign WM (or a lost race) frames it
+    /// first, making it a grandchild inside a frame. On
+    /// sight it is unmapped BEFORE reparenting (hide until
+    /// reparent), then configured to the stage and mapped
+    /// inside it. `was_mapped` in the log is the flash
+    /// evidence: false = held pre-map, never seen separate.
+    /// If it never appears, playback honestly continues in
+    /// ffplay's own window and the status says so.
     fn try_embed(&mut self) {
-        let Some((pid, deadline)) = self.pending_embed else { return };
+        let Some((pid, deadline, started, not_before)) = self.pending_embed else { return };
+        if std::time::Instant::now() < not_before {
+            return;
+        }
         if self.child.is_none() {
             self.pending_embed = None;
+            self.clear_adopt();
             return;
         }
         let root = self.conn.setup().roots[0].root;
@@ -964,37 +1123,105 @@ impl Player {
         };
         let mut windows: Vec<(u32, Option<u32>)> = Vec::new();
         if atom != 0 {
+            let pid_of = |conn: &markhor_appkit::Conn, w: u32| {
+                conn.get_property(false, w, atom,
+                        x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1)
+                    .ok().and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            };
             if let Ok(tree) = self.conn.query_tree(root) {
                 if let Ok(tree) = tree.reply() {
                     for w in tree.children {
-                        let pid_of = self.conn.get_property(false, w, atom,
-                                x11rb::protocol::xproto::AtomEnum::CARDINAL, 0, 1)
-                            .ok().and_then(|c| c.reply().ok())
-                            .and_then(|r| r.value32().and_then(|mut v| v.next()));
-                        windows.push((w, pid_of));
+                        if w == self.win {
+                            continue;
+                        }
+                        windows.push((w, pid_of(&self.conn, w)));
+                        if let Ok(sub) = self.conn.query_tree(w) {
+                            if let Ok(sub) = sub.reply() {
+                                for g in sub.children {
+                                    if g != self.video_win && g != self.overlay_win {
+                                        windows.push((g, pid_of(&self.conn, g)));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         if let Some(ew) = embed_candidate(&windows, pid) {
+            let was_mapped = self.conn.get_window_attributes(ew)
+                .ok().and_then(|c| c.reply().ok())
+                .map(|a| a.map_state != x11rb::protocol::xproto::MapState::UNMAPPED)
+                .unwrap_or(false);
             let l = self.layout();
+            // Hide first, then reparent: between the two the
+            // window is nowhere on screen.
+            let _ = self.conn.unmap_window(ew);
             let _ = self.conn.reparent_window(ew, self.video_win, 0, 0);
             let _ = self.conn.configure_window(ew,
                 &x11rb::protocol::xproto::ConfigureWindowAux::new()
                     .x(0).y(0)
                     .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32));
             let _ = self.conn.map_window(ew);
+            let _ = self.conn.flush();
             self.embedded = Some(ew);
             self.pending_embed = None;
+            self.clear_adopt();
             self.sync_stage_windows();
-            println!("PLAYER_EMBED backend=ffplay win={:#x} stage={}x{}", ew, l.stage_w, l.stage_h);
+            println!("PLAYER_EMBED backend=ffplay win={:#x} stage={}x{} was_mapped={} delay_ms={}",
+                ew, l.stage_w, l.stage_h, was_mapped, started.elapsed().as_millis());
             return;
         }
         if std::time::Instant::now() > deadline {
             self.pending_embed = None;
+            self.clear_adopt();
             self.status = "Playing in ffplay's own window — embedding failed".into();
             println!("PLAYER_EMBED_FAILED backend=ffplay pid={}", pid);
             self.draw();
+        }
+    }
+
+    /// Queue one live-control command to the running mpv.
+    /// True only when mpv is the backend, a child is
+    /// running, and the IPC thread accepted the line —
+    /// callers fall back to restart-in-place on false, so a
+    /// dead IPC channel degrades to the old behaviour
+    /// instead of silently dropping the control.
+    fn mpv_live(&mut self, label: &str, command: serde_json::Value) -> bool {
+        if self.backend != "mpv" || self.child.is_none() {
+            return false;
+        }
+        let Some(tx) = &self.mpv_tx else { return false };
+        self.mpv_seq += 1;
+        let id = self.mpv_seq;
+        if tx.send(ipc_command_line(command, id)).is_ok() {
+            let pid = self.child.as_ref().map(|c| c.id()).unwrap_or(0);
+            println!("PLAYER_LIVE backend=mpv action={} id={} pid={}", label, id, pid);
+            true
+        } else {
+            self.mpv_tx = None;
+            println!("PLAYER_LIVE_FAILED backend=mpv action={} (IPC thread gone, restarting)", label);
+            false
+        }
+    }
+
+    /// Seek the running backend to an absolute position:
+    /// live IPC seek under mpv (same process, paused state
+    /// untouched), restart-at-position under ffplay. From
+    /// stopped, starts playback at the target.
+    fn seek_absolute(&mut self, target: f64) {
+        if self.child.is_some() && self.mpv_live("seek", mpv_seek_command(target)) {
+            // Optimistic position; the IPC poll confirms it
+            // within 250 ms and corrects any keyframe snap.
+            let dur = self.state.lock().unwrap().1;
+            *self.state.lock().unwrap() = (target, dur);
+            return;
+        }
+        let was_paused = self.paused;
+        self.play(target);
+        if was_paused {
+            self.toggle_pause();
         }
     }
 
@@ -1100,8 +1327,9 @@ impl Player {
         self.open_source(&src, true);
     }
 
-    /// Seek to chapter `i` by restarting playback at its start
-    /// (the same mechanism as the seek bar).
+    /// Seek to chapter `i` (live IPC seek under mpv,
+    /// restart-at-position under ffplay — same mechanism
+    /// as the seek bar).
     fn seek_to_chapter(&mut self, i: usize) {
         let Some(c) = self.chapters.get(i).cloned() else { return };
         // An explicit chapter step/click always brings the
@@ -1120,11 +1348,7 @@ impl Player {
             }
         }
         println!("PLAYER_CHAPTER index={} start={:.3} title={}", i, c.start, c.title);
-        let was_paused = self.paused;
-        self.play(c.start);
-        if was_paused {
-            self.toggle_pause();
-        }
+        self.seek_absolute(c.start);
         if self.child.is_some() {
             self.status = format!("Chapter {}: {}", i + 1, c.title);
         }
@@ -1215,17 +1439,31 @@ impl Player {
                 });
             }
             if let Some(path) = ipc_path.take() {
-                spawn_mpv_ipc(path, self.state.clone());
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                spawn_mpv_ipc(path, self.state.clone(), rx);
+                self.mpv_tx = Some(tx);
+                self.mpv_seq = 100;
             }
             let pid = child.id();
             self.child = Some(child);
             self.paused = false;
             // mpv embeds itself via --wid; ffplay's window
             // is adopted by try_embed on the next ticks.
+            // Publish the adoption pid NOW, before SDL can
+            // create/map its window, so markhor-wm holds it
+            // unmapped (pre-map adoption, no separate flash).
             self.embedded = None;
-            self.pending_embed = if self.backend == "ffplay" {
-                Some((pid, std::time::Instant::now() + std::time::Duration::from_secs(5)))
-            } else { None };
+            if self.backend == "ffplay" {
+                self.publish_adopt(pid);
+                let now = std::time::Instant::now();
+                let delay_ms: u64 = std::env::var("MARKHOR_PLAYER_EMBED_DELAY_MS")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.pending_embed = Some((pid,
+                    now + std::time::Duration::from_secs(5), now,
+                    now + std::time::Duration::from_millis(delay_ms)));
+            } else {
+                self.pending_embed = None;
+            }
             self.sync_stage_windows();
             self.try_embed();
             let dur = self.state.lock().unwrap().1;
@@ -1233,7 +1471,7 @@ impl Player {
             *self.state.lock().unwrap() = (seek, dur);
             self.status = format!("Playing via {} — Space pause, F fullscreen, M mute", self.backend);
             let sid = self.sub_sel.and_then(|i| self.subs.get(i)).map(|t| t.mpv_sid.to_string()).unwrap_or_else(|| "no".into());
-            println!("PLAYER_PLAY src={} backend={} sid={} speed={} volume={} muted={} fullscreen={} stage={}x{} wid={:#x}", src, self.backend, sid, self.speed, self.volume, self.muted, self.fullscreen, l.stage_w, l.stage_h, self.video_win);
+            println!("PLAYER_PLAY src={} backend={} pid={} sid={} speed={} volume={} muted={} fullscreen={} stage={}x{} wid={:#x}", src, self.backend, pid, sid, self.speed, self.volume, self.muted, self.fullscreen, l.stage_w, l.stage_h, self.video_win);
         }
     }
 
@@ -1245,21 +1483,35 @@ impl Player {
         self.paused = false;
         self.embedded = None;
         self.pending_embed = None;
+        // Dropping the sender ends the IPC thread (it
+        // removes the socket file); clearing the adoption
+        // property releases any WM pre-map hold.
+        self.mpv_tx = None;
+        self.clear_adopt();
         self.sync_stage_windows();
     }
 
     fn toggle_pause(&mut self) {
-        if let Some(c) = &self.child {
-            let sig = if self.paused { "CONT" } else { "STOP" };
-            let _ = Command::new("kill").arg(format!("-{}", sig)).arg(c.id().to_string()).status();
-            self.paused = !self.paused;
+        if self.child.is_some() {
+            let want = !self.paused;
+            // mpv: live pause property (the process keeps
+            // running, IPC stays responsive, position holds).
+            // ffplay: SIGSTOP/SIGCONT, its only pause.
+            if !self.mpv_live("pause", mpv_pause_command(want)) {
+                if let Some(c) = &self.child {
+                    let sig = if want { "STOP" } else { "CONT" };
+                    let _ = Command::new("kill").arg(format!("-{}", sig)).arg(c.id().to_string()).status();
+                }
+            }
+            self.paused = want;
             let (pos, dur) = self.position();
             self.status = if self.paused {
                 format!("Paused at {} / {}", fmt_t(pos), fmt_t(dur))
             } else {
                 "Playing".into()
             };
-            println!("PLAYER_PAUSE paused={} position={:.1}", self.paused, pos);
+            let pid = self.child.as_ref().map(|c| c.id()).unwrap_or(0);
+            println!("PLAYER_PAUSE paused={} position={:.1} backend={} pid={}", self.paused, pos, self.backend, pid);
         }
     }
 
@@ -1272,11 +1524,7 @@ impl Player {
         }
         let (pos, dur) = self.position();
         let target = seek_target(pos, delta, dur);
-        let was_paused = self.paused;
-        self.play(target);
-        if was_paused {
-            self.toggle_pause();
-        }
+        self.seek_absolute(target);
         println!("PLAYER_SEEK_BY delta={:.0} position={:.1} duration={:.1} paused={}", delta, target, dur, self.paused);
         self.draw();
     }
@@ -1286,7 +1534,9 @@ impl Player {
         self.save();
         println!("PLAYER_MUTE muted={} volume={}", self.muted, self.volume);
         self.status = if self.muted { "Muted".into() } else { format!("Volume {}%", self.volume) };
-        self.restart_in_place();
+        if !self.mpv_live("mute", mpv_mute_command(self.muted)) {
+            self.restart_in_place();
+        }
         self.draw();
     }
 
@@ -1777,22 +2027,33 @@ impl Player {
     }
 
     /// v0.0.64: commit a volume exactly once (release of a
-    /// drag, plain click, or menu +/-): persist + restart in
-    /// place preserving position/paused.
+    /// drag, plain click, or menu +/-): persist, then apply
+    /// live under mpv (volume + unmute on the running
+    /// process) or restart in place under ffplay.
     fn set_volume(&mut self, v: i32) {
         self.volume = v.clamp(0, 100);
         self.muted = false;
         self.save();
         println!("PLAYER_VOLUME volume={} paused={}", self.volume, self.paused);
         self.status = format!("Volume {}%", self.volume);
-        self.restart_in_place();
+        let live = self.mpv_live("volume", mpv_volume_command(self.volume))
+            && self.mpv_live("mute", mpv_mute_command(false));
+        if !live {
+            self.restart_in_place();
+        }
         self.draw();
     }
 
+    /// ffplay fallback (and mpv IPC-dead fallback): restart
+    /// the backend at the current position, preserving
+    /// paused. Logged so proofs can assert it does NOT
+    /// happen under a healthy mpv.
     fn restart_in_place(&mut self) {
         if self.child.is_some() {
             let (pos, _) = self.position();
             let was_paused = self.paused;
+            println!("PLAYER_RESTART_IN_PLACE backend={} position={:.1} paused={}",
+                self.backend, pos, was_paused);
             self.play(pos);
             if was_paused {
                 self.toggle_pause();
@@ -1812,11 +2073,7 @@ impl Player {
     fn seek_to(&mut self, frac: f64) {
         let (_, dur) = self.position();
         if dur > 0.0 && self.source.is_some() {
-            let was_paused = self.paused;
-            self.play(frac * dur);
-            if was_paused {
-                self.toggle_pause();
-            }
+            self.seek_absolute(frac * dur);
             println!("PLAYER_SEEK frac={:.3} position={:.1} duration={:.1} paused={}",
                 frac, frac * dur, dur, self.paused);
         }
@@ -1940,7 +2197,9 @@ impl Player {
                 self.save();
                 println!("PLAYER_SPEED speed={}", self.speed);
                 self.status = format!("Speed {}×", self.speed);
-                self.restart_in_place();
+                if !self.mpv_live("speed", mpv_speed_command(self.speed)) {
+                    self.restart_in_place();
+                }
             }
             "vol:+" | "vol:-" => {
                 self.set_volume(self.volume + if action == "vol:+" { 10 } else { -10 });
@@ -1957,7 +2216,10 @@ impl Player {
                     } else {
                         format!("Subtitles: {}", label)
                     };
-                    self.restart_in_place();
+                    let track = self.sub_sel.and_then(|i| self.subs.get(i)).cloned();
+                    if !self.mpv_live("sid", mpv_sid_command(track.as_ref())) {
+                        self.restart_in_place();
+                    }
                 }
             }
             // v0.0.63/64: handled with coordinates in the
@@ -2297,6 +2559,9 @@ fn main() {
         embedded: None,
         pending_embed: None,
         pid_atom: None,
+        adopt_atom: None,
+        mpv_tx: None,
+        mpv_seq: 100,
         last_stage_click: None,
         fs_restore: None,
         subs: Vec::new(),
@@ -2382,6 +2647,8 @@ fn main() {
                 app.paused = false;
                 app.embedded = None;
                 app.pending_embed = None;
+                app.mpv_tx = None;
+                app.clear_adopt();
                 app.sync_stage_windows();
                 let (pos, dur) = app.position();
                 if !status.success() || (dur == 0.0 && pos == 0.0) {
@@ -2843,6 +3110,9 @@ mod tests {
         assert!(a.contains(&"--wid=4660".to_string()), "{a:?}");
         assert!(a.contains(&"--osc=no".to_string()), "{a:?}");
         assert!(a.contains(&"--input-default-bindings=no".to_string()), "{a:?}");
+        // Explicit VO fallback list: default-VO fallback
+        // loses --wid embedding (measured mpv 0.37/Xvfb).
+        assert!(a.contains(&"--vo=gpu,x11".to_string()), "{a:?}");
         assert!(!a.iter().any(|x| x.contains("fullscreen")), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mkv"));
         let a = mpv_args(1.0, 80, 0x1234, 0.0, None, "/run/x.sock", "/v.mkv");
@@ -2931,6 +3201,44 @@ mod tests {
         assert_eq!(parse_ipc_response(r#"{"error":"property unavailable","request_id":1}"#), None);
         assert_eq!(parse_ipc_response("not json"), None);
         assert_eq!(ipc_request("time-pos", 1), "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n");
+    }
+
+    #[test]
+    fn mpv_live_commands_wire_shape() {
+        // Every live control is one JSON line mpv applies to
+        // the RUNNING process (no restart): exact command
+        // arrays, typed values (bool pause/mute, numeric
+        // sid, string "no"), request_id >= 100.
+        let line = ipc_command_line(mpv_seek_command(42.5), 101);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["command"], serde_json::json!(["seek", 42.5, "absolute+exact"]));
+        assert_eq!(v["request_id"], 101);
+        assert!(line.ends_with('\n'));
+        assert_eq!(mpv_pause_command(true),
+            serde_json::json!(["set_property", "pause", true]));
+        assert_eq!(mpv_volume_command(140),
+            serde_json::json!(["set_property", "volume", 100]));
+        assert_eq!(mpv_mute_command(true),
+            serde_json::json!(["set_property", "mute", true]));
+        assert_eq!(mpv_speed_command(1.25),
+            serde_json::json!(["set_property", "speed", 1.25]));
+        let t = SubtitleTrack { stream_index: 3, mpv_sid: 2, label: "urd (subrip)".into() };
+        assert_eq!(mpv_sid_command(Some(&t)),
+            serde_json::json!(["set_property", "sid", 2]));
+        assert_eq!(mpv_sid_command(None),
+            serde_json::json!(["set_property", "sid", "no"]));
+        // Negative seek targets clamp to 0, never error mpv.
+        assert_eq!(mpv_seek_command(-3.0)[1], 0.0);
+        // Reply parsing: command ids only, ok vs error,
+        // position replies and events are not command acks.
+        assert_eq!(parse_ipc_command_reply(
+            r#"{"error":"success","request_id":101}"#), Some((101, true)));
+        assert_eq!(parse_ipc_command_reply(
+            r#"{"error":"invalid parameter","request_id":102}"#), Some((102, false)));
+        assert_eq!(parse_ipc_command_reply(
+            r#"{"error":"success","data":1.5,"request_id":1}"#), None);
+        assert_eq!(parse_ipc_command_reply(
+            r#"{"event":"seek"}"#), None);
     }
 
     #[test]
