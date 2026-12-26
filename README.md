@@ -140,7 +140,17 @@ familiar, ours enough to be honest: **Minder** (files), **Moonlight**
 
 ## Install (Debian / Ubuntu, .deb)
 
-0.1.4.1 ships four packages — `amd64`, `arm64`, `armhf`
+**Quick install** — detects your architecture, downloads the
+right `.deb` from the GitHub release, verifies its SHA-256 against
+the release `SHA256SUMS`, and installs it with apt:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mahtab2003/Markhor/dev/install.sh | sh
+# options: sh -s -- --version 0.1.4.1 --arch arm64 --dry-run --yes
+#          sh -s -- --from-source   (clone + build the .deb, needs Rust)
+```
+
+Or manually: 0.1.4.1 ships four packages — `amd64`, `arm64`, `armhf`
 (Raspberry Pi 2/3/4/5 with a 32-bit OS) and `i386`. Check yours
 with `dpkg --print-architecture`, then download
 `markhor_0.1.4.1_<arch>.deb`, `SHA256SUMS-0.1.4.1` and
