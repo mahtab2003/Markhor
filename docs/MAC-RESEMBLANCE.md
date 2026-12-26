@@ -205,3 +205,36 @@ Tests: markhor-theme 35 passed (1 new).
 Proof: `scripts/mac-resemblance-batch7-proof.sh` —
 batch7-dynamic-wallpaper.png (forced night file) and
 batch7-saver-clock.png, visually verified.
+
+## Batch 8 — Typography smoothing settings ✅
+
+Already present: font family/size tokens, Pango/Cairo text
+rendering in markhor-render, grayscale AA for the Calendar
+tile's transparent raster.
+
+Added:
+- Metrics tokens `text_antialias`
+  (`system|gray|subpixel|none`), `text_hinting`
+  (`system|none|slight|medium|full`) and
+  `text_subpixel_order` (`rgb|bgr|vrgb|vbgr`) in
+  metrics.toml. Defaults are `system`/`system`/`rgb`, so
+  existing profiles keep fontconfig/Pango defaults.
+  Unknown hand-edited values normalise to `system`.
+- markhor-render applies the tokens as real Cairo
+  FontOptions before creating every Pango layout, with a
+  200 ms mtime-throttled cache keyed to theme.toml +
+  metrics.toml (live changes, no per-layout file I/O).
+  The Calendar tile still forces grayscale AA because
+  subpixel fringes show on its transparent raster.
+- Settings → Appearance: Text smoothing and Hinting
+  segmented controls, plus Subpixel order shown only in
+  Subpixel mode. Honest limit stated in-page: this applies
+  to Markhor text; other apps keep their own font settings
+  (no fake system-wide claim).
+
+Tests: markhor-theme 36 passed, markhor-render 38 passed
+(1 new each: token normalisation; Cairo option mapping +
+options landing on a real context).
+Proof: `scripts/mac-resemblance-batch8-proof.sh` —
+batch8-settings-appearance.png (Subpixel/Slight/BGR
+selected), visually verified.

@@ -6891,11 +6891,13 @@ let mut bx = x;
         // (fixed 130 overlapped "Compositing" at
         // font_size 17); 130 at the default text size.
         let loff = control_col_off(ctx, &["Mode", "Accent",
-            "Text size", "Font", "Wallpaper", "Icon theme",
+            "Text size", "Font", "Text smoothing", "Hinting",
+            "Subpixel order", "Wallpaper", "Icon theme",
             "Terminal", "Compositing"], 130, m);
         let label_need = ["Mode", "Accent", "Text size",
-            "Font", "Wallpaper", "Icon theme", "Terminal",
-            "Compositing"].iter().map(|l| markhor_render::text_size(
+            "Font", "Text smoothing", "Hinting",
+            "Subpixel order", "Wallpaper", "Icon theme",
+            "Terminal", "Compositing"].iter().map(|l| markhor_render::text_size(
             ctx, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, l).0.ceil() as i32)
             .max().unwrap_or(0);
@@ -6956,6 +6958,37 @@ let mut bx = x;
         let fam_label = format!("{} — change", m.font_family);
         y += self.appearance_change_row(ctx, x, y, cw, loff,
             "font", "Font", &fam_label, "modal:font", m, t);
+        // Typography smoothing (batch 8): real Cairo/Pango
+        // font options applied by markhor-render to Markhor
+        // text. System preserves fontconfig defaults.
+        y += m.form_row_height + self.segmented_row(ctx, x, y, cw,
+            "Text smoothing", &[
+                ("System", m.text_antialias == "system", "textaa:system", 76),
+                ("Gray", m.text_antialias == "gray", "textaa:gray", 64),
+                ("Subpixel", m.text_antialias == "subpixel", "textaa:subpixel", 92),
+                ("None", m.text_antialias == "none", "textaa:none", 64),
+            ], m, t);
+        y += m.form_row_height + self.segmented_row(ctx, x, y, cw,
+            "Hinting", &[
+                ("System", m.text_hinting == "system", "texthint:system", 76),
+                ("None", m.text_hinting == "none", "texthint:none", 64),
+                ("Slight", m.text_hinting == "slight", "texthint:slight", 76),
+                ("Medium", m.text_hinting == "medium", "texthint:medium", 84),
+                ("Full", m.text_hinting == "full", "texthint:full", 64),
+            ], m, t);
+        if m.text_antialias == "subpixel" {
+            y += m.form_row_height + self.segmented_row(ctx, x, y, cw,
+                "Subpixel order", &[
+                    ("RGB", m.text_subpixel_order == "rgb", "textsub:rgb", 64),
+                    ("BGR", m.text_subpixel_order == "bgr", "textsub:bgr", 64),
+                    ("VRGB", m.text_subpixel_order == "vrgb", "textsub:vrgb", 72),
+                    ("VBGR", m.text_subpixel_order == "vbgr", "textsub:vbgr", 72),
+                ], m, t);
+        }
+        let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
+            t.colors.c(&t.colors.text_secondary), m,
+            "Smoothing applies to Markhor text; other apps keep their own font settings.");
+        y += m.sidebar_row_height + extra;
         self.row_label(ctx, x, y, m, t, "Wallpaper");
         // v0.0.229: mini desktop preview + effective
         // name/mode; click opens the Wallpaper page
@@ -16514,6 +16547,27 @@ let mut bx = x;
             t.colors.selection = hex.to_string();
             let _ = t.save();
             self.status = format!("Accent colour {}", hex);
+        } else if let Some(v) = action.strip_prefix("textaa:") {
+            if ["system", "gray", "subpixel", "none"].contains(&v) {
+                self.metrics_override_set("text_antialias", serde_json::json!(v));
+                self.status = format!("Text smoothing: {}", match v {
+                    "gray" => "Gray", "subpixel" => "Subpixel",
+                    "none" => "None", _ => "System",
+                });
+                println!("SETTINGS_TEXT_ANTIALIAS {}", v);
+            }
+        } else if let Some(v) = action.strip_prefix("texthint:") {
+            if ["system", "none", "slight", "medium", "full"].contains(&v) {
+                self.metrics_override_set("text_hinting", serde_json::json!(v));
+                self.status = format!("Text hinting: {}", v);
+                println!("SETTINGS_TEXT_HINTING {}", v);
+            }
+        } else if let Some(v) = action.strip_prefix("textsub:") {
+            if ["rgb", "bgr", "vrgb", "vbgr"].contains(&v) {
+                self.metrics_override_set("text_subpixel_order", serde_json::json!(v));
+                self.status = format!("Subpixel order: {}", v.to_uppercase());
+                println!("SETTINGS_TEXT_SUBPIXEL {}", v);
+            }
         } else if let Some(d) = action.strip_prefix("font:") {
             let cur = Theme::load().metrics().font_size as i32;
             let next = (cur + if d == "+" { 1 } else { -1 }).clamp(10, 20);

@@ -6,7 +6,7 @@
 pub mod scene;
 
 use cairo::{Context, ImageSurface, Format};
-use markhor_theme::Rgba;
+use markhor_theme::{Metrics, Rgba};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 
@@ -316,6 +316,154 @@ pub enum Weight {
     Bold,
 }
 
+/// Typography smoothing (mac-resemblance batch 8).
+///
+/// markhor-render's text entry points deliberately do not
+/// take Metrics (hundreds of call sites), so the effective
+/// smoothing tokens are cached here and refreshed from the
+/// same theme/metrics files LiveTheme watches. The check is
+/// throttled to 200 ms and keyed by mtime; ordinary text
+/// layout does no file I/O. `system` maps to Cairo's
+/// Default options, preserving the pre-batch-8
+/// fontconfig/Pango behaviour exactly.
+#[derive(Clone, PartialEq)]
+struct TextSmoothing {
+    antialias: String,
+    hinting: String,
+    subpixel_order: String,
+}
+
+impl Default for TextSmoothing {
+    fn default() -> Self {
+        Self {
+            antialias: "system".into(),
+            hinting: "system".into(),
+            subpixel_order: "rgb".into(),
+        }
+    }
+}
+
+impl From<&Metrics> for TextSmoothing {
+    fn from(m: &Metrics) -> Self {
+        let mut m = m.clone();
+        m.normalize_text_smoothing();
+        Self {
+            antialias: m.text_antialias,
+            hinting: m.text_hinting,
+            subpixel_order: m.text_subpixel_order,
+        }
+    }
+}
+
+fn cairo_antialias(v: &str) -> cairo::Antialias {
+    match v {
+        "gray" => cairo::Antialias::Gray,
+        "subpixel" => cairo::Antialias::Subpixel,
+        "none" => cairo::Antialias::None,
+        _ => cairo::Antialias::Default,
+    }
+}
+
+fn cairo_hint_style(v: &str) -> cairo::HintStyle {
+    match v {
+        "none" => cairo::HintStyle::None,
+        "slight" => cairo::HintStyle::Slight,
+        "medium" => cairo::HintStyle::Medium,
+        "full" => cairo::HintStyle::Full,
+        _ => cairo::HintStyle::Default,
+    }
+}
+
+fn cairo_subpixel_order(v: &str) -> cairo::SubpixelOrder {
+    match v {
+        "bgr" => cairo::SubpixelOrder::Bgr,
+        "vrgb" => cairo::SubpixelOrder::Vrgb,
+        "vbgr" => cairo::SubpixelOrder::Vbgr,
+        _ => cairo::SubpixelOrder::Rgb,
+    }
+}
+
+fn apply_smoothing(ctx: &Context, smoothing: &TextSmoothing) {
+    if let Ok(mut fo) = cairo::FontOptions::new() {
+        fo.set_antialias(cairo_antialias(&smoothing.antialias));
+        fo.set_hint_style(cairo_hint_style(&smoothing.hinting));
+        fo.set_subpixel_order(cairo_subpixel_order(&smoothing.subpixel_order));
+        ctx.set_font_options(&fo);
+    }
+}
+
+/// Public seam for tests/proofs and any caller that already
+/// has Metrics: apply exactly the options make_layout uses.
+pub fn apply_text_smoothing(ctx: &Context, metrics: &Metrics) {
+    apply_smoothing(ctx, &TextSmoothing::from(metrics));
+}
+
+struct SmoothingCache {
+    value: TextSmoothing,
+    theme_mtime: Option<std::time::SystemTime>,
+    metrics_mtime: Option<std::time::SystemTime>,
+    last_check: Option<std::time::Instant>,
+}
+
+fn smoothing_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn current_text_smoothing() -> TextSmoothing {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<SmoothingCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(SmoothingCache {
+        value: TextSmoothing::default(),
+        theme_mtime: None,
+        metrics_mtime: None,
+        last_check: None,
+    }));
+    let Ok(mut cache) = cache.lock() else {
+        return TextSmoothing::default();
+    };
+    let now = std::time::Instant::now();
+    let due = cache.last_check
+        .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(200))
+        .unwrap_or(true);
+    if due {
+        cache.last_check = Some(now);
+        let theme_path = markhor_core::config_file("theme.toml");
+        let metrics_path = markhor_core::config_file("metrics.toml");
+        let theme_mtime = smoothing_mtime(&theme_path);
+        let metrics_mtime = smoothing_mtime(&metrics_path);
+        if cache.theme_mtime != theme_mtime || cache.metrics_mtime != metrics_mtime {
+            cache.theme_mtime = theme_mtime;
+            cache.metrics_mtime = metrics_mtime;
+            cache.value = TextSmoothing::from(&markhor_theme::Theme::load().metrics());
+        }
+    }
+    cache.value.clone()
+}
+
+thread_local! {
+    /// Calendar-tile text is painted into a transparent
+    /// raster where subpixel fringes show; that one surface
+    /// keeps grayscale AA regardless of the global choice.
+    static FORCE_GRAY_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_gray_text<T>(f: impl FnOnce() -> T) -> T {
+    FORCE_GRAY_TEXT.with(|flag| {
+        let old = flag.replace(true);
+        let out = f();
+        flag.set(old);
+        out
+    })
+}
+
+fn apply_current_text_smoothing(ctx: &Context) {
+    let mut smoothing = current_text_smoothing();
+    if FORCE_GRAY_TEXT.with(|flag| flag.get()) {
+        smoothing.antialias = "gray".into();
+    }
+    apply_smoothing(ctx, &smoothing);
+}
+
 fn pango_weight(w: Weight) -> pango::Weight {
     match w {
         Weight::Normal => pango::Weight::Normal,
@@ -326,6 +474,7 @@ fn pango_weight(w: Weight) -> pango::Weight {
 }
 
 pub fn make_layout(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> pango::Layout {
+    apply_current_text_smoothing(ctx);
     let layout = pangocairo::functions::create_layout(ctx);
     let mut desc = pango::FontDescription::new();
     desc.set_family(family);
@@ -2070,11 +2219,9 @@ fn paint_icon_text(
 /// this tile is 94% / 22.5% — same optical box, same baseline,
 /// no jump when the pack changes.
 fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
-    // Grayscale AA: subpixel fringes show on a transparent raster.
-    if let Ok(mut fo) = cairo::FontOptions::new() {
-        fo.set_antialias(cairo::Antialias::Gray);
-        ctx.set_font_options(&fo);
-    }
+    // Grayscale AA: subpixel fringes show on a transparent
+    // raster. with_gray_text below enforces this even when
+    // the global smoothing choice is subpixel/none.
     let tile = size * 0.94;
     let (tx, ty) = ((size - tile) / 2.0, (size - tile) / 2.0);
     let radius = tile * 0.225;
@@ -2123,6 +2270,7 @@ fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
     // Current-macOS layout: red weekday over the day number.
     // No month — macOS does not show one, and at Dock size a
     // third line would shrink the number that matters.
+    with_gray_text(|| {
     paint_icon_text(
         ctx,
         size / 2.0,
@@ -2143,6 +2291,7 @@ fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
         Rgba(0.11, 0.11, 0.12, 1.0),
         &d.to_string(),
     );
+    });
 }
 
 pub struct IconCache {
@@ -4446,6 +4595,37 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_smoothing_maps_to_cairo_options() {
+        assert_eq!(cairo_antialias("system"), cairo::Antialias::Default);
+        assert_eq!(cairo_antialias("gray"), cairo::Antialias::Gray);
+        assert_eq!(cairo_antialias("subpixel"), cairo::Antialias::Subpixel);
+        assert_eq!(cairo_antialias("none"), cairo::Antialias::None);
+        assert_eq!(cairo_hint_style("system"), cairo::HintStyle::Default);
+        assert_eq!(cairo_hint_style("none"), cairo::HintStyle::None);
+        assert_eq!(cairo_hint_style("slight"), cairo::HintStyle::Slight);
+        assert_eq!(cairo_hint_style("medium"), cairo::HintStyle::Medium);
+        assert_eq!(cairo_hint_style("full"), cairo::HintStyle::Full);
+        assert_eq!(cairo_subpixel_order("rgb"), cairo::SubpixelOrder::Rgb);
+        assert_eq!(cairo_subpixel_order("bgr"), cairo::SubpixelOrder::Bgr);
+        assert_eq!(cairo_subpixel_order("vrgb"), cairo::SubpixelOrder::Vrgb);
+        assert_eq!(cairo_subpixel_order("vbgr"), cairo::SubpixelOrder::Vbgr);
+
+        // The options really land on a Cairo context (the
+        // same context Pango layouts are created from).
+        let surf = new_surface(8, 8);
+        let ctx = Context::new(&surf).unwrap();
+        let mut m = Metrics::default();
+        m.text_antialias = "none".into();
+        m.text_hinting = "full".into();
+        m.text_subpixel_order = "bgr".into();
+        apply_text_smoothing(&ctx, &m);
+        let fo = ctx.font_options().unwrap();
+        assert_eq!(fo.antialias(), cairo::Antialias::None);
+        assert_eq!(fo.hint_style(), cairo::HintStyle::Full);
+        assert_eq!(fo.subpixel_order(), cairo::SubpixelOrder::Bgr);
+    }
 
     #[test]
     fn scrim_is_black_and_dims_both_modes() {

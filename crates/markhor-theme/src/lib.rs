@@ -161,6 +161,14 @@ pub struct Metrics {
     pub font_family: String,
     pub font_size: f64,
     pub small_font_size: f64,
+    /// Typography smoothing (mac-resemblance batch 8).
+    /// `system` leaves Cairo/Pango/fontconfig defaults alone;
+    /// other values are applied by markhor-render to every
+    /// Markhor text layout. Non-Markhor apps keep their own
+    /// fontconfig/Xft choices.
+    pub text_antialias: String, // system|gray|subpixel|none
+    pub text_hinting: String,   // system|none|slight|medium|full
+    pub text_subpixel_order: String, // rgb|bgr|vrgb|vbgr
     pub shadow_radius: i32,
     pub shadow_alpha: f64,
     pub shadow_offset_y: i32,
@@ -1037,6 +1045,30 @@ pub fn smoothing_alpha(dt_ms: f64, settle_ms: u64) -> f64 {
 }
 
 impl Metrics {
+    /// Canonicalise typography-smoothing tokens. Unknown
+    /// hand-edited values fall back to the pre-batch-8
+    /// behaviour (`system`) instead of breaking rendering.
+    pub fn normalize_text_smoothing(&mut self) {
+        self.text_antialias = match self.text_antialias.trim().to_ascii_lowercase().as_str() {
+            "gray" | "grey" | "grayscale" | "greyscale" => "gray",
+            "subpixel" => "subpixel",
+            "none" | "off" => "none",
+            _ => "system",
+        }.to_string();
+        self.text_hinting = match self.text_hinting.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => "none",
+            "slight" => "slight",
+            "medium" => "medium",
+            "full" => "full",
+            _ => "system",
+        }.to_string();
+        self.text_subpixel_order = match self.text_subpixel_order.trim().to_ascii_lowercase().as_str() {
+            "bgr" => "bgr",
+            "vrgb" => "vrgb",
+            "vbgr" => "vbgr",
+            _ => "rgb",
+        }.to_string();
+    }
     /// Signed multiplier for a wheel step: magnitude = scroll_speed,
     /// sign flips with the direction token. Consumers compute
     /// `offset += raw_lines * m.scroll_factor()` where raw_lines is
@@ -1217,6 +1249,9 @@ impl Default for Metrics {
             font_family: "Inter".into(),
             font_size: 11.0,
             small_font_size: 10.0,
+            text_antialias: "system".into(),
+            text_hinting: "system".into(),
+            text_subpixel_order: "rgb".into(),
             shadow_radius: 28,
             shadow_alpha: 0.38,
             shadow_offset_y: 10,
@@ -1800,6 +1835,7 @@ impl Theme {
         // Role derivation: a role follows the base unless the user
         // pinned it in their own metrics.toml.
         derive_text_roles(&mut m, &user_keys);
+        m.normalize_text_smoothing();
         m
     }
 
@@ -2191,6 +2227,28 @@ mod tests {
     fn builtin_modes() {
         assert_eq!(Theme::builtin("dark").mode, "dark");
         assert_eq!(Theme::builtin("anything").mode, "light");
+    }
+
+    #[test]
+    fn text_smoothing_tokens_normalize() {
+        let mut m = Metrics::default();
+        assert_eq!(m.text_antialias, "system");
+        assert_eq!(m.text_hinting, "system");
+        assert_eq!(m.text_subpixel_order, "rgb");
+        m.text_antialias = " GREYSCALE ".into();
+        m.text_hinting = "FULL".into();
+        m.text_subpixel_order = "BGR".into();
+        m.normalize_text_smoothing();
+        assert_eq!(m.text_antialias, "gray");
+        assert_eq!(m.text_hinting, "full");
+        assert_eq!(m.text_subpixel_order, "bgr");
+        m.text_antialias = "sparkly".into();
+        m.text_hinting = "sparkly".into();
+        m.text_subpixel_order = "sparkly".into();
+        m.normalize_text_smoothing();
+        assert_eq!(m.text_antialias, "system");
+        assert_eq!(m.text_hinting, "system");
+        assert_eq!(m.text_subpixel_order, "rgb");
     }
 
     #[test]
