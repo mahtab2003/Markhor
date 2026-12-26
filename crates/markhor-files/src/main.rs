@@ -890,8 +890,39 @@ fn tag_color(name: &str) -> Rgba {
         "Blue" => Rgba::rgb("#0a84ff"),
         "Green" => Rgba::rgb("#30d158"),
         "Work" => Rgba::rgb("#ff9f0a"),
-        _ => Rgba::rgb("#8e8e93"),
+        // Custom tags (mac-resemblance batch 2): a stable
+        // colour from the name hash, Finder-style palette.
+        other => {
+            const PALETTE: [&str; 7] = ["#bf5af2", "#ff375f", "#64d2ff", "#ffd60a", "#ac8e68", "#30d158", "#0a84ff"];
+            let h = other.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+            Rgba::rgb(PALETTE[h % PALETTE.len()])
+        }
     }
+}
+
+/// Every tag name in use: the built-ins first, then custom
+/// names found in the persisted tag map (sorted). A custom tag
+/// exists exactly while at least one item carries it.
+fn all_tag_names(tags: &std::collections::BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut out: Vec<String> = TAG_NAMES.iter().map(|t| t.to_string()).collect();
+    let mut custom: Vec<String> = Vec::new();
+    for list in tags.values() {
+        for t in list {
+            if !out.contains(t) && !custom.contains(t) {
+                custom.push(t.clone());
+            }
+        }
+    }
+    custom.sort();
+    out.extend(custom);
+    out
+}
+
+/// A valid new tag name: 1-24 chars, no comma/slash (the tag
+/// list is comma-joined in scene versions and smart folders).
+fn valid_tag_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n.chars().count() <= 24 && !n.contains([',', '/', '\\'])
 }
 
 fn meta_path() -> PathBuf {
@@ -1589,8 +1620,8 @@ impl SmartFolder {
             return Some(format!("Scope folder does not exist: {}", self.scope.to_string_lossy()));
         }
         if let Some(tag) = &self.tag {
-            if !TAG_NAMES.contains(&tag.as_str()) {
-                return Some(format!("Tag must be one of: {}", TAG_NAMES.join(", ")));
+            if !valid_tag_name(tag) {
+                return Some("Tag name must be 1-24 characters without commas or slashes".into());
             }
         }
         None
@@ -2235,6 +2266,67 @@ fn spring_step(armed: Option<usize>, elapsed_ms: u64, hovered: Option<usize>, ac
     }
 }
 
+/// Spring-loaded folder decision, pure for tests: same shape
+/// as spring_step but keyed by folder path. Hovering the
+/// folder you are already in, a dragged item itself, or
+/// nothing disarms.
+#[derive(Clone, Debug, PartialEq)]
+enum FolderSpring {
+    Wait,
+    Arm(PathBuf),
+    Open(PathBuf),
+    Disarm,
+}
+
+fn folder_spring_step(
+    armed: Option<&Path>,
+    elapsed_ms: u64,
+    hovered: Option<&Path>,
+    current: &Path,
+    dragged: &[PathBuf],
+    delay_ms: u64,
+) -> FolderSpring {
+    match hovered {
+        Some(path) if path != current && !dragged.iter().any(|d| d == path) => {
+            if armed == Some(path) {
+                if elapsed_ms >= delay_ms {
+                    FolderSpring::Open(path.to_path_buf())
+                } else {
+                    FolderSpring::Wait
+                }
+            } else if delay_ms == 0 {
+                FolderSpring::Open(path.to_path_buf())
+            } else {
+                FolderSpring::Arm(path.to_path_buf())
+            }
+        }
+        _ => {
+            if armed.is_some() {
+                FolderSpring::Disarm
+            } else {
+                FolderSpring::Wait
+            }
+        }
+    }
+}
+
+/// The folder a drag target action points at, for
+/// spring-loading: entry rows, column entries and sidebar
+/// favourites. Places (labelled) and Trash never spring.
+fn spring_folder_target(action: &str, entries: &[Entry]) -> Option<PathBuf> {
+    if let Some(idx) = action.strip_prefix("entry:").and_then(|v| v.parse::<usize>().ok()) {
+        return entries.get(idx).filter(|e| e.is_dir).map(|e| e.path.clone());
+    }
+    if let Some(path) = action.strip_prefix("favgo:") {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            return Some(path);
+        }
+        return None;
+    }
+    column_folder_target(action, entries)
+}
+
 fn tab_drop_decision(tab: &TabState, copy: bool, source_in_trash: bool) -> TabDrop {
     if tab.smart.is_some() {
         TabDrop::RefuseSmart
@@ -2260,7 +2352,7 @@ enum Undo {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum PromptKind { GoTo, Connect }
+enum PromptKind { GoTo, Connect, NewTag }
 
 enum Dialog {
     Confirm { title: String, body: String, action: String },
@@ -2339,6 +2431,12 @@ struct Drag {
     /// now-active tab's folder, Minder-style).
     spring: Option<(usize, std::time::Instant)>,
     sprung: bool,
+    /// Mac-resemblance batch 2: spring-loaded folder — the
+    /// folder entry/sidebar place currently hovered during
+    /// this drag and since when. After the spring delay the
+    /// window navigates into it and the drag continues, so a
+    /// file can be carried through nested folders (Finder).
+    spring_folder: Option<(PathBuf, std::time::Instant)>,
     /// External XDND target currently hovered, if any. None
     /// means the pointer is over our own window (intra-window
     /// semantics) or over no aware window at all.
@@ -3231,7 +3329,7 @@ impl Files {
             pinned: self.favourites.len(),
             smart: self.smart.folders.len(),
             removable: self.removable.len(),
-            tags: TAG_NAMES.len(),
+            tags: all_tag_names(&self.tags).len(),
         }
     }
 
@@ -3980,10 +4078,12 @@ impl Files {
         }
         items.push(MenuItem::new("Compress…", "ctx:compress"));
         let current_tags = self.tags_for(&e.path);
-        let tag_subs: Vec<MenuItem> = TAG_NAMES
+        let mut tag_subs: Vec<MenuItem> = all_tag_names(&self.tags)
             .iter()
             .map(|c| MenuItem::checked(c, &format!("ctx:tag:{}", c), current_tags.iter().any(|t| t == c)))
             .collect();
+        tag_subs.push(MenuItem::separator());
+        tag_subs.push(MenuItem::new("New Tag…", "ctx:new-tag"));
         items.push(MenuItem::submenu("Tags", tag_subs));
         items.push(MenuItem::new("Pin to Dock", "ctx:pin-dock"));
         items.push(MenuItem::separator());
@@ -4214,6 +4314,7 @@ impl Files {
                     self.quick_look(i);
                 }
             }
+            "new-tag" => self.prompt(PromptKind::NewTag, ""),
             "cut" | "copy" => self.clip_selection(a == "cut"),
             "paste" => self.paste_here(),
             "duplicate" => self.duplicate_selected(),
@@ -5120,7 +5221,7 @@ impl Files {
                 v.str("confirm").str(title).str(body);
             }
             Some(Dialog::Prompt { kind, edit, error }) => {
-                v.str("prompt").bool(*kind == PromptKind::GoTo)
+                v.str("prompt").u64(match kind { PromptKind::GoTo => 0, PromptKind::Connect => 1, PromptKind::NewTag => 2 })
                     .str(&edit.text).u64(edit.cursor as u64).str(error);
             }
             Some(Dialog::Smart { idx, fields, focus, error }) => {
@@ -6010,7 +6111,8 @@ impl Files {
             y += SIDEBAR_SECTION_LEAD;
             section(&ctx, y, "Tags");
             y += m.section_gap;
-            for tag in TAG_NAMES {
+            for tag in all_tag_names(&self.tags) {
+                let tag = tag.as_str();
                 if y + sidebar_tag_pitch(m) > sg.top && y < sg.top + sg.view_h {
                     let active = self.tag_filter.as_deref() == Some(tag);
                     if active {
@@ -8549,7 +8651,7 @@ impl Files {
     }
     fn prompt(&mut self, kind: PromptKind, initial: &str) {
         self.dialog = Some(Dialog::Prompt { kind, edit: markhor_appkit::TextEdit::new(initial), error: String::new() });
-        println!("FILES_PROMPT kind={}", match kind { PromptKind::GoTo => "goto", PromptKind::Connect => "connect" });
+        println!("FILES_PROMPT kind={}", match kind { PromptKind::GoTo => "goto", PromptKind::Connect => "connect", PromptKind::NewTag => "new-tag" });
         self.draw();
     }
     fn dialog_submit(&mut self) {
@@ -8592,6 +8694,27 @@ impl Files {
                                 self.draw();
                             }
                         }
+                    }
+                    PromptKind::NewTag => {
+                        if !valid_tag_name(&text) {
+                            self.dialog = Some(Dialog::Prompt { kind, edit, error: "Tag name must be 1-24 characters without commas or slashes".into() });
+                            self.draw();
+                            return;
+                        }
+                        let name = text.trim().to_string();
+                        let targets: Vec<PathBuf> = self.selection.iter()
+                            .filter_map(|i| self.entries.get(*i)).map(|e| e.path.clone()).collect();
+                        for path in &targets {
+                            let key = path.to_string_lossy().to_string();
+                            let list = self.tags.entry(key).or_default();
+                            if !list.contains(&name) {
+                                list.push(name.clone());
+                            }
+                        }
+                        self.save_meta();
+                        println!("FILES_NEW_TAG name={} applied={}", name, targets.len());
+                        self.set_status(format!("Tagged {} item(s) as {}", targets.len(), name));
+                        self.draw();
                     }
                     PromptKind::Connect => {
                         let url = text.clone();
@@ -8999,7 +9122,7 @@ impl Files {
             // 481 at font_size 17 in the old 384 box).
             let hint_w = match dialog {
                 Dialog::Smart { .. } => markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, "Tab moves between fields \u{00b7} Enter saves \u{00b7} Esc cancels").0.round() as i32,
-                Dialog::Prompt { kind, .. } => markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, match kind { PromptKind::GoTo => "Type a path, e.g. ~/Documents", PromptKind::Connect => "smb://server/share, sftp://host, ftp://host" }).0.round() as i32,
+                Dialog::Prompt { kind, .. } => markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, match kind { PromptKind::GoTo => "Type a path, e.g. ~/Documents", PromptKind::Connect => "smb://server/share, sftp://host, ftp://host", PromptKind::NewTag => "Name the new tag; it is applied to the selection" }).0.round() as i32,
                 Dialog::Confirm { .. } | Dialog::Info { .. } => 0,
             };
             let info_dialog = matches!(dialog, Dialog::Info { .. });
@@ -9052,7 +9175,7 @@ impl Files {
                     let title = if idx.is_some() { "Edit Smart Folder" } else { "New Smart Folder" };
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 34) as f64, (bw - 56) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, false);
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 56) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Tab moves between fields \u{00b7} Enter saves \u{00b7} Esc cancels", false);
-                    let labels = ["Name", "Search query", "Scope folder (blank = Everywhere)", "Tag (blank = none: Red, Blue, Green, Work)"];
+                    let labels = ["Name", "Search query", "Scope folder (blank = Everywhere)", "Tag (blank = none; built-in or custom name)"];
                     for (i, field) in fields.iter().enumerate() {
                         let row_y = by + 76 + i as i32 * 56;
                         markhor_render::draw_text_box(ctx, (bx + 28) as f64, row_y as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), labels[i], false);
@@ -9090,6 +9213,7 @@ impl Files {
                     let (title, hint) = match kind {
                         PromptKind::GoTo => ("Go to Folder", "Type a path, e.g. ~/Documents"),
                         PromptKind::Connect => ("Connect to Server", "smb://server/share, sftp://host, ftp://host"),
+                        PromptKind::NewTag => ("New Tag", "Name the new tag; it is applied to the selection"),
                     };
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 34) as f64, (bw - 56) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, false);
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 58) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, false);
@@ -9102,7 +9226,7 @@ impl Files {
                     if !error.is_empty() {
                         markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 112) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, Rgba::rgb("#ff3b30"), error, false);
                     }
-                    let confirm_label = if *kind == PromptKind::GoTo { "Go" } else { "Connect" };
+                    let confirm_label = match kind { PromptKind::GoTo => "Go", PromptKind::Connect => "Connect", PromptKind::NewTag => "Add Tag" };
                     let (cancel_off, cancel_w, confirm_off, confirm_w) = dialog_buttons(bw, m.row_padding_x,
                         markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, "Cancel").0.round() as i32,
                         markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, confirm_label).0.round() as i32);
@@ -9711,6 +9835,49 @@ fn main() {
                 Spring::Wait => {}
             }
         }
+        // Spring-loaded folders tick (batch 2): dragging over
+        // a folder for the spring delay opens it; the drag
+        // (grab, ghost, payload) continues into the new
+        // folder. Same delay token as spring tabs.
+        {
+            let hovered = files.drag.as_ref().and_then(|d| {
+                if d.active && d.source.is_none() {
+                    d.target.as_ref().and_then(|t| spring_folder_target(&t.4, &files.entries))
+                } else {
+                    None
+                }
+            });
+            let (armed, elapsed) = match files.drag.as_ref().and_then(|d| d.spring_folder.as_ref()) {
+                Some((path, since)) => (Some(path.clone()), since.elapsed().as_millis() as u64),
+                None => (None, 0),
+            };
+            let delay = files.theme.metrics.spring_tab_delay_ms;
+            let dragged = files.drag.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
+            match folder_spring_step(armed.as_deref(), elapsed, hovered.as_deref(), &files.dir.clone(), &dragged, delay) {
+                FolderSpring::Arm(path) => {
+                    if let Some(d) = &mut files.drag {
+                        d.spring_folder = Some((path.clone(), std::time::Instant::now()));
+                    }
+                    println!("FILES_FOLDER_SPRING_ARM path={} delay_ms={}", path.to_string_lossy(), delay);
+                }
+                FolderSpring::Disarm => {
+                    if let Some(d) = &mut files.drag {
+                        d.spring_folder = None;
+                    }
+                }
+                FolderSpring::Open(path) => {
+                    if let Some(d) = &mut files.drag {
+                        d.spring_folder = None;
+                        d.sprung = true;
+                        d.target = None;
+                    }
+                    println!("FILES_FOLDER_SPRING path={} delay_ms={}", path.to_string_lossy(), delay);
+                    files.navigate_push(path, false);
+                    files.draw();
+                }
+                FolderSpring::Wait => {}
+            }
+        }
         // Smooth-scroll easing tick (scroll tokens): ease the
         // current offset towards the wheel target.
         if files.scroll != files.scroll_target {
@@ -10186,6 +10353,7 @@ fn main() {
                                     root_cur: (e.root_x as i32, e.root_y as i32),
                                     grabbed: false,
                                     spring: None,
+                                    spring_folder: None,
                                     sprung: false,
                                     source: None,
                                 });
@@ -11402,9 +11570,14 @@ mod tests {
         let mut bad_scope = smart("B", "q");
         bad_scope.scope = PathBuf::from("/definitely/not/a/folder-xyz");
         assert!(store.upsert(None, bad_scope).is_err());
+        // Batch 2: custom tag names are valid; malformed
+        // ones (comma) are not.
+        let mut custom_tag = smart("B", "q");
+        custom_tag.tag = Some("Purple".into());
+        assert!(custom_tag.validate().is_none());
         let mut bad_tag = smart("B", "q");
-        bad_tag.tag = Some("Purple".into());
-        assert!(store.upsert(None, bad_tag).is_err());
+        bad_tag.tag = Some("a,b".into());
+        assert!(bad_tag.validate().is_some());
         // Tag-only (empty query) is allowed.
         let mut tag_only = smart("B", "");
         tag_only.tag = Some("Red".into());
@@ -11583,6 +11756,41 @@ mod tests {
         assert_eq!(tab_drop_decision(&smart_tab, true, false), TabDrop::RefuseSmart);
         let missing = TabState::new(PathBuf::from("/definitely/not/a/folder-xyz"), FilesView::Icon, SortKey::Name, true, None);
         assert_eq!(tab_drop_decision(&missing, false, false), TabDrop::RefuseMissing);
+    }
+
+    #[test]
+    fn custom_tags_names_colour_validation() {
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("/a".to_string(), vec!["Red".to_string(), "Urgent".to_string()]);
+        tags.insert("/b".to_string(), vec!["Archive 2026".to_string(), "Urgent".to_string()]);
+        assert_eq!(all_tag_names(&tags), vec!["Red", "Blue", "Green", "Work", "Archive 2026", "Urgent"]);
+        assert!(valid_tag_name("Urgent"));
+        assert!(!valid_tag_name(""));
+        assert!(!valid_tag_name("a,b"));
+        assert!(!valid_tag_name("a/b"));
+        assert!(!valid_tag_name(&"x".repeat(25)));
+        // Stable colour for a custom name.
+        assert_eq!(tag_color("Urgent"), tag_color("Urgent"));
+    }
+
+    #[test]
+    fn spring_loaded_folder_decision() {
+        let cur = Path::new("/home/alex");
+        let folder = Path::new("/home/alex/Documents");
+        let dragged = vec![PathBuf::from("/home/alex/a.txt")];
+        assert_eq!(folder_spring_step(None, 0, Some(folder), cur, &dragged, 600),
+                   FolderSpring::Arm(folder.to_path_buf()));
+        assert_eq!(folder_spring_step(Some(folder), 599, Some(folder), cur, &dragged, 600),
+                   FolderSpring::Wait);
+        assert_eq!(folder_spring_step(Some(folder), 600, Some(folder), cur, &dragged, 600),
+                   FolderSpring::Open(folder.to_path_buf()));
+        // Current folder / dragged folder / nothing never spring.
+        assert_eq!(folder_spring_step(Some(folder), 900, Some(cur), cur, &dragged, 600),
+                   FolderSpring::Disarm);
+        let dragged_dir = vec![folder.to_path_buf()];
+        assert_eq!(folder_spring_step(None, 900, Some(folder), cur, &dragged_dir, 600),
+                   FolderSpring::Wait);
+        assert_eq!(folder_spring_step(None, 0, None, cur, &dragged, 600), FolderSpring::Wait);
     }
 
     #[test]

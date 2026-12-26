@@ -46,3 +46,32 @@ Tests: `cargo test -p markhor-search` 11 passed (5 new).
 Proof: `scripts/mac-resemblance-batch1-proof.sh` —
 batch1-moonlight-{dictionary,content,action}.png, visually
 verified (definition row; content hit with snippet).
+
+## Batch 2 — Minder: column view, Quick Peek, tags, Get Info, spring-loaded folders ✅
+
+Already present: column view (ancestor columns, Ctrl+3),
+Quick Peek on Space with arrow browsing, Get Info window
+(kind/size/dates/permissions/Open With), 4 built-in tags with
+sidebar filtering, spring-loaded **tabs**.
+
+Added:
+- **Spring-loaded folders**: dragging files over a folder
+  entry (icon/list/column) or sidebar favourite for the spring
+  delay (`spring_tab_delay_ms` token, 600 ms) navigates into
+  it while the drag (grab/ghost/payload) continues, so files
+  can be carried through nested folders. Current folder and
+  dragged items never spring; Places/Trash never spring.
+  Pure decision fn + tests; `FILES_FOLDER_SPRING*` log lines.
+- **Custom tags**: Tags submenu gains "New Tag…" (prompt,
+  validated 1–24 chars, no comma/slash), applied to the
+  selection and persisted in files.json. Custom names appear
+  in the sidebar, context menu and smart-folder tag field
+  with a stable hash colour; a custom tag exists while at
+  least one item carries it. Built-ins unchanged.
+
+Tests: `cargo test -p markhor-files` 31 passed (2 new, 1
+updated for custom-tag validity).
+Proof: `scripts/mac-resemblance-batch2-proof.sh` —
+batch2-minder-{column,quickpeek,getinfo}.png, visually
+verified (columns + custom "Urgent" tag in sidebar; Quick
+Peek preview of readme.txt).
