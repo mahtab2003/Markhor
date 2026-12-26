@@ -135,3 +135,26 @@ passed (1 new core test).
 Proof: `scripts/mac-resemblance-batch4-proof.sh` —
 batch4-control-{tiles,focus}.png, visually verified (Focus
 tile "Work"; Focus list with Work On).
+
+## Batch 5 — Dock recents, stacks, App Exposé, Trash states ✅
+
+Already present: recent apps section (3, `show_recents`),
+Trash full/empty icon following the real count, Empty Trash.
+
+Added:
+- **Downloads stack**: Dock item before Trash (when
+  ~/Downloads exists; `dock.toml show_stack`, Settings →
+  Desktop & Dock toggle). Click opens a popup of the 8
+  newest downloads (mtime-desc, hidden skipped) + Open
+  Downloads Folder; entries open with the system handler.
+  Honest limit: list popup, not the macOS fan/grid animation.
+- **App Exposé**: Dock right-click on a running app gains
+  "Show All Windows" (multi-window apps) opening Mission
+  Deck filtered to that app's windows (WM `app-expose` IPC),
+  plus a Windows submenu listing titles to activate directly.
+- **Trash state**: context menu shows "N items in Trash".
+
+Tests: markhor-dock 12, markhor-wm 21 passed (1 new).
+Proof: `scripts/mac-resemblance-batch5-proof.sh` —
+batch5-dock{,-stack}.png, visually verified (stack icon +
+full Trash; popup newest-first).

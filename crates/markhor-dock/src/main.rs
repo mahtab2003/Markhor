@@ -471,6 +471,8 @@ struct DockCfg {
     show_indicators: bool,
     autohide: bool,
     show_recents: bool,
+    /// Batch 5: Downloads stack item (dock.toml show_stack).
+    show_stack: bool,
     autohide_delay_ms: i64,
     pinned: Vec<String>,
     /// Item P5b: pinned file paths (right of the separator).
@@ -501,6 +503,7 @@ fn load_cfg(metrics_default_icon: i32) -> DockCfg {
         show_indicators: v.get("show_indicators").and_then(|b| b.as_bool()).unwrap_or(true),
         autohide: v.get("autohide").and_then(|b| b.as_bool()).unwrap_or(false),
         show_recents: v.get("show_recents").and_then(|b| b.as_bool()).unwrap_or(true),
+        show_stack: v.get("show_stack").and_then(|b| b.as_bool()).unwrap_or(true),
         autohide_delay_ms: v.get("autohide_delay_ms").and_then(|b| b.as_i64()).unwrap_or(0).clamp(0, 5000),
         pinned,
         files: v
@@ -795,6 +798,23 @@ fn rounded_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<x11rb::protoco
     out
 }
 
+/// Batch 5: newest entries of a stack folder, mtime-desc,
+/// hidden files skipped, capped.
+fn stack_entries(dir: &std::path::Path, limit: usize) -> Vec<std::path::PathBuf> {
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            entries.push((mtime, e.path()));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
 fn trash_counts() -> (usize, usize) {
     let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/Trash");
     let count = |d: &std::path::Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
@@ -1046,6 +1066,27 @@ impl Dock {
                 running: false,
                 separator: false,
             });
+        }
+        // Batch 5: Downloads stack (macOS Dock stack): click
+        // opens a popup of the newest downloads. Only when
+        // the folder exists and show_stack is on.
+        if self.cfg.show_stack {
+            let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+            if downloads.is_dir() {
+                items.push(DockItem {
+                    id: "stack-downloads".into(),
+                    label: "Downloads".into(),
+                    icon: "folder-download".into(),
+                    categories: String::new(),
+                    exec: None,
+                    entry: None,
+                    action: Some("stack".into()),
+                    file: None,
+                    running_win: None,
+                    running: false,
+                    separator: false,
+                });
+            }
         }
         items.push(DockItem {
             id: "trash".into(),
@@ -2461,8 +2502,25 @@ impl Dock {
         }
         if item.action.as_deref() == Some("trash") {
             let (files, _) = trash_counts();
+            items.push(markhor_appkit::MenuItem::disabled(
+                &format!("{} item{} in Trash", files, if files == 1 { "" } else { "s" }), "trash-count"));
             if files > 0 {
                 items.push(markhor_appkit::MenuItem::new("Empty Trash", "empty-trash"));
+            }
+        }
+        // Batch 5 App Exposé + window list for running apps.
+        if item.running {
+            let wins = self.app_windows(&item);
+            if wins.len() > 1 {
+                items.push(markhor_appkit::MenuItem::new("Show All Windows", "app-expose"));
+            }
+            if !wins.is_empty() {
+                let subs: Vec<markhor_appkit::MenuItem> = wins.iter().map(|w| {
+                    let title = markhor_x11::get_text_property(&self.conn, *w, AtomEnum::WM_NAME.into(), &self.atoms)
+                        .unwrap_or_else(|| item.label.clone());
+                    markhor_appkit::MenuItem::new(&title, &format!("win:{}", w))
+                }).collect();
+                items.push(markhor_appkit::MenuItem::submenu("Windows", subs));
             }
         }
         if item.running && item.running_win.is_some() {
@@ -2490,6 +2548,28 @@ impl Dock {
         ];
         self.open_menu_above(None, root_x, items);
         println!("DOCK_MENU_OPEN dock");
+    }
+
+    /// Batch 5 stack popup: newest Downloads entries first
+    /// (max 8), then Open Folder. A list popup, honestly not
+    /// the macOS fan/grid animation.
+    fn open_stack(&mut self, idx: usize) {
+        let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+        let entries = stack_entries(&downloads, 8);
+        let mut items: Vec<markhor_appkit::MenuItem> = entries.iter()
+            .map(|p| markhor_appkit::MenuItem::new(
+                &p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                &format!("stack-open:{}", p.to_string_lossy())))
+            .collect();
+        if items.is_empty() {
+            items.push(markhor_appkit::MenuItem::disabled("No downloads yet", "stack-none"));
+        }
+        items.push(markhor_appkit::MenuItem::separator());
+        items.push(markhor_appkit::MenuItem::new("Open Downloads Folder", "stack-folder"));
+        self.menu_item = Some(idx);
+        let cx = self.item_center_root(idx);
+        self.open_menu_above(Some(idx), cx, items);
+        println!("DOCK_STACK_OPEN entries={}", entries.len());
     }
 
     fn menu_action(&mut self, action: &str) {
@@ -2522,6 +2602,34 @@ impl Dock {
                 save_cfg(&self.cfg);
                 println!("DOCK_INDICATORS {}", self.cfg.show_indicators);
                 self.draw();
+                return;
+            }
+            "stack-folder" => {
+                let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+                let _ = std::process::Command::new("markhor-files").arg(&downloads).spawn();
+                return;
+            }
+            _ if action.starts_with("stack-open:") => {
+                let path = &action["stack-open:".len()..];
+                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                println!("DOCK_STACK_OPEN_FILE {}", path);
+                return;
+            }
+            _ if action.starts_with("win:") => {
+                if let Ok(w) = action[4..].parse::<u32>() {
+                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "activate", "window": w}));
+                }
+                return;
+            }
+            "app-expose" => {
+                if let Some(idx) = self.menu_item {
+                    if let Some(item) = self.items.get(idx).cloned() {
+                        if let Some(w) = self.app_windows(&item).first().copied() {
+                            let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "app-expose", "window": w}));
+                            println!("DOCK_APP_EXPOSE item={}", item.id);
+                        }
+                    }
+                }
                 return;
             }
             "remove-file" => {
@@ -2794,6 +2902,10 @@ impl Dock {
         match item.action.as_deref() {
             Some("launchpad") => {
                 let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "launchpad"}));
+                return;
+            }
+            Some("stack") => {
+                self.open_stack(idx);
                 return;
             }
             _ => {}
@@ -3692,6 +3804,23 @@ mod tests {
     /// in its slot, equal card insets at both ends — for the
     /// default metrics and a spread of icon sizes/paddings,
     /// with and without pinned files right of the separator.
+    #[test]
+    fn stack_entries_newest_first_capped() {
+        let dir = std::env::temp_dir().join(format!("markhor-stack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        let entries = stack_entries(&dir, 2);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].ends_with("c.txt"), "{entries:?}");
+        assert!(entries[1].ends_with("b.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn audit_20261220_fit_reorder_drop() {
         // S4-025: 20 pins + Trash + separator at 64 on 1280

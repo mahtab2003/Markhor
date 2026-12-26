@@ -2989,7 +2989,7 @@ fn parse_xinput_pointers(text: &str) -> Vec<(String, String)> {
 /// shadowed the explicit show_recents arm, so the
 /// first click wrote true again and did nothing).
 fn dock_default(key: &str) -> bool {
-    matches!(key, "show_running" | "show_recents" | "show_indicators")
+    matches!(key, "show_running" | "show_recents" | "show_indicators" | "show_stack")
 }
 
 /// Storage sizes are decimal SI (500 GB disk = 500 GB,
@@ -8913,6 +8913,9 @@ let mut bx = x;
                 self.button(ctx, x + doff, 276 + pos_extra + shift, mbw, minfx_label, false, "modal:minfx", m, t);
                 let e = self.switch_row(ctx, x, 316 + pos_extra + shift, "Show recent apps in Dock", show_recents, "dock:show_recents", m, t);
                 extra += e; shift += e;
+                let show_stack = dv.get("show_stack").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_stack"));
+                let e = self.switch_row(ctx, x, 360 + pos_extra + shift, "Downloads stack in Dock", show_stack, "dock:show_stack", m, t);
+                extra += e; shift += 44 + e;
                 // v0.0.162: value box widens for the
                 // measured widest value, + shifts with
                 // it (autohide_layout); default exact.

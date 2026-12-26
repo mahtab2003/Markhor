@@ -535,6 +535,9 @@ struct McState {
     scene: markhor_render::scene::Scene,
     prev_alpha: f64,
     exposes: u32,
+    /// Batch 5 App Exposé: when set, only windows of this
+    /// app class (lowercase) tile in the Deck.
+    filter_class: Option<String>,
 }
 
 /// Rectangles approximating a rounded rect, for X Shape
@@ -4427,6 +4430,23 @@ impl Wm {
         }
     }
 
+    /// Batch 5 App Exposé: Mission Deck filtered to one
+    /// app's windows (Dock right-click "Show All Windows").
+    fn open_app_expose(&mut self, win: Window) {
+        let class = self.clients.get(&win).map(|c| {
+            if c.class.is_empty() { c.instance.to_lowercase() } else { c.class.to_lowercase() }
+        });
+        if self.mc.is_some() {
+            self.close_mission_control();
+        }
+        self.open_mission_control();
+        if let Some(mc) = &mut self.mc {
+            mc.filter_class = class.clone();
+        }
+        println!("WM_APP_EXPOSE class={}", class.as_deref().unwrap_or(""));
+        self.draw_mission_control();
+    }
+
     fn open_mission_control(&mut self) {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         // v0.0.7: snapshot the composited desktop BEFORE the MC window
@@ -4534,6 +4554,7 @@ impl Wm {
             scene: markhor_render::scene::Scene::new(),
             prev_alpha: 0.0,
             exposes: 0,
+            filter_class: None,
         });
         self.draw_mission_control();
         if let Some(mc) = &mut self.mc { mc.entrance.restart(); mc.prev_alpha = 0.0; }
@@ -4592,7 +4613,12 @@ impl Wm {
             .iter()
             .filter_map(|w| {
                 self.clients.get(w).and_then(|c| {
-                    if !self.mc.as_ref().map(|s| s.closed.contains(w)).unwrap_or(false) {
+                    let filter = self.mc.as_ref().and_then(|s| s.filter_class.clone());
+                    let class_ok = filter.as_ref().map(|f| {
+                        let (inst, class) = markhor_x11::window_class(&self.conn, *w);
+                        class.to_lowercase() == *f || inst.to_lowercase() == *f
+                    }).unwrap_or(true);
+                    if class_ok && !self.mc.as_ref().map(|s| s.closed.contains(w)).unwrap_or(false) {
                         let (_, class) = markhor_x11::window_class(&self.conn, *w);
                         // S3-003: all Places; other-Place tiles say so.
                         let title = if c.desktop == self.current_desktop { c.title.clone() }
@@ -5508,6 +5534,14 @@ impl Wm {
             "mission-control" => {
                 self.toggle_mission_control();
                 serde_json::json!({"ok": true})
+            }
+            "app-expose" => {
+                if let Some(w) = target {
+                    self.open_app_expose(w);
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false})
+                }
             }
             "stage-manager" => {
                 let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(!self.stage_manager);
