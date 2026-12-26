@@ -8127,6 +8127,20 @@ let mut bx = x;
                     &[("Choose Dark Picture…", "wp:dark-pick", false)], m, t);
             }
         }
+        // Batch 7 dynamic wallpaper toggle (day/night pair
+        // by local time; per-Place overrides still win).
+        {
+            let dyn_on = store.dynamic.enabled;
+            y += m.form_row_height + self.switch_row(ctx, x, y,
+                "Dynamic wallpaper (day/night)", dyn_on, "wp:dynamic", m, t);
+            if dyn_on {
+                y = self.info_lines(ctx, x, y, &[format!(
+                    "Day: {} from {:02}:{:02} \u{b7} Night: {} from {:02}:{:02}. Edit [dynamic] in wallpapers.toml for other pictures/times.",
+                    store.dynamic.day_file, store.dynamic.day_start / 60, store.dynamic.day_start % 60,
+                    store.dynamic.night_file, store.dynamic.night_start / 60, store.dynamic.night_start % 60)], m, t)
+                    + m.spacing_sm;
+            }
+        }
         let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "One wallpaper for this display. Per-display wallpapers and Span need a multi-display model Markhor does not have yet.");
@@ -8300,6 +8314,15 @@ let mut bx = x;
                 self.status = if sel.change_with_appearance {
                     "Changes with Light/Dark — press Set Wallpaper".into()
                 } else { "Same picture in Light and Dark — press Set Wallpaper".into() };
+            }
+            self.wp_sel = Some(sel);
+        } else if action == "wp:dynamic" {
+            let mut store = markhor_theme::wallpaper::Store::load();
+            store.dynamic.enabled = !store.dynamic.enabled;
+            let on = store.dynamic.enabled;
+            match store.save() {
+                Ok(()) => self.status = format!("Dynamic wallpaper {}", if on { "on — day/night by local time" } else { "off" }),
+                Err(e) => self.status = format!("Could not save wallpaper: {}", e),
             }
             self.wp_sel = Some(sel);
         } else if action == "wp:dark-clear" {
@@ -9607,6 +9630,12 @@ let mut bx = x;
                 y += pitch;
                 let extra = self.switch_row(ctx, x, y, "Require password to wake", req_pw, "lockreqpw", m, t);
                 y += pitch + extra;
+                let style = lv.get("saver_style").and_then(|v| v.as_str()).unwrap_or("wallpaper");
+                let extra2 = self.segmented_row(ctx, x, y, cw, "Style", &[
+                    ("Wallpaper", style != "clock", "saverstyle:wallpaper", 110),
+                    ("Clock", style == "clock", "saverstyle:clock", 110),
+                ], m, t);
+                y += pitch + extra2;
                 self.log_fixed_switch(ctx, "screen-saver", pitch, extra, m);
                 let ny = self.info_lines(ctx, x, y, &["The saver shows your wallpaper with the clock (markhor-saver);".to_string(), "  markhor-session's idle watcher reads saver_idle_minutes live.".to_string()], m, t) + m.spacing_sm;
                 self.button(ctx, x, ny, 200, "Preview", false,
@@ -16914,6 +16943,11 @@ let mut bx = x;
             self.lock_toml_set(key, serde_json::json!(next));
             let label = if next <= 0.0 { "Never".to_string() } else { format!("{} min", next as i64) };
             self.status = format!("{}: {} (markhor-session's idle watcher reads it live)", if key == "lock_idle_minutes" { "Lock after idle" } else { "Screen saver after idle" }, label);
+        } else if let Some(style) = action.strip_prefix("saverstyle:") {
+            if ["wallpaper", "clock"].contains(&style) {
+                self.cfg_set("lock.toml", "saver_style", serde_json::json!(style));
+                self.status = format!("Screen saver style: {}", style);
+            }
         } else if action == "lockreqpw" {
             let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
             let cur = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);

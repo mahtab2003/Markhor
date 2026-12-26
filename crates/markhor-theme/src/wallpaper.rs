@@ -423,9 +423,54 @@ pub enum Scope {
 /// than guessed at), and `wallpapers = ["a", "b"]` in
 /// desktop order. Unknown top-level keys are preserved
 /// across a rewrite.
+/// Dynamic wallpaper (mac-resemblance batch 7): day/night
+/// image pair switched by local time. Stored as
+/// [dynamic] in wallpapers.toml. When enabled it replaces
+/// the default spec (per-Place overrides still win).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dynamic {
+    pub enabled: bool,
+    pub day_file: String,
+    pub night_file: String,
+    /// Minutes after midnight the day image starts.
+    pub day_start: i64,
+    /// Minutes after midnight the night image starts.
+    pub night_start: i64,
+}
+
+impl Default for Dynamic {
+    fn default() -> Self {
+        Dynamic {
+            enabled: false,
+            day_file: "aurora-light.png".into(),
+            night_file: "aurora-dark.png".into(),
+            day_start: 7 * 60,
+            night_start: 19 * 60,
+        }
+    }
+}
+
+impl Dynamic {
+    /// Which file shows at `minutes` after midnight. Pure.
+    pub fn file_at(&self, minutes: i64) -> &str {
+        let m = minutes.rem_euclid(1440);
+        let day = if self.day_start <= self.night_start {
+            m >= self.day_start && m < self.night_start
+        } else {
+            m >= self.day_start || m < self.night_start
+        };
+        if day { &self.day_file } else { &self.night_file }
+    }
+
+    pub fn spec_at(&self, minutes: i64) -> Spec {
+        Spec::image(self.file_at(minutes))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Store {
     pub default: Option<Spec>,
+    pub dynamic: Dynamic,
     pub spaces: BTreeMap<usize, Spec>,
     pub recents: Vec<Spec>,
     extra: toml::Table,
@@ -444,6 +489,16 @@ impl Store {
                 "default" => {
                     if let Some(t) = v.as_table() {
                         store.default = Spec::from_table(t);
+                    }
+                }
+                "dynamic" => {
+                    if let Some(t) = v.as_table() {
+                        let d = &mut store.dynamic;
+                        d.enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(f) = t.get("day_file").and_then(|v| v.as_str()) { d.day_file = f.to_string(); }
+                        if let Some(f) = t.get("night_file").and_then(|v| v.as_str()) { d.night_file = f.to_string(); }
+                        if let Some(n) = t.get("day_start").and_then(|v| v.as_integer()) { d.day_start = n; }
+                        if let Some(n) = t.get("night_start").and_then(|v| v.as_integer()) { d.night_start = n; }
                     }
                 }
                 "space" => {
@@ -510,6 +565,15 @@ impl Store {
         if let Some(spec) = &self.default {
             table.insert("default".into(), toml::Value::Table(spec.to_table()));
         }
+        if self.dynamic.enabled || self.dynamic != Dynamic::default() {
+            let mut d = toml::Table::new();
+            d.insert("enabled".into(), toml::Value::Boolean(self.dynamic.enabled));
+            d.insert("day_file".into(), toml::Value::String(self.dynamic.day_file.clone()));
+            d.insert("night_file".into(), toml::Value::String(self.dynamic.night_file.clone()));
+            d.insert("day_start".into(), toml::Value::Integer(self.dynamic.day_start));
+            d.insert("night_start".into(), toml::Value::Integer(self.dynamic.night_start));
+            table.insert("dynamic".into(), toml::Value::Table(d));
+        }
         if !self.spaces.is_empty() {
             let mut spaces = toml::Table::new();
             for (idx, spec) in &self.spaces {
@@ -549,13 +613,10 @@ impl Store {
     /// override, else the default, else the theme preset
     /// fallback — resolved for the appearance mode.
     pub fn effective(&self, space: usize, theme: &crate::Theme) -> Spec {
-        let spec = self
-            .spaces
-            .get(&space)
-            .or(self.default.as_ref())
-            .cloned()
-            .unwrap_or_else(|| Spec::image(&theme.wallpaper));
-        spec.resolved_for_mode(&theme.mode)
+        if let Some(spec) = self.spaces.get(&space) {
+            return spec.resolved_for_mode(&theme.mode);
+        }
+        self.effective_default(theme)
     }
 
     /// The stored (unresolved) spec for a Space: what
@@ -571,6 +632,15 @@ impl Store {
     /// The default (lock/saver, Appearance row): what a
     /// Space without an override shows.
     pub fn effective_default(&self, theme: &crate::Theme) -> Spec {
+        // Batch 7 dynamic wallpaper: enabled dynamic pair
+        // replaces the default, switched by local time. The
+        // WM re-checks the spec on its 250 ms tick, so the
+        // day/night change lands live with its crossfade.
+        if self.dynamic.enabled {
+            if let Some(minutes) = markhor_core::local_minutes() {
+                return self.dynamic.spec_at(minutes);
+            }
+        }
         let spec = self
             .default
             .clone()
@@ -906,6 +976,30 @@ mod tests {
         assert_eq!(paired.resolved_for_mode("dark").image_file(), Some("night.jpg"));
         assert_eq!(paired.resolved_for_mode("light").image_file(), Some("day.jpg"));
     }
+    #[test]
+    fn dynamic_wallpaper_day_night_and_roundtrip() {
+        let d = Dynamic::default();
+        assert_eq!(d.file_at(12 * 60), "aurora-light.png");
+        assert_eq!(d.file_at(23 * 60), "aurora-dark.png");
+        assert_eq!(d.file_at(7 * 60), "aurora-light.png");
+        assert_eq!(d.file_at(19 * 60), "aurora-dark.png");
+        assert_eq!(d.file_at(3 * 60), "aurora-dark.png");
+        let mut store = Store::default();
+        store.dynamic.enabled = true;
+        store.dynamic.day_file = "day.jpg".into();
+        let parsed = Store::parse(&store.to_toml());
+        assert!(parsed.dynamic.enabled);
+        assert_eq!(parsed.dynamic.day_file, "day.jpg");
+        // Per-Place override still beats dynamic.
+        let theme = crate::Theme::builtin("light");
+        let mut s2 = Store::parse("[space.0]\nsource = \"image\"\nfile = \"mine.jpg\"\nmode = \"fill\"\n\n[dynamic]\nenabled = true\nday_file = \"day.jpg\"\nnight_file = \"night.jpg\"\n");
+        assert_eq!(s2.effective(0, &theme).image_file(), Some("mine.jpg"));
+        let eff = s2.effective(1, &theme);
+        assert!(matches!(eff.image_file(), Some("day.jpg") | Some("night.jpg")));
+        s2.dynamic.enabled = false;
+        assert_eq!(s2.effective(1, &theme).image_file(), Some(DEFAULT_WALLPAPER));
+    }
+
     #[test]
     fn wallpaper_provenance_no_ghosts_user_shadows_once() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();

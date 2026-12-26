@@ -181,3 +181,27 @@ Proof: `scripts/mac-resemblance-batch6-proof.sh` —
 batch6-settings-sound.png (both toggles off by default).
 Audio itself is unproven on real hardware (Xvfb has no
 sound service; stated, not faked).
+
+## Batch 7 — Dynamic wallpaper by time + screen saver style ✅
+
+Already present: wallpaper store (per-Place, light/dark
+pairing, modes), saver with blurred wallpaper + clock +
+Ken Burns, idle start, lock-on-wake.
+
+Added:
+- **Dynamic wallpaper**: `[dynamic]` in wallpapers.toml
+  (enabled, day/night files, day/night start minutes;
+  defaults Aurora light 07:00 / dark 19:00). When enabled
+  it replaces the default spec by local time; per-Place
+  overrides still win. The WM's 250 ms spec re-check makes
+  the switch land live with the existing crossfade.
+  Settings → Wallpaper toggle + current pair/times line;
+  other pictures/times via the [dynamic] table (stated).
+- **Saver style**: Settings → Screen Saver Style segmented
+  control — Wallpaper (existing) or Clock (big clock/date
+  on solid dark, `lock.toml saver_style`).
+
+Tests: markhor-theme 35 passed (1 new).
+Proof: `scripts/mac-resemblance-batch7-proof.sh` —
+batch7-dynamic-wallpaper.png (forced night file) and
+batch7-saver-clock.png, visually verified.

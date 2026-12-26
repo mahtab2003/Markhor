@@ -22,6 +22,8 @@ struct SaverCfg {
     require_password: bool,
     dim_alpha: f64,
     drift_seconds: f64,
+    /// Batch 7 style: wallpaper | clock.
+    style: String,
 }
 
 fn saver_cfg() -> SaverCfg {
@@ -38,6 +40,7 @@ fn saver_cfg() -> SaverCfg {
             .and_then(|x| x.as_f64())
             .unwrap_or(90.0)
             .max(5.0),
+        style: v.get("saver_style").and_then(|x| x.as_str()).unwrap_or("wallpaper").to_string(),
     }
 }
 
@@ -69,6 +72,9 @@ impl Saver {
     /// v0.0.229: effective spec for the current Place
     /// (see markhor-lock; the saver ignored wallpapers.toml).
     fn current_spec(&self) -> markhor_theme::wallpaper::Spec {
+        if self.cfg.style == "clock" {
+            return markhor_theme::wallpaper::Spec::solid("#0b1026");
+        }
         let space = markhor_x11::current_desktop(&self.conn, 0);
         markhor_theme::wallpaper::Store::load().effective(space, &self.theme.theme)
     }
