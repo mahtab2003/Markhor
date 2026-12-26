@@ -22897,3 +22897,64 @@ proceed with the minor release without asking. Release notes:
   public tree scrubbed, tag `v0.1.4.1` on `dev`. GitHub Release
   published by parent via cloud browser. Next small steps are
   0.1.4.2-style.
+
+## Dev, unversioned — secrets/greeter + Player integrated (2026-12-26, no bump, no release)
+
+Owner-ordered fixes integrated on local `master` and synced
+to public `dev`: 882a67b1 (own Secret Service
+`markhor-secrets` + own LightDM greeter `markhor-greeter`,
+opt-in) and f6890ced (Player mpv live IPC controls + ffplay
+pre-map adoption, no separate-window flash). Details in
+`docs/SECRET-SERVICE-AND-GREETER.md` and the commit
+messages. Downloadable release stays 0.1.4.1; nothing here
+is released until the next small release is ordered.
+
+- **X11 only, by owner decision (2026-12-26).** No Wayland
+  session and none planned; recorded in
+  `docs/KNOWN-LIMITS.md` (consequences: Xorg/Xvfb/XRDP
+  target, coexists with a Wayland desktop, Wayland-only
+  apps need XWayland/other session, ScreenCast portal
+  stays absent) and in the README known-issues list, which
+  now separates 0.1.4.1 facts from unreleased `dev`.
+- **Verified:** 690 workspace tests / 0 failed;
+  `scripts/secrets-proof.sh` SECRETS_PROOF_OK (gdbus
+  round-trip, prompt unlock, locked refusal, no plaintext,
+  0600; secret-tool not installed here);
+  `scripts/greeter-proof.sh` GREETER_PROOF_OK (liblightdm
+  missing here: --check exit 2, real mode refuses exit 1,
+  --demo renders under Xvfb — real LightDM seat still
+  unproven); Player proof both backends,
+  PLAYER_PROOF_OK ffplay (every embed was_mapped=false,
+  restart-in-place fallback) and mpv (live IPC, same pid,
+  zero restarts, workspace-local mpv 0.37). Audits:
+  privacy, hardcoded, settings-wiring (112 controls),
+  text-scale OK; GTK surfaces 15 with only `bundled-tools`
+  left to acknowledge (the keyring blocker is gone now
+  that the Secret Service is Markhor's own).
+- **Performance rerun** (`docs/perf-2026-12-26.md`):
+  CPU-quiet (load 0.60/1.56/1.87, no compile) but
+  memory-pressured (MemAvailable ~0.97 GiB, swap used) —
+  labelled not fully quiet. Idle shell incl. secrets:
+  90 ms CPU / 1507 ctxt / 140 MB RSS per 10 s (comp-off,
+  1920x1080, 2 cores; 2026-12-23: 100/1489/114 without
+  secrets). Launch medians: settings 130 ms (was 272),
+  player 109 (329), files 17, calculator 74, notes 78,
+  music 90, store 369. Owner XRDP retest remains the gate.
+- **amd64 test .deb** (bookworm sysroot, internal Version
+  still 0.1.4.1 — test build, not a release):
+  `markhor_0.1.4.1+test20261226_amd64.deb`, 24,823,038
+  bytes, SHA-256
+  86dbd31d83cf0a512ca0c7b4412c8e6e7a2996794981f59ef42a0d29f30b7940.
+  Contents checked by listing: markhor-secrets +
+  markhor-greeter binaries, xgreeters entry (greeter never
+  auto-enabled), secrets activation snippet, xsessions.
+  Not installed anywhere by this round.
+- **Limits carried:** secrets plain sessions only (DH
+  clients refused), one password for all collections, no
+  gnome-keyring/KWallet import, no PAM unlock-on-login
+  module yet (stdin feed exists), labels/attributes in the
+  0600 index; greeter opt-in and unproven on a real
+  LightDM seat, no avatars/language chooser/login.toml
+  styling yet; Player ffplay restart-in-place + foreign-WM
+  flash possible; mpv/ffmpeg stay Recommends. Tray,
+  ScreenCast, CJK IME partials unchanged.

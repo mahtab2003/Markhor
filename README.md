@@ -209,16 +209,30 @@ presets, positioning, the login screen, recipes), the
 ## Known issues in 0.1.4.1
 
 Honest list, not exhaustive — `STATUS.md` has the full record.
+Unreleased `dev` since 0.1.4.1 adds Markhor's own Secret
+Service (`markhor-secrets`), its own opt-in LightDM greeter
+(`markhor-greeter`, never auto-enabled, not yet proven on a
+real LightDM seat), and Player live mpv IPC controls with
+ffplay pre-map adoption; none of that is in the 0.1.4.1
+packages below until the next release. See
+`docs/SECRET-SERVICE-AND-GREETER.md` and
+`docs/KNOWN-LIMITS.md`.
 
-- **No display-manager greeter of its own.** The customisable
-  login screen is Markhor's PAM lock screen; the screen before
-  you log in still belongs to LightDM/xrdp. Opt-in styling files
-  ship in `/usr/share/markhor/greeter` (never auto-applied, not
-  yet tested against a live LightDM/xrdp).
-- **X11 only.** No Wayland session.
-- **No Secret Service of its own** yet; GTK3 built-in choosers,
-  Qt apps and ScreenCast get theme/portal integration, not a
-  fully Markhor-drawn surface.
+- **No display-manager greeter of its own in 0.1.4.1.** The
+  customisable login screen is Markhor's PAM lock screen; the
+  screen before you log in still belongs to LightDM/xrdp.
+  Opt-in styling files ship in `/usr/share/markhor/greeter`
+  (never auto-applied). The own greeter is in unreleased
+  `dev`, opt-in only.
+- **X11 only — by decision, not by omission.** Markhor is an
+  X11 desktop; there is no Wayland session and none is
+  planned (owner decision, 2026-12-26). It runs on Xorg/Xvfb/
+  XRDP and coexists with a Wayland desktop installed beside
+  it; Wayland-only apps need XWayland or that other session.
+- **No Secret Service of its own in 0.1.4.1** (own daemon in
+  unreleased `dev`, plain sessions only, no keyring import);
+  GTK3 built-in choosers, Qt apps and ScreenCast get
+  theme/portal integration, not a fully Markhor-drawn surface.
 - Wallpaper **Span** and per-display wallpapers are deferred;
   login wallpaper slideshow and entrance animations too.
 - Some hardware paths (brightness, Bluetooth, battery, printers,

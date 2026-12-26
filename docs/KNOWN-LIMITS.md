@@ -6,6 +6,29 @@ scattered through `STATUS.md` history and some defects recorded nowhere
 this file is what is true **now**. Update it in every release round
 (see `RELEASE-CHECKLIST.md`).
 
+## X11 only (owner decision, 2026-12-26)
+
+Markhor is an **X11-only** desktop. There is no Wayland
+session, no Wayland compositor, and none is planned — this
+is the owner's explicit decision (2026-12-26), not a gap
+waiting on a port. Consequences, stated plainly:
+
+- Markhor runs where an X server runs: Xorg on hardware,
+  Xvfb, XRDP/X11 remote sessions. The compositor-off remote
+  path is a first-class target, which X11 serves directly.
+- It coexists with a Wayland desktop installed beside it;
+  pick the session at the display manager. Markhor does not
+  replace or break that session.
+- Wayland-only applications do not run natively in Markhor;
+  they need XWayland (inside another session) or an X11
+  build. X11 applications, GTK/Qt/Electron via X11, and the
+  EWMH/ICCCM window-management model are the supported
+  surface.
+- Features that only exist as Wayland protocols (e.g.
+  PipeWire ScreenCast portal capture) stay limited or
+  absent here; the Screenshot portal works, ScreenCast does
+  not (below). That trade-off is accepted with the decision.
+
 ## Integration gaps (owner decisions, not silent)
 
 - **No system tray / StatusNotifier host.** Tray apps have nowhere to
@@ -24,6 +47,14 @@ this file is what is true **now**. Update it in every release round
   LightDM seat.
 - **No ScreenCast portal** (PipeWire project). Browser screen sharing
   through the portal does not work; the Screenshot portal does.
+- **Player backends**: with mpv, controls are live IPC on the
+  running backend (no restarts); ffplay has no control channel,
+  so seek/volume/speed/subtitle changes restart it in place at
+  position (brief black stage), and pause is SIGSTOP. On
+  Markhor's WM the ffplay window is held unmapped until adopted
+  into the Player stage (no separate-window flash); on a foreign
+  WM there is no hold and a brief flash remains possible.
+  mpv/ffmpeg are Recommends, not Depends.
 - **GTK3 built-in choosers** (file/print/colour inside GTK3 apps)
   cannot be intercepted — token theme only. Portal-using apps get the
   Markhor sheets.
