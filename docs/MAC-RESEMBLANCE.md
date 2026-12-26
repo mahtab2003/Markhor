@@ -75,3 +75,34 @@ Proof: `scripts/mac-resemblance-batch2-proof.sh` —
 batch2-minder-{column,quickpeek,getinfo}.png, visually
 verified (columns + custom "Urgent" tag in sidebar; Quick
 Peek preview of readme.txt).
+
+## Batch 3 — Traffic lights, Option-zoom, drag-to-top, Stage Manager ✅
+
+Already present: traffic-light glyphs (× − +) on cluster
+hover, double-click titlebar maximise, Mission Deck/Spaces.
+
+Added/changed:
+- **Green button mac semantics**: plain click = full screen,
+  Option(Alt)+click = zoom (maximise/restore); either exits
+  full screen. (Was: plain click maximised.) Double-click
+  titlebar still maximises; `markhorctl wm zoom/fullscreen`
+  unchanged.
+- **Drag-to-top maximise**: titlebar drag released at the
+  work-area top edge (+2 px slack) maximises; dragging a
+  maximised window still un-maximises as before.
+- **Stage Manager grouping**: `markhorctl wm stage-manager`
+  toggles (persisted `wm.toml stage_manager`, read at WM
+  start). When on, focusing a window minimises other apps'
+  visible windows on that desktop; the focused app's windows
+  restore when it takes the stage again; switching off
+  restores everything it hid. Always-on-top overlays and
+  other desktops are untouched. Honest limit: no left-edge
+  recent-apps strip yet — grouping behaviour only; the
+  Control Center toggle lands in batch 4.
+
+Tests: `cargo test -p markhor-wm` 21 passed (3 new pure
+wmcore tests).
+Proof: `scripts/mac-resemblance-batch3-proof.sh` —
+batch3-wm-{two-apps,traffic-hover,stage-manager}.png,
+visually verified (glyphs on hover; Files hidden leaving
+Calculator on stage).

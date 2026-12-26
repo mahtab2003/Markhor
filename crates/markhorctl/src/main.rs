@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! markhorctl — command-line control for a running Markhor session.
 //!
-//!   markhorctl wm tile left|right|minimise|zoom|fullscreen|close|mission-control
+//!   markhorctl wm tile left|right|minimise|zoom|fullscreen|close|mission-control|stage-manager
 //!   markhorctl wm space <n>|space-next|space-prev
 //!   markhorctl notify center|clear
 //!   markhorctl launcher launchpad|spotlight|hide

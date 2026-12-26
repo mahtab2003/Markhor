@@ -293,6 +293,13 @@ struct Wm {
     /// the × / − / + glyphs on all three while set, plain dots
     /// otherwise (macOS behaviour).
     traffic_hover: Option<Window>,
+    /// Mac-resemblance batch 3: Stage Manager grouping.
+    /// When on, focusing a window minimises other apps'
+    /// windows on that desktop (recorded in stage_hidden so
+    /// they restore when their app takes the stage or the
+    /// mode is switched off). Persisted in wm.toml.
+    stage_manager: bool,
+    stage_hidden: Vec<Window>,
     /// One event peeked while deciding whether to paint (see the
     /// paint block): painting is deferred while events are queued.
     pending_event: Option<Event>,
@@ -2560,6 +2567,64 @@ impl Wm {
         // what lies beneath other windows' corner triangles.
         self.sync_all_grips();
         let _ = self.conn.flush();
+        // Batch 3: Stage Manager grouping follows focus.
+        if self.stage_manager {
+            self.stage_apply(win);
+        }
+    }
+
+    /// Batch 3 Stage Manager: `focused` takes the stage —
+    /// restore its app's stage-hidden windows, minimise
+    /// other apps' visible windows on the desktop.
+    fn stage_apply(&mut self, focused: Window) {
+        if !self.stage_manager {
+            return;
+        }
+        let windows: Vec<wmcore::StageWindow> = self.clients.values().map(|c| wmcore::StageWindow {
+            id: c.win,
+            class: if c.class.is_empty() { c.instance.clone() } else { c.class.clone() },
+            desktop: c.desktop,
+            minimised: c.minimised,
+            above: c.above,
+        }).collect();
+        let focused_class = windows.iter().find(|w| w.id == focused).map(|w| w.class.clone());
+        // Restore this app's previously stage-hidden windows.
+        let restore: Vec<Window> = self.stage_hidden.iter().copied()
+            .filter(|w| windows.iter().any(|sw| sw.id == *w && Some(&sw.class) == focused_class.as_ref()))
+            .collect();
+        for w in &restore {
+            self.set_minimised(*w, false);
+        }
+        self.stage_hidden.retain(|w| !restore.contains(w));
+        for w in wmcore::stage_hide_set(&windows, focused) {
+            if !self.stage_hidden.contains(&w) {
+                self.stage_hidden.push(w);
+            }
+            self.set_minimised(w, true);
+        }
+        println!("WM_STAGE focused={:#x} hidden={}", focused, self.stage_hidden.len());
+    }
+
+    fn set_stage_manager(&mut self, on: bool) {
+        self.stage_manager = on;
+        let path = markhor_core::config_file("wm.toml");
+        let mut v = markhor_core::read_toml_json(&path);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("stage_manager".into(), serde_json::json!(on));
+        }
+        let _ = markhor_core::write_toml_json(&path, &v);
+        if on {
+            if let Some(w) = self.active {
+                self.stage_apply(w);
+            }
+        } else {
+            // Switching off restores everything it hid.
+            let hidden = std::mem::take(&mut self.stage_hidden);
+            for w in hidden {
+                self.set_minimised(w, false);
+            }
+        }
+        println!("WM_STAGE_MANAGER on={}", on);
     }
 
     fn draw_frame(&mut self, win: Window) {
@@ -3940,7 +4005,7 @@ impl Wm {
         None
     }
 
-    fn handle_button_press(&mut self, frame: Window, root_x: i32, root_y: i32, event_x: i32, event_y: i32) {
+    fn handle_button_press(&mut self, frame: Window, root_x: i32, root_y: i32, event_x: i32, event_y: i32, alt: bool) {
         let Some(&win) = self.frame_of.get(&frame) else { return };
         let c = match self.clients.get(&win) {
             Some(c) => c.clone(),
@@ -3952,8 +4017,12 @@ impl Wm {
                 0 => self.close_client(win),
                 1 => self.set_minimised(win, true),
                 _ => {
-                    let on = !c.maximised;
-                    self.set_maximised(win, on);
+                    // Batch 3 mac semantics: green = full
+                    // screen, Option(Alt)+green = zoom.
+                    match wmcore::green_action(alt, c.maximised, c.fullscreen) {
+                        wmcore::GreenAction::Fullscreen(on) => self.set_fullscreen(win, on),
+                        wmcore::GreenAction::Zoom(on) => self.set_maximised(win, on),
+                    }
                 }
             }
             return;
@@ -5440,6 +5509,11 @@ impl Wm {
                 self.toggle_mission_control();
                 serde_json::json!({"ok": true})
             }
+            "stage-manager" => {
+                let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(!self.stage_manager);
+                self.set_stage_manager(on);
+                serde_json::json!({"ok": true, "stage_manager": on})
+            }
             "hide-app" => {
                 // Item N5: the panel's Hide <App> — minimise
                 // every window of the active window's process
@@ -5606,6 +5680,9 @@ fn main() {
         adopt_release: HashSet::new(),
         hover_cursor: None,
         traffic_hover: None,
+        stage_manager: markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+            .get("stage_manager").and_then(|v| v.as_bool()).unwrap_or(false),
+        stage_hidden: Vec::new(),
         pending_event: None,
         comp: None,
         desktops: persisted_desktops(), // S1-018
@@ -6652,7 +6729,7 @@ fn main() {
                     // start a move drag, and on a traffic light it
                     // closed/minimised the window.
                     if e.detail == 1 {
-                        wm.handle_button_press(e.event, e.root_x as i32, e.root_y as i32, e.event_x as i32, e.event_y as i32);
+                        wm.handle_button_press(e.event, e.root_x as i32, e.root_y as i32, e.event_x as i32, e.event_y as i32, u16::from(e.state) & wm.mod_masks.0 != 0);
                     }
                 } else if wm.clients.contains_key(&e.event) {
                     // Client press, frozen by the passive SYNC grab.
@@ -6899,6 +6976,7 @@ fn main() {
                         Drag::Resize { win, .. } => Some(*win),
                         Drag::None => None,
                     };
+                    let move_drag = matches!(wm.drag, Drag::Move { .. });
                     // v0.0.36: a paced (pending) drag position
                     // must land at the release point, not be
                     // dropped with the drag.
@@ -6916,10 +6994,24 @@ fn main() {
                     // for ordinary implicit-grab drags.
                     let _ = wm.conn.ungrab_pointer(Time::CURRENT_TIME);
                     if let Some(w) = dragged {
-                        // Final geometry: full layout once on
-                        // release (v0.0.28 drag fast path skipped
-                        // frame redraw/shapes/grips per motion).
-                        wm.layout(w);
+                        // Batch 3: drag-to-top maximise — a
+                        // titlebar drag released at the work-area
+                        // top edge maximises (Finder/Windows
+                        // snap-to-top). Not from maximised/
+                        // fullscreen (that drag un-maximises).
+                        let top = wm.workarea().1;
+                        let can = wm.clients.get(&w)
+                            .map(|c| !c.maximised && !c.fullscreen && !c.csd)
+                            .unwrap_or(false);
+                        if move_drag && can && wmcore::drag_top_maximise(e.root_y as i32, top, 2) {
+                            println!("WM_DRAG_TOP_MAXIMISE win={:#x}", w);
+                            wm.set_maximised(w, true);
+                        } else {
+                            // Final geometry: full layout once on
+                            // release (v0.0.28 drag fast path skipped
+                            // frame redraw/shapes/grips per motion).
+                            wm.layout(w);
+                        }
                     }
                 }
             }

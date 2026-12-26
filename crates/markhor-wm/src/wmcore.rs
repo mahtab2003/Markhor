@@ -226,3 +226,121 @@ mod tests {
         assert_eq!(switch_step(0, 0, true), 0);
     }
 }
+
+// --- Mac-resemblance batch 3 ---------------------------------------------
+
+/// What the green traffic light does (macOS semantics):
+/// plain click = full screen, Option(Alt)+click = zoom
+/// (maximise/restore). In full screen, either exits it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GreenAction {
+    Fullscreen(bool),
+    Zoom(bool),
+}
+
+pub fn green_action(alt: bool, maximised: bool, fullscreen: bool) -> GreenAction {
+    if fullscreen {
+        GreenAction::Fullscreen(false)
+    } else if alt {
+        GreenAction::Zoom(!maximised)
+    } else {
+        GreenAction::Fullscreen(true)
+    }
+}
+
+/// Drag-to-top maximise: a titlebar drag released with the
+/// pointer at (or above) the work-area top edge maximises.
+/// `slack` px of tolerance below the edge still counts.
+pub fn drag_top_maximise(root_y: i32, work_top: i32, slack: i32) -> bool {
+    root_y <= work_top + slack.max(0)
+}
+
+/// One window as Stage Manager grouping sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageWindow {
+    pub id: u32,
+    pub class: String,
+    pub desktop: u32,
+    pub minimised: bool,
+    pub above: bool,
+}
+
+/// Group window ids by app class (first-seen order), the
+/// Stage Manager group model: one group per app.
+pub fn stage_groups(windows: &[StageWindow]) -> Vec<(String, Vec<u32>)> {
+    let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+    for w in windows {
+        match groups.iter_mut().find(|(c, _)| *c == w.class) {
+            Some((_, ids)) => ids.push(w.id),
+            None => groups.push((w.class.clone(), vec![w.id])),
+        }
+    }
+    groups
+}
+
+/// Windows Stage Manager hides when `focused` takes the stage:
+/// other apps' visible windows on the same desktop. The
+/// focused app's own windows, other desktops, already
+/// minimised and always-on-top overlays stay.
+pub fn stage_hide_set(windows: &[StageWindow], focused: u32) -> Vec<u32> {
+    let Some(f) = windows.iter().find(|w| w.id == focused) else {
+        return Vec::new();
+    };
+    windows
+        .iter()
+        .filter(|w| {
+            w.id != focused
+                && w.class != f.class
+                && w.desktop == f.desktop
+                && !w.minimised
+                && !w.above
+        })
+        .map(|w| w.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    fn w(id: u32, class: &str) -> StageWindow {
+        StageWindow { id, class: class.into(), desktop: 0, minimised: false, above: false }
+    }
+
+    #[test]
+    fn green_button_mac_semantics() {
+        assert_eq!(green_action(false, false, false), GreenAction::Fullscreen(true));
+        assert_eq!(green_action(true, false, false), GreenAction::Zoom(true));
+        assert_eq!(green_action(true, true, false), GreenAction::Zoom(false));
+        assert_eq!(green_action(false, false, true), GreenAction::Fullscreen(false));
+        assert_eq!(green_action(true, false, true), GreenAction::Fullscreen(false));
+    }
+
+    #[test]
+    fn drag_to_top_edge() {
+        assert!(drag_top_maximise(28, 28, 2));
+        assert!(drag_top_maximise(30, 28, 2));
+        assert!(!drag_top_maximise(31, 28, 2));
+        assert!(drag_top_maximise(0, 28, 2));
+    }
+
+    #[test]
+    fn stage_grouping_and_hide_set() {
+        let wins = vec![w(1, "Files"), w(2, "Files"), w(3, "Notes"), w(4, "Notes")];
+        assert_eq!(
+            stage_groups(&wins),
+            vec![("Files".to_string(), vec![1, 2]), ("Notes".to_string(), vec![3, 4])]
+        );
+        assert_eq!(stage_hide_set(&wins, 1), vec![3, 4]);
+        assert_eq!(stage_hide_set(&wins, 3), vec![1, 2]);
+        assert!(stage_hide_set(&wins, 99).is_empty());
+        // Minimised / above / other-desktop windows stay.
+        let mut wins2 = wins.clone();
+        wins2[2].minimised = true;
+        wins2[3].above = true;
+        assert!(stage_hide_set(&wins2, 1).is_empty());
+        wins2[3].above = false;
+        wins2[3].desktop = 1;
+        assert!(stage_hide_set(&wins2, 1).is_empty());
+    }
+}
