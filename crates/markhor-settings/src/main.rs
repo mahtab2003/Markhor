@@ -3840,6 +3840,38 @@ fn parse_xinput_props(text: &str)
     (natural, tapping, speed)
 }
 
+/// Batch 9 trackpad properties from xinput list-props.
+/// Returns (click_method, scroll_method, toggles by key).
+/// Only exact libinput property names are read; Default
+/// rows are ignored. Pure.
+fn parse_trackpad_props(text: &str)
+    -> (Option<String>, Option<String>,
+        std::collections::BTreeMap<String, bool>)
+{
+    let mut click = None;
+    let mut scroll = None;
+    let mut toggles = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains(" Default (") { continue; }
+        let val = t.rsplit(':').next().unwrap_or("").trim();
+        for (key, _, prop, _) in markhor_core::trackpad::CHOICES {
+            if t.starts_with(&format!("{} (", prop)) {
+                let parsed = markhor_core::trackpad::parse_choice(key, val)
+                    .map(|v| v.to_string());
+                if *key == "click_method" { click = parsed; }
+                else { scroll = parsed; }
+            }
+        }
+        for (key, _, prop) in markhor_core::trackpad::TOGGLES {
+            if t.starts_with(&format!("{} (", prop)) {
+                toggles.insert((*key).to_string(), val == "1");
+            }
+        }
+    }
+    (click, scroll, toggles)
+}
+
 /// "libinput Accel Profile Enabled (…): 1, 0" ->
 /// adaptive / flat. None when no device offers it. Pure.
 fn parse_accel_profile(text: &str) -> Option<String> {
@@ -4023,6 +4055,9 @@ struct HostSnap {
     cups_error: String,
     accel_profile_present: bool,
     accel_profile: String,
+    click_method: Option<String>,
+    scroll_method: Option<String>,
+    trackpad_toggles: std::collections::BTreeMap<String, bool>,
 }
 
 
@@ -4822,6 +4857,17 @@ fn collect_host_snap(page: &str) -> HostSnap {
                                     s.accel_profile = p;
                                 }
                             }
+                            let (click, scroll, toggles) =
+                                parse_trackpad_props(&prop);
+                            if s.click_method.is_none() {
+                                s.click_method = click;
+                            }
+                            if s.scroll_method.is_none() {
+                                s.scroll_method = scroll;
+                            }
+                            for (k, v) in toggles {
+                                s.trackpad_toggles.entry(k).or_insert(v);
+                            }
                         }
                         // S14-142: never stop at the mouse —
                         // a trackpad later in the list carries
@@ -4830,6 +4876,10 @@ fn collect_host_snap(page: &str) -> HostSnap {
                             && s.accel_speed.is_some()
                             && s.tapping.is_some()
                             && s.accel_profile_present
+                            && s.click_method.is_some()
+                            && s.scroll_method.is_some()
+                            && s.trackpad_toggles.len()
+                                >= markhor_core::trackpad::TOGGLES.len()
                         {
                             break;
                         }
@@ -10305,6 +10355,61 @@ let mut bx = x;
                      the libinput property.".into(),
                 ], m, t) + m.spacing_sm;
             }
+            // Batch 9: real libinput trackpad methods/toggles.
+            // Rows appear only when a device reports the
+            // property; absence is stated, never faked.
+            match snap.as_ref().and_then(|s| s.click_method.clone()) {
+                Some(cur) => {
+                    y += pitch + self.segmented_row(ctx, x, y, cw,
+                        "Click method", &[
+                            ("Button areas", cur == "button-areas",
+                             "host:trackpad-choice:click_method:button-areas", 120),
+                            ("Clickfinger", cur == "clickfinger",
+                             "host:trackpad-choice:click_method:clickfinger", 110),
+                        ], m, t);
+                }
+                None => {
+                    y = self.info_lines(ctx, x, y, &[
+                        "Click method: no trackpad reported the \
+                         libinput property.".into(),
+                    ], m, t) + m.spacing_sm;
+                }
+            }
+            match snap.as_ref().and_then(|s| s.scroll_method.clone()) {
+                Some(cur) => {
+                    y += pitch + self.segmented_row(ctx, x, y, cw,
+                        "Scroll method", &[
+                            ("Two-finger", cur == "two-finger",
+                             "host:trackpad-choice:scroll_method:two-finger", 110),
+                            ("Edge", cur == "edge",
+                             "host:trackpad-choice:scroll_method:edge", 76),
+                            ("Button", cur == "button",
+                             "host:trackpad-choice:scroll_method:button", 84),
+                        ], m, t);
+                }
+                None => {
+                    y = self.info_lines(ctx, x, y, &[
+                        "Scroll method: no trackpad reported the \
+                         libinput property.".into(),
+                    ], m, t) + m.spacing_sm;
+                }
+            }
+            for (key, label, _) in markhor_core::trackpad::TOGGLES {
+                if let Some(on) = snap.as_ref()
+                    .and_then(|s| s.trackpad_toggles.get(*key).copied())
+                {
+                    self.switch_row(ctx, x, y, label, on,
+                        &format!("host:trackpad-toggle:{}", key), m, t);
+                    y += pitch;
+                }
+            }
+            y = self.info_lines(ctx, x, y, &[
+                "Three/four-finger swipes and pinch are not delivered \
+                 to X11 by libinput, so Markhor does not offer them. \
+                 Keyboard equivalents: Ctrl+Up Mission Deck, \
+                 Ctrl+Down App Exposé, Ctrl+Left/Right Places, \
+                 Super+D Show Desktop (rebindable in Keyboard).".into(),
+            ], m, t) + m.spacing_sm;
             y = self.info_lines(ctx, x, y, &[
                 "  Scrolling, tapping and acceleration apply now and are \
                  saved for login.".into(),
@@ -14069,6 +14174,94 @@ let mut bx = x;
             let pending = self.confirm_action.take().unwrap_or_default();
             self.host_execute_confirmed(&pending);
             self.host_done(action);
+            return;
+        }
+        if let Some(spec) = rest.strip_prefix("trackpad-choice:") {
+            let mut parts = spec.splitn(2, ':');
+            let key = parts.next().unwrap_or("").to_string();
+            let value = parts.next().unwrap_or("").to_string();
+            let found = markhor_core::trackpad::CHOICES.iter()
+                .find(|(k, _, _, _)| *k == key);
+            match found {
+                Some((_, label, prop, _))
+                    if markhor_core::trackpad::choice_valid(&key, &value) =>
+                {
+                    let (label, prop) = (*label, *prop);
+                    let values: Vec<String> =
+                        markhor_core::trackpad::choice_values(&key, &value)
+                            .unwrap().iter().map(|v| v.to_string()).collect();
+                    let what = format!("{}: {}", label, value);
+                    self.host_async(action, &what, Some("mouse"), None,
+                        move || {
+                            let pointers = run_cmd("xinput", &["list"])
+                                .map(|o| parse_xinput_pointers(&o))
+                                .unwrap_or_default();
+                            if pointers.is_empty() {
+                                return Err("no pointer devices reported".into());
+                            }
+                            let mut applied = 0usize;
+                            let mut last: Result<String, String> =
+                                Err("no device accepted the property".into());
+                            for (id, _) in &pointers {
+                                let mut args = vec!["set-prop", id.as_str(), prop];
+                                args.extend(values.iter().map(|v| v.as_str()));
+                                let r = run_cmd("xinput", &args);
+                                if r.is_ok() { applied += 1; }
+                                last = r;
+                            }
+                            if applied > 0 {
+                                cfg_write("mouse.toml", &key,
+                                    serde_json::json!(value));
+                                Ok(format!("{} set to {} on {} device(s)",
+                                    label, value, applied))
+                            } else { last }
+                        });
+                }
+                _ => self.status = "Unknown trackpad choice".into(),
+            }
+            return;
+        }
+        if let Some(key) = rest.strip_prefix("trackpad-toggle:") {
+            let key = key.to_string();
+            let found = markhor_core::trackpad::TOGGLES.iter()
+                .find(|(k, _, _)| *k == key);
+            match found {
+                Some((_, label, prop)) => {
+                    let (label, prop) = (*label, *prop);
+                    let cur = self.host_snap.as_ref()
+                        .and_then(|s| s.trackpad_toggles.get(&key).copied())
+                        .unwrap_or(false);
+                    let what = format!("{} {}", label,
+                        if cur { "off" } else { "on" });
+                    self.host_async(action, &what, Some("mouse"), None,
+                        move || {
+                            let pointers = run_cmd("xinput", &["list"])
+                                .map(|o| parse_xinput_pointers(&o))
+                                .unwrap_or_default();
+                            if pointers.is_empty() {
+                                return Err("no pointer devices reported".into());
+                            }
+                            let val = if cur { "0" } else { "1" };
+                            let mut applied = 0usize;
+                            let mut last: Result<String, String> =
+                                Err("no device accepted the property".into());
+                            for (id, _) in &pointers {
+                                let r = run_cmd("xinput",
+                                    &["set-prop", id, prop, val]);
+                                if r.is_ok() { applied += 1; }
+                                last = r;
+                            }
+                            if applied > 0 {
+                                cfg_write("mouse.toml", &key,
+                                    serde_json::json!(!cur));
+                                Ok(format!("{} {} on {} device(s)",
+                                    label, if cur { "off" } else { "on" },
+                                    applied))
+                            } else { last }
+                        });
+                }
+                None => self.status = "Unknown trackpad setting".into(),
+            }
             return;
         }
         match rest {
@@ -20157,6 +20350,12 @@ mod tests {
         assert_eq!(nat, Some(true));
         assert_eq!(tap, Some(false));
         assert_eq!(spd, Some(0.25));
+        let (click, scroll, toggles) = parse_trackpad_props(
+            "\tlibinput Click Method Enabled (310):\t0, 1\n\tlibinput Click Method Enabled Default (311):\t1, 0\n\tlibinput Scroll Method Enabled (312):\t0, 1, 0\n\tlibinput Tapping Drag Enabled (313):\t1\n\tlibinput Left Handed Enabled (314):\t0\n");
+        assert_eq!(click.as_deref(), Some("clickfinger"));
+        assert_eq!(scroll.as_deref(), Some("edge"));
+        assert_eq!(toggles.get("tap_drag"), Some(&true));
+        assert_eq!(toggles.get("left_handed"), Some(&false));
         let (user, guest) = parse_lightdm("[Seat:*]\nautologin-user=old\nallow-guest=true\nautologin-user=alex\nallow-guest=false\n");
         assert_eq!(user, "alex");
         assert_eq!(guest, Some(false));

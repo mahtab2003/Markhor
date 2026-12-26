@@ -238,3 +238,37 @@ options landing on a real context).
 Proof: `scripts/mac-resemblance-batch8-proof.sh` —
 batch8-settings-appearance.png (Subpixel/Slight/BGR
 selected), visually verified.
+
+## Batch 9 — Gestures: libinput trackpad settings + keyboard equivalents ✅
+
+Already present: natural scrolling, tap-to-click,
+acceleration speed/profile via xinput/libinput with login
+re-apply; rebindable global shortcuts; Mission Deck
+Ctrl+Up, Places Ctrl+1..4, Moonlight/Markpad shortcuts.
+
+Added:
+- **Real libinput trackpad settings** in Settings →
+  Mouse & Trackpad, shown only when a device reports the
+  property: Click method (Button areas/Clickfinger),
+  Scroll method (Two-finger/Edge/Button), Middle-button
+  emulation, Disable while typing, Tap and drag, Drag
+  lock, Left-handed. Applied live via xinput, persisted
+  in mouse.toml only after a device accepts, re-applied
+  at login by markhor-session. Only allow-listed values
+  from `markhor_core::trackpad` ever reach xinput.
+- **Keyboard equivalents** for gestures X11 cannot
+  deliver, all rebindable in Settings → Keyboard:
+  App Exposé Ctrl+Down, Show Desktop Super+D,
+  Stage Manager Ctrl+Alt+S, Control Hub Super+C,
+  Previous/Next Place Ctrl+Left/Right.
+- Honest limit stated in-page: three/four-finger swipes
+  and pinch are not delivered to X11 by libinput, so
+  Markhor does not offer or fake them.
+
+Tests: markhor-core 58 passed (2 new), markhor-wm 21,
+markhor-session 15, markhor-settings 35 (parser covered).
+Proof: `scripts/mac-resemblance-batch9-proof.sh` —
+batch9-settings-trackpad.png, visually verified.
+Fixture disclosed in the script: stub xinput reporting a
+trackpad (this host has none); real trackpad hardware
+remains unproven.

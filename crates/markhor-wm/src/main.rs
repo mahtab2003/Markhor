@@ -4383,6 +4383,36 @@ impl Wm {
         markhor_core::log("markhor-wm", &format!("HOT_CORNER {} {}", idx, action));
         match action {
             "mission-control" => self.toggle_mission_control(),
+            // Batch 9 keyboard equivalents for trackpad
+            // gestures X11/libinput cannot deliver.
+            "app-expose" => {
+                if let Some(w) = self.active {
+                    self.open_app_expose(w);
+                } else {
+                    self.toggle_mission_control();
+                }
+            }
+            "show-desktop" => self.toggle_show_desktop(),
+            "stage-manager" => {
+                let on = !self.stage_manager;
+                self.set_stage_manager(on);
+            }
+            "control-center" => {
+                if markhor_ipc::call("control",
+                    &serde_json::json!({"cmd": "toggle"})).is_err() {
+                    markhor_core::apps::launch(
+                        &["markhor-control".to_string()]);
+                }
+            }
+            "space-prev" => {
+                let n = (self.current_desktop + self.desktops - 1)
+                    % self.desktops;
+                self.switch_desktop(n);
+            }
+            "space-next" => {
+                let n = (self.current_desktop + 1) % self.desktops;
+                self.switch_desktop(n);
+            }
             "launchpad" => {
                 let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "launchpad"}));
             }

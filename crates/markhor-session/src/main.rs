@@ -524,7 +524,24 @@ fn apply_pointer_keyboard_tokens() {
     let tapping = mv.get("tapping").and_then(|v| v.as_bool());
     let accel_speed = mv.get("accel_speed").and_then(|v| v.as_f64())
         .map(|v| v.clamp(-1.0, 1.0));
-    if natural.is_some() || tapping.is_some() || accel_speed.is_some() {
+    // Batch 9 trackpad choices/toggles. Only values in
+    // markhor_core::trackpad are ever passed to xinput.
+    let choices: Vec<(&str, Vec<&str>)> = markhor_core::trackpad::CHOICES
+        .iter()
+        .filter_map(|(key, _, prop, _)| {
+            let value = mv.get(*key).and_then(|v| v.as_str())?;
+            markhor_core::trackpad::choice_values(key, value)
+                .map(|values| (*prop, values))
+        })
+        .collect();
+    let toggles: Vec<(&str, bool)> = markhor_core::trackpad::TOGGLES
+        .iter()
+        .filter_map(|(key, _, prop)| {
+            mv.get(*key).and_then(|v| v.as_bool()).map(|on| (*prop, on))
+        })
+        .collect();
+    if natural.is_some() || tapping.is_some() || accel_speed.is_some()
+        || !choices.is_empty() || !toggles.is_empty() {
         if let Ok(o) = Command::new("xinput").arg("list").output() {
             let ids = markhor_session::login::parse_xinput_pointer_ids(
                 &String::from_utf8_lossy(&o.stdout));
@@ -552,10 +569,30 @@ fn apply_pointer_keyboard_tokens() {
                         applied += 1;
                     }
                 }
+                for (prop, values) in &choices {
+                    let mut args = vec!["set-prop", id.as_str(), prop];
+                    args.extend(values.iter().copied());
+                    if Command::new("xinput").args(&args)
+                        .output().map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        applied += 1;
+                    }
+                }
+                for (prop, on) in &toggles {
+                    if Command::new("xinput")
+                        .args(["set-prop", id, prop,
+                               if *on { "1" } else { "0" }])
+                        .output().map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        applied += 1;
+                    }
+                }
             }
             markhor_core::log("markhor-session", &format!(
-                "POINTER_TOKENS_APPLIED natural={:?} tapping={:?} accel_speed={:?} props={}",
-                natural, tapping, accel_speed, applied));
+                "POINTER_TOKENS_APPLIED natural={:?} tapping={:?} accel_speed={:?} choices={} toggles={} props={}",
+                natural, tapping, accel_speed, choices.len(), toggles.len(), applied));
         }
     }
     let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));

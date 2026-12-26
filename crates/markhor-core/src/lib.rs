@@ -2645,6 +2645,12 @@ pub mod keybinds {
         ("launchpad", "Markpad", "super+space"),
         ("spotlight", "Moonlight", "ctrl+space"),
         ("mission-control", "Mission Deck", "ctrl+up"),
+        ("app-expose", "App Exposé", "ctrl+down"),
+        ("show-desktop", "Show Desktop", "super+d"),
+        ("stage-manager", "Stage Manager", "ctrl+alt+s"),
+        ("control-center", "Control Hub", "super+c"),
+        ("space-prev", "Previous Place", "ctrl+left"),
+        ("space-next", "Next Place", "ctrl+right"),
         ("lock", "Lock Screen", "ctrl+alt+l"),
         ("screenshot-full", "Screenshot (full screen)", "ctrl+shift+3"),
         ("screenshot-region", "Screenshot (region)", "ctrl+shift+4"),
@@ -2855,6 +2861,84 @@ pub mod keybinds {
     }
 }
 
+
+/// Trackpad gesture settings that X11/libinput can really
+/// honour (mac-resemblance batch 9). The Xorg libinput
+/// driver exposes click method, scroll method/button,
+/// middle emulation, disable-while-typing, tap-and-drag,
+/// drag lock and left-handed mode as xinput properties.
+/// It does NOT deliver macOS-style 3/4-finger swipe or
+/// pinch gestures to an X11 window manager, so Markhor
+/// does not pretend those exist: the keyboard equivalents
+/// above (Mission Deck/App Exposé/Places/Show Desktop/
+/// Stage Manager/Control Hub) cover those actions.
+pub mod trackpad {
+    /// (mouse.toml key, Settings label, xinput property,
+    /// accepted values). Values are the exact strings
+    /// written to mouse.toml and passed to xinput.
+    pub const CHOICES: &[(&str, &str, &str, &[&str])] = &[
+        ("click_method", "Click method",
+         "libinput Click Method Enabled",
+         &["button-areas", "clickfinger"]),
+        ("scroll_method", "Scroll method",
+         "libinput Scroll Method Enabled",
+         &["two-finger", "edge", "button"]),
+    ];
+
+    pub const TOGGLES: &[(&str, &str, &str)] = &[
+        ("middle_emulation", "Middle-button emulation",
+         "libinput Middle Emulation Enabled"),
+        ("disable_while_typing", "Disable while typing",
+         "libinput Disable While Typing Enabled"),
+        ("tap_drag", "Tap and drag",
+         "libinput Tapping Drag Enabled"),
+        ("drag_lock", "Drag lock",
+         "libinput Tapping Drag Lock Enabled"),
+        ("left_handed", "Left-handed",
+         "libinput Left Handed Enabled"),
+    ];
+
+    pub fn choice_valid(key: &str, value: &str) -> bool {
+        CHOICES.iter().any(|(k, _, _, values)|
+            *k == key && values.contains(&value))
+    }
+
+    /// xinput value vector for a choice. Click method is
+    /// (button-areas, clickfinger); scroll method is
+    /// (two-finger, edge, button). None for invalid input,
+    /// so a hand-edited mouse.toml can never inject an
+    /// arbitrary xinput argument.
+    pub fn choice_values(key: &str, value: &str) -> Option<Vec<&'static str>> {
+        match (key, value) {
+            ("click_method", "button-areas") => Some(vec!["1", "0"]),
+            ("click_method", "clickfinger") => Some(vec!["0", "1"]),
+            ("scroll_method", "two-finger") => Some(vec!["1", "0", "0"]),
+            ("scroll_method", "edge") => Some(vec!["0", "1", "0"]),
+            ("scroll_method", "button") => Some(vec!["0", "0", "1"]),
+            _ => None,
+        }
+    }
+
+    /// Parse an enabled-vector property value back to the
+    /// stored choice. All-zero means the driver reports no
+    /// method enabled; that is None, not a guessed default.
+    pub fn parse_choice(key: &str, value: &str) -> Option<&'static str> {
+        let bits: Vec<bool> = value.split(',')
+            .map(|v| v.trim() == "1").collect();
+        match (key, bits.as_slice()) {
+            ("click_method", [true, false]) => Some("button-areas"),
+            ("click_method", [false, true]) => Some("clickfinger"),
+            ("scroll_method", [true, false, false]) => Some("two-finger"),
+            ("scroll_method", [false, true, false]) => Some("edge"),
+            ("scroll_method", [false, false, true]) => Some("button"),
+            _ => None,
+        }
+    }
+
+    pub fn toggle_property(key: &str) -> Option<&'static str> {
+        TOGGLES.iter().find(|(k, _, _)| *k == key).map(|(_, _, p)| *p)
+    }
+}
 
 // ---- v0.0.232 Settings depth wave 2 shared helpers ----
 // Pure decision/argv builders shared by markhor-settings (live
@@ -3204,6 +3288,39 @@ mod keybind_tests {
         assert_eq!(parse_binding("ctrl+banana"), None);
         assert_eq!(parse_binding("ctrl+"), None);
         assert_eq!(parse_binding("a+b"), None);
+    }
+
+    #[test]
+    fn gesture_keyboard_equivalents_have_unique_defaults() {
+        let mut seen = std::collections::BTreeMap::new();
+        for (action, _, binding) in ACTIONS {
+            let parsed = parse_binding(binding).unwrap();
+            assert!(seen.insert(parsed, *action).is_none(),
+                "duplicate default {} for {}", binding, action);
+        }
+        for action in ["app-expose", "show-desktop", "stage-manager",
+                       "control-center", "space-prev", "space-next"] {
+            assert!(default_for(action).is_some(), "missing {}", action);
+        }
+    }
+
+    #[test]
+    fn trackpad_libinput_choices_round_trip() {
+        use super::trackpad::*;
+        assert_eq!(choice_values("click_method", "clickfinger"),
+                   Some(vec!["0", "1"]));
+        assert_eq!(parse_choice("click_method", "0, 1"),
+                   Some("clickfinger"));
+        assert_eq!(choice_values("scroll_method", "edge"),
+                   Some(vec!["0", "1", "0"]));
+        assert_eq!(parse_choice("scroll_method", "0, 1, 0"),
+                   Some("edge"));
+        assert_eq!(parse_choice("scroll_method", "0, 0, 0"), None);
+        assert_eq!(choice_values("scroll_method", "banana"), None);
+        assert!(!choice_valid("click_method", "banana"));
+        assert_eq!(toggle_property("tap_drag"),
+                   Some("libinput Tapping Drag Enabled"));
+        assert_eq!(toggle_property("pinch"), None);
     }
 
     #[test]
