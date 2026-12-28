@@ -128,9 +128,25 @@ pub struct ContextMenu {
     colormap: Colormap,
     theme: LiveTheme,
     stack: Vec<OpenMenu>,
-    /// v0.0.224 server keymap snapshot (refreshed on
-    /// open; RDP layouts are not evdev).
+    /// v0.0.224 server keymap snapshot (RDP layouts are
+    /// not evdev). Batch B: cached across opens and
+    /// refreshed at most every 5 s — reloading the full
+    /// keyboard mapping on every menu open was a round-trip
+    /// storm on the click path.
     keymap: Option<crate::Keymap>,
+    keymap_at: Option<std::time::Instant>,
+    /// Batch B: atoms interned once (Atoms::load is ~40
+    /// sequential intern_atom round-trips; open + mark_above
+    /// + push_level each reloaded them per menu).
+    atoms: Option<markhor_x11::Atoms>,
+    /// Batch B: measured menu sizes by content+font key, so
+    /// reopening the same menu does not re-measure every
+    /// label with cairo. Bounded; cleared when full.
+    size_cache: Vec<(String, (i32, i32))>,
+    /// Atom for the entrance tick ClientMessage (see
+    /// spawn_entrance_ticks); interned once.
+    tick_atom: Atom,
+    popup_type_atom: Atom,
     /// Item P8: we hold the pointer grab while open, so an
     /// outside click reaches the host and dismisses (consumed)
     /// instead of leaking to whatever window sits beneath.
@@ -279,11 +295,108 @@ fn item_top(menu: &OpenMenu, m: &Metrics, idx: i32) -> i32 {
 
 impl ContextMenu {
     pub fn new(screen: usize, root: Window, visual: Visualid, colormap: Colormap) -> Self {
-        ContextMenu { screen, root, visual, colormap, theme: LiveTheme::new(), stack: Vec::new(), keymap: None, grabbed: false }
+        ContextMenu { screen, root, visual, colormap, theme: LiveTheme::new(), stack: Vec::new(), keymap: None, keymap_at: None, atoms: None, size_cache: Vec::new(), tick_atom: 0, popup_type_atom: 0, grabbed: false }
     }
 
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
+    }
+
+    /// Cached atoms (interned on first use only).
+    fn atoms(&mut self, conn: &Conn) -> Option<markhor_x11::Atoms> {
+        if self.atoms.is_none() {
+            self.atoms = markhor_x11::Atoms::load(conn).ok();
+        }
+        self.atoms.clone()
+    }
+
+    /// Cached keymap, refreshed at most every 5 s so a
+    /// layout switch still lands quickly without paying the
+    /// mapping reload on every open.
+    fn refresh_keymap(&mut self, conn: &Conn) {
+        let stale = self.keymap_at
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(5))
+            .unwrap_or(true);
+        if self.keymap.is_none() || stale {
+            self.keymap = crate::Keymap::load(conn);
+            self.keymap_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// menu_size through the content cache.
+    fn cached_menu_size(&mut self, items: &[MenuItem], m: &Metrics) -> (i32, i32) {
+        let mut key = format!("{}|{}|{}|{}|", m.font_family, m.menu_font_size, m.menu_min_width, m.menu_item_height);
+        for it in items {
+            key.push_str(&it.label);
+            key.push(if it.submenu.is_empty() { '\u{1}' } else { '\u{2}' });
+        }
+        if let Some((_, size)) = self.size_cache.iter().find(|(k, _)| *k == key) {
+            return *size;
+        }
+        let size = menu_size(items, m, &self.theme.theme);
+        if self.size_cache.len() >= 64 {
+            self.size_cache.clear();
+        }
+        self.size_cache.push((key, size));
+        size
+    }
+
+    /// Advance the entrance animation one frame. Hosts with
+    /// a tick loop may call this; hosts without one still
+    /// animate via the tick ClientMessages spawned on open
+    /// (handle_event consumes them). Returns true while any
+    /// level is still animating. Batch B: this replaces the
+    /// old push_level sleep loop that froze input for the
+    /// whole entrance duration on every menu open.
+    pub fn tick(&mut self, conn: &Conn) -> bool {
+        let animating = self.stack.iter().any(|l| l.entrance.active());
+        if animating {
+            self.draw_top(conn);
+            let _ = conn.flush();
+        }
+        self.stack.iter().any(|l| l.entrance.active())
+    }
+
+    /// Spawn the entrance ticker: a short-lived thread with
+    /// its own X connection sending tick ClientMessages to
+    /// the menu window at the frame interval until the
+    /// entrance settles. The host's normal event routing
+    /// delivers them to handle_event, which redraws — so
+    /// every existing host animates without a tick contract
+    /// and the UI thread never sleeps. A tick for a closed
+    /// menu is ignored by handle_event (stack empty / window
+    /// gone).
+    fn spawn_entrance_ticks(&mut self, conn: &Conn, win: Window, dur_ms: u64, interval_ms: u64) {
+        if dur_ms == 0 {
+            return;
+        }
+        if self.tick_atom == 0 {
+            self.tick_atom = conn.intern_atom(false, b"_MARKHOR_MENU_TICK")
+                .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        }
+        let atom = self.tick_atom;
+        if atom == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            let Ok((tconn, _)) = markhor_x11::connect() else { return };
+            let frames = (dur_ms / interval_ms.max(1)).max(1) + 1;
+            for _ in 0..frames {
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms.max(1)));
+                let ev = ClientMessageEvent {
+                    response_type: CLIENT_MESSAGE_EVENT,
+                    format: 32,
+                    sequence: 0,
+                    window: win,
+                    type_: atom,
+                    data: ClientMessageData::from([0u32; 5]),
+                };
+                if tconn.send_event(false, win, EventMask::NO_EVENT, ev).is_err() {
+                    break;
+                }
+                let _ = tconn.flush();
+            }
+        });
     }
 
     /// Exact card size `open` will use for `items` on this
@@ -295,7 +408,7 @@ impl ContextMenu {
     pub fn card_size(&mut self, conn: &Conn, items: &[MenuItem]) -> (i32, i32) {
         self.theme.poll();
         let m = self.theme.metrics.clone();
-        let (w, content_h) = menu_size(items, &m, &self.theme.theme);
+        let (w, content_h) = self.cached_menu_size(items, &m);
         let (_, sh) = markhor_x11::screen_size(conn, self.screen);
         let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
         (w, view.card_h)
@@ -310,15 +423,16 @@ impl ContextMenu {
         // forever — white cards in dark mode. Poll on open: a
         // menu is short-lived, so open-time is the right grain.
         self.theme.poll();
-        self.keymap = crate::Keymap::load(conn);
+        self.refresh_keymap(conn);
         self.close_all(conn);
         // Item P8: opening a context menu closes every other
         // shell popup (panel menu, Control Hub, …) via the
         // shared root epoch.
-        let atoms = markhor_x11::Atoms::load(conn).expect("atoms");
-        let _ = markhor_x11::bump_popup_epoch(conn, self.root, &atoms);
+        if let Some(atoms) = self.atoms(conn) {
+            let _ = markhor_x11::bump_popup_epoch(conn, self.root, &atoms);
+        }
         let m = self.theme.metrics.clone();
-        let (w, content_h) = menu_size(&items, &m, &self.theme.theme);
+        let (w, content_h) = self.cached_menu_size(&items, &m);
         let (sw, sh) = markhor_x11::screen_size(conn, self.screen);
         // v0.0.173: cap the card to the screen (spacing_xs
         // margin, the old literal 4) and scroll the overflow.
@@ -367,14 +481,19 @@ impl ContextMenu {
         // S12-001: ABOVE so the Dock restack slots below
         // this menu instead of covering its bottom items;
         // POPUP_MENU type for every other shell/WM reader.
-        crate::mark_above(conn, win);
-        if let Ok(c) = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU") {
-            if let Ok(r) = c.reply() {
-                if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
-                    let _ = conn.change_property32(PropMode::REPLACE, win,
-                        atoms.net_wm_window_type, AtomEnum::ATOM, &[r.atom]);
-                }
+        if self.popup_type_atom == 0 {
+            self.popup_type_atom = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")
+                .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        }
+        if let Some(atoms) = self.atoms(conn) {
+            crate::mark_above_with_atoms(conn, win, &atoms);
+            if self.popup_type_atom != 0 {
+                let _ = conn.change_property32(PropMode::REPLACE, win,
+                    atoms.net_wm_window_type, AtomEnum::ATOM,
+                    &[self.popup_type_atom]);
             }
+        } else {
+            crate::mark_above(conn, win);
         }
         let _ = conn.map_window(win);
         let _ = conn.configure_window(win,
@@ -392,25 +511,19 @@ impl ContextMenu {
         let entrance = Entrance::new_perf(&m, MotionKind::Menu, reduced);
         println!("ENTRANCE kind=menu dur_ms={}", entrance.duration_ms());
         println!("MENU_GEOM level={} card_x={} card_y={} card_w={} card_h={} content_h={} view_h={} max_scroll={}", self.stack.len(), card_x, card_y, card_w, card_h, content_h, view.view_h, view.max_scroll);
+        let dur_ms = entrance.duration_ms();
         self.stack.push(OpenMenu { win, items, card_x, card_y, card_w, card_h, view_h: view.view_h, max_scroll: view.max_scroll, scroll: 0, hover, parent_item, mg, entrance, scene: markhor_render::scene::Scene::new(), prev_alpha: 0.0, sb_drag: None, last_scroll: std::time::Instant::now() });
         self.draw_top(conn);
         let _ = conn.flush();
-        // Entrance tick: menu hosts are event-driven and have no
-        // redraw-tick contract, so the entrance runs here in
-        // 16 ms frames until it settles (geometry is final from
-        // the first frame; input queues in the X server and is
-        // handled against the settled menu). Duration 0 under
-        // Reduce Motion = already done, no loop at all.
-        while self.stack.last().map(|l| !l.entrance.done()).unwrap_or(false) {
-            std::thread::sleep(std::time::Duration::from_millis(m.frame_interval_ms(reduced)));
-            self.draw_top(conn);
-            let _ = conn.flush();
-        }
-        // v0.0.53: settled final frame — the loop above can exit
-        // after a mid-fade draw, leaving a partial render on
-        // screen until the next hover event (owner defect).
-        self.draw_top(conn);
-        let _ = conn.flush();
+        // Batch B entrance: NEVER sleep on the UI thread (the
+        // old loop froze input for the whole ~160 ms entrance
+        // on every open — "menus slow/glitch"). Geometry is
+        // final from the first frame; a ticker thread posts
+        // tick ClientMessages at the frame interval and
+        // handle_event redraws each frame, ending with the
+        // settled frame. Input is handled immediately, at
+        // final geometry, throughout.
+        self.spawn_entrance_ticks(conn, win, dur_ms, m.frame_interval_ms(reduced));
     }
 
     fn open_submenu(&mut self, conn: &Conn, parent_idx: usize) {
@@ -435,7 +548,7 @@ impl ContextMenu {
         // content top shifted by the parent's scroll offset.
         let m = self.theme.metrics.clone();
         let iy = py + m.menu_padding_y + item_top(parent, &m, item_idx) - parent.scroll;
-        let (w, content_h) = menu_size(&sub_items, &m, &self.theme.theme);
+        let (w, content_h) = self.cached_menu_size(&sub_items, &m);
         let (sw, sh) = markhor_x11::screen_size(conn, self.screen);
         let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
         let mut cx = px + pw - m.spacing_xs;
@@ -738,6 +851,16 @@ impl ContextMenu {
         }
         let m = self.theme.metrics.clone();
         match event {
+            Event::ClientMessage(e) if self.tick_atom != 0 && e.type_ == self.tick_atom => {
+                // Entrance tick (Batch B): redraw at the
+                // current progress; the final tick lands the
+                // settled frame. Consumed either way.
+                if self.stack.iter().any(|l| l.win == e.window) {
+                    self.draw_top(conn);
+                    let _ = conn.flush();
+                }
+                Outcome::Consumed
+            }
             Event::Expose(e) => {
                 if e.count > 0 { return Outcome::Consumed; } // coalesce shape-expose burst (v0.0.53)
                 for li in 0..self.stack.len() {

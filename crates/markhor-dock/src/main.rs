@@ -638,6 +638,7 @@ struct Dock {
     /// draw() (every motion event while magnifying) only writes
     /// the property when the resting geometry actually changes.
     published_centres: String,
+    published_rects: String,
     /// Cheap signature of everything publish_icon_centres depends
     /// on, checked before any WM_CLASS round-trips.
     centres_sig: String,
@@ -661,6 +662,10 @@ struct Dock {
     lock_children: Vec<Window>,
     lock_candidates: Vec<Window>,
     launchpad_atom: Atom,
+    /// EWMH window-type atoms beyond markhor-x11's set, with
+    /// their suffixes, for the background-window filter.
+    type_atoms: Vec<(Atom, &'static str)>,
+    role_atom: Atom,
     /// Last stale-property check while launchpad_hidden (a
     /// crashed launcher must not leave the Dock unmapped).
     lp_check_at: std::time::Instant,
@@ -861,6 +866,261 @@ fn item_matches(it: &DockItem, key: &str) -> bool {
     false
 }
 
+/// 2026-12-28 real-HW defects: background apps (ibus,
+/// indicators) shown in the Dock, and a PWA + its browser both
+/// carrying running dots. The pure identity/filter/grouping
+/// rules below are the fix; rebuild_items feeds them live
+/// WM_CLASS / WM_WINDOW_ROLE / _NET_WM_WINDOW_TYPE / state.
+///
+/// Normalised identity: lowercase alphanumeric tokens split on
+/// any separator, reverse-DNS prefixes dropped ("org.mozilla.
+/// firefox" -> ["firefox"], "Xfce4-terminal" -> ["xfce4",
+/// "terminal"], "chrome-abc-Default" -> ["chrome","abc",
+/// "default"]).
+fn identity_tokens(s: &str) -> Vec<String> {
+    let mut toks: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    // Reverse-DNS desktop ids: the app is the last segment
+    // (org.mozilla.firefox -> firefox, com.google.Chrome ->
+    // chrome); the vendor segments are not identity.
+    if toks.len() >= 3
+        && matches!(toks[0].as_str(), "org" | "com" | "io" | "net" | "dev" | "app")
+    {
+        return vec![toks.pop().unwrap()];
+    }
+    toks
+}
+
+fn norm_identity(s: &str) -> String {
+    identity_tokens(s).concat()
+}
+
+/// Browser family of an identity (WM_CLASS instance/class,
+/// desktop id or exec basename), or None. PWAs are windows of
+/// their browser: Chromium-family PWAs carry classes like
+/// "chrome-<host>-Default" / instance "crx_<appid>", Firefox
+/// PWAs "FFPWA-<id>"; grouping them under the browser family
+/// is what stops PWA + browser showing two dots/tiles.
+fn browser_family(s: &str) -> Option<&'static str> {
+    let toks = identity_tokens(s);
+    let joined = toks.concat();
+    // Chromium PWA window classes / app ids.
+    if joined.starts_with("crx") && joined.len() > 8 {
+        return Some("chromium");
+    }
+    if toks.first().map(|t| t.as_str()) == Some("chrome")
+        && toks.iter().any(|t| t == "default" || t == "profile")
+    {
+        return Some("chromium");
+    }
+    if joined.starts_with("ffpwa") {
+        return Some("firefox");
+    }
+    for t in &toks {
+        match t.as_str() {
+            "firefox" | "firefoxesr" | "mozillafirefox" | "librewolf" | "waterfox"
+            | "floorp" | "zen" => return Some("firefox"),
+            "chromium" | "chromiumbrowser" | "googlechrome" | "chrome" | "brave"
+            | "bravebrowser" | "microsoftedge" | "edge" | "vivaldi" | "opera"
+            | "operagx" | "arc" | "thorium" | "ungoogledchromium" => {
+                return Some("chromium")
+            }
+            _ => {}
+        }
+    }
+    // Exec basenames that tokenise as one word.
+    match joined.as_str() {
+        "googlechromestable" | "googlechromeunstable" | "chromiumbrowser"
+        | "bravebrowser" | "microsoftedgestable" | "vivaldistable" => Some("chromium"),
+        "firefoxesr" | "mozillafirefox" => Some("firefox"),
+        _ => None,
+    }
+}
+
+/// Is this window a PWA/app-mode window of its browser (as
+/// opposed to a normal browser window)? Exact pinned-PWA
+/// identity still wins in rebuild_items; this only decides
+/// family grouping for unpinned windows.
+fn is_pwa_identity(s: &str) -> bool {
+    let toks = identity_tokens(s);
+    let joined = toks.concat();
+    (joined.starts_with("crx") && joined.len() > 8)
+        || joined.starts_with("ffpwa")
+        || (toks.first().map(|t| t.as_str()) == Some("chrome")
+            && toks.iter().any(|t| t == "default" || t == "profile"))
+}
+
+/// Background / indicator-only identity denylist: input
+/// methods, tray/indicator applets, panels, docks, desktops,
+/// notification daemons, portals and session plumbing. Token
+/// match (not raw substring) so "indicator" hides
+/// indicator-sound but a real app named e.g. "Dockside" or
+/// "Panela" survives; a small prefix list covers the daemon
+/// families whose names are glued (ibus-*, xfce4-panel...).
+fn is_background_identity(s: &str) -> bool {
+    let toks = identity_tokens(s);
+    if toks.is_empty() {
+        return false;
+    }
+    const TOKENS: &[&str] = &[
+        "ibus", "fcitx", "fcitx5", "indicator", "ayatana", "appindicator",
+        "tray", "systray", "statusicon", "applet", "panel", "dock",
+        "notification", "notifications", "notifyd", "osd",
+        "splash", "conky", "polybar", "tint2", "plank", "latte",
+        "dunst", "mako", "swaync", "waybar", "eww", "ags", "gbar",
+        "gvfs", "udiskie", "blueman", "pasystray", "caffeine",
+        "redshift", "gammastep", "polkit", "atspi", "dbus", "wireplumber",
+        "pipewire", "pulseaudio", "networkmanager", "kdeconnect",
+        "solaar", "openrgb",
+    ];
+    if toks.iter().any(|t| TOKENS.contains(&t.as_str())) {
+        return true;
+    }
+    let joined = toks.concat();
+    const PREFIXES: &[&str] = &[
+        "ibus", "fcitx", "indicator", "ayatana", "xfce4panel", "xfdesktop",
+        "gnomeshell", "cinnamonshell", "plasmashell", "matepanel",
+        "lxpanel", "lxqtpanel", "budgiepanel", "wingpanel", "xfce4notifyd",
+        "notificationdaemon", "xdgdesktopportal", "gnomekeyring",
+        "kwallet", "seahorseagent", "gcrprompter", "pinentry",
+        "markhorpanel", "markhordock", "markhornotify", "markhorlock",
+        "markhorsaver", "markhorportal", "markhorsecrets",
+        "markhorpolkitagent", "markhorlauncher",
+        "markhorsearch", "markhorwidgets", "markhorclipboard",
+        "markhorgreeter",
+    ];
+    PREFIXES.iter().any(|p| joined.starts_with(p))
+}
+
+/// Window types that never make a Dock tile, by EWMH suffix.
+fn is_background_window_type(type_suffix: &str) -> bool {
+    matches!(
+        type_suffix,
+        "DOCK" | "DESKTOP" | "NOTIFICATION" | "SPLASH" | "TOOLBAR" | "MENU"
+            | "DROPDOWN_MENU" | "POPUP_MENU" | "TOOLTIP" | "COMBO" | "DND"
+    )
+}
+
+/// The whole Dock-tile filter, pure. `types` are EWMH type
+/// suffixes ("NORMAL", "DIALOG", "UTILITY", ...); `role` is
+/// WM_WINDOW_ROLE; `nodisplay` = the window's identity matches
+/// only a NoDisplay/Hidden .desktop entry (or a known
+/// background exec) and no visible app entry.
+#[allow(clippy::too_many_arguments)]
+fn dock_window_hidden(
+    instance: &str,
+    class: &str,
+    role: &str,
+    types: &[&str],
+    skip_taskbar: bool,
+    transient: bool,
+    has_normal_same_identity: bool,
+    nodisplay: bool,
+) -> bool {
+    if skip_taskbar {
+        return true;
+    }
+    if types.iter().any(|t| is_background_window_type(t)) {
+        return true;
+    }
+    // Utility/dialog TRANSIENTS are sheets of another window,
+    // never their own tile. A dialog-only foreign app (no
+    // transient parent, no normal window) still shows.
+    if transient && types.iter().any(|t| matches!(*t, "UTILITY" | "DIALOG")) {
+        return true;
+    }
+    if types.iter().any(|t| *t == "DIALOG") && has_normal_same_identity {
+        return true;
+    }
+    if is_background_identity(instance)
+        || is_background_identity(class)
+        || is_background_identity(role)
+    {
+        return true;
+    }
+    // Role values that declare a shell surface outright.
+    let role_norm = norm_identity(role);
+    if matches!(
+        role_norm.as_str(),
+        "tray" | "desktop" | "dock" | "panel" | "notification" | "splash"
+            | "indicator" | "applet" | "statusicon" | "utility" | "popup"
+    ) {
+        return true;
+    }
+    nodisplay
+}
+
+/// Group key for running-window dedupe: browser-family
+/// windows (browser + its PWAs) share one key, everything
+/// else groups by normalised identity.
+fn running_group_key(instance: &str, class: &str) -> String {
+    for cand in [class, instance] {
+        if let Some(fam) = browser_family(cand) {
+            return format!("browser:{fam}");
+        }
+    }
+    let key = if !class.is_empty() { class } else { instance };
+    format!("app:{}", norm_identity(key))
+}
+
+/// Exact window<->item identity: class or instance against
+/// id, label, exec basename, desktop-entry id and
+/// StartupWMClass, all normalised. This is the match a
+/// pinned PWA (chrome-<id>-Default) makes; family grouping
+/// is only the fallback when no exact item exists.
+fn item_matches_window(it: &DockItem, instance: &str, class: &str) -> bool {
+    if item_matches(it, class) || item_matches(it, instance) {
+        return true;
+    }
+    let keys = [norm_identity(class), norm_identity(instance)];
+    let mut cands = vec![norm_identity(&it.id), norm_identity(&it.label)];
+    if let Some(exec) = it.exec.as_ref().and_then(|e| e.first()) {
+        cands.push(norm_identity(exec.rsplit('/').next().unwrap_or(exec)));
+    }
+    if let Some(entry) = &it.entry {
+        cands.push(norm_identity(&entry.id));
+        if let Some(wm) = &entry.startup_wm_class {
+            cands.push(norm_identity(wm));
+        }
+    }
+    cands.iter().any(|c| !c.is_empty() && keys.contains(c))
+}
+
+fn item_browser_family(it: &DockItem) -> Option<&'static str> {
+    if let Some(f) = browser_family(&it.id) {
+        return Some(f);
+    }
+    if let Some(exec) = it.exec.as_ref().and_then(|e| e.first()) {
+        if let Some(f) = browser_family(exec.rsplit('/').next().unwrap_or(exec)) {
+            return Some(f);
+        }
+    }
+    it.entry.as_ref().and_then(|e| browser_family(&e.id))
+}
+
+/// Visible .desktop entry for a window identity:
+/// StartupWMClass first, then id / exec basename, normalised
+/// (org.mozilla.firefox window class Firefox, PWA desktop id
+/// == PWA window class, xfce4-terminal, ...).
+fn app_matches_identity(
+    app: &markhor_core::apps::AppEntry,
+    instance: &str,
+    class: &str,
+) -> bool {
+    let keys = [norm_identity(class), norm_identity(instance)];
+    let mut cands = vec![norm_identity(&app.id)];
+    if let Some(wm) = &app.startup_wm_class {
+        cands.push(norm_identity(wm));
+    }
+    if let Some(exec) = app.exec.first() {
+        cands.push(norm_identity(exec.rsplit('/').next().unwrap_or(exec)));
+    }
+    cands.iter().any(|c| !c.is_empty() && keys.contains(c))
+}
+
 impl Dock {
     /// Shadow margin for this window: live comp margin only
     /// when the window itself can carry alpha (depth 32).
@@ -911,57 +1171,125 @@ impl Dock {
         let clients = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_client_list);
         self.last_client_list = clients.clone();
         let apps = markhor_core::apps::scan();
-        let mut seen_classes: Vec<String> = Vec::new();
-        // S16-014: SKIP_TASKBAR windows never make a tile,
-        // and a dialog only counts when its class has no
-        // normal window (a foreign dialog-only app still
-        // shows; a portal sheet, now skip-taskbar, does not
-        // invent the green "M").
-        let normal_classes: Vec<String> = clients.iter().filter(|w| {
-            !markhor_x11::get_cardinals(&self.conn, **w, self.atoms.net_wm_window_type)
-                .contains(&self.atoms.net_wm_window_type_dialog)
-        }).map(|w| {
-            let (i, c) = markhor_x11::window_class(&self.conn, *w);
-            if !c.is_empty() { c } else { i }
+        let hidden_ids: Vec<String> = markhor_core::apps::hidden_identities()
+            .iter().map(|i| norm_identity(i)).collect();
+        // S16-014 + 2026-12-28: SKIP_TASKBAR / background /
+        // indicator-only windows never make a tile, and a
+        // dialog only counts when its identity has no normal
+        // window (a foreign dialog-only app still shows; a
+        // portal sheet does not invent a tile).
+        struct WinInfo {
+            w: Window,
+            instance: String,
+            class: String,
+            types: Vec<&'static str>,
+            role: String,
+            skip_taskbar: bool,
+            transient: bool,
+        }
+        let mut wins: Vec<WinInfo> = clients.iter().map(|&w| {
+            let (instance, class) = markhor_x11::window_class(&self.conn, w);
+            let type_atoms = markhor_x11::get_cardinals(
+                &self.conn, w, self.atoms.net_wm_window_type);
+            let types: Vec<&'static str> = self.type_atoms.iter()
+                .filter(|(a, _)| type_atoms.contains(a))
+                .map(|(_, suffix)| *suffix).collect();
+            let states = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state);
+            let skip_taskbar = states.contains(&self.atoms.net_wm_state_skip_taskbar);
+            let role = if self.role_atom != 0 {
+                self.conn.get_property(false, w, self.role_atom, AtomEnum::ANY, 0, 64)
+                    .ok().and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.value).trim_end_matches('\0').to_string())
+                    .unwrap_or_default()
+            } else { String::new() };
+            let transient = markhor_x11::get_cardinals(
+                &self.conn, w, self.atoms.wm_transient_for)
+                .first().map(|t| *t != 0 && *t != w && *t != self.root).unwrap_or(false);
+            WinInfo { w, instance, class, types, role, skip_taskbar, transient }
         }).collect();
-        for w in clients {
-            if markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_state)
-                .contains(&self.atoms.net_wm_state_skip_taskbar) {
+        // Browser windows before their PWAs (stable), so an
+        // unpinned family tile is the browser, with PWA
+        // windows merging into it — one tile, one dot.
+        wins.sort_by_key(|wi| {
+            is_pwa_identity(&wi.class) || is_pwa_identity(&wi.instance)
+        });
+        let normal_groups: Vec<String> = wins.iter()
+            .filter(|wi| !wi.types.contains(&"DIALOG") && !wi.types.contains(&"UTILITY"))
+            .map(|wi| running_group_key(&wi.instance, &wi.class))
+            .collect();
+        let mut seen_groups: Vec<String> = Vec::new();
+        for wi in &wins {
+            let (w, instance, class) = (wi.w, &wi.instance, &wi.class);
+            let key = if !class.is_empty() { class.clone() } else { instance.clone() };
+            if key.is_empty() {
                 continue;
             }
-            let (instance, class) = markhor_x11::window_class(&self.conn, w);
-            {
-                let key0 = if !class.is_empty() { &class } else { &instance };
-                if markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_window_type)
-                        .contains(&self.atoms.net_wm_window_type_dialog)
-                    && normal_classes.iter().any(|c| c == key0) {
+            // Exact pinned identity wins over every heuristic
+            // below except shell-surface window types: a pin
+            // the user placed is a tile they asked for.
+            let pinned_exact = items.iter().position(|i| {
+                !i.separator && item_matches_window(i, instance, class)
+            });
+            let shell_type = wi.types.iter().any(|t| is_background_window_type(t));
+            if shell_type {
+                continue;
+            }
+            if pinned_exact.is_none() {
+                let visible_app = apps.iter().any(|a| {
+                    app_matches_identity(a, instance, class)
+                });
+                let nodisplay = !visible_app && [instance.as_str(), class.as_str()]
+                    .iter().any(|id| hidden_ids.contains(&norm_identity(id)));
+                let group = running_group_key(instance, class);
+                if dock_window_hidden(
+                    instance, class, &wi.role, &wi.types, wi.skip_taskbar,
+                    wi.transient, normal_groups.contains(&group), nodisplay,
+                ) {
+                    continue;
+                }
+            } else if wi.skip_taskbar {
+                continue;
+            }
+            if let Some(idx) = pinned_exact {
+                items[idx].running = true;
+                // Prefer a non-PWA window as the click target.
+                if items[idx].running_win.is_none()
+                    || !(is_pwa_identity(class) || is_pwa_identity(instance))
+                {
+                    items[idx].running_win = Some(w);
+                }
+                seen_groups.push(running_group_key(instance, class));
+                continue;
+            }
+            // Browser-family grouping: a PWA window lights the
+            // pinned/running browser tile instead of adding a
+            // second tile + dot (and vice versa).
+            let group = running_group_key(instance, class);
+            if let Some(fam) = browser_family(class).or_else(|| browser_family(instance)) {
+                if let Some(it) = items.iter_mut().find(|i| {
+                    !i.separator && !is_pwa_identity(&i.id)
+                        && item_browser_family(i) == Some(fam)
+                }) {
+                    it.running = true;
+                    if it.running_win.is_none()
+                        || !(is_pwa_identity(class) || is_pwa_identity(instance))
+                    {
+                        it.running_win = Some(w);
+                    }
+                    seen_groups.push(group);
                     continue;
                 }
             }
-            let key = if !class.is_empty() { class.clone() } else { instance.clone() };
-            if key.is_empty() || seen_classes.contains(&key) {
-                // Mark pinned item running if it matches.
-                if let Some(it) = items.iter_mut().find(|i| item_matches(i, &key)) {
-                    it.running = true;
-                    it.running_win = Some(w);
-                }
+            if seen_groups.contains(&group) {
                 continue;
             }
-            seen_classes.push(key.clone());
-            // Match against pinned first.
-            if let Some(it) = items.iter_mut().find(|i| item_matches(i, &key)) {
-                it.running = true;
-                it.running_win = Some(w);
-                continue;
-            }
+            seen_groups.push(group);
             if self.cfg.show_running {
-                let app = apps.iter().find(|a| {
-                    a.id.eq_ignore_ascii_case(&key)
-                        || a.exec.first().map(|e| e.rsplit('/').next().unwrap_or(e).eq_ignore_ascii_case(&key)).unwrap_or(false)
-                });
+                let app = apps.iter().find(|a| app_matches_identity(a, instance, class));
                 items.push(DockItem {
                     id: key.clone(),
-                    label: app.map(|a| a.name.clone()).unwrap_or_else(|| key.clone()),
+                    label: app.map(|a| a.name.clone())
+                        .unwrap_or_else(|| markhor_core::apps::prettify_class(&key)),
                     icon: app.map(|a| a.icon.clone()).unwrap_or_else(|| key.to_lowercase()),
                     categories: app.map(|a| a.categories.clone()).unwrap_or_default(),
                     exec: app.map(|a| a.exec.clone()),
@@ -2064,6 +2392,9 @@ impl Dock {
 
     /// v0.0.19: publish resting (unmagnified) icon centres on the
     /// root window as _MARKHOR_DOCK_ICON_CENTERS, lines "key\tx\ty",
+    /// plus full icon rects as _MARKHOR_DOCK_ICON_RECTS, lines
+    /// "key\tx\ty\tw\th" (2026-12-28: animations originate from
+    /// the icon rect),
     /// so markhor-wm can aim the genie/scale minimise at the app's own
     /// Dock icon instead of screen centre. Keys: item id, label,
     /// exec basename, and — for running items — the window's real
@@ -2076,16 +2407,17 @@ impl Dock {
         // magnifying; only recompute (incl. WM_CLASS lookups)
         // when items/geometry actually changed.
         let sig = format!(
-            "{}x{} base={} pad={} gap={} margin={} items={:?}",
+            "{}x{} base={} pad={} gap={} margin={} mg={} items={:?}",
             sw,
             sh,
             self.base_icon(),
             self.theme.metrics.dock_padding,
             self.theme.metrics.dock_gap,
             self.theme.metrics.dock_bottom_margin,
+            self.margin(),
             self.items
                 .iter()
-                .map(|i| (i.id.clone(), i.label.clone(), i.exec.clone(), i.running_win, i.separator))
+                .map(|i| (i.id.clone(), i.label.clone(), i.exec.clone(), i.running_win, i.separator, i.entry.as_ref().map(|e| (e.id.clone(), e.startup_wm_class.clone()))))
                 .collect::<Vec<_>>()
         );
         if sig == self.centres_sig {
@@ -2098,9 +2430,12 @@ impl Dock {
         let (total, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
         let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
         let dock_x = (sw as i32 - total) / 2;
-        let cy = sh as i32 - height - m.dock_bottom_margin
-            + dock_icon_top(height, 0, base, base, m.dock_dot_row_height) + base / 2;
+        let mg = self.margin();
+        let icon_top = sh as i32 - height - m.dock_bottom_margin
+            + dock_icon_top(height, mg, base, base, m.dock_dot_row_height);
+        let cy = icon_top + base / 2;
         let mut lines: Vec<String> = Vec::new();
+        let mut rect_lines: Vec<String> = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
             let (slot_x, sz) = slots[i];
             let cx = dock_x + slot_x;
@@ -2109,6 +2444,12 @@ impl Dock {
                 let mut keys = vec![item.id.clone(), item.label.clone()];
                 if let Some(exec) = item.exec.as_ref().and_then(|e| e.first()) {
                     keys.push(exec.rsplit('/').next().unwrap_or(exec.as_str()).to_string());
+                }
+                if let Some(entry) = &item.entry {
+                    keys.push(entry.id.clone());
+                    if let Some(wm) = &entry.startup_wm_class {
+                        keys.push(wm.clone());
+                    }
                 }
                 if let Some(w) = item.running_win {
                     let (instance, class) = markhor_x11::window_class(&self.conn, w);
@@ -2123,26 +2464,40 @@ impl Dock {
                     if !lines.contains(&line) {
                         lines.push(line);
                     }
+                    // Full icon rect: window animations
+                    // originate from / pour into this rect,
+                    // not a centre point (2026-12-28).
+                    let rline = format!("{}\t{}\t{}\t{}\t{}", k, cx, icon_top, sz, sz);
+                    if !rect_lines.contains(&rline) {
+                        rect_lines.push(rline);
+                    }
                 }
             }
         }
         let payload = lines.join("\n");
-        if payload == self.published_centres {
+        let rect_payload = rect_lines.join("\n");
+        if payload == self.published_centres && rect_payload == self.published_rects {
             return;
         }
         self.published_centres = payload.clone();
-        if let Ok(cookie) = self.conn.intern_atom(false, b"_MARKHOR_DOCK_ICON_CENTERS") {
-            if let Ok(reply) = cookie.reply() {
-                markhor_x11::set_str_property(
-                    &self.conn,
-                    self.root,
-                    reply.atom,
-                    AtomEnum::STRING.into(),
-                    &payload,
-                );
-                let _ = self.conn.flush();
+        self.published_rects = rect_payload.clone();
+        for (atom_name, value) in [
+            (&b"_MARKHOR_DOCK_ICON_CENTERS"[..], &payload),
+            (&b"_MARKHOR_DOCK_ICON_RECTS"[..], &rect_payload),
+        ] {
+            if let Ok(cookie) = self.conn.intern_atom(false, atom_name) {
+                if let Ok(reply) = cookie.reply() {
+                    markhor_x11::set_str_property(
+                        &self.conn,
+                        self.root,
+                        reply.atom,
+                        AtomEnum::STRING.into(),
+                        value,
+                    );
+                }
             }
         }
+        let _ = self.conn.flush();
     }
 
     /// v0.0.31: follow _MARKHOR_LAUNCHPAD_OPEN (published by
@@ -3046,6 +3401,25 @@ fn main() {
         .and_then(|c| c.reply().ok())
         .map(|r| r.atom)
         .unwrap_or(0);
+    let intern = |name: &[u8]| conn.intern_atom(false, name).ok()
+        .and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+    let type_atoms: Vec<(Atom, &'static str)> = [
+        (atoms.net_wm_window_type_normal, "NORMAL"),
+        (atoms.net_wm_window_type_dialog, "DIALOG"),
+        (atoms.net_wm_window_type_dock, "DOCK"),
+        (atoms.net_wm_window_type_desktop, "DESKTOP"),
+        (atoms.net_wm_window_type_notification, "NOTIFICATION"),
+        (intern(b"_NET_WM_WINDOW_TYPE_UTILITY"), "UTILITY"),
+        (intern(b"_NET_WM_WINDOW_TYPE_SPLASH"), "SPLASH"),
+        (intern(b"_NET_WM_WINDOW_TYPE_TOOLBAR"), "TOOLBAR"),
+        (intern(b"_NET_WM_WINDOW_TYPE_MENU"), "MENU"),
+        (intern(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"), "DROPDOWN_MENU"),
+        (intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU"), "POPUP_MENU"),
+        (intern(b"_NET_WM_WINDOW_TYPE_TOOLTIP"), "TOOLTIP"),
+        (intern(b"_NET_WM_WINDOW_TYPE_COMBO"), "COMBO"),
+        (intern(b"_NET_WM_WINDOW_TYPE_DND"), "DND"),
+    ].into_iter().filter(|(a, _)| *a != 0).collect();
+    let role_atom = intern(b"WM_WINDOW_ROLE");
     let cursor_name = theme.theme.cursor_theme.clone();
     let menu = markhor_appkit::context_menu(&conn, screen);
     let win_depth = markhor_x11::geometry(&conn, win).map(|g| g.depth).unwrap_or(24);
@@ -3075,6 +3449,7 @@ fn main() {
         label_shown: false, label_anim: None,
         label_pending: None,
         published_centres: String::new(),
+        published_rects: String::new(),
         centres_sig: String::new(),
         geom_log: String::new(),
         drag_resize: None,
@@ -3088,6 +3463,8 @@ fn main() {
         lock_children: Vec::new(),
         lock_candidates: Vec::new(),
         launchpad_atom,
+        type_atoms,
+        role_atom,
         lp_check_at: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),
         perf_start: std::time::Instant::now(),
@@ -4092,6 +4469,72 @@ mod tests {
         assert!(!band_occupied(band, &[(0, 0, 1920, 1080, false, false)]));
         assert!(!band_occupied(band, &[(0, 0, 1920, 1080, true, true)]));
         assert!(!band_occupied(band, &[]));
+    }
+
+    #[test]
+    fn background_windows_never_make_dock_tiles() {
+        // 2026-12-28 real HW: ibus/indicators in the Dock.
+        let hidden = |inst: &str, class: &str, role: &str, types: &[&str]| {
+            dock_window_hidden(inst, class, role, types, false, false, false, false)
+        };
+        assert!(hidden("ibus-ui-gtk3", "Ibus-ui-gtk3", "", &["NORMAL"]));
+        assert!(hidden("indicator-sound", "Indicator-sound", "", &["NORMAL"]));
+        assert!(hidden("ayatana-indicator-datetime", "Ayatana-indicator-datetime", "", &[]));
+        assert!(hidden("nm-applet", "Nm-applet", "", &[]));
+        assert!(hidden("xfce4-panel", "Xfce4-panel", "", &["DOCK"]));
+        assert!(hidden("anything", "Anything", "", &["DESKTOP"]));
+        assert!(hidden("anything", "Anything", "", &["NOTIFICATION"]));
+        assert!(hidden("anything", "Anything", "", &["SPLASH"]));
+        assert!(hidden("anything", "Anything", "tray", &["NORMAL"]));
+        assert!(hidden("markhor-panel", "Markhor-panel", "", &["NORMAL"]));
+        // Skip-taskbar, transient utility/dialog, dialog with a
+        // normal sibling, NoDisplay-only identity.
+        assert!(dock_window_hidden("a", "A", "", &["NORMAL"], true, false, false, false));
+        assert!(dock_window_hidden("a", "A", "", &["UTILITY"], false, true, false, false));
+        assert!(dock_window_hidden("a", "A", "", &["DIALOG"], false, true, false, false));
+        assert!(dock_window_hidden("a", "A", "", &["DIALOG"], false, false, true, false));
+        assert!(dock_window_hidden("a", "A", "", &["NORMAL"], false, false, false, true));
+        // Real apps survive, including lookalike names and a
+        // dialog-only foreign app.
+        assert!(!hidden("firefox", "Firefox", "", &["NORMAL"]));
+        assert!(!hidden("telegram-desktop", "TelegramDesktop", "", &["NORMAL"]));
+        assert!(!hidden("github-desktop", "GitHubDesktop", "", &["NORMAL"]));
+        assert!(!hidden("dockside", "Dockside", "", &["NORMAL"]));
+        assert!(!hidden("panela", "Panela", "", &["NORMAL"]));
+        assert!(!hidden("portal", "Portal", "", &["NORMAL"]));
+        assert!(!dock_window_hidden("a", "A", "", &["DIALOG"], false, false, false, false));
+        assert!(!dock_window_hidden("gimp", "Gimp", "", &["UTILITY"], false, false, false, false));
+    }
+
+    #[test]
+    fn pwa_and_browser_share_one_running_group() {
+        // Chromium PWA class + Chrome, Firefox PWA + Firefox:
+        // one group key each, distinct across families/apps.
+        assert_eq!(
+            running_group_key("crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"),
+            running_group_key("google-chrome", "Google-chrome"));
+        assert_eq!(
+            running_group_key("FFPWA-01ABC", "FFPWA-01ABC"),
+            running_group_key("firefox", "Firefox"));
+        assert_ne!(
+            running_group_key("firefox", "Firefox"),
+            running_group_key("google-chrome", "Google-chrome"));
+        assert_eq!(browser_family("org.mozilla.firefox"), Some("firefox"));
+        assert_eq!(browser_family("brave-browser"), Some("chromium"));
+        assert!(is_pwa_identity("chrome-examplecom-Default"));
+        assert!(!is_pwa_identity("Google-chrome"));
+        assert_eq!(running_group_key("xfce4-terminal", "Xfce4-terminal"),
+                   running_group_key("Xfce4-terminal", ""));
+        assert_ne!(running_group_key("a", "Alpha"), running_group_key("b", "Beta"));
+    }
+
+    #[test]
+    fn identity_normalisation_matches_window_to_pin() {
+        assert_eq!(norm_identity("org.mozilla.firefox"), "firefox");
+        assert_eq!(norm_identity("Xfce4-terminal"), "xfce4terminal");
+        let files = pin_spec("files").unwrap();
+        assert!(item_matches_window(&files, "markhor-files", "Markhor-files"));
+        assert!(!item_matches_window(&files, "markhor-music", "Markhor-music"));
     }
 
     #[test]

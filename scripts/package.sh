@@ -29,7 +29,7 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 # Single version source: repo-root VERSION (0.1.4.1-style small
 # steps are not Cargo semver; Cargo.toml keeps the 0.1.4 base).
 # markhor_core::version() reads the same file.
-VERSION=$(tr -d ' \t\r\n' < VERSION)
+VERSION=${MARKHOR_VERSION_OVERRIDE:-$(tr -d ' \t\r\n' < VERSION)}
 [ -n "$VERSION" ] || { echo "package.sh: empty VERSION file" >&2; exit 1; }
 ARCH=${1:-$(dpkg --print-architecture)}
 # Debian arch -> Rust target, GNU triplet (linker + multiarch lib

@@ -1857,11 +1857,21 @@ pub mod apps {
     }
 
     fn parse_desktop(path: &std::path::Path) -> Option<AppEntry> {
+        parse_desktop_flagged(path).and_then(|(app, hidden)| if hidden { None } else { Some(app) })
+    }
+
+    /// parse_desktop that also reports Hidden=/NoDisplay=
+    /// instead of dropping the entry — the Dock needs those
+    /// identities to keep background windows (ibus, indicator
+    /// helpers: NoDisplay entries) out of its running tiles
+    /// (2026-12-28 real-HW defect).
+    fn parse_desktop_flagged(path: &std::path::Path) -> Option<(AppEntry, bool)> {
         let text = std::fs::read_to_string(path).ok()?;
         let (mut name, mut exec, mut icon, mut cats) = (None, None, None, String::new());
         let (mut comment, mut terminal, mut try_exec, mut workdir) =
             (String::new(), false, None, None);
         let mut startup_wm_class = None;
+        let mut hidden = false;
         let mut mime_types: Vec<String> = Vec::new();
         let (mut only_show_in, mut not_show_in) = (Vec::new(), Vec::new());
         let list = |v: &str| -> Vec<String> {
@@ -1905,7 +1915,7 @@ pub mod apps {
                 "MimeType" => mime_types = list(v),
                 "OnlyShowIn" => only_show_in = list(v),
                 "NotShowIn" => not_show_in = list(v),
-                "Hidden" | "NoDisplay" if v == "true" => return None,
+                "Hidden" | "NoDisplay" if v == "true" => hidden = true,
                 "Type" if v != "Application" => return None,
                 _ => {}
             }
@@ -1919,7 +1929,7 @@ pub mod apps {
         if exec_clean.is_empty() {
             return None;
         }
-        Some(AppEntry {
+        Some((AppEntry {
             id: path.file_stem()?.to_string_lossy().to_string(),
             name: name?,
             comment,
@@ -1934,7 +1944,7 @@ pub mod apps {
             mime_types,
             only_show_in,
             not_show_in,
-        })
+        }, hidden))
     }
 
     /// ~/.config/mimeapps.list path for a home dir.
@@ -2116,6 +2126,47 @@ pub mod apps {
     /// first, de-duplicated by id.
     pub fn scan() -> Vec<AppEntry> {
         scan_in(&scan_dirs(), &current_desktops())
+    }
+
+    /// Identities (desktop id, StartupWMClass, Exec basename)
+    /// of Hidden=/NoDisplay= entries, for callers that must
+    /// recognise a running window as background-only. XDG
+    /// shadowing honoured the same way as `scan`: the first
+    /// dir claiming an id decides, so a visible user copy
+    /// un-hides a system NoDisplay entry and vice versa.
+    pub fn hidden_identities() -> Vec<String> {
+        hidden_identities_in(&scan_dirs())
+    }
+
+    pub(crate) fn hidden_identities_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for dir in dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if !p.extension().map(|e| e == "desktop").unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(id) = p.file_stem().map(|x| x.to_string_lossy().to_string())
+                    else { continue };
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some((app, true)) = parse_desktop_flagged(&p) {
+                        out.push(app.id.clone());
+                        if let Some(wm) = &app.startup_wm_class {
+                            out.push(wm.clone());
+                        }
+                        if let Some(exe) = app.exec.first() {
+                            out.push(exe.rsplit('/').next().unwrap_or(exe).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// `scan` over explicit dirs/desktops (unit tests).
@@ -2588,6 +2639,36 @@ mod tests {
             "KDE System Settings", "Markhor Only", "Spaced TUI",
         ], "scan kept {:?}", names);
         assert!(got.iter().find(|a| a.name == "Spaced TUI").unwrap().terminal);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hidden_identities_report_nodisplay_with_shadowing() {
+        // Dock background filter: NoDisplay/Hidden entries
+        // report id + StartupWMClass + exec basename; a
+        // visible user copy un-hides the system entry.
+        let base = std::env::temp_dir().join(format!("markhor-hidden-test-{}", std::process::id()));
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&sys).unwrap();
+        let put = |dir: &std::path::Path, f: &str, body: &str| {
+            std::fs::write(dir.join(f), body).unwrap();
+        };
+        put(&sys, "ibus-setup.desktop",
+            "[Desktop Entry]\nType=Application\nName=IBus\nExec=/usr/bin/ibus-daemon\nStartupWMClass=Ibus\nNoDisplay=true\n");
+        put(&sys, "visible.desktop",
+            "[Desktop Entry]\nType=Application\nName=Visible\nExec=visible\n");
+        put(&sys, "unhidden.desktop",
+            "[Desktop Entry]\nType=Application\nName=Unhidden\nExec=unhidden\nNoDisplay=true\n");
+        put(&user, "unhidden.desktop",
+            "[Desktop Entry]\nType=Application\nName=Unhidden\nExec=unhidden\n");
+        let got = apps::hidden_identities_in(&[user, sys]);
+        assert!(got.iter().any(|i| i == "ibus-setup"), "{got:?}");
+        assert!(got.iter().any(|i| i == "Ibus"), "{got:?}");
+        assert!(got.iter().any(|i| i == "ibus-daemon"), "{got:?}");
+        assert!(!got.iter().any(|i| i == "visible"), "{got:?}");
+        assert!(!got.iter().any(|i| i == "unhidden"), "{got:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

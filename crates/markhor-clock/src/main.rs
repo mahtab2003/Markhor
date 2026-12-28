@@ -34,6 +34,37 @@ struct Alarm {
     snooze_until: i64, // unix secs, 0 = none
 }
 const SOUNDS: &[&str] = &["Default", "Bell", "Chime", "None"];
+/// Stopwatch lap lines from cumulative lap marks: each
+/// line shows the lap's own split time and the running
+/// total; with 2+ laps the fastest/slowest splits are
+/// marked (macOS Clock behaviour). Pure for tests.
+fn lap_lines(laps: &[std::time::Duration]) -> Vec<String> {
+    let fmt = |d: std::time::Duration| {
+        let ms = d.as_millis();
+        format!("{}:{:02}.{:02}", ms / 60000, (ms / 1000) % 60, (ms / 10) % 100)
+    };
+    let splits: Vec<std::time::Duration> = laps.iter().enumerate()
+        .map(|(i, lap)| if i == 0 { *lap } else { lap.saturating_sub(laps[i - 1]) })
+        .collect();
+    let (fast, slow) = if splits.len() >= 2 {
+        let f = splits.iter().enumerate().min_by_key(|(_, d)| *d).map(|(i, _)| i);
+        let sl = splits.iter().enumerate().max_by_key(|(_, d)| *d).map(|(i, _)| i);
+        if splits.iter().min() == splits.iter().max() { (None, None) } else { (f, sl) }
+    } else {
+        (None, None)
+    };
+    laps.iter().enumerate().map(|(i, lap)| {
+        let mark = if Some(i) == fast {
+            " \u{00b7} fastest"
+        } else if Some(i) == slow {
+            " \u{00b7} slowest"
+        } else {
+            ""
+        };
+        format!("Lap {} \u{2014} {} (total {}){}", i + 1, fmt(splits[i]), fmt(*lap), mark)
+    }).collect()
+}
+
 fn play_sound(name: &str) {
     if name == "None" { return; }
     // Real system sound files only; absent file = notification only.
@@ -1902,11 +1933,7 @@ impl Clock {
             let (control_y, lap_top, btn_w, lap_max_w) =
                 stopwatch_geometry(w, m.spacing_lg, m.spacing_sm, big_ink_bottom);
             self.sw_lap_top = lap_top;
-            let lap_lines: Vec<String> = self.sw_laps.iter().enumerate()
-                .map(|(i, lap)| {
-                    let ms = lap.as_millis();
-                    format!("Lap {} \u{2014} {}:{:02}.{:02}", i + 1, ms / 60000, (ms / 1000) % 60, (ms / 10) % 100)
-                }).collect();
+            let lap_lines: Vec<String> = lap_lines(&self.sw_laps);
             let widest_lap = lap_lines.iter().map(|line| {
                 markhor_render::text_size(ctx, &m.font_family, m.font_size,
                     markhor_render::Weight::Normal, line).0
@@ -3174,5 +3201,24 @@ mod tests {
         assert_eq!(markhor_appkit::scrollbar_click_scroll(418, 360, 116, 0, 4, 4, true), 2);
         // Taller window moves the track with the field.
         assert_eq!(suggest_track_y(640, &markhor_theme::Metrics::default()), 440);
+    }
+
+    #[test]
+    fn lap_splits_and_marks() {
+        use std::time::Duration;
+        assert!(lap_lines(&[]).is_empty());
+        let one = lap_lines(&[Duration::from_millis(65_430)]);
+        assert_eq!(one, vec!["Lap 1 \u{2014} 1:05.43 (total 1:05.43)"]);
+        let lines = lap_lines(&[
+            Duration::from_millis(60_000),
+            Duration::from_millis(115_000),
+            Duration::from_millis(190_000),
+        ]);
+        assert_eq!(lines[0], "Lap 1 \u{2014} 1:00.00 (total 1:00.00)");
+        assert_eq!(lines[1], "Lap 2 \u{2014} 0:55.00 (total 1:55.00) \u{00b7} fastest");
+        assert_eq!(lines[2], "Lap 3 \u{2014} 1:15.00 (total 3:10.00) \u{00b7} slowest");
+        // Equal splits: no marks.
+        let eq = lap_lines(&[Duration::from_secs(10), Duration::from_secs(20)]);
+        assert!(eq.iter().all(|l| !l.contains("fastest") && !l.contains("slowest")));
     }
 }

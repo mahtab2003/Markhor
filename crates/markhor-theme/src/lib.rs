@@ -110,6 +110,21 @@ impl Colors {
 /// Store: content_edge_padding 20. Semantic tokens are consumed
 /// by >=2 crates or carry a documented single-surface reason
 /// (scripts/audit-spacing.py asserts this).
+///
+/// THE spacing scale (batch C, one scale for every app):
+/// spacing_xs 4 / spacing_sm 8 / spacing_md 12 / spacing_lg 16 /
+/// spacing_xl 24 — every inset, gap and padding in an app is one
+/// of these (or a named family token below derived from them),
+/// never an invented literal. Row pitches are the named family:
+/// dense 24 / list 30 / sidebar 32 / comfortable 38 / two-line 46
+/// / large 54 / card 64 / form 48. Minder file rows are their own
+/// documented single-surface family (file_list_* / file_sidebar_*
+/// / file_grid_*): a 30 px icon beside 13 px text in a 40 px row,
+/// because file icons carry meaning the generic 30 px list row
+/// (22 px icon, 11 px text) starved — the owner's "icons too
+/// small beside the text" defect. Grid icons draw at the full
+/// user-chosen icon size (no optical shrink factor), labels at
+/// file_grid_label_size, cells padded by spacing_md/sm.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Metrics {
@@ -364,6 +379,19 @@ pub struct Metrics {
     pub spacing_md: i32,
     pub spacing_lg: i32,
     pub spacing_xl: i32,
+    /// Minder file-row family (single surface: markhor-files).
+    /// List/column rows: file_list_icon_size px icon (contain-fit,
+    /// never stretched) + file_list_text_size px name in a
+    /// file_list_row_height pitch; the selection bubble insets by
+    /// spacing_xs. Sidebar places get file_sidebar_icon_size;
+    /// grid labels file_grid_label_size. Text sizes derive from
+    /// font_size unless pinned (derive_text_roles); row/icon
+    /// sizes grow with large text there too.
+    pub file_list_icon_size: i32,
+    pub file_list_row_height: i32,
+    pub file_list_text_size: f64,
+    pub file_sidebar_icon_size: i32,
+    pub file_grid_label_size: f64,
     /// Per-app sidebar widths (were per-app literals).
     pub files_sidebar_width: i32,
     /// v0.0.203 Files toolbar: minimum usable
@@ -1045,6 +1073,14 @@ pub fn smoothing_alpha(dt_ms: f64, settle_ms: u64) -> f64 {
 }
 
 impl Metrics {
+    /// The one spacing scale, smallest to largest (px):
+    /// xs / sm / md / lg / xl. Apps pick a step; they do not
+    /// invent in-between literals (see the Metrics doc).
+    pub fn spacing_scale(&self) -> [i32; 5] {
+        [self.spacing_xs, self.spacing_sm, self.spacing_md,
+         self.spacing_lg, self.spacing_xl]
+    }
+
     /// Canonicalise typography-smoothing tokens. Unknown
     /// hand-edited values fall back to the pre-batch-8
     /// behaviour (`system`) instead of breaking rendering.
@@ -1324,6 +1360,11 @@ impl Default for Metrics {
             spacing_md: 12,
             spacing_lg: 16,
             spacing_xl: 24,
+            file_list_icon_size: 30,
+            file_list_row_height: 40,
+            file_list_text_size: 13.0,
+            file_sidebar_icon_size: 24,
+            file_grid_label_size: 12.0,
             files_sidebar_width: 190,
             files_toolbar_crumb_min_width: 64,
             preview_sidebar_width: 150,
@@ -1506,6 +1547,15 @@ pub fn derive_text_roles(m: &mut Metrics, user_keys: &[String]) {
     if !user_keys.iter().any(|k| k == "caption_font_size") {
         m.caption_font_size = (m.font_size - 2.0).max(10.0);
     }
+    // Minder file rows: names read one step above body text
+    // (13 at the 11 base, font+2 above it); grid labels one
+    // step below that (12 at base). Pinned tokens win.
+    if !user_keys.iter().any(|k| k == "file_list_text_size") {
+        m.file_list_text_size = (m.font_size + 2.0).max(13.0);
+    }
+    if !user_keys.iter().any(|k| k == "file_grid_label_size") {
+        m.file_grid_label_size = (m.font_size + 1.0).max(12.0);
+    }
     // v0.0.211 (owner card-padding defect, all apps): control
     // and row heights grow with text size so top/bottom text
     // padding inside cards/buttons/fields/menus/rows never
@@ -1524,6 +1574,13 @@ pub fn derive_text_roles(m: &mut Metrics, user_keys: &[String]) {
         m.menu_item_height += delta;
         m.dense_row_height += delta;
         m.list_row_height += delta;
+        // Minder rows keep icon/text proportion at large text:
+        // pitch and icon grow by the full delta (40/30 at base,
+        // 46/36 at font17), sidebar icon by half (24 -> 27,
+        // inside the 38 sidebar row).
+        m.file_list_row_height += delta;
+        m.file_list_icon_size += delta;
+        m.file_sidebar_icon_size += (delta + 1) / 2;
         m.sidebar_row_height += delta;
         m.comfortable_row_height += delta;
         m.form_row_height += delta;
@@ -2347,6 +2404,37 @@ mod tests {
         assert_eq!(m.selection_padding_y, 4);
         assert_eq!(m.paragraph_spacing, 8);
         assert_eq!(m.list_row_height, 30);
+    }
+
+    #[test]
+    fn spacing_scale_and_file_row_family() {
+        let m = Metrics::default();
+        // One scale, strictly increasing, 4 px grid.
+        assert_eq!(m.spacing_scale(), [4, 8, 12, 16, 24]);
+        assert!(m.spacing_scale().iter().all(|v| v % 4 == 0));
+        // Minder: 30 px icon + 13 px text in a 40 px row —
+        // icon at least twice the text size, bubble (row -
+        // spacing_xs) clears the icon with padding both sides.
+        assert_eq!((m.file_list_icon_size, m.file_list_row_height), (30, 40));
+        assert_eq!(m.file_list_text_size, 13.0);
+        assert_eq!(m.file_sidebar_icon_size, 24);
+        assert_eq!(m.file_grid_label_size, 12.0);
+        assert!(m.file_list_icon_size as f64 >= 2.0 * m.file_list_text_size);
+        assert!(m.file_list_row_height - m.spacing_xs >= m.file_list_icon_size + 2 * 2);
+        // Large text keeps the proportion (font17: delta 6).
+        let mut big = Metrics::default();
+        big.font_size = 17.0;
+        derive_text_roles(&mut big, &[]);
+        assert_eq!((big.file_list_icon_size, big.file_list_row_height), (36, 46));
+        assert_eq!(big.file_list_text_size, 19.0);
+        assert_eq!(big.file_grid_label_size, 18.0);
+        assert_eq!(big.file_sidebar_icon_size, 27);
+        // A pinned token is not derived over.
+        let mut pinned = Metrics::default();
+        pinned.font_size = 17.0;
+        pinned.file_list_text_size = 14.0;
+        derive_text_roles(&mut pinned, &["file_list_text_size".to_string()]);
+        assert_eq!(pinned.file_list_text_size, 14.0);
     }
 
     #[test]

@@ -847,6 +847,32 @@ fn sort_notes(notes: &mut Vec<NoteMeta>, sort: &str) {
     });
 }
 
+/// Duplicate target relpath: "Work/idea.md" ->
+/// "Work/idea copy.md", then "idea copy 2.md", ... —
+/// first name `exists` rejects. Pure for tests.
+fn duplicate_rel(rel: &str, exists: impl Fn(&str) -> bool) -> String {
+    let (dir, file) = match rel.rsplit_once('/') {
+        Some((d, f)) => (format!("{}/", d), f),
+        None => (String::new(), rel),
+    };
+    let stem = file.strip_suffix(".md").unwrap_or(file);
+    // Duplicating a copy keeps one " copy" suffix:
+    // "idea copy" -> "idea copy 2", not "idea copy copy".
+    let base = stem.strip_suffix(" copy").unwrap_or(stem);
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("{}{} copy.md", dir, base)
+        } else {
+            format!("{}{} copy {}.md", dir, base, n)
+        };
+        if !exists(&name) {
+            return name;
+        }
+        n += 1;
+    }
+}
+
 /// Strip Markdown markers for .txt export / plain rendering.
 /// Tables become "cell | cell" lines (separator dropped),
 /// image lines become "[Image: alt]".
@@ -1556,6 +1582,34 @@ impl Notes {
             rel,
             self.meta.pinned.contains(&rel.to_string())
         );
+    }
+
+    /// Duplicate a note in place (same folder, " copy"
+    /// name, fresh created time; pin state not copied —
+    /// macOS duplicates unpinned). Selects the copy.
+    fn duplicate_note(&mut self, rel: &str) {
+        self.save_now();
+        let src = notes_dir().join(rel);
+        let Ok(text) = std::fs::read_to_string(&src) else {
+            self.status = "Could not read that note".into();
+            return;
+        };
+        let dest_rel = duplicate_rel(rel, |c| notes_dir().join(c).exists());
+        if std::fs::write(notes_dir().join(&dest_rel), &text).is_err() {
+            self.status = "Could not duplicate that note".into();
+            return;
+        }
+        self.meta.created.insert(
+            dest_rel.clone(),
+            markhor_appkit::now_unix().max(0) as u64,
+        );
+        save_meta(&self.meta);
+        self.refresh();
+        self.selected = Some(dest_rel.clone());
+        self.load_selected();
+        self.focus_editor = true;
+        self.status = "Note duplicated".into();
+        println!("NOTES_DUPLICATE rel={} dest={}", rel, dest_rel);
     }
 
     fn delete_note(&mut self, rel: &str) {
@@ -3797,6 +3851,7 @@ impl Notes {
         } else {
             vec![
                 MenuItem::new("Open", "ctx:open"),
+                MenuItem::new("Duplicate Note", "ctx:duplicate"),
                 MenuItem::new(if pinned { "Unpin Note" } else { "Pin Note" }, "ctx:pin"),
                 MenuItem::submenu("Move to", move_items),
                 MenuItem::submenu(
@@ -3886,6 +3941,12 @@ impl Notes {
         match action {
             "ctx:open" => {
                 self.focus_editor = true;
+                self.draw();
+            }
+            "ctx:duplicate" => {
+                if let Some(rel) = self.menu_rel.clone() {
+                    self.duplicate_note(&rel);
+                }
                 self.draw();
             }
             "ctx:pin" => {
@@ -5301,5 +5362,19 @@ mod tests {
         hits.push(10, 10, 24, 20, "check:42");
         assert_eq!(hits.at(15, 15).as_deref(), Some("check:42"));
         assert_eq!(hits.at(200, 200).as_deref(), Some("editor"));
+    }
+
+    #[test]
+    fn duplicate_rel_naming() {
+        let none = |_: &str| false;
+        assert_eq!(duplicate_rel("idea.md", none), "idea copy.md");
+        assert_eq!(duplicate_rel("Work/Projects/idea.md", none), "Work/Projects/idea copy.md");
+        let taken = ["idea copy.md", "idea copy 2.md"];
+        assert_eq!(
+            duplicate_rel("idea.md", |c| taken.contains(&c)),
+            "idea copy 3.md"
+        );
+        // Duplicating the copy numbers it, no "copy copy".
+        assert_eq!(duplicate_rel("idea copy.md", |c| c == "idea copy.md"), "idea copy 2.md");
     }
 }

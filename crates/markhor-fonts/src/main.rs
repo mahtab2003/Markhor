@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! markhor-fonts — Font Book for Markhor.
 //!
-//! Browser over the machine's real fontconfig data: families
+//! Browser over the machine's real fontconfig data (All / User /
+//! System / Favourites collections; favourites persist): families
 //! grouped with their styles (fc-list) and a pangram preview at
 //! several sizes rendered in the selected family. User fonts can
 //! be validated, installed into ~/.local/share/fonts and removed
@@ -26,6 +27,39 @@ struct Family {
     files: Vec<String>,
     foundry: String,
     user: bool,
+}
+
+/// Favourite families persist in fonts.toml
+/// ({"favourites": [names]}), like Calculator's state.
+fn favourites_path() -> std::path::PathBuf {
+    markhor_core::config_file("fonts.toml")
+}
+
+fn load_favourites() -> Vec<String> {
+    markhor_core::read_toml_json(&favourites_path())
+        .get("favourites")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+fn save_favourites(favs: &[String]) {
+    let _ = markhor_core::write_toml_json(
+        &favourites_path(),
+        &serde_json::json!({"favourites": favs}),
+    );
+}
+
+/// Toggle `name` in the favourites list; returns the new
+/// state. Pure for tests.
+fn toggle_favourite(favs: &mut Vec<String>, name: &str) -> bool {
+    if let Some(pos) = favs.iter().position(|f| f == name) {
+        favs.remove(pos);
+        false
+    } else {
+        favs.push(name.to_string());
+        true
+    }
 }
 
 fn user_fonts_dir() -> std::path::PathBuf {
@@ -308,7 +342,8 @@ struct Fonts {
     /// last-scroll instant for scrollbar_visibility.
     sb_drag: Option<(i32, i32, i32, i32, i32)>,
     last_scroll: std::time::Instant,
-    collection: u8, // 0 all, 1 user, 2 system
+    collection: u8, // 0 all, 1 user, 2 system, 3 favourites
+    favourites: Vec<String>,
     f_search: String,
     f_search_c: usize,
     f_preview: String,
@@ -371,11 +406,11 @@ fn collections_top(m: &markhor_theme::Metrics) -> i32 {
             + COLLECTION_PILL_OFFSET)
 }
 
-/// Family-list top: collections rows, then
-/// the search field, exactly as before
-/// (42 + 3x30 + 46 = 178 at defaults).
+/// Family-list top: collections rows (All / User /
+/// System / Favourites), then the search field
+/// (42 + 4x30 + 46 = 208 at defaults).
 fn list_top(m: &markhor_theme::Metrics) -> i32 {
-    collections_top(m) + 3 * list_row_pitch(m) + 46
+    collections_top(m) + 4 * list_row_pitch(m) + 46
 }
 
 fn list_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
@@ -638,6 +673,7 @@ impl Fonts {
             .filter(|(_, f)| match self.collection {
                 1 => f.user,
                 2 => !f.user,
+                3 => self.favourites.contains(&f.name),
                 _ => true,
             })
             .filter(|(_, f)| q.is_empty() || f.name.to_lowercase().contains(&q) || f.styles.iter().any(|s| s.to_lowercase().contains(&q)))
@@ -688,11 +724,11 @@ impl Fonts {
                 .map(|f| format!("{}|{}|{}", f.name, f.user, f.styles.join(","))).collect();
             let side = (fams.join(";"), self.collection, self.selected, self.scroll,
                 self.f_search.clone(), self.f_search_c, self.focus == 1,
-                self.scrollbar_shown(&m));
+                self.scrollbar_shown(&m), self.favourites.join(";"));
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&side.0).u64(side.1 as u64).u64(side.2 as u64)
                     .i32(side.3).str(&side.4).u64(side.5 as u64).bool(side.6)
-                    .bool(caret && side.6).bool(side.7);
+                    .bool(caret && side.6).bool(side.7).str(&side.8);
             }));
         }
         {
@@ -810,7 +846,8 @@ impl Fonts {
             markhor_render::draw_text_box(&ctx, 16.0, HEADING_Y as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Collections", false);
             let user_n = self.families.iter().filter(|f| f.user).count();
             let mut y = collections_top(&m);
-            for (coll, label) in [(0u8, format!("All Fonts ({})", self.families.len())), (1, format!("User Fonts ({})", user_n)), (2, format!("System Fonts ({})", self.families.len() - user_n))] {
+            let fav_n = self.families.iter().filter(|f| self.favourites.contains(&f.name)).count();
+            for (coll, label) in [(0u8, format!("All Fonts ({})", self.families.len())), (1, format!("User Fonts ({})", user_n)), (2, format!("System Fonts ({})", self.families.len() - user_n)), (3, format!("Favourites ({})", fav_n))] {
                 if self.collection == coll {
                     markhor_render::fill_rounded(&ctx, 8.0, (y - COLLECTION_PILL_OFFSET) as f64, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.45));
                 }
@@ -836,13 +873,18 @@ impl Fonts {
                     markhor_render::fill_rounded(&ctx, 8.0, ry as f64 - 4.0, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, row_fill);
                 }
                 let col = if i == self.selected { row_ink } else { t.colors.c(&t.colors.text) };
-                let label = if fam.user { format!("{} ★", fam.name) } else { fam.name.clone() };
+                let label = match (self.favourites.contains(&fam.name), fam.user) {
+                    (true, true) => format!("★ {} (user)", fam.name),
+                    (true, false) => format!("★ {}", fam.name),
+                    (false, true) => format!("{} (user)", fam.name),
+                    (false, false) => fam.name.clone(),
+                };
                 markhor_render::draw_text_box_vcenter(&ctx, 16.0, (ry - 4) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &fam.name, m.font_size, markhor_render::Weight::Normal, col, &label, false);
                 self.hits.push(8, ry - 4, pane_text_w(sw, 16), m.list_row_height - 4, &format!("fam:{}", i));
                 ry += row_h;
             }
             if visible.is_empty() {
-                markhor_render::draw_text_multiline(&ctx, 16.0, list_y as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No fonts match. Install a font file below or clear the search.", 3, false);
+                markhor_render::draw_text_multiline(&ctx, 16.0, list_y as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), if self.collection == 3 && self.f_search.trim().is_empty() { "No favourites yet. Right-click a family and choose Add to Favourites." } else { "No fonts match. Install a font file below or clear the search." }, 3, false);
             }
             // v0.0.77 family-list scrollbar thumb (shared
             // appkit math, one geometry helper for paint +
@@ -1066,6 +1108,27 @@ impl Fonts {
                             self.families = load_fonts();
                             if self.selected >= self.families.len() {
                                 self.selected = self.families.len().saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                "toggle-favourite" => {
+                    if let Some(fam) = self.families.get(self.selected).cloned() {
+                        let on = toggle_favourite(&mut self.favourites, &fam.name);
+                        save_favourites(&self.favourites);
+                        self.status = if on {
+                            format!("{} added to Favourites", fam.name)
+                        } else {
+                            format!("{} removed from Favourites", fam.name)
+                        };
+                        println!("FONTS_FAVOURITE family={} on={}", fam.name, on);
+                        // Leaving the Favourites collection
+                        // empty-handed: keep selection sane.
+                        if self.collection == 3 {
+                            if let Some(first) = self.visible().first() {
+                                if !self.visible().contains(&self.selected) {
+                                    self.selected = *first;
+                                }
                             }
                         }
                     }
@@ -1387,6 +1450,7 @@ fn main() {
         sb_drag: None,
         last_scroll: std::time::Instant::now(),
         collection: 0,
+        favourites: load_favourites(),
         f_search: String::new(),
         f_search_c: 0,
         f_preview: "The quick brown fox jumps over the lazy dog".to_string(),
@@ -1448,6 +1512,7 @@ fn main() {
             match app.menu.handle_event(&app.conn, &event) {
                 markhor_appkit::menu::Outcome::Action(a) => {
                     match a.as_str() {
+                        "ctx:toggle-favourite" => app.act("toggle-favourite", 0),
                         "ctx:copy-family" => app.act("copy-family", 0),
                         "ctx:copy-file" => {
                             if let Some(file) = app.families.get(app.selected).and_then(|f| f.files.first().cloned()) {
@@ -1569,7 +1634,9 @@ fn main() {
                                 app.selected = i;
                                 app.draw();
                                 let user = app.families.get(i).map(|f| f.user).unwrap_or(false);
+                                let is_fav = app.families.get(i).map(|f| app.favourites.contains(&f.name)).unwrap_or(false);
                                 let mut items = vec![
+                                    markhor_appkit::MenuItem::new(if is_fav { "Remove from Favourites" } else { "Add to Favourites" }, "ctx:toggle-favourite"),
                                     markhor_appkit::MenuItem::new("Copy Family Name", "ctx:copy-family"),
                                     markhor_appkit::MenuItem::new("Copy File Path", "ctx:copy-file"),
                                     markhor_appkit::MenuItem::new("Show in Files", "ctx:reveal"),
@@ -1674,28 +1741,28 @@ mod tests {
     #[test]
     fn list_scrollbar_geometry_and_drag_math() {
         // 940x600 window, sidebar 250 (token), rows from
-        // y=178 at 30 px pitch: 13 visible, 29 families
-        // -> max offset 16 rows, track 174..584, thumb
-        // h=183, page = 13 rows.
-        assert_eq!(list_visible_rows(600, &markhor_theme::Metrics::default()), 13);
-        assert!(list_scrollbar(250, 600, 13, 0, &markhor_theme::Metrics::default()).is_none());
+        // y=208 (four collections) at 30 px pitch: 12
+        // visible, 29 families -> max offset 17 rows,
+        // track 204..584, thumb h=157, page = 12 rows.
+        assert_eq!(list_visible_rows(600, &markhor_theme::Metrics::default()), 12);
+        assert!(list_scrollbar(250, 600, 12, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(list_scrollbar(250, 600, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = list_scrollbar(250, 600, 29, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (240, 174, 410));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (174, 183, 16, 13));
-        // Grab at thumb centre (grab=91): no jump, half
-        // travel (+113) lands at half the offset, ends clamp.
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(265, 91, 174, 410, 183, 16), 0);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(378, 91, 174, 410, 183, 16), 8);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 91, 174, 410, 183, 16), 16);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 91, 174, 410, 183, 16), 0);
-        let end = list_scrollbar(250, 600, 29, 16, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 174 + 410);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 91, 91, 174, 410, end.thumb_h, 16), 16);
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (240, 204, 380));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (204, 157, 17, 12));
+        // Grab at thumb centre (grab=78): no jump, half
+        // travel (+111) lands near half the offset, ends clamp.
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(282, 78, 204, 380, 157, 17), 0);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(393, 78, 204, 380, 157, 17), 8);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 78, 204, 380, 157, 17), 17);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 78, 204, 380, 157, 17), 0);
+        let end = list_scrollbar(250, 600, 29, 17, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 204 + 380);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 78, 78, 204, 380, end.thumb_h, 17), 17);
         // Track click pages one viewport of rows, or jumps.
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(580, 174, 410, 0, 16, 13, false), 13);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(184, 174, 410, 16, 16, 13, false), 3);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(379, 174, 410, 0, 16, 13, true), 8);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(580, 204, 380, 0, 17, 12, false), 12);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(214, 204, 380, 17, 17, 12, false), 5);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(394, 204, 380, 0, 17, 12, true), 8);
     }
 
     #[test]
@@ -1703,11 +1770,12 @@ mod tests {
         // Default: reserve 14+ceil(11x1.35)+8+4
         // = 41, so the token floor keeps the old
         // geometry exact (top 42, pill top 38,
-        // list top 178, 13 rows at h=600).
+        // list top 208 with four collections,
+        // 12 rows at h=600).
         let m = markhor_theme::Metrics::default();
         assert_eq!(collections_top(&m), 42);
-        assert_eq!(list_top(&m), 178);
-        assert_eq!(list_visible_rows(600, &m), 13);
+        assert_eq!(list_top(&m), 208);
+        assert_eq!(list_visible_rows(600, &m), 12);
         // font_size 17: reserve 14+ceil(17x1.35)
         // +8+4 = 49; pill top 45 clears the
         // heading line box (14..37) by spacing_sm.
@@ -1716,8 +1784,8 @@ mod tests {
         assert_eq!(collections_top(&big), 49);
         assert_eq!(collections_top(&big)
             - COLLECTION_PILL_OFFSET, 45);
-        assert_eq!(list_top(&big), 185);
-        assert_eq!(list_visible_rows(600, &big), 13);
+        assert_eq!(list_top(&big), 215);
+        assert_eq!(list_visible_rows(600, &big), 12);
         // A larger token is honoured; a smaller
         // one cannot reintroduce the overlap.
         let mut custom = m.clone();
@@ -1867,5 +1935,15 @@ mod tests {
         ];
         assert_eq!(user_files_of(&files, user), vec![&files[1]]);
         assert!(user_files_of(&files[..1], user).is_empty());
+    }
+
+    #[test]
+    fn favourite_toggle() {
+        let mut favs: Vec<String> = Vec::new();
+        assert!(toggle_favourite(&mut favs, "Inter"));
+        assert!(toggle_favourite(&mut favs, "DejaVu Sans"));
+        assert_eq!(favs, vec!["Inter".to_string(), "DejaVu Sans".to_string()]);
+        assert!(!toggle_favourite(&mut favs, "Inter"));
+        assert_eq!(favs, vec!["DejaVu Sans".to_string()]);
     }
 }

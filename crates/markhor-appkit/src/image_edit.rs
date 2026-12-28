@@ -171,15 +171,10 @@ fn fresh_temp_path(path: &Path) -> PathBuf {
 /// Pixel dimensions via ImageMagick `identify` (first frame only
 /// for multi-frame files).
 fn identify_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let out = std::process::Command::new("identify")
-        .args(["-format", "%w %h\n"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    // Batch B: bounded (was: unbounded wait).
+    let text = crate::hw_async::run_timed("identify",
+        &["-format", "%w %h\n", &path.to_string_lossy()],
+        std::time::Duration::from_secs(10)).ok()?;
     let mut parts = text.split_whitespace();
     let w: u32 = parts.next()?.parse().ok()?;
     let h: u32 = parts.next()?.parse().ok()?;
@@ -213,22 +208,16 @@ pub fn apply_image_edit(path: &Path, edit: &ImageEdit) -> Result<(), String> {
     };
     let args = build_args(edit, &ext, dims)?;
     let tmp = fresh_temp_path(path);
-    let output = std::process::Command::new("convert").arg(path).args(&args).arg(&tmp).output();
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("could not run ImageMagick convert: {}", e));
-        }
-    };
-    if !output.status.success() {
+    // Batch B: bounded convert (30 s for a large image).
+    let mut argv: Vec<String> = vec![path.to_string_lossy().to_string()];
+    argv.extend(args.iter().cloned());
+    argv.push(tmp.to_string_lossy().to_string());
+    let arg_refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+    if let Err(e) = crate::hw_async::run_timed("convert", &arg_refs,
+        std::time::Duration::from_secs(30)) {
         let _ = std::fs::remove_file(&tmp);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("ImageMagick convert failed ({})", output.status)
-        } else {
-            format!("ImageMagick convert failed: {}", stderr.chars().take(300).collect::<String>())
-        });
+        return Err(format!("ImageMagick convert failed: {}",
+            e.chars().take(300).collect::<String>()));
     }
     if std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) == 0 {
         let _ = std::fs::remove_file(&tmp);

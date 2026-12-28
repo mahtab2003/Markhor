@@ -15,6 +15,7 @@ pub use markhor_theme::{Metrics, Rgba, Theme};
 pub type Conn = markhor_x11::Conn;
 
 pub mod clipboard;
+pub mod hw_async;
 pub mod controls;
 pub mod image_edit;
 pub mod menu;
@@ -152,10 +153,22 @@ fn dock_reserve(m: &Metrics) -> i32 {
 /// "Move to Trash") and over the screen saver.
 pub fn mark_above(conn: &Conn, win: Window) {
     if let Ok(atoms) = markhor_x11::Atoms::load(conn) {
-        let _ = conn.change_property32(
-            PropMode::REPLACE, win, atoms.net_wm_state,
-            AtomEnum::ATOM, &[atoms.net_wm_state_above]);
+        mark_above_with_atoms(conn, win, &atoms);
+    } else {
+        let _ = conn.configure_window(win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     }
+}
+
+/// [`mark_above`] with caller-cached atoms. Batch B:
+/// Atoms::load interns ~40 atoms with a round-trip each;
+/// menu open did it three times (open, mark_above,
+/// push_level) — a visible chunk of "menus slow/glitch" on
+/// RDP. Long-lived hosts cache Atoms once and pass them in.
+pub fn mark_above_with_atoms(conn: &Conn, win: Window, atoms: &markhor_x11::Atoms) {
+    let _ = conn.change_property32(
+        PropMode::REPLACE, win, atoms.net_wm_state,
+        AtomEnum::ATOM, &[atoms.net_wm_state_above]);
     let _ = conn.configure_window(win,
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
 }
@@ -939,13 +952,12 @@ pub fn load_image_cached(path: &std::path::Path, px: i32) -> Option<cairo::Image
     let cache = dir.join(format!("{:x}-{}-{}-{}.png", h, mtime, size, px));
     if !cache.exists() {
         let geo = format!("{}x{}>", px, px);
-        let _ = std::process::Command::new("convert")
-            .arg(path)
-            .arg("-auto-orient")
-            .arg("-thumbnail")
-            .arg(geo)
-            .arg(&cache)
-            .status();
+        // Batch B: bounded convert (was: unbounded wait on
+        // the paint path for exotic formats).
+        let _ = crate::hw_async::run_timed("convert",
+            &[&path.to_string_lossy(), "-auto-orient", "-thumbnail",
+              &geo, &cache.to_string_lossy()],
+            std::time::Duration::from_secs(10));
     }
     if let Ok(mut f) = std::fs::File::open(&cache) {
         if let Ok(s) = cairo::ImageSurface::create_from_png(&mut f) {
@@ -962,7 +974,12 @@ pub fn load_image_cached(path: &std::path::Path, px: i32) -> Option<cairo::Image
 /// the notify-send binary, then gives up honestly (returns false).
 pub fn notify(app: &str, summary: &str, body: &str, icon: &str) -> bool {
     let attempt = (|| -> zbus::Result<u32> {
-        let conn = zbus::blocking::Connection::session()?;
+        // Batch B: bounded — a hung notification daemon must
+        // not freeze the calling app (was: zbus default 25 s
+        // method timeout + unbounded notify-send wait).
+        let conn = zbus::blocking::connection::Builder::session()?
+            .method_timeout(std::time::Duration::from_secs(3))
+            .build()?;
         let proxy = zbus::blocking::Proxy::new(
             &conn,
             "org.freedesktop.Notifications",
@@ -987,11 +1004,12 @@ pub fn notify(app: &str, summary: &str, body: &str, icon: &str) -> bool {
     if attempt.is_ok() {
         return true;
     }
-    std::process::Command::new("notify-send")
-        .args(["-a", app, "-i", icon, summary, body])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    crate::hw_async::run_timed(
+        "notify-send",
+        &["-a", app, "-i", icon, summary, body],
+        std::time::Duration::from_secs(3),
+    )
+    .is_ok()
 }
 
 // --- Drawing helpers -----------------------------------------------------------
@@ -1455,7 +1473,9 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
     }
     let kx = x as f64 + w as f64 * frac;
     markhor_render::set(ctx, t.colors.c(&t.colors.accent));
-    ctx.arc(kx, cy, 7.0, 0.0, std::f64::consts::TAU);
+    // Knob radius on the shared spacing scale (SM), matching
+    // the panel/Control Hub sliders (was 7 here, 8 there).
+    ctx.arc(kx, cy, crate::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
     let _ = ctx.fill();
     markhor_render::set(ctx, t.colors.c(&t.colors.surface));
     ctx.arc(kx, cy, 3.0, 0.0, std::f64::consts::TAU);

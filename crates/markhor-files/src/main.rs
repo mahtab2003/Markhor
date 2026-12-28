@@ -2,7 +2,7 @@
 //! markhor-files — Minder-style file manager. Places sidebar (with a
 //! draggable, persisted divider), clickable breadcrumbs, icon,
 //! column and gallery views, persisted favourites and tags, real
-//! PNG thumbnails, double-click to open (images and PDFs in
+//! image thumbnails (PNG/JPEG/WebP/GIF/BMP, contain-fit), double-click to open (images and PDFs in
 //! markhor-preview, everything else through xdg-open), and a working
 //! Trash: move-to-trash writes proper .trashinfo files, the Trash
 //! view restores items to their original path or empties.
@@ -212,6 +212,118 @@ fn sidebar_pitch(m: &markhor_theme::Metrics) -> i32 {
 fn sidebar_tag_pitch(m: &markhor_theme::Metrics) -> i32 {
     m.sidebar_row_height
 }
+
+/// Batch C file-row geometry — ONE definition for list,
+/// column and legacy list painting, from the theme's
+/// file_list_* family + spacing scale: 40 px pitch, 36 px
+/// selection bubble (pitch - spacing_xs), 30 px icon
+/// centred in the bubble at spacing_sm inset, name at
+/// icon + spacing_sm in 13 px text. (Was: 34 pitch, 30
+/// bubble, 22 icon, 11 text — icons starved beside text.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileRowGeom {
+    pitch: i32,
+    bubble_h: i32,
+    icon: i32,
+    icon_dx: i32,
+    icon_dy: i32,
+    text_dx: i32,
+}
+
+fn file_row_geom(m: &markhor_theme::Metrics) -> FileRowGeom {
+    let pitch = m.file_list_row_height.max(1);
+    let bubble_h = (pitch - m.spacing_xs.max(0)).max(1);
+    let icon = m.file_list_icon_size.clamp(1, bubble_h);
+    let icon_dx = m.spacing_sm.max(0);
+    FileRowGeom {
+        pitch,
+        bubble_h,
+        icon,
+        icon_dx,
+        icon_dy: (bubble_h - icon) / 2,
+        text_dx: icon_dx + icon + m.spacing_sm.max(0),
+    }
+}
+
+/// Grid cell for a user icon size: spacing_lg of air each
+/// side of the icon horizontally; spacing_md above it,
+/// spacing_sm to the label, two label lines below. The
+/// icon itself draws at the FULL chosen size (the old
+/// 0.82 optical shrink made a "64 px" slider paint 52 px).
+fn grid_cell(icon_size: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
+    let icon = icon_size.clamp(32, 96);
+    let label_h = (m.file_grid_label_size * 2.6).ceil() as i32;
+    (
+        icon + 2 * m.spacing_lg.max(0) + m.spacing_md.max(0),
+        m.spacing_md.max(0) + icon + m.spacing_sm.max(0) + label_h,
+    )
+}
+
+/// Contain-fit `iw`x`ih` into a `box_px` square: uniform
+/// scale (aspect preserved, never stretched), never
+/// upscaled past 1:1 so thumbnails stay crisp. Returns
+/// (drawn_w, drawn_h, scale).
+fn contain_size(iw: f64, ih: f64, box_px: f64) -> (f64, f64, f64) {
+    contain_size_rect(iw, ih, box_px, box_px)
+}
+
+/// Rectangular contain-fit, same rules (uniform scale,
+/// never past 1:1 — a small image stays its real size
+/// instead of blurring up to fill the card).
+fn contain_size_rect(iw: f64, ih: f64, bw: f64, bh: f64) -> (f64, f64, f64) {
+    if iw <= 0.0 || ih <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let scale = (bw / iw).min(bh / ih).min(1.0);
+    (iw * scale, ih * scale, scale)
+}
+
+/// Paint a thumbnail contain-fitted and centred in a
+/// rectangle, best-quality filter.
+fn draw_thumbnail_rect(ctx: &cairo::Context, img: &cairo::ImageSurface, x: f64, y: f64, bw: f64, bh: f64) {
+    let (dw, dh, scale) = contain_size_rect(img.width() as f64, img.height() as f64, bw, bh);
+    if scale <= 0.0 {
+        return;
+    }
+    ctx.save().unwrap();
+    ctx.translate(x + (bw - dw) / 2.0, y + (bh - dh) / 2.0);
+    ctx.scale(scale, scale);
+    let _ = ctx.set_source_surface(img, 0.0, 0.0);
+    ctx.source().set_filter(cairo::Filter::Best);
+    let _ = ctx.paint();
+    ctx.restore().unwrap();
+}
+
+/// Paint a thumbnail contain-fitted and centred in the
+/// box at (x, y, box_px, box_px), best-quality filter.
+fn draw_thumbnail_contain(ctx: &cairo::Context, img: &cairo::ImageSurface, x: f64, y: f64, box_px: f64) {
+    let (dw, dh, scale) = contain_size(img.width() as f64, img.height() as f64, box_px);
+    if scale <= 0.0 {
+        return;
+    }
+    ctx.save().unwrap();
+    ctx.translate(x + (box_px - dw) / 2.0, y + (box_px - dh) / 2.0);
+    ctx.scale(scale, scale);
+    let _ = ctx.set_source_surface(img, 0.0, 0.0);
+    ctx.source().set_filter(cairo::Filter::Best);
+    let _ = ctx.paint();
+    ctx.restore().unwrap();
+}
+
+/// Image extensions that get real thumbnails (decoded by
+/// the shared loader: PNG/JPEG/WebP in-process, the rest
+/// via its ImageMagick fallback — a missing decoder yields
+/// the type icon, never a broken tile).
+fn is_thumbnail_image(path: &Path) -> bool {
+    path.extension()
+        .map(|e| {
+            matches!(
+                e.to_string_lossy().to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
 /// Lead-in above each scrollable section header (the
 /// painted 6 px before Pinned/Smart/Locations/Tags).
 const SIDEBAR_SECTION_LEAD: i32 = 6;
@@ -398,10 +510,10 @@ fn files_text_geometry(
         // font_size 17, so the box is sw-48=142 at
         // the default sidebar.
         sidebar_section_max_w: (sw - 48).max(0) as f64,
-        // Place/Trash/tag labels start at 44 and box
-        // inside the selection bubble (ends sw-8)
-        // less a spacing_xs-scale inset.
-        sidebar_row_max_w: (sw - 44 - 12).max(0) as f64,
+        // Place/Trash/tag labels start at 48 (16 inset +
+        // 24 sidebar icon + spacing_sm) and box inside
+        // the selection bubble (ends sw-8) less inset.
+        sidebar_row_max_w: (sw - 48 - 12).max(0) as f64,
         size_max_w: (100 - spacing_sm.max(0)).max(0) as f64,
         kind_max_w: (100 - spacing_sm.max(0)).max(0) as f64,
         date_max_w:
@@ -1004,15 +1116,21 @@ fn folder_icon_for_path(path: &std::path::Path) -> &'static str {
 
 fn icon_name_for(entry: &Entry) -> &'static str {
     if entry.is_dir {
-        folder_icon_for_path(&entry.path)
-    } else if entry.path.extension().map(|x| x == "png" || x == "jpg" || x == "jpeg").unwrap_or(false) {
-        "image"
-    } else if entry.path.extension().map(|x| x == "txt" || x == "md").unwrap_or(false) {
-        "text"
-    } else if entry.path.extension().map(|x| x == "pdf").unwrap_or(false) {
-        "application-pdf"
-    } else {
-        "file"
+        return folder_icon_for_path(&entry.path);
+    }
+    // Case-insensitive: "PHOTO.JPG" is an image too (the
+    // old exact match sent it to the generic file icon).
+    let ext = entry.path.extension()
+        .map(|x| x.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => "image",
+        "txt" | "md" => "text",
+        "pdf" => "application-pdf",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "audio-x-generic",
+        "mp4" | "mkv" | "webm" | "mov" => "video-x-generic",
+        "zip" | "tar" | "gz" | "xz" | "7z" => "package-x-generic",
+        _ => "file",
     }
 }
 
@@ -1764,7 +1882,7 @@ struct Files {
     focused: Option<String>,
     last_click: (u64, i32, i32),
     hits: Vec<Hit>,
-    thumb_cache: std::collections::HashMap<PathBuf, Option<cairo::ImageSurface>>,
+    thumb_cache: std::collections::HashMap<(PathBuf, i32), Option<cairo::ImageSurface>>,
     /// Icon-grid scroll state (v0.0.8 scroll tokens): current and
     /// target pixel offsets (smooth scrolling eases between them),
     /// when the last wheel step happened (for the "when-scrolling"
@@ -4801,19 +4919,44 @@ impl Files {
         self.menu.open(&self.conn, rx, ry, items);
     }
 
-    fn thumbnail(&mut self, path: &Path) -> Option<cairo::ImageSurface> {
-        if let Some(c) = self.thumb_cache.get(path) {
+    /// Real thumbnail at up to `px` on the long edge, via
+    /// the shared image loader (PNG/JPEG/WebP in-process,
+    /// GIF/BMP via its fallback). Batch C: was PNG-only at
+    /// full resolution — JPEGs showed a generic icon and a
+    /// 12 MP PNG was decoded whole for a 52 px tile. 256 px
+    /// covers grid (<=96) and gallery strip at 2x+ for
+    /// crispness; Quick Peek/gallery preview ask for 1024.
+    fn thumbnail_sized(&mut self, path: &Path, px: i32) -> Option<cairo::ImageSurface> {
+        let key = (path.to_path_buf(), px);
+        if let Some(c) = self.thumb_cache.get(&key) {
             return c.clone();
         }
-        let result = if path.extension().map(|e| e == "png").unwrap_or(false) {
-            cairo::ImageSurface::create_from_png(&mut std::fs::File::open(path).ok()?).ok()
+        let result = if is_thumbnail_image(path) {
+            markhor_appkit::load_image_cached(path, px)
         } else {
             None
         };
         if self.thumb_cache.len() < 200 {
-            self.thumb_cache.insert(path.to_path_buf(), result.clone());
+            self.thumb_cache.insert(key, result.clone());
         }
         result
+    }
+
+    fn thumbnail(&mut self, path: &Path) -> Option<cairo::ImageSurface> {
+        self.thumbnail_sized(path, 256)
+    }
+
+    /// One entry's visual in a square box: real thumbnail
+    /// for images (contain-fit, centred), type/folder icon
+    /// otherwise. Shared by list, column and grid rows so
+    /// every view shows the same proportion.
+    fn draw_entry_visual(&mut self, ctx: &cairo::Context, e: &Entry, x: f64, y: f64, box_px: f64) {
+        let thumb = if e.is_dir { None } else { self.thumbnail(&e.path) };
+        if let Some(img) = thumb {
+            draw_thumbnail_contain(ctx, &img, x, y, box_px);
+        } else {
+            self.icons.draw_icon(ctx, icon_name_for(e), &e.name, x, y, box_px);
+        }
     }
 
     fn draw_tab_focus(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
@@ -5249,8 +5392,7 @@ impl Files {
     /// exactly as the old full repaint did.
     fn build_icon_layout(&mut self, m: &markhor_theme::Metrics, w: i32, h: i32, sw: i32, gy0: i32) {
         let gx0 = sw + m.spacing_lg;
-        let cell_w = self.icon_size + 64;
-        let cell_h = self.icon_size + 64;
+        let (cell_w, cell_h) = grid_cell(self.icon_size, m);
         let cols = ((w - gx0 - 8) / cell_w).max(1);
         let rows_total = (self.entries.len() as i32 + cols - 1) / cols;
         let content_h = rows_total * cell_h;
@@ -5333,7 +5475,7 @@ impl Files {
     fn build_list_layout(&mut self, m: &markhor_theme::Metrics, w: i32, h: i32, sw: i32, gy0: i32) {
         let gx0 = sw + m.spacing_lg;
         let order = self.display_order();
-        let row_h = 34;
+        let row_h = file_row_geom(m).pitch;
         let mut bands: Vec<RowBand> = Vec::new();
         let mut y = gy0 + 30;
         let mut last_group = String::new();
@@ -5535,7 +5677,7 @@ impl Files {
             cols.drain(0..(cols.len() - max_cols));
         }
         let bottom = h - 36;
-        let visible_rows = ((bottom - top) / 34).max(1) as usize;
+        let visible_rows = ((bottom - top) / file_row_geom(m).pitch).max(1) as usize;
         for (col_idx, (list_dir, selected_in_column, is_final)) in cols.into_iter().enumerate() {
             let x = gx0 + col_idx as i32 * (col_w + gap);
             let entries = if is_final { self.entries.clone() } else { read_entries_for(&list_dir, self.show_hidden) };
@@ -5701,24 +5843,26 @@ impl Files {
             markhor_render::draw_text_box(ctx, x as f64, (top + 18) as f64, col_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &self.empty_label(), true);
             return;
         }
+        let rg = file_row_geom(m);
         for (visible_idx, (entry_idx, entry)) in entries.iter().enumerate().skip(start).take(visible_rows).enumerate() {
-            let y = top + visible_idx as i32 * 34;
+            let y = top + visible_idx as i32 * rg.pitch;
             let is_selected = selected_row == Some(entry_idx) || (is_final && self.selection.contains(&entry_idx));
             if is_selected {
-                markhor_render::fill_rounded(ctx, x as f64, y as f64, col_w as f64, 30.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                markhor_render::fill_rounded(ctx, x as f64, y as f64, col_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
             }
-            self.icons.draw_icon(ctx, icon_name_for(entry), &entry.name, (x + 8) as f64, (y + 4) as f64, 22.0);
+            let entry = entry.clone();
+            self.draw_entry_visual(ctx, &entry, (x + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
             if is_final && self.rename.as_ref().map(|(ri, _)| *ri) == Some(entry_idx) {
-                self.draw_rename_field(ctx, m, t, x + 38, y + 2, col_w - 46, 26);
+                self.draw_rename_field(ctx, m, t, x + rg.text_dx - 2, y + 2, col_w - rg.text_dx - 6, rg.bubble_h - 4);
             } else {
-                markhor_render::draw_text_box_vcenter(ctx, (x + 40) as f64, y as f64, (col_w - 76) as f64, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, false);
+                markhor_render::draw_text_box_vcenter(ctx, (x + rg.text_dx) as f64, y as f64, (col_w - rg.text_dx - 36) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, false);
             }
             if self.favourites.contains(&entry.path) {
-                markhor_render::draw_text_box_vcenter(ctx, (x + col_w - 36) as f64, y as f64, 16.0, 30.0, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", true);
+                markhor_render::draw_text_box_vcenter(ctx, (x + col_w - 36) as f64, y as f64, 16.0, rg.bubble_h as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", true);
             }
             if let Some(tag) = self.tags_for(&entry.path).first() {
                 markhor_render::set(ctx, tag_color(tag));
-                ctx.arc((x + col_w - 14) as f64, (y + 15) as f64, 4.5, 0.0, std::f64::consts::TAU);
+                ctx.arc((x + col_w - 14) as f64, (y + rg.bubble_h / 2) as f64, 4.5, 0.0, std::f64::consts::TAU);
                 let _ = ctx.fill();
             }
             let action = if is_final {
@@ -5726,24 +5870,16 @@ impl Files {
             } else {
                 format!("colpath:{}", entry.path.to_string_lossy())
             };
-            self.hits.push(Hit { x, y, w: col_w, h: 30, action });
+            self.hits.push(Hit { x, y, w: col_w, h: rg.bubble_h, action });
         }
     }
 
     fn paint_gallery_preview(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, selected: usize, preview_x: i32, preview_y: i32, preview_w: i32, preview_h: i32) {
         let Some(entry) = self.entries.get(selected).cloned() else { return };
         markhor_render::fill_rounded(ctx, preview_x as f64, preview_y as f64, preview_w as f64, preview_h as f64, m.card_radius, t.colors.c(&t.colors.surface).with_alpha(0.5));
-        let thumb = if entry.is_dir { None } else { self.thumbnail(&entry.path) };
+        let thumb = if entry.is_dir { None } else { self.thumbnail_sized(&entry.path, 1024) };
         if let Some(img) = thumb {
-            let iw = img.width() as f64;
-            let ih = img.height() as f64;
-            let scale = ((preview_w - 32) as f64 / iw).min((preview_h - 32) as f64 / ih).min(3.0);
-            ctx.save().unwrap();
-            ctx.translate(preview_x as f64 + (preview_w as f64 - iw * scale) / 2.0, preview_y as f64 + (preview_h as f64 - ih * scale) / 2.0);
-            ctx.scale(scale, scale);
-            let _ = ctx.set_source_surface(&img, 0.0, 0.0);
-            let _ = ctx.paint();
-            ctx.restore().unwrap();
+            draw_thumbnail_rect(ctx, &img, (preview_x + m.spacing_lg) as f64, (preview_y + m.spacing_lg) as f64, (preview_w - 2 * m.spacing_lg) as f64, (preview_h - 2 * m.spacing_lg) as f64);
         } else {
             self.icons.draw_icon(ctx, icon_name_for(&entry), &entry.name, preview_x as f64 + preview_w as f64 / 2.0 - 56.0, preview_y as f64 + preview_h as f64 / 2.0 - 56.0, 112.0);
         }
@@ -5782,24 +5918,13 @@ impl Files {
         if entry_idx == selected || self.selection.contains(&entry_idx) {
             markhor_render::fill_rounded(ctx, x as f64, strip_y as f64, item_w as f64, item_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
         }
-        let thumb = if entry.is_dir { None } else { self.thumbnail(&entry.path) };
-        if let Some(img) = thumb {
-            let iw = img.width() as f64;
-            let ih = img.height() as f64;
-            let scale = (52.0 / iw).min(52.0 / ih).min(1.0);
-            ctx.save().unwrap();
-            ctx.translate(x as f64 + (item_w as f64 - iw * scale) / 2.0, strip_y as f64 + 12.0 + (52.0 - ih * scale) / 2.0);
-            ctx.scale(scale, scale);
-            let _ = ctx.set_source_surface(&img, 0.0, 0.0);
-            let _ = ctx.paint();
-            ctx.restore().unwrap();
-        } else {
-            self.icons.draw_icon(ctx, icon_name_for(&entry), &entry.name, (x + item_w / 2 - 26) as f64, (strip_y + 12) as f64, 52.0);
-        }
+        // 64 px visual (was 52 in a 104-wide item),
+        // spacing_sm from the top, label spacing_sm below.
+        self.draw_entry_visual(ctx, &entry, (x + item_w / 2 - 32) as f64, (strip_y + m.spacing_sm) as f64, 64.0);
         if self.favourites.contains(&entry.path) {
             markhor_render::draw_text_box(ctx, (x + 10) as f64, (strip_y + 8) as f64, (item_w - 20).max(0) as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", false);
         }
-        markhor_render::draw_text_box(ctx, (x + 8) as f64, (strip_y + 74) as f64, (item_w - 16) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, true);
+        markhor_render::draw_text_box(ctx, (x + m.spacing_sm) as f64, (strip_y + m.spacing_sm + 64 + m.spacing_sm) as f64, (item_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, true);
         self.hits.push(Hit { x, y: strip_y, w: item_w, h: item_h, action: format!("entry:{}", entry_idx) });
     }
 
@@ -5872,53 +5997,34 @@ impl Files {
             }
             RowKind::Icon(cells) => {
                 let (cell_w, cell_h) = (self.layout.cell_w, self.layout.cell_h);
+                let inset = m.spacing_xs.max(0);
                 for &(i, cell_x) in cells {
                     let Some(e) = self.entries.get(i).cloned() else { continue };
                     if self.selection.contains(&i) {
-                        markhor_render::fill_rounded(ctx, (cell_x + 2) as f64, (y + 2) as f64, (cell_w - 12) as f64, (cell_h - 10) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+                        markhor_render::fill_rounded(ctx, (cell_x + inset) as f64, (y + inset) as f64, (cell_w - 2 * inset) as f64, (cell_h - 2 * inset) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
                     }
-                    let icon_opt = (self.icon_size as f64 * 0.82).round();
-                    let icon_x = cell_x as f64 + ((cell_w - 8) as f64 - icon_opt) / 2.0;
-                    let icon_y = y as f64 + 12.0;
+                    // Full chosen size, centred in the cell,
+                    // spacing_md from the top (grid_cell).
+                    let icon_px = self.icon_size.clamp(32, 96) as f64;
+                    let icon_x = cell_x as f64 + (cell_w as f64 - icon_px) / 2.0;
+                    let icon_y = y as f64 + m.spacing_md.max(0) as f64;
                     if self.favourites.contains(&e.path) {
-                        markhor_render::draw_text_box(ctx, (cell_x + 10) as f64, (y + 8) as f64, (cell_w - 20).max(0) as f64, &m.font_family, 14.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "\u{2605}", false);
+                        markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, (y + m.spacing_sm) as f64, (cell_w - 2 * m.spacing_sm).max(0) as f64, &m.font_family, 14.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "\u{2605}", false);
                     }
                     for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
-                        let dot_x = cell_x + cell_w - 26 - tag_idx as i32 * 13;
+                        let dot_x = cell_x + cell_w - m.spacing_md - tag_idx as i32 * 13;
                         markhor_render::set(ctx, tag_color(tag));
-                        ctx.arc(dot_x as f64, (y + 14) as f64, 4.5, 0.0, std::f64::consts::TAU);
+                        ctx.arc(dot_x as f64, (y + m.spacing_md) as f64, 4.5, 0.0, std::f64::consts::TAU);
                         let _ = ctx.fill();
                     }
-                    let thumb = if e.is_dir { None } else { self.thumbnail(&e.path) };
-                    if let Some(img) = thumb {
-                        let iw = img.width() as f64;
-                        let ih = img.height() as f64;
-                        let scale = (icon_opt / iw).min(icon_opt / ih).min(1.0);
-                        ctx.save().unwrap();
-                        ctx.translate(cell_x as f64 + ((cell_w - 8) as f64 - iw * scale) / 2.0, icon_y + (icon_opt - ih * scale) / 2.0);
-                        ctx.scale(scale, scale);
-                        let _ = ctx.set_source_surface(&img, 0.0, 0.0);
-                        let _ = ctx.paint();
-                        ctx.restore().unwrap();
-                    } else {
-                        let icon = if e.is_dir {
-                            folder_icon_for_path(&e.path)
-                        } else if e.path.extension().map(|x| x == "png" || x == "jpg").unwrap_or(false) {
-                            "image"
-                        } else if e.path.extension().map(|x| x == "txt" || x == "md").unwrap_or(false) {
-                            "text"
-                        } else {
-                            "file"
-                        };
-                        self.icons.draw_icon(ctx, icon, &e.name, icon_x, icon_y, icon_opt);
-                    }
-                    let label_y = icon_y + icon_opt + 8.0;
+                    self.draw_entry_visual(ctx, &e, icon_x, icon_y, icon_px);
+                    let label_y = icon_y + icon_px + m.spacing_sm.max(0) as f64;
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                        self.draw_rename_field(ctx, m, t, cell_x + 8, label_y as i32 - 2, cell_w - 24, 24);
+                        self.draw_rename_field(ctx, m, t, cell_x + m.spacing_sm, label_y as i32 - 2, cell_w - 2 * m.spacing_sm, 24);
                     } else {
-                        markhor_render::draw_text_box(ctx, (cell_x + 8) as f64, label_y, (cell_w - 24) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
+                        markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
                     }
-                    self.hits.push(Hit { x: cell_x + 2, y: y + 2, w: cell_w - 12, h: cell_h - 10, action: format!("entry:{}", i) });
+                    self.hits.push(Hit { x: cell_x + inset, y: y + inset, w: cell_w - 2 * inset, h: cell_h - 2 * inset, action: format!("entry:{}", i) });
                 }
             }
             RowKind::List(i) => {
@@ -5928,27 +6034,28 @@ impl Files {
                     let content_w = self.w - gx0 - 16;
                     let date_w = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, "Dec 14 2026, 14:51").0.round() as i32;
                     let name_w = list_name_w(content_w, date_w);
+                    let rg = file_row_geom(m);
                     if self.selection.contains(&i) {
-                        markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, 30.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                     }
-                    self.icons.draw_icon(ctx, icon_name_for(&e), &e.name, (gx0 + 8) as f64, (y + 4) as f64, 22.0);
+                    self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                        self.draw_rename_field(ctx, m, t, gx0 + 38, y + 2, name_w - 44, 26);
+                        self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4);
                     } else {
-                        markhor_render::draw_text_box_vcenter(ctx, (gx0 + 40) as f64, y as f64, (name_w - 46) as f64, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
+                        markhor_render::draw_text_box_vcenter(ctx, (gx0 + rg.text_dx) as f64, y as f64, (name_w - rg.text_dx - 6) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
                     }
                     let size = if e.is_dir { "\u{2014}".to_string() } else { fmt_bytes(e.size) };
                     let ft = files_text_geometry(self.w, self.sidebar_w, m.spacing_lg, m.spacing_sm, date_w);
-                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 8) as f64, y as f64, ft.size_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size, false);
+                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 8) as f64, y as f64, ft.size_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size, false);
                     let kind = if e.is_dir { "Folder".to_string() } else { e.path.extension().map(|x| x.to_string_lossy().to_uppercase()).unwrap_or_else(|| "File".into()) };
-                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
-                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
+                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
+                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
                     for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
                         markhor_render::set(ctx, tag_color(tag));
-                        ctx.arc((gx0 + name_w - 14 - tag_idx as i32 * 13) as f64, (y + 15) as f64, 4.5, 0.0, std::f64::consts::TAU);
+                        ctx.arc((gx0 + name_w - 14 - tag_idx as i32 * 13) as f64, (y + rg.bubble_h / 2) as f64, 4.5, 0.0, std::f64::consts::TAU);
                         let _ = ctx.fill();
                     }
-                    self.hits.push(Hit { x: gx0, y, w: content_w, h: 30, action: format!("entry:{}", i) });
+                    self.hits.push(Hit { x: gx0, y, w: content_w, h: rg.bubble_h, action: format!("entry:{}", i) });
                 }
             }
         }
@@ -5984,8 +6091,8 @@ impl Files {
                 if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", label)).unwrap_or(false)).unwrap_or(false) {
                     markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
                 }
-                self.icons.draw_icon(&ctx, folder_icon_for_path(&path), &label, 16.0, (y + 5) as f64, 20.0);
-                markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                self.icons.draw_icon(&ctx, folder_icon_for_path(&path), &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 self.hits.push(Hit { x: 8, y, w: sw - 16, h: row_h, action: format!("place:{}", label) });
                 y += pitch;
             }
@@ -6031,8 +6138,8 @@ impl Files {
                         if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", path.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                             markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
                         }
-                        self.icons.draw_icon(&ctx, if path.is_dir() { folder_icon_for_path(&path) } else { "file" }, &label, 16.0, (y + 5) as f64, 20.0);
-                        markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, (sw - 56) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                        self.icons.draw_icon(&ctx, if path.is_dir() { folder_icon_for_path(&path) } else { "file" }, &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                        markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                         side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("favgo:{}", path.to_string_lossy()));
                     }
                     y += pitch;
@@ -6054,7 +6161,7 @@ impl Files {
                 // it; the empty row says "None yet"
                 // and fits whole.
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
-                    markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "None yet", false);
+                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "None yet", false);
                     side_hit(&mut self.hits, 8, y, sw - 16, row_h, "smart-new".into());
                 }
                 y += pitch;
@@ -6065,8 +6172,8 @@ impl Files {
                         if active {
                             markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                         }
-                        self.icons.draw_icon(&ctx, "folder", &def.name, 16.0, (y + 5) as f64, 20.0);
-                        markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, (sw - 56) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
+                        self.icons.draw_icon(&ctx, "folder", &def.name, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                        markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
                         side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("smart:{}", idx));
                     }
                     y += pitch;
@@ -6084,8 +6191,8 @@ impl Files {
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", TRASH_PLACE)).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
                     }
-                    self.icons.draw_icon(&ctx, "trash", TRASH_PLACE, 16.0, (y + 5) as f64, 20.0);
-                    markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), TRASH_PLACE, false);
+                    self.icons.draw_icon(&ctx, "trash", TRASH_PLACE, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), TRASH_PLACE, false);
                     side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("place:{}", TRASH_PLACE));
                 }
                 y += pitch;
@@ -6099,8 +6206,8 @@ impl Files {
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", mp.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
                     }
-                    self.icons.draw_icon(&ctx, "drive-removable-media", &label, 16.0, (y + 5) as f64, 20.0);
-                    markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, (sw - 82) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                    self.icons.draw_icon(&ctx, "drive-removable-media", &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 86) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                     side_hit(&mut self.hits, 8, y, sw - 44, row_h, format!("favgo:{}", mp.to_string_lossy()));
                     markhor_render::draw_text_box_vcenter(&ctx, (sw - 34) as f64, y as f64, 22.0, row_h as f64, &m.font_family, 13.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "⏏", true);
                     side_hit(&mut self.hits, sw - 36, y, 26, row_h, format!("eject:{}", mp.to_string_lossy()));
@@ -6119,9 +6226,9 @@ impl Files {
                         markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                     }
                     markhor_render::set(&ctx, tag_color(tag));
-                    ctx.arc(26.0, (y + 14) as f64, 6.0, 0.0, std::f64::consts::TAU);
+                    ctx.arc(28.0, (y + 14) as f64, 6.0, 0.0, std::f64::consts::TAU);
                     let _ = ctx.fill();
-                    markhor_render::draw_text_box_vcenter(&ctx, 44.0, y as f64, ft.sidebar_row_max_w, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), tag, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), tag, false);
                     side_hit(&mut self.hits, 8, y, sw - 16, 28, format!("tagfilter:{}", tag));
                 }
                 y += sidebar_tag_pitch(m);
@@ -7037,7 +7144,7 @@ impl Files {
     }
     fn grid_cols(&self) -> i32 {
         let gx0 = self.sidebar_w + self.theme.metrics.spacing_lg;
-        let cell_w = self.icon_size + 64;
+        let cell_w = grid_cell(self.icon_size, &self.theme.metrics).0;
         ((self.w - gx0 - 8) / cell_w).max(1)
     }
 
@@ -9043,16 +9150,9 @@ impl Files {
                     let (size, count) = dir_stats(&e.path);
                     markhor_render::draw_text_box(ctx, (bx + 24) as f64, (body_y + 30) as f64, (bw - 48) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Folder — {} items, {}", count, fmt_bytes(size)), true);
                 } else if ["png", "jpg", "jpeg", "gif", "bmp", "webp"].contains(&ext.as_str()) {
-                    let thumb = self.thumbnail(&e.path);
+                    let thumb = self.thumbnail_sized(&e.path, 1024);
                     if let Some(img) = thumb {
-                        let (iw, ih) = (img.width() as f64, img.height() as f64);
-                        let scale = ((bw - 64) as f64 / iw).min(body_h as f64 / ih).min(4.0);
-                        ctx.save().unwrap();
-                        ctx.translate(bx as f64 + (bw as f64 - iw * scale) / 2.0, body_y as f64 + (body_h as f64 - ih * scale) / 2.0);
-                        ctx.scale(scale, scale);
-                        let _ = ctx.set_source_surface(&img, 0.0, 0.0);
-                        let _ = ctx.paint();
-                        ctx.restore().unwrap();
+                        draw_thumbnail_rect(ctx, &img, (bx + 32) as f64, body_y as f64, (bw - 64) as f64, body_h as f64);
                     } else {
                         self.icons.draw_icon(ctx, "image", &e.name, (bx + bw / 2 - 64) as f64, (body_y + body_h / 2 - 64) as f64, 128.0);
                     }
@@ -9282,9 +9382,10 @@ impl Files {
         ctx.rectangle(self.sidebar_w as f64, (top + 25) as f64, (w - self.sidebar_w) as f64, (h - top - 61).max(0) as f64);
         ctx.clip();
         let order = self.display_order();
-        // v0.0.31 T3: 34px rows, 30px bubble, icon inset 8,
-        // text inset 40 (>=8 from bubble edge, 10 after icon).
-        let row_h = 34;
+        // Batch C: same file_row_geom as the scene list
+        // painter (40 pitch, 36 bubble, 30 icon, 13 text).
+        let rg = file_row_geom(m);
+        let row_h = rg.pitch;
         let mut y = top + 30 - self.scroll;
         let mut last_group = String::new();
         for &i in &order {
@@ -9301,25 +9402,25 @@ impl Files {
             }
             if y + row_h > top + 24 && y < h - 36 {
                 if self.selection.contains(&i) {
-                    markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, 30.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
                 }
-                self.icons.draw_icon(ctx, icon_name_for(&e), &e.name, (gx0 + 8) as f64, (y + 4) as f64, 22.0);
+                self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                 if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                    self.draw_rename_field(ctx, m, t, gx0 + 38, y + 2, name_w - 44, 26);
+                    self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4);
                 } else {
-                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + 40) as f64, y as f64, (name_w - 46) as f64, 30.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
+                    markhor_render::draw_text_box_vcenter(ctx, (gx0 + rg.text_dx) as f64, y as f64, (name_w - rg.text_dx - 6) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
                 }
                 let size = if e.is_dir { "—".to_string() } else { fmt_bytes(e.size) };
-                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 8) as f64, y as f64, ft.size_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size, false);
+                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 8) as f64, y as f64, ft.size_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &size, false);
                 let kind = if e.is_dir { "Folder".to_string() } else { e.path.extension().map(|x| x.to_string_lossy().to_uppercase()).unwrap_or_else(|| "File".into()) };
-                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
-                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
+                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
+                markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
                 for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
                     markhor_render::set(ctx, tag_color(tag));
-                    ctx.arc((gx0 + name_w - 14 - tag_idx as i32 * 13) as f64, (y + 15) as f64, 4.5, 0.0, std::f64::consts::TAU);
+                    ctx.arc((gx0 + name_w - 14 - tag_idx as i32 * 13) as f64, (y + rg.bubble_h / 2) as f64, 4.5, 0.0, std::f64::consts::TAU);
                     let _ = ctx.fill();
                 }
-                self.hits.push(Hit { x: gx0, y, w: content_w, h: 30, action: format!("entry:{}", i) });
+                self.hits.push(Hit { x: gx0, y, w: content_w, h: rg.bubble_h, action: format!("entry:{}", i) });
             }
             y += row_h;
         }
@@ -11831,12 +11932,12 @@ mod tests {
     fn files_text_bound_geometry() {
         // Default 980x680, sidebar 190: canonical
         // labels fit whole (Documents ~95 at
-        // font_size 17 in the 134 row box, Smart
+        // font_size 17 in the 130 row box, Smart
         // Folders in the 132 section box, Date
         // Modified + arrow in the 164 date box).
         let ft = files_text_geometry(980, 190, 16, 8, 121);
         assert_eq!(ft.sidebar_section_max_w, 142.0);
-        assert_eq!(ft.sidebar_row_max_w, 134.0);
+        assert_eq!(ft.sidebar_row_max_w, 130.0);
         assert_eq!(ft.size_max_w, 92.0);
         assert_eq!(ft.kind_max_w, 92.0);
         assert_eq!(ft.date_max_w, 164.0);
@@ -11852,9 +11953,9 @@ mod tests {
         assert_eq!(list_name_w(758, 121), 386);
         let ft = files_text_geometry(640, 140, 16, 8, 171);
         assert_eq!(ft.sidebar_section_max_w, 92.0);
-        assert_eq!(ft.sidebar_row_max_w, 84.0);
+        assert_eq!(ft.sidebar_row_max_w, 80.0);
         assert_eq!(ft.date_max_w, 100.0);
-        assert!(140.0 - 44.0 - ft.sidebar_row_max_w >= 12.0);
+        assert!(140.0 - 48.0 - ft.sidebar_row_max_w >= 12.0);
         // Degenerate sizes never go negative.
         let ft = files_text_geometry(320, 140, 16, 8, 171);
         assert!(ft.date_max_w >= 0.0 && ft.content_max_w >= 0.0);
@@ -12150,5 +12251,37 @@ mod tests {
                 assert_eq!(fmt_unix_time(secs), String::from_utf8_lossy(&o.stdout).trim());
             }
         }
+    }
+
+    #[test]
+    fn batch_c_file_row_grid_and_contain_geometry() {
+        let m = markhor_theme::Metrics::default();
+        // List/column row: 40 pitch, 36 bubble, 30 icon
+        // centred (dy 3) at spacing_sm, text at 46.
+        let rg = file_row_geom(&m);
+        assert_eq!((rg.pitch, rg.bubble_h, rg.icon), (40, 36, 30));
+        assert_eq!((rg.icon_dx, rg.icon_dy, rg.text_dx), (8, 3, 46));
+        assert!(rg.icon as f64 >= 2.0 * m.file_list_text_size);
+        // Grid: full icon size in the cell (64 -> 108x116),
+        // label space below, cell grows with the slider.
+        assert_eq!(grid_cell(64, &m), (108, 116));
+        assert_eq!(grid_cell(32, &m).0, 76);
+        assert_eq!(grid_cell(96, &m).0, 140);
+        assert!(grid_cell(96, &m).1 > grid_cell(32, &m).1);
+        // Contain: aspect preserved, never stretched,
+        // never upscaled (crisp).
+        assert_eq!(contain_size(400.0, 200.0, 100.0), (100.0, 50.0, 0.25));
+        assert_eq!(contain_size(200.0, 400.0, 100.0), (50.0, 100.0, 0.25));
+        assert_eq!(contain_size(40.0, 20.0, 100.0), (40.0, 20.0, 1.0));
+        assert_eq!(contain_size(0.0, 20.0, 100.0), (0.0, 0.0, 0.0));
+        assert_eq!(contain_size_rect(800.0, 600.0, 400.0, 400.0), (400.0, 300.0, 0.5));
+        // Thumbnail types + case-insensitive icon names.
+        assert!(is_thumbnail_image(Path::new("/a/PHOTO.JPG")));
+        assert!(is_thumbnail_image(Path::new("/a/x.webp")));
+        assert!(!is_thumbnail_image(Path::new("/a/x.pdf")));
+        let e = Entry { name: "PHOTO.JPG".into(), path: PathBuf::from("/a/PHOTO.JPG"), is_dir: false, size: 1, mtime: 0 };
+        assert_eq!(icon_name_for(&e), "image");
+        let e = Entry { name: "song.MP3".into(), path: PathBuf::from("/a/song.MP3"), is_dir: false, size: 1, mtime: 0 };
+        assert_eq!(icon_name_for(&e), "audio-x-generic");
     }
 }

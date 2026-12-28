@@ -159,6 +159,33 @@ fn duration_of(path: &std::path::Path) -> f64 {
     0.0
 }
 
+/// Playback speeds offered in the memo context menu.
+const PLAY_SPEEDS: [f64; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+
+/// ffplay audio-filter argument for a playback speed:
+/// None at 1x (no filter), else an atempo chain (atempo
+/// accepts 0.5..=100 in modern ffmpeg; the offered range
+/// is well inside). Unknown speeds clamp to the nearest
+/// offered one so a stale value cannot break playback.
+fn speed_filter(speed: f64) -> Option<String> {
+    let nearest = PLAY_SPEEDS.iter()
+        .min_by(|a, b| (*a - speed).abs().partial_cmp(&(*b - speed).abs()).unwrap())
+        .copied().unwrap_or(1.0);
+    if (nearest - 1.0).abs() < f64::EPSILON {
+        None
+    } else {
+        Some(format!("atempo={}", nearest))
+    }
+}
+
+fn speed_label(speed: f64) -> String {
+    if speed == speed.trunc() {
+        format!("{}x", speed as i64)
+    } else {
+        format!("{}x", speed)
+    }
+}
+
 fn fmt_dur(s: f64) -> String {
     let s = s.round() as i64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -363,6 +390,9 @@ struct Memos {
     rec_started: std::time::Instant,
     rec_path: Option<std::path::PathBuf>,
     playing: Option<Child>,
+    /// Playback speed multiplier (PLAY_SPEEDS), session
+    /// state; applies to the next Play press.
+    play_speed: f64,
     selected: Option<usize>,
     f_rename: String,
     f_rename_c: usize,
@@ -1314,15 +1344,20 @@ impl Memos {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                self.playing = Command::new("ffplay")
-                    .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                let mut cmd = Command::new("ffplay");
+                cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);
+                if let Some(f) = speed_filter(self.play_speed) {
+                    cmd.args(["-af", &f]);
+                }
+                self.playing = cmd
                     .arg(&memo.path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
                     .ok();
-                self.status = format!("Playing {}", memo.name);
+                self.status = format!("Playing {} at {}", memo.name, speed_label(self.play_speed));
+                println!("VOICEMEMOS_PLAY name={} speed={}", memo.name, self.play_speed);
             }
         } else if let Some(i) = action.strip_prefix("del:") {
             if let Some(memo) = i.parse::<usize>().ok().and_then(|i| self.memos.get(i)) {
@@ -1350,6 +1385,13 @@ impl Memos {
             y,
             vec![
                 MenuItem::new("Play", "ctx:play"),
+                MenuItem::submenu("Playback Speed", PLAY_SPEEDS.iter()
+                    .map(|sp| MenuItem::checked(
+                        &speed_label(*sp),
+                        &format!("ctx:speed:{}", sp),
+                        (self.play_speed - sp).abs() < f64::EPSILON,
+                    ))
+                    .collect()),
                 MenuItem::new("Rename", "ctx:rename"),
                 MenuItem::new("Export to Downloads", "ctx:export"),
                 MenuItem::new("Trim…", "ctx:trim"),
@@ -1365,6 +1407,15 @@ impl Memos {
         let Some(i) = self.menu_memo else { return };
         match action {
             "ctx:play" => self.act(&format!("play:{}", i)),
+            _ if action.starts_with("ctx:speed:") => {
+                if let Ok(sp) = action["ctx:speed:".len()..].parse::<f64>() {
+                    if PLAY_SPEEDS.contains(&sp) {
+                        self.play_speed = sp;
+                        self.status = format!("Playback speed {}", speed_label(sp));
+                        println!("VOICEMEMOS_SPEED speed={}", sp);
+                    }
+                }
+            }
             "ctx:rename" => {
                 self.select(i);
                 self.focus = 1;
@@ -1626,6 +1677,7 @@ fn main() {
         rec_started: std::time::Instant::now(),
         rec_path: None,
         playing: None,
+        play_speed: 1.0,
         selected: None,
         f_rename: String::new(),
         f_rename_c: 0,
@@ -2094,5 +2146,19 @@ mod tests {
         // Original untouched.
         assert!((duration_of(&src) - 4.0).abs() < 0.2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_speed_filter_and_labels() {
+        assert_eq!(speed_filter(1.0), None);
+        assert_eq!(speed_filter(0.5).as_deref(), Some("atempo=0.5"));
+        assert_eq!(speed_filter(1.5).as_deref(), Some("atempo=1.5"));
+        assert_eq!(speed_filter(2.0).as_deref(), Some("atempo=2"));
+        // Off-menu values clamp to the nearest offered speed.
+        assert_eq!(speed_filter(1.4).as_deref(), Some("atempo=1.5"));
+        assert_eq!(speed_filter(9.0).as_deref(), Some("atempo=2"));
+        assert_eq!(speed_label(0.75), "0.75x");
+        assert_eq!(speed_label(1.0), "1x");
+        assert_eq!(speed_label(2.0), "2x");
     }
 }

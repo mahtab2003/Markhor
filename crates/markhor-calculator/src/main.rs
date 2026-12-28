@@ -3,7 +3,7 @@
 //!
 //! A macOS-style calculator: display with the live expression and
 //! result, the standard 5x4 pad (plus a scientific row: sqrt, x²,
-//! pi, parentheses), full keyboard support, and a history column.
+//! pi, parentheses, Ans = last result), full keyboard support, and a history column.
 //! Evaluation is markhor_core::calc — the exact engine Moonlight uses.
 //!
 //! Convert mode (Ctrl/Cmd+U, Convert menu, or the panel toggle)
@@ -27,7 +27,7 @@ use markhor_theme::{LiveTheme, Metrics, Theme};
 // --- Scientific evaluator (v0.0.17): deg/rad trig, factorial
 // postfix, log/ln/roots/powers. markhor_core::calc stays the
 // Moonlight engine; Calculator needs the wider grammar.
-struct P { c: Vec<char>, i: usize, deg: bool }
+struct P { c: Vec<char>, i: usize, deg: bool, ans: Option<f64> }
 impl P {
     fn ws(&mut self){ while self.i<self.c.len() && self.c[self.i]==' ' {self.i+=1;} }
     fn peek(&mut self)->Option<char>{ self.ws(); self.c.get(self.i).copied() }
@@ -47,6 +47,9 @@ impl P {
                     match name.as_str(){
                         "pi"=>return Some(std::f64::consts::PI),
                         "e"=>return Some(std::f64::consts::E),
+                        // Ans: the last "=" result. No result
+                        // yet = invalid expression, honestly.
+                        "ans"=>return self.ans,
                         _=>{
                             if self.peek()!=Some('('){return None;} self.i+=1;
                             let a=self.expr()?; if self.peek()!=Some(')'){return None;} self.i+=1;
@@ -71,9 +74,10 @@ impl P {
         }
     }
 }
-fn eval(expr:&str,deg:bool)->Option<f64>{
+fn eval(expr:&str,deg:bool)->Option<f64>{ eval_ans(expr,deg,None) }
+fn eval_ans(expr:&str,deg:bool,ans:Option<f64>)->Option<f64>{
     if expr.trim().is_empty(){return None;}
-    let mut p=P{c:expr.chars().collect(),i:0,deg};
+    let mut p=P{c:expr.chars().collect(),i:0,deg,ans};
     let v=p.expr()?; p.ws();
     if p.i!=p.c.len()||!v.is_finite(){None}else{Some(v)}
 }
@@ -426,6 +430,10 @@ struct Calc {
     scientific: bool,
     deg: bool,
     memory: f64,
+    /// Last "=" result, usable as `ans` in expressions
+    /// (Ans key on the scientific pad, or type a-n-s).
+    /// Persisted with history/memory.
+    ans: Option<f64>,
     // Convert mode. conv_cat indexes convert::CATEGORIES;
     // CATEGORIES.len() is Currency. conv_units remembers the
     // (from, to) pair per category id, currency included.
@@ -444,12 +452,12 @@ struct Calc {
 }
 
 impl Calc {
-    fn result(&self) -> Option<f64> { eval(&self.expr, self.deg) }
+    fn result(&self) -> Option<f64> { eval_ans(&self.expr, self.deg, self.ans) }
     fn save(&self) {
         let fx = self.fx.as_ref().map(|fx| serde_json::json!({
             "date": fx.date, "extra_date": fx.extra_date,
             "fetched_at": self.fx_fetched_at, "rates": fx.rates}));
-        let v = serde_json::json!({"history": self.history, "memory": self.memory,
+        let v = serde_json::json!({"history": self.history, "memory": self.memory, "ans": self.ans,
             "scientific": self.scientific, "deg": self.deg,
             "convert_mode": self.convert_mode, "conv_category": self.conv_cat_id(),
             "conv_units": self.conv_units.iter().map(|(k, (a, b))| (k.clone(), vec![a.clone(), b.clone()])).collect::<std::collections::BTreeMap<_, _>>(),
@@ -822,6 +830,7 @@ impl Calc {
                         self.history.remove(0);
                     }
                     self.hist_scroll = 0;
+                    self.ans = Some(v);
                     self.expr = fmt(v);
                     self.just_evaluated = true;
                     self.save();
@@ -872,6 +881,17 @@ impl Calc {
                 }
                 self.expr.push_str("pi");
                 self.just_evaluated = false;
+            }
+            "ans" => {
+                if self.ans.is_none() {
+                    self.status = "No answer yet — press = first".into();
+                } else {
+                    if self.just_evaluated {
+                        self.expr.clear();
+                    }
+                    self.expr.push_str("ans");
+                    self.just_evaluated = false;
+                }
             }
             _ => {
                 // Digits, dot, operators, parentheses.
@@ -975,7 +995,7 @@ impl Calc {
         {
             let b = Bounds::new(0, 0, (g.margin + g.pad_w + g.margin).min(w), 150.min(h));
             let ctl = self.ctl_fp(b);
-            let (expr, deg, memory) = (self.expr.clone(), self.deg, self.memory);
+            let (expr, deg, memory, ans) = (self.expr.clone(), self.deg, self.memory, self.ans);
             let scientific = self.scientific;
             let conv = (self.convert_mode, self.conv_cat, self.conv_input.clone(),
                         self.conv_pair(), self.fx_fetching, self.fx_fetched_at,
@@ -983,7 +1003,7 @@ impl Calc {
                         self.fx.as_ref().map(|f| f.extra_date.clone()).unwrap_or_default(),
                         self.fx.as_ref().map(|f| f.rates.len()).unwrap_or(0));
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
-                v.u64(ctl).str(&expr).bool(deg).f64(memory).bool(scientific)
+                v.u64(ctl).str(&expr).bool(deg).f64(memory).f64(ans.unwrap_or(f64::NAN)).bool(scientific)
                     .bool(conv.0).u64(conv.1 as u64).str(&conv.2)
                     .str(&conv.3.0).str(&conv.3.1).bool(conv.4)
                     .i64(conv.5).str(&conv.6).str(&conv.7).u64(conv.8 as u64);
@@ -1238,6 +1258,12 @@ impl Calc {
                     layout[i].0, 114, layout[i].1, label,
                     *action == "sci:toggle" && self.scientific, action, dis, &m, &t);
             }
+            if self.memory == 0.0 {
+                if let Some(a) = self.ans {
+                    let ans_line = format!("Ans = {}", fmt(a));
+                    markhor_render::draw_text_box(&ctx, pad_scale(272, &g) as f64, 24.0, mem_label_max_w(pad_scale(272, &g), 16 + pad_w, m.spacing_md), &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.accent), &ans_line, false);
+                }
+            }
             if self.memory != 0.0 {
                 let mem_line = format!("M = {}", fmt(self.memory));
                 let (line_w, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &mem_line);
@@ -1329,7 +1355,7 @@ impl Calc {
             if self.scientific {
                 let sx = g.sx;
                 markhor_render::draw_text(&ctx, sx as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Scientific");
-                let keys: [(&str,&str); 18] = [("sin","sin("),("cos","cos("),("tan","tan("),("sin⁻¹","asin("),("cos⁻¹","acos("),("tan⁻¹","atan("),("log","log("),("ln","ln("),("√","√"),("x²","x²"),("x^y","^"),("10^x","10^x"),("e^x","exp("),("1/x","1/x"),("x!","x!"),("π","π"),("e","e"),(if self.deg {"Deg"} else {"Rad"},"deg:toggle")];
+                let keys: [(&str,&str); 18] = [("sin","sin("),("cos","cos("),("tan","tan("),("sin⁻¹","asin("),("cos⁻¹","acos("),("tan⁻¹","atan("),("log","log("),("ln","ln("),("√","√"),("x²","x²"),("x^y","^"),("10^x","10^x"),("e^x","exp("),("1/x","1/x"),("x!","x!"),("π","π"),("Ans","ans"),(if self.deg {"Deg"} else {"Rad"},"deg:toggle")];
                 for (i,(label,action)) in keys.iter().enumerate() {
                     let x = sx + (i % 3) as i32 * (g.sci_key_w + 6);
                     let y = SCI_TOP + (i / 3) as i32 * g.sci_pitch;
@@ -1584,6 +1610,7 @@ fn main() {
         scientific,
         deg: saved.get("deg").and_then(|v| v.as_bool()).unwrap_or(true),
         memory: saved.get("memory").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ans: saved.get("ans").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
         status: String::new(),
         menu,
         clip,
@@ -1989,5 +2016,17 @@ mod tests {
         assert_eq!(272.0 + mem_label_max_w(272, 336, 12), 324.0);
         assert_eq!(mem_label_max_w(272, 284, 12), 0.0);
         assert_eq!(mem_label_max_w(272, 200, 12), 0.0);
+    }
+
+    #[test]
+    fn ans_variable() {
+        assert_eq!(eval_ans("ans*2+1", true, Some(10.0)), Some(21.0));
+        assert_eq!(eval_ans("ans^2", true, Some(3.0)), Some(9.0));
+        assert_eq!(eval_ans("sqrt(ans)", true, Some(16.0)), Some(4.0));
+        // No answer yet: invalid, not silently zero.
+        assert_eq!(eval_ans("ans+1", true, None), None);
+        assert_eq!(eval("ans+1", true), None);
+        // ans is a value, not a function.
+        assert_eq!(eval_ans("ans(2)", true, Some(3.0)), None);
     }
 }

@@ -2376,23 +2376,26 @@ impl Wm {
         if init_fs { self.set_fullscreen(win, true); }
         else if init_max { self.set_maximised(win, true); }
         self.grab_ctrl_q(win, &client.class);
-        // v0.1.4 stage 2 window open: scale+rise geometry
-        // (window_open_scale_delta x intensity, centred,
-        // plus the popover rise). Covers EVERY app — first-
-        // party and foreign — in the WM, comp-on and comp-off
-        // alike, no alpha and no broken margins. Small
-        // utility windows and off-Place maps stay instant.
-        if on_current && !init_fs && !init_max && client.w >= 200 && client.h >= 140 {
+        // Window open (2026-12-28 real-HW defect: animations
+        // came from a corner, not the Dock icon): grow out of
+        // the app's Dock icon rect — or a rect centred in the
+        // Dock bar when it has no tile yet — to the final
+        // frame. Covers first-party and foreign apps, comp-on
+        // and comp-off. Small/utility/off-Place maps and
+        // Reduce Motion (zero duration inside
+        // start_geometry_anim) stay instant; intensity 0 also
+        // disables it, as before.
+        if on_current && !init_fs && !init_max && !client.above
+            && client.w >= 200 && client.h >= 140
+        {
             let m = &self.theme.metrics;
-            let d = (m.window_open_scale_delta * m.effective_intensity()).clamp(0.0, 0.2);
-            if d > 0.001 {
-                let tb2 = self.tb_for(&client);
-                let (fw, fh) = (client.w as f64, (client.h + tb2 as u32) as f64);
-                let (sw2, sh2) = ((fw * (1.0 - d)).max(1.0), (fh * (1.0 - d)).max(1.0));
-                let rise = (m.popover_entrance_offset as f64 * m.effective_intensity()).round() as i32;
-                let from = (client.x + ((fw - sw2) / 2.0).round() as i32,
-                            client.y - tb2 + ((fh - sh2) / 2.0).round() as i32 + rise,
-                            sw2.round() as u32, sh2.round() as u32);
+            if m.window_open_scale_delta * m.effective_intensity() > 0.001
+                && m.animations_on() {
+                let (icon, class, source) = self.dock_anim_rect(win);
+                let from = (icon.0, icon.1,
+                            icon.2.max(1) as u32, icon.3.max(1) as u32);
+                println!("OPEN_ANIM class={} x={} y={} source={}",
+                         class, icon.0 + icon.2 / 2, icon.1 + icon.3 / 2, source);
                 self.start_geometry_anim(win, from, "open");
             }
         }
@@ -2773,7 +2776,7 @@ impl Wm {
                         ctx.rectangle(0.0, 0.0, w as f64, tb as f64);
                         let _ = ctx.fill();
                         if !square {
-                            markhor_render::stroke_rounded(ctx, 0.5, 0.5, w as f64 - 1.0, fh as f64 - 1.0, m.window_radius, t.colors.c(&t.colors.border).with_alpha(1.0), 1.0);
+                            markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, fh as f64, m.window_radius, t.colors.c(&t.colors.border).with_alpha(1.0), 1.0);
                         }
                     } else {
                         ctx.save().unwrap();
@@ -2785,7 +2788,7 @@ impl Wm {
                         // 4-6; the stroke is drawn whole and the
                         // node raster clips it, so no segment is
                         // ever double-painted).
-                        markhor_render::stroke_rounded(ctx, 0.5, 0.5, w as f64 - 1.0, fh as f64 - 1.0, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+                        markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, fh as f64, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
                     }
                     // Bottom hairline.
                     markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
@@ -2873,7 +2876,7 @@ impl Wm {
                             _ => (1, fh - r - 1),
                         };
                         ctx.translate(-ox as f64, -oy as f64);
-                        markhor_render::stroke_rounded(ctx, 0.5, 0.5, w as f64 - 1.0, fh as f64 - 1.0, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+                        markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, fh as f64, m.window_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
                     }
                 }
                 _ => {}
@@ -3262,47 +3265,59 @@ impl Wm {
         self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced())
     }
 
-    /// v0.0.19 genie/scale target: the centre of this app's Dock
-    /// icon, as published by markhor-dock in the root property
-    /// _MARKHOR_DOCK_ICON_CENTERS (lines "key\tx\ty", keyed by
-    /// WM_CLASS/instance plus pinned id/label/exec aliases, at
-    /// resting — unmagnified — geometry). There was no prior
-    /// Dock→WM position IPC (_NET_WM_ICON is the app's icon
-    /// image, not a position), so the Dock publishes and the WM
-    /// reads it fresh at minimise/restore start. Returns
-    /// (centre, class) or None when the Dock has no icon for the
-    /// app (show_running off + unpinned, Dock not running yet).
-    fn dock_icon_centre(&self, win: Window) -> Option<((i32, i32), String)> {
+    /// Dock icon rect for a window (2026-12-28: animations
+    /// originate from the icon rect, not a corner/centre).
+    /// Reads _MARKHOR_DOCK_ICON_RECTS published by markhor-dock
+    /// (resting geometry, keyed by id/label/exec/entry/
+    /// StartupWMClass/WM_CLASS/instance), falling back to the
+    /// older _MARKHOR_DOCK_ICON_CENTERS payload. Identity
+    /// resolution is normalised with a browser-family fallback
+    /// (PWA window -> browser icon) in wmcore. Returns
+    /// (rect, class) or None when the Dock has no tile.
+    fn dock_icon_rect(&self, win: Window) -> Option<((i32, i32, i32, i32), String)> {
         let (instance, class) = markhor_x11::window_class(&self.conn, win);
-        let key = if !class.is_empty() { class } else { instance.clone() };
+        let key = if !class.is_empty() { class.clone() } else { instance.clone() };
         if key.is_empty() {
             return None;
         }
-        let atom = self.conn.intern_atom(false, b"_MARKHOR_DOCK_ICON_CENTERS").ok()?.reply().ok()?.atom;
-        let reply = self
-            .conn
-            .get_property(false, self.root, atom, AtomEnum::ANY, 0, 16384)
-            .ok()?
-            .reply()
-            .ok()?;
-        let text = String::from_utf8_lossy(&reply.value);
-        for want in [key.as_str(), instance.as_str()] {
-            if want.is_empty() {
-                continue;
+        let read = |name: &[u8]| -> Option<String> {
+            let atom = self.conn.intern_atom(false, name).ok()?.reply().ok()?.atom;
+            let reply = self.conn
+                .get_property(false, self.root, atom, AtomEnum::ANY, 0, 16384)
+                .ok()?.reply().ok()?;
+            Some(String::from_utf8_lossy(&reply.value).into_owned())
+        };
+        if let Some(text) = read(b"_MARKHOR_DOCK_ICON_RECTS") {
+            let rects = wmcore::parse_dock_icon_rects(&text);
+            if let Some(r) = wmcore::dock_rect_for_identity(&rects, &instance, &class) {
+                return Some((r, key));
             }
-            for line in text.lines() {
-                let mut parts = line.split('\t');
-                let (Some(k), Some(xs), Some(ys)) = (parts.next(), parts.next(), parts.next()) else {
-                    continue;
-                };
-                if k.eq_ignore_ascii_case(want) {
-                    if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
-                        return Some(((x, y), key.clone()));
-                    }
-                }
+        }
+        if let Some(text) = read(b"_MARKHOR_DOCK_ICON_CENTERS") {
+            let rects = wmcore::parse_dock_icon_centres(
+                &text, self.theme.metrics.dock_icon_size);
+            if let Some(r) = wmcore::dock_rect_for_identity(&rects, &instance, &class) {
+                return Some((r, key));
             }
         }
         None
+    }
+
+    /// Animation origin/target rect for a window: its Dock
+    /// icon rect, or — no tile — a rect centred in the Dock
+    /// bar. Never a screen corner, never the bare bottom edge.
+    /// Returns (rect, class, source).
+    fn dock_anim_rect(&self, win: Window) -> ((i32, i32, i32, i32), String, &'static str) {
+        if let Some((r, class)) = self.dock_icon_rect(win) {
+            return (r, class, "dock");
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = &self.theme.metrics;
+        let r = wmcore::fallback_dock_rect(
+            sw as i32, sh as i32, m.dock_icon_size, m.dock_padding,
+            m.dock_dot_row_height, m.dock_bottom_margin);
+        let (instance, class) = markhor_x11::window_class(&self.conn, win);
+        (r, if !class.is_empty() { class } else { instance }, "fallback")
     }
 
     fn set_minimised(&mut self, win: Window, on: bool) {
@@ -3323,7 +3338,6 @@ impl Wm {
             self.set_minimised_now(win, on);
             return;
         }
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let tb = self.tb_for(&c);
         // Minimise effect (dock.toml, Settings → Desktop & Dock):
         // "scale" shrinks the frame toward a small rect at the Dock
@@ -3334,28 +3348,20 @@ impl Wm {
             .and_then(|v| v.as_str())
             .unwrap_or("scale")
             .to_string();
-        // v0.0.19: genie AND scale target the app's own Dock icon
-        // centre (shared dock_rect code); slide keeps the window's
-        // x/width by definition and sinks to the icon's y. Unknown
-        // icon (no Dock entry) falls back to bottom-centre.
-        let icon = self.dock_icon_centre(win);
-        let (target_cx, target_cy, source) = match &icon {
-            Some(((x, y), _)) => (*x, *y, "dock"),
-            None => (sw as i32 / 2, sh as i32 - 3, "fallback"),
-        };
-        let class = icon
-            .as_ref()
-            .map(|(_, k)| k.clone())
-            .unwrap_or_else(|| {
-                let (instance, class) = markhor_x11::window_class(&self.conn, win);
-                if !class.is_empty() { class } else { instance }
-            });
+        // Genie/scale/restore target the app's own Dock icon
+        // RECT; slide keeps the window's x/width and sinks to
+        // the icon's bottom. Unknown icon falls back to a
+        // rect centred in the Dock bar (never a corner).
+        let (icon, class, source) = self.dock_anim_rect(win);
         let dock_rect = if effect == "slide" {
-            (c.x, target_cy - 3, c.w, 6u32)
+            (c.x, icon.1 + icon.3 - 6, c.w, 6u32)
         } else if effect == "genie" {
-            (target_cx - 24, target_cy - 3, 48u32, 6u32)
+            // Pour into the icon: full icon width, squashed
+            // to a slit at the icon's bottom edge.
+            (icon.0, icon.1 + icon.3 - 6, icon.2.max(1) as u32, 6u32)
         } else {
-            (target_cx - 40, target_cy - 3, 80u32, 6u32)
+            // Scale: shrink into the icon rect itself.
+            (icon.0, icon.1, icon.2.max(1) as u32, icon.3.max(1) as u32)
         };
         println!(
             "GENIE_TARGET class={} x={} y={} source={}",
@@ -3718,8 +3724,9 @@ impl Wm {
         } else {
             markhor_theme::ease_out_cubic(t)
         };
-        let li = |f: i32, t2: i32| f + ((t2 - f) as f64 * e) as i32;
-        let lu = |f: u32, t2: u32| (f as f64 + (t2 as f64 - f as f64) * e).max(1.0) as u32;
+        // Integer-rounded frames (wmcore::lerp_rect): the old
+        // truncating lerp left fractional geometry that made
+        // borders shimmer/pixelate mid-animation.
         let rect = if a.genie {
             // Per-component easing (see Anim::genie): width and x
             // funnel on a smoothstep; height squash is delayed to
@@ -3728,20 +3735,15 @@ impl Wm {
             let ss = |u: f64| u * u * (3.0 - 2.0 * u);
             let ew = ss(t);
             let eh = ss(((t - 0.35) / 0.65).clamp(0.0, 1.0));
-            let w = (a.from.2 as f64 + (a.to.2 as f64 - a.from.2 as f64) * ew).max(1.0) as u32;
-            let h = (a.from.3 as f64 + (a.to.3 as f64 - a.from.3 as f64) * eh).max(1.0) as u32;
-            let x = a.from.0 + ((a.to.0 - a.from.0) as f64 * ew) as i32;
+            let w = (a.from.2 as f64 + (a.to.2 as f64 - a.from.2 as f64) * ew).round().max(1.0) as u32;
+            let h = (a.from.3 as f64 + (a.to.3 as f64 - a.from.3 as f64) * eh).round().max(1.0) as u32;
+            let x = a.from.0 + ((a.to.0 - a.from.0) as f64 * ew).round() as i32;
             let bottom_from = a.from.1 + a.from.3 as i32;
             let bottom_to = a.to.1 + a.to.3 as i32;
-            let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh) as i32;
+            let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh).round() as i32;
             (x, bottom - h as i32, w, h)
         } else {
-            (
-                li(a.from.0, a.to.0),
-                li(a.from.1, a.to.1),
-                lu(a.from.2, a.to.2),
-                lu(a.from.3, a.to.3),
-            )
+            wmcore::lerp_rect(a.from, a.to, e)
         };
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
         if let Some(c) = self.clients.get(&win).cloned() {
@@ -5126,7 +5128,7 @@ impl Wm {
             let base = t.colors.c(&t.colors.surface);
             markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
                 m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base.with_alpha(1.0) });
-            markhor_render::stroke_rounded(&ctx, 0.5, 0.5, w as f64 - 1.0, h as f64 - 1.0,
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
                 m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
             let cell = 96i32;
             let cols = ((w - 24) / cell).max(1);
@@ -5136,8 +5138,8 @@ impl Wm {
                 if i == sel {
                     markhor_render::fill_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, 100.0,
                         m.window_radius, t.colors.c(&t.colors.accent).with_alpha(0.22));
-                    markhor_render::stroke_rounded(&ctx, cx as f64 + 2.5, cy as f64 + 0.5, (cell - 5) as f64, 99.0,
-                        m.window_radius, t.colors.c(&t.colors.accent), 1.5);
+                    markhor_render::stroke_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, 100.0,
+                        m.window_radius, t.colors.c(&t.colors.accent), 2.0);
                 }
                 self.icons.draw_icon_app(&ctx, &c.class, &c.title, "",
                     cx as f64 + (cell as f64 - 56.0) / 2.0, cy as f64 + 8.0, 56.0);

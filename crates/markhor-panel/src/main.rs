@@ -150,14 +150,43 @@ fn sep() -> Item {
 /// list (check = connected, click toggles connect/
 /// disconnect), Settings. An empty scan is an honest
 /// disabled row, never a fake network.
+/// Batch B: dropdown shown instantly from cache; while the
+/// first scan is in flight (or after it timed out) the list
+/// area says so honestly instead of the menu freezing on
+/// nmcli/bluetoothctl/pactl.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuData {
+    Ready,
+    Loading,
+    TimedOut,
+}
+
+fn loading_row(kind: &str, data: MenuData) -> Item {
+    let label = match (kind, data) {
+        ("wifi", MenuData::TimedOut) => "Wi-Fi scan timed out — NetworkManager not responding",
+        ("bluetooth", MenuData::TimedOut) => "Bluetooth scan timed out — BlueZ not responding",
+        ("sound", MenuData::TimedOut) => "Sound query timed out — audio server not responding",
+        ("wifi", _) => "Scanning for networks\u{2026}",
+        ("bluetooth", _) => "Scanning for devices\u{2026}",
+        _ => "Loading\u{2026}",
+    };
+    Item { label: label.into(), action: "".into(), enabled: false }
+}
+
 fn wifi_menu_items(on: bool, nets: &[markhor_core::WifiNetwork]) -> Vec<Item> {
+    wifi_menu_items_state(on, nets, MenuData::Ready)
+}
+
+fn wifi_menu_items_state(on: bool, nets: &[markhor_core::WifiNetwork], data: MenuData) -> Vec<Item> {
     let mut items = vec![Item {
         label: if on { "Turn Wi-Fi Off".into() } else { "Turn Wi-Fi On".into() },
         action: "wifi-toggle".into(),
         enabled: true,
     }];
     items.push(sep());
-    if nets.is_empty() {
+    if data != MenuData::Ready && nets.is_empty() {
+        items.push(loading_row("wifi", data));
+    } else if nets.is_empty() {
         items.push(Item {
             label: if on { "No networks found".into() } else { "Wi-Fi is off".into() },
             action: "".into(),
@@ -186,13 +215,19 @@ fn wifi_menu_items(on: bool, nets: &[markhor_core::WifiNetwork]) -> Vec<Item> {
 /// (check = connected; click disconnects / connects /
 /// pairs), Settings.
 fn bt_menu_items(on: bool, devs: &[markhor_core::BtDevice]) -> Vec<Item> {
+    bt_menu_items_state(on, devs, MenuData::Ready)
+}
+
+fn bt_menu_items_state(on: bool, devs: &[markhor_core::BtDevice], data: MenuData) -> Vec<Item> {
     let mut items = vec![Item {
         label: if on { "Turn Bluetooth Off".into() } else { "Turn Bluetooth On".into() },
         action: "bt-toggle".into(),
         enabled: true,
     }];
     items.push(sep());
-    if devs.is_empty() {
+    if data != MenuData::Ready && devs.is_empty() {
+        items.push(loading_row("bluetooth", data));
+    } else if devs.is_empty() {
         items.push(Item {
             label: if on { "No devices found".into() } else { "Bluetooth is off".into() },
             action: "".into(),
@@ -222,7 +257,14 @@ fn bt_menu_items(on: bool, devs: &[markhor_core::BtDevice]) -> Vec<Item> {
 /// Sound dropdown items (pure): volume slider row, mute
 /// toggle, output devices (check = default), Settings.
 fn sound_menu_items(volume: Option<i32>, muted: bool, sinks: &[(String, String, bool)]) -> Vec<Item> {
+    sound_menu_items_state(volume, muted, sinks, MenuData::Ready)
+}
+
+fn sound_menu_items_state(volume: Option<i32>, muted: bool, sinks: &[(String, String, bool)], data: MenuData) -> Vec<Item> {
     let mut items = Vec::new();
+    if volume.is_none() && data != MenuData::Ready {
+        items.push(loading_row("sound", data));
+    }
     match volume {
         Some(vol) => {
             let vol = vol.clamp(0, 100);
@@ -237,7 +279,11 @@ fn sound_menu_items(volume: Option<i32>, muted: bool, sinks: &[(String, String, 
                 enabled: true,
             });
         }
-        None => items.push(Item { label: "No output control".into(), action: "".into(), enabled: false }),
+        None => {
+            if data == MenuData::Ready {
+                items.push(Item { label: "No output control".into(), action: "".into(), enabled: false });
+            }
+        }
     }
     if !sinks.is_empty() {
         items.push(sep());
@@ -367,6 +413,30 @@ struct Panel {
     /// In-flight async backend action (connect/pair/toggle
     /// run off-thread so the bar never freezes).
     pending: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    /// Batch B stale-while-revalidate caches: menu-open and
+    /// status refresh read these instantly; workers refresh
+    /// nmcli/bluetoothctl/pactl/probe data off-thread with
+    /// deadlines. (Was: synchronous wifi_list/bt_devices/
+    /// sound_sinks/probes on the click path, no timeout.)
+    wifi_cache: markhor_appkit::hw_async::Swr<Vec<markhor_core::WifiNetwork>>,
+    bt_cache: markhor_appkit::hw_async::Swr<(Vec<markhor_core::BtDevice>, Option<bool>)>,
+    sound_cache: markhor_appkit::hw_async::Swr<(Option<i32>, bool, Vec<(String, String, bool)>)>,
+    status_cache: markhor_appkit::hw_async::Swr<Vec<StatusItem>>,
+    /// .desktop scan cache keyed by apps::scan_stamp,
+    /// re-stamped at most every 2 s (was: full scan on every
+    /// focus change and every menu open).
+    apps_cache: Option<(u64, std::time::Instant, Vec<markhor_core::apps::AppEntry>)>,
+    /// Interned once (was: intern_atom round-trip per use).
+    app_menu_atom: Atom,
+    menu_action_atom: Atom,
+    /// Built-menus cache key: rebuild only when the active
+    /// app / published menus / theme actually changed, not
+    /// on every hover switch along the bar.
+    menus_key: String,
+    /// Latest-wins volume applier (debounced, off-thread,
+    /// timed pactl) — drags no longer fork pactl on the UI
+    /// thread per motion tick.
+    slider_applier: markhor_appkit::hw_async::LatestWins,
     /// In-progress volume-slider drag (pct, last apply).
     drag_slider: Option<(i32, std::time::Instant)>,
     /// panel.toml mtime last applied (config sync poll).
@@ -449,6 +519,68 @@ fn now_clock(items: &PanelItems) -> String {
     format!("{} {:2} {}  {}", WD[p.wday], p.d, MO[(p.m - 1) as usize], time)
 }
 
+/// Worker-thread fetchers for the SWR caches (Batch B).
+/// These are the ONLY panel paths that fork nmcli /
+/// bluetoothctl / pactl for reading state, and they never
+/// run on the UI thread.
+fn fetch_wifi_nets() -> Vec<markhor_core::WifiNetwork> {
+    let mut nets = markhor_core::wifi_list();
+    nets.sort_by(|a, b| {
+        b.active.cmp(&a.active).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid))
+    });
+    nets
+}
+
+fn fetch_bt_devs() -> (Vec<markhor_core::BtDevice>, Option<bool>) {
+    let mut devs = markhor_core::bt_devices();
+    devs.sort_by(|a, b| {
+        b.connected.cmp(&a.connected).then(b.paired.cmp(&a.paired)).then(a.name.cmp(&b.name))
+    });
+    let powered = match markhor_core::probe::bluetooth() {
+        markhor_core::probe::Probe::Available(v) => v.get("powered").and_then(|p| p.as_bool()),
+        markhor_core::probe::Probe::Unavailable(_) => None,
+    };
+    (devs, powered)
+}
+
+fn fetch_sound() -> (Option<i32>, bool, Vec<(String, String, bool)>) {
+    let sinks = markhor_core::sound_sinks();
+    (markhor_core::sound_volume(), markhor_core::sound_muted(), sinks)
+}
+
+fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
+    let mut items = Vec::new();
+    if cfg.battery {
+        if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
+            if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
+                if p >= 0 {
+                    items.push(StatusItem { kind: "battery", label: format!("{}%", p), dim: false });
+                }
+            }
+        }
+    }
+    if cfg.wifi {
+        if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::wifi() {
+            let ssid = v.get("ssid").and_then(|s| s.as_str()).unwrap_or("");
+            items.push(StatusItem { kind: "wifi", label: String::new(), dim: ssid.is_empty() });
+        }
+    }
+    if cfg.bluetooth {
+        if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::bluetooth() {
+            let powered = v.get("powered").and_then(|p| p.as_bool());
+            items.push(StatusItem { kind: "bluetooth", label: String::new(), dim: powered == Some(false) });
+        }
+    }
+    if cfg.sound {
+        let volume = markhor_core::sound_volume();
+        if volume.is_some() || markhor_core::probe::sound().available() {
+            let dim = markhor_core::sound_muted() || volume == Some(0);
+            items.push(StatusItem { kind: "sound", label: String::new(), dim });
+        }
+    }
+    items
+}
+
 impl Panel {
     fn bar_h(&self) -> i32 {
         self.theme.metrics.panel_height
@@ -463,7 +595,7 @@ impl Panel {
             return;
         }
         let (instance, class) = markhor_x11::window_class(&self.conn, self.active_win);
-        let apps = markhor_core::apps::scan();
+        let apps = self.apps_cached();
         for a in &apps {
             let exec0 = a.exec.first().map(|s| s.rsplit('/').next().unwrap_or(s.as_str())).unwrap_or("");
             if a.id.eq_ignore_ascii_case(&class)
@@ -475,13 +607,13 @@ impl Panel {
                 break;
             }
         }
-        let atom = self
-            .conn
-            .intern_atom(false, b"_MARKHOR_APP_MENU")
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.atom)
-            .unwrap_or(0);
+        if self.app_menu_atom == 0 {
+            self.app_menu_atom = self.conn
+                .intern_atom(false, b"_MARKHOR_APP_MENU")
+                .ok().and_then(|c| c.reply().ok())
+                .map(|r| r.atom).unwrap_or(0);
+        }
+        let atom = self.app_menu_atom;
         if atom == 0 {
             return;
         }
@@ -513,6 +645,28 @@ impl Panel {
         }
     }
 
+    /// Cached .desktop scan (Batch B): re-stamp at most
+    /// every 2 s, rescan only when the stamp changed.
+    fn apps_cached(&mut self) -> Vec<markhor_core::apps::AppEntry> {
+        let fresh = self.apps_cache.as_ref()
+            .map(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(2))
+            .unwrap_or(false);
+        if !fresh {
+            let stamp = markhor_core::apps::scan_stamp();
+            let unchanged = self.apps_cache.as_ref()
+                .map(|(s0, _, _)| *s0 == stamp).unwrap_or(false);
+            if unchanged {
+                if let Some((_, at, _)) = &mut self.apps_cache {
+                    *at = std::time::Instant::now();
+                }
+            } else {
+                self.apps_cache = Some((stamp, std::time::Instant::now(),
+                    markhor_core::apps::scan()));
+            }
+        }
+        self.apps_cache.as_ref().map(|(_, _, a)| a.clone()).unwrap_or_default()
+    }
+
     fn active_app_name(&mut self) {
         let wins = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_active_window);
         let w = wins.first().copied().unwrap_or(0);
@@ -529,7 +683,7 @@ impl Panel {
         // WM_CLASS ("Xfce4-terminal"). Fallback chain: the .desktop
         // entry's Name= (matched by id / Exec basename) -> a title
         // that looks like a bare app name -> the prettified class.
-        let apps = markhor_core::apps::scan();
+        let apps = self.apps_cached();
         self.active_name =
             match markhor_core::apps::display_name_for_class(&apps, &instance, &class) {
                 Some(name) => name,
@@ -553,40 +707,96 @@ impl Panel {
         self.refresh_app_menus();
     }
 
+    /// Batch B: status items from the SWR cache — probes
+    /// (nmcli/bluetoothctl/pactl forks inside markhor-core)
+    /// run on a worker; the bar keeps showing the stale
+    /// items and poll_caches swaps in the fresh set.
     fn refresh_status(&mut self) {
         self.items_cfg = load_panel_items();
-        let mut items = Vec::new();
-        if self.items_cfg.battery {
-            if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
-                if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
-                    if p >= 0 {
-                        items.push(StatusItem { kind: "battery", label: format!("{}%", p), dim: false });
-                    }
+        let cfg = self.items_cfg.clone();
+        self.status_cache.refresh_if_stale(move || fetch_status_items(&cfg));
+        if let Some(items) = self.status_cache.get() {
+            self.status_items = items.clone();
+        }
+    }
+
+    /// Force status + dropdown caches to revalidate (after
+    /// an action changed backend state). Stale values stay
+    /// on screen; nothing blocks.
+    fn invalidate_hw_caches(&mut self) {
+        self.status_cache.invalidate();
+        self.wifi_cache.invalidate();
+        self.bt_cache.invalidate();
+        self.sound_cache.invalidate();
+        self.refresh_status();
+        self.refresh_hw_cache_for_open_menu();
+    }
+
+    fn refresh_hw_cache_for_open_menu(&mut self) {
+        match self.dropdown_kind.as_deref() {
+            Some("wifi") => { self.wifi_cache.refresh_if_stale(fetch_wifi_nets); }
+            Some("bluetooth") => { self.bt_cache.refresh_if_stale(fetch_bt_devs); }
+            Some("sound") => { self.sound_cache.refresh_if_stale(fetch_sound); }
+            _ => {}
+        }
+    }
+
+    /// Collect finished cache fetches + slider applies.
+    /// Called every loop pass; redraws only on change.
+    fn poll_caches(&mut self) {
+        let mut bar_dirty = false;
+        if self.status_cache.poll() {
+            if let Some(items) = self.status_cache.get() {
+                self.status_items = items.clone();
+            }
+            bar_dirty = true;
+        }
+        let wifi_changed = self.wifi_cache.poll();
+        let bt_changed = self.bt_cache.poll();
+        let sound_changed = self.sound_cache.poll();
+        for (key, pct, res) in self.slider_applier.poll_results() {
+            match res {
+                Ok(_) => panel_log("sound-volume", &format!("pct={} applied", pct)),
+                Err(e) => {
+                    panel_log("sound-volume", &format!("pct={} error {}", pct, e));
+                    self.sound_cache.invalidate();
+                    self.sound_cache.refresh_if_stale(fetch_sound);
                 }
             }
+            let _ = key;
         }
-        if self.items_cfg.wifi {
-            if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::wifi() {
-                // Dim when no SSID is associated (radio off or
-                // not connected); the dropdown says which.
-                let ssid = v.get("ssid").and_then(|s| s.as_str()).unwrap_or("");
-                items.push(StatusItem { kind: "wifi", label: String::new(), dim: ssid.is_empty() });
-            }
+        if bar_dirty {
+            self.draw_bar();
         }
-        if self.items_cfg.bluetooth {
-            if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::bluetooth() {
-                let powered = v.get("powered").and_then(|p| p.as_bool());
-                items.push(StatusItem { kind: "bluetooth", label: String::new(), dim: powered == Some(false) });
-            }
+        // Fresh data for the open status menu: rebuild it in
+        // place from cache (no backend calls here).
+        let kind = self.dropdown_kind.clone();
+        let relevant = match kind.as_deref() {
+            Some("wifi") => wifi_changed,
+            Some("bluetooth") => bt_changed,
+            Some("sound") => sound_changed,
+            _ => false,
+        };
+        if relevant && self.menu_win.is_some() && self.drag_slider.is_none() {
+            self.refresh_dropdown();
         }
-        if self.items_cfg.sound {
-            let volume = markhor_core::sound_volume();
-            if volume.is_some() || markhor_core::probe::sound().available() {
-                let dim = markhor_core::sound_muted() || volume == Some(0);
-                items.push(StatusItem { kind: "sound", label: String::new(), dim });
-            }
+    }
+
+    fn build_menus_cached(&mut self) {
+        let n_desktops = markhor_x11::get_cardinals(&self.conn, self.root,
+            self.atoms.net_number_of_desktops).first().copied().unwrap_or(1);
+        let cur_desktop = markhor_x11::get_cardinals(&self.conn, self.root,
+            self.atoms.net_current_desktop).first().copied().unwrap_or(0);
+        let key = format!("{}|{}|{}|{}|{}|{}|{}",
+            self.active_win, self.active_name, self.active_desktop,
+            self.theme.generation, n_desktops, cur_desktop,
+            self.published.iter().map(|m| format!("{}:{}", m.title, m.items.len()))
+                .collect::<Vec<_>>().join(","));
+        if key == self.menus_key && !self.menus.is_empty() {
+            return;
         }
-        self.status_items = items;
+        self.menus_key = key;
+        self.build_menus();
     }
 
     fn build_menus(&mut self) {
@@ -610,7 +820,7 @@ impl Panel {
                 Item { label: "Log Out…".into(), action: "logout".into(), enabled: true },
             ],
         });
-        x += 34 + 6;
+        x += 34 + markhor_appkit::hw_async::spacing::SM;
         // Measure app-name width with a scratch surface.
         let mut surf = markhor_render::new_surface(4, 4);
         let ctx = cairo::Context::new(&surf).unwrap();
@@ -642,7 +852,8 @@ impl Panel {
                 Item { label: format!("Quit {}", app), action: "quit-app".into(), enabled: true },
             ],
         });
-        x += aw as i32 + 16 + 2;
+        x += aw as i32 + markhor_appkit::hw_async::spacing::LG
+            + markhor_appkit::hw_async::spacing::XS;
         // Item N5: the focused app's published menus slot in
         // here (File/Edit/View/...), in published order. The
         // Window menu stays panel-owned (below) and a published
@@ -678,7 +889,7 @@ impl Panel {
                         })
                         .collect(),
                 });
-                x += mw + 2;
+                x += mw + markhor_appkit::hw_async::spacing::XS;
             }
             drop(ctx2);
             let _ = &mut surf2;
@@ -1006,8 +1217,12 @@ impl Panel {
         // Item N5: re-read the focused app's published menus at
         // open time — an app that published after the focus
         // change is never shown stale (or missing) menus.
+        // Batch B: the re-read is one X property fetch with
+        // cached atoms/apps; build_menus itself is skipped
+        // when its cache key is unchanged (hover switches
+        // along the bar no longer re-measure every title).
         self.refresh_app_menus();
-        self.build_menus();
+        self.build_menus_cached();
         let Some(menu) = self.menus.get(idx).cloned() else { return };
         self.open_menu = Some(idx);
         self.show_dropdown(menu, None);
@@ -1022,8 +1237,11 @@ impl Panel {
         self.show_dropdown(menu, Some(kind.to_string()));
     }
 
-    /// Build a status dropdown from fresh backend data,
-    /// caching the snapshots item indices refer to.
+    /// Build a status dropdown INSTANTLY from cache
+    /// (Batch B): stale data shows immediately, a worker
+    /// revalidates, poll_caches rebuilds in place when fresh
+    /// data lands. First-ever open shows a scanning row
+    /// instead of freezing on nmcli/bluetoothctl/pactl.
     fn build_status_menu(&mut self, kind: &str) -> Menu {
         let x = self
             .status_rects
@@ -1033,35 +1251,57 @@ impl Panel {
             .unwrap_or(0);
         let items = match kind {
             "wifi" => {
-                self.wifi_nets = markhor_core::wifi_list();
-                self.wifi_nets.sort_by(|a, b| {
-                    b.active.cmp(&a.active).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid))
-                });
+                self.wifi_cache.refresh_if_stale(fetch_wifi_nets);
+                let data = if self.wifi_cache.get().is_some() {
+                    MenuData::Ready
+                } else if self.wifi_cache.timed_out {
+                    MenuData::TimedOut
+                } else {
+                    MenuData::Loading
+                };
+                self.wifi_nets = self.wifi_cache.get().cloned().unwrap_or_default();
                 let on = self.wifi_nets.iter().any(|n| n.active) || !self.wifi_nets.is_empty();
-                wifi_menu_items(on, &self.wifi_nets)
+                wifi_menu_items_state(on, &self.wifi_nets, data)
             }
             "bluetooth" => {
-                self.bt_devs = markhor_core::bt_devices();
-                self.bt_devs.sort_by(|a, b| {
-                    b.connected
-                        .cmp(&a.connected)
-                        .then(b.paired.cmp(&a.paired))
-                        .then(a.name.cmp(&b.name))
-                });
-                let powered = match markhor_core::probe::bluetooth() {
-                    markhor_core::probe::Probe::Available(v) => v.get("powered").and_then(|p| p.as_bool()),
-                    markhor_core::probe::Probe::Unavailable(_) => None,
+                self.bt_cache.refresh_if_stale(fetch_bt_devs);
+                let data = if self.bt_cache.get().is_some() {
+                    MenuData::Ready
+                } else if self.bt_cache.timed_out {
+                    MenuData::TimedOut
+                } else {
+                    MenuData::Loading
                 };
+                let (devs, powered) = self.bt_cache.get().cloned()
+                    .unwrap_or_default();
+                self.bt_devs = devs;
                 let on = powered.unwrap_or_else(|| {
                     self.bt_devs.iter().any(|d| d.connected) || !self.bt_devs.is_empty()
                 });
-                bt_menu_items(on, &self.bt_devs)
+                bt_menu_items_state(on, &self.bt_devs, data)
             }
             "sound" => {
-                self.sinks = markhor_core::sound_sinks();
-                sound_menu_items(markhor_core::sound_volume(), markhor_core::sound_muted(), &self.sinks)
+                self.sound_cache.refresh_if_stale(fetch_sound);
+                let data = if self.sound_cache.get().is_some() {
+                    MenuData::Ready
+                } else if self.sound_cache.timed_out {
+                    MenuData::TimedOut
+                } else {
+                    MenuData::Loading
+                };
+                let (volume, muted, sinks) = self.sound_cache.get().cloned()
+                    .unwrap_or_else(|| (
+                        // Slider renders instantly at the
+                        // last-known position while pactl
+                        // revalidates in the background.
+                        markhor_appkit::hw_async::last_known_slider("volume"),
+                        false, Vec::new()));
+                self.sinks = sinks;
+                sound_menu_items_state(volume, muted, &self.sinks, data)
             }
             _ => {
+                // Battery is sysfs file reads only (no fork):
+                // safe synchronously, always current.
                 let (pct, status) = match markhor_core::probe::battery() {
                     markhor_core::probe::Probe::Available(v) => (
                         v.get("percent").and_then(|p| p.as_i64()).unwrap_or(-1),
@@ -1163,7 +1403,10 @@ impl Panel {
         self.menu_scroll = 0;
         self.menu_sb_drag = None;
         self.menu_last_scroll = std::time::Instant::now();
-        self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        // Batch B: keymap snapshot once, not per open.
+        if self.keymap.is_none() {
+            self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        }
         self.drag_slider = None;
         let entrance = markhor_appkit::Entrance::new_perf(&self.theme.metrics, markhor_appkit::MotionKind::Menu, self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
         println!("ENTRANCE kind=menu dur_ms={}", entrance.duration_ms());
@@ -1546,10 +1789,10 @@ impl Panel {
                             };
                             markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, (knob_x - track_x) as f64, 6.0, m.radius_xs, fill);
                         }
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, 7.0, 0.0, std::f64::consts::TAU);
+                        ctx.arc(knob_x as f64, (track_y + 3) as f64, markhor_appkit::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
                         markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
                         let _ = ctx.fill();
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, 7.0, 0.0, std::f64::consts::TAU);
+                        ctx.arc(knob_x as f64, (track_y + 3) as f64, markhor_appkit::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
                         markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
                         ctx.set_line_width(1.0);
                         let _ = ctx.stroke();
@@ -1609,7 +1852,9 @@ impl Panel {
                         }
                     }
                 }
-                self.refresh_status();
+                // Batch B: revalidate caches async; stale
+                // menu/bar stay up until fresh data lands.
+                self.invalidate_hw_caches();
                 self.draw_bar();
                 self.refresh_dropdown();
             }
@@ -1620,20 +1865,20 @@ impl Panel {
         }
     }
 
-    /// Apply a volume position; drag motions apply unlogged
-    /// (throttled by the caller), the release commits.
+    /// Apply a volume position (Batch B): optimistic mirror
+    /// on the slider row + cached value, backend apply
+    /// coalesced latest-wins on the applier worker with a
+    /// timed pactl. The UI thread never forks here; errors
+    /// land via poll_caches and trigger a cache revalidate.
     fn apply_volume(&mut self, pct: i32, commit: bool) {
         let pct = pct.clamp(0, 100);
-        match markhor_core::sound_set_volume(pct) {
-            Ok(_) => {
-                if commit {
-                    panel_log("sound-volume", &format!("pct={}", pct));
-                }
-            }
-            Err(e) => panel_log("sound-volume", &format!("pct={} error {}", pct, e)),
+        if commit {
+            panel_log("sound-volume", &format!("pct={} commit", pct));
         }
-        // Mirror on the open slider row without a full
-        // rebuild (the release refreshes from the backend).
+        self.slider_applier.submit("volume", pct);
+        if let Some((_, muted, sinks)) = self.sound_cache.get().cloned() {
+            self.sound_cache.set((Some(pct), muted, sinks));
+        }
         if let Some(menu) = &mut self.dropdown {
             for item in menu.items.iter_mut() {
                 if parse_slider_pct(&item.action).is_some() {
@@ -1653,7 +1898,6 @@ impl Panel {
         }
         if stay_open_action(&item.action) {
             self.dispatch(&item.action);
-            self.refresh_status();
             self.draw_bar();
             self.refresh_dropdown();
         } else {
@@ -1877,13 +2121,13 @@ impl Panel {
                 let parts: Vec<&str> = action.split(':').collect();
                 if self.active_win != 0 && parts.len() == 3 {
                     if let (Ok(mi), Ok(ii)) = (parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
-                        let atom = self
-                            .conn
-                            .intern_atom(false, b"_MARKHOR_MENU_ACTION")
-                            .ok()
-                            .and_then(|c| c.reply().ok())
-                            .map(|r| r.atom)
-                            .unwrap_or(0);
+                        if self.menu_action_atom == 0 {
+                            self.menu_action_atom = self.conn
+                                .intern_atom(false, b"_MARKHOR_MENU_ACTION")
+                                .ok().and_then(|c| c.reply().ok())
+                                .map(|r| r.atom).unwrap_or(0);
+                        }
+                        let atom = self.menu_action_atom;
                         if atom != 0 {
                             let ev = ClientMessageEvent {
                                 response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
@@ -1909,10 +2153,9 @@ impl Panel {
                 });
             }
             "bt-toggle" => {
-                let powered = match markhor_core::probe::bluetooth() {
-                    markhor_core::probe::Probe::Available(v) => v.get("powered").and_then(|p| p.as_bool()),
-                    markhor_core::probe::Probe::Unavailable(_) => None,
-                };
+                // Cached powered state (Batch B: was a
+                // synchronous bluetoothctl probe on click).
+                let powered = self.bt_cache.get().and_then(|(_, p)| *p);
                 let on = !powered.unwrap_or_else(|| {
                     self.bt_devs.iter().any(|d| d.connected) || !self.bt_devs.is_empty()
                 });
@@ -1921,11 +2164,14 @@ impl Panel {
                 });
             }
             "sound-mute" => {
-                let muted = markhor_core::sound_muted();
-                match markhor_core::sound_set_mute(!muted) {
-                    Ok(msg) => panel_log("sound-mute", &format!("muted={} {}", !muted, msg)),
-                    Err(e) => panel_log("sound-mute", &format!("muted={} error {}", !muted, e)),
+                let muted = self.sound_cache.get().map(|(_, m, _)| *m).unwrap_or(false);
+                // Optimistic cache flip; worker applies timed.
+                if let Some((vol, _, sinks)) = self.sound_cache.get().cloned() {
+                    self.sound_cache.set((vol, !muted, sinks));
                 }
+                self.run_async("sound-mute", &format!("muted={}", !muted), move || {
+                    markhor_appkit::hw_async::sound_set_mute(!muted)
+                });
             }
             _ if action.starts_with("wifi-net:") => {
                 if let Ok(i) = action["wifi-net:".len()..].parse::<usize>() {
@@ -1987,10 +2233,9 @@ impl Panel {
             _ if action.starts_with("sink:") => {
                 if let Ok(i) = action["sink:".len()..].parse::<usize>() {
                     if let Some((name, desc, _)) = self.sinks.get(i).cloned() {
-                        match markhor_core::sound_set_sink(&name) {
-                            Ok(msg) => panel_log("sound-sink", &format!("desc={} {}", desc, msg)),
-                            Err(e) => panel_log("sound-sink", &format!("desc={} error {}", desc, e)),
-                        }
+                        self.run_async("sound-sink", &format!("desc={}", desc), move || {
+                            markhor_appkit::hw_async::sound_set_sink(&name)
+                        });
                     }
                 }
             }
@@ -2085,6 +2330,24 @@ fn main() {
         bt_devs: Vec::new(),
         sinks: Vec::new(),
         pending: None,
+        wifi_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(10), std::time::Duration::from_secs(8)),
+        bt_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(10), std::time::Duration::from_secs(8)),
+        sound_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(5), std::time::Duration::from_secs(5)),
+        status_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(15), std::time::Duration::from_secs(8)),
+        apps_cache: None,
+        app_menu_atom: 0,
+        menu_action_atom: 0,
+        menus_key: String::new(),
+        slider_applier: markhor_appkit::hw_async::LatestWins::new(
+            std::time::Duration::from_millis(40),
+            |key, pct| match key {
+                "volume" => markhor_appkit::hw_async::sound_set_volume(pct),
+                _ => Err(format!("unknown slider {}", key)),
+            }),
         drag_slider: None,
         panel_mtime: panel_toml_mtime(),
         status_rects: Vec::new(),
@@ -2102,7 +2365,7 @@ fn main() {
     };
     panel.active_app_name();
     panel.refresh_status();
-    panel.build_menus();
+    panel.build_menus_cached();
     panel.draw_bar();
     println!("PANEL_READY height={}", panel.bar_h());
     markhor_core::log("markhor-panel", "PANEL_READY");
@@ -2125,10 +2388,14 @@ fn main() {
             markhor_core::log("markhor-panel", "PANEL_CONFIG_RELOAD");
         }
         panel.poll_pending();
+        panel.poll_caches();
+        if panel.ctx.is_open() {
+            panel.ctx.tick(&panel.conn);
+        }
         if panel.theme.poll() {
             let nh = panel.theme.metrics.panel_height;
             let _ = panel.conn.configure_window(panel.win, &ConfigureWindowAux::new().height(nh as u32));
-            panel.build_menus();
+            panel.build_menus_cached();
             panel.draw_bar();
             if panel.menu_win.is_some() {
                 panel.draw_dropdown();
@@ -2144,7 +2411,7 @@ fn main() {
                 if panel.menu_win.is_some() {
                     panel.close_dropdown();
                 }
-                panel.build_menus();
+                panel.build_menus_cached();
                 panel.draw_bar();
                 println!("PANEL_RESIZED width={}", sw);
                 markhor_core::log("markhor-panel", &format!("PANEL_RESIZED width={}", sw));
@@ -2156,7 +2423,7 @@ fn main() {
             panel.clock = clock;
             panel.active_app_name();
             panel.refresh_status();
-            panel.build_menus();
+            panel.build_menus_cached();
             panel.draw_bar();
         }
         // v0.0.19 entrance tick: redraw the dropdown each loop
@@ -2244,7 +2511,7 @@ fn main() {
             Event::PropertyNotify(e) => {
                 if e.atom == panel.atoms.net_active_window {
                     panel.active_app_name();
-                    panel.build_menus();
+                    panel.build_menus_cached();
                     panel.draw_bar();
                 }
                 // Item P8: another shell popup opened — close ours.
@@ -2272,10 +2539,12 @@ fn main() {
                     // volume (v0.0.213).
                     let x = e.event_x as i32;
                     if panel.status_rects.iter().any(|(rx, w, k)| k == "sound" && x >= *rx && x < rx + w) {
-                        if let Some(vol) = markhor_core::sound_volume() {
+                        // Cached volume (Batch B: was a
+                        // synchronous pactl fork per notch).
+                        panel.sound_cache.refresh_if_stale(fetch_sound);
+                        if let Some(vol) = panel.sound_cache.get().and_then(|(v, _, _)| *v) {
                             let pct = (vol + if e.detail == 4 { 5 } else { -5 }).clamp(0, 100);
                             panel.apply_volume(pct, true);
-                            panel.refresh_status();
                             panel.draw_bar();
                         }
                     }
@@ -2413,27 +2682,15 @@ fn main() {
                             println!("PANEL_MENU_SB_DRAG scroll={} max_scroll={}",
                                 panel.menu_scroll, max_scroll);
                         }
-                    } else if let Some((last_pct, last_apply)) = panel.drag_slider {
-                        // Volume drag: apply live, throttled;
-                        // the release commits the exact value.
+                    } else if let Some((last_pct, _last_apply)) = panel.drag_slider {
+                        // Volume drag: mirror instantly, apply
+                        // coalesced on the worker (Batch B).
                         if let Some((w, _, _, _, _)) = panel.dropdown_geom() {
                             let (track_x, track_w) = slider_track(w, &panel.theme.metrics);
                             let pct = slider_pct_at(e.event_x as i32 - panel.menu_mg, track_x, track_w);
                             if pct != last_pct {
-                                if last_apply.elapsed() >= std::time::Duration::from_millis(50) {
-                                    panel.apply_volume(pct, false);
-                                    panel.drag_slider = Some((pct, std::time::Instant::now()));
-                                } else {
-                                    panel.drag_slider = Some((pct, last_apply));
-                                    if let Some(menu) = &mut panel.dropdown {
-                                        for item in menu.items.iter_mut() {
-                                            if parse_slider_pct(&item.action).is_some() {
-                                                item.action = format!("slider:sound:{}", pct);
-                                                item.label = format!("Volume {}%", pct);
-                                            }
-                                        }
-                                    }
-                                }
+                                panel.apply_volume(pct, false);
+                                panel.drag_slider = Some((pct, std::time::Instant::now()));
                                 panel.draw_dropdown();
                             }
                         }
@@ -2475,9 +2732,7 @@ fn main() {
                     }
                     if let Some((pct, _)) = panel.drag_slider.take() {
                         panel.apply_volume(pct, true);
-                        panel.refresh_status();
                         panel.draw_bar();
-                        panel.refresh_dropdown();
                     }
                 }
             }
@@ -2545,7 +2800,6 @@ fn main() {
                             if let Some(pct) = pct {
                                 let next = (pct + if key == Some(markhor_appkit::Key::Right) { 5 } else { -5 }).clamp(0, 100);
                                 panel.apply_volume(next, true);
-                                panel.refresh_status();
                                 panel.draw_bar();
                                 panel.refresh_dropdown();
                                 println!("PANEL_MENU_KEY volume={}", next);
@@ -2701,6 +2955,26 @@ mod tests {
         assert!(batt[0].0.contains("82%") && batt[0].0.contains("Charging"));
         assert!(!batt[0].2);
         assert_eq!(batt.last().unwrap().1, "page:battery");
+    }
+
+    #[test]
+    fn loading_and_timeout_rows_are_honest() {
+        // Batch B: first open (no cache) shows scanning,
+        // a timed-out backend says so — never a frozen menu
+        // or a fake empty list.
+        let items = summary(&wifi_menu_items_state(true, &[], MenuData::Loading));
+        assert!(items[2].0.contains("Scanning"), "{:?}", items);
+        assert!(!items[2].2);
+        let items = summary(&wifi_menu_items_state(true, &[], MenuData::TimedOut));
+        assert!(items[2].0.contains("timed out"), "{:?}", items);
+        let items = summary(&bt_menu_items_state(true, &[], MenuData::Loading));
+        assert!(items[2].0.contains("Scanning"), "{:?}", items);
+        let items = summary(&sound_menu_items_state(None, false, &[], MenuData::Loading));
+        assert!(items[0].0.contains("Loading"), "{:?}", items);
+        assert!(items.iter().all(|(l, _, _)| !l.contains("No output control")));
+        // Cached slider renders immediately while revalidating.
+        let items = summary(&sound_menu_items_state(Some(42), false, &[], MenuData::Loading));
+        assert_eq!(items[0].1, "slider:sound:42");
     }
 
     #[test]

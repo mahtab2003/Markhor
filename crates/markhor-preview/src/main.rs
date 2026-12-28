@@ -449,6 +449,44 @@ fn preview_empty_geom(w: i32, sidebar: bool, m: &Metrics) -> EmptyGeom {
     }
 }
 
+/// Persistent document info for the status line (shown
+/// whenever no transient status message is up): page /
+/// image position, pixel dimensions, effective zoom and
+/// file size — the macOS Preview titlebar/status facts.
+/// `scale` is the canvas scale (1.0 = actual size).
+/// Pure for tests.
+fn info_line(idx: usize, total: usize, is_pdf: bool, dims: Option<(i32, i32)>, scale: f64, zoom: f64, bytes: u64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if total > 0 {
+        parts.push(if is_pdf {
+            format!("Page {} of {}", idx + 1, total)
+        } else if total > 1 {
+            format!("Image {} of {}", idx + 1, total)
+        } else {
+            "Image".to_string()
+        });
+    }
+    if let Some((w, h)) = dims {
+        if w > 0 && h > 0 {
+            parts.push(format!("{} \u{00d7} {} px", w, h));
+        }
+    }
+    if scale > 0.0 {
+        let mode = if zoom == 0.0 { " (Fit)" } else if zoom == 1.0 { " (Actual Size)" } else { "" };
+        parts.push(format!("{:.0}%{}", scale * 100.0, mode));
+    }
+    if bytes > 0 {
+        parts.push(if bytes >= 1_000_000 {
+            format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+        } else if bytes >= 1_000 {
+            format!("{:.1} KB", bytes as f64 / 1_000.0)
+        } else {
+            format!("{} bytes", bytes)
+        });
+    }
+    parts.join(" \u{00b7} ")
+}
+
 /// Pane width past a fixed inset, clamped at 0.
 fn pane_w(pw: i32, inset: i32) -> i32 {
     (pw - inset).max(0)
@@ -703,6 +741,31 @@ struct Preview {
 }
 
 impl Preview {
+    /// Status-line info for the current page/image, with
+    /// the effective canvas scale recomputed exactly as
+    /// the canvas painter derives it.
+    fn document_info(&mut self, m: &Metrics) -> String {
+        let dims = self.current_surface().map(|s| (s.width(), s.height()));
+        let eg = preview_empty_geom(self.w, self.sidebar, m);
+        let area_h = (self.h - 88 - 34).max(0);
+        let scale = match dims {
+            Some((iw, ih)) if iw > 0 && ih > 0 => {
+                let fit = (pane_w(eg.canvas_w, 32) as f64 / iw as f64)
+                    .min(area_h as f64 / ih as f64).min(1.0).max(0.0);
+                if self.zoom == 0.0 { fit } else if self.zoom == 1.0 { 1.0 } else { fit * self.zoom }
+            }
+            _ => 0.0,
+        };
+        let bytes = if self.is_pdf_doc {
+            std::fs::metadata(&self.source).map(|md| md.len()).unwrap_or(0)
+        } else {
+            self.files.get(self.idx)
+                .and_then(|f| std::fs::metadata(f).ok())
+                .map(|md| md.len()).unwrap_or(0)
+        };
+        info_line(self.idx, self.files.len(), self.is_pdf_doc, dims, scale, self.zoom, bytes)
+    }
+
     fn current_surface(&mut self) -> Option<cairo::ImageSurface> {
         let p = self.files.get(self.idx)?.clone();
         if let Some(v) = self.surface_cache.get(&p) {
@@ -817,8 +880,22 @@ impl Preview {
             let b = Bounds::new(0, (h - 34).max(0), w, 34.min(h));
             let ctl = self.ctl_fp(b);
             let status = self.status.clone();
+            // Info line inputs (page/dims/zoom/size) so the
+            // status node repaints when they change even
+            // with no transient status up.
+            let dims = self.files.get(self.idx)
+                .and_then(|f| self.surface_cache.get(f))
+                .and_then(|o| o.as_ref())
+                .map(|s| (s.width(), s.height()))
+                .unwrap_or((0, 0));
+            let info = (self.idx, self.files.len(), self.is_pdf_doc,
+                dims, self.zoom, self.sidebar,
+                std::fs::metadata(if self.is_pdf_doc { &self.source } else { self.files.get(self.idx).unwrap_or(&self.source) })
+                    .map(|md| md.len()).unwrap_or(0));
             specs.push(base(5, b, &move |v: &mut VersionBuilder| {
-                v.u64(ctl).str(&status);
+                v.u64(ctl).str(&status).u64(info.0 as u64).u64(info.1 as u64)
+                    .bool(info.2).i32(info.3.0).i32(info.3.1).f64(info.4)
+                    .bool(info.5).u64(info.6);
             }));
         }
         if let Some(panel) = &self.panel {
@@ -1203,8 +1280,17 @@ impl Preview {
                 btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, next_x, btn_y, next_w, "Next Match", false, "search:next", self.search_hits.is_empty(), &m, &t);
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, clear_x, btn_y, clear_w, "Clear", false, "search:clear", &m, &t);
             }
-            if !self.status.is_empty() {
-                markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+            {
+                // Transient status wins; otherwise the
+                // persistent document info line.
+                let line = if self.status.is_empty() {
+                    self.document_info(&m)
+                } else {
+                    self.status.clone()
+                };
+                if !line.is_empty() {
+                    markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &line, false);
+                }
             }
             if let Some(sheet) = &mut self.print_sheet {
                 let side_w = if self.sidebar {
@@ -2379,7 +2465,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_pdf_target, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
+    use super::{export_pdf_target, info_line, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
 
     #[test]
     fn export_target_never_the_source_or_an_existing_file() {
@@ -2563,5 +2649,22 @@ mod tests {
         assert_eq!(super::page_render_path(&dir, 0x9, 1), None);
         assert_eq!(super::page_render_path(&dir, 0xabc, 2), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_info_line() {
+        assert_eq!(
+            info_line(2, 12, true, Some((2480, 3508)), 0.87, 0.0, 1_234_567),
+            "Page 3 of 12 \u{00b7} 2480 \u{00d7} 3508 px \u{00b7} 87% (Fit) \u{00b7} 1.2 MB"
+        );
+        assert_eq!(
+            info_line(0, 1, false, Some((800, 600)), 1.0, 1.0, 45_000),
+            "Image \u{00b7} 800 \u{00d7} 600 px \u{00b7} 100% (Actual Size) \u{00b7} 45.0 KB"
+        );
+        assert_eq!(
+            info_line(1, 5, false, None, 2.5, 2.5, 0),
+            "Image 2 of 5 \u{00b7} 250%"
+        );
+        assert_eq!(info_line(0, 0, true, None, 0.0, 0.0, 0), "");
     }
 }

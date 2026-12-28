@@ -113,6 +113,18 @@ impl Note {
             self.h
         }
     }
+    /// A copy of this note under a new id, offset by
+    /// spacing_xl so it does not hide the original; same
+    /// text/colour/style/size, expanded (a collapsed copy
+    /// would look like nothing happened).
+    fn duplicated(&self, id: String, offset: i32) -> Note {
+        let mut n = self.clone();
+        n.id = id;
+        n.x += offset;
+        n.y += offset;
+        n.collapsed = false;
+        n
+    }
 }
 
 /// Paper alpha for a note: an explicit opacity level wins;
@@ -764,6 +776,19 @@ impl StickyNotes {
         println!("STICKIES_NEW total={}", self.notes.len());
     }
 
+    fn duplicate_note(&mut self, id: &str) {
+        let Some(src) = self.notes.iter().find(|n| n.id == id).cloned() else {
+            return;
+        };
+        let copy = src.duplicated(new_id(), self.theme.metrics.spacing_xl);
+        let new_id = copy.id.clone();
+        self.notes.push(copy);
+        self.persist();
+        self.sync_windows();
+        self.set_focus(&new_id);
+        println!("STICKIES_DUPLICATE id={} dest={}", id, new_id);
+    }
+
     fn delete_note(&mut self, id: &str) {
         self.notes.retain(|n| n.id != id);
         self.persist();
@@ -958,6 +983,7 @@ fn stickies_menus(note: Option<&Note>) -> markhor_appkit::appmenu::Menus {
             "File".into(),
             vec![
                 ("New Note".into(), "new".into()),
+                ("Duplicate Note".into(), "duplicate".into()),
                 ("-".into(), "".into()),
                 ("Export Note".into(), "export".into()),
                 ("Export All Notes".into(), "export-all".into()),
@@ -1060,6 +1086,7 @@ impl StickyNotes {
         }
         let Some(id) = self.target_id() else { return };
         match action {
+            "duplicate" => self.duplicate_note(&id),
             "close" | "delete" => self.delete_note(&id),
             "export" => self.export_note(&id, false),
             "print" => self.export_note(&id, true),
@@ -1270,6 +1297,7 @@ impl StickyNotes {
             y,
             vec![
                 MenuItem::new("New Note", "new"),
+                MenuItem::new("Duplicate Note", "duplicate"),
                 MenuItem::separator(),
                 if has_sel {
                     MenuItem::new("Cut", "edit:cut")
@@ -1797,5 +1825,23 @@ mod tests {
         assert_eq!(n.display_h(), 170);
         n.collapsed = true;
         assert_eq!(n.display_h(), BAND_H);
+    }
+
+    #[test]
+    fn duplicated_note_copies_style_and_offsets() {
+        let mut n = Note::new("a".into(), 100, 120);
+        n.text = "hello".into();
+        n.colour = "pink".into();
+        n.bold = true;
+        n.collapsed = true;
+        n.saved_h = 200;
+        let c = n.duplicated("b".into(), 24);
+        assert_eq!(c.id, "b");
+        assert_eq!((c.x, c.y), (124, 144));
+        assert_eq!(c.text, "hello");
+        assert_eq!(c.colour, "pink");
+        assert!(c.bold);
+        assert!(!c.collapsed);
+        assert_eq!(c.saved_h, 200);
     }
 }

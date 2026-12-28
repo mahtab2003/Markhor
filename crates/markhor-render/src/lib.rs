@@ -34,12 +34,57 @@ pub fn fill_rounded(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, c: Rg
     let _ = ctx.fill();
 }
 
+/// Integer-aligned stroke geometry (2026-12-28 real-HW defect:
+/// "pixelated window borders"). Callers pass the OUTER rect of
+/// the border; the path is inset by half the line width so the
+/// stroke spans exactly [x, x+width] on each edge. The old code
+/// honoured fractional caller offsets verbatim (the WM passed
+/// 0.5,0.5,w-1,h-1, double-insetting to a path at 1.0 whose 1 px
+/// stroke covered 0.5..1.5), so cairo AA smeared every hairline
+/// across two pixel columns — grey, uneven, "pixelated" edges.
+/// Snapping the outer rect and the width to whole pixels makes
+/// a 1 px border land on exactly one pixel column/row in every
+/// caller (window frame, Dock card, popups) with no fractional
+/// upscale/AA blur; frame callers pass the true outer rect.
+/// Returns (path_x, path_y, path_w, path_h, line_width).
+pub fn crisp_stroke_geometry(x: f64, y: f64, w: f64, h: f64, width: f64) -> (f64, f64, f64, f64, f64) {
+    let width = width.round().max(1.0);
+    let (x, y) = (x.round(), y.round());
+    let (w, h) = (w.round().max(width), h.round().max(width));
+    (x + width / 2.0, y + width / 2.0, (w - width).max(0.0), (h - width).max(0.0), width)
+}
 pub fn stroke_rounded(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, c: Rgba, width: f64) {
-    rounded_rect(ctx, x + width / 2.0, y + width / 2.0, w - width, h - width, r);
+    let (px, py, pw, ph, width) = crisp_stroke_geometry(x, y, w, h, width);
+    // Radius shrinks with the inset so the outer corner arc
+    // keeps the caller's radius instead of bulging past it.
+    let r = (r - width / 2.0).max(0.0);
+    rounded_rect(ctx, px, py, pw, ph, r);
     set(ctx, c);
     ctx.set_line_width(width);
     let _ = ctx.stroke();
 }
+
+/// Aspect-preserving "contain" fit (2026-12-28 real-HW defect:
+/// "icons stretched/cluttered"). Scales (src_w, src_h) by ONE
+/// uniform factor to fit inside the destination box, centred,
+/// never stretching one axis independently. Returns the
+/// destination rect (x, y, w, h) the source content occupies.
+/// Degenerate inputs yield the destination box itself.
+pub fn contain_rect(src_w: f64, src_h: f64, dst_x: f64, dst_y: f64, dst_w: f64, dst_h: f64) -> (f64, f64, f64, f64) {
+    if src_w <= 0.0 || src_h <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return (dst_x, dst_y, dst_w.max(0.0), dst_h.max(0.0));
+    }
+    let s = (dst_w / src_w).min(dst_h / src_h);
+    let (w, h) = (src_w * s, src_h * s);
+    (dst_x + (dst_w - w) / 2.0, dst_y + (dst_h - h) / 2.0, w, h)
+}
+
+/// Fraction of an icon slot the visible (alpha-trimmed) content
+/// may occupy. Trim normalisation used to scale content to
+/// 100% of the slot, so padded pack icons touched their
+/// neighbours and the Dock read cluttered; 0.92 keeps a
+/// consistent breathing margin while staying optically even.
+pub const ICON_CONTENT_FRACTION: f64 = 0.92;
 
 /// The one modal scrim for the whole shell: BLACK at 0.32,
 /// never a theme colour. 2026-12-21 owner screenshot (dark,
@@ -2868,7 +2913,7 @@ pub enum IconOrigin {
     /// /usr/share/pixmaps.
     Pixmaps,
     /// Symbolic (monochrome) glyph — last resort before the
-    /// letter tile, never ahead of a colour icon or custom art.
+    /// generic artwork, never ahead of a colour icon or custom art.
     Symbolic,
 }
 
@@ -3546,7 +3591,7 @@ impl IconCache {
     /// freedesktop ids and vendor renames). Every target was checked
     /// against the vendored sets. Names with no sensible match
     /// (e.g. `qemu`, `applications-system-symbolic`) deliberately
-    /// have no alias and keep the letter-tile fallback.
+    /// have no alias and keep the generic-artwork fallback.
     fn icon_alias(name: &str) -> Option<&'static str> {
         match name {
             // Xfce Terminal's freedesktop name; same glyph the Dock pin
@@ -4197,8 +4242,8 @@ impl IconCache {
     /// resolver chain for the icon name itself first (theme SVG →
     /// PNG → alias → cross-theme → system), then — when the app's
     /// own icon does not resolve anywhere — the CATEGORY glyph from
-    /// its .desktop Categories=. The letter tile remains only as
-    /// the final resort in draw_icon_app.
+    /// its .desktop Categories=. Generic artwork is the
+    /// final resort in draw_icon.
     pub fn lookup_app(&mut self, name: &str, categories: &str) -> Option<&ImageSurface> {
         // Item P6: the mac-style override wins over the app's own
         // icon when the preference is on.
@@ -4217,8 +4262,8 @@ impl IconCache {
         None
     }
 
-    /// draw_icon for applications: category glyph before the letter
-    /// tile (see lookup_app).
+    /// draw_icon for applications: category glyph before generic
+    /// artwork (see lookup_app).
     pub fn draw_icon_app(&mut self, ctx: &Context, name: &str, label: &str, categories: &str, x: f64, y: f64, size: f64) {
         // Item P6: mac-style override first (preference ON).
         if let Some(target) = self.mac_remap(name).map(|s| s.to_string()) {
@@ -4284,8 +4329,15 @@ impl IconCache {
                 let variant = new_surface(px, px);
                 if let Ok(vctx) = Context::new(&variant) {
                     let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
-                    let sc = (size / tw).min(size / th);
-                    vctx.translate((size - tw * sc) / 2.0 - tx * sc, (size - th * sc) / 2.0 - ty * sc);
+                    // Contain (uniform scale, aspect preserved)
+                    // into the content fraction of the slot —
+                    // never stretch, never touch neighbours.
+                    let (dx, dy, dw, _dh) = contain_rect(
+                        tw, th, 0.0, 0.0,
+                        size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
+                    let sc = dw / tw;
+                    let ox = (size - size * ICON_CONTENT_FRACTION) / 2.0;
+                    vctx.translate(ox + dx - tx * sc, ox + dy - ty * sc);
                     vctx.scale(sc, sc);
                     let _ = vctx.set_source_surface(surf, 0.0, 0.0);
                     let _ = vctx.paint();
@@ -4294,14 +4346,20 @@ impl IconCache {
                 self.scaled.insert(skey.clone(), variant);
             }
             let variant = &self.scaled[&skey];
-            let _ = ctx.set_source_surface(variant, x, y);
+            // Integer origin: a fractional blit position makes
+            // cairo resample the pre-scaled variant (blur).
+            let _ = ctx.set_source_surface(variant, x.round(), y.round());
             let _ = ctx.paint();
             return true;
         }
         let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
-        let s = (size / tw).min(size / th);
+        let (dx, dy, dw, _dh) = contain_rect(
+            tw, th, 0.0, 0.0,
+            size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
+        let s = dw / tw;
+        let ox = (size - size * ICON_CONTENT_FRACTION) / 2.0;
         ctx.save().unwrap();
-        ctx.translate(x + (size - tw * s) / 2.0 - tx * s, y + (size - th * s) / 2.0 - ty * s);
+        ctx.translate(x + ox + dx - tx * s, y + ox + dy - ty * s);
         ctx.scale(s, s);
         let _ = ctx.set_source_surface(surf, 0.0, 0.0);
         let _ = ctx.paint();
@@ -4378,9 +4436,10 @@ impl IconCache {
     /// Draw an icon scaled into (x, y, size). Resolution order:
     /// live Calendar tile (bundled packs / no pack calendar) ->
     /// pack equivalent (v0.0.212: pack wins over custom art) ->
-    /// the name itself -> symbolic glyph -> deterministic
-    /// coloured letter tile, never a blank square.
-    pub fn draw_icon(&mut self, ctx: &Context, name: &str, label: &str, x: f64, y: f64, size: f64) {
+    /// the name itself -> symbolic glyph -> pack generic
+    /// application artwork -> bundled generic artwork, never
+    /// a letter tile and never a blank square.
+    pub fn draw_icon(&mut self, ctx: &Context, name: &str, _label: &str, x: f64, y: f64, size: f64) {
         if self.wants_dynamic_calendar(name) {
             self.draw_dynamic_calendar(ctx, x, y, size);
             return;
@@ -4395,7 +4454,7 @@ impl IconCache {
         }
         // Symbolic last resort (v0.0.226): Adwaita-class packs
         // ship only mono glyphs for many names; that beats a
-        // letter tile but never beats colour/custom art above.
+        // generic artwork but never beats colour/custom art.
         for cand in [Self::pack_equivalent(name), Some(name)]
             .into_iter()
             .flatten()
@@ -4406,21 +4465,18 @@ impl IconCache {
                 }
             }
         }
-        let hue = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360;
-        let (r, g, b) = hsl_to_rgb(hue as f64 / 360.0, 0.55, 0.55);
-        fill_rounded(ctx, x, y, size, size, size * 0.22, Rgba(r, g, b, 1.0));
-        let letter: String = label.chars().next().unwrap_or('?').to_uppercase().collect();
-        let (tw, th) = text_size(ctx, "Inter", size * 0.45, Weight::Semibold, &letter);
-        draw_text(
-            ctx,
-            x + (size - tw) / 2.0,
-            y + (size - th) / 2.0,
-            "Inter",
-            size * 0.45,
-            Weight::Semibold,
-            Rgba(1.0, 1.0, 1.0, 1.0),
-            &letter,
-        );
+        // No pack icon at all (2026-12-28 real-HW defect:
+        // system apps showed a letter tile). First the pack's
+        // generic application artwork, then bundled generic
+        // artwork drawn vectorially — never a letter.
+        for generic in GENERIC_APP_ICONS.iter().copied() {
+            if generic != name && self.lookup(generic).is_some()
+                && self.draw_cached(ctx, generic, x, y, size)
+            {
+                return;
+            }
+        }
+        draw_generic_app_artwork(ctx, name, x, y, size);
     }
 
     /// Draw an icon as a solid-colour silhouette (its alpha shape in
@@ -4442,7 +4498,11 @@ impl IconCache {
         let mut tmp = new_surface(size.max(1.0) as i32, size.max(1.0) as i32);
         {
             let tctx = Context::new(&tmp).unwrap();
-            tctx.scale(size / iw, size / ih);
+            // Contain, never stretch (non-square glyphs kept
+            // their aspect instead of filling the slot).
+            let (dx, dy, dw, _dh) = contain_rect(iw, ih, 0.0, 0.0, size, size);
+            tctx.translate(dx, dy);
+            tctx.scale(dw / iw, dw / iw);
             let _ = tctx.set_source_surface(surf, 0.0, 0.0);
             let _ = tctx.paint();
             // Keep only the glyph's alpha, recoloured.
@@ -4568,12 +4628,61 @@ impl GlyphCache {
         let Some((iw, ih)) = found else { return false };
         let surf = self.cache.get(&key).and_then(|o| o.as_ref()).unwrap();
         ctx.save().unwrap();
-        ctx.translate(x, y);
-        ctx.scale(size / iw, size / ih);
+        let (dx, dy, dw, _dh) = contain_rect(iw, ih, x, y, size, size);
+        ctx.translate(dx, dy);
+        ctx.scale(dw / iw, dw / iw);
         let _ = ctx.set_source_surface(surf, 0.0, 0.0);
         let _ = ctx.paint();
         ctx.restore().unwrap();
         true
+    }
+}
+
+/// Pack generic-application icon names, best first. Both
+/// vendored packs ship application-x-executable; the rest are
+/// the freedesktop/Adwaita equivalents other packs use.
+pub const GENERIC_APP_ICONS: &[&str] = &[
+    "application-x-executable",
+    "applications-other",
+    "preferences-other",
+    "system-run",
+    "application-default-icon",
+];
+
+/// Bundled generic application artwork (last resort when no
+/// pack icon resolves at all): a rounded tile in a stable
+/// per-app hue carrying a simple window glyph — title bar and
+/// traffic dots — drawn vectorially so it is crisp at any
+/// size. Replaces the old letter tile (2026-12-28: system
+/// apps without a pack icon showed a bare letter).
+pub fn draw_generic_app_artwork(ctx: &Context, name: &str, x: f64, y: f64, size: f64) {
+    let hue = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360;
+    let (r, g, b) = hsl_to_rgb(hue as f64 / 360.0, 0.45, 0.52);
+    let inset = size * (1.0 - ICON_CONTENT_FRACTION) / 2.0;
+    let (x, y, size) = (x + inset, y + inset, size * ICON_CONTENT_FRACTION);
+    fill_rounded(ctx, x, y, size, size, size * 0.22, Rgba(r, g, b, 1.0));
+    // Window glyph: white rounded window, title bar, dots.
+    let (wx, wy, ww, wh) = (x + size * 0.20, y + size * 0.24, size * 0.60, size * 0.52);
+    fill_rounded(ctx, wx, wy, ww, wh, size * 0.07, Rgba(1.0, 1.0, 1.0, 0.94));
+    ctx.save().unwrap();
+    rounded_rect(ctx, wx, wy, ww, wh, size * 0.07);
+    let _ = ctx.clip();
+    set(ctx, Rgba(r, g, b, 0.35));
+    ctx.rectangle(wx, wy, ww, size * 0.14);
+    let _ = ctx.fill();
+    ctx.restore().unwrap();
+    for i in 0..3 {
+        ctx.arc(wx + size * (0.10 + 0.09 * i as f64), wy + size * 0.07,
+                (size * 0.028).max(1.0), 0.0, std::f64::consts::TAU);
+        set(ctx, Rgba(1.0, 1.0, 1.0, 0.9));
+        let _ = ctx.fill();
+    }
+    // Content lines under the title bar.
+    set(ctx, Rgba(r, g, b, 0.55));
+    for (i, frac) in [0.42, 0.30].iter().enumerate() {
+        let ly = wy + size * (0.24 + 0.13 * i as f64);
+        rounded_rect(ctx, wx + size * 0.09, ly, size * frac, (size * 0.05).max(1.5), size * 0.025);
+        let _ = ctx.fill();
     }
 }
 
@@ -4595,6 +4704,66 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contain_rect_preserves_aspect_never_stretches() {
+        // Wide source in a square slot: full width, centred
+        // vertically, aspect exactly preserved.
+        let (x, y, w, h) = contain_rect(128.0, 64.0, 10.0, 20.0, 48.0, 48.0);
+        assert_eq!((x, w, h), (10.0, 48.0, 24.0));
+        assert_eq!(y, 20.0 + 12.0);
+        assert!((w / h - 2.0).abs() < 1e-9);
+        // Tall source: full height, centred horizontally.
+        let (x, y, w, h) = contain_rect(32.0, 128.0, 0.0, 0.0, 48.0, 48.0);
+        assert_eq!((y, w, h), (0.0, 12.0, 48.0));
+        assert_eq!(x, 18.0);
+        // Square stays square; degenerate input is safe.
+        assert_eq!(contain_rect(64.0, 64.0, 5.0, 5.0, 48.0, 48.0), (5.0, 5.0, 48.0, 48.0));
+        assert_eq!(contain_rect(0.0, 64.0, 5.0, 5.0, 48.0, 48.0), (5.0, 5.0, 48.0, 48.0));
+        // Content fraction leaves a breathing margin.
+        assert!(ICON_CONTENT_FRACTION < 1.0 && ICON_CONTENT_FRACTION > 0.85);
+    }
+
+    #[test]
+    fn crisp_stroke_geometry_is_integer_aligned_1px() {
+        // True outer rect: path at half-pixel, stroke spans
+        // exactly the outer 1 px column/row.
+        let (px, py, pw, ph, width) = crisp_stroke_geometry(0.0, 0.0, 800.0, 600.0, 1.0);
+        assert_eq!((px, py, pw, ph, width), (0.5, 0.5, 799.0, 599.0, 1.0));
+        assert_eq!(px - width / 2.0, 0.0);
+        assert_eq!(px + pw + width / 2.0, 800.0);
+        // Fractional caller geometry snaps to whole pixels;
+        // fractional widths round to a whole-pixel line.
+        let (px, py, pw, ph, width) = crisp_stroke_geometry(0.4, 0.6, 119.2, 34.8, 1.4);
+        assert_eq!(width, 1.0);
+        for v in [px - 0.5, py - 0.5, pw, ph] {
+            assert_eq!(v.fract(), 0.0, "{v} not integer-aligned");
+        }
+        // 2 px accent ring spans exactly 2 px.
+        let (px, _, pw, _, width) = crisp_stroke_geometry(10.0, 10.0, 100.0, 50.0, 2.0);
+        assert_eq!((px - width / 2.0, px + pw + width / 2.0), (10.0, 110.0));
+    }
+
+    #[test]
+    fn generic_app_artwork_paints_without_letter() {
+        // Bundled artwork paints opaque pixels (tile + window
+        // glyph) for an unresolvable name — never blank, and
+        // the pack generic chain leads with the name both
+        // vendored packs ship.
+        assert_eq!(GENERIC_APP_ICONS[0], "application-x-executable");
+        let mut surf = new_surface(64, 64);
+        {
+            let ctx = Context::new(&surf).unwrap();
+            draw_generic_app_artwork(&ctx, "some-system-app", 0.0, 0.0, 64.0);
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let centre_alpha = data[32 * stride + 32 * 4 + 3];
+        assert_eq!(centre_alpha, 255, "generic tile centre opaque");
+        // Corner stays transparent (rounded tile, inset).
+        assert_eq!(data[3], 0);
+    }
 
     #[test]
     fn text_smoothing_maps_to_cairo_options() {

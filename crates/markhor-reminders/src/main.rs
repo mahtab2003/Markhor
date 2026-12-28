@@ -214,6 +214,24 @@ struct Reminder {
     expanded: bool,
 }
 
+/// Quick due-date choices (item context menu): today /
+/// tomorrow / in a week / none, keeping the existing
+/// time of day (09:00 when the item had no due date —
+/// the form's default). Pure for tests.
+fn quick_due(choice: &str, now: DateTime, existing: Option<DateTime>) -> Option<DateTime> {
+    let days = match choice {
+        "today" => 0,
+        "tomorrow" => 1,
+        "week" => 7,
+        _ => return None,
+    };
+    let (h, mi) = existing.map(|d| (d.h, d.mi)).unwrap_or((9, 0));
+    let date = markhor_appkit::civil_from_days(
+        markhor_appkit::days_from_civil(now.date.y, now.date.m, now.date.d) + days,
+    );
+    Some(DateTime { date, h, mi, s: 0 })
+}
+
 /// Toggle completion. Completing completes every subtask
 /// (macOS behaviour); uncompleting leaves subtasks as they are.
 /// Completing a repeating reminder with a due date reschedules
@@ -3309,6 +3327,13 @@ impl Rem {
                 ),
                 MenuItem::new(if r.flagged { "Unflag" } else { "Flag" }, "ctx:flag"),
                 MenuItem::new("Add Subtask", "ctx:subtask-add"),
+                MenuItem::submenu("Due", vec![
+                    MenuItem::new("Today", "ctx:due:today"),
+                    MenuItem::new("Tomorrow", "ctx:due:tomorrow"),
+                    MenuItem::new("In a Week", "ctx:due:week"),
+                    MenuItem::separator(),
+                    MenuItem::checked("No Date", "ctx:due:none", r.due.is_none()),
+                ]),
                 MenuItem::submenu("Priority", prio_items),
                 MenuItem::submenu("Repeat", repeat_items),
                 MenuItem::submenu("Move to List", move_items),
@@ -3403,7 +3428,33 @@ impl Rem {
                 ));
             }
             _ => {
-                if let Some(v) = action.strip_prefix("ctx:priority:") {
+                if let Some(choice) = action.strip_prefix("ctx:due:") {
+                    if let Some(id) = self.menu_id.clone() {
+                        let now = markhor_appkit::now_local();
+                        if let Some(r) = self.items.iter_mut().find(|r| r.id == id) {
+                            r.due = quick_due(choice, now, r.due);
+                            // A new due time re-arms the
+                            // notification for it.
+                            r.notified = false;
+                            println!(
+                                "REMINDERS_DUE id={} choice={} due={}",
+                                id,
+                                choice,
+                                r.due.map(|d| format!("{} {}", fmt_date(&d.date), fmt_time(d.h, d.mi)))
+                                    .unwrap_or_else(|| "none".into())
+                            );
+                            if self.selected.as_deref() == Some(id.as_str()) {
+                                self.f_date.set(
+                                    &r.due.map(|d| fmt_date(&d.date)).unwrap_or_default(),
+                                );
+                                if let Some(d) = r.due {
+                                    self.f_time.set(&fmt_time(d.h, d.mi));
+                                }
+                            }
+                        }
+                        self.save();
+                    }
+                } else if let Some(v) = action.strip_prefix("ctx:priority:") {
                     if let (Some(id), Ok(v)) = (self.menu_id.clone(), v.parse::<i64>()) {
                         if let Some(r) = self.items.iter_mut().find(|r| r.id == id) {
                             r.priority = v;
@@ -4353,5 +4404,18 @@ mod tests {
         let off = sidebar_reveal_list(13, 14, 6, 440, 0, &m);
         let g = sidebar_geom(252, 440, 14, 6, off, &m);
         assert!(13 * 36 >= off && 13 * 36 + m.sidebar_row_height <= off + g.view_h);
+    }
+
+    #[test]
+    fn quick_due_choices() {
+        let now = dt(2026, 12, 31, 15, 30);
+        // Keeps the existing time of day; crosses the year.
+        let existing = Some(dt(2026, 12, 20, 18, 45));
+        assert_eq!(quick_due("today", now, existing), Some(dt(2026, 12, 31, 18, 45)));
+        assert_eq!(quick_due("tomorrow", now, existing), Some(dt(2027, 1, 1, 18, 45)));
+        assert_eq!(quick_due("week", now, existing), Some(dt(2027, 1, 7, 18, 45)));
+        // No prior due date: 09:00 default. None clears.
+        assert_eq!(quick_due("tomorrow", now, None), Some(dt(2027, 1, 1, 9, 0)));
+        assert_eq!(quick_due("none", now, existing), None);
     }
 }

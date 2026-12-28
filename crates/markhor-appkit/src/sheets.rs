@@ -474,10 +474,11 @@ impl PrintSheet {
     /// them, disclosed). No CUPS = empty list, sheet
     /// says so honestly and Print stays disabled.
     pub fn collect(file: PathBuf) -> PrintSheet {
+        // Batch B: bounded — a hung CUPS must not freeze
+        // the sheet (was: unbounded output() per printer).
         let run = |args: &[&str]| -> String {
-            std::process::Command::new(args[0]).args(&args[1..])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            crate::hw_async::run_timed(args[0], &args[1..],
+                crate::hw_async::QUERY_TIMEOUT)
                 .unwrap_or_default()
         };
         let mut printers = parse_lpstat(&run(&["lpstat", "-p"]),
@@ -551,15 +552,12 @@ impl PrintSheet {
         let argv = self.lp_argv()
             .ok_or_else(|| "no printer available".to_string())?;
         println!("PRINT_SHEET_LP {:?}", argv);
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..]).output()
-            .map_err(|e| format!("lp failed to start: {}", e))?;
-        if out.status.success() {
-            Ok(format!("Sent to {}",
-                self.printer().map(|p| p.name.as_str()).unwrap_or("printer")))
-        } else {
-            Err(format!("Print failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()))
+        let args: Vec<&str> = argv[1..].iter().map(|a| a.as_str()).collect();
+        match crate::hw_async::run_timed(&argv[0], &args,
+            std::time::Duration::from_secs(15)) {
+            Ok(_) => Ok(format!("Sent to {}",
+                self.printer().map(|p| p.name.as_str()).unwrap_or("printer"))),
+            Err(e) => Err(format!("Print failed: {}", e)),
         }
     }
     fn option_row(&mut self, ctx: &cairo::Context, x: i32, y: i32,

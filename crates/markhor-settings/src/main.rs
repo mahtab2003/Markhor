@@ -261,11 +261,25 @@ struct Settings {
     /// v0.0.231 HostSnap + async dispatch state.
     host_snap: Option<HostSnap>,
     snap_loading: Option<String>,
-    snap_tx: std::sync::mpsc::Sender<HostSnap>,
-    snap_rx: std::sync::mpsc::Receiver<HostSnap>,
+    snap_gen: u64,
+    snap_started: Option<std::time::Instant>,
+    snap_tx: std::sync::mpsc::Sender<(u64, HostSnap)>,
+    snap_rx: std::sync::mpsc::Receiver<(u64, HostSnap)>,
     job_tx: std::sync::mpsc::Sender<HostJobResult>,
     job_rx: std::sync::mpsc::Receiver<HostJobResult>,
     host_busy: Option<String>,
+    job_gen: u64,
+    job_started: Option<std::time::Instant>,
+    /// Batch B: coalesced slider applies (one worker,
+    /// latest value per slider, timed backends) and
+    /// stale-while-revalidate modal lists (fc-list alone
+    /// measured 1.79 s on the UI thread before).
+    slider_applier: markhor_appkit::hw_async::LatestWins,
+    font_cache: markhor_appkit::hw_async::Swr<Vec<String>>,
+    icon_cache: markhor_appkit::hw_async::Swr<Vec<(String, String)>>,
+    cursor_cache: markhor_appkit::hw_async::Swr<Vec<String>>,
+    accent_tx: std::sync::mpsc::Sender<Option<String>>,
+    accent_rx: std::sync::mpsc::Receiver<Option<String>>,
     storage_sel: String,
     disk_label: String,
     disk_label_c: usize,
@@ -400,10 +414,14 @@ fn installed_cursor_themes() -> Vec<String> {
 
 /// Item P4: font families from fontconfig (deduped, sorted).
 fn installed_font_families() -> Vec<String> {
-    let out = std::process::Command::new("fc-list").arg(":").arg("family").output();
+    // Worker-thread only (modal cache fetch); bounded so a
+    // hung fontconfig cannot wedge the list forever.
+    let out = markhor_appkit::hw_async::run_timed(
+        "fc-list", &[":", "family"],
+        std::time::Duration::from_secs(10));
     let mut fams: Vec<String> = Vec::new();
-    if let Ok(o) = out {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
+    if let Ok(text) = out {
+        for line in text.lines() {
             for f in line.split(',') {
                 let f = f.trim().to_string();
                 if !f.is_empty() && !fams.contains(&f) {
@@ -1502,7 +1520,7 @@ fn content_scrollbar(w: i32, h: i32, sidebar_w: i32, scroll: i32,
     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
         track_y, track_h, vp.card_h, max_off, scroll.clamp(0, max_off));
     Some(SidebarScrollbar {
-        track_x: w - 10, track_y, track_h, thumb_y, thumb_h,
+        track_x: w - markhor_appkit::hw_async::spacing::XS - 6, track_y, track_h, thumb_y, thumb_h,
         max_off, page: vp.card_h,
     })
 }
@@ -1531,7 +1549,7 @@ fn sidebar_scrollbar(swd: i32, h: i32, visible: usize, off: i32, m: &markhor_the
     // Thumb painted 6 px wide at the sidebar's right edge,
     // ending where the divider grab zone begins.
     Some(SidebarScrollbar {
-        track_x: swd - 10, track_y, track_h, thumb_y, thumb_h,
+        track_x: swd - markhor_appkit::hw_async::spacing::XS - 6, track_y, track_h, thumb_y, thumb_h,
         max_off, page: view_h,
     })
 }
@@ -1574,7 +1592,7 @@ fn notif_scrollbar(x: i32, cw: i32, h: i32, total: usize, off: i32, m: &markhor_
     // Thumb painted 6 px wide in the card gutter right of
     // the switch column (switches end at x+344).
     Some(SidebarScrollbar {
-        track_x: x + cw - 10, track_y, track_h, thumb_y, thumb_h,
+        track_x: x + cw - markhor_appkit::hw_async::spacing::XS - 6, track_y, track_h, thumb_y, thumb_h,
         max_off, page: visible,
     })
 }
@@ -1908,8 +1926,11 @@ const MODAL_HINT: &str = "Up/Down preview \u{b7} Enter apply \u{b7} Esc cancel";
 
 fn modal_geometry(w: i32, h: i32, m: &markhor_theme::Metrics,
                   has_search: bool, has_path: bool) -> ModalGeom {
-    let pad = m.card_padding.max(8);
-    let gap = m.spacing_sm.max(4);
+    // Floors are spacing-scale tokens (SM/XS).
+    let pad = m.card_padding
+        .max(markhor_appkit::hw_async::spacing::SM);
+    let gap = m.spacing_sm
+        .max(markhor_appkit::hw_async::spacing::XS);
     // v0.0.227: title/search/path/footer controls are
     // settings_control_height (24), same as every
     // Settings button/field — was a literal 28, so
@@ -2227,23 +2248,148 @@ fn cmd_exists(cmd: &str) -> bool {
     }).unwrap_or(false)
 }
 
+thread_local! {
+    /// Per-thread deadline for run_cmd: snap collectors set
+    /// 5 s, host jobs 120 s, auth/apt paths override long.
+    /// Before batch B run_cmd had NO timeout, so one hung
+    /// backend wedged snap_loading/host_busy forever.
+    static CMD_TIMEOUT_SECS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(30) };
+}
+
+fn set_cmd_timeout(secs: u64) {
+    CMD_TIMEOUT_SECS.with(|c| c.set(secs.max(1)));
+}
+
+fn with_cmd_timeout<T>(secs: u64, f: impl FnOnce() -> T) -> T {
+    let prev = CMD_TIMEOUT_SECS.with(|c| c.replace(secs.max(1)));
+    let out = f();
+    CMD_TIMEOUT_SECS.with(|c| c.set(prev));
+    out
+}
+
 fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, String> {
-    match std::process::Command::new(cmd).args(args).output() {
-        Ok(o) if o.status.success() =>
-            Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            Err(format!("{} {} failed ({}): {}", cmd, args.join(" "),
-                o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-                // v0.0.227: collapse internal newlines
-                // (pkexec stderr carries a blank line)
-                // so the status is one logical line;
-                // paint ellipsises it to the band.
-                collapse_status(&if err.is_empty() { out } else { err })
-                    .chars().take(180).collect::<String>()))
+    let secs = CMD_TIMEOUT_SECS.with(|c| c.get());
+    markhor_appkit::hw_async::run_timed(
+        cmd, args, std::time::Duration::from_secs(secs))
+}
+
+fn run_cmd_long(cmd: &str, args: &[&str], secs: u64)
+    -> Result<String, String>
+{
+    with_cmd_timeout(secs, || run_cmd(cmd, args))
+}
+
+/// Primary status for a backend error: permission/auth
+/// failures get the honest reason + remedy, never a bare
+/// "permission denied" (raw detail stays in status_detail).
+fn honest_error_status(what: &str, err: &str) -> String {
+    markhor_appkit::hw_async::permission_reason(err)
+        .unwrap_or_else(|| {
+            markhor_core::names::error_friendly(what, err)
+        })
+}
+
+fn slider_what(key: &str) -> &'static str {
+    if key.starts_with("hslider:app-vol:") { "App volume" }
+    else if key.starts_with("hslider:balance") { "Balance" }
+    else {
+        match key {
+            "hslider:volume" => "Output volume",
+            "hslider:input-volume" => "Input volume",
+            "hslider:brightness" => "Brightness",
+            "hslider:kb-delay" => "Key repeat delay",
+            "hslider:kb-rate" => "Key repeat rate",
+            "hslider:pointer-speed" => "Pointer speed",
+            "hslider:dblclick" => "Double-click interval",
+            "hslider:accel-speed" => "Acceleration speed",
+            "hslider:charge-limit" => "Charge limit",
+            _ => "Slider",
         }
-        Err(e) => Err(format!("{} not available: {}", cmd, e)),
+    }
+}
+
+/// One slider apply on the LatestWins worker. Every
+/// backend call is timed; brightness goes logind-first
+/// (hw_async) instead of core's direct sysfs write.
+/// Balance encodes the snap volume in the key
+/// (hslider:balance:<vol>) so no unbounded pactl read
+/// is needed to compute channel volumes.
+fn apply_slider_backend(key: &str, value: i32)
+    -> Result<String, String>
+{
+    set_cmd_timeout(5);
+    use markhor_appkit::hw_async as hw;
+    if key == "hslider:vol-step" {
+        hw::pactl_timed(&["set-sink-volume", "@DEFAULT_SINK@",
+            &format!("{:+}%", value)])
+            .map(|_| format!("volume {:+}%", value))
+    } else if key == "hslider:bell" {
+        run_cmd("xset", &["b", if value != 0 { "on" } else { "off" }])
+            .map(|_| String::new())
+    } else if key == "hslider:volume" {
+        hw::sound_set_volume(value)
+    } else if key == "hslider:input-volume" {
+        hw::sound_set_input_volume(value)
+    } else if let Some(vol) = key.strip_prefix("hslider:balance:") {
+        let vol: i32 = vol.parse().unwrap_or(50);
+        let (l, r) = markhor_core::balance_volumes(vol, value);
+        hw::pactl_timed(&["set-sink-volume", "@DEFAULT_SINK@",
+            &format!("{}%", l), &format!("{}%", r)])
+            .map(|_| format!("balance {}", value))
+    } else if key == "hslider:brightness" {
+        hw::brightness_set(value.max(1))
+    } else if let Some(id) = key.strip_prefix("hslider:app-vol:") {
+        hw::sound_set_app_volume(id, value)
+    } else if key == "hslider:kb-delay" || key == "hslider:kb-rate" {
+        let kv = markhor_core::read_toml_json(
+            &markhor_core::config_file("keyboard.toml"));
+        let delay = kv.get("repeat_delay")
+            .and_then(|v| v.as_i64()).unwrap_or(500);
+        let rate = kv.get("repeat_rate")
+            .and_then(|v| v.as_i64()).unwrap_or(30);
+        run_cmd("xset", &["r", "rate",
+            &delay.to_string(), &rate.to_string()])
+            .map(|_| String::new())
+    } else if key == "hslider:pointer-speed" {
+        let num = (value as f64 / 100.0 * 20.0).round() as i32;
+        run_cmd("xset", &["m", &format!("{}/20", num), "4"])
+            .map(|_| String::new())
+    } else if key == "hslider:dblclick"
+        || key == "hslider:charge-limit"
+    {
+        Ok(String::new())
+    } else if key == "hslider:accel-speed" {
+        let pointers = run_cmd("xinput", &["list"])
+            .map(|o| parse_xinput_pointers(&o))
+            .unwrap_or_default();
+        if pointers.is_empty() {
+            Err("no pointer devices reported".into())
+        } else {
+            let sp = format!("{:.2}", value as f64 / 100.0);
+            let mut applied = 0usize;
+            for (id, _) in &pointers {
+                if run_cmd("xinput", &["set-prop", id,
+                    "libinput Accel Speed", &sp]).is_ok()
+                {
+                    applied += 1;
+                }
+            }
+            if applied > 0 {
+                let path = markhor_core::config_file("mouse.toml");
+                let mut cur = markhor_core::read_toml_json(&path);
+                if let Some(obj) = cur.as_object_mut() {
+                    obj.insert("accel_speed".into(),
+                        serde_json::json!(value as f64 / 100.0));
+                }
+                let _ = markhor_core::write_toml_json(&path, &cur);
+                Ok(String::new())
+            } else {
+                Err("no device accepted the property".into())
+            }
+        }
+    } else {
+        Err("unknown slider".into())
     }
 }
 
@@ -2255,7 +2401,7 @@ fn pkexec_run(args: &[&str]) -> Result<String, String> {
         return Err("administrator authentication is not available \
                     on this machine — use a terminal with sudo".into());
     }
-    run_cmd("pkexec", args)
+    run_cmd_long("pkexec", args, 300)
 }
 
 /// v0.0.228 (audit C §4): timedatectl talks to
@@ -2271,7 +2417,7 @@ fn timedatectl_run(args: &[&str]) -> Result<String, String> {
     if !cmd_exists("timedatectl") {
         return Err("date and time service is not available on this machine".into());
     }
-    run_cmd("timedatectl", args)
+    run_cmd_long("timedatectl", args, 120)
 }
 
 /// Open argv in the session terminal (for interactive
@@ -3357,12 +3503,16 @@ fn about_snapshot() -> AboutInfo {
 /// (stderr), or an honest unknown. Cached by About.
 fn x_server_version() -> String {
     for bin in ["Xorg", "Xvfb", "X"] {
-        if let Ok(o) = std::process::Command::new(bin)
-            .arg("-version").output()
+        // -version writes to stderr; run_timed surfaces it
+        // in the error detail, so parse both shapes.
+        let text = match markhor_appkit::hw_async::run_timed(
+            bin, &["-version"], std::time::Duration::from_secs(3))
         {
-            let text = format!("{}\n{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr));
+            Ok(t) => t,
+            Err(e) => e,
+        };
+        {
+            let text = text;
             for line in text.lines() {
                 let line = line.trim();
                 if line.contains("X Server") || line.starts_with("X.Org") {
@@ -4123,26 +4273,11 @@ fn write_lightdm_dropin(auto_user: &str, guest: bool)
     let path = format!("{}/lightdm.conf", dir);
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let text = lightdm_rewrite(&existing, auto_user, guest);
-    let mut child = std::process::Command::new("pkexec")
-        .args(["tee", &path])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("administrator authentication is not \
-            available: {}", e))?;
-    use std::io::Write;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let o = child.wait_with_output()
-        .map_err(|e| format!("writing {} failed: {}", path, e))?;
-    if o.status.success() {
-        Ok("saved (applies at next login screen)".into())
-    } else {
-        Err(format!("writing {} failed: {}", path,
-            String::from_utf8_lossy(&o.stderr).trim()))
-    }
+    markhor_appkit::hw_async::run_timed_input(
+        "pkexec", &["tee", &path], Some(&text),
+        std::time::Duration::from_secs(300))
+        .map(|_| "saved (applies at next login screen)".to_string())
+        .map_err(|e| format!("writing {} failed: {}", path, e))
 }
 
 /// Battery snapshot: sysfs detail (design/full capacity,
@@ -4364,13 +4499,13 @@ fn check_updates() -> Result<Vec<String>, String> {
     let _ = std::fs::create_dir_all(base.join("cache/archives/partial"));
     let lo = format!("Dir::State::lists={}", lists.display());
     let co = format!("Dir::Cache={}", base.join("cache").display());
-    run_cmd("apt-get", &["update", "-qq", "-o", &lo, "-o", &co,
-        "-o", "APT::Get::List-Cleanup=0"])
+    run_cmd_long("apt-get", &["update", "-qq", "-o", &lo, "-o", &co,
+        "-o", "APT::Get::List-Cleanup=0"], 300)
         .map_err(|e| format!(
             "could not refresh package lists (offline?) — \
              update state is unknown, not up to date. {}", e))?;
-    let out = run_cmd("apt", &["list", "--upgradable",
-        "-o", &lo, "-o", &co])
+    let out = run_cmd_long("apt", &["list", "--upgradable",
+        "-o", &lo, "-o", &co], 60)
         .map_err(|e| format!(
             "apt could not list updates — state unknown. {}", e))?;
     Ok(parse_upgradable(&out))
@@ -4412,23 +4547,27 @@ fn collect_storage_disks(s: &mut HostSnap) {
     } else if !cmd_exists("systemctl") {
         "unknown (no systemd)".into()
     } else {
-        match std::process::Command::new("systemctl")
-            .args(["is-enabled", "fstrim.timer"]).output()
         {
-            Ok(o) => {
-                let word = String::from_utf8_lossy(&o.stdout)
-                    .trim().lines().next().unwrap_or("").trim()
-                    .to_string();
-                if matches!(word.as_str(), "enabled" | "disabled"
-                    | "masked" | "static" | "indirect"
-                    | "enabled-runtime" | "disabled-runtime")
-                {
-                    word
-                } else {
-                    "unavailable (fstrim.timer not found)".into()
-                }
+            // is-enabled exits non-zero for disabled/masked;
+            // run_cmd's error carries the stdout word.
+            let text = match run_cmd("systemctl",
+                &["is-enabled", "fstrim.timer"])
+            {
+                Ok(t) => t,
+                Err(e) => e,
+            };
+            let word = ["enabled-runtime", "disabled-runtime",
+                "enabled", "disabled", "masked", "static",
+                "indirect"].iter()
+                .find(|w| text.split(|c: char| !c.is_alphanumeric()
+                    && c != '-').any(|tok| tok == **w))
+                .map(|w| w.to_string());
+            match word {
+                Some(w) => w,
+                None if text.contains("timed out") =>
+                    "unknown (systemctl timed out)".into(),
+                None => "unavailable (fstrim.timer not found)".into(),
             }
-            Err(_) => "unknown (systemctl failed)".into(),
         }
     };
     for (mp, (_, _, opts)) in parse_proc_mounts(
@@ -4439,6 +4578,13 @@ fn collect_storage_disks(s: &mut HostSnap) {
 }
 
 fn collect_host_snap(page: &str) -> HostSnap {
+    // Every run_cmd in the collector gets a 5 s deadline;
+    // core hw reads remain worker-only (snap deadline in
+    // snap_request abandons a wedged collection).
+    with_cmd_timeout(5, || collect_host_snap_inner(page))
+}
+
+fn collect_host_snap_inner(page: &str) -> HostSnap {
     let mut s = HostSnap {
         page: page.to_string(),
         at: Some(std::time::Instant::now()),
@@ -4486,13 +4632,12 @@ fn collect_host_snap(page: &str) -> HostSnap {
             s.alert_sounds = sounds;
         }
         "displays" => {
-            if let Ok(out) = std::process::Command::new("xrandr")
-                .arg("--query").output()
-            {
-                s.outputs = parse_xrandr_outputs(
-                    &String::from_utf8_lossy(&out.stdout));
+            if let Ok(out) = run_cmd("xrandr", &["--query"]) {
+                s.outputs = parse_xrandr_outputs(&out);
             }
-            s.brightness = markhor_core::brightness_pct();
+            s.brightness = markhor_appkit::hw_async::brightness_pct()
+                .or_else(|| markhor_appkit::hw_async::last_known_slider(
+                    "brightness"));
         }
         "storage" => {
             collect_storage_disks(&mut s);
@@ -4925,6 +5070,7 @@ fn host_snap_page(page: &str) -> bool {
 
 /// Async host-job completion, posted by the worker.
 struct HostJobResult {
+    gen: u64,
     action: String,
     what: String,
     result: Result<String, String>,
@@ -4953,27 +5099,10 @@ struct DispConfirm {
 fn run_cmd_stdin(cmd: &str, args: &[&str], input: &str)
     -> Result<String, String>
 {
-    use std::io::Write;
-    let mut child = std::process::Command::new(cmd).args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{} not available: {}", cmd, e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let o = child.wait_with_output()
-        .map_err(|e| format!("{} failed: {}", cmd, e))?;
-    if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
-    } else {
-        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-        Err(format!("{} failed ({}): {}", cmd,
-            o.status.code().map(|c| c.to_string())
-                .unwrap_or_else(|| "?".into()),
-            collapse_status(&err).chars().take(180).collect::<String>()))
-    }
+    let secs = CMD_TIMEOUT_SECS.with(|c| c.get());
+    markhor_appkit::hw_async::run_timed_input(
+        cmd, args, Some(input),
+        std::time::Duration::from_secs(secs))
 }
 
 /// Filesystem label tool argv (via pkexec) per fs.
@@ -9948,7 +10077,20 @@ let mut bx = x;
             return;
         }
         if self.snap_loading.as_deref() == Some(page) {
-            return;
+            // Batch B deadline: a wedged collector (hung
+            // core backend read) must not stick the page in
+            // "loading" forever — after 20 s abandon it and
+            // collect again; the generation check in
+            // host_poll drops the late result.
+            let wedged = self.snap_started
+                .map(|t| t.elapsed().as_secs() >= 20)
+                .unwrap_or(false);
+            if !wedged {
+                return;
+            }
+            self.host_log(format!(
+                "SETTINGS_HOST_SNAP_TIMEOUT page={} abandoning wedged collection",
+                page));
         }
         if !force {
             if let Some(s) = &self.host_snap {
@@ -9963,9 +10105,13 @@ let mut bx = x;
             }
         }
         self.snap_loading = Some(page.to_string());
+        self.snap_gen = self.snap_gen.wrapping_add(1);
+        self.snap_started = Some(std::time::Instant::now());
+        let gen = self.snap_gen;
         let tx = self.snap_tx.clone();
         let page = page.to_string();
         std::thread::spawn(move || {
+            set_cmd_timeout(5);
             if page == "storage" {
                 let mut fast = HostSnap {
                     page: "storage".into(),
@@ -9974,10 +10120,10 @@ let mut bx = x;
                     ..Default::default()
                 };
                 collect_storage_disks(&mut fast);
-                let _ = tx.send(fast);
+                let _ = tx.send((gen, fast));
             }
             let snap = collect_host_snap(&page);
-            let _ = tx.send(snap);
+            let _ = tx.send((gen, snap));
         });
     }
 
@@ -10004,19 +10150,35 @@ let mut bx = x;
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
         if let Some(busy) = &self.host_busy {
-            self.status = format!(
-                "Still working on {} — wait for it to finish", busy);
-            return false;
+            // Batch B deadline: auth prompts get 5 minutes;
+            // past that the job is wedged, not working —
+            // abandon it (generation drops its late result)
+            // instead of refusing every action forever.
+            let wedged = self.job_started
+                .map(|t| t.elapsed().as_secs() >= 300)
+                .unwrap_or(false);
+            if !wedged {
+                self.status = format!(
+                    "Still working on {} — wait for it to finish", busy);
+                return false;
+            }
+            self.host_log(format!(
+                "SETTINGS_JOB_TIMEOUT what={:?} abandoning wedged job",
+                busy));
         }
         self.host_busy = Some(what.to_string());
+        self.job_gen = self.job_gen.wrapping_add(1);
+        self.job_started = Some(std::time::Instant::now());
+        let gen = self.job_gen;
         self.status = format!("{}…", what);
         self.status_detail.clear();
         let tx = self.job_tx.clone();
         let (action, what) = (action.to_string(), what.to_string());
         std::thread::spawn(move || {
+            set_cmd_timeout(120);
             let result = job();
             let _ = tx.send(HostJobResult {
-                action, what, result, refresh,
+                gen, action, what, result, refresh,
                 silent: false, clear_wifi_pw: false, disp,
             });
         });
@@ -10026,11 +10188,58 @@ let mut bx = x;
     /// Poll snap + job channels (called from
     /// host_tick every loop iteration).
     fn host_poll(&mut self) {
-        while let Ok(snap) = self.snap_rx.try_recv() {
+        while let Ok(picked) = self.accent_rx.try_recv() {
+            match picked {
+                Some(hex) => {
+                    self.status = format!("Accent colour {}", hex);
+                    println!("SETTINGS_ACCENT_CUSTOM {}", hex);
+                }
+                None => self.status = "Accent unchanged".into(),
+            }
+            self.host_epoch = self.host_epoch.wrapping_add(1);
+            self.theme.poll();
+            self.draw();
+        }
+        // Slider applies (LatestWins worker): errors surface
+        // honestly, successes stay silent (optimistic UI).
+        for (key, _value, result) in self.slider_applier.poll_results() {
+            if let Err(e) = result {
+                self.status = honest_error_status(slider_what(&key), &e);
+                self.status_detail = e;
+                self.host_epoch = self.host_epoch.wrapping_add(1);
+                self.draw();
+            }
+        }
+        // Modal list caches: swap in fresh lists; rebuild an
+        // open font/icon/cursor modal that showed Loading.
+        let lists_changed = self.font_cache.poll()
+            | self.icon_cache.poll() | self.cursor_cache.poll();
+        if lists_changed {
+            self.refresh_open_list_modal();
+        }
+        while let Ok((gen, snap)) = self.snap_rx.try_recv() {
+            if gen != self.snap_gen {
+                continue; // abandoned wedged collection
+            }
             let page = snap.page.clone();
             if !snap.storage_measuring
                 && self.snap_loading.as_deref() == Some(page.as_str()) {
                 self.snap_loading = None;
+                self.snap_started = None;
+            }
+            // Seed the stale-only list caches from the snap
+            // so dispatch fallbacks never fork on the UI.
+            if !snap.wifi_nets.is_empty() {
+                self.wifi_cache = Some((std::time::Instant::now(),
+                    snap.wifi_nets.clone()));
+            }
+            if !snap.bt_devs.is_empty() {
+                self.bt_cache = Some((std::time::Instant::now(),
+                    snap.bt_devs.clone()));
+            }
+            if !snap.disks.is_empty() {
+                self.disks_cache = Some((std::time::Instant::now(),
+                    snap.disks.clone()));
             }
             self.host_log(format!(
                 "SETTINGS_HOST_SNAP page={} disks={} bt={} sinks={} sources={} outputs={} conns={} users={} printers={} jobs={} scanners={}",
@@ -10048,8 +10257,12 @@ let mut bx = x;
             self.draw();
         }
         while let Ok(done) = self.job_rx.try_recv() {
+            if done.gen != self.job_gen {
+                continue; // abandoned wedged job
+            }
             if !done.silent {
                 self.host_busy = None;
+                self.job_started = None;
             }
             if done.clear_wifi_pw {
                 self.wifi_pw.clear();
@@ -10097,8 +10310,7 @@ let mut bx = x;
                 }
             } else if done.silent {
                 if let Err(e) = &done.result {
-                    self.status = markhor_core::names::error_friendly(
-                        &done.what, e);
+                    self.status = honest_error_status(&done.what, e);
                     self.status_detail = e.clone();
                 }
             } else {
@@ -10122,33 +10334,41 @@ let mut bx = x;
         }
     }
 
+    /// Stale-only: never forks nmcli/bluetoothctl/lsblk on
+    /// the UI thread (batch B). Caches are seeded by
+    /// host_poll from worker-collected snaps; a miss
+    /// requests the snap and answers empty/generic now.
     fn wifi_list_cached(&mut self) -> Vec<markhor_core::WifiNetwork> {
-        let fresh = self.wifi_cache.as_ref()
-            .map(|(at, _)| at.elapsed().as_secs() < 8).unwrap_or(false);
-        if !fresh {
-            self.wifi_cache = Some((std::time::Instant::now(), markhor_core::wifi_list()));
+        if let Some(snap) = &self.host_snap {
+            if !snap.wifi_nets.is_empty() {
+                return snap.wifi_nets.clone();
+            }
         }
-        self.wifi_cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+        self.snap_request("network", false);
+        self.wifi_cache.as_ref().map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
     fn bt_list_cached(&mut self) -> Vec<markhor_core::BtDevice> {
-        let fresh = self.bt_cache.as_ref()
-            .map(|(at, _)| at.elapsed().as_secs() < 8).unwrap_or(false);
-        if !fresh {
-            self.bt_cache = Some((std::time::Instant::now(), markhor_core::bt_devices()));
+        if let Some(snap) = &self.host_snap {
+            if !snap.bt_devs.is_empty() {
+                return snap.bt_devs.clone();
+            }
         }
-        self.bt_cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+        self.snap_request("bluetooth", false);
+        self.bt_cache.as_ref().map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
     fn disks_cached(&mut self) -> Vec<DiskRow> {
-        let fresh = self.disks_cache.as_ref()
-            .map(|(at, _)| at.elapsed().as_secs() < 8).unwrap_or(false);
-        if !fresh {
-            let mut rows = fresh_disks().unwrap_or_default();
-            rows.retain(|d| d.typ != "loop");
-            self.disks_cache = Some((std::time::Instant::now(), rows));
+        if let Some(snap) = &self.host_snap {
+            if !snap.disks.is_empty() {
+                return snap.disks.clone();
+            }
         }
-        self.disks_cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+        self.snap_request("storage", false);
+        self.disks_cache.as_ref().map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
     /// Label + "X — change" button row; stacks the
@@ -12302,14 +12522,13 @@ let mut bx = x;
     fn locale_sample(&mut self, locale: &str) -> String {
         let key = format!("locale:{}", locale);
         if let Some(v) = self.sample_cache.get(&key) { return v.clone(); }
-        let date = std::process::Command::new("date")
-            .arg("+%A %d %B %Y").env("LC_ALL", locale).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let num = std::process::Command::new("printf")
-            .arg("%'.2f").arg("1234567.89").env("LC_ALL", locale).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        let date = markhor_appkit::hw_async::run_timed_env(
+            "date", &["+%A %d %B %Y"], &[("LC_ALL", locale)],
+            std::time::Duration::from_secs(2)).unwrap_or_default();
+        let num = markhor_appkit::hw_async::run_timed_env(
+            "printf", &["%'.2f", "1234567.89"],
+            &[("LC_ALL", locale)],
+            std::time::Duration::from_secs(2)).unwrap_or_default();
         let v = format!("{}  •  {}", date, num);
         self.sample_cache.insert(key, v.clone());
         v
@@ -12468,6 +12687,92 @@ let mut bx = x;
                        false)
     }
 
+    /// Batch B: font/icon/cursor lists come from
+    /// stale-while-revalidate caches (fc-list measured
+    /// 1.79 s; icon/cursor scans walk theme dirs). Open
+    /// is instant with the cached list, or one honest
+    /// Loading row that host_poll swaps when the fetch
+    /// lands. Returns None while first fetch is in flight.
+    fn font_list(&mut self) -> Option<Vec<String>> {
+        self.font_cache.refresh_if_stale(installed_font_families);
+        self.font_cache.get().cloned()
+    }
+    fn icon_list(&mut self, current: &str)
+        -> Option<Vec<(String, String)>>
+    {
+        self.icon_cache.refresh_if_stale(|| installed_icon_themes(""));
+        self.icon_cache.get().map(|base| {
+            let mut out = base.clone();
+            if !current.is_empty()
+                && !out.iter().any(|(n, _)| n == current)
+            {
+                out.push((current.to_string(),
+                    "Currently selected — not a full pack".into()));
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            out
+        })
+    }
+    fn cursor_list(&mut self) -> Option<Vec<String>> {
+        self.cursor_cache.refresh_if_stale(installed_cursor_themes);
+        self.cursor_cache.get().cloned()
+    }
+
+    /// A list fetch landed: if the open modal is still on
+    /// its Loading row, rebuild options in place keeping
+    /// filter and the current-value selection.
+    fn refresh_open_list_modal(&mut self) {
+        let Some(modal) = self.modal.clone() else { return };
+        if !modal.options.iter().any(|o| o.detail == "loading-list") {
+            return;
+        }
+        let opt = |value: &str, label: &str, detail: &str|
+            ModalOption {
+                value: value.to_string(), label: label.to_string(),
+                detail: detail.to_string(), icon: String::new(),
+            };
+        let options: Vec<ModalOption> = match &modal.kind {
+            ModalKind::FontFamily => match self.font_cache.get() {
+                Some(fams) => fams.iter()
+                    .map(|f| opt(f, f, "")).collect(),
+                None => return,
+            },
+            ModalKind::IconTheme => {
+                let cur = modal.current.clone();
+                match self.icon_list(&cur) {
+                    Some(list) => list.iter().map(|(n, detail)| opt(n,
+                        &markhor_core::names::theme_friendly(n),
+                        &format!("{} ({})", detail, n))).collect(),
+                    None => return,
+                }
+            }
+            ModalKind::CursorTheme => match self.cursor_cache.get() {
+                Some(list) => list.iter().map(|n| opt(n,
+                    &markhor_core::names::theme_friendly(n), n))
+                    .collect(),
+                None => return,
+            },
+            _ => return,
+        };
+        if options.is_empty() {
+            return;
+        }
+        if let Some(m) = &mut self.modal {
+            m.options = options;
+            let filtered = modal_filter_indices(&m.options, &m.filter);
+            if let Some(pos) = filtered.iter().position(|&i|
+                m.options[i].value == m.current)
+            {
+                m.sel = pos;
+            } else {
+                m.sel = modal_clamp_sel(m.sel, filtered.len());
+            }
+            m.scroll = 0;
+        }
+        self.host_epoch = self.host_epoch.wrapping_add(1);
+        self.draw();
+    }
+
     /// Open the modal for a kind, highlighting the
     /// preselected value (Wallpaper page row) or the
     /// value live on disk. Building the option list
@@ -12493,25 +12798,39 @@ let mut bx = x;
         let (title, mut options, current): (String, Vec<ModalOption>, String) = match &kind {
             ModalKind::FontFamily => (
                 "Font Family".into(),
-                installed_font_families().iter()
-                    .map(|f| opt(f, f, "", "")).collect(),
+                match self.font_list() {
+                    Some(fams) => fams.iter()
+                        .map(|f| opt(f, f, "", "")).collect(),
+                    None => vec![opt(&m.font_family,
+                        "Loading fonts…", "loading-list", "")],
+                },
                 m.font_family.clone(),
             ),
             ModalKind::IconTheme => (
                 "Icon Theme".into(),
-                installed_icon_themes(&t.icon_theme).iter()
-                    .map(|(n, detail)| opt(n,
-                        &markhor_core::names::theme_friendly(n),
-                        &format!("{} ({})", detail, n), "")).collect(),
+                match self.icon_list(&t.icon_theme) {
+                    Some(list) => list.iter()
+                        .map(|(n, detail)| opt(n,
+                            &markhor_core::names::theme_friendly(n),
+                            &format!("{} ({})", detail, n), ""))
+                        .collect(),
+                    None => vec![opt(&t.icon_theme,
+                        "Loading icon themes…", "loading-list", "")],
+                },
                 t.icon_theme.clone(),
             ),
             ModalKind::ThemeMode => ("Appearance Mode".into(), mode_options(false), t.mode.clone()),
             ModalKind::ColourMode => ("Colour Mode".into(), mode_options(true), t.mode.clone()),
             ModalKind::CursorTheme => (
                 "Cursor Theme".into(),
-                installed_cursor_themes().iter()
-                    .map(|n| opt(n, &markhor_core::names::theme_friendly(n),
-                        n, "")).collect(),
+                match self.cursor_list() {
+                    Some(list) => list.iter()
+                        .map(|n| opt(n,
+                            &markhor_core::names::theme_friendly(n),
+                            n, "")).collect(),
+                    None => vec![opt(&t.cursor_theme,
+                        "Loading cursor themes…", "loading-list", "")],
+                },
                 t.cursor_theme.clone(),
             ),
             ModalKind::DefaultApp(cat) => {
@@ -13901,11 +14220,12 @@ let mut bx = x;
                             if let Some(v) = self.sample_cache.get(&key) {
                                 v.clone()
                             } else {
-                                let v = std::process::Command::new("date")
-                                    .arg("+%a %d %b %Y, %H:%M (UTC%z)")
-                                    .env("TZ", &option.value).output()
-                                    .map(|o| format!("Now there: {}",
-                                        String::from_utf8_lossy(&o.stdout).trim()))
+                                let v = markhor_appkit::hw_async::run_timed_env(
+                                    "date",
+                                    &["+%a %d %b %Y, %H:%M (UTC%z)"],
+                                    &[("TZ", &option.value)],
+                                    std::time::Duration::from_secs(2))
+                                    .map(|o| format!("Now there: {}", o))
                                     .unwrap_or_default();
                                 self.sample_cache.insert(key, v.clone());
                                 v
@@ -14108,7 +14428,7 @@ let mut bx = x;
                 }
             }
             Err(e) => {
-                self.status = markhor_core::names::error_friendly(what, &e);
+                self.status = honest_error_status(what, &e);
                 self.status_detail = e;
             }
         }
@@ -16248,79 +16568,18 @@ let mut bx = x;
             }
             _ => {}
         }
-        let act = action.to_string();
-        let tx = self.job_tx.clone();
-        let what_s = what.to_string();
-        std::thread::spawn(move || {
-            let result = if act == "hslider:volume" {
-                markhor_core::sound_set_volume(pct)
-            } else if act == "hslider:input-volume" {
-                markhor_core::sound_set_input_volume(pct)
-            } else if act == "hslider:balance" {
-                markhor_core::sound_set_balance(value)
-            } else if act == "hslider:brightness" {
-                markhor_core::brightness_set(pct.max(1))
-            } else if let Some(id) = act.strip_prefix("hslider:app-vol:") {
-                markhor_core::sound_set_app_volume(id, pct)
-            } else if act == "hslider:kb-delay"
-                || act == "hslider:kb-rate"
-            {
-                let kv = markhor_core::read_toml_json(
-                    &markhor_core::config_file("keyboard.toml"));
-                let delay = kv.get("repeat_delay")
-                    .and_then(|v| v.as_i64()).unwrap_or(500);
-                let rate = kv.get("repeat_rate")
-                    .and_then(|v| v.as_i64()).unwrap_or(30);
-                run_cmd("xset", &["r", "rate",
-                    &delay.to_string(), &rate.to_string()])
-                    .map(|_| String::new())
-            } else if act == "hslider:pointer-speed" {
-                let num = (value as f64 / 100.0 * 20.0).round() as i32;
-                run_cmd("xset", &["m", &format!("{}/20", num), "4"])
-                    .map(|_| String::new())
-            } else if act == "hslider:dblclick"
-                || act == "hslider:charge-limit"
-            {
-                Ok(String::new())
-            } else if act == "hslider:accel-speed" {
-                let pointers = run_cmd("xinput", &["list"])
-                    .map(|o| parse_xinput_pointers(&o))
-                    .unwrap_or_default();
-                if pointers.is_empty() {
-                    Err("no pointer devices reported".into())
-                } else {
-                    let sp = format!("{:.2}", value as f64 / 100.0);
-                    let mut applied = 0usize;
-                    for (id, _) in &pointers {
-                        if run_cmd("xinput", &["set-prop", id,
-                            "libinput Accel Speed", &sp]).is_ok()
-                        {
-                            applied += 1;
-                        }
-                    }
-                    if applied > 0 {
-                        let path = markhor_core::config_file("mouse.toml");
-                        let mut cur = markhor_core::read_toml_json(&path);
-                        if let Some(obj) = cur.as_object_mut() {
-                            obj.insert("accel_speed".into(),
-                                serde_json::json!(
-                                    value as f64 / 100.0));
-                        }
-                        let _ = markhor_core::write_toml_json(&path, &cur);
-                        Ok(String::new())
-                    } else {
-                        Err("no device accepted the property".into())
-                    }
-                }
-            } else {
-                Err("unknown slider".into())
-            };
-            let _ = tx.send(HostJobResult {
-                action: act, what: what_s, result,
-                refresh: None, silent: true,
-                clear_wifi_pw: false, disp: None,
-            });
-        });
+        // Batch B: coalesced latest-wins apply on one
+        // worker (was: a fresh thread + unbounded core
+        // subprocess per motion event, out of order).
+        // Balance carries the snap volume in its key.
+        let key = if action == "hslider:balance" {
+            let vol = self.host_snap.as_ref()
+                .and_then(|s| s.snd_vol).unwrap_or(50);
+            format!("hslider:balance:{}", vol)
+        } else {
+            action.to_string()
+        };
+        self.slider_applier.submit(&key, value);
         self.status = if action == "hslider:kb-delay" {
             format!("Key repeat delay {} ms (xset applied, saved)",
                 value)
@@ -16365,27 +16624,13 @@ let mut bx = x;
         self.host_async("hslider:charge-limit",
             &format!("Charge limit {}%", limit),
             Some("battery"), None, move || {
-                let mut child = std::process::Command::new("pkexec")
-                    .args(["tee", &path])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
+                markhor_appkit::hw_async::run_timed_input(
+                    "pkexec", &["tee", &path],
+                    Some(&format!("{}\n", limit)),
+                    std::time::Duration::from_secs(300))
+                    .map(|_| format!("charging stops at {}%", limit))
                     .map_err(|e| format!(
-                        "administrator authentication is not                          available: {}", e))?;
-                use std::io::Write;
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(
-                        format!("{}\n", limit).as_bytes());
-                }
-                let o = child.wait_with_output().map_err(|e|
-                    format!("writing charge limit failed: {}", e))?;
-                if o.status.success() {
-                    Ok(format!("charging stops at {}%", limit))
-                } else {
-                    Err(format!("writing charge limit failed: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()))
-                }
+                        "writing charge limit failed: {}", e))
             });
     }
 
@@ -16398,10 +16643,21 @@ let mut bx = x;
             let now = std::time::Instant::now();
             if now >= deadline {
                 self.disp_confirm = None;
-                let _ = std::process::Command::new("xrandr")
-                    .args(&disp.revert_args).status();
+                let args: Vec<String> = disp.revert_args.clone();
+                std::thread::spawn(move || {
+                    let refs: Vec<&str> =
+                        args.iter().map(|a| a.as_str()).collect();
+                    if let Err(e) =
+                        markhor_appkit::hw_async::run_timed(
+                            "xrandr", &refs,
+                            std::time::Duration::from_secs(5))
+                    {
+                        markhor_core::log("markhor-settings",
+                            &format!("display revert failed: {}", e));
+                    }
+                });
                 self.status = format!(
-                    "Reverted to {} (not confirmed in 15s)",
+                    "Reverting to {} (not confirmed in 15s)",
                     disp.revert_label);
                 self.snap_request("displays", true);
                 self.host_log(format!(
@@ -16733,26 +16989,30 @@ let mut bx = x;
                 _ => "Light",
             });
         } else if action == "accent-custom" {
+            // Portal picker on a worker: Settings stays
+            // responsive while the user picks (was a blocking
+            // .output() on the UI thread). No deadline — the
+            // picker is user-paced; result lands in host_poll.
             let cur = Theme::load().colors.accent;
-            let out = std::process::Command::new("markhor-portal")
-                .args(["--colour", "Accent colour", &cur])
-                .output();
-            let picked = out.ok().and_then(|o| {
-                String::from_utf8_lossy(&o.stdout).lines()
-                    .find_map(|l| l.strip_prefix("SHEET_RESULT ")
-                        .map(|v| v.trim().to_string()))
-            }).filter(|v| v.len() == 7 && v.starts_with('#'));
-            match picked {
-                Some(hex) => {
+            let tx = self.accent_tx.clone();
+            self.status = "Pick an accent colour…".into();
+            std::thread::spawn(move || {
+                let out = std::process::Command::new("markhor-portal")
+                    .args(["--colour", "Accent colour", &cur])
+                    .output();
+                let picked = out.ok().and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines()
+                        .find_map(|l| l.strip_prefix("SHEET_RESULT ")
+                            .map(|v| v.trim().to_string()))
+                }).filter(|v| v.len() == 7 && v.starts_with('#'));
+                if let Some(hex) = &picked {
                     let mut t = Theme::load();
                     t.colors.accent = hex.clone();
                     t.colors.selection = hex.clone();
                     let _ = t.save();
-                    self.status = format!("Accent colour {}", hex);
-                    println!("SETTINGS_ACCENT_CUSTOM {}", hex);
                 }
-                None => self.status = "Accent unchanged".into(),
-            }
+                let _ = tx.send(picked);
+            });
         } else if let Some(hex) = action.strip_prefix("accent:") {
             let mut t = Theme::load();
             t.colors.accent = hex.to_string();
@@ -16833,9 +17093,13 @@ let mut bx = x;
             println!("SETTINGS_FONT_FAMILY {}", name);
         } else if action == "fontfamily:cycle" {
             // Item P4: cycle to the next installed family.
-            let fams = installed_font_families();
+            let fams = self.font_list().unwrap_or_default();
             if fams.is_empty() {
-                self.status = "fontconfig reported no families".into();
+                self.status = if self.font_cache.is_loading() {
+                    "Loading fonts… try again in a moment".into()
+                } else {
+                    "fontconfig reported no families".into()
+                };
             } else {
                 let cur = Theme::load().metrics().font_family;
                 let idx = fams.iter().position(|f| *f == cur).map(|i| i + 1).unwrap_or(0) % fams.len();
@@ -17099,22 +17363,16 @@ let mut bx = x;
             // specification", exit 1) — found by the item-O VPS
             // simulation proof, where a real PulseAudio server made
             // the buttons render for the first time.
-            let dir = if action.ends_with('+') { "+5%" } else { "-5%" };
-            match std::process::Command::new("pactl")
-                .args(["set-sink-volume", "@DEFAULT_SINK@", dir])
-                .status()
-            {
-                Ok(s) if s.success() => self.status = "Volume adjusted".into(),
-                _ => self.status = "Volume couldn't be changed — the sound service reported an error.".into(),
-            }
+            let step = if action.ends_with('+') { 5 } else { -5 };
+            self.slider_applier.submit("hslider:vol-step", step);
+            self.status = format!("Volume {:+}%", step);
         } else if action.starts_with("mouse:") {
             let cur = self.theme.metrics.pointer_speed;
             let next = (cur + if action.ends_with('+') { 0.25 } else { -0.25 }).clamp(0.5, 2.0);
             self.metrics_override_set("pointer_speed", serde_json::json!(next));
             let num = (next * 20.0).round() as i32;
-            let _ = std::process::Command::new("xset")
-                .args(["m", &format!("{}/20", num), "4"])
-                .status();
+            self.slider_applier.submit("hslider:pointer-speed",
+                (next * 100.0).round() as i32);
             self.status = format!("Pointer speed {:.2}× (xset m {}/20, re-applied at login)", next, num);
         } else if action.starts_with("dblclick:") {
             let cur = self.theme.metrics.double_click_ms;
@@ -17397,9 +17655,8 @@ let mut bx = x;
             }
         } else if action == "bell" {
             let now = self.cfg_bool_toggle("sound.toml", "bell", true);
-            let _ = std::process::Command::new("xset")
-                .args(["b", if now { "on" } else { "off" }])
-                .status();
+            self.slider_applier.submit("hslider:bell",
+                if now { 1 } else { 0 });
             self.status = format!("Audible bell {} (xset applied; markhor-session re-applies at login)", if now { "on" } else { "off" });
         } else if action.starts_with("delay:") || action.starts_with("rate:") {
             let path = markhor_core::config_file("keyboard.toml");
@@ -17417,9 +17674,7 @@ let mut bx = x;
             let _ = markhor_core::write_toml_json(&path, &kv);
             let delay = kv.get("repeat_delay").and_then(|v| v.as_i64()).unwrap_or(500);
             let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
-            let _ = std::process::Command::new("xset")
-                .args(["r", "rate", &delay.to_string(), &rate.to_string()])
-                .status();
+            self.slider_applier.submit("hslider:kb-delay", delay as i32);
             self.status = format!("Keyboard repeat: delay {} ms, rate {}/s (applied via xset)", delay, rate);
         } else if let Some(act) = action.strip_prefix("keybind:") {
             // Item N8: arm capture — markhor-wm drops its global
@@ -17613,11 +17868,12 @@ fn xrandr_first_output() -> (String, Vec<String>, String) {
 fn xrandr_first_output_hz()
     -> (String, Vec<(String, Option<f64>)>, String, Option<f64>)
 {
-    let Ok(out) = std::process::Command::new("xrandr")
-        .arg("--query").output() else {
+    let Ok(out) = markhor_appkit::hw_async::run_timed(
+        "xrandr", &["--query"], std::time::Duration::from_secs(3))
+    else {
         return (String::new(), Vec::new(), String::new(), None);
     };
-    parse_xrandr(&String::from_utf8_lossy(&out.stdout))
+    parse_xrandr(&out)
 }
 
 /// EDID monitor-name descriptor (tag 0xFC) from raw
@@ -17856,20 +18112,17 @@ fn run_about_app(id: &str) {
         format!("Markhor {}", markhor_core::version())
     } else {
         let desk = format!("/usr/share/applications/{}.desktop", id);
-        let pkg = std::process::Command::new("dpkg-query")
-            .args(["-S", &desk])
-            .output()
+        let pkg = markhor_appkit::hw_async::run_timed(
+            "dpkg-query", &["-S", &desk],
+            std::time::Duration::from_secs(5))
             .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.split(':').next().map(|p| p.trim().to_string()))
             .filter(|p| !p.is_empty());
         match pkg {
             Some(p) => {
-                let v = std::process::Command::new("dpkg-query")
-                    .args(["-W", "-f=${Version}", &p])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                let v = markhor_appkit::hw_async::run_timed(
+                    "dpkg-query", &["-W", "-f=${Version}", &p],
+                    std::time::Duration::from_secs(5))
                     .unwrap_or_default();
                 if v.is_empty() { p } else { format!("{} {}", p, v) }
             }
@@ -18661,8 +18914,11 @@ fn main() {
     let _ = conn.map_window(win);
     conn.flush().unwrap();
 
-    let (snap_tx, snap_rx) = std::sync::mpsc::channel::<HostSnap>();
+    let (snap_tx, snap_rx) =
+        std::sync::mpsc::channel::<(u64, HostSnap)>();
     let (job_tx, job_rx) = std::sync::mpsc::channel::<HostJobResult>();
+    let (accent_tx, accent_rx) =
+        std::sync::mpsc::channel::<Option<String>>();
     let menu = markhor_appkit::context_menu(&conn, screen);
     let clip = markhor_appkit::Clipboard::new(&conn, screen, root).expect("clipboard");
     let mut settings = Settings {
@@ -18769,8 +19025,23 @@ fn main() {
         confirm_action: None, confirm_seen: None, confirm_label: String::new(),
         disp_confirm: None, disp_confirm_secs: 0,
         host_snap: None, snap_loading: None,
+        snap_gen: 0, snap_started: None,
         snap_tx, snap_rx, job_tx, job_rx,
-        host_busy: None, storage_sel: String::new(),
+        host_busy: None, job_gen: 0, job_started: None,
+        slider_applier: markhor_appkit::hw_async::LatestWins::new(
+            std::time::Duration::from_millis(40),
+            |key, value| apply_slider_backend(key, value)),
+        font_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(15)),
+        icon_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(15)),
+        cursor_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(15)),
+        accent_tx, accent_rx,
+        storage_sel: String::new(),
         disk_label: String::new(), disk_label_c: 0,
         luks_pw: String::new(), luks_pw_c: 0,
         host_geom_last: std::collections::HashMap::new(),
@@ -18784,6 +19055,11 @@ fn main() {
         wp_sources: Vec::new(), paint_band: None,
         modal_icons: None, page_anim: None, modal_anim: None, switch_anim: None, switch_seen: std::collections::HashMap::new(),
     };
+    // Prewarm modal lists off-thread so first open is
+    // already cached (fc-list alone is ~1.8 s).
+    let _ = settings.font_list();
+    let _ = settings.icon_list("");
+    let _ = settings.cursor_list();
     settings.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![("Check for Updates".into(), "update:check".into()), ("Open Markhor Store".into(), "update:store".into())]),
@@ -19700,6 +19976,41 @@ mod tests {
         assert!(trio[0] != trio[1] && trio[1] != trio[2] && trio[0] != trio[2], "{trio:?}");
     }
 
+
+    #[test]
+    fn batch_b_timeout_permission_spacing() {
+        // run_cmd deadline: a hung backend is killed and
+        // named, not wedged forever.
+        let t0 = std::time::Instant::now();
+        let r = with_cmd_timeout(1, || run_cmd("sleep", &["5"]));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+        assert!(r.unwrap_err().contains("timed out"));
+        // Permission/auth errors surface reason + remedy.
+        let s = honest_error_status("Brightness",
+            "pkexec failed (126): Authentication was cancelled");
+        assert!(s.to_lowercase().contains("cancel"));
+        let s = honest_error_status("Charge limit",
+            "tee failed (1): Permission denied");
+        assert!(s.to_lowercase().contains("permission")
+            || s.to_lowercase().contains("administrator"));
+        // Non-permission errors keep the friendly text.
+        assert!(!honest_error_status("Wi-Fi", "no such network")
+            .is_empty());
+        // Slider keys map to honest names incl. balance vol.
+        assert_eq!(slider_what("hslider:balance:50"), "Balance");
+        assert_eq!(slider_what("hslider:brightness"), "Brightness");
+        // Modal geometry gaps sit on the spacing scale at
+        // default metrics (pad=LG 16, gap=SM 8).
+        let m = markhor_theme::Metrics::default();
+        assert!(markhor_appkit::hw_async::spacing::is_on_scale(
+            m.card_padding.max(markhor_appkit::hw_async::spacing::SM)));
+        assert!(markhor_appkit::hw_async::spacing::is_on_scale(
+            m.spacing_sm.max(markhor_appkit::hw_async::spacing::XS)));
+        let g = modal_geometry(1280, 800, &m, true, false);
+        assert_eq!(g.title.0 - g.card.0, m.card_padding);
+        assert_eq!(g.search.unwrap().1 - (g.title.1 + g.title.3),
+            m.spacing_sm);
+    }
 
     #[test]
     fn content_viewport_clips_to_card_with_padding() {

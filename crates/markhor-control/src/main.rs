@@ -355,7 +355,8 @@ fn list_scrollbar(m: &markhor_theme::Metrics, panel_w: i32, l: &ListLayout,
     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
         track_y, track_h, l.visible as i32, max_off,
         (scroll as i32).clamp(0, max_off));
-    Some((panel_w - 10, track_y, track_h, thumb_y, thumb_h,
+    // Thumb 6 px, right gap = spacing XS (4).
+    Some((panel_w - markhor_appkit::hw_async::spacing::XS - 6, track_y, track_h, thumb_y, thumb_h,
           max_off, l.visible as i32))
 }
 
@@ -440,8 +441,9 @@ fn night_mode_on() -> bool {
 
 fn set_night_mode(on: bool) {
     // Real effect: warm the display gamma via xrandr (first output).
-    if let Ok(out) = std::process::Command::new("xrandr").output() {
-        let text = String::from_utf8_lossy(&out.stdout);
+    if let Ok(text) = markhor_appkit::hw_async::run_timed(
+        "xrandr", &[], std::time::Duration::from_secs(3))
+    {
         if let Some(line) = text.lines().find(|l| l.contains(" connected")) {
             if let Some(output) = line.split_whitespace().next() {
                 // Shared with the markhor-session login re-apply
@@ -451,9 +453,11 @@ fn set_night_mode(on: bool) {
                 } else {
                     (markhor_core::NEUTRAL_GAMMA, markhor_core::NEUTRAL_BRIGHTNESS)
                 };
-                let _ = std::process::Command::new("xrandr")
-                    .args(["--output", output, "--gamma", gamma, "--brightness", bright])
-                    .status();
+                let _ = markhor_appkit::hw_async::run_timed(
+                    "xrandr",
+                    &["--output", output, "--gamma", gamma,
+                      "--brightness", bright],
+                    std::time::Duration::from_secs(3));
             }
         }
     }
@@ -535,7 +539,7 @@ fn build_tiles() -> Vec<Tile> {
             markhor_core::probe::Probe::Unavailable(r) => mk("sound", "Sound", short_reason("sound", r), false, false, "none", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93")),
         },
     };
-    let bright_tile = match markhor_core::brightness_pct() {
+    let bright_tile = match markhor_appkit::hw_async::brightness_pct() {
         Some(pct) => {
             let pct = pct.clamp(0, 100);
             let mut t = mk("brightness", "Brightness", format!("{}%", pct), pct > 0, true, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"));
@@ -600,6 +604,57 @@ fn build_tiles() -> Vec<Tile> {
         .collect()
 }
 
+/// Batch B placeholder tiles shown instantly on first open
+/// while the worker fetch runs: real module set (visibility
+/// from control.toml), sliders at last-known positions,
+/// states say Loading instead of faking backend state.
+fn placeholder_tiles() -> Vec<Tile> {
+    let mk = |id: &'static str, name: &str, icon: &'static str, color: Rgba,
+              slider: Option<i32>, chevron: bool| Tile {
+        id, name: name.into(), state: "Loading\u{2026}".into(), on: false,
+        available: true, action: "none".into(), icon, color,
+        rect: (0, 0, 0, 0), slider, chevron,
+    };
+    let blue = Rgba::rgb("#0a84ff");
+    let tiles = vec![
+        mk("wifi", "Wi-Fi", "network-wireless", blue, None, true),
+        mk("bluetooth", "Bluetooth", "bluetooth-active-symbolic", blue, None, true),
+        mk("sound", "Sound", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93"),
+           markhor_appkit::hw_async::last_known_slider("volume"), false),
+        mk("brightness", "Brightness", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"),
+           markhor_appkit::hw_async::last_known_slider("brightness"), false),
+        mk("dark", "Dark Mode", "weather-clear-night", Rgba::rgb("#3a3a3c"), None, false),
+        mk("focus", "Focus", "notification-disabled-symbolic", Rgba::rgb("#bf5af2"), None, false),
+        mk("stage", "Stage Mgr", "view-grid-symbolic", Rgba::rgb("#5e5ce6"), None, false),
+        mk("night", "Night Mode", "night-light-symbolic", Rgba::rgb("#ff9f0a"), None, false),
+    ];
+    let cfg = markhor_core::read_toml_json(&markhor_core::config_file("control.toml"));
+    tiles.into_iter()
+        .filter(|t| cfg.get(&format!("show_{}", t.id))
+            .and_then(|v| v.as_bool()).unwrap_or(true))
+        .collect()
+}
+
+fn fetch_wifi_nets() -> Vec<markhor_core::WifiNetwork> {
+    let mut nets = markhor_core::wifi_list();
+    nets.sort_by(|a, b| {
+        b.active.cmp(&a.active).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid))
+    });
+    nets
+}
+
+fn fetch_bt_devs() -> (Vec<markhor_core::BtDevice>, Option<bool>) {
+    let mut devs = markhor_core::bt_devices();
+    devs.sort_by(|a, b| {
+        b.connected.cmp(&a.connected).then(b.paired.cmp(&a.paired)).then(a.name.cmp(&b.name))
+    });
+    let powered = match markhor_core::probe::bluetooth() {
+        markhor_core::probe::Probe::Available(v) => v.get("powered").and_then(|p| p.as_bool()),
+        markhor_core::probe::Probe::Unavailable(_) => None,
+    };
+    (devs, powered)
+}
+
 struct Control {
     conn: Conn,
     screen: usize,
@@ -642,6 +697,18 @@ struct Control {
     status: Option<String>,
     status_at: Option<std::time::Instant>,
     pending: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    /// Batch B SWR caches: tiles/list render instantly from
+    /// cache (placeholder on first open), workers refresh
+    /// nmcli/bluetoothctl/pactl/probes with deadlines.
+    /// (Was: build_tiles + refresh_list synchronously on
+    /// every open/click/release — seconds when a backend
+    /// was slow, forever when one hung.)
+    tiles_cache: markhor_appkit::hw_async::Swr<Vec<Tile>>,
+    wifi_cache: markhor_appkit::hw_async::Swr<Vec<markhor_core::WifiNetwork>>,
+    bt_cache: markhor_appkit::hw_async::Swr<(Vec<markhor_core::BtDevice>, Option<bool>)>,
+    /// Latest-wins slider applier: sound via timed pactl,
+    /// brightness via logind-first hw_async path.
+    slider_applier: markhor_appkit::hw_async::LatestWins,
     drag: Option<(&'static str, (i32, i32, i32, i32), i32, std::time::Instant)>,
     /// Card height of the last draw (view/status dependent)
     /// — the window resizes to it and outside-click
@@ -684,7 +751,23 @@ impl Control {
     fn list_rows(&self) -> Vec<ListRow> {
         match self.view {
             View::Wifi => {
-                if self.wifi_nets.is_empty() {
+                if self.wifi_nets.is_empty() && self.wifi_cache.get().is_none() {
+                    vec![ListRow {
+                        title: if self.wifi_cache.timed_out {
+                            "Wi-Fi scan timed out".into()
+                        } else {
+                            "Scanning for networks\u{2026}".into()
+                        },
+                        subtitle: if self.wifi_cache.timed_out {
+                            "NetworkManager did not respond — reopen to retry".into()
+                        } else {
+                            "Reading current state".into()
+                        },
+                        button: None,
+                        active: false,
+                        actionable: false,
+                    }]
+                } else if self.wifi_nets.is_empty() {
                     vec![ListRow {
                         title: "No networks found".into(),
                         subtitle: if self.list_on { "No Wi-Fi networks in range".into() } else { "Wi-Fi is off".into() },
@@ -706,7 +789,23 @@ impl Control {
                 }
             }
             View::Bluetooth => {
-                if self.bt_devs.is_empty() {
+                if self.bt_devs.is_empty() && self.bt_cache.get().is_none() {
+                    vec![ListRow {
+                        title: if self.bt_cache.timed_out {
+                            "Bluetooth scan timed out".into()
+                        } else {
+                            "Scanning for devices\u{2026}".into()
+                        },
+                        subtitle: if self.bt_cache.timed_out {
+                            "BlueZ did not respond — reopen to retry".into()
+                        } else {
+                            "Reading current state".into()
+                        },
+                        button: None,
+                        active: false,
+                        actionable: false,
+                    }]
+                } else if self.bt_devs.is_empty() {
                     vec![ListRow {
                         title: "No devices found".into(),
                         subtitle: if self.list_on { "No Bluetooth devices in range".into() } else { "Bluetooth is off".into() },
@@ -762,8 +861,9 @@ impl Control {
 
     fn list_len(&self) -> usize {
         match self.view {
-            View::Wifi => self.wifi_nets.len(),
-            View::Bluetooth => self.bt_devs.len(),
+            // max(1): the loading/empty row is a real row.
+            View::Wifi => self.wifi_nets.len().max(1),
+            View::Bluetooth => self.bt_devs.len().max(1),
             View::Focus => markhor_core::FOCUS_MODES.len() + 1,
             View::Tiles => 0,
         }
@@ -1311,31 +1411,115 @@ impl Control {
         self.status = msg;
     }
 
-    /// Re-fetch the list data + radio state for the open
-    /// list view (active/connected first, then strongest /
-    /// paired / name).
+    /// Batch B: tiles from SWR cache. Triggers a worker
+    /// revalidate when stale; applies the cached set
+    /// instantly (placeholder tiles stay until first land).
+    fn refresh_tiles(&mut self) {
+        self.tiles_cache.refresh_if_stale(build_tiles);
+        // Apply the cache only over placeholder tiles;
+        // otherwise poll_caches applies fresh fetches as
+        // they land, and optimistic local state (dark/
+        // focus/slider) is never overwritten by stale cache.
+        let placeholder = self.tiles.iter().any(|t| t.state.starts_with("Loading"));
+        if placeholder {
+            if let Some(tiles) = self.tiles_cache.get() {
+                let drag = self.drag;
+                self.tiles = tiles.clone();
+                if let Some((id, _, pct, _)) = drag {
+                    for tile in self.tiles.iter_mut() {
+                        if tile.id == id {
+                            tile.slider = Some(pct);
+                            tile.state = format!("{}%", pct);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Optimistic local tile state + async revalidate.
+    fn set_tile_local(&mut self, id: &str, on: bool, state: &str) {
+        for tile in self.tiles.iter_mut() {
+            if tile.id == id {
+                tile.on = on;
+                tile.state = state.to_string();
+            }
+        }
+        self.tiles_cache.invalidate();
+        self.refresh_tiles();
+    }
+
+    fn invalidate_hw_caches(&mut self) {
+        self.tiles_cache.invalidate();
+        self.wifi_cache.invalidate();
+        self.bt_cache.invalidate();
+        self.refresh_tiles();
+        if self.view != View::Tiles {
+            self.refresh_list();
+        }
+    }
+
+    /// Collect cache fetches + slider applies; redraw on
+    /// change. Slider errors (incl. brightness permission
+    /// reasons from hw_async) surface on the status line.
+    fn poll_caches(&mut self) {
+        let mut dirty = false;
+        if self.tiles_cache.poll() {
+            if let Some(tiles) = self.tiles_cache.get() {
+                let drag = self.drag;
+                self.tiles = tiles.clone();
+                if let Some((id, _, pct, _)) = drag {
+                    for tile in self.tiles.iter_mut() {
+                        if tile.id == id {
+                            tile.slider = Some(pct);
+                            tile.state = format!("{}%", pct);
+                        }
+                    }
+                }
+            }
+            dirty = true;
+        }
+        if self.wifi_cache.poll() && self.view == View::Wifi {
+            self.refresh_list();
+            dirty = true;
+        }
+        if self.bt_cache.poll() && self.view == View::Bluetooth {
+            self.refresh_list();
+            dirty = true;
+        }
+        for (key, pct, res) in self.slider_applier.poll_results() {
+            match res {
+                Ok(msg) => {
+                    cc_log(&format!("{}-slider", key),
+                        &format!("pct={} applied {}", pct, msg));
+                }
+                Err(e) => {
+                    cc_log(&format!("{}-slider", key),
+                        &format!("pct={} error {}", pct, e));
+                    self.set_status(Some(e));
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.draw();
+        }
+    }
+
+    /// List data from SWR cache (Batch B): stale list shows
+    /// instantly, worker revalidates, poll_caches swaps in.
     fn refresh_list(&mut self) {
         match self.view {
             View::Wifi => {
-                self.wifi_nets = markhor_core::wifi_list();
-                self.wifi_nets.sort_by(|a, b| {
-                    b.active.cmp(&a.active).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid))
-                });
+                self.wifi_cache.refresh_if_stale(fetch_wifi_nets);
+                self.wifi_nets = self.wifi_cache.get().cloned().unwrap_or_default();
                 let active = self.wifi_nets.iter().find(|n| n.active).map(|n| n.ssid.as_str());
                 self.list_on = wifi_tile_state(active, self.wifi_nets.len()).0;
             }
             View::Bluetooth => {
-                self.bt_devs = markhor_core::bt_devices();
-                self.bt_devs.sort_by(|a, b| {
-                    b.connected
-                        .cmp(&a.connected)
-                        .then(b.paired.cmp(&a.paired))
-                        .then(a.name.cmp(&b.name))
-                });
-                let powered = match markhor_core::probe::bluetooth() {
-                    markhor_core::probe::Probe::Available(v) => v.get("powered").and_then(|p| p.as_bool()),
-                    markhor_core::probe::Probe::Unavailable(_) => None,
-                };
+                self.bt_cache.refresh_if_stale(fetch_bt_devs);
+                let (devs, powered) = self.bt_cache.get().cloned().unwrap_or_default();
+                self.bt_devs = devs;
                 let connected = self.bt_devs.iter().find(|d| d.connected).map(|d| d.name.as_str());
                 self.list_on = bt_tile_state(powered, connected, self.bt_devs.len()).0;
             }
@@ -1381,7 +1565,7 @@ impl Control {
         self.view = View::Tiles;
         self.password = None;
         self.set_status(None);
-        self.tiles = build_tiles();
+        self.refresh_tiles();
         cc_log("back", "view=Tiles");
         self.draw();
     }
@@ -1424,10 +1608,7 @@ impl Control {
                         self.set_status(Some(e));
                     }
                 }
-                self.tiles = build_tiles();
-                if self.view != View::Tiles {
-                    self.refresh_list();
-                }
+                self.invalidate_hw_caches();
                 self.theme.poll();
                 self.draw();
             }
@@ -1523,7 +1704,8 @@ impl Control {
                 let mode = if idx == 0 { "" } else { markhor_core::FOCUS_MODES[idx - 1].0 };
                 set_focus_mode(mode);
                 self.list_on = !mode.is_empty();
-                self.tiles = build_tiles();
+                self.set_tile_local("focus", !mode.is_empty(),
+                    if mode.is_empty() { "Off" } else { "On" });
                 self.draw();
             }
             View::Tiles => {}
@@ -1543,26 +1725,18 @@ impl Control {
         }
     }
 
-    /// Apply a slider position to the backend and mirror it
-    /// on the tile. Drag motions apply unlogged (throttled
-    /// by the caller); the release commits and logs.
+    /// Apply a slider position (Batch B): optimistic tile
+    /// mirror instantly; backend apply coalesced latest-wins
+    /// on the worker (sound = timed pactl, brightness =
+    /// logind-first with honest error surface via
+    /// poll_caches). No fork on the UI thread, no
+    /// out-of-order applies during a drag.
     fn apply_slider(&mut self, id: &'static str, pct: i32, commit: bool) {
         let pct = pct.clamp(0, 100);
-        let res = match id {
-            "sound" => markhor_core::sound_set_volume(pct),
-            _ => markhor_core::brightness_set(pct),
-        };
-        match res {
-            Ok(_) => {
-                if commit {
-                    cc_log(&format!("{}-slider", id), &format!("pct={}", pct));
-                }
-            }
-            Err(e) => {
-                cc_log(&format!("{}-slider", id), &format!("pct={} error {}", pct, e));
-                self.set_status(Some(e));
-            }
+        if commit {
+            cc_log(&format!("{}-slider", id), &format!("pct={} commit", pct));
         }
+        self.slider_applier.submit(id, pct);
         for tile in self.tiles.iter_mut() {
             if tile.id == id {
                 tile.slider = Some(pct);
@@ -1589,24 +1763,20 @@ impl Control {
             "focus" if x < disc_right => {
                 let next = if focus_mode().is_empty() { "dnd" } else { "" };
                 set_focus_mode(next);
-                self.tiles = build_tiles();
+                self.set_tile_local("focus", !next.is_empty(),
+                    if next.is_empty() { "Off" } else { "On" });
                 self.draw();
             }
             "focus" => self.open_list(View::Focus),
             "sound" => {
-                let muted = markhor_core::sound_muted();
-                match markhor_core::sound_set_mute(!muted) {
-                    Ok(msg) => {
-                        cc_log("sound-mute", &format!("muted={} {}", !muted, msg));
-                        self.set_status(None);
-                    }
-                    Err(e) => {
-                        cc_log("sound-mute", &format!("muted={} error {}", !muted, e));
-                        self.set_status(Some(e));
-                    }
-                }
-                self.tiles = build_tiles();
-                self.draw();
+                // Muted state from the tile's cached state;
+                // apply async timed (Batch B: was two sync
+                // pactl forks + full build_tiles on click).
+                let muted = tile.state.starts_with("Muted");
+                self.run_async("sound-mute",
+                    &format!("muted={}", !muted),
+                    if muted { "Unmuting\u{2026}" } else { "Muting\u{2026}" },
+                    move || markhor_appkit::hw_async::sound_set_mute(!muted));
             }
             _ => {
                 let action = tile.action.clone();
@@ -1666,7 +1836,8 @@ impl Control {
             if self.view == View::Focus {
                 set_focus_mode(if self.list_on { "" } else { "dnd" });
                 self.refresh_list();
-                self.tiles = build_tiles();
+                let on = !focus_mode().is_empty();
+                self.set_tile_local("focus", on, if on { "On" } else { "Off" });
                 self.draw();
             } else {
                 let kind = if self.view == View::Wifi { "wifi" } else { "bluetooth" };
@@ -1853,6 +2024,8 @@ impl Control {
                 let next = if cur == "dark" { "light" } else { "dark" };
                 let _ = markhor_theme::Theme::set_mode(next);
                 cc_log("dark-mode", &format!("on={}", next == "dark"));
+                self.set_tile_local("dark", next == "dark",
+                    if next == "dark" { "On" } else { "Off" });
             }
             "dnd" => {
                 let next = if focus_mode().is_empty() { "dnd" } else { "" };
@@ -1866,13 +2039,18 @@ impl Control {
             }
             "night" => {
                 let on = !night_mode_on();
-                set_night_mode(on);
                 cc_log("night-mode", &format!("on={}", on));
+                // xrandr forks run on the worker (Batch B).
+                self.run_async("night-mode", &format!("on={}", on),
+                    "Night Mode\u{2026}",
+                    move || { set_night_mode(on); Ok(String::new()) });
+                return;
             }
             _ => {}
         }
         self.set_status(None);
-        self.tiles = build_tiles();
+        self.tiles_cache.invalidate();
+        self.refresh_tiles();
         self.theme.poll();
         self.draw();
     }
@@ -1904,10 +2082,15 @@ fn main() {
     let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
     let theme = LiveTheme::new();
     let (sw, _) = markhor_x11::screen_size(&conn, screen);
-    let tiles0 = build_tiles();
+    // Batch B: placeholder tiles instantly; the first real
+    // fetch lands via poll_caches (was: synchronous
+    // build_tiles before the window could even map).
+    let tiles0 = placeholder_tiles();
     let panel_h0 = cc_geometry(&theme.metrics, theme.metrics.control_panel_width.clamp(280, 640), tiles0.len()).panel_h;
-    let win_x = sw as i32 - theme.metrics.control_panel_width.clamp(280, 640) - 12;
-    let win_y = theme.metrics.panel_height + 8;
+    let win_x = sw as i32 - theme.metrics.control_panel_width.clamp(280, 640)
+        - markhor_appkit::hw_async::spacing::MD;
+    let win_y = theme.metrics.panel_height
+        + markhor_appkit::hw_async::spacing::SM;
     let mg = markhor_render::popup_margin_live(&theme.metrics, markhor_x11::comp_off(&conn, root));
     let _ = conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
     // v0.0.151: comp-off (mg == 0, shaped card) the map-before-
@@ -1981,6 +2164,19 @@ fn main() {
         status: None,
         status_at: None,
         pending: None,
+        tiles_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(8), std::time::Duration::from_secs(8)),
+        wifi_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(10), std::time::Duration::from_secs(8)),
+        bt_cache: markhor_appkit::hw_async::Swr::new(
+            std::time::Duration::from_secs(10), std::time::Duration::from_secs(8)),
+        slider_applier: markhor_appkit::hw_async::LatestWins::new(
+            std::time::Duration::from_millis(40),
+            |key, pct| match key {
+                "sound" => markhor_appkit::hw_async::sound_set_volume(pct),
+                "brightness" => markhor_appkit::hw_async::brightness_set(pct),
+                _ => Err(format!("unknown slider {}", key)),
+            }),
         drag: None,
         panel_h_cur: 0,
         hit_back: (0, 0, 0, 0),
@@ -2010,6 +2206,7 @@ fn main() {
     let entrance = Entrance::new_perf(&control.theme.metrics, markhor_theme::MotionKind::ControlHub, control.theme.metrics.reduced_performance(markhor_x11::comp_off(&control.conn, control.root)));
     println!("ENTRANCE kind=control-center dur_ms={}", entrance.duration_ms());
     control.entrance = Some(entrance);
+    control.refresh_tiles();
     control.draw();
     // The process starts mapped (the panel button launches it):
     // that first show is a popup opening like any other (P8).
@@ -2081,7 +2278,7 @@ fn main() {
                 control.view = View::Tiles;
                 control.password = None;
                 control.set_status(None);
-                control.tiles = build_tiles();
+                control.refresh_tiles();
                 let entrance = Entrance::new_perf(&control.theme.metrics, markhor_theme::MotionKind::ControlHub, control.theme.metrics.reduced_performance(markhor_x11::comp_off(&control.conn, control.root)));
                 println!("ENTRANCE kind=control-center dur_ms={}", entrance.duration_ms());
                 control.entrance = Some(entrance);
@@ -2101,6 +2298,9 @@ fn main() {
         // the transient status line (never while an action
         // is still in flight).
         control.poll_pending();
+        if visible.load(std::sync::atomic::Ordering::SeqCst) {
+            control.poll_caches();
+        }
         if control.pending.is_none()
             && control.status_at.map(|at| at.elapsed() > std::time::Duration::from_secs(6)).unwrap_or(false)
         {
@@ -2311,7 +2511,7 @@ fn main() {
                         // Commit the exact release position and
                         // re-read the real state.
                         control.apply_slider(id, pct, true);
-                        control.tiles = build_tiles();
+                        control.refresh_tiles();
                         control.draw();
                     }
                 }
@@ -2340,6 +2540,26 @@ mod tests {
         assert_eq!(tile_move(5, 7, 0, 1), 6); // last row has one tile
         assert_eq!(tile_move(6, 7, 0, 1), 6);
         assert_eq!(tile_move(0, 0, 1, 0), -1);
+    }
+
+    #[test]
+    fn placeholder_tiles_and_spacing_scale() {
+        // Batch B: first open renders instantly — full
+        // module set, Loading states, sliders present at
+        // last-known (or absent), never a blank/frozen hub.
+        let tiles = placeholder_tiles();
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|t| t.state.starts_with("Loading")));
+        assert!(tiles.iter().any(|t| t.id == "wifi" && t.chevron));
+        // Geometry gaps are on the one spacing scale.
+        let m = markhor_theme::Metrics::default();
+        let g = cc_geometry(&m, m.control_panel_width, 8);
+        for v in [g.pad, g.gap] {
+            assert!(markhor_appkit::hw_async::spacing::is_on_scale(v), "{}", v);
+        }
+        let l = list_layout(&m, 384, 3, false, false);
+        assert!(markhor_appkit::hw_async::spacing::is_on_scale(m.spacing_sm));
+        assert!(l.panel_h > l.rows_y);
     }
 
     #[test]

@@ -156,9 +156,218 @@ pub fn switch_step(sel: usize, len: usize, forward: bool) -> usize {
     }
 }
 
+/// 2026-12-28 real-HW defect: window animations came from a
+/// corner / screen centre, not the app's Dock icon. The Dock
+/// publishes resting icon RECTS (_MARKHOR_DOCK_ICON_RECTS,
+/// "key\tx\ty\tw\th" lines); these pure helpers parse and
+/// resolve them. Identity matching is normalised the same
+/// way the Dock groups windows, with a browser-family
+/// fallback so a PWA window animates from its browser's icon.
+pub type IconRect = (i32, i32, i32, i32);
+
+pub fn parse_dock_icon_rects(text: &str) -> Vec<(String, IconRect)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(k), Some(xs), Some(ys), Some(ws), Some(hs)) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else { continue };
+        if k.is_empty() {
+            continue;
+        }
+        if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            xs.trim().parse::<i32>(),
+            ys.trim().parse::<i32>(),
+            ws.trim().parse::<i32>(),
+            hs.trim().parse::<i32>(),
+        ) {
+            if w > 0 && h > 0 {
+                out.push((k.to_string(), (x, y, w, h)));
+            }
+        }
+    }
+    out
+}
+
+/// Centres payload ("key\tx\ty", older Dock) -> rects of
+/// `size` px around each centre, so a WM/Dock version skew
+/// still animates from the icon, never a corner.
+pub fn parse_dock_icon_centres(text: &str, size: i32) -> Vec<(String, IconRect)> {
+    let size = size.max(1);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(k), Some(xs), Some(ys)) = (parts.next(), parts.next(), parts.next())
+        else { continue };
+        if k.is_empty() {
+            continue;
+        }
+        if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+            out.push((k.to_string(), (x - size / 2, y - size / 2, size, size)));
+        }
+    }
+    out
+}
+
+fn identity_tokens(s: &str) -> Vec<String> {
+    let mut toks: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if toks.len() >= 3
+        && matches!(toks[0].as_str(), "org" | "com" | "io" | "net" | "dev" | "app")
+    {
+        return vec![toks.pop().unwrap()];
+    }
+    toks
+}
+
+fn norm_identity(s: &str) -> String {
+    identity_tokens(s).concat()
+}
+
+fn browser_family(s: &str) -> Option<&'static str> {
+    let toks = identity_tokens(s);
+    let joined = toks.concat();
+    if (joined.starts_with("crx") && joined.len() > 8)
+        || (toks.first().map(|t| t.as_str()) == Some("chrome")
+            && toks.iter().any(|t| t == "default" || t == "profile"))
+    {
+        return Some("chromium");
+    }
+    if joined.starts_with("ffpwa") {
+        return Some("firefox");
+    }
+    for t in &toks {
+        match t.as_str() {
+            "firefox" | "librewolf" | "waterfox" | "floorp" | "zen" => {
+                return Some("firefox")
+            }
+            "chromium" | "chrome" | "brave" | "edge" | "vivaldi" | "opera"
+            | "arc" | "thorium" => return Some("chromium"),
+            _ => {}
+        }
+    }
+    match joined.as_str() {
+        "googlechromestable" | "chromiumbrowser" | "bravebrowser"
+        | "microsoftedgestable" | "vivaldistable" => Some("chromium"),
+        "firefoxesr" | "mozillafirefox" => Some("firefox"),
+        _ => None,
+    }
+}
+
+/// Resolve a window's Dock icon rect: exact normalised
+/// identity (class, then instance) first, then any rect of
+/// the same browser family (PWA -> browser icon). None when
+/// the Dock has no tile for the app.
+pub fn dock_rect_for_identity(
+    rects: &[(String, IconRect)],
+    instance: &str,
+    class: &str,
+) -> Option<IconRect> {
+    for want in [class, instance] {
+        let want = norm_identity(want);
+        if want.is_empty() {
+            continue;
+        }
+        if let Some((_, r)) = rects.iter().find(|(k, _)| norm_identity(k) == want) {
+            return Some(*r);
+        }
+    }
+    let fam = browser_family(class).or_else(|| browser_family(instance))?;
+    rects
+        .iter()
+        .find(|(k, _)| browser_family(k) == Some(fam))
+        .map(|(_, r)| *r)
+}
+
+/// Fallback animation origin when the Dock has no icon for
+/// the app: a rect centred in the Dock bar itself (bottom
+/// centre of the screen, icon-sized) — never a screen
+/// corner and never the bare bottom edge.
+pub fn fallback_dock_rect(
+    screen_w: i32,
+    screen_h: i32,
+    icon: i32,
+    padding: i32,
+    dot_row: i32,
+    bottom_margin: i32,
+) -> IconRect {
+    let icon = icon.max(1);
+    let height = icon + 2 * padding.max(0) + dot_row.max(0);
+    let x = (screen_w - icon) / 2;
+    let y = screen_h - bottom_margin.max(0) - height + padding.max(0);
+    (x, y, icon, icon)
+}
+
+/// One interpolation step between frame rects at eased
+/// progress `e` (0..=1), integer-rounded so every animation
+/// frame lands on whole pixels (fractional geometry is what
+/// made borders shimmer/pixelate mid-animation).
+pub fn lerp_rect(
+    from: (i32, i32, u32, u32),
+    to: (i32, i32, u32, u32),
+    e: f64,
+) -> (i32, i32, u32, u32) {
+    let e = e.clamp(0.0, 1.0);
+    let li = |f: i32, t: i32| f + ((t - f) as f64 * e).round() as i32;
+    let lu = |f: u32, t: u32| {
+        (f as f64 + (t as f64 - f as f64) * e).round().max(1.0) as u32
+    };
+    (li(from.0, to.0), li(from.1, to.1), lu(from.2, to.2), lu(from.3, to.3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_icon_rect_parsing_and_identity_resolution() {
+        let rects = parse_dock_icon_rects(
+            "firefox\t100\t900\t54\t54\nFirefox\t100\t900\t54\t54\n             org.mozilla.firefox\t100\t900\t54\t54\n             google-chrome\t200\t900\t54\t54\nbad\tx\ty\t0\t0\n\n");
+        assert_eq!(rects.len(), 4);
+        // Exact class, normalised desktop id, instance.
+        assert_eq!(dock_rect_for_identity(&rects, "firefox", "Firefox"),
+                   Some((100, 900, 54, 54)));
+        assert_eq!(dock_rect_for_identity(&rects, "navigator", "org.mozilla.firefox"),
+                   Some((100, 900, 54, 54)));
+        // PWA window -> its browser's icon rect.
+        assert_eq!(
+            dock_rect_for_identity(&rects, "crx_abcdefghijklmnop",
+                                   "chrome-abcdefghijklmnop-Default"),
+            Some((200, 900, 54, 54)));
+        // Unknown app: None (caller uses the Dock-centre fallback).
+        assert_eq!(dock_rect_for_identity(&rects, "gimp", "Gimp"), None);
+        // Centres payload still resolves to an icon rect.
+        let centres = parse_dock_icon_centres("gimp\t127\t927\n", 54);
+        assert_eq!(dock_rect_for_identity(&centres, "gimp", "Gimp"),
+                   Some((100, 900, 54, 54)));
+    }
+
+    #[test]
+    fn fallback_origin_is_dock_centre_never_corner() {
+        // 1920x1080, icon 54, padding 8, dot row 10, margin 6:
+        // rect centred horizontally, inside the Dock bar.
+        let (x, y, w, h) = fallback_dock_rect(1920, 1080, 54, 8, 10, 6);
+        assert_eq!((w, h), (54, 54));
+        assert_eq!(x + w / 2, 960);
+        assert!(y > 1080 - 100 && y + h <= 1080 - 6, "y={y}");
+        assert!(x > 0 && y > 0, "never a corner");
+    }
+
+    #[test]
+    fn lerp_rect_integer_frames_and_endpoints() {
+        let from = (100, 900, 54, 54);
+        let to = (200, 100, 800, 600);
+        assert_eq!(lerp_rect(from, to, 0.0), from);
+        assert_eq!(lerp_rect(from, to, 1.0), to);
+        let mid = lerp_rect(from, to, 0.5);
+        assert_eq!(mid, (150, 500, 427, 327));
+        // Out-of-range progress clamps.
+        assert_eq!(lerp_rect(from, to, 2.0), to);
+        assert_eq!(lerp_rect(from, to, -1.0), from);
+    }
 
     #[test]
     fn negative_drag_never_wraps_to_huge() {
