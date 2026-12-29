@@ -743,3 +743,279 @@ mod stage_tests {
         assert!(stage_hide_set(&wins2, 1).is_empty());
     }
 }
+
+// ── Redesign Phase 3 (§3.4/§3.7/§6.1 shell spec) ──────────
+
+/// Easing families named by §3.7. One implementation, used
+/// by every geometry animation so minimise/maximise/open
+/// cannot drift into different feels per call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ease {
+    OutCubic,
+    InCubic,
+    InOutCubic,
+}
+
+pub fn ease(e: Ease, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    match e {
+        Ease::OutCubic => 1.0 - (1.0 - t).powi(3),
+        Ease::InCubic => t * t * t,
+        Ease::InOutCubic => {
+            if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+        }
+    }
+}
+
+/// §3.7 duration + easing for one geometry animation kind.
+/// `token_ms` is the user's Motion token already scaled by
+/// animation_scale / reduced profile; `token_default_ms` is
+/// that token's shipped default, so a user who set motion
+/// 2x slower gets every spec duration 2x, and token 0
+/// (Reduce Motion / animations off) stays instant — never
+/// a spec duration smuggled past the user's setting.
+/// Spec bases: open 200 ease-out, minimise genie 500 /
+/// scale 350 ease-in-out, restore 450 / 320 ease-out,
+/// maximise 350 ease-in-out, full-screen 450 ease-in-out.
+pub fn spec_motion_ms(kind: &str, genie: bool, token_ms: u64, token_default_ms: u64) -> (u64, Ease) {
+    let (base, e) = match kind {
+        "open" => (200, Ease::OutCubic),
+        "minimise" if genie => (500, Ease::InOutCubic),
+        "minimise" => (350, Ease::InOutCubic),
+        "restore" if genie => (450, Ease::OutCubic),
+        "restore" => (320, Ease::OutCubic),
+        "fullscreen" => (450, Ease::InOutCubic),
+        // maximise / zoom / tile and anything else geometric.
+        _ => (350, Ease::InOutCubic),
+    };
+    if token_ms == 0 || token_default_ms == 0 {
+        return (0, e);
+    }
+    let scaled = (base as f64 * token_ms as f64 / token_default_ms as f64).round() as u64;
+    (scaled.max(1), e)
+}
+
+/// anim_rect with an explicit easing family. Genie keeps its
+/// funnel shape (width smoothstep, delayed height squash,
+/// bottom-anchored) but the master progress runs through
+/// `e` first, so genie is ease-in-out per §3.7 instead of
+/// the old ease-out-for-everything.
+pub fn anim_rect_eased(
+    from: (i32, i32, u32, u32),
+    to: (i32, i32, u32, u32),
+    t: f64,
+    genie: bool,
+    e: Ease,
+) -> (i32, i32, u32, u32) {
+    let t = t.clamp(0.0, 1.0);
+    if t == 0.0 {
+        return from;
+    }
+    if t == 1.0 {
+        return to;
+    }
+    let p = ease(e, t);
+    if !genie {
+        return lerp_rect(from, to, p);
+    }
+    let ss = |u: f64| u * u * (3.0 - 2.0 * u);
+    let ew = ss(p);
+    let eh = ss(((p - 0.35) / 0.65).clamp(0.0, 1.0));
+    let w = (from.2 as f64 + (to.2 as f64 - from.2 as f64) * ew).round().max(1.0) as u32;
+    let h = (from.3 as f64 + (to.3 as f64 - from.3 as f64) * eh).round().max(1.0) as u32;
+    let x = from.0 + ((to.0 - from.0) as f64 * ew).round() as i32;
+    let bottom_from = from.1 + from.3 as i32;
+    let bottom_to = to.1 + to.3 as i32;
+    let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh).round() as i32;
+    (x, bottom - h as i32, w, h)
+}
+
+/// §3.4 traffic-light cluster geometry, one source for paint
+/// and hit-testing: diameter 12, gap 8, group inset 20 from
+/// the left edge at spec defaults (tokens may override, the
+/// arithmetic may not fork). Returns centres (cx, cy) for
+/// close/minimise/full-screen, vertically centred in the
+/// titlebar. Inactive windows paint all three grey — that
+/// is a colour choice at the call site, geometry identical.
+pub fn traffic_centres(diameter: i32, gap: i32, inset: i32, titlebar_h: i32) -> [(f64, f64); 3] {
+    let d = diameter.max(1) as f64;
+    let cy = titlebar_h.max(1) as f64 / 2.0;
+    let first = inset.max(0) as f64 + d / 2.0;
+    let step = d + gap.max(0) as f64;
+    [(first, cy), (first + step, cy), (first + 2.0 * step, cy)]
+}
+
+/// Which traffic light (0 close, 1 minimise, 2 full-screen)
+/// a titlebar point hits, with the §3.4 hit area grown to
+/// the full gap pitch so adjacent lights never leave dead
+/// pixels between them. None outside the cluster band.
+pub fn traffic_hit(
+    x: i32,
+    y: i32,
+    diameter: i32,
+    gap: i32,
+    inset: i32,
+    titlebar_h: i32,
+) -> Option<usize> {
+    if y < 0 || y >= titlebar_h.max(1) {
+        return None;
+    }
+    let pitch = (diameter.max(1) + gap.max(0)) as f64;
+    let rel = x as f64 - inset.max(0) as f64 + gap.max(0) as f64 / 2.0;
+    if rel < 0.0 {
+        return None;
+    }
+    let idx = (rel / pitch).floor() as usize;
+    if idx < 3 && rel < 3.0 * pitch - gap.max(0) as f64 / 2.0 {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// §3.5/§6.1 Mission Deck thumbnail layout: aspect-true
+/// thumbnails (never stretched), 24 px gaps, a 96 px space
+/// strip reserved at the top, 24 px page margins (spacing
+/// scale). Pure over window sizes so the deck paint and its
+/// hit-testing share one layout. Returns one rect per input
+/// window, in input order, rows centred as a block.
+pub fn mission_deck_layout(
+    sizes: &[(u32, u32)],
+    screen_w: i32,
+    screen_h: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    const GAP: i32 = 24;
+    const MARGIN: i32 = 24;
+    const STRIP: i32 = 96;
+    if sizes.is_empty() || screen_w <= 2 * MARGIN || screen_h <= STRIP + 2 * MARGIN {
+        return Vec::new();
+    }
+    let avail_w = screen_w - 2 * MARGIN;
+    let avail_h = screen_h - STRIP - 2 * MARGIN;
+    let n = sizes.len() as i32;
+    // Column count: near-square grid, widened on wide screens.
+    let mut cols = (n as f64).sqrt().ceil() as i32;
+    if screen_w > screen_h && n > 2 {
+        cols = (cols + 1).min(n);
+    }
+    cols = cols.max(1);
+    let rows = (n + cols - 1) / cols;
+    let cell_w = ((avail_w - GAP * (cols - 1)) / cols).max(1);
+    let cell_h = ((avail_h - GAP * (rows - 1)) / rows).max(1);
+    let grid_w = cols * cell_w + GAP * (cols - 1);
+    let grid_h = rows * cell_h + GAP * (rows - 1);
+    let ox = (screen_w - grid_w) / 2;
+    let oy = STRIP + MARGIN + ((avail_h - grid_h) / 2).max(0);
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            let (col, row) = (i as i32 % cols, i as i32 / cols);
+            let cx = ox + col * (cell_w + GAP);
+            let cy = oy + row * (cell_h + GAP);
+            // Contain-fit inside the cell: aspect preserved.
+            let scale = (cell_w as f64 / w.max(1) as f64)
+                .min(cell_h as f64 / h.max(1) as f64)
+                .min(1.0);
+            let tw = ((w as f64 * scale).round() as i32).max(1);
+            let th = ((h as f64 * scale).round() as i32).max(1);
+            (cx + (cell_w - tw) / 2, cy + (cell_h - th) / 2, tw, th)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+
+    #[test]
+    fn spec_motion_table_and_user_scale() {
+        // At token defaults the §3.7 table holds exactly.
+        assert_eq!(spec_motion_ms("open", false, 240, 240), (200, Ease::OutCubic));
+        assert_eq!(spec_motion_ms("minimise", true, 340, 340), (500, Ease::InOutCubic));
+        assert_eq!(spec_motion_ms("minimise", false, 340, 340), (350, Ease::InOutCubic));
+        assert_eq!(spec_motion_ms("restore", true, 340, 340), (450, Ease::OutCubic));
+        assert_eq!(spec_motion_ms("restore", false, 340, 340), (320, Ease::OutCubic));
+        assert_eq!(spec_motion_ms("maximise", false, 240, 240), (350, Ease::InOutCubic));
+        assert_eq!(spec_motion_ms("fullscreen", false, 240, 240), (450, Ease::InOutCubic));
+        // User motion scale multiplies; zero stays instant.
+        assert_eq!(spec_motion_ms("minimise", true, 680, 340).0, 1000);
+        assert_eq!(spec_motion_ms("minimise", true, 0, 340).0, 0);
+        assert_eq!(spec_motion_ms("open", false, 120, 240).0, 100);
+    }
+
+    #[test]
+    fn eases_endpoints_and_symmetry() {
+        for e in [Ease::OutCubic, Ease::InCubic, Ease::InOutCubic] {
+            assert_eq!(ease(e, 0.0), 0.0);
+            assert_eq!(ease(e, 1.0), 1.0);
+            assert_eq!(ease(e, -1.0), 0.0);
+            assert_eq!(ease(e, 2.0), 1.0);
+        }
+        assert!((ease(Ease::InOutCubic, 0.5) - 0.5).abs() < 1e-9);
+        // Ease-in-out maximise: slow start AND slow settle,
+        // unlike ease-out which is already >80% at midpoint.
+        assert!(ease(Ease::InOutCubic, 0.25) < 0.1);
+        assert!(ease(Ease::OutCubic, 0.5) > 0.8);
+    }
+
+    #[test]
+    fn anim_rect_eased_endpoints_monotonic() {
+        let from = (100, 100, 800, 600);
+        let to = (0, 28, 1920, 1000);
+        for genie in [false, true] {
+            assert_eq!(anim_rect_eased(from, to, 0.0, genie, Ease::InOutCubic), from);
+            assert_eq!(anim_rect_eased(from, to, 1.0, genie, Ease::InOutCubic), to);
+            let mut prev_w = from.2;
+            for i in 1..20 {
+                let r = anim_rect_eased(from, to, i as f64 / 20.0, genie, Ease::InOutCubic);
+                assert!(r.2 >= prev_w, "width monotonic genie={genie}");
+                prev_w = r.2;
+            }
+        }
+        // Midpoint of an ease-in-out maximise is the true
+        // geometric midpoint (interpolation, not a jump).
+        let mid = anim_rect_eased(from, to, 0.5, false, Ease::InOutCubic);
+        assert!((mid.2 as i32 - 1360).abs() <= 1);
+    }
+
+    #[test]
+    fn traffic_cluster_spec_geometry() {
+        let c = traffic_centres(12, 8, 20, 28);
+        assert_eq!(c, [(26.0, 14.0), (46.0, 14.0), (66.0, 14.0)]);
+        assert_eq!(traffic_hit(26, 14, 12, 8, 20, 28), Some(0));
+        assert_eq!(traffic_hit(46, 14, 12, 8, 20, 28), Some(1));
+        assert_eq!(traffic_hit(66, 14, 12, 8, 20, 28), Some(2));
+        // Gap pixels belong to the nearer light, no dead zone.
+        assert_eq!(traffic_hit(35, 14, 12, 8, 20, 28), Some(0));
+        assert_eq!(traffic_hit(37, 14, 12, 8, 20, 28), Some(1));
+        assert_eq!(traffic_hit(10, 14, 12, 8, 20, 28), None);
+        assert_eq!(traffic_hit(90, 14, 12, 8, 20, 28), None);
+        assert_eq!(traffic_hit(26, 28, 12, 8, 20, 28), None);
+    }
+
+    #[test]
+    fn mission_deck_aspect_true_gap24_strip96() {
+        let sizes = vec![(1600, 900), (800, 1200), (1024, 768), (1920, 1080)];
+        let rects = mission_deck_layout(&sizes, 1920, 1080);
+        assert_eq!(rects.len(), 4);
+        for (r, &(w, h)) in rects.iter().zip(&sizes) {
+            assert!(r.1 >= 96, "below the 96px space strip: {r:?}");
+            assert!(r.0 >= 24 && r.0 + r.2 <= 1920 - 24);
+            let want = w as f64 / h as f64;
+            let got = r.2 as f64 / r.3 as f64;
+            assert!((want - got).abs() < 0.02, "aspect kept {r:?}");
+        }
+        // No overlaps.
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                assert!(a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1);
+            }
+        }
+        assert!(mission_deck_layout(&[], 1920, 1080).is_empty());
+        // A single window is never upscaled past its real size.
+        let one = mission_deck_layout(&[(400, 300)], 1920, 1080);
+        assert_eq!((one[0].2, one[0].3), (400, 300));
+    }
+}

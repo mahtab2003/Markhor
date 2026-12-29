@@ -210,13 +210,34 @@ pub fn match_rank(name: &str, ql: &str) -> Option<(u8, usize, String)> {
 /// collects well past `limit` before ranking, so a prefix hit
 /// found late still beats an early substring hit.
 pub fn search_files(base: &std::path::Path, query: &str, limit: usize) -> Vec<std::path::PathBuf> {
+    search_files_deadline(base, query, limit, None).0
+}
+
+/// §5.3/§6.1: the file walk is cancellable by deadline —
+/// Moonlight's first results must land < 50 ms and typing
+/// must never block on a home-directory scan. Returns
+/// (hits, truncated): truncated means the deadline cut the
+/// walk, stated honestly instead of pretending completeness.
+pub fn search_files_deadline(
+    base: &std::path::Path,
+    query: &str,
+    limit: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<std::path::PathBuf>, bool) {
     let q = query.to_lowercase();
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     let mut visited = 0usize;
+    let mut truncated = false;
     while let Some(dir) = stack.pop() {
         if out.len() >= 500 || visited > 20000 {
             break;
+        }
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                truncated = true;
+                break;
+            }
         }
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
@@ -244,7 +265,7 @@ pub fn search_files(base: &std::path::Path, query: &str, limit: usize) -> Vec<st
         key(a).cmp(&key(b)).then_with(|| a.cmp(b))
     });
     out.truncate(limit);
-    out
+    (out, truncated)
 }
 
 /// Notes search (2026-12-20 audit S6-016): notes are Markdown
@@ -496,13 +517,75 @@ pub fn search_actions(query: &str) -> Vec<ResultItem> {
         .collect()
 }
 
+
+/// §6.1 Spotlight Settings group: settings pages are
+/// first-class results deep-linking via
+/// `markhor-settings --page <id>` (the same route the Dock
+/// and panel already use). Ids are the Settings crate's
+/// page ids; titles/keywords are search surface only.
+pub const SETTINGS_PAGES: &[(&str, &str, &str)] = &[
+    ("appearance", "Appearance", "dark light accent theme highlight"),
+    ("wallpaper", "Wallpaper", "background desktop picture"),
+    ("desktop-dock", "Desktop & Dock", "dock magnification autohide minimise genie"),
+    ("panel-items", "Menu Bar", "panel clock status items"),
+    ("notifications", "Notifications", "banners alerts notice center"),
+    ("focus", "Focus", "do not disturb dnd schedule"),
+    ("network", "Wi-Fi", "wifi wireless network internet"),
+    ("bluetooth", "Bluetooth", "pairing devices"),
+    ("sound", "Sound", "volume output input speakers microphone"),
+    ("battery", "Battery", "power charge energy"),
+    ("displays", "Displays", "monitor resolution brightness scale"),
+    ("keyboard", "Keyboard", "shortcuts typing"),
+    ("mouse", "Mouse & Trackpad", "pointer scroll speed"),
+    ("accessibility", "Accessibility", "reduce motion contrast zoom voice"),
+    ("privacy", "Privacy & Security", "permissions lock"),
+    ("users", "Users", "accounts login"),
+    ("general", "General", "about software update storage"),
+];
+
+pub fn search_settings(query: &str) -> Vec<ResultItem> {
+    let ql = query.trim().to_lowercase();
+    if ql.len() < 2 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<((u8, usize, String), &(&str, &str, &str))> = SETTINGS_PAGES
+        .iter()
+        .filter_map(|page| {
+            match_rank(page.1, &ql)
+                .or_else(|| page.2.split_whitespace()
+                    .any(|w| w.starts_with(&ql))
+                    .then_some((3, 0, page.1.to_lowercase())))
+                .map(|r| (r, page))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().take(3).map(|(_, (id, title, _))| ResultItem {
+        kind: "settings".into(),
+        title: title.to_string(),
+        subtitle: "Settings".into(),
+        action: format!("settings:{}", id),
+    }).collect()
+}
+
 // --- Combined search -------------------------------------------------------------
 
 pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::path::Path) -> Vec<ResultItem> {
+    search_deadline(query, apps, home, None).0
+}
+
+/// Deadline-bounded combined search (§6.1): cheap providers
+/// (calc, actions, settings, apps) always run; the file
+/// walk honours the deadline and reports truncation.
+pub fn search_deadline(
+    query: &str,
+    apps: &[markhor_core::apps::AppEntry],
+    home: &std::path::Path,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<ResultItem>, bool) {
     let q = query.trim();
     let mut out = Vec::new();
     if q.is_empty() {
-        return out;
+        return (out, false);
     }
     // Moonlight category toggles (search.toml, Settings → Moonlight;
     // v0.0.9): read live per query so flips apply without a restart.
@@ -543,6 +626,8 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
     if want_actions {
         out.extend(search_actions(q).into_iter().take(3));
     }
+    // §6.1 Settings group (deep-links to the page).
+    out.extend(search_settings(q));
     // Batch 10 local clipboard history. Explicit queries
     // ("clipboard", "clip …", "paste …") list recent
     // entries; other queries match entry text. Activation
@@ -628,7 +713,7 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
                 }
             }
         }
-        let named = search_files(home, q, 5);
+        let (named, truncated) = search_files_deadline(home, q, 5, deadline);
         let named_paths: Vec<String> = named.iter().map(|p| p.to_string_lossy().to_string()).collect();
         for path in named {
             out.push(ResultItem {
@@ -639,7 +724,10 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
             });
         }
         // Content hits (bounded scan) after name hits, deduped.
-        for (path, snippet) in search_content(home, q, 4) {
+        // Skipped when the deadline already cut the name walk:
+        // first results on time beat complete results late.
+        let content = if truncated { Vec::new() } else { search_content(home, q, 4) };
+        for (path, snippet) in content {
             let ps = path.to_string_lossy().to_string();
             if named_paths.contains(&ps) {
                 continue;
@@ -651,8 +739,9 @@ pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::pa
                 action: ps,
             });
         }
+        return (out, truncated);
     }
-    out
+    (out, false)
 }
 
 #[cfg(test)]
@@ -813,5 +902,24 @@ mod tests {
             "no name",
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn settings_results_deep_link_and_deadline_truncates() {
+        let hits = search_settings("dock");
+        assert!(hits.iter().any(|h| h.action == "settings:desktop-dock"), "{hits:?}");
+        assert!(search_settings("wifi").iter().any(|h| h.action == "settings:network"));
+        assert!(search_settings("x").is_empty());
+        // An already-expired deadline truncates the walk and
+        // says so; cheap providers still answer.
+        let home = std::env::temp_dir();
+        let (out, truncated) = search_deadline(
+            "dock", &[], &home,
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1)));
+        assert!(truncated);
+        assert!(out.iter().any(|r| r.kind == "settings"));
+        // No deadline: not truncated.
+        let (_, truncated) = search_files_deadline(&home, "zzz-no-match", 5, None);
+        assert!(!truncated);
     }
 }

@@ -3340,11 +3340,14 @@ impl Wm {
         self.theme.metrics.reduced_performance(self.comp.is_none() || self.governor.slow())
     }
 
-    fn anim_duration_ms(&self) -> u64 {
-        // 300–450 ms mac-like (wmcore::mac_anim_duration_ms);
-        // 0 under Reduce Motion stays instant.
-        wmcore::mac_anim_duration_ms(
-            self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced()))
+    /// §3.7 spec duration for minimise/restore (genie
+    /// 500/450, scale 350/320 at token defaults), scaled by
+    /// the user's Minimise motion token; 0 under Reduce
+    /// Motion stays instant.
+    fn anim_duration_ms(&self, kind: &str, genie: bool) -> u64 {
+        wmcore::spec_motion_ms(kind, genie,
+            self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced()),
+            340).0
     }
 
     /// Dock icon rect for a window (2026-12-28: animations
@@ -3407,7 +3410,15 @@ impl Wm {
         if c.minimised == on {
             return;
         }
-        let dur = self.anim_duration_ms();
+        // Effect first: genie and scale have different §3.7
+        // durations, and the instant path depends on it.
+        let effect_early = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+            .get("minimise_effect")
+            .and_then(|v| v.as_str())
+            .unwrap_or("scale")
+            .to_string();
+        let dur = self.anim_duration_ms(
+            if on { "minimise" } else { "restore" }, effect_early == "genie");
         if dur == 0 {
             // Instant path: publish a 0 measured duration so proofs
             // can tell Reduce Motion / zero scale from an animation.
@@ -3685,8 +3696,9 @@ impl Wm {
     /// layout() on the settled frame reapplies grips/titlebar.
     fn start_geometry_anim(&mut self, win: Window, from: (i32, i32, u32, u32),
                            kind: &'static str) -> bool {
-        let dur = wmcore::mac_anim_duration_ms(
-            self.theme.metrics.motion_ms_perf(MotionKind::Window, self.reduced()));
+        let dur = wmcore::spec_motion_ms(kind, false,
+            self.theme.metrics.motion_ms_perf(MotionKind::Window, self.reduced()),
+            240).0;
         if dur == 0 || self.anim.is_some() || self.switch_anim.is_some() {
             return false;
         }
@@ -3800,13 +3812,12 @@ impl Wm {
         } else {
             (elapsed as f64 / a.dur_ms as f64).min(1.0)
         };
-        // Ease-out for every geometry kind (maximise settles
-        // gently into the work area; minimise pours into the
-        // Dock icon; restore is the exact reverse), whole
-        // pixels, exact endpoints — wmcore::anim_rect, unit-
-        // tested for monotonicity. The old maximise ease-in-
-        // out + governor-shortened duration read as a jump.
-        let rect = wmcore::anim_rect(a.from, a.to, t, a.genie);
+        // §3.7 easing per kind: maximise/full-screen/minimise
+        // ease-in-out (true frame interpolation), open/restore
+        // ease-out from the Dock icon. Whole pixels, exact
+        // endpoints — wmcore::anim_rect_eased.
+        let ease = wmcore::spec_motion_ms(a.kind, a.genie, 1, 1).1;
+        let rect = wmcore::anim_rect_eased(a.from, a.to, t, a.genie, ease);
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
         if let Some(c) = self.clients.get(&win).cloned() {
             self.apply_frame_rect(&c, rect, client);

@@ -595,17 +595,33 @@ fn weather_empty_geometry(
 
 /// The primary location snapshot exactly as drawn:
 /// (name, temp, sub-label incl. age, icon).
+/// §6.1 staleness shown honestly: minutes, then hours, then
+/// days, and past 3 hours the data is labelled stale so a
+/// dead weather cache never poses as live.
+fn stale_label(age_min: i64) -> String {
+    let age_min = age_min.max(0);
+    if age_min < 2 {
+        "just now".to_string()
+    } else if age_min < 60 {
+        format!("{}m ago", age_min)
+    } else if age_min < 180 {
+        format!("{}h ago", age_min / 60)
+    } else if age_min < 60 * 24 {
+        format!("{}h ago · stale", age_min / 60)
+    } else {
+        format!("{}d ago · stale", age_min / (60 * 24))
+    }
+}
+
 fn weather_primary(
     all: &[(String, f64, String, String, i64)],
 ) -> Option<(String, f64, String, String)> {
     all.first().map(|(name, temp, label, icon, fetched_at)| {
         let age_min = ((now_ms() / 1000 - fetched_at) / 60).max(0);
         let sub = if *fetched_at == 0 {
-            label.clone()
-        } else if age_min < 2 {
-            format!("{} · just now", label)
+            format!("{} · stale", label)
         } else {
-            format!("{} · {}m ago", label, age_min)
+            format!("{} · {}", label, stale_label(age_min))
         };
         (name.clone(), *temp, sub, icon.clone())
     })
@@ -2664,5 +2680,15 @@ mod tests {
         assert_eq!(convert_temp(20.0, false), 20.0);
         assert_eq!(convert_temp(20.0, true), 68.0);
         assert_eq!(convert_temp(-40.0, true), -40.0);
+    }
+
+    #[test]
+    fn stale_label_units_and_stale_mark() {
+        assert_eq!(stale_label(0), "just now");
+        assert_eq!(stale_label(45), "45m ago");
+        assert_eq!(stale_label(120), "2h ago");
+        assert_eq!(stale_label(600), "10h ago · stale");
+        assert_eq!(stale_label(60 * 24 * 3), "3d ago · stale");
+        assert_eq!(stale_label(-5), "just now");
     }
 }

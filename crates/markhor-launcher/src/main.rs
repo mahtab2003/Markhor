@@ -110,7 +110,9 @@ fn lp_layout(sw: i32, sh: i32, token_cols: i32, count: usize) -> LpLayout {
     let cols = token_cols.max(1).min((avail_w / LP_CELL_W).max(1));
     let cell_w = (avail_w / cols).clamp(1, LP_CELL_W_MAX).min(sw / cols).max(1);
     let avail_h = (sh - LP_GRID_TOP - LP_GRID_BOTTOM).max(LP_CELL_H.min(sh));
-    let rows = (avail_h / LP_CELL_H).max(1);
+    // §6.1 Moonlight grid is 7x5 paged: rows cap at 5 even
+    // on tall screens (extra height centres the grid).
+    let rows = (avail_h / LP_CELL_H).clamp(1, 5);
     let per_page = (cols * rows).max(1) as usize;
     LpLayout {
         cols,
@@ -1325,7 +1327,16 @@ impl Launcher {
             }
         }
         let home = std::env::var("HOME").unwrap_or_default();
-        self.spot_results = markhor_search::search(&self.spot_query, &self.apps, std::path::Path::new(&home));
+        // Phase 3: first results < 50 ms — the file walk is
+        // deadline-bounded, cheap providers always answer,
+        // and the measured time is logged per query.
+        let started = std::time::Instant::now();
+        let (results, truncated) = markhor_search::search_deadline(
+            &self.spot_query, &self.apps, std::path::Path::new(&home),
+            Some(started + std::time::Duration::from_millis(45)));
+        println!("SPOTLIGHT_SEARCH_MS ms={} results={} truncated={}",
+                 started.elapsed().as_millis(), results.len(), truncated);
+        self.spot_results = results;
         self.spot_cache.insert(key, (std::time::Instant::now(), self.spot_results.clone()));
     }
 
@@ -1827,6 +1838,13 @@ impl Launcher {
             "clipboard" => {
                 self.spot_hide();
                 copy_to_clipboard(&r.action);
+            }
+            "settings" => {
+                self.spot_hide();
+                if let Some(page) = r.action.strip_prefix("settings:") {
+                    let _ = std::process::Command::new("markhor-settings")
+                        .arg("--page").arg(page).spawn();
+                }
             }
             _ => {}
         }
@@ -2932,13 +2950,17 @@ mod tests {
         let l = lp_layout(1024, 768, 7, 60);
         assert_eq!((l.cols, l.rows, l.per_page), (6, 4, 24));
         let l = lp_layout(1920, 1080, 7, 60);
-        assert_eq!((l.cols, l.rows, l.cell_w, l.per_page, l.pages), (7, 7, 192, 49, 2));
+        // §6.1 7x5 cap: 1080p is 5 rows now, not 7.
+        assert_eq!((l.cols, l.rows, l.cell_w, l.per_page, l.pages), (7, 5, 192, 35, 2));
         // A small install is one page: no dots, no paging.
         assert_eq!(lp_layout(1280, 720, 7, 20).pages, 1);
         // The token is a ceiling, not a promise: a user who
         // asks for 10 columns on a 1024 screen gets what fits.
         assert!(lp_layout(1024, 768, 10, 60).cols < 10);
         assert_eq!(lp_layout(1920, 1080, 4, 60).cols, 4);
+        // §6.1: 7x5 paged even on a tall screen.
+        let tall = lp_layout(1920, 1440, 7, 100);
+        assert_eq!((tall.cols, tall.rows, tall.per_page), (7, 5, 35));
     }
 
     #[test]

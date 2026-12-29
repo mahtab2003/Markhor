@@ -184,9 +184,25 @@ fn action_rects(w: i32, h: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
 /// 10, line box 17) that is a 65 px one-line card with an
 /// 8 px body-ink-to-meta-ink gap, 82 px for two lines and
 /// 48 px with no body; cards keep spacing_sm between them.
-const CENTER_W: i32 = 380;
+const CENTER_W: i32 = 360; // §3.5 Notice Center panel
 const CENTER_TOP: i32 = 74;
 const CENTER_ICON: f64 = 32.0;
+
+/// §6.1 Notice Center grouping: notifications grouped by
+/// app, groups ordered by their newest entry, entries
+/// newest-first inside a group. Input is oldest-first
+/// history; output is indices into it, display order.
+/// Pure so paint, hit-testing and scroll all share it.
+fn group_by_app(apps: &[String]) -> Vec<usize> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, app) in apps.iter().enumerate().rev() {
+        match groups.iter_mut().find(|(a, _)| a == app) {
+            Some((_, idx)) => idx.push(i),
+            None => groups.push((app.clone(), vec![i])),
+        }
+    }
+    groups.into_iter().flat_map(|(_, idx)| idx).collect()
+}
 
 #[derive(Clone, Copy, Debug)]
 struct CenterCard {
@@ -1014,10 +1030,14 @@ impl Daemon {
     fn center_cards(&self) -> Vec<(Notif, CenterCard)> {
         let surf = markhor_render::new_surface(4, 4);
         let ctx = cairo::Context::new(&surf).unwrap();
-        self.history
-            .iter()
-            .rev()
-            .map(|n| (n.clone(), center_card_layout(&ctx, &self.theme.metrics, &n.body)))
+        // §6.1: grouped by app (newest group first).
+        let apps: Vec<String> = self.history.iter().map(|n| n.app.clone()).collect();
+        group_by_app(&apps)
+            .into_iter()
+            .map(|i| {
+                let n = &self.history[i];
+                (n.clone(), center_card_layout(&ctx, &self.theme.metrics, &n.body))
+            })
             .collect()
     }
 
@@ -1945,7 +1965,11 @@ mod tests {
                 });
                 if dark {
                     match out.last_mut() {
-                        Some(last) if y <= last.1 + 1 => last.1 = y,
+                        // Merge a 1-row blank inside a line
+                        // (descender separation at the §3.5
+                        // 360 px width); real line gaps are
+                        // far larger.
+                        Some(last) if y <= last.1 + 2 => last.1 = y,
                         _ => out.push((y, y)),
                     }
                 }
@@ -1963,7 +1987,9 @@ mod tests {
             let rel: Vec<(i32, i32)> = bands.iter().map(|(a, b)| (a - y, b - y)).collect();
             println!("card {i} y={y} h={} ink bands {rel:?}", c.h);
             // Title, body line(s), meta — the empty-body card
-            // has two bands, the two-line card four.
+            // has two bands, two-line cards four. At the §3.5
+            // 360 px panel width card 0's body stays one
+            // line; descender bands merge above.
             assert_eq!(rel.len(), [3, 3, 4, 2][i], "card {i} bands {rel:?}");
             let gap = rel[rel.len() - 1].0 - rel[rel.len() - 2].1 - 1;
             if i < 3 {
@@ -1998,5 +2024,16 @@ mod tests {
         let old: Notif = serde_json::from_str(
             "{\"id\":1,\"app\":\"A\",\"summary\":\"s\",\"body\":\"\",\"icon\":\"\",\"time\":\"\"}").unwrap();
         assert_eq!(old.urgency, 1);
+    }
+
+    #[test]
+    fn center_groups_by_app_newest_first() {
+        let apps: Vec<String> = ["Mail", "Chat", "Mail", "Files", "Chat"]
+            .iter().map(|s| s.to_string()).collect();
+        // Newest overall is Chat(4): Chat group first (4,1),
+        // then Files(3), then Mail (2,0).
+        assert_eq!(group_by_app(&apps), vec![4, 1, 3, 2, 0]);
+        assert!(group_by_app(&[]).is_empty());
+        assert_eq!(CENTER_W, 360, "§3.5 panel width");
     }
 }
