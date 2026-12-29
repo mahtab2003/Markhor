@@ -222,7 +222,7 @@ fn fetch_transit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Result<(TransitR
     let url = format!("https://api.transitous.org/api/v1/plan?fromPlace={},{}&toPlace={},{}",
         lat1, lon1, lat2, lon2);
     let out = std::process::Command::new("curl")
-        .args(["-sf", "--max-time", "20", "-A", "Markhor markhor-maps (Transitous transit directions)"])
+        .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (Transitous transit directions)"])
         .arg(&url)
         .output();
     let live = (|| -> Result<TransitRoute, String> {
@@ -1384,7 +1384,7 @@ impl Maps {
         std::thread::spawn(move || {
             let url = format!("https://router.project-osrm.org/route/v1/driving/{},{};{},{}?overview=full&geometries=geojson&steps=true",
                 lon, lat, dest.lon, dest.lat);
-            let out = std::process::Command::new("curl").args(["-sf", "--max-time", "15", "-A", "Markhor markhor-maps (OSRM directions)"]).arg(&url).output();
+            let out = std::process::Command::new("curl").args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (OSRM directions)"]).arg(&url).output();
             let res = (|| -> Result<(Vec<(f64, f64)>, f64, f64, Vec<String>), String> {
                 let o = out.map_err(|e| format!("curl: {}", e))?;
                 if !o.status.success() { return Err(format!("OSRM HTTP/curl status {}", o.status)); }
@@ -1435,7 +1435,7 @@ impl Maps {
         std::thread::spawn(move || {
             let url = format!("https://nominatim.openstreetmap.org/search?format=json&limit=1&q={}", url_encode(&q));
             let out = std::process::Command::new("curl")
-                .args(["-sf", "--max-time", "12", "-A", "Markhor markhor-maps (Nominatim search)"])
+                .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (Nominatim search)"])
                 .arg(&url)
                 .output();
             let res = (|| -> Result<(f64, f64, String), String> {

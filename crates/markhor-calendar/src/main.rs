@@ -55,6 +55,17 @@ struct CalEvent {
     /// and ICS; the event spans date..=end_date (inclusive).
     all_day: bool,
     end_date: Option<Date>,
+    /// Phase 4 invitees (§6.2): names or email addresses,
+    /// ICS ATTENDEE on import/export. Absent in old stores.
+    invitees: Vec<String>,
+}
+
+/// Parse the editor's comma-separated invitees field.
+fn parse_invitees(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +164,15 @@ fn load_store() -> (Vec<CalList>, Vec<CalEvent>) {
                     .get("end_date")
                     .and_then(|d| d.as_str())
                     .and_then(parse_date),
+                invitees: e
+                    .get("invitees")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             });
         }
     }
@@ -177,6 +197,7 @@ fn save_store(calendars: &[CalList], events: &[CalEvent]) {
                 "reminder_min": e.reminder_min, "notified_for": e.notified_for,
                 "all_day": e.all_day,
                 "end_date": e.end_date.map(|d| fmt_date(&d)),
+                "invitees": e.invitees,
             })
         })
         .collect();
@@ -375,6 +396,13 @@ fn export_ics(calendars: &[CalList], events: &[CalEvent]) -> String {
         if !e.notes.is_empty() {
             s.push_str(&format!("DESCRIPTION:{}\r\n", ics_escape(&e.notes)));
         }
+        for inv in &e.invitees {
+            if inv.contains('@') {
+                s.push_str(&format!("ATTENDEE:mailto:{}\r\n", inv.trim()));
+            } else {
+                s.push_str(&format!("ATTENDEE;CN={}:mailto:unknown\r\n", ics_escape(inv)));
+            }
+        }
         if e.recur != "none" {
             let freq = e.recur.to_uppercase();
             match e.recur_until {
@@ -508,6 +536,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                     notified_for: String::new(),
                     all_day: false,
                     end_date: None,
+                    invitees: Vec::new(),
                 });
             }
             "UID" => {
@@ -528,6 +557,26 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
             "LOCATION" => {
                 if let Some(c) = &mut cur {
                     c.location = ics_unescape(value.trim());
+                }
+            }
+            "ATTENDEE" => {
+                if let Some(c) = &mut cur {
+                    let cn = params
+                        .split(';')
+                        .find_map(|kv| kv.strip_prefix("CN="))
+                        .map(|v| ics_unescape(v.trim_matches('"')));
+                    let addr = value
+                        .trim()
+                        .strip_prefix("mailto:")
+                        .unwrap_or(value.trim())
+                        .to_string();
+                    let who = match cn {
+                        Some(name) if addr == "unknown" || addr.is_empty() => name,
+                        _ => addr,
+                    };
+                    if !who.is_empty() && !c.invitees.contains(&who) {
+                        c.invitees.push(who);
+                    }
                 }
             }
             "DTSTART" => {
@@ -656,8 +705,10 @@ struct Editor {
     reminder_min: i64,
     all_day: bool,
     end_date: Field,
+    invitees: Field,
     // 0 title 1 date 2 start 3 end 4 location 5 notes 6 until
     // 7 end_date (all-day only; 2/3 hidden while all_day)
+    // 8 invitees
     focus: usize,
 }
 
@@ -671,6 +722,7 @@ impl Editor {
             4 => &mut self.location,
             5 => &mut self.notes,
             6 => &mut self.until,
+            8 => &mut self.invitees,
             _ => &mut self.end_date,
         }
     }
@@ -1839,6 +1891,7 @@ impl Cal {
             reminder_min: 15,
             all_day: false,
             end_date: Field::new(&fmt_date(&date)),
+            invitees: Field::new(""),
             focus: 0,
         });
         self.search_focus = false;
@@ -1865,6 +1918,7 @@ impl Cal {
                         .map(|d| fmt_date(&d))
                         .unwrap_or_else(|| fmt_date(&e.date)),
                 ),
+                invitees: Field::new(&e.invitees.join(", ")),
                 focus: 0,
             });
             self.search_focus = false;
@@ -1953,6 +2007,7 @@ impl Cal {
             notified_for: String::new(),
             all_day: ed.all_day,
             end_date,
+            invitees: parse_invitees(&ed.invitees.text),
         };
         if let Some(pos) = self.events.iter().position(|e| e.id == ev.id) {
             println!(
@@ -2052,6 +2107,7 @@ impl Cal {
         for e in &self.events {
             if e.title.to_lowercase().contains(&q)
                 || e.location.to_lowercase().contains(&q)
+                || e.invitees.iter().any(|i| i.to_lowercase().contains(&q))
                 || e.notes.to_lowercase().contains(&q)
             {
                 let occ = next_occurrence(e, today).unwrap_or(e.date);
@@ -2240,13 +2296,13 @@ impl Cal {
             let ctl = self.ctl_fp(b);
             let e = (ed.id.clone().unwrap_or_default(), field_fp(&ed.title), field_fp(&ed.date),
                 field_fp(&ed.start), field_fp(&ed.end), field_fp(&ed.location),
-                field_fp(&ed.notes), field_fp(&ed.until), field_fp(&ed.end_date),
+                field_fp(&ed.notes), field_fp(&ed.until), field_fp(&ed.end_date), field_fp(&ed.invitees),
                 ed.calendar.clone(), ed.recur.clone(), ed.reminder_min, ed.all_day, ed.focus,
                 format!("{:?}", self.calendars));
             specs.push(base(6, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&e.0).str(&e.1).str(&e.2).str(&e.3).str(&e.4)
                     .str(&e.5).str(&e.6).str(&e.7).str(&e.8).str(&e.9).str(&e.10)
-                    .i64(e.11).bool(e.12).u64(e.13 as u64).bool(caret).str(&e.14);
+                    .i64(e.12).bool(e.13).u64(e.14 as u64).bool(caret).str(&e.15).str(&e.11);
             }));
         }
         if let Some(dlg) = &self.dialog {
@@ -3785,7 +3841,7 @@ impl Cal {
         // never below a field plus a gap.
         let delta = (m.font_size - 11.0).max(0.0) as i32;
         let dw = (460 + delta * 22).min(w - 24).max(200);
-        let n_rows = if ed.all_day { 10 } else { 11 };
+        let n_rows = if ed.all_day { 11 } else { 12 };
         let footer_h = m.button_height + 28;
         let need = 58 + n_rows * m.comfortable_row_height + footer_h;
         let dh = need.min(h - 24).max(200);
@@ -3840,7 +3896,7 @@ impl Cal {
         let lc = markhor_appkit::form_label_column(
             ctx,
             &["Title", "Date", "End date", "Start", "End",
-              "Location", "Notes", "Repeat until", "All-day",
+              "Location", "Invitees", "Notes", "Repeat until", "All-day",
               "Calendar", "Repeat", "Reminder"],
             dw - 44,
             m.calendar_label_column_min_width,
@@ -3870,6 +3926,7 @@ impl Cal {
             rows.push(("End", &ed.end, "HH:MM", 3));
         }
         rows.push(("Location", &ed.location, "Location", 4));
+        rows.push(("Invitees", &ed.invitees, "Names or emails, comma-separated", 8));
         rows.push(("Notes", &ed.notes, "Notes", 5));
         rows.push(("Repeat until", &ed.until, "YYYY-MM-DD (optional)", 6));
         for (label, field, placeholder, idx) in rows {
@@ -4700,7 +4757,7 @@ impl Cal {
                         // Skip time fields when all-day, and the
                         // end-date field when timed.
                         loop {
-                            ed.focus = (ed.focus + 1) % 8;
+                            ed.focus = (ed.focus + 1) % 9;
                             let hidden = if ed.all_day {
                                 ed.focus == 2 || ed.focus == 3
                             } else {
@@ -5322,6 +5379,7 @@ mod tests {
             notified_for: String::new(),
             all_day: false,
             end_date: None,
+            invitees: Vec::new(),
         }
     }
 
@@ -5436,6 +5494,7 @@ mod tests {
             },
         );
         e.title = "Dentist, check-up".into();
+        e.invitees = vec!["alex@example.com".into(), "Sam Demo".into()];
         e.recur_until = Some(Date {
             y: 2027,
             m: 3,
@@ -5461,6 +5520,8 @@ mod tests {
         assert_eq!(back[0].reminder_min, 15);
         assert_eq!(back[0].calendar, "work");
         assert!(!back[0].all_day);
+        assert_eq!(back[0].invitees, vec!["alex@example.com".to_string(), "Sam Demo".to_string()]);
+        assert_eq!(parse_invitees(" a@b.c , Sam ,, "), vec!["a@b.c".to_string(), "Sam".to_string()]);
     }
 
     #[test]

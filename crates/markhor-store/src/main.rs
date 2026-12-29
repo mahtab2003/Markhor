@@ -98,11 +98,70 @@ fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
     pkgs
 }
 
-/// One package's long description, on demand.
-fn long_description(name: &str) -> String {
-    let out = std::process::Command::new("apt-cache")
-        .args(["show", name]).output();
-    let Ok(o) = out else { return String::new() };
+/// Phase 4 app-page Information (§6.1 Store): maintainer,
+/// homepage, installed size and dependency count from the
+/// same apt-cache stanza — real metadata, never invented.
+/// Pure for tests.
+fn package_info(stanza: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut get = |key: &str| -> Option<String> {
+        stanza.lines().find_map(|l| {
+            l.strip_prefix(key)
+                .and_then(|r| r.strip_prefix(':'))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    };
+    if let Some(v) = get("Maintainer") {
+        out.push(("Maintainer".into(), v));
+    }
+    if let Some(v) = get("Homepage") {
+        out.push(("Homepage".into(), v));
+    }
+    if let Some(v) = get("Installed-Size") {
+        if let Ok(kb) = v.parse::<u64>() {
+            out.push(("Installed size".into(), fmt_download(kb * 1024)));
+        }
+    }
+    if let Some(v) = get("Depends") {
+        let n = v.split(',').filter(|d| !d.trim().is_empty()).count();
+        out.push(("Dependencies".into(), format!("{}", n)));
+    }
+    out.push((
+        "Source".into(),
+        "Signed apt repositories (signatures verified by apt/PackageKit)".into(),
+    ));
+    out
+}
+
+/// One package's long description + Information rows, on
+/// demand. apt-cache is bounded at 5 s (§5.3).
+fn long_description(name: &str) -> (String, Vec<(String, String)>) {
+    let mut child = match std::process::Command::new("apt-cache")
+        .args(["show", name])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (String::new(), Vec::new()),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(o) = out else { return (String::new(), Vec::new()) };
+    let info = package_info(&String::from_utf8_lossy(&o.stdout));
     let mut desc = String::new();
     let mut in_desc = false;
     for line in String::from_utf8_lossy(&o.stdout).lines() {
@@ -123,7 +182,7 @@ fn long_description(name: &str) -> String {
             }
         }
     }
-    desc
+    (desc, info)
 }
 
 /// Stamp of everything dumpavail reads: every apt list
@@ -871,7 +930,8 @@ struct Store {
     sort: u8, // 0 name, 1 size, 2 installed first
     detail: Option<String>,
     detail_desc: std::collections::HashMap<String, String>,
-    detail_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
+    detail_info: std::collections::HashMap<String, Vec<(String, String)>>,
+    detail_rx: Option<std::sync::mpsc::Receiver<(String, String, Vec<(String, String)>)>>,
     progress_pct: Option<u32>,
     last_failed: Option<(String, String)>,
     vis_cache: Vec<usize>,
@@ -1638,7 +1698,7 @@ impl Store {
                 .map(|u| format!("{}|{}|{}", u.name, u.old, u.new)).collect();
             let detail = self.detail.as_ref().map(|name| {
                 let pkg = self.catalogue.iter().find(|p| &p.name == name)
-                    .map(|p| format!("{}|{}|{}|{}|{}", p.version, p.section, p.size, p.desc, self.detail_desc.get(name).cloned().unwrap_or_default()))
+                    .map(|p| format!("{}|{}|{}|{}|{}|{:?}", p.version, p.section, p.size, p.desc, self.detail_desc.get(name).cloned().unwrap_or_default(), self.detail_info.get(name)))
                     .unwrap_or_default();
                 let app = self.installed_apps.iter().find(|a| &a.pkg == name)
                     .map(|a| format!("{}|{}|{}", a.name, a.icon, a.version)).unwrap_or_default();
@@ -2054,6 +2114,21 @@ impl Store {
         markhor_render::draw_text(ctx, px as f64, 330.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Screenshots");
         markhor_render::fill_rounded(ctx, px as f64, 358.0, dg.card_w as f64, 150.0, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.7));
         markhor_render::draw_text_multiline(ctx, (px + 16) as f64, 400.0, dg.card_text_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No screenshots in the local package metadata for this package.", 3, false);
+        // Phase 4 Information section (real apt metadata).
+        if let Some(info) = self.detail_info.get(&name) {
+            if !info.is_empty() && h > 560 {
+                markhor_render::draw_text(ctx, px as f64, 524.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Information");
+                let mut iy = 548.0;
+                for (k, v) in info {
+                    if iy > (h - 48) as f64 {
+                        break;
+                    }
+                    markhor_render::draw_text_box(ctx, px as f64, iy, 140.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), k, false);
+                    markhor_render::draw_text_box(ctx, (px + 148) as f64, iy, pane_text_w(pw, 148) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), v, false);
+                    iy += 22.0;
+                }
+            }
+        }
         if self.last_failed.is_some() && !self.busy {
             btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, px + pw - 110, 152, 110, "Retry", true, "pk:retry", m, t);
         }
@@ -2474,8 +2549,8 @@ impl Store {
                 self.detail_rx = Some(rx);
                 let name = n.to_string();
                 std::thread::spawn(move || {
-                    let d = long_description(&name);
-                    let _ = tx.send((name, d));
+                    let (d, info) = long_description(&name);
+                    let _ = tx.send((name, d, info));
                 });
             }
             println!("STORE_DETAIL pkg={}", n);
@@ -2699,6 +2774,7 @@ fn main() {
         sort: 0,
         detail: None,
         detail_desc: std::collections::HashMap::new(),
+        detail_info: std::collections::HashMap::new(),
         detail_rx: None,
         progress_pct: None,
         last_failed: None,
@@ -2750,7 +2826,8 @@ fn main() {
             }
         }
         if let Some(rx) = &app.detail_rx {
-            if let Ok((name, desc)) = rx.try_recv() {
+            if let Ok((name, desc, info)) = rx.try_recv() {
+                app.detail_info.insert(name.clone(), info);
                 app.detail_desc.insert(name, desc);
                 app.detail_rx = None;
                 app.draw();
@@ -3387,5 +3464,17 @@ mod tests {
         if std::process::Command::new("apt-get").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
             assert!(simulate("install", "no-such-pkg-xyz123-markhor").is_err());
         }
+    }
+
+    #[test]
+    fn package_info_from_stanza() {
+        let stanza = "Package: demo\nMaintainer: Alex <alex@example.com>\nHomepage: https://example.com\nInstalled-Size: 2048\nDepends: libc6, libssl3 (>= 3.0), zlib1g\n";
+        let info = package_info(stanza);
+        assert!(info.contains(&("Maintainer".into(), "Alex <alex@example.com>".into())));
+        assert!(info.contains(&("Dependencies".into(), "3".into())));
+        assert!(info.iter().any(|(k, v)| k == "Source" && v.contains("Signed")));
+        // Missing fields are omitted, never invented.
+        let info = package_info("Package: bare\n");
+        assert_eq!(info.len(), 1);
     }
 }

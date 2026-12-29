@@ -75,6 +75,114 @@ impl P {
     }
 }
 fn eval(expr:&str,deg:bool)->Option<f64>{ eval_ans(expr,deg,None) }
+
+// --- Programmer mode (Phase 4, §6.2): integer arithmetic in
+// HEX/DEC/OCT/BIN with bitwise AND/OR/XOR/NOT and shifts.
+// Grammar (loosest first): | ^ & << >> + - * / % unary ~ -
+// parentheses. Numbers are read in the current base.
+struct ProgP { c: Vec<char>, i: usize, base: u32 }
+impl ProgP {
+    fn ws(&mut self) { while self.i < self.c.len() && self.c[self.i] == ' ' { self.i += 1; } }
+    fn eat(&mut self, tok: &str) -> bool {
+        self.ws();
+        let t: Vec<char> = tok.chars().collect();
+        if self.c[self.i..].starts_with(&t) { self.i += t.len(); true } else { false }
+    }
+    fn or(&mut self) -> Option<i64> {
+        let mut v = self.xor()?;
+        while self.eat("OR") || self.eat("|") { v |= self.xor()?; }
+        Some(v)
+    }
+    fn xor(&mut self) -> Option<i64> {
+        let mut v = self.and()?;
+        while self.eat("XOR") || self.eat("^") { v ^= self.and()?; }
+        Some(v)
+    }
+    fn and(&mut self) -> Option<i64> {
+        let mut v = self.shift()?;
+        while self.eat("AND") || self.eat("&") { v &= self.shift()?; }
+        Some(v)
+    }
+    fn shift(&mut self) -> Option<i64> {
+        let mut v = self.add()?;
+        loop {
+            if self.eat("<<") { v = v.checked_shl(self.add()? as u32)?; }
+            else if self.eat(">>") { v = v.checked_shr(self.add()? as u32)?; }
+            else { break; }
+        }
+        Some(v)
+    }
+    fn add(&mut self) -> Option<i64> {
+        let mut v = self.mul()?;
+        loop {
+            if self.eat("+") { v = v.checked_add(self.mul()?)?; }
+            else if self.eat("-") || self.eat("\u{2212}") { v = v.checked_sub(self.mul()?)?; }
+            else { break; }
+        }
+        Some(v)
+    }
+    fn mul(&mut self) -> Option<i64> {
+        let mut v = self.unary()?;
+        loop {
+            if self.eat("*") || self.eat("\u{d7}") { v = v.checked_mul(self.unary()?)?; }
+            else if self.eat("/") || self.eat("\u{f7}") {
+                let d = self.unary()?;
+                if d == 0 { return None; }
+                v = v.checked_div(d)?;
+            } else if self.eat("%") {
+                let d = self.unary()?;
+                if d == 0 { return None; }
+                v = v.checked_rem(d)?;
+            } else { break; }
+        }
+        Some(v)
+    }
+    fn unary(&mut self) -> Option<i64> {
+        if self.eat("NOT") || self.eat("~") { return Some(!self.unary()?); }
+        if self.eat("-") || self.eat("\u{2212}") { return self.unary()?.checked_neg(); }
+        self.atom()
+    }
+    fn atom(&mut self) -> Option<i64> {
+        self.ws();
+        if self.eat("(") {
+            let v = self.or()?;
+            if !self.eat(")") { return None; }
+            return Some(v);
+        }
+        let start = self.i;
+        while self.i < self.c.len() && self.c[self.i].is_ascii_alphanumeric() {
+            self.i += 1;
+        }
+        if start == self.i { return None; }
+        let tok: String = self.c[start..self.i].iter().collect();
+        i64::from_str_radix(&tok, self.base).ok()
+    }
+}
+
+fn eval_prog(expr: &str, base: u32) -> Option<i64> {
+    if expr.trim().is_empty() { return None; }
+    let mut p = ProgP { c: expr.chars().collect(), i: 0, base };
+    let v = p.or()?;
+    p.ws();
+    if p.i != p.c.len() { return None; }
+    Some(v)
+}
+
+fn fmt_base(v: i64, base: u32) -> String {
+    if v < 0 {
+        return format!("-{}", fmt_base(-v, base));
+    }
+    match base {
+        16 => format!("{:X}", v),
+        8 => format!("{:o}", v),
+        2 => format!("{:b}", v),
+        _ => format!("{}", v),
+    }
+}
+
+fn base_name(base: u32) -> &'static str {
+    match base { 16 => "HEX", 8 => "OCT", 2 => "BIN", _ => "DEC" }
+}
 fn eval_ans(expr:&str,deg:bool,ans:Option<f64>)->Option<f64>{
     if expr.trim().is_empty(){return None;}
     let mut p=P{c:expr.chars().collect(),i:0,deg,ans};
@@ -428,6 +536,10 @@ struct Calc {
     clip: markhor_appkit::Clipboard,
     menu_hist: Option<usize>,
     scientific: bool,
+    /// Phase 4 programmer mode: side pad shows hex/bitwise
+    /// keys, integer evaluation in prog_base.
+    programmer: bool,
+    prog_base: u32,
     deg: bool,
     memory: f64,
     /// Last "=" result, usable as `ans` in expressions
@@ -459,6 +571,7 @@ impl Calc {
             "fetched_at": self.fx_fetched_at, "rates": fx.rates}));
         let v = serde_json::json!({"history": self.history, "memory": self.memory, "ans": self.ans,
             "scientific": self.scientific, "deg": self.deg,
+            "programmer": self.programmer, "prog_base": self.prog_base,
             "convert_mode": self.convert_mode, "conv_category": self.conv_cat_id(),
             "conv_units": self.conv_units.iter().map(|(k, (a, b))| (k.clone(), vec![a.clone(), b.clone()])).collect::<std::collections::BTreeMap<_, _>>(),
             "fx": fx});
@@ -767,7 +880,7 @@ impl Calc {
                     if !clean.trim().is_empty() { self.expr = clean.trim().to_string(); self.just_evaluated = false; }
                 }
             } }
-            "sci:toggle" => { self.scientific = !self.scientific; self.save();
+            "sci:toggle" => { self.scientific = !self.scientific; if !self.scientific { self.programmer = false; } self.save();
                 // Grow/shrink by the scientific pad's share,
                 // keeping whatever width (and history column)
                 // the user had — never jump to a fixed huge
@@ -783,6 +896,34 @@ impl Calc {
                 let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().width(nw as u32));
                 self.w = nw; println!("CALCULATOR_SCIENTIFIC on={}", self.scientific); }
             "deg:toggle" => { self.deg = !self.deg; self.save(); }
+            "prog:toggle" => {
+                self.programmer = !self.programmer;
+                if self.programmer && !self.scientific {
+                    // Programmer keys live on the side pad.
+                    self.act("sci:toggle");
+                    self.programmer = true;
+                }
+                self.status = if self.programmer {
+                    self.prog_readout()
+                } else {
+                    String::new()
+                };
+                self.save();
+                println!("CALCULATOR_PROGRAMMER on={} base={}", self.programmer, self.prog_base);
+            }
+            _ if action.starts_with("prog:base:") => {
+                if let Ok(b) = action.trim_start_matches("prog:base:").parse::<u32>() {
+                    // Re-express the current value in the new base.
+                    if let Some(v) = eval_prog(&self.expr, self.prog_base) {
+                        self.expr = fmt_base(v, b);
+                        self.just_evaluated = true;
+                    }
+                    self.prog_base = b;
+                    self.status = self.prog_readout();
+                    self.save();
+                    println!("CALCULATOR_PROG_BASE base={}", b);
+                }
+            }
             "hist:clear" => { self.history.clear(); self.hist_scroll = 0; self.save(); self.status = "History cleared".into(); }
             "conv:toggle" => { let on = !self.convert_mode; self.set_convert(on); }
             "conv:cat-menu" => self.open_conv_menu("cat"),
@@ -811,6 +952,10 @@ impl Calc {
     fn press(&mut self, key: &str) {
         if self.convert_mode {
             self.conv_press(key);
+            return;
+        }
+        if self.programmer {
+            self.prog_press(key);
             return;
         }
         match key {
@@ -905,6 +1050,106 @@ impl Calc {
         self.draw();
     }
 
+    fn prog_readout(&self) -> String {
+        match eval_prog(&self.expr, self.prog_base) {
+            Some(v) => format!(
+                "DEC {} · HEX {} · OCT {} · BIN {}",
+                v,
+                fmt_base(v, 16),
+                fmt_base(v, 8),
+                fmt_base(v, 2)
+            ),
+            None => format!("Programmer · {} — digits and bitwise keys", base_name(self.prog_base)),
+        }
+    }
+
+    fn prog_press(&mut self, key: &str) {
+        match key {
+            "AC" => {
+                self.expr.clear();
+                self.just_evaluated = false;
+            }
+            "\u{232b}" => {
+                // Delete a whole word operator or one char.
+                for op in [" AND ", " OR ", " XOR ", "NOT ", "<<", ">>"] {
+                    if self.expr.ends_with(op) {
+                        self.expr.truncate(self.expr.len() - op.len());
+                        self.status = self.prog_readout();
+                        self.draw();
+                        return;
+                    }
+                }
+                self.expr.pop();
+                self.just_evaluated = false;
+            }
+            "=" => {
+                if let Some(v) = eval_prog(&self.expr, self.prog_base) {
+                    let line = format!(
+                        "{} = {} ({})",
+                        self.expr,
+                        fmt_base(v, self.prog_base),
+                        base_name(self.prog_base)
+                    );
+                    self.history.push(line.clone());
+                    if self.history.len() > 50 {
+                        self.history.remove(0);
+                    }
+                    self.hist_scroll = 0;
+                    self.ans = Some(v as f64);
+                    self.expr = fmt_base(v, self.prog_base);
+                    self.just_evaluated = true;
+                    self.save();
+                    println!("CALCULATOR_PROG expr={} result={}", line, v);
+                } else if !self.expr.is_empty() {
+                    self.status = "Invalid programmer expression".into();
+                    self.draw();
+                    return;
+                }
+            }
+            "AND" | "OR" | "XOR" => {
+                self.expr.push_str(&format!(" {} ", key));
+                self.just_evaluated = false;
+            }
+            "NOT" => {
+                self.expr = format!("NOT ({})", self.expr);
+                self.just_evaluated = false;
+            }
+            "<<" | ">>" | "(" | ")" | "+" | "\u{2212}" | "\u{d7}" | "\u{f7}" | "%" | "^" => {
+                self.expr.push_str(key);
+                self.just_evaluated = false;
+            }
+            "\u{b1}" => {
+                if let Some(v) = eval_prog(&self.expr, self.prog_base) {
+                    self.expr = fmt_base(-v, self.prog_base);
+                    self.just_evaluated = true;
+                }
+            }
+            _ => {
+                // Digits / A-F valid in the current base only.
+                let up = key.to_uppercase();
+                if up.len() == 1
+                    && up.chars().next().map(|c| c.is_digit(self.prog_base)).unwrap_or(false)
+                {
+                    if self.just_evaluated {
+                        self.expr.clear();
+                    }
+                    self.just_evaluated = false;
+                    self.expr.push_str(&up);
+                } else {
+                    self.status = format!(
+                        "{} is not available in Programmer ({}) mode",
+                        key,
+                        base_name(self.prog_base)
+                    );
+                    self.draw();
+                    return;
+                }
+            }
+        }
+        self.status = self.prog_readout();
+        self.draw();
+    }
+
     fn hist_scrollbar_shown(&self, m: &Metrics) -> bool {
         match m.scrollbar_visibility.as_str() {
             "when-scrolling" => {
@@ -996,6 +1241,7 @@ impl Calc {
             let b = Bounds::new(0, 0, (g.margin + g.pad_w + g.margin).min(w), 150.min(h));
             let ctl = self.ctl_fp(b);
             let (expr, deg, memory, ans) = (self.expr.clone(), self.deg, self.memory, self.ans);
+            let prog = (self.programmer, self.prog_base);
             let scientific = self.scientific;
             let conv = (self.convert_mode, self.conv_cat, self.conv_input.clone(),
                         self.conv_pair(), self.fx_fetching, self.fx_fetched_at,
@@ -1004,6 +1250,7 @@ impl Calc {
                         self.fx.as_ref().map(|f| f.rates.len()).unwrap_or(0));
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&expr).bool(deg).f64(memory).f64(ans.unwrap_or(f64::NAN)).bool(scientific)
+                    .bool(prog.0).u64(prog.1 as u64)
                     .bool(conv.0).u64(conv.1 as u64).str(&conv.2)
                     .str(&conv.3.0).str(&conv.3.1).bool(conv.4)
                     .i64(conv.5).str(&conv.6).str(&conv.7).u64(conv.8 as u64);
@@ -1045,8 +1292,9 @@ impl Calc {
                 let b = Bounds::new(sx + (i % 3) as i32 * (g.sci_key_w + 6), SCI_TOP + (i / 3) as i32 * g.sci_pitch, g.sci_key_w, g.sci_key_h);
                 let ctl = self.ctl_fp(b);
                 let (action, convert, deg) = (action.to_string(), self.convert_mode, self.deg);
+                let prog = (self.programmer, self.prog_base);
                 specs.push(base(201 + i as u64, b, &move |v: &mut VersionBuilder| {
-                    v.u64(ctl).str(&action).bool(convert).bool(deg);
+                    v.u64(ctl).str(&action).bool(convert).bool(deg).bool(prog.0).u64(prog.1 as u64);
                 }));
             }
         }
@@ -1207,9 +1455,16 @@ impl Calc {
             } else {
             // Display.
             markhor_render::fill_rounded(&ctx, 16.0, 16.0, pad_w as f64, 92.0, m.radius_xl, t.colors.c(&t.colors.surface));
-            let shown_expr = if self.expr.is_empty() { "0".to_string() } else { self.expr.clone() };
+            let shown_expr = if self.programmer {
+                format!("{}  {}", base_name(self.prog_base), if self.expr.is_empty() { "0".into() } else { self.expr.clone() })
+            } else if self.expr.is_empty() { "0".to_string() } else { self.expr.clone() };
             markhor_render::draw_text_box(&ctx, 28.0, 26.0, (pad_w - 24) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &shown_expr, false);
-            let result = match self.result() {
+            let result = if self.programmer {
+                match eval_prog(&self.expr, self.prog_base) {
+                    Some(v) => fmt_base(v, self.prog_base),
+                    None => if self.expr.is_empty() { "0".into() } else { "…".into() },
+                }
+            } else { match self.result() {
                 Some(v) => fmt(v),
                 None => {
                     if self.expr.is_empty() {
@@ -1218,7 +1473,7 @@ impl Calc {
                         "…".into()
                     }
                 }
-            };
+            } };
             markhor_render::draw_text_box(&ctx, 28.0, 52.0, (pad_w - 24) as f64, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &result, false);
             // Memory + Convert + scientific toggle row.
             // v0.0.85: measured widths (selection_padding_x
@@ -1352,14 +1607,19 @@ impl Calc {
                 }
             }
             // Scientific pad (toggle): trig/log/powers/roots.
+            // Programmer mode swaps in hex/bitwise keys.
             if self.scientific {
                 let sx = g.sx;
-                markhor_render::draw_text(&ctx, sx as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Scientific");
-                let keys: [(&str,&str); 18] = [("sin","sin("),("cos","cos("),("tan","tan("),("sin⁻¹","asin("),("cos⁻¹","acos("),("tan⁻¹","atan("),("log","log("),("ln","ln("),("√","√"),("x²","x²"),("x^y","^"),("10^x","10^x"),("e^x","exp("),("1/x","1/x"),("x!","x!"),("π","π"),("Ans","ans"),(if self.deg {"Deg"} else {"Rad"},"deg:toggle")];
+                markhor_render::draw_text(&ctx, sx as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), if self.programmer { "Programmer" } else { "Scientific" });
+                let keys: [(&str,&str); 18] = if self.programmer {
+                    [("A","A"),("B","B"),("C","C"),("D","D"),("E","E"),("F","F"),("AND","AND"),("OR","OR"),("XOR","XOR"),("NOT","NOT"),("<<","<<"),(">>",">>"),("HEX","prog:base:16"),("DEC","prog:base:10"),("OCT","prog:base:8"),("BIN","prog:base:2"),("(","("),(")",")")]
+                } else {
+                    [("sin","sin("),("cos","cos("),("tan","tan("),("sin⁻¹","asin("),("cos⁻¹","acos("),("tan⁻¹","atan("),("log","log("),("ln","ln("),("√","√"),("x²","x²"),("x^y","^"),("10^x","10^x"),("e^x","exp("),("1/x","1/x"),("x!","x!"),("π","π"),("Ans","ans"),(if self.deg {"Deg"} else {"Rad"},"deg:toggle")]
+                };
                 for (i,(label,action)) in keys.iter().enumerate() {
                     let x = sx + (i % 3) as i32 * (g.sci_key_w + 6);
                     let y = SCI_TOP + (i / 3) as i32 * g.sci_pitch;
-                    let full = if *action == "deg:toggle" { "deg:toggle".to_string() } else { format!("key:{}", action) };
+                    let full = if *action == "deg:toggle" || action.starts_with("prog:") { action.to_string() } else { format!("key:{}", action) };
                     let live = !self.convert_mode;
                     let st = self.tracker.state(&self.prev_hits, &full);
                     let mut bg = t.colors.c(&t.colors.border).with_alpha(if live { 0.55 } else { 0.2 });
@@ -1573,7 +1833,8 @@ impl Calc {
 
 fn main() {
     let saved = markhor_core::read_toml_json(&state_path());
-    let scientific = saved.get("scientific").and_then(|v| v.as_bool()).unwrap_or(false);
+    let programmer = saved.get("programmer").and_then(|v| v.as_bool()).unwrap_or(false);
+    let scientific = saved.get("scientific").and_then(|v| v.as_bool()).unwrap_or(false) || programmer;
     // Compact like macOS Calculator (was 700/920 wide
     // with a fixed 320 px keypad — owner QEMU test).
     // Widening past 640 (860 scientific) brings the
@@ -1608,6 +1869,8 @@ fn main() {
         last_hist_scroll: std::time::Instant::now(),
         history: saved.get("history").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
         scientific,
+        programmer,
+        prog_base: saved.get("prog_base").and_then(|v| v.as_u64()).map(|b| b as u32).filter(|b| [2, 8, 10, 16].contains(b)).unwrap_or(16),
         deg: saved.get("deg").and_then(|v| v.as_bool()).unwrap_or(true),
         memory: saved.get("memory").and_then(|v| v.as_f64()).unwrap_or(0.0),
         ans: saved.get("ans").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
@@ -1653,7 +1916,7 @@ fn main() {
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![("Clear History".into(), "hist:clear".into())]),
         ("Edit".into(), vec![("Copy Result".into(), "copy-result".into()), ("Paste".into(), "paste".into()), ("Clear".into(), "key:AC".into())]),
-        ("View".into(), vec![("Scientific".into(), "sci:toggle".into()), ("Degrees/Radians".into(), "deg:toggle".into())]),
+        ("View".into(), vec![("Scientific".into(), "sci:toggle".into()), ("Programmer".into(), "prog:toggle".into()), ("Degrees/Radians".into(), "deg:toggle".into())]),
         ("Convert".into(), vec![
             ("Length".into(), "conv:menu:length".into()),
             ("Weight".into(), "conv:menu:weight".into()),
@@ -2028,5 +2291,27 @@ mod tests {
         assert_eq!(eval("ans+1", true), None);
         // ans is a value, not a function.
         assert_eq!(eval_ans("ans(2)", true, Some(3.0)), None);
+    }
+
+    #[test]
+    fn programmer_mode_bitwise_and_bases() {
+        assert_eq!(eval_prog("FF AND 0F", 16), Some(15));
+        assert_eq!(eval_prog("F0 OR 0F", 16), Some(255));
+        assert_eq!(eval_prog("FF XOR FF", 16), Some(0));
+        assert_eq!(eval_prog("1 << 8", 10), Some(256));
+        assert_eq!(eval_prog("256 >> 4", 10), Some(16));
+        assert_eq!(eval_prog("NOT (0)", 10), Some(-1));
+        assert_eq!(eval_prog("1010 + 101", 2), Some(15));
+        assert_eq!(eval_prog("(2 + 3) * 4", 10), Some(20));
+        // Precedence: AND binds tighter than OR.
+        assert_eq!(eval_prog("1 OR 2 AND 0", 10), Some(1));
+        // Invalid digit for base / div by zero / trailing junk.
+        assert_eq!(eval_prog("12", 2), None);
+        assert_eq!(eval_prog("1/0", 10), None);
+        assert_eq!(eval_prog("FF +", 16), None);
+        assert_eq!(fmt_base(255, 16), "FF");
+        assert_eq!(fmt_base(255, 2), "11111111");
+        assert_eq!(fmt_base(-10, 16), "-A");
+        assert_eq!(base_name(8), "OCT");
     }
 }

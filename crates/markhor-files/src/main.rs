@@ -916,14 +916,59 @@ fn content_matches(base: &Path, query: &str, limit: usize, show_hidden: bool) ->
     out
 }
 
+/// Phase 4 (REDESIGN §5.3): run a subprocess with a hard
+/// deadline. A wedged helper (pdftotext on a hostile PDF,
+/// gio mount on a dead server, zip on a stalled FUSE mount)
+/// is killed at the deadline instead of hanging Minder.
+/// Returns None on spawn failure or timeout.
+fn run_timed(mut cmd: std::process::Command, secs: u64) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut o) = child.stdout.take() { let _ = o.read_to_end(&mut stdout); }
+                if let Some(mut e) = child.stderr.take() { let _ = e.read_to_end(&mut stderr); }
+                return Some(std::process::Output { status, stdout, stderr });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Phase 4: completion of a background job (compress /
+/// extract / eject / connect). The work runs on a worker
+/// thread with a deadline; the UI thread only applies the
+/// result (status, undo entry, refresh) in poll_jobs.
+enum JobDone {
+    Compress { out: PathBuf, ok: bool, count: usize },
+    Extract { created: Vec<PathBuf> },
+    Eject { mp: String, ok: bool },
+    Connect { url: String, edit: markhor_appkit::TextEdit, result: Result<(), String> },
+}
+
 /// Load the full Quick Peek preview text for `path`
 /// (PDF via pdftotext, all pages), as raw lines. Capped
 /// at QL_TEXT_CAP bytes with an honest truncation line
 /// appended when the file is longer.
 fn ql_load_text(path: &Path, ext: &str) -> Vec<String> {
     let text = if ext == "pdf" {
-        std::process::Command::new("pdftotext").arg("-layout").arg(path).arg("-").output()
-            .ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        let mut c = std::process::Command::new("pdftotext");
+        c.arg("-layout").arg(path).arg("-");
+        run_timed(c, 5)
+            .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_else(|| "PDF document — press Cmd+O to open.".into())
     } else {
         use std::io::Read as _;
@@ -1453,7 +1498,9 @@ fn mime_of(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".into();
     }
-    if let Ok(out) = std::process::Command::new("file").args(["--mime-type", "-b"]).arg(path).output() {
+    let mut fc = std::process::Command::new("file");
+    fc.args(["--mime-type", "-b"]).arg(path);
+    if let Some(out) = run_timed(fc, 2) {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if s.contains('/') {
@@ -1974,6 +2021,9 @@ struct Files {
     drag: Option<Drag>,
     progress: Option<Progress>,
     progress_last_draw: std::time::Instant,
+    /// Phase 4 background jobs (see JobDone).
+    jobs_tx: std::sync::mpsc::Sender<JobDone>,
+    jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     info_hits: Vec<Hit>,
     info_apps: Vec<markhor_core::apps::AppEntry>,
     /// v0.0.100 Open With chooser scroll (row units),
@@ -3357,23 +3407,30 @@ impl Files {
                 p.to_string_lossy().to_string()
             }
         }).collect();
-        let (out, ok) = if has_zip {
-            let out = parent.join(unique_name(&parent, &format!("{}.zip", base)));
-            let ok = std::process::Command::new("zip").args(["-r", "-q"]).arg(&out).args(&names).current_dir(&parent).status().map(|s| s.success()).unwrap_or(false);
-            (out, ok)
+        // Phase 4 §5.3: archive creation is a background job
+        // with a deadline; the window stays responsive.
+        let out = if has_zip {
+            parent.join(unique_name(&parent, &format!("{}.zip", base)))
         } else {
-            let out = parent.join(unique_name(&parent, &format!("{}.tar.gz", base)));
-            let ok = std::process::Command::new("tar").arg("czf").arg(&out).args(&names).current_dir(&parent).status().map(|s| s.success()).unwrap_or(false);
-            (out, ok)
+            parent.join(unique_name(&parent, &format!("{}.tar.gz", base)))
         };
-        if ok {
-            println!("FILES_COMPRESS -> {} items={}", out.to_string_lossy(), paths.len());
-            self.set_status(format!("Compressed to {}", out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-            self.push_undo("compress", Undo::Created { paths: vec![out] });
-            self.refresh();
-        } else {
-            self.set_status("Compress failed");
-        }
+        let count = paths.len();
+        self.set_status(format!("Compressing {} item{}…", count, if count == 1 { "" } else { "s" }));
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let mut cmd = if has_zip {
+                let mut c = std::process::Command::new("zip");
+                c.args(["-r", "-q"]).arg(&out).args(&names);
+                c
+            } else {
+                let mut c = std::process::Command::new("tar");
+                c.arg("czf").arg(&out).args(&names);
+                c
+            };
+            cmd.current_dir(&parent);
+            let ok = run_timed(cmd, 600).map(|o| o.status.success()).unwrap_or(false);
+            let _ = tx.send(JobDone::Compress { out, ok, count });
+        });
         self.draw();
     }
 
@@ -6814,15 +6871,22 @@ impl Files {
                 .unwrap_or((100, 100));
             self.open_sort_menu(rx, ry);
         } else if let Some(mp) = action.strip_prefix("eject:") {
+            // Phase 4 §5.3: eject can block on a busy mount;
+            // run it on a worker with a deadline.
             let mp = mp.to_string();
-            let ok = std::process::Command::new("gio").args(["mount", "-e", &mp]).status().map(|s| s.success()).unwrap_or(false)
-                || std::process::Command::new("umount").arg(&mp).status().map(|s| s.success()).unwrap_or(false);
-            println!("FILES_EJECT path={} ok={}", mp, ok);
-            self.set_status(if ok { format!("Ejected {}", mp) } else { format!("Could not eject {} (not mounted by this user?)", mp) });
-            if ok && self.dir.to_string_lossy() == mp {
-                self.navigate(home(), false);
-            }
-            self.refresh();
+            self.set_status(format!("Ejecting {}…", mp));
+            let tx = self.jobs_tx.clone();
+            std::thread::spawn(move || {
+                let mut c = std::process::Command::new("gio");
+                c.args(["mount", "-e", &mp]);
+                let mut ok = run_timed(c, 15).map(|o| o.status.success()).unwrap_or(false);
+                if !ok {
+                    let mut c = std::process::Command::new("umount");
+                    c.arg(&mp);
+                    ok = run_timed(c, 15).map(|o| o.status.success()).unwrap_or(false);
+                }
+                let _ = tx.send(JobDone::Eject { mp, ok });
+            });
             self.draw();
         } else if let Some(raw_path) = action.strip_prefix("favgo:") {
             let path = PathBuf::from(raw_path);
@@ -7414,6 +7478,50 @@ impl Files {
         });
         self.refresh();
         self.draw();
+    }
+    /// Phase 4: apply finished background jobs on the UI
+    /// thread (status / undo / refresh / error prompt).
+    fn poll_jobs(&mut self) {
+        while let Ok(job) = self.jobs_rx.try_recv() {
+            match job {
+                JobDone::Compress { out, ok, count } => {
+                    if ok {
+                        println!("FILES_COMPRESS -> {} items={}", out.to_string_lossy(), count);
+                        self.set_status(format!("Compressed to {}", out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                        self.push_undo("compress", Undo::Created { paths: vec![out] });
+                    } else {
+                        self.set_status("Compress failed");
+                    }
+                }
+                JobDone::Extract { created } => {
+                    if !created.is_empty() {
+                        self.set_status(format!("Extracted to {}", created[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                        self.push_undo("extract", Undo::Created { paths: created });
+                    } else {
+                        self.set_status("Extract failed");
+                    }
+                }
+                JobDone::Eject { mp, ok } => {
+                    println!("FILES_EJECT path={} ok={}", mp, ok);
+                    self.set_status(if ok { format!("Ejected {}", mp) } else { format!("Could not eject {} (not mounted by this user?)", mp) });
+                    if ok && self.dir.to_string_lossy() == mp {
+                        self.navigate(home(), false);
+                    }
+                }
+                JobDone::Connect { url, edit, result } => match result {
+                    Ok(()) => {
+                        self.set_status(format!("Connected to {} — see Locations", url));
+                        println!("FILES_CONNECT_OK url={}", url);
+                    }
+                    Err(error) => {
+                        println!("FILES_CONNECT_ERROR url={}", url);
+                        self.dialog = Some(Dialog::Prompt { kind: PromptKind::Connect, edit, error });
+                    }
+                },
+            }
+            self.refresh();
+            self.draw();
+        }
     }
     fn poll_progress(&mut self) {
         let Some(p) = &self.progress else { return };
@@ -8684,37 +8792,46 @@ impl Files {
         self.draw();
     }
     fn extract_selected(&mut self) {
-        let mut created = Vec::new();
-        for src in self.selected_paths() {
-            if !is_archive(&src) {
-                continue;
-            }
-            let parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.dir.clone());
-            let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let dest = parent.join(unique_name(&parent, &archive_stem(&name)));
-            if std::fs::create_dir_all(&dest).is_err() {
-                continue;
-            }
-            let lower = name.to_lowercase();
-            let ok = if lower.ends_with(".zip") {
-                std::process::Command::new("unzip").args(["-q", "-o"]).arg(&src).arg("-d").arg(&dest).status().map(|s| s.success()).unwrap_or(false)
-            } else {
-                std::process::Command::new("tar").arg("xf").arg(&src).arg("-C").arg(&dest).status().map(|s| s.success()).unwrap_or(false)
-            };
-            println!("FILES_EXTRACT src={} dest={} ok={}", src.to_string_lossy(), dest.to_string_lossy(), ok);
-            if ok {
-                created.push(dest);
-            } else {
-                let _ = std::fs::remove_dir_all(&dest);
-            }
-        }
-        if !created.is_empty() {
-            self.set_status(format!("Extracted to {}", created[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-            self.push_undo("extract", Undo::Created { paths: created });
-        } else {
+        // Phase 4 §5.3: extraction runs on a worker thread
+        // with a deadline per archive.
+        let srcs: Vec<PathBuf> = self.selected_paths().into_iter().filter(|p| is_archive(p)).collect();
+        if srcs.is_empty() {
             self.set_status("Extract failed");
+            self.refresh();
+            self.draw();
+            return;
         }
-        self.refresh();
+        self.set_status(format!("Extracting {} archive{}…", srcs.len(), if srcs.len() == 1 { "" } else { "s" }));
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let mut created = Vec::new();
+            for src in &srcs {
+                let parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let dest = parent.join(unique_name(&parent, &archive_stem(&name)));
+                if std::fs::create_dir_all(&dest).is_err() {
+                    continue;
+                }
+                let lower = name.to_lowercase();
+                let mut cmd = if lower.ends_with(".zip") {
+                    let mut c = std::process::Command::new("unzip");
+                    c.args(["-q", "-o"]).arg(src).arg("-d").arg(&dest);
+                    c
+                } else {
+                    let mut c = std::process::Command::new("tar");
+                    c.arg("xf").arg(src).arg("-C").arg(&dest);
+                    c
+                };
+                let ok = run_timed(cmd, 600).map(|o| o.status.success()).unwrap_or(false);
+                println!("FILES_EXTRACT src={} dest={} ok={}", src.to_string_lossy(), dest.to_string_lossy(), ok);
+                if ok {
+                    created.push(dest);
+                } else {
+                    let _ = std::fs::remove_dir_all(&dest);
+                }
+            }
+            let _ = tx.send(JobDone::Extract { created });
+        });
         self.draw();
     }
     fn copy_path_selected(&mut self) {
@@ -8831,28 +8948,27 @@ impl Files {
                             self.draw();
                             return;
                         }
-                        // gio mount is the real route; run it and
-                        // report its verdict honestly.
+                        // gio mount is the real route. Phase 4
+                        // §5.3: it runs on a worker with a 30 s
+                        // deadline — a dead server used to hang
+                        // the whole window. The prompt reopens
+                        // with the error on failure (poll_jobs).
                         println!("FILES_CONNECT url={}", url);
                         self.set_status(format!("Connecting to {}…", url));
-                        self.draw();
-                        let out = std::process::Command::new("gio").args(["mount", &url]).output();
-                        match out {
-                            Ok(o) if o.status.success() => {
-                                self.set_status(format!("Connected to {} — see Locations", url));
-                                println!("FILES_CONNECT_OK url={}", url);
-                                self.refresh();
-                            }
-                            Ok(o) => {
-                                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                                self.dialog = Some(Dialog::Prompt { kind, edit, error: if err.is_empty() { "gio mount failed".into() } else { err.chars().take(110).collect() } });
-                                println!("FILES_CONNECT_ERROR url={}", url);
-                            }
-                            Err(e) => {
-                                self.dialog = Some(Dialog::Prompt { kind, edit, error: format!("gio unavailable: {}", e) });
-                                println!("FILES_CONNECT_ERROR url={} gio-missing", url);
-                            }
-                        }
+                        let tx = self.jobs_tx.clone();
+                        std::thread::spawn(move || {
+                            let mut c = std::process::Command::new("gio");
+                            c.args(["mount", &url]);
+                            let result = match run_timed(c, 30) {
+                                Some(o) if o.status.success() => Ok(()),
+                                Some(o) => {
+                                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                    Err(if err.is_empty() { "gio mount failed".into() } else { err.chars().take(110).collect() })
+                                }
+                                None => Err("Timed out after 30 s — check the server is reachable, then try again.".into()),
+                            };
+                            let _ = tx.send(JobDone::Connect { url, edit, result });
+                        });
                         self.draw();
                     }
                 }
@@ -9709,6 +9825,7 @@ fn main() {
     let (initial_favourites, initial_tags) = load_meta();
     let menu = markhor_appkit::context_menu(&conn, screen);
     let clip = markhor_appkit::Clipboard::new(&conn, screen, root).expect("clipboard helper");
+    let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<JobDone>();
     let mut files = Files {
         conn,
         win,
@@ -9791,6 +9908,8 @@ fn main() {
         drag: None,
         progress: None,
         progress_last_draw: std::time::Instant::now(),
+        jobs_tx: jobs_tx.clone(),
+        jobs_rx,
         info_hits: Vec::new(),
         info_apps: Vec::new(),
         info_ow_scroll: 0,
@@ -9874,6 +9993,7 @@ fn main() {
         if files.progress.is_some() {
             files.poll_progress();
         }
+        files.poll_jobs();
         files.xdnd_tick();
         // v0.0.28: menu rebuild+serialise was per-loop (25 ms);
         // 500 ms is invisible for menu freshness.
@@ -12283,5 +12403,23 @@ mod tests {
         assert_eq!(icon_name_for(&e), "image");
         let e = Entry { name: "song.MP3".into(), path: PathBuf::from("/a/song.MP3"), is_dir: false, size: 1, mtime: 0 };
         assert_eq!(icon_name_for(&e), "audio-x-generic");
+    }
+
+    #[test]
+    fn run_timed_kills_wedged_helper() {
+        // Phase 4 §5.3: a helper that never exits is killed
+        // at the deadline (None), a fast one returns output.
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30");
+        let t0 = std::time::Instant::now();
+        assert!(run_timed(c, 1).is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let mut c = std::process::Command::new("printf");
+        c.arg("ok");
+        let out = run_timed(c, 5).expect("fast helper");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
+        let c = std::process::Command::new("markhor-no-such-helper-xyz");
+        assert!(run_timed(c, 5).is_none());
     }
 }

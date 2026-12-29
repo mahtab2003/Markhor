@@ -232,6 +232,95 @@ fn quick_due(choice: &str, now: DateTime, existing: Option<DateTime>) -> Option<
     Some(DateTime { date, h, mi, s: 0 })
 }
 
+/// Phase 4 (§6.2 natural-language date parsing): split a
+/// trailing date phrase off a new reminder's title —
+/// "Call Sam tomorrow 9am", "Pay rent in 3 days",
+/// "Dentist next friday 18:30", "Standup today 5pm",
+/// "Renew passport in a week". Returns the cleaned title
+/// and the due time (09:00 when no time is given, matching
+/// the form default). No phrase = title unchanged, None.
+/// Pure for tests.
+fn parse_natural_title(title: &str, now: DateTime) -> (String, Option<DateTime>) {
+    let lower = title.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() < 2 {
+        return (title.to_string(), None);
+    }
+    // Optional trailing time: "9am", "5pm", "18:30", "9:30am".
+    let mut time: Option<(u32, u32)> = None;
+    let mut end = words.len();
+    if let Some(t) = parse_natural_time(words[end - 1]) {
+        time = Some(t);
+        end -= 1;
+    }
+    if end < 2 {
+        return (title.to_string(), None);
+    }
+    let today = markhor_appkit::days_from_civil(now.date.y, now.date.m, now.date.d);
+    let weekday = |days: i64| ((days + 4).rem_euclid(7)) as usize; // 0=Sun..6=Sat
+    let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    let mut days: Option<i64> = None;
+    let mut phrase_len = 0usize;
+    let last = words[end - 1];
+    if last == "today" || last == "tonight" {
+        days = Some(0); phrase_len = 1;
+    } else if last == "tomorrow" {
+        days = Some(1); phrase_len = 1;
+    } else if end >= 3 && words[end - 3] == "in" && words[end - 1] == "days" {
+        if let Ok(n) = words[end - 2].parse::<i64>() {
+            if (1..=365).contains(&n) { days = Some(n); phrase_len = 3; }
+        }
+    } else if end >= 3 && words[end - 3] == "in" && words[end - 2] == "a" && words[end - 1] == "week" {
+        days = Some(7); phrase_len = 3;
+    } else if end >= 2 && words[end - 2] == "next" {
+        if let Some(w) = names.iter().position(|n| *n == last) {
+            let mut d = (w as i64 - weekday(today) as i64).rem_euclid(7);
+            if d == 0 { d = 7; }
+            days = Some(d); phrase_len = 2;
+        }
+    } else if let Some(w) = names.iter().position(|n| *n == last) {
+        let mut d = (w as i64 - weekday(today) as i64).rem_euclid(7);
+        if d == 0 { d = 7; }
+        days = Some(d); phrase_len = 1;
+    }
+    let Some(days) = days else { return (title.to_string(), None) };
+    let keep = end - phrase_len;
+    if keep == 0 {
+        return (title.to_string(), None);
+    }
+    // Rebuild the title from the original words (case kept).
+    let orig: Vec<&str> = title.split_whitespace().collect();
+    let cleaned = orig[..keep.min(orig.len())].join(" ");
+    let (h, mi) = time.unwrap_or((9, 0));
+    let date = markhor_appkit::civil_from_days(today + days);
+    (cleaned, Some(DateTime { date, h, mi, s: 0 }))
+}
+
+fn parse_natural_time(w: &str) -> Option<(u32, u32)> {
+    let (body, pm) = if let Some(b) = w.strip_suffix("pm") {
+        (b, Some(true))
+    } else if let Some(b) = w.strip_suffix("am") {
+        (b, Some(false))
+    } else {
+        (w, None)
+    };
+    let (h, mi) = match body.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None => {
+            if pm.is_none() { return None; }
+            (body.parse::<u32>().ok()?, 0)
+        }
+    };
+    if mi > 59 { return None; }
+    let h = match pm {
+        Some(true) if h < 12 => h + 12,
+        Some(false) if h == 12 => 0,
+        _ => h,
+    };
+    if h > 23 { return None; }
+    Some((h, mi))
+}
+
 /// Toggle completion. Completing completes every subtask
 /// (macOS behaviour); uncompleting leaves subtasks as they are.
 /// Completing a repeating reminder with a due date reschedules
@@ -1458,7 +1547,20 @@ impl Rem {
             self.status = "Give the reminder a title first".into();
             return;
         }
-        let due = if self.f_date.text.trim().is_empty() {
+        // Phase 4: natural-language date in a NEW reminder's
+        // title ("Call Sam tomorrow 9am") when the date field
+        // is empty; the phrase is stripped from the title.
+        let mut natural_title: Option<String> = None;
+        let due = if self.f_date.text.trim().is_empty() && self.selected.is_none() {
+            let (cleaned, due) = parse_natural_title(
+                self.f_title.text.trim(),
+                markhor_appkit::now_local(),
+            );
+            if due.is_some() {
+                natural_title = Some(cleaned);
+            }
+            due
+        } else if self.f_date.text.trim().is_empty() {
             None
         } else {
             match (
@@ -1508,7 +1610,7 @@ impl Rem {
             );
             self.items.push(Reminder {
                 id: id.clone(),
-                title: self.f_title.text.trim().to_string(),
+                title: natural_title.clone().unwrap_or_else(|| self.f_title.text.trim().to_string()),
                 due,
                 done: false,
                 notified: false,
@@ -4417,5 +4519,43 @@ mod tests {
         // No prior due date: 09:00 default. None clears.
         assert_eq!(quick_due("tomorrow", now, None), Some(dt(2027, 1, 1, 9, 0)));
         assert_eq!(quick_due("none", now, existing), None);
+    }
+
+    #[test]
+    fn natural_title_dates() {
+        // 2026-12-29 is a Tuesday.
+        let now = dt(2026, 12, 29, 10, 0);
+        assert_eq!(
+            parse_natural_title("Call Sam tomorrow 9am", now),
+            ("Call Sam".into(), Some(dt(2026, 12, 30, 9, 0)))
+        );
+        assert_eq!(
+            parse_natural_title("Pay rent in 3 days", now),
+            ("Pay rent".into(), Some(dt(2027, 1, 1, 9, 0)))
+        );
+        assert_eq!(
+            parse_natural_title("Dentist next friday 18:30", now),
+            ("Dentist".into(), Some(dt(2027, 1, 1, 18, 30)))
+        );
+        assert_eq!(
+            parse_natural_title("Standup today 5pm", now),
+            ("Standup".into(), Some(dt(2026, 12, 29, 17, 0)))
+        );
+        assert_eq!(
+            parse_natural_title("Renew passport in a week", now),
+            ("Renew passport".into(), Some(dt(2027, 1, 5, 9, 0)))
+        );
+        // Same weekday name = next week, never today.
+        assert_eq!(
+            parse_natural_title("Gym tuesday", now).1,
+            Some(dt(2027, 1, 5, 9, 0))
+        );
+        // No phrase / phrase-only titles stay untouched.
+        assert_eq!(parse_natural_title("Buy milk", now), ("Buy milk".into(), None));
+        assert_eq!(parse_natural_title("tomorrow", now), ("tomorrow".into(), None));
+        assert_eq!(
+            parse_natural_title("Meeting notes 2026", now),
+            ("Meeting notes 2026".into(), None)
+        );
     }
 }

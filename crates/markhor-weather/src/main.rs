@@ -77,7 +77,7 @@ fn cache_path(place: &Place) -> PathBuf {
 
 fn http_get(url: &str) -> Option<String> {
     let out = std::process::Command::new("curl")
-        .args(["-fsS", "--max-time", "15", url])
+        .args(["-fsS", "--max-time", "10", url])
         .output()
         .ok()?;
     if out.status.success() {
@@ -366,7 +366,7 @@ fn alerts_cache_path(place: &Place) -> PathBuf {
 fn fetch_alerts(place: &Place) -> Option<Vec<Alert>> {
     let url = format!("https://api.weather.gov/alerts/active?point={:.4},{:.4}", place.lat, place.lon);
     let out = std::process::Command::new("curl")
-        .args(["-fsS", "--max-time", "15", "-A", "Markhor markhor-weather", &url])
+        .args(["-fsS", "--max-time", "10", "-A", "Markhor markhor-weather", &url])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1672,7 +1672,7 @@ impl Weather {
                 }
                 let tmp = path.with_extension("png.tmp");
                 let status = std::process::Command::new("curl")
-                    .args(["-fsS", "--max-time", "12", "-A", "Markhor markhor-weather (OpenStreetMap/RainViewer tile client)", "-o"])
+                    .args(["-fsS", "--max-time", "10", "-A", "Markhor markhor-weather (OpenStreetMap/RainViewer tile client)", "-o"])
                     .arg(&tmp)
                     .arg(&url)
                     .status();
