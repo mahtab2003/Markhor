@@ -1624,8 +1624,11 @@ fn content_viewport(w: i32, h: i32, swd: i32, m: &markhor_theme::Metrics) -> Con
         card_w: cw + 2 * m.grouped_card_inset.max(0),
         card_h: gh,
         // Heading (content y = heading_y) rests
-        // grouped_card_inset below the card top.
-        offset: gy + m.grouped_card_inset - heading_y(m),
+        // grouped_card_top below the card top (Phase 6:
+        // the token was dead — audit-spacing flagged it;
+        // default equals grouped_card_inset, geometry
+        // unchanged, large-text growth now applies).
+        offset: gy + m.grouped_card_top.max(0) - heading_y(m),
     }
 }
 fn content_scroll_max(h: i32, m: &markhor_theme::Metrics, content_h: i32) -> i32 {
@@ -19627,7 +19630,7 @@ const TE_METRICS: &[(&str, &str, f64, f64, f64, bool)] = &[
     ("dock_gap", "Dock icon gap", 0.0, 24.0, 1.0, false),
     ("dock_padding", "Dock padding", 0.0, 24.0, 1.0, false),
     ("dock_bottom_margin", "Dock bottom margin", 0.0, 32.0, 1.0, false),
-    ("sidebar_width", "Sidebar width", 160.0, 360.0, 4.0, false),
+    ("sidebar_width", "Sidebar width", 180.0, 320.0, 4.0, false),
     ("files_sidebar_width", "Files sidebar width", 120.0, 320.0, 4.0, false),
     ("notes_sidebar_width", "Notes sidebar width", 160.0, 420.0, 4.0, false),
     ("music_sidebar_width", "Music sidebar width", 140.0, 360.0, 4.0, false),

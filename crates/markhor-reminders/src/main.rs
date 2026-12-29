@@ -4300,10 +4300,10 @@ mod tests {
         // Roomy screen: preferred geometry unchanged.
         assert_eq!(default_geometry(1280, 800, &m, None, false), (110, 70, 900, 620));
         // 720p (owner video): height capped to the work
-        // area, bottom 628, Dock top 640, Add bottom
-        // 628-14=614 — fully clear.
+        // area (Phase 6 panel 25 / dock padding 4: bottom
+        // 636, Dock top 648) — fully clear.
         let (x, y, w, h) = default_geometry(1280, 720, &m, None, false);
-        assert_eq!((x, y, w, h), (110, 56, 900, 572));
+        assert_eq!((x, y, w, h), (110, 53, 900, 583));
         let dock_top = 720 - (m.dock_icon_size + 2 * m.dock_padding + 10) - m.dock_bottom_margin;
         assert!(y + h <= dock_top - m.spacing_md);
         assert!(y + h - LIST_FORM_H + FORM_ADD_Y + m.button_height <= dock_top);

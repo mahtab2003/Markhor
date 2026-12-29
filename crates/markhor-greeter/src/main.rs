@@ -475,14 +475,14 @@ impl Ui {
             inner_w as f64, &m.font_family, m.heading_font_size + 10.0,
             markhor_render::Weight::Bold, t.colors.c(&t.colors.text),
             "Markhor", true);
-        y += 56;
+        y += m.spacing_4xl.max(0) + m.spacing_sm.max(0);
         let now = markhor_appkit::now_local();
         let clock = format!("{:02}:{:02}", now.h, now.mi);
         markhor_render::draw_text_box(&ctx, inner_x as f64, y as f64,
             inner_w as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text_secondary), &clock, true);
-        y += 36;
+        y += m.spacing_2xl.max(0) + m.spacing_xs.max(0);
 
         if !self.state.hints.hide_users && !self.state.users.is_empty() {
             let n = self.state.users.len() as i32;
@@ -494,7 +494,7 @@ impl Ui {
                     && self.state.selected_user == i;
                 markhor_render::fill_rounded(&ctx, x as f64, y as f64,
                     chip_w as f64, m.field_height as f64, 10.0,
-                    if selected { t.colors.c(&t.colors.accent) }
+                    if selected { t.colors.accent_pair().0 }
                     else { t.colors.c(&t.colors.background) });
                 let label = if user.logged_in {
                     format!("{} •", user.display)
@@ -504,7 +504,7 @@ impl Ui {
                 markhor_render::draw_text_box_vcenter(&ctx, x as f64, y as f64,
                     chip_w as f64, m.field_height as f64, &m.font_family,
                     m.font_size, markhor_render::Weight::Normal,
-                    if selected { t.colors.on_accent() }
+                    if selected { t.colors.accent_pair().1 }
                     else { t.colors.c(&t.colors.text) },
                     &label, true);
                 self.hits.push((x, y, chip_w, m.field_height, format!("user:{}", i)));
@@ -546,7 +546,7 @@ impl Ui {
                 },
                 &msg, true);
         }
-        y += 28;
+        y += m.spacing_xl.max(0) + m.spacing_xs.max(0);
 
         let session_label = self.state.sessions.get(self.state.session_idx)
             .map(|s| s.name.clone())
@@ -596,7 +596,7 @@ impl Ui {
             m.field_height as f64, 10.0, t.colors.c(&t.colors.background));
         if focused {
             markhor_render::set(ctx, t.colors.c(&t.colors.accent));
-            ctx.set_line_width(2.0);
+            ctx.set_line_width(m.focus_ring_width);
             markhor_render::rounded_rect(ctx, x as f64 + 1.0, y as f64 + 1.0,
                 w as f64 - 2.0, m.field_height as f64 - 2.0, 10.0);
             let _ = ctx.stroke();
@@ -614,14 +614,16 @@ impl Ui {
     fn button(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics,
               t: &markhor_theme::Theme, x: i32, y: i32, w: i32,
               label: &str, primary: bool) {
+        // Phase 6: filled_pair, not raw accent + readable_on
+        // (dark accent #409cff gave black ink on blue).
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64,
             m.button_height as f64, 10.0,
-            if primary { t.colors.c(&t.colors.accent) }
+            if primary { t.colors.accent_pair().0 }
             else { t.colors.c(&t.colors.background) });
         markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
             w as f64, m.button_height as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal,
-            if primary { t.colors.on_accent() }
+            if primary { t.colors.accent_pair().1 }
             else { t.colors.c(&t.colors.text) },
             label, true);
     }

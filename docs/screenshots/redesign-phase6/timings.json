@@ -1,0 +1,170 @@
+{
+ "light-settings": [
+  {
+   "ready_ms": 1106,
+   "idle_cpu_pct_5s": 0.2,
+   "rss_mb": 57,
+   "exit": -15
+  },
+  {
+   "ready_ms": 918,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 865,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "light-files": [
+  {
+   "ready_ms": 42,
+   "idle_cpu_pct_5s": 0.4,
+   "rss_mb": 41,
+   "exit": -15
+  },
+  {
+   "ready_ms": 42,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 42,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "light-player": [
+  {
+   "ready_ms": 285,
+   "idle_cpu_pct_5s": 0.4,
+   "rss_mb": 43,
+   "exit": -15
+  },
+  {
+   "ready_ms": 292,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 248,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "light-store": [
+  {
+   "ready_ms": 4342,
+   "idle_cpu_pct_5s": 0.2,
+   "rss_mb": 78,
+   "exit": -15
+  },
+  {
+   "ready_ms": 3208,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 3207,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "light-greeter": [
+  {
+   "ready_ms": 11,
+   "idle_cpu_pct_5s": 0.0,
+   "rss_mb": 24,
+   "exit": -15
+  },
+  {
+   "ready_ms": 11,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 11,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "light-lock": [
+  {
+   "ready_ms": 714,
+   "idle_cpu_pct_5s": 0.2,
+   "rss_mb": 37,
+   "exit": -15
+  },
+  {
+   "ready_ms": 589,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  },
+  {
+   "ready_ms": 582,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-settings": [
+  {
+   "ready_ms": 1074,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-files": [
+  {
+   "ready_ms": 73,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-player": [
+  {
+   "ready_ms": 257,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-store": [
+  {
+   "ready_ms": 4308,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-greeter": [
+  {
+   "ready_ms": 11,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ],
+ "dark-lock": [
+  {
+   "ready_ms": 728,
+   "idle_cpu_pct_5s": null,
+   "rss_mb": null,
+   "exit": -15
+  }
+ ]
+}

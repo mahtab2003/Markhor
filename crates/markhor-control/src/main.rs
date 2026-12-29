@@ -2652,19 +2652,19 @@ mod tests {
 
     #[test]
     fn cc_geometry_token_padding() {
-        // v0.0.227 defaults: panel 384 wide, 7 tiles.
+        // Phase 6 §3.5: panel 320 wide, 7 tiles.
         // pad=card_padding=16, gap=cc_gap=12 (was
-        // invented 14), tile 170x68, panel h=340,
-        // disc centre 32, text x=60 w=98 ending
+        // invented 14), tile 138x68, panel h=340,
+        // disc centre 32, text x=60 w=66 ending
         // spacing_md=12 before the tile edge.
         let m = markhor_theme::Metrics::default();
         let g = cc_geometry(&m, m.control_panel_width, 7);
-        assert_eq!((g.pad, g.gap, g.tile_w, g.tile_h, g.panel_h), (16, 12, 170, 68, 340));
-        assert_eq!((g.disc_cx, g.text_x, g.text_w), (32, 60, 98));
+        assert_eq!((g.pad, g.gap, g.tile_w, g.tile_h, g.panel_h), (16, 12, 138, 68, 340));
+        assert_eq!((g.disc_cx, g.text_x, g.text_w), (32, 60, 66));
         assert_eq!(g.tile_w - g.text_x - g.text_w, m.spacing_md);
         // Bottom pad equals top pad; right pad too.
         assert_eq!(g.panel_h - (g.pad + 4 * g.tile_h + 3 * g.gap), g.pad);
-        assert_eq!(384 - (g.pad + 2 * g.tile_w + g.gap), g.pad);
+        assert_eq!(320 - (g.pad + 2 * g.tile_w + g.gap), g.pad);
         // Narrow panel token still yields positive text.
         let n = cc_geometry(&m, 280, 7);
         assert!(n.text_w > 0 && n.tile_w > n.text_x);

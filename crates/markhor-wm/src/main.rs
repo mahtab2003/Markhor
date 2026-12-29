@@ -7350,41 +7350,40 @@ mod frame_title_tests {
             assert_eq!(super::dock_band_reserve(&m, &cfg), 0, "{cfg}");
         }
         // Explicit reserve_space: the v0.0.153 band, icon
-        // 48 + 2*8 padding + 10 dot row + 6 bottom margin
-        // + 12 spacing_md = 92. Explicit reserve also wins
+        // 48 + 2*4 padding (§3.5) + 10 dot row + 6 margin
+        // + 12 spacing_md = 84. Explicit reserve also wins
         // over auto-hide (the toggle is never dead).
         assert_eq!(super::dock_band_reserve(&m,
-            &serde_json::json!({"reserve_space": true})), 92);
+            &serde_json::json!({"reserve_space": true})), 84);
         assert_eq!(super::dock_band_reserve(&m,
-            &serde_json::json!({"reserve_space": true, "autohide": true})), 92);
+            &serde_json::json!({"reserve_space": true, "autohide": true})), 84);
         // User icon_size override wins, clamped to tokens.
         assert_eq!(
-            super::dock_band_reserve(&m, &serde_json::json!({"reserve_space": true, "icon_size": 64})), 108);
+            super::dock_band_reserve(&m, &serde_json::json!({"reserve_space": true, "icon_size": 64})), 100);
         assert_eq!(
             super::dock_band_reserve(&m, &serde_json::json!({"reserve_space": true, "icon_size": 500})),
             m.dock_max_icon + 2 * m.dock_padding + 10
                 + m.dock_bottom_margin + m.spacing_md);
-        // v0.0.225 magnification bound: icon 54, mag 0.5,
-        // protrusion 27-11=16 > spacing_md 12, so reserve
-        // grows by 4: 54+16+10+6+12+4 = 102. Maximised
-        // bottom then sits exactly at the magnified icon
-        // top (card top - 16), zero overlap.
+        // v0.0.225 magnification bound: icon 54, mag 0.6
+        // (§3.5 1.6x), protrusion 33-7=26 > spacing_md 12,
+        // reserve grows by 14: 54+8+10+6+12+14 = 104.
+        // Maximised bottom sits at the magnified icon top.
         assert_eq!(
             super::dock_band_reserve(&m, &serde_json::json!(
-                {"reserve_space": true, "icon_size": 54, "magnification": true})), 102);
+                {"reserve_space": true, "icon_size": 54, "magnification": true})), 104);
         assert_eq!(
             super::dock_band_reserve(&m, &serde_json::json!(
-                {"reserve_space": true, "icon_size": 54, "magnification": false})), 98);
-        // Icon 48 magnification: protrusion 24-11=13,
-        // excess 1 over the gap.
+                {"reserve_space": true, "icon_size": 54, "magnification": false})), 90);
+        // Icon 48 magnification: protrusion 29-7=22,
+        // excess 10 over the gap.
         assert_eq!(
             super::dock_band_reserve(&m, &serde_json::json!(
-                {"reserve_space": true, "magnification": true})), 93);
+                {"reserve_space": true, "magnification": true})), 94);
         // Reserve + auto-hide + magnification: the full
         // bounded band (explicit reserve wins).
         assert_eq!(
             super::dock_band_reserve(&m, &serde_json::json!(
-                {"reserve_space": true, "autohide": true, "magnification": true, "icon_size": 54})), 102);
+                {"reserve_space": true, "autohide": true, "magnification": true, "icon_size": 54})), 104);
     }
 
     #[test]

@@ -62,8 +62,9 @@ pub struct ControlState {
 
 /// Entrance animation for a popover/overlay surface. Construct
 /// with the surface's MotionKind; poll `progress()` each frame
-/// and redraw while `!done()`. Duration 0 (Reduce Motion) is
-/// done at construction — the surface appears instantly.
+/// and redraw while `!done()`. Under Reduce Motion the
+/// duration is the 150 ms cross-fade (§3.7) with zero travel;
+/// duration 0 (animations off) is done at construction.
 #[derive(Clone)]
 pub struct Entrance {
     start: Instant,
@@ -81,7 +82,10 @@ pub struct Entrance {
 
 impl Entrance {
     pub fn new(m: &Metrics, kind: MotionKind) -> Entrance {
-        Entrance::make(m.motion_ms(kind), kind.label())
+        // Phase 6 §3.7: Reduce Motion = 150 ms cross-fade
+        // (entrance_ms), travel already zeroed via
+        // effective_intensity in offset/travel/scale.
+        Entrance::make(m.entrance_ms(kind), kind.label())
     }
     /// v0.0.28: entrance honouring the performance profile —
     /// shortened by remote_motion_scale when reduced.
@@ -95,7 +99,7 @@ impl Entrance {
         // cached rasters, not deleting the motion the owner
         // asked for. Comp-off popovers slide their opaque
         // window instead of fading (see slide_window).
-        Entrance::make(m.motion_ms_perf(kind, reduced), kind.label())
+        Entrance::make(m.entrance_ms_perf(kind, reduced), kind.label())
     }
     pub fn with_duration(dur_ms: u64) -> Entrance {
         Entrance::make(dur_ms, "custom")
@@ -514,17 +518,26 @@ mod tests {
     }
 
     #[test]
-    fn entrance_reduce_motion_is_instant() {
+    fn entrance_reduce_motion_crossfades() {
+        // Phase 6 §3.7: Reduce Motion replaces travel with
+        // a 150 ms cross-fade (was instant); offset/travel/
+        // scale stay at their settled values throughout.
         let mut m = Metrics::default();
         let e = Entrance::new(&m, MotionKind::Menu);
         assert_eq!(e.duration_ms(), 160);
         assert!(!e.done() || e.progress() >= 0.0);
         m.reduce_motion = true;
         let e = Entrance::new(&m, MotionKind::Moonlight);
+        assert_eq!(e.duration_ms(), 150);
+        assert_eq!(e.offset(&m), 0.0);
+        assert_eq!(e.travel(100.0, &m), 0.0);
+        assert_eq!(e.scale(&m), 1.0);
+        // Animations-off is still instant, no fade.
+        m.animations_enabled = false;
+        let e = Entrance::new(&m, MotionKind::Moonlight);
         assert_eq!(e.duration_ms(), 0);
         assert!(e.done());
         assert_eq!(e.progress(), 1.0);
-        assert_eq!(e.offset(&m), 0.0);
     }
 
     #[test]

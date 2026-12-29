@@ -3488,7 +3488,7 @@ impl Photos {
         }
         markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
         self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:trash");
-        y += 40;
+        y += m.spacing_3xl.max(0);
         markhor_render::draw_text_box(ctx, 16.0, y as f64, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Albums", false);
         y += m.spacing_xl;
         // v0.0.107: every album in a bounded viewport
@@ -3995,7 +3995,7 @@ impl Photos {
             if let Some(exif) = self.exif_cache.get(&path).cloned() {
                 if exif.is_empty() {
                     markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No EXIF data", false);
-                    ly += 24;
+                    ly += m.spacing_xl.max(0);
                 } else {
                     for line in &exif {
                         let used = markhor_render::draw_text_multiline(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), line, 2, false);
@@ -4004,14 +4004,14 @@ impl Photos {
                 }
             } else {
                 markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Reading EXIF…", false);
-                ly += 24;
+                ly += m.spacing_xl.max(0);
             }
             if let Some(img) = self.thumb(&path) {
                 let bins = histogram_bins(&img);
                 let max_bin = bins.iter().max().copied().unwrap_or(1).max(1);
-                ly += 8;
+                ly += m.spacing_sm.max(0);
                 markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Histogram", false);
-                ly += 22;
+                ly += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_sm.max(0);
                 let chart_w = pane_text_w(info_w, 32).max(32);
                 let chart_h = 56;
                 markhor_render::fill_rounded(ctx, ix as f64, ly as f64, chart_w as f64, chart_h as f64, 6.0, t.colors.c(&t.colors.surface).with_alpha(0.9));

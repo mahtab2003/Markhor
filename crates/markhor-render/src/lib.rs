@@ -518,11 +518,26 @@ fn pango_weight(w: Weight) -> pango::Weight {
     }
 }
 
+/// Phase 6 i18n: family with the locale script fallback
+/// chain appended (Nastaleeq first for Urdu — core::i18n).
+/// Locale is read once per process; LTR locales return the
+/// family untouched, so the common path allocates nothing.
+fn resolved_family(family: &str) -> std::borrow::Cow<'_, str> {
+    use std::sync::OnceLock;
+    static LOCALE: OnceLock<Option<markhor_core::i18n::Locale>> = OnceLock::new();
+    let locale = LOCALE.get_or_init(markhor_core::i18n::current_locale);
+    match locale {
+        Some(l) if l.is_rtl() => std::borrow::Cow::Owned(
+            markhor_core::i18n::font_fallback_chain(Some(l), family)),
+        _ => std::borrow::Cow::Borrowed(family),
+    }
+}
+
 pub fn make_layout(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> pango::Layout {
     apply_current_text_smoothing(ctx);
     let layout = pangocairo::functions::create_layout(ctx);
     let mut desc = pango::FontDescription::new();
-    desc.set_family(family);
+    desc.set_family(&resolved_family(family));
     desc.set_size((size * pango::SCALE as f64) as i32);
     desc.set_weight(pango_weight(weight));
     layout.set_font_description(Some(&desc));
@@ -2874,12 +2889,17 @@ fn rasterize_svg(svg: &std::path::Path, theme: &str, name: &str) -> Option<std::
         return None;
     }
     let tmp = dir.join(format!(".tmp-{}-{}.png", safe, std::process::id()));
-    let status = std::process::Command::new(rsvg_convert_path()?)
-        .args(["-w", &ICON_RASTER_PX.to_string(), "-h", &ICON_RASTER_PX.to_string()])
-        .arg(svg)
-        .args(["-o"])
-        .arg(&tmp)
-        .status();
+    // Phase 6 hang audit: bounded — a wedged rsvg-convert
+    // on the paint path must not stall the app forever.
+    let status = markhor_core::run_command_timeout(
+        std::process::Command::new(rsvg_convert_path()?)
+            .args(["-w", &ICON_RASTER_PX.to_string(), "-h", &ICON_RASTER_PX.to_string()])
+            .arg(svg)
+            .args(["-o"])
+            .arg(&tmp),
+        markhor_core::COMMAND_TIMEOUT,
+    )
+    .map(|o| o.status);
     match status {
         Ok(s) if s.success() => {
             if std::fs::rename(&tmp, &out).is_ok() {
@@ -4606,12 +4626,15 @@ impl GlyphCache {
         };
         if !fresh {
             std::fs::write(&svg_tmp, tinted).ok()?;
-            let status = std::process::Command::new(rsvg_convert_path()?)
-                .args(["-w", "96", "-h", "96"])
-                .arg(&svg_tmp)
-                .args(["-o"])
-                .arg(&png_out)
-                .status();
+            let status = markhor_core::run_command_timeout(
+                std::process::Command::new(rsvg_convert_path()?)
+                    .args(["-w", "96", "-h", "96"])
+                    .arg(&svg_tmp)
+                    .args(["-o"])
+                    .arg(&png_out),
+                markhor_core::COMMAND_TIMEOUT,
+            )
+            .map(|o| o.status);
             if !matches!(status, Ok(s) if s.success()) {
                 return None;
             }

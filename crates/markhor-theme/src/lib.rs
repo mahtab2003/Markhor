@@ -113,7 +113,8 @@ impl Colors {
 ///
 /// THE spacing scale (batch C, one scale for every app):
 /// spacing_xs 4 / spacing_sm 8 / spacing_md 12 / spacing_lg 16 /
-/// spacing_xl 24 — every inset, gap and padding in an app is one
+/// spacing_xl 24 / spacing_2xl 32 / spacing_3xl 40 /
+/// spacing_4xl 48 (20 = content_edge_padding) — every inset, gap and padding in an app is one
 /// of these (or a named family token below derived from them),
 /// never an invented literal. Row pitches are the named family:
 /// dense 24 / list 30 / sidebar 32 / comfortable 38 / two-line 46
@@ -379,6 +380,12 @@ pub struct Metrics {
     pub spacing_md: i32,
     pub spacing_lg: i32,
     pub spacing_xl: i32,
+    /// Phase 6 (§3.1): the scale continues 32/40/48 for
+    /// section/empty-state/hero separation. The 20 step is
+    /// content_edge_padding (window content margin).
+    pub spacing_2xl: i32,
+    pub spacing_3xl: i32,
+    pub spacing_4xl: i32,
     /// Minder file-row family (single surface: markhor-files).
     /// List/column rows: file_list_icon_size px icon (contain-fit,
     /// never stretched) + file_list_text_size px name in a
@@ -986,6 +993,9 @@ pub struct Metrics {
     pub podcasts_search_limit: i32,
 }
 
+/// §3.7 reduced-motion cross-fade duration.
+pub const REDUCED_MOTION_CROSSFADE_MS: u64 = 150;
+
 /// v0.0.19: which surface class is animating — picks the split
 /// duration token (see Metrics::motion_ms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1079,9 +1089,10 @@ impl Metrics {
     /// The one spacing scale, smallest to largest (px):
     /// xs / sm / md / lg / xl. Apps pick a step; they do not
     /// invent in-between literals (see the Metrics doc).
-    pub fn spacing_scale(&self) -> [i32; 5] {
+    pub fn spacing_scale(&self) -> [i32; 8] {
         [self.spacing_xs, self.spacing_sm, self.spacing_md,
-         self.spacing_lg, self.spacing_xl]
+         self.spacing_lg, self.spacing_xl, self.spacing_2xl,
+         self.spacing_3xl, self.spacing_4xl]
     }
 
     /// Canonicalise typography-smoothing tokens. Unknown
@@ -1180,6 +1191,39 @@ impl Metrics {
         (base as f64 * scale).max(0.0) as u64
     }
 
+    /// Phase 6 (§3.7): Reduce Motion replaces travel with a
+    /// 150 ms cross-fade on opacity surfaces (popovers,
+    /// menus, page transitions — appkit Entrance). Geometric
+    /// window motion (genie/zoom/workspace) stays instant:
+    /// X11 compositor-off has no alpha to fade a window with,
+    /// and a 150 ms geometry slide is exactly the travel
+    /// Reduce Motion exists to remove. Animations-off wins
+    /// over both (instant, no fade).
+    pub fn crossfade_ms(&self) -> u64 {
+        if self.animations_enabled && self.reduce_motion {
+            REDUCED_MOTION_CROSSFADE_MS
+        } else {
+            0
+        }
+    }
+
+    /// Duration for an opacity entrance of `kind`: the
+    /// cross-fade under Reduce Motion, else motion_ms.
+    /// Entrance travel/offset/scale already read
+    /// effective_intensity(), which is 0 under Reduce
+    /// Motion, so the fade carries no movement.
+    pub fn entrance_ms(&self, kind: MotionKind) -> u64 {
+        self.entrance_ms_perf(kind, false)
+    }
+
+    pub fn entrance_ms_perf(&self, kind: MotionKind, reduced: bool) -> u64 {
+        if self.reduce_motion {
+            self.crossfade_ms()
+        } else {
+            self.motion_ms_perf(kind, reduced)
+        }
+    }
+
     /// v0.1.4: is shell motion on at all? Global toggle AND
     /// not Reduce Motion. Every animation consumer gates on
     /// this (or on motion_ms() == 0), never on one flag alone.
@@ -1259,16 +1303,16 @@ impl Metrics {
 impl Default for Metrics {
     fn default() -> Self {
         Metrics {
-            panel_height: 28,
+            panel_height: 25,
             panel_font_size: 11.0,
             panel_padding: 16,
             dock_icon_size: 48,
             dock_min_icon: 24,
             dock_max_icon: 96,
-            dock_padding: 8,
-            dock_gap: 8,
+            dock_padding: 4,
+            dock_gap: 4,
             dock_radius: 18.0,
-            dock_magnification: 0.5,
+            dock_magnification: 0.6,
             dock_bottom_margin: 6,
             dock_dot_row_height: 10,
             dock_reveal_zone_px: 16,
@@ -1276,8 +1320,8 @@ impl Default for Metrics {
             titlebar_height: 28,
             traffic_diameter: 12,
             traffic_gap: 8,
-            traffic_margin: 12,
-            menu_radius: 10.0,
+            traffic_margin: 20,
+            menu_radius: 8.0,
             menu_item_height: 26,
             menu_font_size: 11.0,
             menu_min_width: 220,
@@ -1296,12 +1340,12 @@ impl Default for Metrics {
             shadow_offset_y: 10,
             animation_ms: 160,
             launcher_columns: 7,
-            sidebar_width: 232,
+            sidebar_width: 220,
             banner_width: 360,
-            banner_radius: 14.0,
+            banner_radius: 16.0,
             control_tile_radius: 16.0,
-            spotlight_width: 680,
-            control_panel_width: 384,
+            spotlight_width: 640,
+            control_panel_width: 320,
             widget_radius: 20.0,
             veil_alpha: 0.55,
             translucency_alpha: 0.72,
@@ -1351,9 +1395,9 @@ impl Default for Metrics {
             radius_md: 8.0,
             radius_lg: 10.0,
             radius_xl: 14.0,
-            selection_radius: 7.0,
-            control_radius: 7.0,
-            card_radius: 12.0,
+            selection_radius: 6.0,
+            control_radius: 6.0,
+            card_radius: 10.0,
             popover_card_radius: 18.0,
             title_font_size: 18.0,
             heading_font_size: 13.0,
@@ -1363,12 +1407,15 @@ impl Default for Metrics {
             spacing_md: 12,
             spacing_lg: 16,
             spacing_xl: 24,
+            spacing_2xl: 32,
+            spacing_3xl: 40,
+            spacing_4xl: 48,
             file_list_icon_size: 30,
             file_list_row_height: 40,
             file_list_text_size: 13.0,
             file_sidebar_icon_size: 24,
             file_grid_label_size: 12.0,
-            files_sidebar_width: 190,
+            files_sidebar_width: 200,
             files_toolbar_crumb_min_width: 64,
             preview_sidebar_width: 150,
             preview_empty_max_width: 600,
@@ -1431,8 +1478,8 @@ impl Default for Metrics {
             fonts_install_field_min_width: 96,
             fonts_empty_max_width: 600,
             fonts_collections_top: 42,
-            sidebar_min_width: 140,
-            sidebar_max_width: 420,
+            sidebar_min_width: 180,
+            sidebar_max_width: 320,
             settings_sidebar_min_width: 180,
             settings_sidebar_max_width: 320,
             settings_content_min_width: 352,
@@ -1456,7 +1503,7 @@ impl Default for Metrics {
             settings_control_height: 24,
             button_min_width: 48,
             field_height: 28,
-            focus_ring_width: 2.0,
+            focus_ring_width: 3.0,
             disabled_alpha: 0.45,
             hover_tint_alpha: 0.08,
             pressed_tint_alpha: 0.16,
@@ -1605,6 +1652,7 @@ pub fn derive_text_roles(m: &mut Metrics, user_keys: &[String]) {
         let half = (delta + 1) / 2;
         m.card_padding += half;
         m.grouped_card_inset += half;
+        m.grouped_card_top += half;
         m.section_gap += half;
         m.content_edge_padding += half;
         m.status_band_height += delta;
@@ -1798,12 +1846,12 @@ impl Theme {
                     surface_alpha: 0.72,
                     text: "#f5f5f7".into(),
                     text_secondary: "#a1a1a6".into(),
-                    accent: "#0a84ff".into(),
+                    accent: "#409cff".into(),
                     border: "#48484a".into(),
                     traffic_close: "#ff5f57".into(),
                     traffic_min: "#febc2e".into(),
                     traffic_max: "#28c840".into(),
-                    selection: "#0a84ff".into(),
+                    selection: "#409cff".into(),
                     shadow: "#000000".into(),
                     menu_background: "#2c2c2e".into(),
                     // Highlands dusk indigo (sampled
@@ -1861,12 +1909,12 @@ impl Theme {
                     surface_alpha: 0.72,
                     text: "#1d1d1f".into(),
                     text_secondary: "#6e6e73".into(),
-                    accent: "#0071e3".into(),
+                    accent: "#0066cc".into(),
                     border: "#d2d2d7".into(),
                     traffic_close: "#ff5f57".into(),
                     traffic_min: "#febc2e".into(),
                     traffic_max: "#28c840".into(),
-                    selection: "#0071e3".into(),
+                    selection: "#0066cc".into(),
                     shadow: "#000000".into(),
                     menu_background: "#fcfcfd".into(),
                     wallpaper_fallback: "#14122e".into(),
@@ -2461,14 +2509,83 @@ mod tests {
     }
 
     #[test]
+    fn phase6_tokens_match_redesign_spec() {
+        // §3.4/§3.5/§4.1/§6.2 named metrics.
+        let m = Metrics::default();
+        assert_eq!(m.panel_height, 25);
+        assert_eq!((m.traffic_diameter, m.traffic_gap, m.traffic_margin), (12, 8, 20));
+        assert_eq!((m.sidebar_width, m.sidebar_min_width, m.sidebar_max_width), (220, 180, 320));
+        assert_eq!(m.files_sidebar_width, 200);
+        assert_eq!((m.settings_sidebar_min_width, m.settings_sidebar_max_width), (180, 320));
+        assert_eq!((m.dock_padding, m.dock_gap), (4, 4));
+        assert_eq!(m.dock_magnification, 0.6);
+        assert_eq!(m.menu_radius, 8.0);
+        assert_eq!(m.card_radius, 10.0);
+        assert_eq!((m.selection_radius, m.control_radius), (6.0, 6.0));
+        assert_eq!(m.banner_width, 360);
+        assert_eq!(m.focus_ring_width, 3.0);
+        assert_eq!(m.focus_ring_inset, 2);
+    }
+
+    #[test]
+    fn builtin_palettes_meet_wcag_aa() {
+        // §3.3 measured, not eyeballed: body + secondary +
+        // accent-as-text >= 4.5:1 on window bg and card
+        // surface, light and dark. (Accent was #0071e3 /
+        // #0a84ff: 4.31:1 light-on-bg, 3.82:1 dark-on-card.)
+        for mode in ["light", "dark", "high-contrast"] {
+            let c = Theme::builtin(mode).colors;
+            for (fg_name, fg) in [("text", &c.text),
+                                  ("text_secondary", &c.text_secondary),
+                                  ("accent", &c.accent)] {
+                for (bg_name, bg) in [("background", &c.background),
+                                      ("surface", &c.surface),
+                                      ("menu_background", &c.menu_background)] {
+                    let r = contrast_ratio(fg, bg);
+                    assert!(r >= 4.5, "{mode} {fg_name} on {bg_name} = {r:.2}");
+                }
+            }
+            // Filled accent surfaces carry white/black ink AA.
+            let (fill, ink) = c.accent_pair();
+            let ink_hex = if ink.0 > 0.5 { "#ffffff" } else { "#000000" };
+            let fill_hex = format!("#{:02x}{:02x}{:02x}",
+                (fill.0 * 255.0).round() as u8,
+                (fill.1 * 255.0).round() as u8,
+                (fill.2 * 255.0).round() as u8);
+            assert!(contrast_ratio(&fill_hex, ink_hex) >= 4.5,
+                "{mode} filled accent {fill_hex} ink {ink_hex}");
+        }
+    }
+
+    #[test]
+    fn reduced_motion_crossfades_entrances_only() {
+        let mut m = Metrics::default();
+        assert_eq!(m.crossfade_ms(), 0);
+        assert_eq!(m.entrance_ms(MotionKind::Menu), m.motion_ms(MotionKind::Menu));
+        m.reduce_motion = true;
+        // Opacity entrances fade 150 ms with zero travel…
+        assert_eq!(m.crossfade_ms(), 150);
+        assert_eq!(m.entrance_ms(MotionKind::Menu), 150);
+        assert_eq!(m.entrance_ms_perf(MotionKind::Popover, true), 150);
+        assert_eq!(m.effective_intensity(), 0.0);
+        // …geometric motion stays instant (no X11 alpha).
+        assert_eq!(m.motion_ms(MotionKind::Minimise), 0);
+        assert_eq!(m.motion_ms(MotionKind::Window), 0);
+        // Animations-off beats the cross-fade.
+        m.animations_enabled = false;
+        assert_eq!(m.crossfade_ms(), 0);
+        assert_eq!(m.entrance_ms(MotionKind::Menu), 0);
+    }
+
+    #[test]
     fn metrics_defaults_are_macos_measured() {
         let m = Metrics::default();
-        assert_eq!(m.panel_height, 28);
+        assert_eq!(m.panel_height, 25);
         assert_eq!(m.traffic_diameter, 12);
         assert_eq!(m.titlebar_height, 28);
         assert_eq!(m.window_radius, 12.0);
-        assert_eq!(m.spotlight_width, 680);
-        assert_eq!(m.control_panel_width, 384);
+        assert_eq!(m.spotlight_width, 640);
+        assert_eq!(m.control_panel_width, 320);
         assert_eq!(m.widget_radius, 20.0);
         assert_eq!(m.veil_alpha, 0.55);
         assert_eq!(m.translucency_alpha, 0.72);
@@ -2498,7 +2615,7 @@ mod tests {
     fn spacing_scale_and_file_row_family() {
         let m = Metrics::default();
         // One scale, strictly increasing, 4 px grid.
-        assert_eq!(m.spacing_scale(), [4, 8, 12, 16, 24]);
+        assert_eq!(m.spacing_scale(), [4, 8, 12, 16, 24, 32, 40, 48]);
         assert!(m.spacing_scale().iter().all(|v| v % 4 == 0));
         // Minder: 30 px icon + 13 px text in a 40 px row —
         // icon at least twice the text size, bubble (row -
@@ -2657,12 +2774,12 @@ mod tests {
         assert_eq!(m11.menu_font_size, 11.0);
         // v0.0.215: default geometry exact; font17 grows
         // panel + Settings controls by the 6pt delta.
-        assert_eq!(m11.panel_height, 28);
+        assert_eq!(m11.panel_height, 25);
         assert_eq!(m11.settings_control_height, 24);
         let mut m17 = Metrics::default();
         m17.font_size = 17.0;
         derive_text_roles(&mut m17, &[]);
-        assert_eq!(m17.panel_height, 34);
+        assert_eq!(m17.panel_height, 31);
         assert_eq!(m17.settings_control_height, 30);
         // v0.0.227: default spacing exact; font17
         // semantic padding +3 (delta/2), status +6.

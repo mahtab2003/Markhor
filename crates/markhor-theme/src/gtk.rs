@@ -242,7 +242,7 @@ button.destructive-action {{ background-color: @markhor_destructive_fill; color:
 button:disabled, entry:disabled {{ opacity: 0.45; }}\n\
 entry, spinbutton, combobox button {{ background-color: @markhor_surface; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {r}px; min-height: {fh}px; padding: 2px 8px; }}\n\
-entry:focus {{ border-color: @markhor_accent; box-shadow: 0 0 0 2px alpha(@markhor_accent, 0.35); }}\n\
+entry:focus {{ border-color: @markhor_accent; box-shadow: 0 0 0 3px alpha(@markhor_accent, 0.5); }}\n\
 menu, .menu, popover, popover.background {{ background-color: @markhor_menu; color: @markhor_text; \
   border: 1px solid @markhor_border; border-radius: {mr}px; padding: 4px; }}\n\
 menuitem, modelbutton {{ border-radius: {sr}px; padding: 4px 10px; min-height: {mh}px; }}\n\
@@ -907,10 +907,10 @@ mod tests {
             assert_eq!(active[14], format!("#ff{}", &accent[1..]));
         }
         // Light blue already clears 4.6:1: untouched.
-        assert_eq!(palette(&Theme::builtin("light")).accent_fill, "#0071e3");
+        assert_eq!(palette(&Theme::builtin("light")).accent_fill, "#0066cc");
         // Dark blue deepens, ink is white not black.
         let dark = palette(&Theme::builtin("dark"));
-        assert_ne!(dark.accent_fill, "#0a84ff");
+        assert_ne!(dark.accent_fill, "#409cff");
         assert_eq!(dark.on_accent, "#ffffff");
     }
 
@@ -931,9 +931,9 @@ mod tests {
             assert!(home.join(".local/share/themes/Markhor").join(f).exists(), "{}", f);
         }
         let cfg = std::fs::read_to_string(home.join(".config/gtk-4.0/gtk.css")).unwrap();
-        assert!(cfg.contains("/* user */") && cfg.contains("accent_color #0a84ff"));
+        assert!(cfg.contains("/* user */") && cfg.contains("accent_color #409cff"));
         assert!(cfg.contains(&format!(
-            "accent_bg_color {}", crate::filled_pair_hex("#0a84ff").0)), "{}", cfg);
+            "accent_bg_color {}", crate::filled_pair_hex("#409cff").0)), "{}", cfg);
         m.gtk_follow_theme = false;
         let log = install_gtk_theme(&home, &t, &m).unwrap();
         assert!(log.contains("GTK_THEME_OFF"));

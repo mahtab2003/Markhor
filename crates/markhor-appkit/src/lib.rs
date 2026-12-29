@@ -1280,16 +1280,41 @@ pub fn draw_focus_ring(ctx: &cairo::Context, hits: &Hits, focused: Option<&str>,
     let Some(action) = focused else { return };
     let Some((x, y, w, h)) = hits.rect(action) else { return };
     let i = m.focus_ring_inset as f64;
-    markhor_render::stroke_rounded(
+    stroke_focus_ring(
         ctx,
         x as f64 - i,
         y as f64 - i,
         w as f64 + 2.0 * i,
         h as f64 + 2.0 * i,
         m.control_radius + i,
-        t.colors.c(&t.colors.accent),
+        m,
+        t,
+    );
+}
+
+/// Phase 6 §3.4 focus ring: focus_ring_width (3) accent at
+/// 50% alpha with a 1 px solid accent edge, radius =
+/// control radius + focus_ring_inset (callers pass the
+/// already-expanded rect/radius). Always drawn when a
+/// control holds keyboard focus — never hover-only.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_focus_ring(
+    ctx: &cairo::Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    m: &Metrics,
+    t: &Theme,
+) {
+    let accent = t.colors.c(&t.colors.accent);
+    markhor_render::stroke_rounded(
+        ctx, x, y, w, h, radius,
+        accent.with_alpha(0.5),
         m.focus_ring_width,
     );
+    markhor_render::stroke_rounded(ctx, x, y, w, h, radius, accent, 1.0);
 }
 
 fn tint(base: Rgba, over: Rgba, alpha: f64) -> Rgba {
@@ -1422,7 +1447,7 @@ pub fn button_state_inset(
     }
     markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
     if state.focused && !state.disabled {
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+        stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
     }
     // v0.0.31: label at the base text size (11 default),
     // ink-centred, ellipsised inside the inset (row_padding_x
@@ -1639,7 +1664,11 @@ pub fn text_field_state(
     }
     markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
     if focused || state.focused {
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), if state.focused { m.focus_ring_width } else { 1.5 });
+        if state.focused {
+            stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
+        } else {
+            markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
+        }
     }
     let text_col = if state.disabled {
         t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha)
