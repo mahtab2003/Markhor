@@ -439,6 +439,91 @@ fn load_folders() -> Vec<PathBuf> {
     out
 }
 
+/// Async library scan with progress + cancel (Phase 5): walks the
+/// same folders as scan_library, reporting (found, folders_done)
+/// and stopping promptly when cancelled. Returns (tracks, cancelled).
+fn scan_library_progress(
+    progress: &std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Vec<PathBuf>, bool) {
+    fn walk(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize,
+            progress: &std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+            cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        if depth > 4 || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if p.is_dir() {
+                    walk(&p, out, depth + 1, progress, cancel);
+                } else if p.extension().map(|e| EXTS.contains(
+                    &e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut g = progress.lock().unwrap();
+        g.0 = out.len();
+        g.1 += 1;
+    }
+    let mut out = Vec::new();
+    for f in &load_folders() {
+        walk(f, &mut out, 0, progress, cancel);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+    }
+    out.sort();
+    out.dedup();
+    (out, cancel.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Embedded lyrics via ffprobe format tags (async caller).
+fn probe_lyrics(path: &PathBuf) -> Option<String> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "quiet", "-show_entries", "format_tags=lyrics,LYRICS",
+               "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Extract embedded cover art to the cache (async caller).
+fn extract_cover(path: &PathBuf) -> Option<PathBuf> {
+    let dir = markhor_core::data_dir().join("music-art");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let dest = dir.join(format!("{:016x}.png", hash));
+    if dest.exists() {
+        return Some(dest);
+    }
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-frames:v", "1"])
+        .arg(&dest)
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+    if ok && dest.exists() {
+        Some(dest)
+    } else {
+        let _ = std::fs::remove_file(&dest);
+        None
+    }
+}
+
 fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 4 {
         return;
@@ -1284,6 +1369,16 @@ struct Music {
     // sized Shuffle/Repeat/EQ + preset buttons),
     // recomputed at the start of every draw().
     layout: MusicLayout,
+    scan_job: Option<(std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+                      std::sync::Arc<std::sync::atomic::AtomicBool>,
+                      std::sync::mpsc::Receiver<(Vec<PathBuf>, bool)>)>,
+    lyrics_open: bool,
+    lyrics: Option<(PathBuf, Option<String>)>,
+    lyrics_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<String>)>>,
+    np_full: bool,
+    art_cache: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    art_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<PathBuf>)>>,
+    art_tx: Option<std::sync::mpsc::Sender<(PathBuf, Option<PathBuf>)>>,
 }
 
 impl Music {
@@ -1374,9 +1469,80 @@ impl Music {
     }
 
     fn rescan(&mut self) {
-        self.library = scan_library();
-        self.status = format!("Library: {} songs", self.library.len());
-        println!("MUSIC_RESCAN tracks={}", self.library.len());
+        if self.scan_job.is_some() {
+            self.status = "Library scan already running".into();
+            return;
+        }
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (progress, cancel) = (progress.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(scan_library_progress(&progress, &cancel));
+            });
+        }
+        self.scan_job = Some((progress, cancel, rx));
+        self.status = "Scanning library…".into();
+        println!("MUSIC_SCAN_START");
+    }
+
+    fn poll_workers(&mut self) {
+        if let Some((_, _, rx)) = &self.scan_job {
+            if let Ok((tracks, cancelled)) = rx.try_recv() {
+                self.scan_job = None;
+                if cancelled {
+                    self.status = format!(
+                        "Scan cancelled — {} songs found so far kept out; library unchanged",
+                        tracks.len());
+                    println!("MUSIC_SCAN_CANCELLED found={}", tracks.len());
+                } else {
+                    self.library = tracks;
+                    self.status = format!("Library: {} songs", self.library.len());
+                    println!("MUSIC_RESCAN tracks={}", self.library.len());
+                }
+                self.draw();
+            }
+        }
+        if let Some(rx) = &self.lyrics_rx {
+            if let Ok((path, text)) = rx.try_recv() {
+                self.lyrics_rx = None;
+                self.lyrics = Some((path, text));
+                self.draw();
+            }
+        }
+        if let Some(rx) = &self.art_rx {
+            while let Ok((path, art)) = rx.try_recv() {
+                self.art_cache.insert(path, art);
+            }
+        }
+    }
+
+    fn ensure_art(&mut self, path: &PathBuf) {
+        if self.art_cache.contains_key(path) {
+            return;
+        }
+        self.art_cache.insert(path.clone(), None);
+        if self.art_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.art_tx = Some(tx);
+            self.art_rx = Some(rx);
+        }
+        let tx = self.art_tx.as_ref().unwrap().clone();
+        let path2 = path.clone();
+        std::thread::spawn(move || {
+            let art = extract_cover(&path2);
+            let _ = tx.send((path2, art));
+        });
+    }
+
+    fn fetch_lyrics(&mut self, path: &PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lyrics_rx = Some(rx);
+        let path2 = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((path2.clone(), probe_lyrics(&path2)));
+        });
     }
 
     fn delete_from_library(&mut self, path: &PathBuf) {
@@ -2474,9 +2640,30 @@ impl Music {
             // player geometry (full pane on its own
             // row at narrow, exact beside transport
             // otherwise).
-            markhor_render::draw_text_box(&ctx, px as f64, (by + m.spacing_md) as f64, lines.title_max_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &title, false);
+            // Now-playing artwork (48px, embedded cover when present).
+            if let Some(cur) = self.player.current.clone() {
+                self.ensure_art(&cur);
+                let art = self.art_cache.get(&cur).cloned().flatten();
+                match art.and_then(|a| cairo::ImageSurface::create_from_png(
+                    &mut std::fs::File::open(&a).ok()?).ok()) {
+                    Some(img) if img.width() > 0 && img.height() > 0 => {
+                        ctx.save().unwrap();
+                        ctx.translate(px as f64, (by + 6) as f64);
+                        ctx.scale(48.0 / img.width() as f64, 48.0 / img.height() as f64);
+                        let _ = ctx.set_source_surface(&img, 0.0, 0.0);
+                        let _ = ctx.paint();
+                        ctx.restore().unwrap();
+                    }
+                    _ => self.icons.draw_icon(&ctx, "gnome-music", "",
+                        px as f64, (by + 6) as f64, 48.0),
+                }
+            } else {
+                self.icons.draw_icon(&ctx, "gnome-music", "",
+                    px as f64, (by + 6) as f64, 48.0);
+            }
+            markhor_render::draw_text_box(&ctx, (px + 60) as f64, (by + m.spacing_md) as f64, (lines.title_max_w - 60).max(40) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &title, false);
             if self.player.backend && !sub.is_empty() {
-                markhor_render::draw_text_box(&ctx, px as f64, (by + 36) as f64, lines.title_max_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+                markhor_render::draw_text_box(&ctx, (px + 60) as f64, (by + 36) as f64, (lines.title_max_w - 60).max(40) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
             }
             if !self.player.backend {
                 markhor_render::draw_text_box(&ctx, px as f64, (by + 38) as f64, lines.nobackend_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
@@ -2504,7 +2691,7 @@ impl Music {
             let bottom_y = by + 78 + lay.player_extra + if lay.two_row {
                 m.button_height + 2 * m.spacing_sm
             } else { 0 };
-            markhor_render::draw_text_box(&ctx, px as f64, (bottom_y + 8) as f64, lines.elapsed_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_clock(shown_pos), fmt_clock(dur)), false);
+            markhor_render::draw_text_box(&ctx, px as f64, (bottom_y + 8) as f64, lines.elapsed_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / -{}", fmt_clock(shown_pos), fmt_clock((dur - shown_pos).max(0.0))), false);
             // Transport (v0.0.200: own row under the
             // title at narrow, widths bounded inside
             // the pane; exact beside the title
@@ -2528,12 +2715,26 @@ impl Music {
             markhor_appkit::button(&ctx, &mut self.hits, sx, row_y, lay.shuffle_w, "Shuffle", self.shuffle, "shuffle", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, sx + lay.shuffle_w + m.spacing_sm, row_y, lay.repeat_w, match self.repeat { 1 => "Repeat: All", 2 => "Repeat: One", _ => "Repeat: Off" }, self.repeat != 0, "repeat", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, sx + lay.shuffle_w + lay.repeat_w + 2 * m.spacing_sm, row_y, lay.eq_w, "EQ", self.eq_open || self.eq_preset != "Flat", "eq:toggle", &m, &t);
+            if bx - 156 > px + 200 {
+                markhor_appkit::button(&ctx, &mut self.hits, bx - 156, ty, 76, "Lyrics", self.lyrics_open, "lyrics:toggle", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bx - 72, ty, 64, "Full", self.np_full, "np:full", &m, &t);
+            }
             // v0.0.64: macOS-style volume slider (drag, live
             // preview, commit on release) replaces the +/-
             // step buttons; menu Volume Up/Down remain.
             let shown_vol = self.vol_drag.unwrap_or(self.player.volume);
             markhor_render::draw_text_box(&ctx, lines.vol_x as f64, (bottom_y + 8) as f64, lines.vol_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
             markhor_appkit::volume_slider_w(&ctx, &mut self.hits, lines.slider_x, bottom_y, shown_vol, lines.slider_w, &m, &t);
+            if let Some((progress, _, _)) = &self.scan_job {
+                let (found, folders) = *progress.lock().unwrap();
+                let sy = h - 150;
+                markhor_render::draw_text_box(&ctx, 12.0, sy as f64,
+                    pane_text_w(sw, 24) as f64, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+                    &format!("Scanning… {} songs, {} folders", found, folders), false);
+                markhor_appkit::button(&ctx, &mut self.hits, 12, sy + 22,
+                    pane_text_w(sw, 24), "Cancel Scan", false, "scan:cancel", &m, &t);
+            }
             if !self.status.is_empty() {
                 // v0.0.148: lift clear of the bottom edge.
                 let actual_h = markhor_render::wrapped_text_height(&ctx,
@@ -2545,6 +2746,12 @@ impl Music {
             }
             if self.eq_open {
                 self.draw_eq_panel(&ctx, &m, &t);
+            }
+            if self.lyrics_open {
+                self.draw_lyrics_panel(&ctx, &m, &t);
+            }
+            if self.np_full {
+                self.draw_np_full(&ctx, &m, &t);
             }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
@@ -2605,9 +2812,138 @@ impl Music {
         }
     }
 
+    fn draw_lyrics_panel(&mut self, ctx: &cairo::Context,
+                         m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        let (w, h) = (self.w, self.h);
+        let pw2 = (w - 80).clamp(280, 560);
+        let ph2 = (h - 160).clamp(200, 480);
+        let (x, y) = ((w - pw2) / 2, (h - ph2) / 2);
+        markhor_render::fill_rounded(ctx, x as f64, y as f64, pw2 as f64, ph2 as f64,
+            m.card_radius, t.colors.c(&t.colors.surface));
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, pw2 as f64, ph2 as f64,
+            m.card_radius, t.colors.c(&t.colors.border), 1.0);
+        markhor_render::draw_text_box(ctx, (x + 20) as f64, (y + 16) as f64,
+            (pw2 - 120) as f64, &m.font_family, m.heading_font_size,
+            markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Lyrics", false);
+        markhor_appkit::button(ctx, &mut self.hits, x + pw2 - 92, y + 12, 76,
+            "Close", false, "lyrics:toggle", m, t);
+        let body = match (&self.player.current, &self.lyrics) {
+            (Some(cur), Some((path, Some(text)))) if cur == path => text.clone(),
+            (Some(cur), Some((path, None))) if cur == path =>
+                "No embedded lyrics in this track.".to_string(),
+            (Some(_), _) => "Reading lyrics…".to_string(),
+            _ => "Nothing playing.".to_string(),
+        };
+        ctx.save().unwrap();
+        ctx.rectangle((x + 20) as f64, (y + 56) as f64,
+            (pw2 - 40) as f64, (ph2 - 76) as f64);
+        ctx.clip();
+        markhor_render::draw_text_multiline(ctx, (x + 20) as f64, (y + 56) as f64,
+            (pw2 - 40) as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &body, 60, false);
+        ctx.restore().unwrap();
+    }
+
+    fn draw_np_full(&mut self, ctx: &cairo::Context,
+                    m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        let (w, h) = (self.w, self.h);
+        markhor_render::set(ctx, t.colors.c(&t.colors.background));
+        ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = ctx.fill();
+        let (pos, dur) = *self.player.state.lock().unwrap();
+        let (title, sub) = match self.player.current.clone() {
+            Some(p) => self.display_for(&p),
+            None => ("Nothing playing".to_string(), String::new()),
+        };
+        let art_size = ((h as f64) * 0.45).min(360.0);
+        let ax = (w as f64 - art_size) / 2.0;
+        let ay = 48.0;
+        if let Some(cur) = self.player.current.clone() {
+            self.ensure_art(&cur);
+            let art = self.art_cache.get(&cur).cloned().flatten();
+            match art.and_then(|a| cairo::ImageSurface::create_from_png(
+                &mut std::fs::File::open(&a).ok()?).ok()) {
+                Some(img) if img.width() > 0 && img.height() > 0 => {
+                    ctx.save().unwrap();
+                    ctx.translate(ax, ay);
+                    ctx.scale(art_size / img.width() as f64,
+                              art_size / img.height() as f64);
+                    let _ = ctx.set_source_surface(&img, 0.0, 0.0);
+                    let _ = ctx.paint();
+                    ctx.restore().unwrap();
+                }
+                _ => self.icons.draw_icon(ctx, "gnome-music", "", ax, ay, art_size),
+            }
+        } else {
+            self.icons.draw_icon(ctx, "gnome-music", "", ax, ay, art_size);
+        }
+        let ty = ay + art_size + 24.0;
+        markhor_render::draw_text_box_vcenter(ctx, 40.0, ty, (w - 80) as f64, 32.0,
+            &m.font_family, m.heading_font_size + 4.0, markhor_render::Weight::Semibold,
+            t.colors.c(&t.colors.text), &title, true);
+        markhor_render::draw_text_box_vcenter(ctx, 40.0, ty + 36.0, (w - 80) as f64, 24.0,
+            &m.font_family, m.font_size, markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text_secondary), &sub, true);
+        let bar_w = (w - 160).clamp(200, 640);
+        let bar_x = (w - bar_w) / 2;
+        let bar_y = (ty + 84.0) as i32;
+        let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+        markhor_render::fill_rounded(ctx, bar_x as f64, bar_y as f64, bar_w as f64, 6.0,
+            3.0, t.colors.c(&t.colors.border).with_alpha(0.5));
+        if frac > 0.0 {
+            markhor_render::fill_rounded(ctx, bar_x as f64, bar_y as f64,
+                bar_w as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+        }
+        markhor_render::draw_text_box(ctx, bar_x as f64, (bar_y + 12) as f64, 90.0,
+            &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text_secondary), &fmt_clock(pos), false);
+        markhor_render::draw_text_box(ctx, (bar_x + bar_w - 90) as f64,
+            (bar_y + 12) as f64, 90.0, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary),
+            &format!("-{}", fmt_clock((dur - pos).max(0.0))), true);
+        let cy = bar_y + 44;
+        let cx = w / 2;
+        markhor_appkit::button(ctx, &mut self.hits, cx - 150, cy, 64, "|‹", false, "prev", m, t);
+        markhor_appkit::button(ctx, &mut self.hits, cx - 72, cy, 72,
+            if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" },
+            true, "playpause", m, t);
+        markhor_appkit::button(ctx, &mut self.hits, cx + 14, cy, 64, "›|", false, "next", m, t);
+        markhor_appkit::button(ctx, &mut self.hits, cx + 92, cy, 76, "Close", false, "np:full", m, t);
+    }
+
     fn act(&mut self, action: &str) {
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-music".into()]);
+            return;
+        }
+        if action == "scan:cancel" {
+            if let Some((_, cancel, _)) = &self.scan_job {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.status = "Cancelling scan…".into();
+                println!("MUSIC_SCAN_CANCEL");
+            }
+            self.draw();
+            return;
+        }
+        if action == "lyrics:toggle" {
+            self.lyrics_open = !self.lyrics_open;
+            if self.lyrics_open {
+                if let Some(cur) = self.player.current.clone() {
+                    let stale = self.lyrics.as_ref()
+                        .map(|(p, _)| p != &cur).unwrap_or(true);
+                    if stale {
+                        self.fetch_lyrics(&cur);
+                    }
+                }
+            }
+            println!("MUSIC_LYRICS open={}", self.lyrics_open);
+            self.draw();
+            return;
+        }
+        if action == "np:full" {
+            self.np_full = !self.np_full;
+            println!("MUSIC_NP_FULL on={}", self.np_full);
+            self.draw();
             return;
         }
         if action == "eq:toggle" {
@@ -2886,6 +3222,12 @@ impl Music {
             return;
         }
         match key {
+            markhor_appkit::Key::Escape => {
+                if self.np_full { self.act("np:full"); }
+                else if self.lyrics_open { self.act("lyrics:toggle"); }
+            }
+            markhor_appkit::Key::Char('l') => self.act("lyrics:toggle"),
+            markhor_appkit::Key::Char('f') => self.act("np:full"),
             markhor_appkit::Key::Char(' ') => self.act("playpause"),
             markhor_appkit::Key::Right => self.act("next"),
             markhor_appkit::Key::Left => self.act("prev"),
@@ -3148,9 +3490,17 @@ fn main() {
         lines_log: Vec::new(),
         empty_log: String::new(),
         header_log: String::new(),
+        scan_job: None,
+        lyrics_open: false,
+        lyrics: None,
+        lyrics_rx: None,
+        np_full: false,
+        art_cache: std::collections::HashMap::new(),
+        art_rx: None,
+        art_tx: None,
     };
     app.draw();
-    app.library = scan_library();
+    app.rescan();
     app.draw();
     if let Some(first) = app.library.first().cloned() {
         let tg = app.tags_for(&first);
@@ -3193,6 +3543,8 @@ fn main() {
             ("Volume Down".into(), "vol:-".into()),
             ("-".into(), "-".into()),
             ("Equaliser".into(), "eq:toggle".into()),
+            ("Lyrics".into(), "lyrics:toggle".into()),
+            ("Full Screen Now Playing".into(), "np:full".into()),
             ("EQ: Flat".into(), "eq:preset:Flat".into()),
             ("EQ: Bass Booster".into(), "eq:preset:Bass Booster".into()),
             ("EQ: Treble Booster".into(), "eq:preset:Treble Booster".into()),
@@ -3208,6 +3560,10 @@ fn main() {
 println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.backend { "ffplay" } else { "none" });
     markhor_core::log("markhor-music", "MUSIC_READY");
     loop {
+        app.poll_workers();
+        if app.scan_job.is_some() {
+            app.draw();
+        }
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -4001,4 +4357,13 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn scan_progress_cancel() {
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tracks, cancelled) = scan_library_progress(&progress, &cancel);
+        assert!(cancelled);
+        assert!(tracks.is_empty());
+    }
+
 }
