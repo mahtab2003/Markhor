@@ -23,6 +23,29 @@ struct City {
 }
 
 #[derive(Clone)]
+struct ExtraTimer {
+    label: String,
+    total: std::time::Duration,
+    deadline: std::time::Instant,
+}
+
+impl ExtraTimer {
+    fn left(&self) -> std::time::Duration {
+        self.deadline.saturating_duration_since(std::time::Instant::now())
+    }
+}
+
+/// Remaining-time label for a timer row. Pure for tests.
+fn timer_left_label(left: std::time::Duration) -> String {
+    let secs = left.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+#[derive(Clone)]
 struct Alarm {
     id: String,
     time: (u32, u32),
@@ -318,6 +341,9 @@ struct Clock {
     sw_elapsed: std::time::Duration,
     sw_laps: Vec<std::time::Duration>,
     // Timer.
+    /// Phase 4 (§6.2 Timers): additional concurrent timers
+    /// beyond the main one, each with its own deadline.
+    extra_timers: Vec<ExtraTimer>,
     timer_total: std::time::Duration,
     timer_left: std::time::Duration,
     timer_start: Option<std::time::Instant>,
@@ -1447,6 +1473,7 @@ impl Clock {
                     let lap_sb_shown = self.lap_scrollbar_shown(&m);
                     let lap_total = self.sw_laps.len();
                     let laps: Vec<u128> = self.sw_laps.iter().map(|l| l.as_millis()).collect();
+                    let extra: Vec<u64> = self.extra_timers.iter().map(|t| t.left().as_secs()).collect();
                     let ctl_state = (self.sw_start.is_some(), self.sw_elapsed.as_millis(),
                         self.timer_start.is_some(), self.timer_total.as_secs(),
                         self.timer_left.is_zero(), self.f_timer_min.clone(),
@@ -1465,6 +1492,7 @@ impl Clock {
                             .i64(lap_scroll as i64).bool(lap_sb_shown)
                             .u64(lap_total as u64);
                         for l in &laps { v.u64(*l as u64); }
+                        for e in &extra { v.u64(*e); }
                     }));
                 }
             }
@@ -2013,6 +2041,26 @@ impl Clock {
             for (i, mins) in presets.iter().enumerate() {
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24 + i as i32 * preset_pitch, preset_y, preset_w, &format!("{} min", mins), self.timer_total.as_secs() == mins * 60, &format!("timer:preset:{}", mins), m, t);
             }
+            // Phase 4: ring-style progress bar for the main
+            // timer + concurrent extra timers (§6.2 Timers).
+            let mut ey = preset_y + m.button_height + m.spacing_md;
+            if !self.timer_total.is_zero() {
+                let frac = (left.as_secs_f64() / self.timer_total.as_secs_f64()).clamp(0.0, 1.0);
+                let bw = (w - 48).max(0);
+                markhor_render::fill_rounded(ctx, 24.0, ey as f64, bw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(0.6));
+                markhor_render::fill_rounded(ctx, 24.0, ey as f64, bw as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+                ey += 6 + m.spacing_md;
+            }
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, ey, btn_w + 40, "Add Timer", false, "timer:add", m, t);
+            ey += m.button_height + m.spacing_sm;
+            for (i, et) in self.extra_timers.iter().enumerate() {
+                if ey + 28 > h - 16 {
+                    break;
+                }
+                markhor_render::draw_text_box(ctx, 24.0, ey as f64, (w - 160).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} — {} left", et.label, timer_left_label(et.left())), false);
+                btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, w - 124, ey - 4, 100, "Cancel", false, &format!("timer:cancel:{}", i), m, t);
+                ey += 32;
+            }
         }
     }
 
@@ -2152,6 +2200,14 @@ impl Clock {
                 if let Some(pos) = self.form_repeat.iter().position(|x| *x == d) { self.form_repeat.remove(pos); } else { self.form_repeat.push(d); self.form_repeat.sort(); }
                 println!("CLOCK_DAY repeat={:?}", self.form_repeat);
             }
+        } else if let Some(i) = action.strip_prefix("timer:cancel:") {
+            if let Ok(i) = i.parse::<usize>() {
+                if i < self.extra_timers.len() {
+                    let et = self.extra_timers.remove(i);
+                    self.status = format!("{} cancelled", et.label);
+                    println!("CLOCK_TIMER_CANCEL label={}", et.label);
+                }
+            }
         } else if let Some(mins) = action.strip_prefix("timer:preset:") {
             if let Ok(mins) = mins.parse::<u64>() {
                 self.timer_total = std::time::Duration::from_secs(mins * 60);
@@ -2276,6 +2332,28 @@ impl Clock {
                     self.timer_start = None;
                     self.timer_left = self.timer_total;
                 }
+                "timer:add" => {
+                    let mins = self
+                        .f_timer_min
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|m| *m > 0)
+                        .unwrap_or(self.timer_total.as_secs() / 60);
+                    if mins == 0 {
+                        self.status = "Enter minutes, then Add Timer".into();
+                    } else {
+                        let label = format!("Timer {} ({} min)", self.extra_timers.len() + 2, mins);
+                        self.extra_timers.push(ExtraTimer {
+                            label: label.clone(),
+                            total: std::time::Duration::from_secs(mins * 60),
+                            deadline: std::time::Instant::now()
+                                + std::time::Duration::from_secs(mins * 60),
+                        });
+                        self.status = format!("{} started", label);
+                        println!("CLOCK_TIMER_ADD label={} mins={}", label, mins);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2361,6 +2439,23 @@ impl Clock {
                 self.ringing = self.alarms.iter().position(|a| a.enabled);
                 self.tab = 1;
             }
+            // Extra timers expiry (Phase 4).
+            let mut i = 0;
+            while i < self.extra_timers.len() {
+                if self.extra_timers[i].left().is_zero() {
+                    let et = self.extra_timers.remove(i);
+                    markhor_appkit::notify(
+                        "markhor-clock",
+                        &et.label,
+                        "Time's up",
+                        "preferences-system-time",
+                    );
+                    self.status = format!("{} — time's up", et.label);
+                    println!("CLOCK_TIMER_DONE label={}", et.label);
+                } else {
+                    i += 1;
+                }
+            }
             // Timer expiry.
             if let Some(s) = self.timer_start {
                 if s.elapsed() >= self.timer_left {
@@ -2445,6 +2540,7 @@ fn main() {
         sw_start: None,
         sw_elapsed: std::time::Duration::ZERO,
         sw_laps: Vec::new(),
+        extra_timers: Vec::new(),
         timer_total: std::time::Duration::from_secs(timer_secs),
         timer_left: std::time::Duration::from_secs(timer_secs),
         timer_start: None,
@@ -3220,5 +3316,18 @@ mod tests {
         // Equal splits: no marks.
         let eq = lap_lines(&[Duration::from_secs(10), Duration::from_secs(20)]);
         assert!(eq.iter().all(|l| !l.contains("fastest") && !l.contains("slowest")));
+    }
+
+    #[test]
+    fn extra_timer_labels() {
+        assert_eq!(timer_left_label(std::time::Duration::from_secs(65)), "1:05");
+        assert_eq!(timer_left_label(std::time::Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(timer_left_label(std::time::Duration::ZERO), "0:00");
+        let et = ExtraTimer {
+            label: "Timer 2".into(),
+            total: std::time::Duration::from_secs(60),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        };
+        assert!(et.left().as_secs() >= 59);
     }
 }

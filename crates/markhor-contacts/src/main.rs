@@ -573,6 +573,74 @@ fn prune_groups(groups: &mut Vec<Group>, contacts: &[Contact]) {
     *groups = merged;
 }
 
+/// Phase 4 (§6.2 merge duplicates): two contacts are
+/// duplicates when they share a non-empty normalised full
+/// name, an email, or a phone number (digits only). Merging
+/// keeps the first card's id/photo, unions phones/emails,
+/// fills blank fields from the duplicate, appends distinct
+/// notes, and remaps group memberships to the kept id.
+/// Returns how many cards were merged away. Pure for tests.
+fn duplicate_pairs(contacts: &[Contact]) -> Vec<(usize, usize)> {
+    let norm = |c: &Contact| format!("{} {}", c.first, c.last).trim().to_lowercase();
+    let digits = |p: &str| p.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let mut pairs = Vec::new();
+    for i in 0..contacts.len() {
+        for j in (i + 1)..contacts.len() {
+            let (a, b) = (&contacts[i], &contacts[j]);
+            let same_name = !norm(a).is_empty() && norm(a) == norm(b);
+            let same_email = a.emails.iter().any(|e| {
+                !e.trim().is_empty()
+                    && b.emails.iter().any(|x| x.trim().eq_ignore_ascii_case(e.trim()))
+            });
+            let same_phone = a.phones.iter().any(|p| {
+                digits(p).len() >= 7 && b.phones.iter().any(|x| digits(x) == digits(p))
+            });
+            if same_name || same_email || same_phone {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+fn merge_duplicates(store: &mut Store) -> usize {
+    let mut merged = 0;
+    loop {
+        let Some(&(i, j)) = duplicate_pairs(&store.contacts).first() else {
+            break;
+        };
+        let dup = store.contacts.remove(j);
+        let keep = &mut store.contacts[i];
+        for p in dup.phones {
+            if !keep.phones.contains(&p) { keep.phones.push(p); }
+        }
+        for e in dup.emails {
+            if !keep.emails.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
+                keep.emails.push(e);
+            }
+        }
+        if keep.first.is_empty() { keep.first = dup.first; }
+        if keep.last.is_empty() { keep.last = dup.last; }
+        if keep.address.is_empty() { keep.address = dup.address; }
+        if keep.birthday.is_empty() { keep.birthday = dup.birthday; }
+        if keep.org.is_empty() { keep.org = dup.org; }
+        if keep.photo.is_none() { keep.photo = dup.photo; }
+        if !dup.notes.is_empty() && !keep.notes.contains(&dup.notes) {
+            if !keep.notes.is_empty() { keep.notes.push('\n'); }
+            keep.notes.push_str(&dup.notes);
+        }
+        let keep_id = keep.id.clone();
+        for g in store.groups.iter_mut() {
+            if g.members.contains(&dup.id) && !g.members.contains(&keep_id) {
+                g.members.push(keep_id.clone());
+            }
+            g.members.retain(|m| m != &dup.id);
+        }
+        merged += 1;
+    }
+    merged
+}
+
 /// Merge freshly imported contacts into the store. A duplicate
 /// (same name + phones, the long-standing dedupe rule) is not
 /// added twice, but its group memberships transfer to the
@@ -2873,6 +2941,7 @@ impl Contacts {
         let mut card = vec![
             ("New Contact".into(), "new".into()),
             ("Duplicate Contact".into(), "duplicate".into()),
+            ("Look for Duplicates\u{2026}".into(), "merge-duplicates".into()),
             ("-".into(), "".into()),
             (
                 if sel_photo { "Change Photo\u{2026}" } else { "Add Photo\u{2026}" }.into(),
@@ -2988,7 +3057,7 @@ impl Contacts {
             &self.menubar(), &|a| match a {
                 "duplicate" | "photo:set" | "photo:remove"
                 | "export-one" | "delete" | "save" => sel,
-                "export-all" => any,
+                "export-all" | "merge-duplicates" => any,
                 "group:rename-current" | "group:delete-current" => in_group,
                 "edit:undo" => can_undo,
                 "edit:redo" => can_redo,
@@ -3010,6 +3079,19 @@ impl Contacts {
             .map(|f| f.text.trim().to_string())
             .unwrap_or_default();
         match dlg.kind.as_str() {
+            "contact:merge-duplicates" => {
+                let n = merge_duplicates(&mut self.store);
+                self.resort();
+                self.save();
+                self.load_editor();
+                self.status = format!(
+                    "Merged {} duplicate card{}",
+                    n,
+                    if n == 1 { "" } else { "s" }
+                );
+                println!("CONTACTS_MERGE_DUPLICATES merged={}", n);
+                self.publish_menus();
+            }
             "group:new" => match group_create(&mut self.store.groups, &value) {
                 Ok(name) => {
                     self.group_filter = Some(name.clone());
@@ -3325,6 +3407,23 @@ impl Contacts {
                         self.load_editor();
                         self.status = "Contact duplicated".into();
                     }
+                }
+            }
+            "merge-duplicates" => {
+                let n = duplicate_pairs(&self.store.contacts).len();
+                if n == 0 {
+                    self.status = "No duplicates found".into();
+                } else {
+                    self.dialog = Some(Dialog::confirm(
+                        "Merge Duplicates?",
+                        &format!(
+                            "{} duplicate pair{} found (same name, email or phone).                              Cards will be combined, keeping every phone, email and note.",
+                            n,
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        "contact:merge-duplicates",
+                        "Merge",
+                    ));
                 }
             }
             "import" => {
@@ -4926,5 +5025,42 @@ mod tests {
         assert_eq!(editor_reveal(5, 480, 40, &m), 40);
         // Fits at the default height: always 0.
         assert_eq!(editor_reveal(13, 620, 0, &m), 0);
+    }
+
+    #[test]
+    fn merge_duplicates_unions_fields() {
+        let mk = |id: &str, first: &str, last: &str| Contact {
+            id: id.into(),
+            first: first.into(),
+            last: last.into(),
+            ..Default::default()
+        };
+        let mut a = mk("a", "Alex", "Demo");
+        a.phones = vec!["+92 300 1234567".into()];
+        a.notes = "first".into();
+        let mut b = mk("b", "alex", "demo");
+        b.emails = vec!["alex@example.com".into()];
+        b.org = "NXTSDEV".into();
+        b.notes = "second".into();
+        // Same phone (digits) under a different name also merges.
+        let mut c = mk("c", "A.", "D.");
+        c.phones = vec!["923001234567".into()];
+        let d = mk("d", "Sam", "Other");
+        let mut store = Store {
+            contacts: vec![a, b, c, d],
+            groups: vec![Group { name: "Team".into(), members: vec!["b".into()] }],
+            sort_last: false,
+        };
+        assert_eq!(merge_duplicates(&mut store), 2);
+        assert_eq!(store.contacts.len(), 2);
+        let keep = &store.contacts[0];
+        assert_eq!(keep.id, "a");
+        assert_eq!(keep.emails, vec!["alex@example.com".to_string()]);
+        assert_eq!(keep.org, "NXTSDEV");
+        assert!(keep.notes.contains("first") && keep.notes.contains("second"));
+        // Group membership remapped to the kept card.
+        assert_eq!(store.groups[0].members, vec!["a".to_string()]);
+        // Idempotent: nothing left to merge.
+        assert_eq!(merge_duplicates(&mut store), 0);
     }
 }

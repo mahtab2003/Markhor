@@ -1067,7 +1067,26 @@ enum Filter {
     All,
     Folder(String),
     Trash,
+    /// Phase 4 smart folders (§6.2): "pinned" |
+    /// "checklists" | "recent" (edited in the last 7 days).
+    Smart(&'static str),
 }
+
+/// Smart-folder predicate. Pure for tests.
+fn smart_match(kind: &str, n: &NoteMeta, now: u64) -> bool {
+    match kind {
+        "pinned" => n.pinned,
+        "checklists" => n.body_lower.contains("- [ ]") || n.body_lower.contains("- [x]"),
+        "recent" => n.mtime + 7 * 24 * 3600 >= now,
+        _ => false,
+    }
+}
+
+const SMART_FOLDERS: [(&str, &str); 3] = [
+    ("pinned", "Pinned"),
+    ("checklists", "With Checklists"),
+    ("recent", "Recently Edited"),
+];
 
 struct Notes {
     conn: markhor_appkit::Conn,
@@ -1204,7 +1223,8 @@ fn notes_header_h(m: &markhor_theme::Metrics) -> i32 {
 }
 
 fn folder_geom(sw: i32, h: i32, folders: usize, off: i32, m: &markhor_theme::Metrics) -> FolderGeom {
-    let rows = folders + 2;
+    // All Notes + smart folders + folders + Recently Deleted.
+    let rows = folders + 2 + SMART_FOLDERS.len();
     let top = FOLDER_HEADER_Y + m.spacing_xl;
     let content_h = rows as i32 * folder_pitch(m);
     // Half the space above the notes-list foot, after
@@ -1445,9 +1465,12 @@ impl Notes {
     fn reveal_filter(&mut self) {
         let idx = match &self.filter {
             Filter::All => 0,
-            Filter::Trash => self.folders.len() + 1,
+            Filter::Smart(kind) => {
+                1 + SMART_FOLDERS.iter().position(|(k, _)| k == kind).unwrap_or(0)
+            }
+            Filter::Trash => self.folders.len() + 1 + SMART_FOLDERS.len(),
             Filter::Folder(f) => match self.folders.iter().position(|x| x == f) {
-                Some(i) => i + 1,
+                Some(i) => i + 1 + SMART_FOLDERS.len(),
                 None => return,
             },
         };
@@ -1480,6 +1503,14 @@ impl Notes {
                 .cloned()
                 .collect(),
             Filter::Trash => self.trash.clone(),
+            Filter::Smart(kind) => {
+                let now = markhor_appkit::now_unix().max(0) as u64;
+                self.notes
+                    .iter()
+                    .filter(|n| smart_match(kind, n, now))
+                    .cloned()
+                    .collect()
+            }
         };
         // Search is global (title + body) except in Recently
         // Deleted, where it searches the trash.
@@ -2462,6 +2493,13 @@ impl Notes {
             // count on their own row; All Notes is the total).
             let mut folder_rows: Vec<(String, String, usize, usize)> =
                 vec![("all".into(), "All Notes".into(), self.notes.len(), 0)];
+            {
+                let now = markhor_appkit::now_unix().max(0) as u64;
+                for (kind, label) in SMART_FOLDERS {
+                    let count = self.notes.iter().filter(|n| smart_match(kind, n, now)).count();
+                    folder_rows.push((format!("smart:{}", kind), label.into(), count, 0));
+                }
+            }
             for f in &self.folders {
                 let count = self
                     .notes
@@ -2492,6 +2530,7 @@ impl Notes {
                 let active = match (&self.filter, id.as_str()) {
                     (Filter::All, "all") => true,
                     (Filter::Trash, "trash") => true,
+                    (Filter::Smart(kind), _) => id == &format!("smart:{}", kind),
                     (Filter::Folder(f), _) => id == &format!("folder:{}", f),
                     _ => false,
                 };
@@ -3570,6 +3609,9 @@ impl Notes {
                     ("Sort by Title".into(), "sort:title".into()),
                     ("-".into(), "".into()),
                     ("All Notes".into(), "filter:all".into()),
+                    ("Pinned".into(), "filter:smart:pinned".into()),
+                    ("With Checklists".into(), "filter:smart:checklists".into()),
+                    ("Recently Edited".into(), "filter:smart:recent".into()),
                     ("Recently Deleted".into(), "filter:trash".into()),
                 ],
             ),
@@ -3800,6 +3842,9 @@ impl Notes {
                     self.filter = match id {
                         "all" => Filter::All,
                         "trash" => Filter::Trash,
+                        "smart:pinned" => Filter::Smart("pinned"),
+                        "smart:checklists" => Filter::Smart("checklists"),
+                        "smart:recent" => Filter::Smart("recent"),
                         _ => match id.strip_prefix("folder:") {
                             Some(f) => Filter::Folder(f.to_string()),
                             None => Filter::All,
@@ -5118,30 +5163,31 @@ mod tests {
 
     #[test]
     fn list_scrollbar_geometry_and_drag_math() {
-        // 300x600 sidebar, no folders: list top 187
-        // (v0.0.227 header 41, was 38), 5 rows visible
-        // at 64 px pitch, 20 notes -> max offset 15
-        // rows, track 187..546, thumb h=89, page = 5.
-        assert_eq!(list_top_y(600, 0, &markhor_theme::Metrics::default()), 187);
-        assert_eq!(list_visible_rows(600, 0, &markhor_theme::Metrics::default()), 5);
-        assert!(list_scrollbar(300, 600, 0, 5, 0, &markhor_theme::Metrics::default()).is_none());
+        // 300x600 sidebar, no folders: All + 3 smart +
+        // Recently Deleted = 5 tree rows, list top 289,
+        // 4 rows visible at 64 px pitch, 20 notes ->
+        // max offset 16 rows, track 289..546, thumb
+        // h=51, page = 4.
+        assert_eq!(list_top_y(600, 0, &markhor_theme::Metrics::default()), 289);
+        assert_eq!(list_visible_rows(600, 0, &markhor_theme::Metrics::default()), 4);
+        assert!(list_scrollbar(300, 600, 0, 4, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(list_scrollbar(300, 600, 0, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = list_scrollbar(300, 600, 0, 20, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (290, 187, 359));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (187, 89, 15, 5));
-        // Folders push the list down: 2 folders -> top 255,
-        // 4 visible rows, max offset 16.
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (290, 289, 257));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (289, 51, 16, 4));
+        // Folders push the list down: 2 folders -> top 304,
+        // 3 visible rows, max offset 17.
         let sb2 = list_scrollbar(300, 600, 2, 20, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb2.track_y, sb2.max_off, sb2.page), (255, 16, 4));
+        assert_eq!((sb2.track_y, sb2.max_off, sb2.page), (304, 17, 3));
         // Grab at thumb centre (grab=45): no jump, half
         // travel (+136) lands at half the offset, ends clamp.
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(229, 45, 184, 362, 90, 15), 0);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(365, 45, 184, 362, 90, 15), 8);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 45, 184, 362, 90, 15), 15);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 45, 184, 362, 90, 15), 0);
-        let end = list_scrollbar(300, 600, 0, 20, 15, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 187 + 359);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 45, 45, 184, 362, end.thumb_h, 15), 15);
+        let end = list_scrollbar(300, 600, 0, 20, 16, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 289 + 257);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 25, 25, 289, 257, end.thumb_h, 16), 16);
         // Track click pages one viewport of rows, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(530, 184, 362, 0, 15, 5, false), 5);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(200, 184, 362, 8, 15, 5, false), 3);
@@ -5151,26 +5197,27 @@ mod tests {
     #[test]
     fn folder_tree_scroll_geometry() {
         let m = markhor_theme::Metrics::default();
-        // 14 folders at client h 572: 16 rows, content
-        // 544, viewport capped at half the space above
-        // the list foot (171; v0.0.227 header 41),
-        // notes list keeps 3 rows.
+        // 14 folders at client h 572: 19 rows (All + 3
+        // smart + 14 + Recently Deleted), content 646,
+        // viewport capped at half the space above the
+        // list foot (171), notes list keeps 3 rows.
         let g = folder_geom(300, 572, 14, 0, &m);
-        assert_eq!((g.top, g.view_h, g.content_h, g.max_off), (78, 171, 544, 373));
-        assert_eq!((g.rows, g.list_top, g.track_x, g.page), (16, 290, 290, 171));
+        assert_eq!((g.top, g.view_h, g.content_h, g.max_off), (78, 171, 646, 475));
+        assert_eq!((g.rows, g.list_top, g.track_x, g.page), (19, 290, 290, 171));
         assert_eq!(list_visible_rows(572, 14, &m), 3);
         assert_eq!(g.thumb_y, 78);
         assert!(g.thumb_h >= 28 && g.thumb_h < 171);
-        let end = folder_geom(300, 572, 14, 373, &m);
+        let end = folder_geom(300, 572, 14, 475, &m);
         assert_eq!(end.thumb_y + end.thumb_h, 78 + 171);
         // Offsets clamp for the thumb.
         assert_eq!(folder_geom(300, 572, 14, 9999, &m).thumb_y, end.thumb_y);
         assert_eq!(folder_geom(300, 572, 14, -50, &m).thumb_y, 78);
-        // Fits (3 folders, 5 rows = 170 <= cap): no
-        // overflow, no thumb, list_top as before.
+        // 3 folders = 8 rows (272 > cap 171): capped
+        // viewport with thumb, same list_top.
         let fit = folder_geom(300, 572, 3, 0, &m);
-        assert_eq!((fit.view_h, fit.max_off, fit.thumb_h, fit.list_top), (170, 0, 0, 289));
-        assert_eq!(list_top_y(572, 2, &m), 255);
+        assert_eq!((fit.view_h, fit.max_off, fit.list_top), (171, 101, 290));
+        assert!(fit.thumb_h > 0);
+        assert_eq!(list_top_y(572, 2, &m), 290);
         // Shared drag/track math reaches both ends and
         // pages one viewport.
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 10, 78, 173, g.thumb_h, 371), 371);
@@ -5317,13 +5364,14 @@ mod tests {
     #[test]
     fn folder_reveal_clamp() {
         let m = markhor_theme::Metrics::default();
-        // Recently Deleted (idx 15) from the top:
-        // revealed at max offset; All Notes back to 0.
-        assert_eq!(folder_reveal(15, 14, 572, 0, &m), 373);
-        assert_eq!(folder_reveal(0, 14, 572, 373, &m), 0);
-        // Last folder (idx 14, the create case): slot
-        // 476..510 revealed with minimum scroll.
-        assert_eq!(folder_reveal(14, 14, 572, 0, &m), 339);
+        // Recently Deleted (idx 18: All + 3 smart + 14
+        // folders + trash) from the top: revealed at max
+        // offset; All Notes back to 0.
+        assert_eq!(folder_reveal(18, 14, 572, 0, &m), 475);
+        assert_eq!(folder_reveal(0, 14, 572, 475, &m), 0);
+        // Last folder (idx 17, the create case): slot
+        // 578..612 revealed with minimum scroll.
+        assert_eq!(folder_reveal(17, 14, 572, 0, &m), 441);
         // Already visible: offset unchanged.
         assert_eq!(folder_reveal(2, 14, 572, 0, &m), 0);
         assert_eq!(folder_reveal(5, 14, 572, 100, &m), 100);
@@ -5376,5 +5424,26 @@ mod tests {
         );
         // Duplicating the copy numbers it, no "copy copy".
         assert_eq!(duplicate_rel("idea copy.md", |c| c == "idea copy.md"), "idea copy 2.md");
+    }
+
+    #[test]
+    fn smart_folder_predicates() {
+        let mk = |pinned: bool, body: &str, mtime: u64| NoteMeta {
+            rel: "n.md".into(),
+            title: "N".into(),
+            preview: String::new(),
+            body_lower: body.into(),
+            mtime,
+            created: 0,
+            pinned,
+        };
+        let now = 1_800_000_000u64;
+        assert!(smart_match("pinned", &mk(true, "", 0), now));
+        assert!(!smart_match("pinned", &mk(false, "", 0), now));
+        assert!(smart_match("checklists", &mk(false, "- [ ] milk", 0), now));
+        assert!(smart_match("checklists", &mk(false, "- [x] done", 0), now));
+        assert!(!smart_match("checklists", &mk(false, "plain", 0), now));
+        assert!(smart_match("recent", &mk(false, "", now - 3600), now));
+        assert!(!smart_match("recent", &mk(false, "", now - 8 * 24 * 3600), now));
     }
 }

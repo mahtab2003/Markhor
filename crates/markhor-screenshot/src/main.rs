@@ -109,6 +109,10 @@ struct ShotCfg {
     copy_to_clipboard: bool,
     #[serde(default = "default_true")]
     show_thumbnail: bool,
+    /// Phase 4 (§6.2 options): draw the pointer into
+    /// captures / recordings.
+    #[serde(default)]
+    show_pointer: bool,
 }
 
 fn default_true() -> bool {
@@ -117,7 +121,7 @@ fn default_true() -> bool {
 
 impl Default for ShotCfg {
     fn default() -> Self {
-        Self { save_folder: "~/Pictures/Screenshots".into(), delay_secs: 0, copy_to_clipboard: false, show_thumbnail: true }
+        Self { save_folder: "~/Pictures/Screenshots".into(), delay_secs: 0, copy_to_clipboard: false, show_thumbnail: true, show_pointer: false }
     }
 }
 
@@ -153,7 +157,7 @@ fn save_cfg(c: &ShotCfg) {
     let _ = std::fs::create_dir_all(markhor_core::config_dir());
     if let Ok(s) = toml::to_string_pretty(c) {
         let _ = std::fs::write(cfg_path(), s);
-        println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} folder={}", c.delay_secs, c.copy_to_clipboard, c.show_thumbnail, c.save_folder);
+        println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} pointer={} folder={}", c.delay_secs, c.copy_to_clipboard, c.show_thumbnail, c.show_pointer, c.save_folder);
     }
 }
 
@@ -248,6 +252,145 @@ fn save_surface(surf: &cairo::ImageSurface, cfg: &ShotCfg) -> Option<PathBuf> {
     let (path, mut f) = unique_shot_path(&dir, &timestamp_name())?;
     surf.write_to_png(&mut f).ok()?;
     Some(path)
+}
+
+/// Phase 4 show-pointer: the compositor snapshot has no
+/// cursor in it, so draw the standard arrow at the live
+/// pointer position (offset by the crop origin).
+fn draw_pointer(surf: &cairo::ImageSurface, x: f64, y: f64) {
+    if let Ok(ctx) = cairo::Context::new(surf) {
+        let pts = [
+            (0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.0, 19.0),
+            (9.5, 17.5), (7.0, 11.5), (12.0, 11.5),
+        ];
+        ctx.new_path();
+        for (i, (px, py)) in pts.iter().enumerate() {
+            if i == 0 {
+                ctx.move_to(x + px, y + py);
+            } else {
+                ctx.line_to(x + px, y + py);
+            }
+        }
+        ctx.close_path();
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = ctx.fill_preserve();
+        ctx.set_source_rgba(0.0, 0.0, 0.0, 1.0);
+        ctx.set_line_width(1.2);
+        let _ = ctx.stroke();
+    }
+    surf.mark_dirty();
+}
+
+fn maybe_draw_pointer(
+    conn: &markhor_x11::Conn,
+    screen: usize,
+    cfg: &ShotCfg,
+    surf: &cairo::ImageSurface,
+    ox: i32,
+    oy: i32,
+) {
+    if !cfg.show_pointer {
+        return;
+    }
+    let root = markhor_x11::root(conn, screen);
+    if let Ok(cookie) = conn.query_pointer(root) {
+        if let Ok(r) = cookie.reply() {
+            draw_pointer(surf, (r.root_x as i32 - ox) as f64, (r.root_y as i32 - oy) as f64);
+        }
+    }
+}
+
+/// Phase 4 record mode (§6.2): ffmpeg x11grab to MP4 in
+/// the save folder. Absent ffmpeg = no Record menu item
+/// (wired-or-absent), never a dead control.
+fn ffmpeg_available() -> bool {
+    markhor_core::which("ffmpeg")
+}
+
+fn record_args(
+    display: &str,
+    w: u16,
+    h: u16,
+    secs: Option<u32>,
+    show_pointer: bool,
+    path: &std::path::Path,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-y".into(),
+        "-f".into(), "x11grab".into(),
+        "-framerate".into(), "30".into(),
+        "-video_size".into(), format!("{}x{}", w, h),
+        "-draw_mouse".into(), if show_pointer { "1".into() } else { "0".into() },
+        "-i".into(), display.into(),
+    ];
+    if let Some(secs) = secs {
+        a.push("-t".into());
+        a.push(secs.to_string());
+    }
+    a.extend([
+        "-c:v".into(), "libx264".into(),
+        "-pix_fmt".into(), "yuv420p".into(),
+        "-preset".into(), "veryfast".into(),
+        path.to_string_lossy().to_string(),
+    ]);
+    a
+}
+
+fn start_recording(
+    conn: &markhor_x11::Conn,
+    screen: usize,
+    cfg: &ShotCfg,
+    secs: Option<u32>,
+) -> Result<(std::process::Child, PathBuf), String> {
+    if !ffmpeg_available() {
+        return Err("ffmpeg is not installed; recording unavailable".into());
+    }
+    let dir = expand_home(&cfg.save_folder);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let name = timestamp_name()
+        .replace("Screenshot", "Screen Recording")
+        .replace(".png", ".mp4");
+    let mut path = dir.join(&name);
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(name.replace(".mp4", &format!(" {}.mp4", n)));
+        n += 1;
+    }
+    let (w, h) = markhor_x11::screen_size(conn, screen);
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+    let child = std::process::Command::new("ffmpeg")
+        .args(record_args(&display, w, h, secs, cfg.show_pointer, &path))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start ffmpeg: {}", e))?;
+    println!("SCREENSHOT_RECORD_START path={}", path.display());
+    Ok((child, path))
+}
+
+/// Stop ffmpeg cleanly (SIGINT finalises the MP4 moov atom;
+/// SIGKILL would corrupt it).
+fn stop_recording(mut child: std::process::Child, path: &PathBuf) -> bool {
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let ok = path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    println!("SCREENSHOT_RECORD_STOP path={} ok={}", path.display(), ok);
+    ok
 }
 
 /// Floating thumbnail (override-redirect, bottom-right) shown after
@@ -1623,6 +1766,7 @@ fn finish_capture(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, cf
     let _ = conn.destroy_window(overlay_win);
     let _ = conn.flush();
     if let Some(img) = crop(snap, x, y, w, h) {
+        maybe_draw_pointer(conn, screen, cfg, &img, x, y);
         if let Some(path) = save_surface(&img, cfg) {
             println!("SCREENSHOT_SAVED {}", path.display());
         markhor_core::play_ui_sound("screenshot");
@@ -2053,10 +2197,16 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
             ("-".into(), "-".into()),
             ("Copy to Clipboard".into(), "opt:copy".into()),
             ("Show Thumbnail".into(), "opt:thumb".into()),
+            ("Show Pointer".into(), "opt:pointer".into()),
         ]),
         ("Help".into(), vec![("About Screenshot".into(), "about".into())]),
     ];
+    let mut menubar = menubar;
+    if ffmpeg_available() {
+        menubar[0].1.insert(3, ("Record Screen / Stop".into(), "opt:record".into()));
+    }
     markhor_appkit::appmenu::publish(conn, win, &menubar);
+    let mut recording: Option<(std::process::Child, PathBuf)> = None;
     let mut edit_anchor: Option<usize> = None;
     loop {
         if theme.poll() {
@@ -2105,6 +2255,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                         MenuItem::separator(),
                         MenuItem::new("Copy to Clipboard", "opt:copy"),
                         MenuItem::new("Show Thumbnail", "opt:thumb"),
+                        MenuItem::new("Show Pointer", "opt:pointer"),
                     ]);
                     println!("SCREENSHOT_MENU");
                 } else if e.detail == 1 {
@@ -2170,6 +2321,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
             match act.as_str() {
                 "full" => {
                     if let Some(snap) = snapshot_screen(conn, screen) {
+                        maybe_draw_pointer(conn, screen, &cfg, &snap, 0, 0);
                         if let Some(path) = save_surface(&snap, &cfg) {
                             last = format!("Saved {}", path.display());
                             println!("SCREENSHOT_SAVED {}", path.display());
@@ -2204,6 +2356,29 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                     cfg.show_thumbnail = !cfg.show_thumbnail;
                     save_cfg(&cfg);
                     last = format!("Thumbnail: {}", if cfg.show_thumbnail { "on" } else { "off" });
+                }
+                "opt:pointer" => {
+                    cfg.show_pointer = !cfg.show_pointer;
+                    save_cfg(&cfg);
+                    last = format!("Show pointer: {}", if cfg.show_pointer { "on" } else { "off" });
+                }
+                "opt:record" => {
+                    if let Some((child, path)) = recording.take() {
+                        let ok = stop_recording(child, &path);
+                        last = if ok {
+                            format!("Recording saved {}", path.display())
+                        } else {
+                            "Recording failed (no file written)".into()
+                        };
+                    } else {
+                        match start_recording(conn, screen, &cfg, None) {
+                            Ok((child, path)) => {
+                                last = format!("Recording… choose Record Screen / Stop to finish ({})", path.display());
+                                recording = Some((child, path));
+                            }
+                            Err(e) => last = e,
+                        }
+                    }
                 }
                 "about" => {
                     markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-screenshot".into()]);
@@ -2266,12 +2441,51 @@ fn main() {
     }
     match mode {
         "--options" => {
-            println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} folder={}", cfg.delay_secs, cfg.copy_to_clipboard, cfg.show_thumbnail, cfg.save_folder);
+            println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} pointer={} folder={}", cfg.delay_secs, cfg.copy_to_clipboard, cfg.show_thumbnail, cfg.show_pointer, cfg.save_folder);
         }
         "--set-delay" => {
             cfg.delay_secs = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
             save_cfg(&cfg);
             println!("SCREENSHOT_DELAY_SET secs={}", cfg.delay_secs);
+        }
+        "--set-pointer" => {
+            cfg.show_pointer = args.get(2).map(|v| v == "on").unwrap_or(false);
+            save_cfg(&cfg);
+            println!("SCREENSHOT_POINTER_SET on={}", cfg.show_pointer);
+        }
+        "--record" => {
+            // --record [secs]: record the full screen (default
+            // 10 s, capped at 1 h) to the save folder.
+            let secs = args
+                .get(2)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(10)
+                .clamp(1, 3600);
+            let (conn, screen) = markhor_x11::connect().expect("X connection");
+            match start_recording(&conn, screen, &cfg, Some(secs)) {
+                Ok((mut child, path)) => {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs(secs as u64 + 10);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            _ => {
+                                stop_recording(child, &path);
+                                break;
+                            }
+                        }
+                    }
+                    if path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                        println!("SCREENSHOT_RECORD_SAVED {}", path.display());
+                    } else {
+                        println!("SCREENSHOT_ERROR recording wrote no file (ffmpeg x11grab failed)");
+                    }
+                }
+                Err(e) => println!("SCREENSHOT_ERROR {}", e),
+            }
         }
         "--set-copy" => {
             cfg.copy_to_clipboard = args.get(2).map(|v| v == "on").unwrap_or(false);
@@ -2323,6 +2537,7 @@ fn main() {
             match mode {
                 "--full" => {
                     if let Some(snap) = snapshot_screen(&conn, screen) {
+                        maybe_draw_pointer(&conn, screen, &cfg, &snap, 0, 0);
                         if let Some(path) = save_surface(&snap, &cfg) {
                             println!("SCREENSHOT_SAVED {}", path.display());
         markhor_core::play_ui_sound("screenshot");
@@ -2613,5 +2828,20 @@ mod annotate_tests {
         assert!(b.to_string_lossy().ends_with(" 2.png"));
         assert!(c.to_string_lossy().ends_with(" 3.png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_args_x11grab_shape() {
+        let a = record_args(":99", 1280, 800, Some(10), true, std::path::Path::new("/tmp/r.mp4"));
+        let j = a.join(" ");
+        assert!(j.contains("-f x11grab"));
+        assert!(j.contains("-video_size 1280x800"));
+        assert!(j.contains("-draw_mouse 1"));
+        assert!(j.contains("-t 10"));
+        assert!(j.ends_with("/tmp/r.mp4"));
+        // Unbounded (chooser toggle) has no -t; pointer off.
+        let a = record_args(":0", 800, 600, None, false, std::path::Path::new("/tmp/r.mp4"));
+        assert!(!a.iter().any(|x| x == "-t"));
+        assert!(a.join(" ").contains("-draw_mouse 0"));
     }
 }

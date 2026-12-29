@@ -27,6 +27,10 @@ struct Family {
     files: Vec<String>,
     foundry: String,
     user: bool,
+    /// Phase 4: user font moved to fonts-disabled/ —
+    /// fontconfig does not scan it, so the family is off
+    /// everywhere until re-enabled here.
+    disabled: bool,
 }
 
 /// Favourite families persist in fonts.toml
@@ -68,6 +72,78 @@ fn user_fonts_dir() -> std::path::PathBuf {
     d
 }
 
+fn disabled_fonts_dir() -> std::path::PathBuf {
+    let d = markhor_core::home_dir().join(".local/share/fonts-disabled");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Phase 4 duplicate detection (§6.2): a family installed
+/// both as a user font and a system font (or with more
+/// files than styles) has duplicate copies; fontconfig
+/// picks one unpredictably, so say so in the info line.
+fn duplicate_note(fam: &Family, user_dir: &std::path::Path) -> Option<String> {
+    let user_files = user_files_of(&fam.files, user_dir).len();
+    let other = fam.files.len().saturating_sub(user_files);
+    if user_files > 0 && other > 0 {
+        Some(format!(
+            "Duplicate: {} user + {} system cop{}",
+            user_files,
+            other,
+            if other == 1 { "y" } else { "ies" }
+        ))
+    } else if fam.files.len() > fam.styles.len() && fam.styles.len() > 0 {
+        Some(format!(
+            "Duplicate: {} files for {} style{}",
+            fam.files.len(),
+            fam.styles.len(),
+            if fam.styles.len() == 1 { "" } else { "s" }
+        ))
+    } else {
+        None
+    }
+}
+
+/// Move a user family's files between the fonts dir and
+/// fonts-disabled/ (enable/disable). Returns files moved.
+/// System fonts are never touched: only files already in
+/// one of the two user dirs move.
+fn set_font_enabled_in(
+    fam: &Family,
+    enable: bool,
+    user_dir: &std::path::Path,
+    disabled_dir: &std::path::Path,
+) -> usize {
+    let (from, to) = if enable {
+        (disabled_dir, user_dir)
+    } else {
+        (user_dir, disabled_dir)
+    };
+    let _ = std::fs::create_dir_all(to);
+    let mut n = 0;
+    for f in &fam.files {
+        let path = std::path::Path::new(f);
+        if !is_user_font_path(path, from) {
+            continue;
+        }
+        if let Some(name) = path.file_name() {
+            let dest = to.join(name);
+            if std::fs::rename(path, &dest)
+                .or_else(|_| std::fs::copy(path, &dest).and_then(|_| std::fs::remove_file(path)))
+                .is_ok()
+            {
+                n += 1;
+                println!(
+                    "FONTS_{} path={}",
+                    if enable { "ENABLED" } else { "DISABLED" },
+                    dest.display()
+                );
+            }
+        }
+    }
+    n
+}
+
 fn load_fonts() -> Vec<Family> {
     let out = std::process::Command::new("fc-list")
         .args(["--format", "%{family}|%{style}|%{file}|%{foundry}\n"])
@@ -93,6 +169,7 @@ fn load_fonts() -> Vec<Family> {
                 files: Vec::new(),
                 foundry: String::new(),
                 user: false,
+                disabled: false,
             });
             for st in parts[1].split(',') {
                 let st = st.trim().to_string();
@@ -109,6 +186,36 @@ fn load_fonts() -> Vec<Family> {
             if parts.len() > 3 && entry.foundry.is_empty() {
                 entry.foundry = parts[3].trim().to_string();
             }
+        }
+    }
+    // Phase 4: disabled user fonts are invisible to
+    // fc-list; enumerate fonts-disabled/ directly so they
+    // can be seen and re-enabled (Disabled collection).
+    let disabled_dir = disabled_fonts_dir();
+    if let Ok(rd) = std::fs::read_dir(&disabled_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(info) = validate_font(&path) else { continue };
+            let file = path.to_string_lossy().to_string();
+            let entry = map.entry(info.family.clone()).or_insert_with(|| Family {
+                name: info.family.clone(),
+                styles: Vec::new(),
+                files: Vec::new(),
+                foundry: String::new(),
+                user: true,
+                disabled: true,
+            });
+            if !info.style.is_empty() && !entry.styles.contains(&info.style) {
+                entry.styles.push(info.style);
+            }
+            if !entry.files.contains(&file) {
+                entry.files.push(file);
+            }
+            entry.user = true;
+            entry.disabled = true;
         }
     }
     map.into_values().collect()
@@ -216,12 +323,32 @@ fn user_files_of<'a>(files: &'a [String], user_dir: &std::path::Path) -> Vec<&'a
 }
 
 fn refresh_cache(user_dir: &std::path::Path) -> bool {
-    std::process::Command::new("fc-cache")
+    // Phase 4 §5.3: fc-cache can stall on a huge font dir;
+    // bound it at 5 s instead of hanging the window.
+    let mut child = match std::process::Command::new("fc-cache")
         .arg("-f")
         .arg(user_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Install a font file for the current user: validate by content
@@ -342,7 +469,7 @@ struct Fonts {
     /// last-scroll instant for scrollbar_visibility.
     sb_drag: Option<(i32, i32, i32, i32, i32)>,
     last_scroll: std::time::Instant,
-    collection: u8, // 0 all, 1 user, 2 system, 3 favourites
+    collection: u8, // 0 all, 1 user, 2 system, 3 favourites, 4 disabled
     favourites: Vec<String>,
     f_search: String,
     f_search_c: usize,
@@ -407,10 +534,10 @@ fn collections_top(m: &markhor_theme::Metrics) -> i32 {
 }
 
 /// Family-list top: collections rows (All / User /
-/// System / Favourites), then the search field
-/// (42 + 4x30 + 46 = 208 at defaults).
+/// System / Favourites / Disabled), then the search field
+/// (42 + 5x30 + 46 = 238 at defaults).
 fn list_top(m: &markhor_theme::Metrics) -> i32 {
-    collections_top(m) + 4 * list_row_pitch(m) + 46
+    collections_top(m) + 5 * list_row_pitch(m) + 46
 }
 
 fn list_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
@@ -674,6 +801,7 @@ impl Fonts {
                 1 => f.user,
                 2 => !f.user,
                 3 => self.favourites.contains(&f.name),
+                4 => f.disabled,
                 _ => true,
             })
             .filter(|(_, f)| q.is_empty() || f.name.to_lowercase().contains(&q) || f.styles.iter().any(|s| s.to_lowercase().contains(&q)))
@@ -847,7 +975,8 @@ impl Fonts {
             let user_n = self.families.iter().filter(|f| f.user).count();
             let mut y = collections_top(&m);
             let fav_n = self.families.iter().filter(|f| self.favourites.contains(&f.name)).count();
-            for (coll, label) in [(0u8, format!("All Fonts ({})", self.families.len())), (1, format!("User Fonts ({})", user_n)), (2, format!("System Fonts ({})", self.families.len() - user_n)), (3, format!("Favourites ({})", fav_n))] {
+            let dis_n = self.families.iter().filter(|f| f.disabled).count();
+            for (coll, label) in [(0u8, format!("All Fonts ({})", self.families.len())), (1, format!("User Fonts ({})", user_n)), (2, format!("System Fonts ({})", self.families.len() - user_n)), (3, format!("Favourites ({})", fav_n)), (4, format!("Disabled ({})", dis_n))] {
                 if self.collection == coll {
                     markhor_render::fill_rounded(&ctx, 8.0, (y - COLLECTION_PILL_OFFSET) as f64, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.45));
                 }
@@ -873,11 +1002,12 @@ impl Fonts {
                     markhor_render::fill_rounded(&ctx, 8.0, ry as f64 - 4.0, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, row_fill);
                 }
                 let col = if i == self.selected { row_ink } else { t.colors.c(&t.colors.text) };
-                let label = match (self.favourites.contains(&fam.name), fam.user) {
-                    (true, true) => format!("★ {} (user)", fam.name),
-                    (true, false) => format!("★ {}", fam.name),
-                    (false, true) => format!("{} (user)", fam.name),
-                    (false, false) => fam.name.clone(),
+                let label = match (self.favourites.contains(&fam.name), fam.user, fam.disabled) {
+                    (_, _, true) => format!("{} (disabled)", fam.name),
+                    (true, true, false) => format!("★ {} (user)", fam.name),
+                    (true, false, false) => format!("★ {}", fam.name),
+                    (false, true, false) => format!("{} (user)", fam.name),
+                    (false, false, false) => fam.name.clone(),
                 };
                 markhor_render::draw_text_box_vcenter(&ctx, 16.0, (ry - 4) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &fam.name, m.font_size, markhor_render::Weight::Normal, col, &label, false);
                 self.hits.push(8, ry - 4, pane_text_w(sw, 16), m.list_row_height - 4, &format!("fam:{}", i));
@@ -940,7 +1070,16 @@ impl Fonts {
                 if !fam.foundry.is_empty() {
                     info += &format!(" · Foundry: {}", fam.foundry);
                 }
-                info += if fam.user { " · User font" } else { " · System font" };
+                info += if fam.disabled {
+                    " · Disabled (not available to apps)"
+                } else if fam.user {
+                    " · User font"
+                } else {
+                    " · System font"
+                };
+                if let Some(note) = duplicate_note(&fam, &user_fonts_dir()) {
+                    info += &format!(" · {}", note);
+                }
                 // One line: a second wrapped line at
                 // large text painted over the file
                 // path at fixed y=84 (v0.0.191 proof
@@ -1108,6 +1247,40 @@ impl Fonts {
                             self.families = load_fonts();
                             if self.selected >= self.families.len() {
                                 self.selected = self.families.len().saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                "toggle-enable" => {
+                    if let Some(fam) = self.families.get(self.selected).cloned() {
+                        if !fam.user {
+                            self.status = format!(
+                                "{} is a system font; only user fonts can be disabled here",
+                                fam.name
+                            );
+                        } else {
+                            let enable = fam.disabled;
+                            let n = set_font_enabled_in(
+                                &fam,
+                                enable,
+                                &user_fonts_dir(),
+                                &disabled_fonts_dir(),
+                            );
+                            if n > 0 {
+                                refresh_cache(&user_fonts_dir());
+                                self.status = format!(
+                                    "{} {} ({} file{})",
+                                    fam.name,
+                                    if enable { "enabled" } else { "disabled" },
+                                    n,
+                                    if n == 1 { "" } else { "s" }
+                                );
+                                self.families = load_fonts();
+                                if let Some(i) = self.families.iter().position(|f| f.name == fam.name) {
+                                    self.selected = i;
+                                }
+                            } else {
+                                self.status = format!("Could not {} {}", if enable { "enable" } else { "disable" }, fam.name);
                             }
                         }
                     }
@@ -1476,6 +1649,7 @@ fn main() {
             ("Validate Font File".into(), "validate".into()),
             ("Install Font".into(), "install".into()),
             ("Remove User Font".into(), "remove".into()),
+            ("Enable/Disable Font".into(), "toggle-enable".into()),
         ]),
         ("Edit".into(), vec![
             ("Cut".into(), "edit:cut".into()),
@@ -1488,6 +1662,7 @@ fn main() {
             ("All Fonts".into(), "collection:0".into()),
             ("User Fonts".into(), "collection:1".into()),
             ("System Fonts".into(), "collection:2".into()),
+            ("Disabled Fonts".into(), "collection:4".into()),
             ("-".into(), "-".into()),
             ("Bigger Preview".into(), "size:+".into()),
             ("Smaller Preview".into(), "size:-".into()),
@@ -1523,6 +1698,7 @@ fn main() {
                             app.draw();
                         }
                         "ctx:remove" => app.act("remove", 0),
+                        "ctx:toggle-enable" => app.act("toggle-enable", 0),
                         "ctx:validate" => {
                             if let Some(file) = app.families.get(app.selected).and_then(|f| f.files.first().cloned()) {
                                 match validate_font(std::path::Path::new(&file)) {
@@ -1643,7 +1819,12 @@ fn main() {
                                     markhor_appkit::MenuItem::new("Validate Font File", "ctx:validate"),
                                 ];
                                 if user {
+                                    let disabled = app.families.get(i).map(|f| f.disabled).unwrap_or(false);
                                     items.push(markhor_appkit::MenuItem::separator());
+                                    items.push(markhor_appkit::MenuItem::new(
+                                        if disabled { "Enable Font" } else { "Disable Font" },
+                                        "ctx:toggle-enable",
+                                    ));
                                     items.push(markhor_appkit::MenuItem::new("Remove User Font", "ctx:remove"));
                                 }
                                 app.menu.open(&app.conn, e.root_x as i32, e.root_y as i32, items);
@@ -1741,23 +1922,23 @@ mod tests {
     #[test]
     fn list_scrollbar_geometry_and_drag_math() {
         // 940x600 window, sidebar 250 (token), rows from
-        // y=208 (four collections) at 30 px pitch: 12
-        // visible, 29 families -> max offset 17 rows,
-        // track 204..584, thumb h=157, page = 12 rows.
-        assert_eq!(list_visible_rows(600, &markhor_theme::Metrics::default()), 12);
-        assert!(list_scrollbar(250, 600, 12, 0, &markhor_theme::Metrics::default()).is_none());
+        // y=238 (five collections incl. Disabled) at 30 px
+        // pitch: 11 visible, 29 families -> max offset 18
+        // rows, track 234..584, thumb h=132, page = 11 rows.
+        assert_eq!(list_visible_rows(600, &markhor_theme::Metrics::default()), 11);
+        assert!(list_scrollbar(250, 600, 11, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(list_scrollbar(250, 600, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = list_scrollbar(250, 600, 29, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (240, 204, 380));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (204, 157, 17, 12));
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (240, 234, 350));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (234, 132, 18, 11));
         // Grab at thumb centre (grab=78): no jump, half
         // travel (+111) lands near half the offset, ends clamp.
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(282, 78, 204, 380, 157, 17), 0);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(393, 78, 204, 380, 157, 17), 8);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 78, 204, 380, 157, 17), 17);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 78, 204, 380, 157, 17), 0);
-        let end = list_scrollbar(250, 600, 29, 17, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 204 + 380);
+        let end = list_scrollbar(250, 600, 29, 18, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 234 + 350);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 78, 78, 204, 380, end.thumb_h, 17), 17);
         // Track click pages one viewport of rows, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(580, 204, 380, 0, 17, 12, false), 12);
@@ -1770,12 +1951,12 @@ mod tests {
         // Default: reserve 14+ceil(11x1.35)+8+4
         // = 41, so the token floor keeps the old
         // geometry exact (top 42, pill top 38,
-        // list top 208 with four collections,
-        // 12 rows at h=600).
+        // list top 238 with five collections,
+        // 11 rows at h=600).
         let m = markhor_theme::Metrics::default();
         assert_eq!(collections_top(&m), 42);
-        assert_eq!(list_top(&m), 208);
-        assert_eq!(list_visible_rows(600, &m), 12);
+        assert_eq!(list_top(&m), 238);
+        assert_eq!(list_visible_rows(600, &m), 11);
         // font_size 17: reserve 14+ceil(17x1.35)
         // +8+4 = 49; pill top 45 clears the
         // heading line box (14..37) by spacing_sm.
@@ -1784,8 +1965,8 @@ mod tests {
         assert_eq!(collections_top(&big), 49);
         assert_eq!(collections_top(&big)
             - COLLECTION_PILL_OFFSET, 45);
-        assert_eq!(list_top(&big), 215);
-        assert_eq!(list_visible_rows(600, &big), 12);
+        assert_eq!(list_top(&big), 245);
+        assert_eq!(list_visible_rows(600, &big), 11);
         // A larger token is honoured; a smaller
         // one cannot reintroduce the overlap.
         let mut custom = m.clone();
@@ -1945,5 +2126,41 @@ mod tests {
         assert_eq!(favs, vec!["Inter".to_string(), "DejaVu Sans".to_string()]);
         assert!(!toggle_favourite(&mut favs, "Inter"));
         assert_eq!(favs, vec!["DejaVu Sans".to_string()]);
+    }
+
+    #[test]
+    fn enable_disable_moves_user_files_only() {
+        let base = std::env::temp_dir().join(format!("markhor-fonts-enable-{}", std::process::id()));
+        let user = base.join("fonts");
+        let dis = base.join("fonts-disabled");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&dis).unwrap();
+        std::fs::write(user.join("Demo.ttf"), b"x").unwrap();
+        let fam = Family {
+            name: "Demo".into(),
+            styles: vec!["Regular".into()],
+            files: vec![
+                user.join("Demo.ttf").to_string_lossy().to_string(),
+                "/usr/share/fonts/Demo.ttf".into(),
+            ],
+            foundry: String::new(),
+            user: true,
+            disabled: false,
+        };
+        // Disable: user file moves, system file untouched.
+        assert_eq!(set_font_enabled_in(&fam, false, &user, &dis), 1);
+        assert!(dis.join("Demo.ttf").is_file());
+        assert!(!user.join("Demo.ttf").exists());
+        // Duplicate note: user + system copies.
+        assert!(duplicate_note(&fam, &user).unwrap().contains("Duplicate"));
+        // Enable: moves back.
+        let fam2 = Family {
+            files: vec![dis.join("Demo.ttf").to_string_lossy().to_string()],
+            disabled: true,
+            ..fam
+        };
+        assert_eq!(set_font_enabled_in(&fam2, true, &user, &dis), 1);
+        assert!(user.join("Demo.ttf").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
