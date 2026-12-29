@@ -21,6 +21,23 @@ use markhor_theme::{LiveTheme, Rgba};
 
 type Conn = markhor_x11::Conn;
 
+/// §5.3 hang rule: a backend action that never answers must
+/// degrade, not wedge every later action behind
+/// "ignored-busy" forever. Service actions get 5 s,
+/// network-join/pair actions 10 s; on expiry the UI frees
+/// itself and says so (the worker thread may still finish
+/// later — its result is dropped, caches revalidate).
+fn pending_timeout_ms(tag: &str) -> u64 {
+    match tag {
+        "wifi-connect" | "bt-pair" | "bt-connect" => 10_000,
+        _ => 5_000,
+    }
+}
+
+fn pending_expired(tag: &str, elapsed_ms: u64) -> bool {
+    elapsed_ms >= pending_timeout_ms(tag)
+}
+
 #[derive(Clone)]
 struct Item {
     label: String,
@@ -412,7 +429,7 @@ struct Panel {
     sinks: Vec<(String, String, bool)>,
     /// In-flight async backend action (connect/pair/toggle
     /// run off-thread so the bar never freezes).
-    pending: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    pending: Option<(std::sync::mpsc::Receiver<(String, Result<String, String>)>, std::time::Instant, String)>,
     /// Batch B stale-while-revalidate caches: menu-open and
     /// status refresh read these instantly; workers refresh
     /// nmcli/bluetoothctl/pactl/probe data off-thread with
@@ -1353,6 +1370,10 @@ impl Panel {
     }
 
     fn show_dropdown(&mut self, mut menu: Menu, kind: Option<String>) {
+        // Phase 3 acceptance: menu open < 100 ms from click,
+        // from cache. Measured on every open, logged, so the
+        // claim is checkable in a session log (PANEL_MENU_OPEN_MS).
+        let open_started = std::time::Instant::now();
         // close_dropdown clears open_menu; the caller set it
         // for a left menu (bar highlight + toggle-close).
         let keep_open = self.open_menu;
@@ -1417,6 +1438,9 @@ impl Panel {
         self.menu_prev_alpha = 1.0;
         self.draw_dropdown();
         self.draw_bar();
+        println!("PANEL_MENU_OPEN_MS kind={} ms={}",
+                 self.dropdown_kind.as_deref().unwrap_or("app"),
+                 open_started.elapsed().as_millis());
     }
 
     /// Item P7: right-click menu for the bar — the item under
@@ -1827,11 +1851,20 @@ impl Panel {
             let res = f();
             let _ = tx.send((tag_owned, res));
         });
-        self.pending = Some(rx);
+        self.pending = Some((rx, std::time::Instant::now(), tag.to_string()));
     }
 
     fn poll_pending(&mut self) {
-        let Some(rx) = &self.pending else { return };
+        let Some((rx, started, tag)) = &self.pending else { return };
+        if pending_expired(tag, started.elapsed().as_millis() as u64) {
+            let tag = tag.clone();
+            self.pending = None;
+            panel_log(&tag, "timeout: backend did not answer, UI freed");
+            self.invalidate_hw_caches();
+            self.draw_bar();
+            self.refresh_dropdown();
+            return;
+        }
         match rx.try_recv() {
             Ok((tag, res)) => {
                 self.pending = None;
@@ -2985,5 +3018,15 @@ mod tests {
         for a in ["page:sound", "settings", "quit-app", "slider:sound:10"] {
             assert!(!stay_open_action(a), "{}", a);
         }
+    }
+
+    #[test]
+    fn pending_backend_timeout_policy() {
+        // §5.3: service 5 s, network join/pair 10 s; a hung
+        // backend frees the menu instead of wedging it.
+        assert_eq!(pending_timeout_ms("wifi-connect"), 10_000);
+        assert_eq!(pending_timeout_ms("sound-mute"), 5_000);
+        assert!(!pending_expired("bt-connect", 9_999));
+        assert!(pending_expired("bt-connect", 10_000));
     }
 }

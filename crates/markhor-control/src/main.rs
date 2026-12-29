@@ -22,6 +22,23 @@ type Conn = markhor_x11::Conn;
 /// markhor-theme split duration tokens (0/instant under Reduce Motion).
 use markhor_appkit::Entrance;
 
+/// §5.3 hang rule: a backend action that never answers must
+/// degrade, not wedge every later action behind
+/// "ignored-busy" forever. Service actions get 5 s,
+/// network-join/pair actions 10 s; on expiry the UI frees
+/// itself and says so (the worker thread may still finish
+/// later — its result is dropped, caches revalidate).
+fn pending_timeout_ms(tag: &str) -> u64 {
+    match tag {
+        "wifi-connect" | "bt-pair" | "bt-connect" => 10_000,
+        _ => 5_000,
+    }
+}
+
+fn pending_expired(tag: &str, elapsed_ms: u64) -> bool {
+    elapsed_ms >= pending_timeout_ms(tag)
+}
+
 /// (alpha, offset) for this frame. Reduce Motion is read live
 /// from the current metrics, so toggling it mid-entrance (live
 /// theme reload) settles the surface instantly.
@@ -655,6 +672,56 @@ fn fetch_bt_devs() -> (Vec<markhor_core::BtDevice>, Option<bool>) {
     (devs, powered)
 }
 
+/// §6.1 verify-readback verdict: a tile toggle is only
+/// "done" when the backend reads back the requested state.
+/// `None` readback = backend cannot prove state either way
+/// (e.g. Wi-Fi operstate "unknown" with no association) —
+/// reported as unverified, never as success or failure.
+fn verify_readback(what: &str, want_on: bool, readback: Option<bool>) -> Result<String, String> {
+    match readback {
+        Some(got) if got == want_on => Ok(format!("{} verified {}", what, if want_on { "on" } else { "off" })),
+        Some(got) => Err(format!(
+            "{} did not turn {} (still {}). Check the hardware switch / service and try again.",
+            what, if want_on { "on" } else { "off" }, if got { "on" } else { "off" })),
+        None => Ok(format!("{} set (state could not be verified)", what)),
+    }
+}
+
+/// Poll a readback closure on the worker thread until it
+/// proves the wanted state or the settle window ends.
+fn readback_settle<F: Fn() -> Option<bool>>(want_on: bool, read: F) -> Option<bool> {
+    let mut last = read();
+    for _ in 0..6 {
+        if last == Some(want_on) {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        last = read();
+    }
+    last
+}
+
+fn wifi_readback() -> Option<bool> {
+    match markhor_core::probe::wifi() {
+        markhor_core::probe::Probe::Available(v) => {
+            match v.get("state").and_then(|x| x.as_str()) {
+                Some("up") => Some(true),
+                Some("down") => Some(false),
+                _ => None,
+            }
+        }
+        markhor_core::probe::Probe::Unavailable(_) => None,
+    }
+}
+
+fn bt_readback() -> Option<bool> {
+    match markhor_core::probe::bluetooth() {
+        markhor_core::probe::Probe::Available(v) =>
+            v.get("powered").and_then(|x| x.as_bool()),
+        markhor_core::probe::Probe::Unavailable(_) => None,
+    }
+}
+
 struct Control {
     conn: Conn,
     screen: usize,
@@ -696,7 +763,7 @@ struct Control {
     password: Option<(String, String)>,
     status: Option<String>,
     status_at: Option<std::time::Instant>,
-    pending: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    pending: Option<(std::sync::mpsc::Receiver<(String, Result<String, String>)>, std::time::Instant, String)>,
     /// Batch B SWR caches: tiles/list render instantly from
     /// cache (placeholder on first open), workers refresh
     /// nmcli/bluetoothctl/pactl/probes with deadlines.
@@ -1588,13 +1655,22 @@ impl Control {
             let res = f();
             let _ = tx.send((tag_owned, res));
         });
-        self.pending = Some(rx);
+        self.pending = Some((rx, std::time::Instant::now(), tag.to_string()));
         self.set_status(Some(busy_msg.to_string()));
         self.draw();
     }
 
     fn poll_pending(&mut self) {
-        let Some(rx) = &self.pending else { return };
+        let Some((rx, started, tag)) = &self.pending else { return };
+        if pending_expired(tag, started.elapsed().as_millis() as u64) {
+            let tag = tag.clone();
+            self.pending = None;
+            cc_log(&tag, "timeout: backend did not answer, UI freed");
+            self.set_status(Some("That did not answer in time. Try again.".to_string()));
+            self.invalidate_hw_caches();
+            self.draw();
+            return;
+        }
         match rx.try_recv() {
             Ok((tag, res)) => {
                 self.pending = None;
@@ -1627,13 +1703,19 @@ impl Control {
                 "wifi-toggle",
                 &format!("on={}", on),
                 if on { "Turning Wi-Fi on\u{2026}" } else { "Turning Wi-Fi off\u{2026}" },
-                move || markhor_core::wifi_set_enabled(on),
+                move || {
+                    markhor_core::wifi_set_enabled(on)?;
+                    verify_readback("Wi-Fi", on, readback_settle(on, wifi_readback))
+                },
             ),
             _ => self.run_async(
                 "bt-toggle",
                 &format!("on={}", on),
                 if on { "Turning Bluetooth on\u{2026}" } else { "Turning Bluetooth off\u{2026}" },
-                move || markhor_core::bt_set_power(on),
+                move || {
+                    markhor_core::bt_set_power(on)?;
+                    verify_readback("Bluetooth", on, readback_settle(on, bt_readback))
+                },
             ),
         }
     }
@@ -1763,8 +1845,10 @@ impl Control {
             "focus" if x < disc_right => {
                 let next = if focus_mode().is_empty() { "dnd" } else { "" };
                 set_focus_mode(next);
-                self.set_tile_local("focus", !next.is_empty(),
-                    if next.is_empty() { "Off" } else { "On" });
+                // Verify-readback: tile shows what persisted.
+                let got = focus_mode();
+                self.set_tile_local("focus", !got.is_empty(),
+                    if got.is_empty() { "Off" } else { "On" });
                 self.draw();
             }
             "focus" => self.open_list(View::Focus),
@@ -2023,9 +2107,10 @@ impl Control {
                 let cur = markhor_theme::Theme::load().mode;
                 let next = if cur == "dark" { "light" } else { "dark" };
                 let _ = markhor_theme::Theme::set_mode(next);
-                cc_log("dark-mode", &format!("on={}", next == "dark"));
-                self.set_tile_local("dark", next == "dark",
-                    if next == "dark" { "On" } else { "Off" });
+                let got = markhor_theme::Theme::load().mode;
+                cc_log("dark-mode", &format!("on={} readback={}", next == "dark", got));
+                self.set_tile_local("dark", got == "dark",
+                    if got == "dark" { "On" } else { "Off" });
             }
             "dnd" => {
                 let next = if focus_mode().is_empty() { "dnd" } else { "" };
@@ -2043,7 +2128,10 @@ impl Control {
                 // xrandr forks run on the worker (Batch B).
                 self.run_async("night-mode", &format!("on={}", on),
                     "Night Mode\u{2026}",
-                    move || { set_night_mode(on); Ok(String::new()) });
+                    move || {
+                        set_night_mode(on);
+                        verify_readback("Night Mode", on, Some(night_mode_on()))
+                    });
                 return;
             }
             _ => {}
@@ -2684,5 +2772,24 @@ mod tests {
         assert_eq!(keysym_to_char(0x20), Some(' '));
         assert_eq!(keysym_to_char(0xff0d), None); // Return
         assert_eq!(keysym_to_char(0xffe1), None); // Shift
+    }
+
+    #[test]
+    fn pending_timeouts_and_readback_verdicts() {
+        assert_eq!(pending_timeout_ms("wifi-connect"), 10_000);
+        assert_eq!(pending_timeout_ms("bt-pair"), 10_000);
+        assert_eq!(pending_timeout_ms("wifi-toggle"), 5_000);
+        assert!(!pending_expired("wifi-toggle", 4_999));
+        assert!(pending_expired("wifi-toggle", 5_000));
+        assert!(verify_readback("Wi-Fi", true, Some(true)).is_ok());
+        assert!(verify_readback("Wi-Fi", true, Some(false)).is_err());
+        assert!(verify_readback("Wi-Fi", false, None).unwrap().contains("could not be verified"));
+        // Settle polls until proof, bounded.
+        let calls = std::cell::Cell::new(0);
+        let got = readback_settle(true, || {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 2 { Some(true) } else { Some(false) }
+        });
+        assert_eq!(got, Some(true));
     }
 }

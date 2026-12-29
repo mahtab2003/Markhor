@@ -19,6 +19,40 @@
 
 use x11rb::connection::Connection as _;
 
+/// §6.1: password-manager entries are excluded from history
+/// by hint. X11 has no sensitivity hint on the selection
+/// itself, so the hint is the selection OWNER's identity:
+/// known password managers / keyrings never get recorded.
+/// Matched on normalised WM_CLASS class/instance.
+fn is_sensitive_owner(class: &str, instance: &str) -> bool {
+    const MANAGERS: &[&str] = &[
+        "keepass", "keepassxc", "bitwarden", "1password",
+        "onepassword", "lastpass", "dashlane", "enpass",
+        "gnomekeyring", "seahorse", "kwallet", "passmenu",
+        "authenticator", "protonpass", "nordpass",
+    ];
+    [class, instance].iter().any(|raw| {
+        let norm: String = raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        MANAGERS.iter().any(|m| norm.contains(m))
+    })
+}
+
+/// Current CLIPBOARD owner's (instance, class), if any.
+fn clipboard_owner_class(
+    conn: &markhor_x11::Conn,
+) -> Option<(String, String)> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let atom = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+    let owner = conn.get_selection_owner(atom).ok()?.reply().ok()?.owner;
+    if owner == 0 {
+        return None;
+    }
+    Some(markhor_x11::window_class(conn, owner))
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -135,7 +169,15 @@ fn main() {
             clip.handle_event(&conn, &ev);
         }
         let cfg = markhor_core::clipboard::Config::load();
-        if cfg.recording() {
+        // §6.1 sensitive-owner exclusion: text copied from a
+        // password manager is never recorded (and last_seen
+        // tracks it so it is not recorded later either).
+        let sensitive = clipboard_owner_class(&conn)
+            .map(|(instance, class)| is_sensitive_owner(&class, &instance))
+            .unwrap_or(false);
+        if sensitive {
+            last_seen = clip.get_text(&conn);
+        } else if cfg.recording() {
             if let Some(text) = clip.get_text(&conn) {
                 if last_seen.as_deref() != Some(text.as_str()) {
                     last_seen = Some(text.clone());
@@ -160,5 +202,21 @@ fn main() {
             last_seen = clip.get_text(&conn);
         }
         std::thread::sleep(std::time::Duration::from_millis(750));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sensitive_owner;
+
+    #[test]
+    fn password_managers_excluded_others_recorded() {
+        assert!(is_sensitive_owner("KeePassXC", "keepassxc"));
+        assert!(is_sensitive_owner("Bitwarden", "bitwarden"));
+        assert!(is_sensitive_owner("1Password", "1password"));
+        assert!(is_sensitive_owner("org.gnome.Seahorse", "seahorse"));
+        assert!(!is_sensitive_owner("Markpad", "markhor-notes"));
+        assert!(!is_sensitive_owner("Firefox", "Navigator"));
+        assert!(!is_sensitive_owner("", ""));
     }
 }

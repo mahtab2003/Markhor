@@ -166,7 +166,7 @@ fn magnification_target(base: i32, mag: f64, pointer_x: f64, centre_x: f64) -> f
     }
     let t = 1.0 - dist / range;
     let falloff = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
-    base * (1.0 + mag.clamp(0.0, 1.5) * falloff)
+    base * (1.0 + mag.clamp(0.0, 0.6) * falloff) // §3.5: 1.6x max
 }
 
 /// v0.1.4 pure: one exponential-approach step; snaps inside
@@ -177,6 +177,53 @@ fn approach(value: f64, target: f64, alpha: f64, eps: f64) -> (f64, bool) {
         (target, true)
     } else {
         (value + (target - value) * alpha, false)
+    }
+}
+
+/// §3.7 pure: one dock-magnification spring step
+/// (stiffness ~170, damping ~22, semi-implicit Euler with
+/// substeps so a long frame cannot destabilise it). Icons
+/// scale by cursor distance and neighbours displace through
+/// the same spring — no layout jump of the dock frame.
+/// Returns (value, velocity, settled); settled snaps exact
+/// so a resting dock owes zero animation frames.
+fn spring_step(value: f64, vel: f64, target: f64, dt_ms: f64) -> (f64, f64, bool) {
+    if dt_ms <= 0.0 {
+        return (value, vel, (target - value).abs() <= 0.3 && vel.abs() < 5.0);
+    }
+    let steps = ((dt_ms / 4.0).ceil() as usize).clamp(1, 16);
+    let dt = (dt_ms / 1000.0) / steps as f64;
+    let (mut x, mut v) = (value, vel);
+    for _ in 0..steps {
+        let a = 170.0 * (target - x) - 22.0 * v;
+        v += a * dt;
+        x += v * dt;
+    }
+    if (target - x).abs() <= 0.3 && v.abs() < 5.0 {
+        (target, 0.0, true)
+    } else {
+        (x, v, false)
+    }
+}
+
+/// §5.3 pure: parse the process-group id out of
+/// /proc/<pid>/stat. The comm field may contain spaces and
+/// parens, so fields are counted after the LAST ')'.
+fn parse_proc_stat_pgid(stat: &str) -> Option<i32> {
+    let rest = stat.rsplit_once(')')?.1;
+    // rest fields: state ppid pgrp ...
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// §5.3 pure: Force Quit may kill a process GROUP only when
+/// it is provably not init, not the Dock itself, and not
+/// the Dock's own group (which would take the session's
+/// shell down with the wedged app).
+fn force_quit_pgid(pid: i32, pgid: i32, self_pid: i32, self_pgid: i32) -> Option<i32> {
+    if pid <= 1 || pgid <= 1 || pid == self_pid || pgid == self_pgid {
+        None
+    } else {
+        Some(pgid)
     }
 }
 
@@ -711,6 +758,9 @@ struct Dock {
     /// `pointer_root_x` keeps targets honest while the bar
     /// re-centres under a still pointer.
     anim_sizes: Vec<f64>,
+    /// §3.7 magnification spring velocities, aligned with
+    /// anim_sizes.
+    anim_vel: Vec<f64>,
     slide: f64,
     bounce: Option<(String, std::time::Instant)>,
     dirty: bool,
@@ -1462,6 +1512,7 @@ impl Dock {
                 .and_then(|i| old_sizes.get(i).copied())
                 .unwrap_or(base).clamp(8.0, cap.max(8.0))
         }).collect();
+        self.anim_vel = vec![0.0; self.items.len()];
         self.dirty = true;
         println!("DOCK_ITEMS n={} base={}", self.items.len(), self.base_icon());
     }
@@ -1535,7 +1586,10 @@ impl Dock {
         if self.anim_sizes.len() != self.items.len() {
             self.anim_sizes = vec![base as f64; self.items.len()];
         }
-        let alpha = markhor_theme::smoothing_alpha(dt_ms, m.motion_ms(markhor_theme::MotionKind::Dock));
+        if self.anim_vel.len() != self.items.len() {
+            self.anim_vel = vec![0.0; self.items.len()];
+        }
+        let snap = !m.animations_on();
         for i in 0..self.items.len() {
             let target = if self.items[i].separator {
                 base as f64
@@ -1548,8 +1602,14 @@ impl Dock {
                     None => base as f64,
                 }
             } else { base as f64 };
-            let (v, settled) = approach(self.anim_sizes[i], target, alpha, 0.3);
+            // §3.7 spring (170/22); Reduce Motion snaps.
+            let (v, vel, settled) = if snap {
+                (target, 0.0, true)
+            } else {
+                spring_step(self.anim_sizes[i], self.anim_vel[i], target, dt_ms)
+            };
             self.anim_sizes[i] = v;
+            self.anim_vel[i] = vel;
             moving |= !settled;
         }
         // Auto-hide / fullscreen slide (was an instant jump).
@@ -2881,6 +2941,10 @@ impl Dock {
         if item.running && item.running_win.is_some() {
             items.push(markhor_appkit::MenuItem::separator());
             items.push(markhor_appkit::MenuItem::new("Quit", "quit"));
+            // §5.3/§6.1: Force Quit for a wedged app — kills
+            // the process group, stated plainly next to the
+            // polite Quit (which stays WM_DELETE-only).
+            items.push(markhor_appkit::MenuItem::new("Force Quit", "force-quit"));
         }
         self.menu_item = Some(idx);
         // Anchored directly above the icon (2026-12-19: the
@@ -3040,6 +3104,42 @@ impl Dock {
                 println!("DOCK_QUIT wm-delete windows={} item={}", wins.len(), item.id);
                 self.draw();
             }
+            "force-quit" => {
+                // §5.3: actually kill the process group.
+                // _NET_WM_PID per window -> /proc pgid ->
+                // SIGKILL to -pgid, guarded so init / the
+                // Dock / the Dock's own group can never be
+                // the target. No PID published = honest log,
+                // no guess-kill by name.
+                let self_pid = std::process::id() as i32;
+                let self_pgid = std::fs::read_to_string("/proc/self/stat")
+                    .ok().and_then(|t| parse_proc_stat_pgid(&t)).unwrap_or(-1);
+                let pid_atom = self.conn.intern_atom(false, b"_NET_WM_PID")
+                    .ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+                let mut killed = 0usize;
+                if let Some(atom) = pid_atom {
+                    for w in self.app_windows(&item) {
+                        let pid = markhor_x11::get_cardinals(&self.conn, w, atom)
+                            .first().copied().unwrap_or(0) as i32;
+                        let pgid = std::fs::read_to_string(format!("/proc/{}/stat", pid))
+                            .ok().and_then(|t| parse_proc_stat_pgid(&t)).unwrap_or(-1);
+                        if let Some(g) = force_quit_pgid(pid, pgid, self_pid, self_pgid) {
+                            let ok = std::process::Command::new("kill")
+                                .args(["-KILL", &format!("-{}", g)])
+                                .spawn().is_ok();
+                            println!("DOCK_FORCE_QUIT item={} pid={} pgid={} sent={}",
+                                     item.id, pid, g, ok);
+                            if ok { killed += 1; }
+                        } else {
+                            println!("DOCK_FORCE_QUIT_REFUSED item={} pid={} pgid={}",
+                                     item.id, pid, pgid);
+                        }
+                    }
+                }
+                markhor_core::log("markhor-dock",
+                    &format!("DOCK_FORCE_QUIT item={} groups={}", item.id, killed));
+                self.draw();
+            }
             "empty-trash" => {
                 let n = empty_trash();
                 println!("DOCK_EMPTY_TRASH removed={}", n);
@@ -3125,6 +3225,9 @@ impl Dock {
             reorder_move(&mut self.items, cur, target);
             if self.anim_sizes.len() == self.items.len() {
                 reorder_move(&mut self.anim_sizes, cur, target);
+            }
+            if self.anim_vel.len() == self.items.len() {
+                reorder_move(&mut self.anim_vel, cur, target);
             }
             println!("DOCK_DRAG_REORDER id={} {}->{}", id, cur, target);
             self.draw(); // hits follow the swap immediately
@@ -3477,6 +3580,7 @@ fn main() {
         perf_expose: 0,
         perf_motion_xtime: 0,
         anim_sizes: Vec::new(),
+        anim_vel: Vec::new(),
         slide: 0.0,
         bounce: None,
         dirty: false,
@@ -4239,7 +4343,8 @@ mod tests {
         // in between (float, no integer step).
         assert_eq!(magnification_target(48, 0.5, 100.0, 100.0), 72.0);
         assert_eq!(magnification_target(48, 0.5, 400.0, 100.0), 48.0);
-        assert_eq!(magnification_target(48, 1.0, 100.0, 100.0), 96.0);
+        // §3.5 cap: magnification tops out at 1.6x (was 2.5x).
+        assert!((magnification_target(48, 1.0, 100.0, 100.0) - 76.8).abs() < 0.01);
         let mid = magnification_target(48, 0.5, 150.0, 100.0);
         assert!(mid > 48.0 && mid < 72.0 && mid.fract() != 0.0, "{mid}");
         // Approach settles exactly (zero idle frames) and
@@ -4587,5 +4692,46 @@ mod tests {
         assert!(client_list_changed(&[1, 2], &[1, 2, 3]));
         assert!(client_list_changed(&[1, 2], &[1, 3]));
         assert!(client_list_changed(&[1, 2], &[1]));
+    }
+
+    #[test]
+    fn magnification_spring_settles_within_1px() {
+        // §3.5 cap: never beyond 1.6x base, even if a token
+        // asks for more.
+        assert!((magnification_target(48, 1.5, 100.0, 100.0) - 76.8).abs() < 0.01);
+        assert_eq!(magnification_target(48, 0.5, 1000.0, 100.0), 48.0);
+        // §3.7 spring 170/22 at 60 fps: reaches within 1 px
+        // of target quickly, settles exactly, no overshoot
+        // blow-up on a long frame.
+        let (mut x, mut v) = (48.0f64, 0.0f64);
+        let mut settled_at = None;
+        for frame in 0..120 {
+            let (nx, nv, settled) = spring_step(x, v, 72.0, 16.7);
+            x = nx; v = nv;
+            assert!(x < 80.0, "bounded overshoot, got {x}");
+            if settled { settled_at = Some(frame); break; }
+        }
+        assert!(settled_at.is_some(), "spring settles");
+        assert_eq!(x, 72.0);
+        assert!(settled_at.unwrap() < 60, "settles inside a second");
+        // A 250 ms hitch frame stays stable.
+        let (x2, _, _) = spring_step(48.0, 0.0, 72.0, 250.0);
+        assert!(x2.is_finite() && (40.0..90.0).contains(&x2));
+        // Neighbour falloff is monotonic in distance.
+        let near = magnification_target(48, 0.5, 124.0, 100.0);
+        let far = magnification_target(48, 0.5, 172.0, 100.0);
+        assert!(near > far && far > 48.0);
+    }
+
+    #[test]
+    fn force_quit_guards() {
+        assert_eq!(parse_proc_stat_pgid("123 (my app) S 1 456 456 0"), Some(456));
+        assert_eq!(parse_proc_stat_pgid("123 (weird)name) R 7 89 89"), Some(89));
+        assert_eq!(parse_proc_stat_pgid("garbage"), None);
+        assert_eq!(force_quit_pgid(500, 500, 100, 100), Some(500));
+        assert_eq!(force_quit_pgid(1, 1, 100, 100), None, "never init");
+        assert_eq!(force_quit_pgid(100, 100, 100, 100), None, "never self");
+        assert_eq!(force_quit_pgid(500, 100, 100, 100), None, "never own group");
+        assert_eq!(force_quit_pgid(0, -1, 100, 100), None, "no pid, no kill");
     }
 }
