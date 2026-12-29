@@ -785,6 +785,9 @@ pub struct Metrics {
     /// the content column (labels/search hidden,
     /// page icons stay clickable).
     pub settings_sidebar_rail_width: i32,
+    /// Phase 2 Appearance: Settings sidebar icon tile
+    /// size (20 small / 24 medium / 28 large, §4.2.11).
+    pub sidebar_icon_size: i32,
     /// v0.0.20 focus/cursor/grouped-card tokens: ring inset from
     /// the control rect, divider grab half-width, cursor logical
     /// names per hit kind, Settings grouped-card geometry.
@@ -1430,10 +1433,11 @@ impl Default for Metrics {
             fonts_collections_top: 42,
             sidebar_min_width: 140,
             sidebar_max_width: 420,
-            settings_sidebar_min_width: 160,
-            settings_sidebar_max_width: 340,
+            settings_sidebar_min_width: 180,
+            settings_sidebar_max_width: 320,
             settings_content_min_width: 352,
             settings_sidebar_rail_width: 56,
+            sidebar_icon_size: 24,
             focus_ring_inset: 2,
             divider_grab_half_width: 4,
             cursor_default: "left_ptr".into(),
@@ -1512,7 +1516,7 @@ impl Default for Metrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Theme {
     pub name: String,
-    pub mode: String, // "light" | "dark" | "high-contrast"
+    pub mode: String, // "light" | "dark" | "auto" | "high-contrast"
     pub icon_theme: String,
     pub cursor_theme: String,
     pub cursor_size: i32,
@@ -1747,8 +1751,36 @@ pub fn apply_accessibility(theme: &mut Theme, m: &Metrics) {
     }
 }
 
+/// Phase 2: Auto appearance resolution — Light from
+/// 07:00 to 19:00 local, Dark otherwise (no sunrise
+/// service is claimed; the schedule is stated in
+/// Settings). Pure given minutes-since-midnight.
+pub fn auto_mode_at(local_minutes: i64) -> &'static str {
+    if (7 * 60..19 * 60).contains(&local_minutes) { "light" } else { "dark" }
+}
+
 impl Theme {
+    /// Effective palette mode right now ("auto" resolves
+    /// by local time; anything else is itself).
+    pub fn resolved_mode(&self) -> &str {
+        if self.mode == "auto" {
+            auto_mode_at(markhor_core::local_minutes().unwrap_or(12 * 60))
+        } else {
+            &self.mode
+        }
+    }
+
     pub fn builtin(mode: &str) -> Theme {
+        if mode == "auto" {
+            // Palette of the currently-resolved mode, but
+            // the stored mode stays "auto" so LiveTheme
+            // can flip it at the schedule boundary.
+            let resolved = auto_mode_at(
+                markhor_core::local_minutes().unwrap_or(12 * 60));
+            let mut t = Theme::builtin(resolved);
+            t.mode = "auto".into();
+            return t;
+        }
         match mode {
             "dark" => Theme {
                 name: "Markhor Dark".into(),
@@ -1929,6 +1961,17 @@ impl Theme {
             .unwrap_or("light")
             .to_string();
         let mut base = Theme::builtin(&mode);
+        // Phase 2 Auto: the stored [colors] are the palette
+        // of whichever mode was resolved when last saved;
+        // merging them over the newly-resolved base would
+        // pin Auto to that palette forever. In auto the
+        // resolved builtin palette (accent/selection
+        // re-applied below from the file) wins.
+        let auto_accent = if mode == "auto" {
+            let c = t.get("colors").and_then(|v| v.as_table());
+            (c.and_then(|c| c.get("accent")).and_then(|v| v.as_str()).map(|v| v.to_string()),
+             c.and_then(|c| c.get("selection")).and_then(|v| v.as_str()).map(|v| v.to_string()))
+        } else { (None, None) };
         // 2026-12-20 audit S17-001: DEEP merge, one top-level
         // key at a time. The shallow merge replaced the whole
         // [colors] table, so a hand-edited partial
@@ -1953,6 +1996,9 @@ impl Theme {
         let file_json = serde_json::to_value(&t).unwrap_or_default();
         if let Some(fo) = file_json.as_object() {
             for (k, v) in fo {
+                if mode == "auto" && matches!(k.as_str(), "colors" | "gtk_theme" | "name") {
+                    continue;
+                }
                 let mut cand = serde_json::to_value(&base).unwrap_or_default();
                 if let Some(obj) = cand.as_object_mut() {
                     match obj.get_mut(k) {
@@ -1971,6 +2017,8 @@ impl Theme {
                 }
             }
         }
+        if let Some(a) = auto_accent.0 { base.colors.accent = a; }
+        if let Some(sel) = auto_accent.1 { base.colors.selection = sel; }
         Some(base)
     }
 
@@ -2009,6 +2057,10 @@ pub struct LiveTheme {
     theme_mtime: Option<std::time::SystemTime>,
     metrics_mtime: Option<std::time::SystemTime>,
     last_poll: std::time::Instant,
+    /// Phase 2 Auto: palette mode currently applied, so
+    /// poll() flips Light/Dark at 07:00/19:00 with no
+    /// file change.
+    auto_applied: String,
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -2021,6 +2073,7 @@ impl LiveTheme {
         let metrics = theme.metrics();
         apply_accessibility(&mut theme, &metrics);
         LiveTheme {
+            auto_applied: theme.resolved_mode().to_string(),
             theme_mtime: mtime(&markhor_core::config_file("theme.toml")),
             metrics_mtime: mtime(&markhor_core::config_file("metrics.toml")),
             theme,
@@ -2058,10 +2111,13 @@ impl LiveTheme {
         self.last_poll = std::time::Instant::now();
         let tm = mtime(&markhor_core::config_file("theme.toml"));
         let mm = mtime(&markhor_core::config_file("metrics.toml"));
-        if tm != self.theme_mtime || mm != self.metrics_mtime {
+        let auto_flip = self.theme.mode == "auto"
+            && self.theme.resolved_mode() != self.auto_applied;
+        if tm != self.theme_mtime || mm != self.metrics_mtime || auto_flip {
             self.theme_mtime = tm;
             self.metrics_mtime = mm;
             self.theme = Theme::load();
+            self.auto_applied = self.theme.resolved_mode().to_string();
             self.metrics = self.theme.metrics();
             apply_accessibility(&mut self.theme, &self.metrics);
             self.generation = self.generation.wrapping_add(1);
@@ -2284,6 +2340,38 @@ mod tests {
     fn builtin_modes() {
         assert_eq!(Theme::builtin("dark").mode, "dark");
         assert_eq!(Theme::builtin("anything").mode, "light");
+    }
+
+    #[test]
+    fn auto_mode_resolves_by_local_time() {
+        // Phase 2 (§4.2.11): Light 07:00-19:00, Dark else.
+        assert_eq!(auto_mode_at(6 * 60 + 59), "dark");
+        assert_eq!(auto_mode_at(7 * 60), "light");
+        assert_eq!(auto_mode_at(18 * 60 + 59), "light");
+        assert_eq!(auto_mode_at(19 * 60), "dark");
+        assert_eq!(auto_mode_at(0), "dark");
+        // Stored mode stays "auto"; palette is the resolved one.
+        let t = Theme::builtin("auto");
+        assert_eq!(t.mode, "auto");
+        assert_eq!(t.colors.background,
+            Theme::builtin(t.resolved_mode()).colors.background);
+        // A saved dark palette must not pin Auto: resolved
+        // palette wins, accent/selection survive.
+        let t = Theme::from_file_text(
+            "mode = \"auto\"\n[colors]\nbackground = \"#1e1e1e\"\naccent = \"#ff375f\"\n").unwrap();
+        assert_eq!(t.mode, "auto");
+        assert_eq!(t.colors.background,
+            Theme::builtin(t.resolved_mode()).colors.background);
+        assert_eq!(t.colors.accent, "#ff375f");
+    }
+
+    #[test]
+    fn phase2_settings_sidebar_metrics() {
+        // Plan §3.4/§4.1: sidebar resizable 180-320.
+        let m = Metrics::default();
+        assert_eq!(m.settings_sidebar_min_width, 180);
+        assert_eq!(m.settings_sidebar_max_width, 320);
+        assert_eq!(m.sidebar_icon_size, 24);
     }
 
     #[test]

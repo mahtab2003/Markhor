@@ -177,16 +177,22 @@ check "login-field"   '"input_style"'                 crates/markhor-lock/src/ma
 check "login-chips"   '"show_keyboard"'               crates/markhor-lock/src/main.rs 'keyboard_label'
 check "login-ground"  '"background"'                  crates/markhor-lock/src/main.rs 'paint_login_ground'
 
+# Redesign Phase 2 controls: highlight colour, sidebar
+# icon size, toolbar back/forward navigation.
+check "highlight:"    'strip_prefix("highlight:")'     crates/markhor-theme/src/lib.rs 'selection'
+check "sidebar-icon:" 'strip_prefix("sidebar-icon:")'  crates/markhor-settings/src/main.rs 'sidebar_icon_size'
+check "nav:back"      '"nav:back"'                     crates/markhor-settings/src/main.rs 'nav_back'
+
 # The sidebar page list itself: every PAGES id must have a renderer
 # (appearance/keyboard/about are dedicated; the rest go through
 # page_placeholder's match — assert each id appears there or in draw).
-for id in theme-editor accessibility login-items default-apps control-center appearance motion desktop-dock panel-items network bluetooth sound displays keyboard mouse scrolling battery privacy lockscreen login-screen notifications spotlight users about; do
+for id in wifi theme-editor accessibility login-items default-apps control-center appearance motion desktop-dock panel-items network bluetooth sound displays keyboard mouse scrolling battery privacy lockscreen login-screen notifications spotlight users about general wallpaper screen-saver focus date-time language software-update storage printers; do
     if ! grep -q "\"$id\"" crates/markhor-settings/src/main.rs; then
         echo "WIRING_FAIL: settings page '$id' missing"
         FAIL=1
     fi
 done
-echo "WIRING_OK: pages=22"
+echo "WIRING_OK: pages=34"
 
 # Item P2 (v0.0.14): text-scale coverage — every UI font size in
 # the tree must route through the theme text tokens, or be
@@ -197,4 +203,4 @@ if ! sh "$(dirname "$0")/audit-text-scale.sh" >/dev/null; then
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1
-echo "SETTINGS_WIRING_OK controls=112 pages=24"
+echo "SETTINGS_WIRING_OK controls=115 pages=34"

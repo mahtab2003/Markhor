@@ -11,6 +11,8 @@ use x11rb::protocol::Event;
 
 use markhor_theme::{LiveTheme, MotionKind, Rgba, Theme};
 
+mod registry;
+
 type Conn = markhor_x11::Conn;
 
 #[derive(Clone)]
@@ -31,6 +33,11 @@ struct Settings {
     icons: markhor_render::IconCache,
     glyphs: markhor_render::GlyphCache,
     page: String,
+    /// Phase 2 toolbar back/forward history (§4.1).
+    nav_back: Vec<String>,
+    nav_fwd: Vec<String>,
+    /// Profile card display name (read once at start).
+    profile_name: String,
     /// v0.1.4 stage 2 motion: page fade+rise, modal/panel
     /// fade, switch knob (action, new state, entrance,
     /// content strip), last painted switch states.
@@ -312,6 +319,9 @@ struct Settings {
     lines_key: String,
     /// Phase1: throttle for slow-draw timing log.
     draw_log_at: Option<std::time::Instant>,
+    /// Phase 2 scroll evidence: recent draw durations
+    /// (microseconds), p95 logged every 120 frames.
+    frame_us: Vec<u32>,
     /// Phase1 network edit: DNS servers field for
     /// the active connection (nmcli ipv4.dns).
     net_dns: String,
@@ -523,7 +533,8 @@ fn page_glyph(id: &str) -> Option<&'static str> {
         "motion" => "lucide:wind",
         "desktop-dock" => "lucide:app-window",
         "panel-items" => "lucide:panel-top",
-        "network" => "lucide:wifi",
+        "wifi" => "lucide:wifi",
+        "network" => "lucide:repeat-2",
         "bluetooth" => "lucide:bluetooth",
         "sound" => "lucide:volume-2",
         "displays" => "lucide:monitor",
@@ -555,42 +566,89 @@ fn page_glyph(id: &str) -> Option<&'static str> {
     })
 }
 
-const PAGES: &[(&str, &str, &str)] = &[
-    // (id, label, tile colour) — macOS System Settings order-ish.
-    ("general", "General", "#8e8e93"),
-    ("appearance", "Appearance", "#1c1c1e"),
-    ("theme-editor", "Theme Editor", "#ff6482"),
-    ("wallpaper", "Wallpaper", "#64d2ff"),
-    ("screen-saver", "Screen Saver", "#5e5ce6"),
-    ("focus", "Focus", "#bf5af2"),
-    ("motion", "Motion & Animation", "#ff9f0a"),
-    ("desktop-dock", "Desktop & Dock", "#5e5ce6"),
-    ("panel-items", "Menu Bar", "#ff9500"),
-    ("control-center", "Control Hub", "#0a84ff"),
-    ("network", "Network", "#0a84ff"),
-    ("bluetooth", "Bluetooth", "#0a84ff"),
-    ("sound", "Sound", "#ff453a"),
-    ("displays", "Displays", "#64d2ff"),
-    ("keyboard", "Keyboard", "#ac8e68"),
-    ("mouse", "Mouse & Trackpad", "#30d158"),
-    ("scrolling", "Scrolling & Pagination", "#64d2ff"),
-    ("battery", "Battery", "#30d158"),
-    ("privacy", "Privacy & Security", "#ff9f0a"),
-    ("accessibility", "Accessibility", "#0a84ff"),
-    ("lockscreen", "Lock Screen", "#ffd60a"),
-    ("login-screen", "Login Screen", "#5e5ce6"),
-    ("notifications", "Notifications", "#ff453a"),
-    ("spotlight", "Moonlight", "#30d158"),
-    ("users", "Users", "#bf5af2"),
-    ("login-items", "Login Items", "#30d158"),
-    ("default-apps", "Default Apps", "#bf5af2"),
-    ("printers", "Printers & Scanners", "#8e8e93"),
-    ("date-time", "Date & Time", "#ff9f0a"),
-    ("language", "Language & Region", "#0a84ff"),
-    ("software-update", "Software Update", "#30d158"),
-    ("storage", "Storage", "#ac8e68"),
-    ("about", "About", "#64d2ff"),
+/// Phase 2 (§4.2): macOS System Settings order.
+/// (id, label, tile colour, parent) — parent = Some(..)
+/// folds the page under that sidebar section as a
+/// sub-page (reachable from the parent page's nav rows
+/// and from search); None = top-level sidebar row.
+/// Screen Time and Internet Accounts are absent: no
+/// real backend exists for them, and a section without
+/// one is hidden, never greyed (§4.2). Printers stays:
+/// CUPS wiring is real. Trackpad controls live on the
+/// Mouse page (libinput), shown only when present.
+const PAGES: &[(&str, &str, &str, Option<&str>)] = &[
+    ("wifi", "Wi-Fi", "#0a84ff", None),
+    ("bluetooth", "Bluetooth", "#0a84ff", None),
+    ("network", "Network", "#5e5ce6", None),
+    ("notifications", "Notifications", "#ff453a", None),
+    ("sound", "Sound", "#ff453a", None),
+    ("focus", "Focus", "#bf5af2", None),
+    ("general", "General", "#8e8e93", None),
+    ("about", "About", "#64d2ff", Some("general")),
+    ("software-update", "Software Update", "#30d158", Some("general")),
+    ("storage", "Storage", "#ac8e68", Some("general")),
+    ("date-time", "Date & Time", "#ff9f0a", Some("general")),
+    ("language", "Language & Region", "#0a84ff", Some("general")),
+    ("login-items", "Login Items", "#30d158", Some("general")),
+    ("default-apps", "Default Apps", "#bf5af2", Some("general")),
+    ("accessibility", "Accessibility", "#0a84ff", None),
+    ("motion", "Motion & Animation", "#ff9f0a", Some("accessibility")),
+    ("scrolling", "Scrolling & Pagination", "#64d2ff", Some("accessibility")),
+    ("appearance", "Appearance", "#1c1c1e", None),
+    ("theme-editor", "Theme Editor", "#ff6482", Some("appearance")),
+    ("desktop-dock", "Desktop & Dock", "#5e5ce6", None),
+    ("panel-items", "Menu Bar", "#ff9500", Some("desktop-dock")),
+    ("control-center", "Control Hub", "#0a84ff", Some("desktop-dock")),
+    ("spotlight", "Moonlight", "#30d158", Some("desktop-dock")),
+    ("displays", "Displays", "#64d2ff", None),
+    ("wallpaper", "Wallpaper", "#64d2ff", None),
+    ("screen-saver", "Screen Saver", "#5e5ce6", None),
+    ("battery", "Battery", "#30d158", None),
+    ("lockscreen", "Lock Screen", "#ffd60a", None),
+    ("login-screen", "Login Screen", "#5e5ce6", Some("lockscreen")),
+    ("privacy", "Privacy & Security", "#ff9f0a", None),
+    ("users", "Users & Groups", "#bf5af2", None),
+    ("keyboard", "Keyboard", "#ac8e68", None),
+    ("mouse", "Mouse", "#30d158", None),
+    ("printers", "Printers & Scanners", "#8e8e93", None),
 ];
+
+/// Parent sidebar section of a page (itself when
+/// top-level). Sidebar selection highlights the parent
+/// while a sub-page is open (§4.1).
+fn page_parent(id: &str) -> &str {
+    PAGES.iter().find(|(p, _, _, _)| *p == id)
+        .and_then(|(_, _, _, parent)| *parent)
+        .unwrap_or(id)
+}
+
+fn page_label(id: &str) -> &str {
+    PAGES.iter().find(|(p, _, _, _)| *p == id)
+        .map(|(_, l, _, _)| *l).unwrap_or(id)
+}
+
+/// Sidebar row visibility: top-level sections always;
+/// sub-pages only while searching (they are reached
+/// from their parent section otherwise, §4.1/§4.2).
+fn sidebar_visible(id: &str, label: &str, parent: Option<&str>, q: &str) -> bool {
+    page_matches(id, label, q) && (!q.is_empty() || parent.is_none())
+}
+
+/// §4.1 group gap before these sections (macOS groups:
+/// connectivity/notifications, then General…, then
+/// Keyboard/Mouse/Printers). 16 px, on the §3.1 scale.
+fn sidebar_group_gap(id: &str, q: &str) -> i32 {
+    if q.is_empty() && matches!(id, "general" | "keyboard") { 16 } else { 0 }
+}
+
+/// Sub-pages folded under a section, in PAGES order.
+fn sub_pages(parent: &str) -> Vec<&'static str> {
+    PAGES.iter()
+        .filter(|(_, _, _, p)| *p == Some(parent))
+        .map(|(id, _, _, _)| *id)
+        .collect()
+}
+
 
 /// v0.0.214: settings search keywords per page so
 /// searching a control name (wifi, volume, timezone,
@@ -598,7 +656,8 @@ const PAGES: &[(&str, &str, &str)] = &[
 /// label. Pure.
 fn page_keywords(id: &str) -> &'static str {
     match id {
-        "network" => "wifi wi-fi ethernet internet ssid connect password hotspot vpn ip address",
+        "wifi" => "wifi wi-fi wireless internet ssid connect password hotspot",
+        "network" => "ethernet internet vpn ip address dns proxy connection",
         "bluetooth" => "pair connect headset speaker keyboard mouse device power scan discoverable trust forget battery",
         "sound" => "volume mute speaker output sink headphones audio bell microphone input balance port alert app",
         "displays" => "brightness resolution scaling monitor screen refresh revert rotation arrange mirror primary hz",
@@ -622,8 +681,12 @@ fn page_keywords(id: &str) -> &'static str {
 }
 
 fn page_matches(id: &str, label: &str, q: &str) -> bool {
+    // §4.5: search reads the control registry as well as
+    // page labels/keywords, so "genie" or "wireless"
+    // finds the section that owns the control.
     q.is_empty() || label.to_lowercase().contains(q) || id.contains(q)
         || page_keywords(id).contains(q)
+        || registry::sections_matching(q).contains(&id)
 }
 
 /// v0.0.70 sidebar scrollbar. Audit: the sidebar offset
@@ -638,13 +701,54 @@ fn page_matches(id: &str, label: &str, q: &str) -> bool {
 /// existing draw clamp), the track spans that viewport.
 /// One geometry helper shared by painting and the press
 /// hit-test, shared appkit scrollbar math.
-const SIDEBAR_LIST_TOP: i32 = 80;
-/// Font20 audit: the search field grows with text but
-/// the list top was fixed at 80, so Search painted
-/// over General. List starts below the field, always.
+/// Phase 2 (§4.1): profile card header (avatar 40 at
+/// y=12, name + "Markhor Account"), list below it.
+/// Search moved to the unified toolbar.
 fn sidebar_list_top(m: &markhor_theme::Metrics) -> i32 {
-    SIDEBAR_LIST_TOP.max(sidebar_search_y(m) + m.field_height
-        + m.spacing_xs + 3)
+    let name_lines = 2 * (m.font_size * m.line_height_factor).ceil() as i32;
+    12 + 40.max(name_lines) + m.spacing_md
+}
+
+/// Phase 2 (§3.4/§4.1): unified toolbar height. The
+/// traffic lights stay WM-drawn in the titlebar above;
+/// this band carries back/forward, section title and
+/// the 240 px search field.
+const TOOLBAR_H: i32 = 52;
+
+fn toolbar_search_rect(w: i32, swd: i32, m: &markhor_theme::Metrics)
+    -> (i32, i32, i32, i32) {
+    let avail = (w - swd - 88 - m.spacing_lg).max(0);
+    let fw = 240.min(avail);
+    (w - m.spacing_lg - fw, (TOOLBAR_H - m.field_height) / 2,
+     fw, m.field_height)
+}
+
+fn toolbar_nav_rects(swd: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    ((swd + 16, (TOOLBAR_H - 28) / 2, 28, 28),
+     (swd + 48, (TOOLBAR_H - 28) / 2, 28, 28))
+}
+
+/// Profile display name: passwd GECOS for $USER, else
+/// the capitalised username (demo USER=alex -> "Alex").
+/// Read once at startup, never in the paint path.
+fn profile_display_name() -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.len() > 4 && f[0] == user {
+                let gecos = f[4].split(',').next().unwrap_or("").trim();
+                if !gecos.is_empty() {
+                    return gecos.to_string();
+                }
+            }
+        }
+    }
+    let mut chars = user.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "User".into(),
+    }
 }
 fn sidebar_bubble_h(m: &markhor_theme::Metrics) -> i32 {
     (sidebar_row_pitch(m) - 4).max(20)
@@ -658,7 +762,10 @@ fn status_band_h(m: &markhor_theme::Metrics) -> i32 {
             + m.spacing_sm)
     } else { m.status_band_height }
 }
-fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
+fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 {
+    // §4.1 sidebar row height 36 (bubble 32).
+    (m.sidebar_row_height + 4).max(36)
+}
 
 /// v0.0.237: sidebar width the longest page label
 /// needs whole, from the same list_row_layout the
@@ -666,7 +773,8 @@ fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
 /// chrome; label_w is measured live in draw()).
 /// Pure given the measured label width.
 fn sidebar_label_need(m: &markhor_theme::Metrics, label_w: i32) -> i32 {
-    let row = markhor_render::list_row_layout(m, 0.0, 0.0, 1000.0, 28.0, true, 20.0);
+    let row = markhor_render::list_row_layout(m, 0.0, 0.0, 1000.0, 32.0, true,
+        m.sidebar_icon_size.clamp(16, 28) as f64);
     label_w.max(0) + (1000.0 - row.text_max_w).ceil() as i32
 }
 
@@ -840,17 +948,6 @@ fn settings_lines_geometry(content_w: i32, sidebar_w: i32, spacing_sm: i32, spac
 /// never truncated to fit. Unchanged at the default
 /// text size on every page except where the label
 /// already overlapped.
-/// v0.0.160: sidebar search field top: the fixed 42
-/// at the default text size, shifted below the
-/// measured heading line at font_size 17 (the
-/// "Settings" heading ink overlapped the field).
-/// The field (28 tall) still ends above the list
-/// top (80) at font_size 17 (44 + 28 = 72).
-fn sidebar_search_y(m: &markhor_theme::Metrics) -> i32 {
-    42.max(14 + (m.heading_font_size * m.line_height_factor).ceil() as i32
-        + m.spacing_xs)
-}
-
 fn control_col_off(ctx: &cairo::Context, labels: &[&str], default_off: i32, m: &markhor_theme::Metrics) -> i32 {
     let widest = labels.iter()
         .map(|l| markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, l).0.ceil() as i32)
@@ -1458,9 +1555,12 @@ fn heading_y(m: &markhor_theme::Metrics) -> i32 {
 /// from the sidebar / window edge; default exact:
 /// sidebar+8+16 = sidebar+24). Pure.
 fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
+    // §4.1: content max width 640, centred in the pane.
     let cx = swd + m.spacing_sm.max(0) + m.grouped_card_inset.max(0);
-    (cx, (w - cx - m.grouped_card_inset.max(0)
-        - m.spacing_sm.max(0)).max(0))
+    let avail = (w - cx - m.grouped_card_inset.max(0)
+        - m.spacing_sm.max(0)).max(0);
+    let cw = avail.min(640);
+    (cx + (avail - cw) / 2, cw)
 }
 /// v0.0.227 status sanitiser: collapse every run of
 /// whitespace (incl. the blank line in pkexec stderr
@@ -1514,7 +1614,7 @@ fn content_viewport(w: i32, h: i32, swd: i32, m: &markhor_theme::Metrics) -> Con
     // inside it (content_column). Default exact:
     // card_x = swd+8, content x = swd+24.
     let (cx, cw) = content_column(w, swd, m);
-    let gy = m.grouped_card_top;
+    let gy = TOOLBAR_H + m.spacing_sm.max(0);
     // Card bottom stays above the status band
     // (status_band_height token, was literal 40).
     let gh = (h - status_band_h(m).max(0) - m.spacing_sm - gy).max(0);
@@ -5439,7 +5539,7 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
 /// Pages painted from HostSnap in v0.0.231.
 fn host_snap_page(page: &str) -> bool {
     matches!(page, "storage" | "bluetooth" | "displays" | "sound"
-        | "network" | "battery" | "users" | "date-time"
+        | "network" | "wifi" | "battery" | "users" | "date-time"
         | "printers" | "keyboard" | "mouse" | "general"
         | "privacy")
 }
@@ -5611,7 +5711,7 @@ impl Settings {
     fn visible_page_count(&self) -> usize {
         let q = self.search.to_lowercase();
         PAGES.iter()
-            .filter(|(id, label, _)| page_matches(id, label, &q))
+            .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q))
             .count()
     }
 
@@ -6040,7 +6140,8 @@ impl Settings {
                 if self.sidebar_label_key != key {
                     self.sidebar_label_key = key;
                     self.sidebar_label_w = PAGES.iter()
-                        .map(|(_, label, _)| markhor_render::text_size(
+                        .filter(|(_, _, _, parent)| parent.is_none())
+                        .map(|(_, label, _, _)| markhor_render::text_size(
                             &ctx, &m.font_family, m.font_size,
                             markhor_render::Weight::Normal, label).0.ceil() as i32)
                         .max().unwrap_or(0);
@@ -6108,10 +6209,11 @@ impl Settings {
         let visible: Vec<usize> = PAGES
             .iter()
             .enumerate()
-            .filter(|(_, (id, label, _))| page_matches(id, label, &q))
+            .filter(|(_, (id, label, _, parent))| sidebar_visible(id, label, *parent, &q))
             .map(|(i, _)| i)
             .collect();
-        let max_scroll = (visible.len() as i32 * sidebar_row_pitch(&m) - (h - sidebar_list_top(&m) - 4)).max(0);
+        let gaps: i32 = visible.iter().map(|&pi| sidebar_group_gap(PAGES[pi].0, &q)).sum();
+        let max_scroll = (visible.len() as i32 * sidebar_row_pitch(&m) + gaps - (h - sidebar_list_top(&m) - 4)).max(0);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_scroll);
         // v0.0.180: content scroll clamp against the
         // card viewport (see content_viewport).
@@ -6257,12 +6359,27 @@ impl Settings {
             common(&|_| {}),
         ));
         {
-            let (search, search_c, focus) = (self.search.clone(), self.search_c, self.focus_search);
+            let profile = self.profile_name.clone();
             specs.push(NodeSpec::new(
                 10,
                 Bounds::new(0, 0, swd, sidebar_list_top(&m)),
                 common(&move |v: &mut VersionBuilder| {
-                    v.str(&search).u64(search_c as u64).bool(focus);
+                    v.str(&profile);
+                }),
+            ));
+        }
+        {
+            // Phase 2 unified toolbar (node 15).
+            let (search, search_c, focus) = (self.search.clone(), self.search_c, self.focus_search);
+            let (label, can_back, can_fwd) = (
+                page_label(&self.page).to_string(),
+                !self.nav_back.is_empty(), !self.nav_fwd.is_empty());
+            specs.push(NodeSpec::new(
+                15,
+                Bounds::new(swd, 0, (w - swd).max(0), TOOLBAR_H),
+                common(&move |v: &mut VersionBuilder| {
+                    v.str(&search).u64(search_c as u64).bool(focus)
+                        .str(&label).bool(can_back).bool(can_fwd);
                 }),
             ));
         }
@@ -6273,22 +6390,37 @@ impl Settings {
         // search field, sidebar rows, content controls).
         // v0.0.235: no search field on the icon rail
         // (it cannot fit; widening restores it).
-        let mut side_hits: Vec<Hit> = if self.sidebar_rail(&m) {
-            Vec::new()
-        } else {
-            vec![Hit {
-                x: 12,
-                y: sidebar_search_y(&self.theme.metrics),
-                w: swd - 24,
-                h: m.field_height,
-                action: "field:search".into(),
-            }]
-        };
+        let mut side_hits: Vec<Hit> = Vec::new();
+        if !self.sidebar_rail(&m) {
+            // Profile card -> Users & Groups.
+            side_hits.push(Hit {
+                x: 8, y: 8, w: (swd - 16).max(0),
+                h: sidebar_list_top(&m) - 16,
+                action: "page:users".into(),
+            });
+            let (sx, sy, sw2, sh2) = toolbar_search_rect(w, swd, &m);
+            if sw2 > 0 {
+                side_hits.push(Hit {
+                    x: sx, y: sy, w: sw2, h: sh2,
+                    action: "field:search".into(),
+                });
+            }
+            let (back, fwd) = toolbar_nav_rects(swd);
+            if !self.nav_back.is_empty() {
+                side_hits.push(Hit { x: back.0, y: back.1, w: back.2,
+                    h: back.3, action: "nav:back".into() });
+            }
+            if !self.nav_fwd.is_empty() {
+                side_hits.push(Hit { x: fwd.0, y: fwd.1, w: fwd.2,
+                    h: fwd.3, action: "nav:forward".into() });
+            }
+        }
         self.frame_rows.clear();
         let mut y = sidebar_list_top(&m) - self.sidebar_scroll;
         let bubble_h = sidebar_bubble_h(&m);
         for &pi in &visible {
-            let (id, label, color) = PAGES[pi];
+            let (id, label, color, _) = PAGES[pi];
+            y += sidebar_group_gap(id, &q);
             if y - 3 + bubble_h > sidebar_list_top(&m) - 3 && y - 3 < h {
                 // Clip the row node to the sidebar viewport so a
                 // cached raster moving under scroll never paints
@@ -6298,7 +6430,7 @@ impl Settings {
                 let bottom = (y - 3 + bubble_h).min(h);
                 if bottom > top {
                     let clip_top = top - (y - 3);
-                    let selected = self.page == id;
+                    let selected = page_parent(&self.page) == id;
                     let version = common(&move |v: &mut VersionBuilder| {
                         v.str(id).str(label).str(color).bool(selected).i32(clip_top);
                     });
@@ -6469,6 +6601,18 @@ impl Settings {
         // Phase1 timing evidence: log slow frames
         // (throttled to 1/s) so scroll cost is
         // measurable on real hardware, not guessed.
+        self.frame_us.push(draw_started.elapsed().as_micros() as u32);
+        if self.frame_us.len() >= 120 {
+            let mut sorted = self.frame_us.clone();
+            sorted.sort_unstable();
+            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+            let max = *sorted.last().unwrap_or(&0);
+            println!("SETTINGS_FRAME_P95 page={} frames={} p95_us={} max_us={}",
+                self.page, sorted.len(), p95, max);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            self.frame_us.clear();
+        }
         let draw_ms = draw_started.elapsed().as_millis();
         if draw_ms >= 16
             && self.draw_log_at.map(|at| at.elapsed().as_secs() >= 1)
@@ -6496,21 +6640,43 @@ impl Settings {
                 let _ = ctx.fill();
             }
             3 => {
-                markhor_render::fill_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.card_radius, t.colors.c(&t.colors.surface));
-                markhor_render::stroke_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.card_radius, t.colors.c(&t.colors.border).with_alpha(m.grouped_separator_alpha), 1.0);
+                // §3.4 grouped card radius 10.
+                markhor_render::fill_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.radius_lg, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.radius_lg, t.colors.c(&t.colors.border).with_alpha(m.grouped_separator_alpha), 1.0);
             }
             10 => {
+                // Phase 2 profile card (§4.1): avatar 40,
+                // name semibold, "Markhor Account" — a
+                // local account, no cloud claim.
+                let (fill, ink) = t.colors.accent_pair();
+                let initial = self.profile_name.chars().next()
+                    .unwrap_or('U').to_uppercase().to_string();
                 if self.sidebar_rail(m) {
-                    // v0.0.235 rail header: centred search
-                    // glyph only (heading/field hidden).
-                    let _ = self.glyphs.draw(ctx, "lucide:search",
-                        (nw as f64 - 16.0) / 2.0, 42.0, 16.0,
-                        t.colors.c(&t.colors.text_secondary));
+                    let ax = (nw as f64 - 40.0) / 2.0;
+                    ctx.arc(ax + 20.0, 32.0, 20.0, 0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, fill);
+                    let _ = ctx.fill();
+                    markhor_render::draw_text_box_vcenter(ctx, ax, 12.0, 40.0, 40.0,
+                        &m.font_family, m.heading_font_size + 4.0, markhor_render::Weight::Bold,
+                        ink, &initial, true);
                 } else {
-                    markhor_render::draw_text_box(ctx, 16.0, 14.0, (nw - 16 - m.spacing_lg).max(0) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Settings", false);
-                    let mut hits_tmp = markhor_appkit::Hits::default();
-                    let search = self.search.clone();
-                    markhor_appkit::text_field(ctx, &mut hits_tmp, 12, sidebar_search_y(m), nw - 24, &search, self.search_c, self.focus_search, "Search", "field:search", m, t);
+                    ctx.arc(32.0, 32.0, 20.0, 0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, fill);
+                    let _ = ctx.fill();
+                    markhor_render::draw_text_box_vcenter(ctx, 12.0, 12.0, 40.0, 40.0,
+                        &m.font_family, m.heading_font_size + 4.0, markhor_render::Weight::Bold,
+                        ink, &initial, true);
+                    let tx = 64.0;
+                    let tw = (nw as f64 - tx - 12.0).max(0.0);
+                    markhor_render::draw_text_box(ctx, tx, 16.0, tw,
+                        &m.font_family, m.font_size + 2.0,
+                        markhor_render::Weight::Semibold,
+                        t.colors.c(&t.colors.text), &self.profile_name, false);
+                    markhor_render::draw_text_box(ctx, tx, 36.0, tw,
+                        &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text_secondary),
+                        "Markhor Account", false);
                 }
             }
             11 => {
@@ -6562,6 +6728,46 @@ impl Settings {
                     let _ = ctx.fill();
                 }
                 let _ = vp;
+            }
+            15 => {
+                // Phase 2 unified toolbar (§4.1): back/
+                // forward chevrons, section title 15
+                // semibold, search 240 right-aligned.
+                // Node-local coords: x=0 is the sidebar edge.
+                let swd = self.eff_sidebar_w(m);
+                markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
+                ctx.rectangle(0.0, (TOOLBAR_H - 1) as f64, nw as f64, 1.0);
+                let _ = ctx.fill();
+                let (back, fwd) = toolbar_nav_rects(0);
+                for (rect, glyph, enabled) in [
+                    (back, "lucide:chevron-left", !self.nav_back.is_empty()),
+                    (fwd, "lucide:chevron-right", !self.nav_fwd.is_empty()),
+                ] {
+                    let col = if enabled {
+                        t.colors.c(&t.colors.text)
+                    } else {
+                        t.colors.c(&t.colors.text_secondary).with_alpha(0.45)
+                    };
+                    let _ = self.glyphs.draw(ctx, glyph,
+                        (rect.0 + 6) as f64, (rect.1 + 6) as f64, 16.0, col);
+                }
+                let (sx, sy, sw2, _sh2) = toolbar_search_rect(self.w, swd, m);
+                let title_x = 88.0;
+                let title_w = ((sx - swd) as f64 - title_x - 12.0).max(0.0);
+                if title_w > 40.0 {
+                    markhor_render::draw_text_box_vcenter(ctx, title_x, 0.0,
+                        title_w, TOOLBAR_H as f64, &m.font_family, m.heading_font_size + 2.0,
+                        markhor_render::Weight::Semibold,
+                        t.colors.c(&t.colors.text),
+                        page_label(&self.page), false);
+                }
+                if sw2 > 0 {
+                    let mut hits_tmp = markhor_appkit::Hits::default();
+                    let search = self.search.clone();
+                    markhor_appkit::text_field(ctx, &mut hits_tmp,
+                        sx - swd, sy, sw2, &search, self.search_c,
+                        self.focus_search, "Search", "field:search", m, t);
+                }
             }
             20 => {
                 if !self.status.is_empty() {
@@ -6622,38 +6828,44 @@ impl Settings {
             }
             1000..=1999 => {
                 let Some(&(_, pi, y, top)) = self.frame_rows.iter().find(|(nid, _, _, _)| *nid == id) else { return };
-                let (pid, label, color) = PAGES[pi];
+                let (pid, label, color, _) = PAGES[pi];
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
                 ctx.translate(0.0, -(top as f64));
                 // v0.0.31 shared row layout (see git history).
-                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, sidebar_bubble_h(m) as f64, true, 20.0);
+                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, sidebar_bubble_h(m) as f64, true, m.sidebar_icon_size.clamp(16, 28) as f64);
                 // Selected row carries the page label, so the
                 // filled pair SOLID: raw accent at 0.85 alpha
                 // over the sidebar + white text failed WCAG
                 // (white on raw #0a84ff alone is 3.65:1, and
                 // the alpha lightened it further in light mode).
                 let (sel_fill, sel_ink) = t.colors.accent_pair();
-                if self.page == pid {
-                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, sel_fill);
+                if page_parent(&self.page) == pid {
+                    // §4.1 selected row radius 6.
+                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.radius_sm, sel_fill);
                 }
                 // v0.0.235 rail: icon centred, label
                 // hidden (bubble/hit unchanged).
                 let rail = self.sidebar_rail(m);
+                // §4.1 icon tile (Appearance sidebar icon
+                // size token, 20/24/28).
+                let tile = m.sidebar_icon_size.clamp(16, 28) as f64;
                 let icon_x = if rail {
-                    (nw as f64 - 20.0) / 2.0
+                    (nw as f64 - tile) / 2.0
                 } else { row.icon_x };
-                markhor_render::fill_rounded(ctx, icon_x, row.icon_y, 20.0, 20.0, m.radius_sm, Rgba::rgb(color));
+                let icon_y = row.bubble_y + (row.bubble_h - tile) / 2.0;
+                markhor_render::fill_rounded(ctx, icon_x, icon_y, tile, tile, m.radius_sm, Rgba::rgb(color));
                 if let Some(g) = page_glyph(pid) {
-                    if !self.glyphs.draw(ctx, g, icon_x + 3.5, row.icon_y + 3.5, 13.0, Rgba(1.0, 1.0, 1.0, 1.0))
+                    let gs = (tile - 8.0).max(10.0);
+                    if !self.glyphs.draw(ctx, g, icon_x + (tile - gs) / 2.0, icon_y + (tile - gs) / 2.0, gs, Rgba(1.0, 1.0, 1.0, 1.0))
                         && self.glyph_warned.insert(g)
                     {
                         markhor_core::log("markhor-settings", &format!("SETTINGS_GLYPH_MISSING page={} glyph={}", pid, g));
                     }
                 }
                 if !rail {
-                    let col = if self.page == pid { sel_ink } else { t.colors.c(&t.colors.text) };
+                    let col = if page_parent(&self.page) == pid { sel_ink } else { t.colors.c(&t.colors.text) };
                     markhor_render::draw_text_box_vcenter(ctx, row.text_x, row.bubble_y, row.text_max_w.max(40.0), row.bubble_h, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, label, false);
                 }
             }
@@ -6700,6 +6912,30 @@ impl Settings {
                     other => {
                         let other = other.to_string();
                         self.page_placeholder(ctx, cx, cw, m, t, &other)
+                    }
+                }
+                // Phase 2: sub-pages folded under this
+                // section stay reachable from the parent
+                // (General/Appearance already carry their
+                // own nav rows). Appended below the page's
+                // real content bottom, never over it.
+                if !matches!(page_id.as_str(), "general" | "appearance") {
+                    let subs = sub_pages(&page_id);
+                    if !subs.is_empty() {
+                        let hits_bottom = self.hits.iter()
+                            .map(|hh| hh.y + hh.h).max().unwrap_or(0);
+                        let mut ny = self.content_bottom.max(hits_bottom)
+                            + m.section_gap;
+                        self.row_label(ctx, cx, ny, m, t,
+                            &format!("More in {}", page_label(&page_id)));
+                        ny += m.sidebar_row_height;
+                        for sub in subs {
+                            self.button(ctx, cx, ny, cw.max(200),
+                                &format!("{}…", page_label(sub)), false,
+                                &format!("page:{}", sub), m, t);
+                            ny += m.form_row_height;
+                        }
+                        self.content_bottom = self.content_bottom.max(ny);
                     }
                 }
                 self.paint_band = None;
@@ -6917,12 +7153,15 @@ impl Settings {
         // v0.0.227: bound is the scaffold first row
         // (page_top), was a literal 48 from when the
         // first grouped row sat at 48.
+        // §3.2 large title 28 (section title), scaling
+        // gently with the text-size setting.
+        let size = (28.0 * (m.font_size / 11.0)).clamp(24.0, 34.0);
         let hy = if y <= 24 {
             (page_top(m)
-                - (m.title_font_size * m.line_height_factor).ceil() as i32
+                - (size * m.line_height_factor).ceil() as i32
                 - m.spacing_xs).clamp(8, y)
         } else { y };
-        markhor_render::draw_text_box(ctx, x as f64, hy as f64, max_w, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), text, false);
+        markhor_render::draw_text_box(ctx, x as f64, hy as f64, max_w, &m.font_family, size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), text, false);
     }
 
     fn row_label(&mut self, ctx: &cairo::Context, x: i32, y: i32, m: &markhor_theme::Metrics, t: &Theme, text: &str) {
@@ -7333,9 +7572,8 @@ impl Settings {
                 println!("SETTINGS_TE_WIDGET {} {}", kind, cfg.selected.join(","));
             }
         } else if let Some(page) = action.strip_prefix("te-goto:") {
-            self.page = page.to_string();
-            self.content_scroll = 0;
-            println!("SETTINGS_PAGE {}", page);
+            let page = page.to_string();
+            self.goto_page(&page, true);
         }
     }
 
@@ -7613,6 +7851,7 @@ let mut bx = x;
         // preview per mode (was three blind buttons).
         let mode_label = match t.mode.as_str() {
             "dark" => "Dark — change",
+            "auto" => "Auto — change",
             "high-contrast" => "High Contrast — change",
             _ => "Light — change",
         };
@@ -7649,6 +7888,36 @@ let mut bx = x;
         } else {
             self.button(ctx, x + loff, y + m.form_row_height - 2, custom_w,
                 "Custom…", false, "accent-custom", m, t);
+            y += 2 * m.form_row_height;
+        }
+        // Phase 2 §4.2.11 Highlight colour: the
+        // selection colour (theme.toml colors.selection),
+        // independent of accent; "Follow Accent" re-ties
+        // them. Live via LiveTheme in every app.
+        self.row_label(ctx, x, y, m, t, "Highlight");
+        let mut hx = x + loff;
+        for a in accents {
+            let c = Rgba::rgb(a);
+            ctx.arc(hx as f64 + 11.0, y as f64 + 11.0, 11.0, 0.0, std::f64::consts::TAU);
+            markhor_render::set(ctx, c);
+            let _ = ctx.fill();
+            if t.colors.selection.eq_ignore_ascii_case(a) {
+                markhor_render::stroke_rounded(ctx, hx as f64, y as f64, 22.0, 22.0, 11.0, t.colors.c(&t.colors.text), 2.0);
+            }
+            self.hits.push(Hit { x: hx, y, w: 22, h: 22, action: format!("highlight:{}", a) });
+            hx += dot_pitch;
+        }
+        if hx + m.spacing_xs + 120 <= x + cw {
+            self.button(ctx, hx + m.spacing_xs, y - 2, 120,
+                "Follow Accent",
+                t.colors.selection.eq_ignore_ascii_case(&t.colors.accent),
+                "highlight:accent", m, t);
+            y += m.form_row_height;
+        } else {
+            self.button(ctx, x + loff, y + m.form_row_height - 2, 120,
+                "Follow Accent",
+                t.colors.selection.eq_ignore_ascii_case(&t.colors.accent),
+                "highlight:accent", m, t);
             y += 2 * m.form_row_height;
         }
         self.row_label(ctx, x, y, m, t, "Text size");
@@ -7963,6 +8232,27 @@ let mut bx = x;
         vy += m.form_row_height + self.switch_row(ctx, x, vy,
             "Reduce Transparency", m.reduce_transparency,
             "a11y-transparency", m, t);
+        // Phase 2 §4.2.11: sidebar icon size + scroll
+        // bar visibility/behaviour, on Appearance as
+        // macOS has them (same tokens the Scrolling
+        // sub-page writes; live in Settings + shell).
+        vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+            "Sidebar icon size", &[
+                ("Small", m.sidebar_icon_size <= 20, "sidebar-icon:20", 76),
+                ("Medium", m.sidebar_icon_size == 24, "sidebar-icon:24", 84),
+                ("Large", m.sidebar_icon_size >= 28, "sidebar-icon:28", 76),
+            ], m, t);
+        vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+            "Show scroll bars", &[
+                ("Automatic", m.scrollbar_visibility == "automatic", "scrollbarvis:automatic", 104),
+                ("When scrolling", m.scrollbar_visibility == "when-scrolling", "scrollbarvis:when-scrolling", 128),
+                ("Always", m.scrollbar_visibility == "always", "scrollbarvis:always", 76),
+            ], m, t);
+        vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+            "Click in scroll bar", &[
+                ("Jump to page", m.scrollbar_click == "page", "scrollbarclick:page", 116),
+                ("Jump to position", m.scrollbar_click == "position", "scrollbarclick:position", 140),
+            ], m, t);
         let extra = self.note_line(ctx, x, vy as f64, cw,
             m.small_font_size,
             t.colors.c(&t.colors.text_secondary), m,
@@ -8462,11 +8752,12 @@ let mut bx = x;
             }
         }
         let sx = x + lines.switch_off;
-        // v0.0.215: switch glyph stays macOS 44x24, centred
+        // Phase 2 §3.6: switch glyph 38x22, knob 18,
+        // centred
         // in the (growing) control span so it stays on the
         // label's visual line at larger text.
         let ch = m.settings_control_height;
-        let sy = y + (ch - 24).max(0) / 2;
+        let sy = y + (ch - 22).max(0) / 2;
         // v0.1.4 stage 2: knob + track colour ease between
         // states. A state change since the last paint of
         // this action starts the run (any write path counts);
@@ -8492,11 +8783,11 @@ let mut bx = x;
                        off_c.2 + (on_c.2 - off_c.2) * frac,
                        off_c.3 + (on_c.3 - off_c.3) * frac);
         if self.row_visible(y, ch + extra) {
-            markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 44.0, 24.0, 12.0, col);
-            let knob_x = sx as f64 + 2.0 + 20.0 * frac;
-            markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 20.0, 20.0, 10.0, Rgba(1.0, 1.0, 1.0, 1.0));
+            markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 38.0, 22.0, 11.0, col);
+            let knob_x = sx as f64 + 2.0 + 16.0 * frac;
+            markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 18.0, 18.0, 9.0, Rgba(1.0, 1.0, 1.0, 1.0));
         }
-        self.hits.push(Hit { x: sx, y, w: 44, h: ch, action: action.to_string() });
+        self.hits.push(Hit { x: sx, y, w: 38, h: ch, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
     }
@@ -9433,7 +9724,7 @@ let mut bx = x;
     }
 
     fn page_placeholder(&mut self, ctx: &cairo::Context, x: i32, cw: i32, m: &markhor_theme::Metrics, t: &Theme, id: &str) {
-        let label = PAGES.iter().find(|(p, _, _)| *p == id).map(|(_, l, _)| *l).unwrap_or(id);
+        let label = page_label(id);
         self.heading(ctx, x, heading_y(m), m, t, label);
         match id {
             "motion" => {
@@ -9938,7 +10229,8 @@ let mut bx = x;
                 ], m, t);
                 self.log_fixed_switch(ctx, "spotlight", pitch, extra, m);
             }
-            "network" => self.page_network(ctx, x, cw, m, t),
+            "wifi" => self.page_network(ctx, x, cw, m, t, true),
+            "network" => self.page_network(ctx, x, cw, m, t, false),
             "bluetooth" => self.page_bluetooth(ctx, x, cw, m, t),
             "sound" => self.page_sound(ctx, x, cw, m, t),
             "displays" => self.page_displays(ctx, x, cw, m, t),
@@ -10124,7 +10416,8 @@ let mut bx = x;
                 // write as Appearance, two doors).
                 let colour_label = match t.mode.as_str() {
                     "dark" => "Dark — change",
-                    "high-contrast" => "High Contrast — change",
+                    "auto" => "Auto — change",
+            "high-contrast" => "High Contrast — change",
                     _ => "Light — change",
                 };
                 let (ctw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, colour_label);
@@ -10378,6 +10671,7 @@ let mut bx = x;
                     (format!("Login Items… — {} item(s)",
                         markhor_session::autostart_entries().len()),
                         "page:login-items"),
+                    ("Default Apps…".to_string(), "page:default-apps"),
                     (format!("Appearance… — {} · {}",
                         match t.mode.as_str() {
                             "dark" => "Dark",
@@ -10672,6 +10966,9 @@ let mut bx = x;
     /// when the installed snap is still fresh and
     /// `force` is false.
     fn snap_request(&mut self, page: &str, force: bool) {
+        // Wi-Fi and Network share one HostSnap collection
+        // (same nmcli data, two §4.2 sections).
+        let page = if page == "wifi" { "network" } else { page };
         if !host_snap_page(page) {
             return;
         }
@@ -10731,6 +11028,7 @@ let mut bx = x;
     /// and render a reading row while it loads.
     fn snap_for(&mut self, page: &str) -> Option<HostSnap> {
         self.snap_request(page, false);
+        let page = if page == "wifi" { "network" } else { page };
         match &self.host_snap {
             Some(s) if s.page == page => Some(s.clone()),
             _ => None,
@@ -11316,9 +11614,12 @@ let mut bx = x;
     }
 
     fn page_network(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
-                    m: &markhor_theme::Metrics, t: &Theme) {
-        // v0.0.232 depth: saved connections + forget, VPN,
-        // hotspot, IP/DNS/gateway/MAC detail, proxy.
+                    m: &markhor_theme::Metrics, t: &Theme, wifi_only: bool) {
+        // Phase 2 §4.2: Wi-Fi is its own section (power,
+        // networks, join, hotspot); Network keeps saved
+        // connections, VPN, interface detail, DNS and
+        // proxy. Same HostSnap/nmcli backend, honestly
+        // split — neither page duplicates the other.
         // HostSnap only.
         let pitch = m.form_row_height;
         let mut y = page_top(m)
@@ -11327,6 +11628,12 @@ let mut bx = x;
             self.info_lines(ctx, x, y, &["Reading network…".into()], m, t);
             return;
         };
+        if !wifi_only {
+            self.button(ctx, x, y, 220, "Wi-Fi settings…", false,
+                "page:wifi", m, t);
+            y += pitch + m.spacing_sm;
+        }
+        if wifi_only {
         match snap.wifi_on {
             Some(on) => {
                 self.switch_row(ctx, x, y, "Wi-Fi", on,
@@ -11386,6 +11693,8 @@ let mut bx = x;
                  to nmcli only — never saved or logged by Settings.".into(),
             ], m, t) + m.section_gap;
         }
+        }
+        if !wifi_only {
         // Saved connections (non-VPN) + forget.
         let saved: Vec<&NetConn> = snap.conns.iter()
             .filter(|c| !is_vpn_kind(&c.kind)).collect();
@@ -11514,6 +11823,8 @@ let mut bx = x;
                 "Saved to the NetworkManager connection and reapplied                  live; blank restores automatic (DHCP) DNS.".into(),
             ], m, t) + m.section_gap;
         }
+        }
+        if wifi_only {
         // Hotspot.
         self.row_label(ctx, x, y, m, t, "Personal Hotspot");
         y += m.sidebar_row_height;
@@ -11546,6 +11857,11 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         }
         y += m.spacing_sm;
+            self.button(ctx, x, y, 240, "Network settings…", false,
+                "page:network", m, t);
+            y += pitch;
+        }
+        if !wifi_only {
         // Proxy.
         self.row_label(ctx, x, y, m, t, "Proxy");
         y += m.sidebar_row_height;
@@ -11591,6 +11907,8 @@ let mut bx = x;
                     snap.env_proxy),
             ], m, t);
         }
+        }
+        self.content_bottom = self.content_bottom.max(y);
     }
 
 
@@ -13454,6 +13772,8 @@ let mut bx = x;
                     if colour { "Light colours everywhere." } else { "Light appearance everywhere." }, ""),
                 opt("dark", "Dark",
                     if colour { "Dark colours everywhere." } else { "Dark appearance everywhere." }, ""),
+                opt("auto", "Auto",
+                    "Light from 07:00 to 19:00, Dark at night. Applies live, no logout.", ""),
                 opt("high-contrast", "High Contrast",
                     "Maximum text/background contrast.", ""),
             ]
@@ -17405,6 +17725,24 @@ let mut bx = x;
         }
     }
 
+    /// Phase 2 navigation: one path for sidebar, search,
+    /// sub-page rows and toolbar back/forward, so history
+    /// and HostSnap collection can never diverge.
+    fn goto_page(&mut self, page: &str, record: bool) {
+        if record && self.page != page {
+            self.nav_back.push(self.page.clone());
+            self.nav_fwd.clear();
+        }
+        self.page = page.to_string();
+        self.content_scroll = 0;
+        if page == "wallpaper" {
+            self.wp_refresh_context();
+        }
+        self.snap_request(page, false);
+        println!("SETTINGS_PAGE {}", page);
+        self.draw();
+    }
+
     fn dispatch(&mut self, action: &str) {
         // v0.0.40: record the row strip this action may repaint
         // (see pending_dirty). Keybind reset rewrites every row.
@@ -17426,6 +17764,15 @@ let mut bx = x;
                 .find(|hh| hh.action == action)
                 .map(|hh| (hh.y, hh.h))
         };
+        // §4.3: every registered control dispatch is
+        // logged with its registry id/backend/timeout, so
+        // a failure on real hardware names the contract
+        // it broke. Unregistered actions (navigation,
+        // fields, modals) are not controls.
+        if let Some(e) = registry::lookup(action) {
+            println!("SETTINGS_CONTROL id={} section={} backend={} timeout_ms={} auth={} action={}",
+                e.id, e.section, e.backend, e.timeout_ms, e.auth, action);
+        }
         self.cfg_write_error = None;
         self.dispatch_inner(action);
         self.pending_dirty = None;
@@ -17446,10 +17793,7 @@ let mut bx = x;
                 "font" => self.open_modal(ModalKind::FontFamily, None, false),
                 // v0.0.229: wallpaper has its own page.
                 "wallpaper" | "wallpaper-own" => {
-                    self.page = "wallpaper".into();
-                    self.content_scroll = 0;
-                    self.wp_refresh_context();
-                    self.draw();
+                    self.goto_page("wallpaper", true);
                 }
                 "icon-theme" => self.open_modal(ModalKind::IconTheme, None, false),
                 "mode" => self.open_modal(ModalKind::ThemeMode, None, false),
@@ -17663,16 +18007,20 @@ let mut bx = x;
             self.status = format!("{} {}", label, if !cur { "on" } else { "off" });
             println!("SETTINGS_A11Y {} {}", key, !cur);
         } else if let Some(page) = action.strip_prefix("page:") {
-            self.page = page.to_string();
-            self.content_scroll = 0;
-            if page == "wallpaper" {
-                self.wp_refresh_context();
+            let page = page.to_string();
+            self.goto_page(&page, true);
+            return;
+        } else if action == "nav:back" {
+            if let Some(prev) = self.nav_back.pop() {
+                self.nav_fwd.push(self.page.clone());
+                self.goto_page(&prev, false);
             }
-            // v0.0.231: deepened host pages collect
-            // their HostSnap on entry (worker thread).
-            self.snap_request(page, false);
-            println!("SETTINGS_PAGE {}", page);
-            self.draw();
+            return;
+        } else if action == "nav:forward" {
+            if let Some(next) = self.nav_fwd.pop() {
+                self.nav_back.push(self.page.clone());
+                self.goto_page(&next, false);
+            }
             return;
         }
         if let Some(name) = action.strip_prefix("preset:") {
@@ -17718,6 +18066,7 @@ let mut bx = x;
             }
             self.status = format!("Appearance set to {}", match mode {
                 "dark" => "Dark",
+                "auto" => "Auto (Light 07:00-19:00, Dark at night)",
                 "high-contrast" => "High Contrast",
                 _ => "Light",
             });
@@ -17754,6 +18103,23 @@ let mut bx = x;
             t.colors.selection = hex.to_string();
             self.theme_save(&t);
             self.status = format!("Accent colour {}", hex);
+        } else if let Some(hex) = action.strip_prefix("highlight:") {
+            let mut t = Theme::load();
+            t.colors.selection = if hex == "accent" {
+                t.colors.accent.clone()
+            } else {
+                hex.to_string()
+            };
+            let shown = t.colors.selection.clone();
+            self.theme_save(&t);
+            self.status = format!("Highlight colour {}", shown);
+        } else if let Some(px) = action.strip_prefix("sidebar-icon:") {
+            if let Ok(px) = px.parse::<i64>() {
+                let px = px.clamp(20, 28);
+                self.metrics_override_set("sidebar_icon_size",
+                    serde_json::json!(px));
+                self.status = format!("Sidebar icon size {} px", px);
+            }
         } else if let Some(v) = action.strip_prefix("textaa:") {
             if ["system", "gray", "subpixel", "none"].contains(&v) {
                 self.metrics_override_set("text_antialias", serde_json::json!(v));
@@ -19627,11 +19993,16 @@ fn main() {
     let root = markhor_x11::root(&conn, screen);
     let theme = LiveTheme::new();
     let ui = cached_toml(&markhor_core::config_file("settings-ui.toml"));
+    // Phase 2 §4.1: sidebar default 220, resizable
+    // 180-320 (a stored user width inside the range is
+    // kept; the old 232 default is not forced).
     let sidebar_w = ui
         .get("sidebar_width")
         .and_then(|v| v.as_i64())
         .map(|v| v as i32)
-        .unwrap_or(theme.metrics.sidebar_width);
+        .unwrap_or(220)
+        .clamp(theme.metrics.settings_sidebar_min_width,
+               theme.metrics.settings_sidebar_max_width);
     // Default fitted to the usable screen (appkit):
     // 800x620 at (120,90) ran under the Dock on 720p and
     // QEMU-class displays.
@@ -19645,7 +20016,7 @@ fn main() {
         let delta = (m.font_size - 11.0).max(0.0) as i32;
         markhor_appkit::fit_default_geometry(
             (sw as i32, sh as i32),
-            (120, 80, 800 + delta * 38, 620 + delta * 12),
+            (120, 80, 920 + delta * 38, 640 + delta * 12),
             m.panel_height + m.titlebar_height,
             m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
             m.spacing_md)
@@ -19705,6 +20076,9 @@ fn main() {
         glyphs: markhor_render::GlyphCache::new(),
         theme,
         page,
+        nav_back: Vec::new(),
+        nav_fwd: Vec::new(),
+        profile_name: profile_display_name(),
         hits: Vec::new(),
         sidebar_w,
         drag_divider: None,
@@ -19821,7 +20195,7 @@ fn main() {
         sample_cache: std::collections::HashMap::new(),
         host_last_tick: std::time::Instant::now(),
         cfg_write_error: None, fp_cache: None,
-        lines_key: String::new(), draw_log_at: None,
+        lines_key: String::new(), draw_log_at: None, frame_us: Vec::new(),
         net_dns: String::new(), net_dns_c: 0,
         thumb_cache: std::collections::HashMap::new(),
         wp_sources: Vec::new(), paint_band: None,
@@ -20014,8 +20388,8 @@ fn main() {
                     // unreachable by Tab), then page controls.
                     let q = settings.search.to_lowercase();
                     let mut order: Vec<String> = vec!["field:search".into()];
-                    for (id, label, _) in PAGES.iter()
-                        .filter(|(id, label, _)| page_matches(id, label, &q))
+                    for (id, label, _, _) in PAGES.iter()
+                        .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q))
                     {
                         let _ = label;
                         order.push(format!("page:{}", id));
@@ -20039,8 +20413,8 @@ fn main() {
                             // Scroll the focused row into view.
                             let q2 = settings.search.to_lowercase();
                             if let Some(idx) = PAGES.iter()
-                                .filter(|(id, label, _)| page_matches(id, label, &q2))
-                                .position(|(id, _, _)| *id == pid)
+                                .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q2))
+                                .position(|(id, _, _, _)| *id == pid)
                             {
                                 let mm = &settings.theme.metrics;
                                 let pitch = sidebar_row_pitch(mm);
@@ -20108,10 +20482,10 @@ fn main() {
                     if let Some(key) = settings.key_decode(e.detail, u16::from(e.state)) {
                         if key == markhor_appkit::Key::Enter {
                             let q = settings.search.to_lowercase();
-                            if let Some((id, label, _)) = PAGES.iter().find(|(id, label, _)| page_matches(id, label, &q)) {
+                            if let Some((id, _, _, _)) = PAGES.iter().find(|(id, label, _, _)| page_matches(id, label, &q)) {
                                 println!("SETTINGS_SEARCH query={} page={}", settings.search, id);
-                                let _ = label;
-                                settings.page = id.to_string();
+                                let target = id.to_string();
+                                settings.dispatch(&format!("page:{}", target));
                             }
                             settings.draw();
                         } else if {
@@ -20708,14 +21082,14 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/glyphs");
         let mut seen = std::collections::HashSet::new();
-        for (id, _, _) in PAGES {
+        for (id, _, _, _) in PAGES {
             let g = page_glyph(id).unwrap_or_else(|| panic!("no glyph for page {id}"));
             let (provider, file) = g.split_once(':').unwrap();
             let path = root.join(provider).join(format!("{file}.svg"));
             assert!(path.exists(), "page {id} glyph {g} not vendored at {path:?}");
             assert!(seen.insert(g), "glyph {g} used by two pages");
         }
-        let colour = |id: &str| PAGES.iter().find(|(p, _, _)| *p == id).unwrap().2;
+        let colour = |id: &str| PAGES.iter().find(|(p, _, _, _)| *p == id).unwrap().2;
         let trio = [colour("general"), colour("appearance"), colour("about")];
         assert!(trio[0] != trio[1] && trio[1] != trio[2] && trio[0] != trio[2], "{trio:?}");
     }
@@ -20763,7 +21137,12 @@ mod tests {
         // band; heading sat on the card edge.
         let m = markhor_theme::Metrics::default();
         let vp = content_viewport(1280, 720, 232, &m);
-        assert_eq!(vp.card_y, m.grouped_card_top);
+        // Phase 2: card sits below the 52 px toolbar;
+        // content column capped at 640 and centred
+        // (§4.1), so the card is 672 wide at 1280.
+        assert_eq!(vp.card_y, TOOLBAR_H + m.spacing_sm);
+        assert_eq!(content_column(1280, 232, &m), (436, 640));
+        assert_eq!((vp.card_x, vp.card_w), (420, 672));
         // Heading (content y=18) rests card_padding
         // below the card top at scroll 0.
         assert_eq!(18 + vp.offset - vp.card_y, m.card_padding);
@@ -20826,7 +21205,10 @@ mod tests {
         assert_eq!(responsive_sidebar_w(800, 232, need, &m), (232, false));
         assert_eq!(responsive_sidebar_w(640, 232, need, &m), (232, false));
         assert_eq!(responsive_sidebar_w(600, 232, need, &m), (200, false));
-        assert_eq!(responsive_sidebar_w(560, 232, need, &m), (160, false));
+        // Phase 2 §3.4: sidebar minimum is 180, so a
+        // 160 px budget collapses to the icon rail
+        // instead of a 160 px labelled sidebar.
+        assert_eq!(responsive_sidebar_w(560, 232, need, &m), (56, true));
         assert_eq!(responsive_sidebar_w(480, 232, need, &m), (56, true));
         assert_eq!(responsive_sidebar_w(400, 232, need, &m), (56, true));
         // Dragged-wide sidebar shrinks the same way and
@@ -20834,7 +21216,7 @@ mod tests {
         assert_eq!(responsive_sidebar_w(700, 340, need, &m), (300, false));
         assert_eq!(responsive_sidebar_w(800, 340, need, &m), (340, false));
         // Content column at the proof widths.
-        for (w, eff, cw) in [(640, 232, 360), (560, 160, 352),
+        for (w, eff, cw) in [(640, 232, 360), (560, 56, 456),
                              (480, 56, 376), (400, 56, 296)] {
             assert_eq!(responsive_sidebar_w(w, 232, need, &m).0, eff);
             assert_eq!(content_column(w, eff, &m).1, cw);
@@ -20899,28 +21281,29 @@ mod tests {
 
     #[test]
     fn sidebar_scrollbar_geometry_and_drag_math() {
-        // 232x620 sidebar, 27 pages at 32 px pitch
-        // (v0.0.153, was 30) under the 80 px header:
-        // viewport 536, max offset 328, thumb h=332 at
-        // the top, page = one viewport.
-        assert!(sidebar_scrollbar(232, 620, 16, 0, &markhor_theme::Metrics::default()).is_none());
-        assert!(sidebar_scrollbar(232, 620, 0, 0, &markhor_theme::Metrics::default()).is_none());
-        let sb = sidebar_scrollbar(232, 620, 27, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (222, 80, 536));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (80, 332, 328, 536));
-        // Grab at thumb centre (grab=166): no jump, half
-        // travel lands at half the offset, ends clamp.
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(246, 166, 80, 536, 332, 328), 0);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(348, 166, 80, 536, 332, 328), 164);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 166, 80, 536, 332, 328), 328);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 166, 80, 536, 332, 328), 0);
-        let end = sidebar_scrollbar(232, 620, 27, 328, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 80 + 536);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 166, 166, 80, 536, end.thumb_h, 328), 328);
+        // Phase 2 geometry: 220x620 sidebar, profile
+        // header 64, row pitch 36 (§4.1): viewport 552,
+        // 27 rows -> max offset 420, thumb h=313.
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(sidebar_list_top(&m), 64);
+        assert_eq!(sidebar_row_pitch(&m), 36);
+        assert!(sidebar_scrollbar(220, 620, 15, 0, &m).is_none());
+        assert!(sidebar_scrollbar(220, 620, 0, 0, &m).is_none());
+        let sb = sidebar_scrollbar(220, 620, 27, 0, &m).unwrap();
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (210, 64, 552));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (64, 313, 420, 552));
+        // Grab at thumb centre (grab=156): no jump, ends clamp.
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(220, 156, 64, 552, 313, 420), 0);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(339, 156, 64, 552, 313, 420), 209);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 156, 64, 552, 313, 420), 420);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 156, 64, 552, 313, 420), 0);
+        let end = sidebar_scrollbar(220, 620, 27, 420, &m).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 64 + 552);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 156, 156, 64, 552, end.thumb_h, 420), 420);
         // Track click pages one viewport, or jumps.
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(600, 80, 536, 0, 328, 536, false), 328);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(100, 80, 536, 164, 328, 536, false), 0);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(348, 80, 536, 0, 328, 536, true), 164);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(600, 64, 552, 0, 420, 552, false), 420);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(100, 64, 552, 164, 420, 552, false), 0);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(340, 64, 552, 0, 420, 552, true), 210);
     }
 
     #[test]
@@ -21311,13 +21694,19 @@ mod tests {
 
     #[test]
     fn host_search_keywords_find_controls() {
-        assert!(page_matches("network", "Network", "wifi"));
+        // Phase 2: Wi-Fi is its own section; "wifi" and
+        // the registry synonym "wireless" find it, and
+        // registry terms find their owning section.
+        assert!(page_matches("wifi", "Wi-Fi", "wifi"));
+        assert!(page_matches("wifi", "Wi-Fi", "wireless"));
+        assert!(!page_matches("network", "Network", "wifi"));
+        assert!(page_matches("desktop-dock", "Desktop & Dock", "genie"));
         assert!(page_matches("sound", "Sound", "volume"));
         assert!(page_matches("date-time", "Date & Time", "timezone"));
         assert!(page_matches("storage", "Storage", "format"));
         assert!(page_matches("storage", "Storage", "trash"));
         assert!(page_matches("keyboard", "Keyboard", "layout"));
-        assert!(page_matches("users", "Users", "password"));
+        assert!(page_matches("users", "Users & Groups", "password"));
         assert!(!page_matches("sound", "Sound", "wifi"));
         // Desktop widgets live on Desktop & Dock; searching
         // the feature or any card name must find that page.
@@ -21587,6 +21976,113 @@ mod tests {
         assert!(toml_values_equal(&serde_json::json!(12),
                                   &serde_json::json!(12.0)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_sidebar_macos_order_and_folding() {
+        // §4.2 top-level order; sub-pages folded, never
+        // lost; Screen Time / Internet Accounts absent
+        // (no real backend — hidden, not greyed).
+        let top: Vec<&str> = PAGES.iter()
+            .filter(|(_, _, _, p)| p.is_none())
+            .map(|(id, _, _, _)| *id).collect();
+        assert_eq!(top, vec![
+            "wifi", "bluetooth", "network", "notifications",
+            "sound", "focus", "general", "accessibility",
+            "appearance", "desktop-dock", "displays",
+            "wallpaper", "screen-saver", "battery",
+            "lockscreen", "privacy", "users", "keyboard",
+            "mouse", "printers",
+        ]);
+        assert!(!PAGES.iter().any(|(id, _, _, _)| *id == "screen-time"));
+        assert!(!PAGES.iter().any(|(id, _, _, _)| *id == "internet-accounts"));
+        // Every sub-page's parent is a top-level section,
+        // and every folded page is reachable via it.
+        for (id, _, _, parent) in PAGES {
+            if let Some(parent) = parent {
+                assert!(top.contains(parent), "{id} parent {parent}");
+                assert!(sub_pages(parent).contains(id));
+                assert_eq!(page_parent(id), *parent);
+            }
+        }
+        // Sidebar: sub-pages hidden until searching.
+        assert!(!sidebar_visible("theme-editor", "Theme Editor",
+            Some("appearance"), ""));
+        assert!(sidebar_visible("theme-editor", "Theme Editor",
+            Some("appearance"), "theme"));
+        assert!(sidebar_visible("wifi", "Wi-Fi", None, ""));
+    }
+
+    #[test]
+    fn phase2_layout_metrics() {
+        // §3.4/§4.1 measured values at default metrics.
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(TOOLBAR_H, 52);
+        assert_eq!(sidebar_row_pitch(&m), 36);
+        assert_eq!(sidebar_bubble_h(&m), 32);
+        assert_eq!(m.radius_lg, 10.0); // grouped card radius
+        assert_eq!(m.settings_sidebar_min_width, 180);
+        assert_eq!(m.settings_sidebar_max_width, 320);
+        // Search field 240 wide in the toolbar.
+        let (sx, _sy, sw, _sh) = toolbar_search_rect(920, 220, &m);
+        assert_eq!(sw, 240);
+        assert_eq!(sx + sw, 920 - m.spacing_lg);
+        // Content max 640 centred; narrow stays exact.
+        assert_eq!(content_column(920, 220, &m).1, 640);
+        assert_eq!(content_column(800, 220, &m), (244, 532));
+        // Group gaps on the spacing scale.
+        assert_eq!(sidebar_group_gap("general", ""), 16);
+        assert_eq!(sidebar_group_gap("wifi", ""), 0);
+        assert_eq!(sidebar_group_gap("general", "gen"), 0);
+    }
+
+    #[test]
+    fn phase2_registry_covers_rendered_switches_and_sliders() {
+        // §4.3/§7 audit: every switch_row / te_slider
+        // action rendered in this file maps to a registry
+        // entry. Scans the real source so a new control
+        // without a registry row fails here, not on the
+        // owner's hardware.
+        let src = include_str!("main.rs");
+        let mut actions: Vec<String> = Vec::new();
+        for needle in ["switch_row(ctx,", "te_slider(ctx,"] {
+            let mut rest = src;
+            while let Some(i) = rest.find(needle) {
+                let call = &rest[i..];
+                let end = call.find("m, t)").unwrap_or(call.len().min(600));
+                let call = &call[..end];
+                // Action = last string literal without a
+                // space (labels contain spaces; format!
+                // actions keep their {} suffix).
+                let mut last: Option<String> = None;
+                let mut chars = call.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        let lit: String = chars.by_ref()
+                            .take_while(|&c| c != '"').collect();
+                        if !lit.contains(' ') && !lit.is_empty() {
+                            last = Some(lit);
+                        }
+                    }
+                }
+                if let Some(a) = last {
+                    actions.push(a.replace("{}", "x"));
+                }
+                rest = &rest[i + needle.len()..];
+            }
+        }
+        assert!(actions.len() >= 80,
+            "scan found only {} controls", actions.len());
+        let missing: Vec<&String> = actions.iter()
+            .filter(|a| registry::lookup(a).is_none())
+            .collect();
+        assert!(missing.is_empty(),
+            "rendered controls missing from registry: {missing:?}");
+        // Registry sections are real pages.
+        for e in registry::REGISTRY {
+            assert!(PAGES.iter().any(|(id, _, _, _)| *id == e.section),
+                "registry {} section {} is not a page", e.id, e.section);
+        }
     }
 
 }
