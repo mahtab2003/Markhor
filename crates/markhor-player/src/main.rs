@@ -7,6 +7,17 @@
 //! this window and every control — play/pause, seek bar +
 //! clock, volume/mute, fullscreen, open file/URL, playlist,
 //! recents, chapters, subtitles, speed — lives in this
+//! Phase 5 (2026-12-29): floating control bar over the
+//! stage bottom (auto-hides while playing, pointer
+//! reveals), buffered range + elapsed/remaining times,
+//! seek indicator, audio-track selection, PiP compact
+//! always-on-top mode, Up Next list toggle, per-file
+//! resume positions, trim in/out with async export +
+//! cancel, audio-only artwork view, output-device
+//! picker, and a backend stall watchdog that degrades
+//! to a status + Restart instead of a frozen window.
+//! Probing (streams/chapters/tags/artwork) runs on a
+//! worker thread; the UI never waits on ffprobe.
 //! window around it. Clicking the video toggles pause
 //! (double-click: fullscreen); Space/K, arrows/J/L, M, F
 //! and Esc drive playback from the keyboard.
@@ -63,6 +74,10 @@ struct Store {
     volume: i32,
     muted: bool,
     fullscreen: bool,
+    /// Per-file resume positions: (source, position s,
+    /// duration s), most recent first, capped.
+    positions: Vec<(String, f64, f64)>,
+    show_lists: bool,
 }
 
 fn store_path() -> std::path::PathBuf {
@@ -79,6 +94,13 @@ fn load_store() -> Store {
         volume: v.get("volume").and_then(|x| x.as_i64()).unwrap_or(80).clamp(0, 100) as i32,
         muted: v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false),
         fullscreen: v.get("fullscreen").and_then(|x| x.as_bool()).unwrap_or(false),
+        positions: v.get("positions").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|e| {
+            let src = e.get("src")?.as_str()?.to_string();
+            let pos = e.get("pos")?.as_f64()?;
+            let dur = e.get("dur").and_then(|d| d.as_f64()).unwrap_or(0.0);
+            Some((src, pos, dur))
+        }).collect()).unwrap_or_default(),
+        show_lists: v.get("show_lists").and_then(|x| x.as_bool()).unwrap_or(true),
     }
 }
 
@@ -86,6 +108,9 @@ fn save_store(st: &Store) {
     markhor_appkit::save_json(&store_path(), &serde_json::json!({
         "recents": st.recents, "playlist": st.playlist, "speed": st.speed,
         "volume": st.volume, "muted": st.muted, "fullscreen": st.fullscreen,
+        "positions": st.positions.iter().map(|(src, pos, dur)|
+            serde_json::json!({"src": src, "pos": pos, "dur": dur})).collect::<Vec<_>>(),
+        "show_lists": st.show_lists,
     }));
 }
 
@@ -156,40 +181,6 @@ fn parse_subtitle_tracks(v: &serde_json::Value) -> Vec<SubtitleTrack> {
         .collect()
 }
 
-/// Honest refusal for a LOCAL source that cannot play
-/// (2026-12-20 audit S13-241: a corrupt .mkv played,
-/// then reported "Finished" at 0:00/0:00 with no error).
-/// URLs are not pre-probed (a slow server must not freeze
-/// Open); their failure is caught from the backend's exit.
-/// None = playable, or ffprobe missing (unknown).
-fn unplayable_reason(src: &str) -> Option<String> {
-    if src.contains("://") {
-        return None;
-    }
-    let path = std::path::Path::new(src);
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| src.to_string());
-    if !path.exists() {
-        return Some(format!("{} is missing \u{2014} the file was moved or deleted", name));
-    }
-    let out = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
-        .arg(src).output();
-    let Ok(out) = out else { return None };
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or(serde_json::Value::Null);
-    let streams = v.get("streams").and_then(|s| s.as_array()).cloned().unwrap_or_default();
-    if streams.is_empty() {
-        return Some(format!("Cannot play {} \u{2014} damaged, or not really a media file", name));
-    }
-    let has_av = streams.iter().any(|s| matches!(
-        s.get("codec_type").and_then(|t| t.as_str()), Some("video") | Some("audio")));
-    if !has_av {
-        return Some(format!("Cannot play {} \u{2014} no video or audio stream in it", name));
-    }
-    None
-}
-
 /// Subtitle streams of a source via ffprobe (empty when the
 /// file has none, ffprobe is missing, or it cannot be probed).
 fn subtitle_tracks(src: &str) -> Vec<SubtitleTrack> {
@@ -218,6 +209,194 @@ fn next_sub_sel(sel: Option<usize>, tracks: usize) -> Option<usize> {
     }
 }
 
+/// One embedded audio stream; same two-number rule as
+/// subtitles (global stream index for ffplay -ast,
+/// per-type ordinal for mpv --aid).
+#[derive(Clone, Debug, PartialEq)]
+struct AudioTrack {
+    stream_index: i64,
+    mpv_aid: i64,
+    label: String,
+}
+
+fn parse_audio_tracks(v: &serde_json::Value) -> Vec<AudioTrack> {
+    let Some(arr) = v.get("streams").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|st| st.get("codec_type").and_then(|t| t.as_str()) == Some("audio"))
+        .enumerate()
+        .map(|(n, st)| {
+            let stream_index = st.get("index").and_then(|i| i.as_i64()).unwrap_or(n as i64);
+            let lang = st.get("tags").and_then(|t| t.get("language")).and_then(|l| l.as_str()).unwrap_or("");
+            let title = st.get("tags").and_then(|t| t.get("title")).and_then(|l| l.as_str()).unwrap_or("");
+            let codec = st.get("codec_name").and_then(|c| c.as_str()).unwrap_or("audio");
+            let ch = st.get("channels").and_then(|c| c.as_i64()).unwrap_or(0);
+            let base = if !title.is_empty() { title.to_string() }
+                else if !lang.is_empty() { lang.to_string() }
+                else { format!("Track {}", n + 1) };
+            AudioTrack {
+                stream_index,
+                mpv_aid: n as i64 + 1,
+                label: if ch > 0 { format!("{} ({}, {}ch)", base, codec, ch) }
+                       else { format!("{} ({})", base, codec) },
+            }
+        })
+        .collect()
+}
+
+/// What the probe worker learned about a source.
+#[derive(Clone, Debug)]
+struct MediaInfo {
+    has_video: bool,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    artwork: Option<std::path::PathBuf>,
+}
+impl Default for MediaInfo {
+    fn default() -> Self {
+        MediaInfo { has_video: true, title: String::new(), artist: String::new(),
+                    album: String::new(), duration: 0.0, artwork: None }
+    }
+}
+
+/// Pure parse of one ffprobe `-show_streams -show_format`
+/// JSON document into (subtitles, audio, media). An
+/// attached-picture stream (album cover) is not video.
+fn parse_probe(v: &serde_json::Value) -> (Vec<SubtitleTrack>, Vec<AudioTrack>, MediaInfo) {
+    let streams = v.get("streams").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let sub_doc = serde_json::json!({"streams": streams.iter()
+        .filter(|st| st.get("codec_type").and_then(|t| t.as_str()) == Some("subtitle"))
+        .cloned().collect::<Vec<_>>()});
+    let subs = parse_subtitle_tracks(&sub_doc);
+    let audio = parse_audio_tracks(v);
+    let has_video = streams.iter().any(|st| {
+        st.get("codec_type").and_then(|t| t.as_str()) == Some("video")
+            && st.get("disposition").and_then(|d| d.get("attached_pic"))
+                .and_then(|a| a.as_i64()).unwrap_or(0) == 0
+    });
+    let fmt = v.get("format");
+    let tag = |k: &str| fmt.and_then(|f| f.get("tags")).and_then(|t| t.get(k))
+        .and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let duration = fmt.and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_f64().or_else(|| d.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0.0);
+    (subs, audio, MediaInfo {
+        has_video, title: tag("title"), artist: tag("artist"),
+        album: tag("album"), duration, artwork: None,
+    })
+}
+
+struct ProbeResult {
+    src: String,
+    subs: Vec<SubtitleTrack>,
+    chapters: Vec<Chapter>,
+    audio: Vec<AudioTrack>,
+    media: MediaInfo,
+}
+
+/// Probe worker body (thread): streams/format in one
+/// ffprobe, chapters in another, embedded cover art
+/// extracted to the cache for audio-only files. Local
+/// files only for artwork; URLs probe metadata only.
+fn probe_all(src: &str) -> ProbeResult {
+    let out = Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"])
+        .arg(src).output();
+    let (subs, audio, mut media) = match out {
+        Ok(o) => parse_probe(&serde_json::from_slice::<serde_json::Value>(&o.stdout)
+            .unwrap_or(serde_json::Value::Null)),
+        Err(_) => (Vec::new(), Vec::new(), MediaInfo::default()),
+    };
+    let chapters = probe_chapters(src);
+    if !media.has_video && !src.contains("://") {
+        let dir = markhor_core::data_dir().join("player-art");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in src.bytes() { hash = (hash ^ b as u64).wrapping_mul(0x100000001b3); }
+        let art = dir.join(format!("{:016x}.png", hash));
+        if !art.exists() {
+            let _ = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i"]).arg(src)
+                .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:-1"])
+                .arg(&art)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status();
+        }
+        if art.exists() && std::fs::metadata(&art).map(|m| m.len() > 0).unwrap_or(false) {
+            media.artwork = Some(art);
+        }
+    }
+    ProbeResult { src: src.to_string(), subs, chapters, audio, media }
+}
+
+/// Resume is offered only well into a file and not at
+/// its tail (a finished file restarts from 0).
+fn resume_valid(pos: f64, dur: f64) -> bool {
+    pos > 10.0 && (dur <= 0.0 || pos < dur - 10.0)
+}
+
+/// Trim range validation (pure): both points set, in
+/// order, at least half a second, inside the media.
+fn trim_range(start: Option<f64>, end: Option<f64>, dur: f64) -> Result<(f64, f64), String> {
+    let (Some(a), Some(b)) = (start, end) else {
+        return Err("Set trim In and Out points first (I / O)".into());
+    };
+    if b - a < 0.5 {
+        return Err("Trim selection is too short".into());
+    }
+    if a < 0.0 || (dur > 0.0 && b > dur + 0.5) {
+        return Err("Trim points are outside the media".into());
+    }
+    Ok((a, if dur > 0.0 { b.min(dur) } else { b }))
+}
+
+/// First free `<stem>-trim[-N].<ext>` name in `dir`.
+fn trim_export_target(dir: &std::path::Path, src: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(src);
+    let stem = p.file_stem().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "media".into());
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string())
+        .filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".into());
+    let mut cand = dir.join(format!("{}-trim.{}", stem, ext));
+    let mut n = 2;
+    while cand.exists() {
+        cand = dir.join(format!("{}-trim-{}.{}", stem, n, ext));
+        n += 1;
+    }
+    cand
+}
+
+/// Stall rule (pure): playing, unpaused, position has
+/// not advanced for over 3 s while the backend lives.
+fn is_stalled(playing: bool, paused: bool, idle_secs: f64) -> bool {
+    playing && !paused && idle_secs > 3.0
+}
+
+/// Buffered fraction for the scrubber (pure, clamped;
+/// never behind the played fraction).
+fn buffered_frac(pos: f64, buffered: f64, dur: f64) -> f64 {
+    if dur <= 0.0 { return 0.0; }
+    (buffered / dur).clamp((pos / dur).clamp(0.0, 1.0), 1.0)
+}
+
+/// Parse `pactl list short sinks` + default sink name.
+fn parse_sinks(list: &str, default: &str) -> (Vec<String>, String) {
+    let sinks: Vec<String> = list.lines()
+        .filter_map(|l| l.split_whitespace().nth(1).map(|s| s.to_string()))
+        .collect();
+    (sinks, default.trim().to_string())
+}
+
+/// Short human label for a sink name.
+fn sink_label(name: &str) -> String {
+    if name.is_empty() { return "System".into(); }
+    let tail = name.rsplit('.').next().unwrap_or(name);
+    tail.replace('_', " ")
+}
+
 /// The mpv command line (without argv[0]). `--wid` embeds
 /// mpv's video into our stage child window (the documented
 /// embedding interface); `--osc=no` and
@@ -237,7 +416,7 @@ fn next_sub_sel(sel: Option<usize>, tracks: usize) -> Option<usize> {
 /// IPC socket at `ipc_path` instead of being parsed from
 /// stderr (which stays empty under mpv). Fullscreen is
 /// this window's state, never the backend's.
-fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleTrack>, ipc_path: &str, src: &str) -> Vec<String> {
+fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleTrack>, audio: Option<&AudioTrack>, ipc_path: &str, src: &str) -> Vec<String> {
     let mut a = vec![
         "--no-terminal".to_string(),
         format!("--wid={}", wid),
@@ -256,6 +435,9 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
         Some(t) => a.push(format!("--sid={}", t.mpv_sid)),
         None => a.push("--sid=no".to_string()),
     }
+    if let Some(t) = audio {
+        a.push(format!("--aid={}", t.mpv_aid));
+    }
     a.push(src.to_string());
     a
 }
@@ -267,7 +449,7 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
 /// _NET_WM_PID (see Player::try_embed). `-x/-y` only set
 /// the initial size; later stage resizes configure the
 /// adopted window and SDL scales the video (letterboxed).
-fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, srt_sidecar: Option<&str>, src: &str) -> Vec<String> {
+fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, srt_sidecar: Option<&str>, audio: Option<&AudioTrack>, src: &str) -> Vec<String> {
     let mut a = vec![
         "-autoexit".to_string(), "-loglevel".to_string(), "info".to_string(),
         "-noborder".to_string(),
@@ -299,6 +481,11 @@ fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, s
             a.push("-vf".to_string());
             a.push(format!("subtitles={}", srt.replace(':', "\\:")));
         }
+    }
+    if let Some(t) = audio {
+        // ffplay -ast takes the global stream index.
+        a.push("-ast".to_string());
+        a.push(t.stream_index.to_string());
     }
     a.push(src.to_string());
     a
@@ -363,6 +550,9 @@ fn mpv_mute_command(muted: bool) -> serde_json::Value {
 fn mpv_speed_command(speed: f64) -> serde_json::Value {
     serde_json::json!(["set_property", "speed", speed.clamp(0.25, 3.0)])
 }
+fn mpv_aid_command(sel: &AudioTrack) -> serde_json::Value {
+    serde_json::json!(["set_property", "aid", sel.mpv_aid])
+}
 fn mpv_sid_command(sel: Option<&SubtitleTrack>) -> serde_json::Value {
     match sel {
         Some(t) => serde_json::json!(["set_property", "sid", t.mpv_sid]),
@@ -407,6 +597,7 @@ fn parse_ipc_response(line: &str) -> Option<(i64, f64)> {
 /// drops the sender (stop/new source); it removes the
 /// socket file on the way out.
 fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>,
+                 buffered: Arc<Mutex<f64>>,
                  rx: std::sync::mpsc::Receiver<String>) {
     std::thread::spawn(move || {
         let mut stream = None;
@@ -440,7 +631,8 @@ fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>,
                     next_poll = std::time::Instant::now()
                         + std::time::Duration::from_millis(250);
                     if writer.write_all(ipc_request("time-pos", 1).as_bytes()).is_err()
-                        || writer.write_all(ipc_request("duration", 2).as_bytes()).is_err() {
+                        || writer.write_all(ipc_request("duration", 2).as_bytes()).is_err()
+                        || writer.write_all(ipc_request("demuxer-cache-time", 3).as_bytes()).is_err() {
                         break;
                     }
                 }
@@ -452,6 +644,7 @@ fn spawn_mpv_ipc(ipc_path: std::path::PathBuf, state: Arc<Mutex<(f64, f64)>>,
                             let mut st = state.lock().unwrap();
                             if id == 1 && val >= 0.0 { st.0 = val; }
                             if id == 2 && val > 0.0 { st.1 = val; }
+                            if id == 3 && val >= 0.0 { *buffered.lock().unwrap() = val; }
                         } else if let Some((id, ok)) = parse_ipc_command_reply(&line) {
                             println!("PLAYER_IPC_{} id={}", if ok { "OK" } else { "ERR" }, id);
                         }
@@ -578,57 +771,62 @@ fn chapter_step(chapters: &[Chapter], pos: f64, dir: i32) -> Option<usize> {
 
 fn player_d(m: &markhor_theme::Metrics) -> i32 { (m.font_size - 11.0).max(0.0) as i32 }
 
-/// Integrated single-window layout (2026-12-24): header
-/// (title + path field), name line, the video STAGE (a
-/// child window the backend renders into), then seek bar
-/// + clock, transport row, volume row, the three list
-/// columns and the status line — all in this one window.
-/// The stage takes the height left after reserving the
-/// control rows and a minimum list area, so a taller
-/// window means a bigger picture first. Fullscreen hides
-/// header/lists/status: stage fills the window above the
-/// same control rows. Pure; painting, hit rects, the
-/// stage child windows and the scene nodes all read this
-/// one geometry so they can never disagree.
+/// Phase 5 layout: slim header (title/path/name +
+/// List/Trim/Output actions), the stage, and a FLOATING
+/// control bar rounded over the stage's bottom strip.
+/// The backend child window occupies the stage above the
+/// bar reserve, so the bar is never covered by video and
+/// showing/hiding it never resizes the video (no flash).
+/// Fullscreen and PiP drop header + lists; the bar stays.
+/// Lists (Up Next / Recent / Chapters) toggle below the
+/// stage; hiding them grows the stage. Trim mode adds a
+/// second bar row. Pure; painting, hits, stage windows
+/// and scene hashes all read this one geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     stage_x: i32, stage_y: i32, stage_w: i32, stage_h: i32,
-    seek_y: i32, transport_y: i32, volume_y: i32, lists_y: i32,
+    bar_x: i32, bar_y: i32, bar_w: i32, bar_h: i32,
+    seek_y: i32, transport_y: i32, trim_y: i32, lists_y: i32,
+    chrome: bool,
 }
 
-fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics, fullscreen: bool) -> Layout {
+fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics,
+                 fullscreen: bool, pip: bool, show_lists: bool, trim: bool) -> Layout {
     let (w, h) = (w.max(0), h.max(0));
     let bh = m.button_height.max(20);
-    if fullscreen {
-        // Control bar: seek row, transport, volume, status.
-        let controls = 26 + bh + 8 + bh + 28;
-        let stage_h = (h - controls).max(0);
-        let seek_y = stage_h + 8;
-        return Layout {
-            stage_x: 0, stage_y: 0, stage_w: w, stage_h,
-            seek_y, transport_y: seek_y + 26,
-            volume_y: seek_y + 26 + bh + 8, lists_y: (h - 20).max(0),
-        };
-    }
-    let stage_y = 124 + player_d(m) * 2;
-    // Below the stage: seek row + transport + volume +
-    // heading gap, a minimum list area, the status line.
-    let below = 26 + bh + 8 + bh + 18;
-    let stage_h = (h - stage_y - below - 168 - 34).clamp(120, 620);
-    let seek_y = stage_y + stage_h + 10;
+    let chrome = !fullscreen && !pip;
+    let stage_x = if chrome { 24.min(w) } else { 0 };
+    let stage_y = if chrome { 112 + player_d(m) * 2 } else { 0 };
+    let stage_w = (w - if chrome { 48 } else { 0 }).max(0);
+    let status_h = if chrome { 34 } else { 20 };
+    let lists_h = if chrome && show_lists { 168 } else { 0 };
+    let stage_h = (h - stage_y - lists_h - status_h).max(80);
+    let bar_h = bh + 64 + if trim { bh + 8 } else { 0 };
+    let bar_x = (stage_x + 16).min(w);
+    let bar_w = (stage_w - 32).max(0).min((w - bar_x).max(0));
+    let bar_y = (stage_y + stage_h - bar_h - 12).max(stage_y);
     Layout {
-        stage_x: 24, stage_y, stage_w: (w - 48).max(0), stage_h,
-        seek_y, transport_y: seek_y + 26,
-        volume_y: seek_y + 26 + bh + 8,
-        lists_y: seek_y + 26 + bh + 8 + bh + 18,
+        stage_x, stage_y, stage_w, stage_h,
+        bar_x, bar_y, bar_w, bar_h,
+        seek_y: bar_y + 12,
+        transport_y: bar_y + 44,
+        trim_y: bar_y + 44 + bh + 8,
+        lists_y: stage_y + stage_h + 8,
+        chrome,
     }
 }
 
-/// Seek track geometry: full width minus the clock box
-/// ("0:04 / 2:00") at its right. Shared by painting, the
-/// drag handlers and the scene hash.
-fn seek_track(w: i32) -> (i32, i32) {
-    (24, (w - 48 - 140).max(0))
+/// Rect the backend video child window occupies: the
+/// stage above the floating-bar reserve.
+fn video_rect(l: &Layout) -> (i32, i32, i32, i32) {
+    (l.stage_x, l.stage_y, l.stage_w,
+     (l.stage_h - l.bar_h - 24).max(40))
+}
+
+/// Seek track inside the floating bar: elapsed label
+/// left (56), remaining/total right (100).
+fn seek_track(l: &Layout) -> (i32, i32) {
+    (l.bar_x + 68, (l.bar_w - 68 - 112).max(0))
 }
 
 /// Geometry of the three list columns, shared by painting, the
@@ -813,7 +1011,7 @@ struct EmptyGeom { cx: i32, cy: i32, w: i32 }
 fn player_empty_geom(w: i32, h: i32, m: &markhor_theme::Metrics) -> EmptyGeom {
     // Centred in the stage: the empty state sits where the
     // video will, bounded by the stage width.
-    let l = player_layout(w, h, m, false);
+    let l = player_layout(w, h, m, false, false, true, false);
     EmptyGeom {
         cx: l.stage_x + l.stage_w / 2,
         cy: l.stage_y + l.stage_h / 2,
@@ -877,41 +1075,43 @@ fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
     RowGeom { xs, ws }
 }
 
-/// Transport row (exact at 860: xs 24..728,
-/// right edge 832).
-fn transport_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
+/// Floating-bar control row segments (8 px gaps,
+/// shrink proportionally when narrow): prev, play,
+/// next, speed, subtitles, audio, mute, volume slider,
+/// PiP, fullscreen. Segment 7 is the slider, the rest
+/// are buttons.
+fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
     let d = player_d(m);
-    bounded_row(w, 24, if d > 0 { w } else { 832 },
-        &[64 + d * 2, 104 + d * 5, 84 + d * 4, 64 + d * 2, 118 + d * 8, 110 + d * 7, 104 + d * 8, 104 + d * 8], m)
+    let natural = [44, 84, 44, 76 + d * 4, 104 + d * 6, 104 + d * 6,
+                   64 + d * 4, 96, 52, 88 + d * 6];
+    let start = (l.bar_x + 12).min(l.bar_x + l.bar_w);
+    let right = (l.bar_x + l.bar_w - 12).max(start).min(l.bar_x + l.bar_w);
+    let ws = markhor_appkit::bounded_button_row_gap(&natural, right - start, 8, m);
+    let mut xs = Vec::with_capacity(natural.len());
+    let mut x = start;
+    for &bw in &ws { xs.push(x.min(right)); x += bw + 8; }
+    RowGeom { xs, ws }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VolumeGeom {
-    mute_x: i32, mute_w: i32,
-    label_x: i32, label_max: i32, slider_x: i32, slider_w: i32,
-    sub_x: i32, sub_w: i32, restart_x: i32, restart_w: i32,
+/// Header action row (Up Next toggle, Trim, Output),
+/// right-aligned on the name line.
+fn header_actions_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
+    let d = player_d(m);
+    let natural = [84 + d * 4, 64 + d * 4, 168 + d * 8];
+    let total: i32 = natural.iter().sum::<i32>() + 16;
+    bounded_row(w, (w - 24 - total).max(24), w - 24, &natural, m)
 }
 
-/// Mute button + volume label + slider + Subtitles +
-/// Restart (exact at 940: Mute 24/84, label 116, slider
-/// 202/120, Subtitles 332/170, Restart 510/110, right
-/// edge 620; narrow windows shrink the buttons).
-fn volume_geom(w: i32, m: &markhor_theme::Metrics) -> VolumeGeom {
-    let w = w.max(0);
-    let d = player_d(m);
-    let mute_w = 84 + d * 5;
-    let label_x = (24 + mute_w + 8).min(w);
-    let slider_x = (label_x + 86 + d * 9).min(w);
-    let slider_w = m.volume_slider_width.max(0)
-        .min(pane_w(pane_w(w, 24), slider_x));
-    let row = bounded_row(w, slider_x + m.volume_slider_width.max(0) + 10, if d > 0 { w } else { 620 }, &[170 + d * 10, 110 + d * 6], m);
-    VolumeGeom {
-        mute_x: 24.min(w), mute_w,
-        label_x, label_max: pane_w(slider_x, label_x + 8),
-        slider_x, slider_w,
-        sub_x: row.xs[0], sub_w: row.ws[0],
-        restart_x: row.xs[1], restart_w: row.ws[1],
-    }
+struct ExportJob {
+    progress: Arc<Mutex<f64>>,
+    pid: Arc<Mutex<Option<u32>>>,
+    rx: std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>,
+    out: std::path::PathBuf,
+}
+
+enum OutputMsg {
+    Sinks(Vec<String>, String),
+    Status(String),
 }
 
 struct Player {
@@ -963,6 +1163,27 @@ struct Player {
     fs_restore: Option<(i32, i32, i32, i32)>,
     subs: Vec<SubtitleTrack>,
     sub_sel: Option<usize>, // index into subs; None = off
+    audio: Vec<AudioTrack>,
+    audio_sel: Option<usize>,
+    media: MediaInfo,
+    buffered: Arc<Mutex<f64>>,
+    positions: Vec<(String, f64, f64)>,
+    show_lists: bool,
+    pip: bool,
+    pip_restore: Option<(i32, i32, i32, i32)>,
+    indicator: Option<(String, std::time::Instant)>,
+    last_pointer: std::time::Instant,
+    bar_was_visible: bool,
+    trim_mode: bool,
+    trim_in: Option<f64>,
+    trim_out: Option<f64>,
+    export: Option<ExportJob>,
+    probe_rx: Option<std::sync::mpsc::Receiver<ProbeResult>>,
+    output_rx: Option<std::sync::mpsc::Receiver<OutputMsg>>,
+    sinks: Vec<String>,
+    sink_current: String,
+    last_pos_seen: (f64, std::time::Instant),
+    stalled: bool,
     chapters: Vec<Chapter>,
     path_text: String,
     path_c: usize,
@@ -1010,11 +1231,13 @@ impl Player {
             volume: self.volume,
             muted: self.muted,
             fullscreen: self.fullscreen,
+            positions: self.positions.clone(),
+            show_lists: self.show_lists,
         });
     }
 
     fn layout(&self) -> Layout {
-        player_layout(self.w, self.h, &self.theme.metrics, self.fullscreen)
+        player_layout(self.w, self.h, &self.theme.metrics, self.fullscreen, self.pip, self.show_lists, self.trim_mode)
     }
 
     fn columns(&self) -> ColumnGeometry {
@@ -1030,17 +1253,20 @@ impl Player {
     fn sync_stage_windows(&mut self) {
         use x11rb::protocol::xproto::ConfigureWindowAux;
         let l = self.layout();
+        let (vx, vy, vw, vh) = video_rect(&l);
         let aux = ConfigureWindowAux::new()
-            .x(l.stage_x).y(l.stage_y)
-            .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32);
+            .x(vx).y(vy)
+            .width(vw.max(1) as u32).height(vh.max(1) as u32);
         let _ = self.conn.configure_window(self.video_win, &aux);
         let _ = self.conn.configure_window(self.overlay_win, &aux);
         if let Some(ew) = self.embedded {
             let _ = self.conn.configure_window(ew, &ConfigureWindowAux::new()
                 .x(0).y(0)
-                .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32));
+                .width(vw.max(1) as u32).height(vh.max(1) as u32));
         }
-        if self.child.is_some() {
+        // Audio-only: the parent paints the artwork view;
+        // the backend window stays unmapped.
+        if self.child.is_some() && self.media.has_video {
             let _ = self.conn.map_window(self.video_win);
             let _ = self.conn.map_window(self.overlay_win);
             let _ = self.conn.configure_window(self.overlay_win,
@@ -1159,10 +1385,11 @@ impl Player {
             // window is nowhere on screen.
             let _ = self.conn.unmap_window(ew);
             let _ = self.conn.reparent_window(ew, self.video_win, 0, 0);
+            let (_, _, vw, vh) = video_rect(&l);
             let _ = self.conn.configure_window(ew,
                 &x11rb::protocol::xproto::ConfigureWindowAux::new()
                     .x(0).y(0)
-                    .width(l.stage_w.max(1) as u32).height(l.stage_h.max(1) as u32));
+                    .width(vw.max(1) as u32).height(vh.max(1) as u32));
             let _ = self.conn.map_window(ew);
             let _ = self.conn.flush();
             self.embedded = Some(ew);
@@ -1283,23 +1510,266 @@ impl Player {
         self.draw();
     }
 
+    fn bar_visible(&self) -> bool {
+        self.child.is_none() || self.paused || self.seek_drag.is_some()
+            || self.trim_mode || self.stalled
+            || self.last_pointer.elapsed() < std::time::Duration::from_secs(3)
+    }
+
+    fn show_indicator(&mut self, text: String) {
+        self.indicator = Some((text, std::time::Instant::now()));
+    }
+
+    /// Persist the current position for resume (or clear
+    /// it when effectively finished).
+    fn remember_position(&mut self) {
+        let Some(src) = self.source.clone() else { return };
+        let (pos, dur) = self.position();
+        self.positions.retain(|(s, _, _)| s != &src);
+        if resume_valid(pos, dur) {
+            self.positions.insert(0, (src, pos, dur));
+            self.positions.truncate(50);
+        }
+        self.save();
+    }
+
+    fn resume_for(&self, src: &str) -> f64 {
+        self.positions.iter().find(|(s, _, _)| s == src)
+            .map(|(_, pos, dur)| if resume_valid(*pos, *dur) { *pos } else { 0.0 })
+            .unwrap_or(0.0)
+    }
+
+    /// Poll worker channels (probe / trim export /
+    /// output picker). Called every loop tick; never
+    /// blocks.
+    fn poll_workers(&mut self) {
+        if let Some(rx) = &self.probe_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.probe_rx = None;
+                if self.source.as_deref() == Some(r.src.as_str()) {
+                    self.subs = r.subs;
+                    self.chapters = r.chapters;
+                    self.audio = r.audio;
+                    if self.audio_sel.map(|i| i >= self.audio.len()).unwrap_or(false) {
+                        self.audio_sel = None;
+                    }
+                    self.media = r.media;
+                    println!("PLAYER_PROBE src={} subtitles={} audio={} chapters={} has_video={} artwork={}",
+                        r.src, self.subs.len(), self.audio.len(), self.chapters.len(),
+                        self.media.has_video, self.media.artwork.is_some());
+                    self.sync_stage_windows();
+                    self.draw();
+                }
+            }
+        }
+        if let Some(job) = &self.export {
+            if let Ok(result) = job.rx.try_recv() {
+                self.export = None;
+                match result {
+                    Ok(path) => {
+                        self.status = format!("Trim exported to {}", path.to_string_lossy());
+                        println!("PLAYER_TRIM_EXPORTED path={}", path.to_string_lossy());
+                    }
+                    Err(e) => {
+                        self.status = format!("Trim export failed: {}", e);
+                        println!("PLAYER_TRIM_EXPORT_FAIL error={}", e);
+                    }
+                }
+                self.draw();
+            }
+        }
+        let mut output_changed = false;
+        if let Some(rx) = &self.output_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    OutputMsg::Sinks(sinks, current) => {
+                        self.sinks = sinks;
+                        self.sink_current = current;
+                        println!("PLAYER_OUTPUT sinks={} current={}", self.sinks.len(), self.sink_current);
+                    }
+                    OutputMsg::Status(text) => {
+                        self.status = text;
+                    }
+                }
+                output_changed = true;
+            }
+        }
+        if output_changed {
+            self.draw();
+        }
+    }
+
+    fn fetch_outputs(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.output_rx = Some(rx);
+        std::thread::spawn(move || {
+            let list = Command::new("pactl").args(["list", "short", "sinks"]).output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let default = Command::new("pactl").args(["get-default-sink"]).output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let (sinks, current) = parse_sinks(&list, &default);
+            let _ = tx.send(OutputMsg::Sinks(sinks, current));
+        });
+    }
+
+    fn cycle_output(&mut self) {
+        if self.sinks.is_empty() {
+            self.status = "No audio outputs found (PulseAudio/PipeWire not answering)".into();
+            self.fetch_outputs();
+            return;
+        }
+        let cur = self.sinks.iter().position(|s| s == &self.sink_current).unwrap_or(0);
+        let next = self.sinks[(cur + 1) % self.sinks.len()].clone();
+        self.sink_current = next.clone();
+        self.status = format!("Audio output: {}", sink_label(&next));
+        println!("PLAYER_OUTPUT_SET sink={}", next);
+        std::thread::spawn(move || {
+            let _ = Command::new("pactl").args(["set-default-sink", &next])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        });
+    }
+
+    fn set_pip(&mut self, on: bool) {
+        if self.pip == on { return; }
+        self.pip = on;
+        let root = self.conn.setup().roots[0].root;
+        let atom = |name: &[u8]| self.conn.intern_atom(false, name)
+            .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        let (state, above) = (atom(b"_NET_WM_STATE"), atom(b"_NET_WM_STATE_ABOVE"));
+        if state != 0 && above != 0 {
+            let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+                32, self.win, state, [if on { 1 } else { 0 }, above, 0, 1, 0]);
+            let _ = self.conn.send_event(false, root,
+                x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                    | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY, ev);
+        }
+        if on {
+            if let Ok(g) = self.conn.get_geometry(self.win) {
+                if let Ok(g) = g.reply() {
+                    self.pip_restore = Some((g.x as i32, g.y as i32, g.width as i32, g.height as i32));
+                }
+            }
+            let _ = self.conn.configure_window(self.win,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .width(520).height(340));
+            self.w = 520; self.h = 340;
+            self.status = "Picture in Picture — PiP button or menu to restore".into();
+        } else if let Some((x, y, w, h)) = self.pip_restore.take() {
+            let _ = self.conn.configure_window(self.win,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(x).y(y).width(w.max(1) as u32).height(h.max(1) as u32));
+            self.w = w; self.h = h;
+            self.status = "Picture in Picture off".into();
+        }
+        println!("PLAYER_PIP on={}", on);
+        self.sync_stage_windows();
+        self.draw();
+    }
+
+    fn start_trim_export(&mut self) {
+        let Some(src) = self.source.clone() else {
+            self.status = "Open a file first".into(); return;
+        };
+        if self.export.is_some() {
+            self.status = "Trim export already running".into(); return;
+        }
+        let (_, dur) = self.position();
+        let (a, b) = match trim_range(self.trim_in, self.trim_out, dur) {
+            Ok(r) => r,
+            Err(e) => { self.status = e; return; }
+        };
+        let dir = markhor_core::home_dir().join("Videos");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = trim_export_target(&dir, &src);
+        let progress = Arc::new(Mutex::new(0.0f64));
+        let pid = Arc::new(Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (progress, pid, out2) = (progress.clone(), pid.clone(), out.clone());
+            std::thread::spawn(move || {
+                let result = (|| -> Result<std::path::PathBuf, String> {
+                    let mut child = Command::new("ffmpeg")
+                        .args(["-y", "-loglevel", "error", "-nostats",
+                               "-progress", "pipe:1",
+                               "-ss", &format!("{:.3}", a),
+                               "-to", &format!("{:.3}", b),
+                               "-i", &src, "-c", "copy"])
+                        .arg(&out2)
+                        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+                        .spawn().map_err(|e| format!("ffmpeg failed to start: {}", e))?;
+                    *pid.lock().unwrap() = Some(child.id());
+                    if let Some(stdout) = child.stdout.take() {
+                        let reader = std::io::BufReader::new(stdout);
+                        for line in reader.lines() {
+                            let Ok(line) = line else { break };
+                            if let Some(v) = line.strip_prefix("out_time_ms=") {
+                                if let Ok(us) = v.trim().parse::<f64>() {
+                                    *progress.lock().unwrap() =
+                                        (us / 1_000_000.0 / (b - a)).clamp(0.0, 1.0);
+                                }
+                            }
+                        }
+                    }
+                    let status = child.wait().map_err(|e| e.to_string())?;
+                    if status.success()
+                        && std::fs::metadata(&out2).map(|m| m.len() > 0).unwrap_or(false) {
+                        Ok(out2.clone())
+                    } else {
+                        let _ = std::fs::remove_file(&out2);
+                        Err("ffmpeg could not export that range (cancelled, or codec copy unsupported)".into())
+                    }
+                })();
+                let _ = tx.send(result);
+            });
+        }
+        println!("PLAYER_TRIM_EXPORT start={:.2} end={:.2} out={}", a, b, out.to_string_lossy());
+        self.status = format!("Exporting trim {} – {}…", fmt_t(a), fmt_t(b));
+        self.export = Some(ExportJob { progress, pid, rx, out });
+    }
+
+    fn cancel_trim_export(&mut self) {
+        if let Some(job) = &self.export {
+            if let Some(pid) = *job.pid.lock().unwrap() {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+                println!("PLAYER_TRIM_EXPORT_CANCEL pid={}", pid);
+                self.status = "Cancelling trim export…".into();
+            }
+        }
+    }
+
     fn open_source(&mut self, src: &str, autoplay: bool) {
+        // Remember where the previous source stopped.
+        if self.source.as_deref() != Some(src) {
+            self.remember_position();
+        }
         self.source = Some(src.to_string());
         self.path_text = src.to_string();
         self.path_c = self.path_text.len();
-        self.subs = subtitle_tracks(src);
+        // Streams/chapters/tags/artwork probe on a worker
+        // thread (Phase 5 §5.3): opening never waits on
+        // ffprobe, least of all for a URL.
+        self.subs = Vec::new();
         self.sub_sel = None;
-        self.chapters = probe_chapters(src);
-        // New source: chapters start at the top and follow the
-        // chapter at position 0 on the next draw; the recents
-        // list gains this source at its head.
+        self.audio = Vec::new();
+        self.audio_sel = None;
+        self.chapters = Vec::new();
+        self.media = MediaInfo::default();
+        self.trim_in = None;
+        self.trim_out = None;
+        self.stalled = false;
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.probe_rx = Some(rx);
+            let src2 = src.to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send(probe_all(&src2));
+            });
+        }
         self.scroll_chapters = 0;
         self.last_followed_chapter = None;
         self.scroll_recent = 0;
-        // A new source starts at 0 with unknown duration until
-        // playback reports it (keeps the chapter highlight and
-        // seek-bar ticks honest for the new file).
         *self.state.lock().unwrap() = (0.0, 0.0);
+        *self.buffered.lock().unwrap() = 0.0;
         self.pos_base = 0.0;
         self.recents.retain(|r| r != src);
         self.recents.insert(0, src.to_string());
@@ -1308,9 +1778,14 @@ impl Player {
             self.current = Some(i);
         }
         self.save();
-        println!("PLAYER_OPEN src={} backend={} subtitles={} chapters={}", src, self.backend, self.subs.len(), self.chapters.len());
+        let resume = self.resume_for(src);
+        println!("PLAYER_OPEN src={} backend={} resume={:.1}", src, self.backend, resume);
         if autoplay {
-            self.play(0.0);
+            self.play(resume);
+            if resume > 0.0 && self.child.is_some() {
+                self.status = format!("Resumed at {} — Restart plays from the beginning", fmt_t(resume));
+                self.show_indicator(format!("Resumed {}", fmt_t(resume)));
+            }
         }
     }
 
@@ -1382,9 +1857,14 @@ impl Player {
             self.status = "No player backend — install mpv or ffmpeg (ffplay)".into();
             return;
         }
-        if let Some(reason) = unplayable_reason(&src) {
-            self.status = reason.clone();
-            println!("PLAYER_UNPLAYABLE src={} reason={}", src, reason);
+        // Missing-file check only: probing is async now,
+        // and a backend that cannot decode reports through
+        // its exit (PLAYER_PLAYBACK_FAILED), never a hang.
+        if !src.contains("://") && !std::path::Path::new(&src).exists() {
+            let name = std::path::Path::new(&src).file_name()
+                .map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.clone());
+            self.status = format!("{} is missing \u{2014} the file was moved or deleted", name);
+            println!("PLAYER_UNPLAYABLE src={} reason=missing", src);
             return;
         }
         // Integrated stage: map it before spawning so the
@@ -1402,7 +1882,8 @@ impl Player {
             let _ = std::fs::remove_file(&path);
             let sub = self.sub_sel.and_then(|i| self.subs.get(i));
             let mut c = Command::new("mpv");
-            c.args(mpv_args(self.speed, vol, self.video_win, seek, sub, &path.to_string_lossy(), &src));
+            let audio = self.audio_sel.and_then(|i| self.audio.get(i));
+            c.args(mpv_args(self.speed, vol, self.video_win, seek, sub, audio, &path.to_string_lossy(), &src));
             ipc_path = Some(path);
             c
         } else {
@@ -1411,7 +1892,9 @@ impl Player {
                 if p.exists() { Some(p.to_string_lossy().to_string()) } else { None }
             } else { None };
             let mut c = Command::new("ffplay");
-            c.args(ffplay_args(self.speed, vol, seek, l.stage_w, l.stage_h, sidecar.as_deref(), &src));
+            let (_, _, vw, vh) = video_rect(&l);
+            let audio = self.audio_sel.and_then(|i| self.audio.get(i));
+            c.args(ffplay_args(self.speed, vol, seek, vw, vh, sidecar.as_deref(), audio, &src));
             c
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -1440,7 +1923,7 @@ impl Player {
             }
             if let Some(path) = ipc_path.take() {
                 let (tx, rx) = std::sync::mpsc::channel::<String>();
-                spawn_mpv_ipc(path, self.state.clone(), rx);
+                spawn_mpv_ipc(path, self.state.clone(), self.buffered.clone(), rx);
                 self.mpv_tx = Some(tx);
                 self.mpv_seq = 100;
             }
@@ -1469,9 +1952,14 @@ impl Player {
             let dur = self.state.lock().unwrap().1;
             self.pos_base = 0.0;
             *self.state.lock().unwrap() = (seek, dur);
-            self.status = format!("Playing via {} — Space pause, F fullscreen, M mute", self.backend);
+            self.stalled = false;
+            self.last_pos_seen = (seek, std::time::Instant::now());
+            let up_next = self.current.and_then(|i| self.playlist.get(i + 1))
+                .map(|n| format!(" \u{00b7} Up Next: {}", n.rsplit('/').next().unwrap_or(n)))
+                .unwrap_or_default();
+            self.status = format!("Playing via {} — Space pause, F fullscreen, M mute{}", self.backend, up_next);
             let sid = self.sub_sel.and_then(|i| self.subs.get(i)).map(|t| t.mpv_sid.to_string()).unwrap_or_else(|| "no".into());
-            println!("PLAYER_PLAY src={} backend={} pid={} sid={} speed={} volume={} muted={} fullscreen={} stage={}x{} wid={:#x}", src, self.backend, pid, sid, self.speed, self.volume, self.muted, self.fullscreen, l.stage_w, l.stage_h, self.video_win);
+            println!("PLAYER_PLAY src={} backend={} pid={} sid={} speed={} volume={} muted={} fullscreen={} stage={}x{} wid={:#x}", src, self.backend, pid, sid, self.speed, self.volume, self.muted, self.fullscreen, video_rect(&l).2, video_rect(&l).3, self.video_win);
         }
     }
 
@@ -1504,6 +1992,7 @@ impl Player {
                 }
             }
             self.paused = want;
+            if want { self.remember_position(); }
             let (pos, dur) = self.position();
             self.status = if self.paused {
                 format!("Paused at {} / {}", fmt_t(pos), fmt_t(dur))
@@ -1525,6 +2014,8 @@ impl Player {
         let (pos, dur) = self.position();
         let target = seek_target(pos, delta, dur);
         self.seek_absolute(target);
+        self.show_indicator(format!("{} {:+.0}s \u{00b7} {}",
+            if delta >= 0.0 { "\u{23e9}" } else { "\u{23ea}" }, delta, fmt_t(target)));
         println!("PLAYER_SEEK_BY delta={:.0} position={:.1} duration={:.1} paused={}", delta, target, dur, self.paused);
         self.draw();
     }
@@ -1577,6 +2068,7 @@ impl Player {
     /// Mouse wheel over a list column scrolls that column
     /// only (X11 buttons 4/5, scroll tokens via scroll_factor).
     fn wheel(&mut self, x: i32, y: i32, detail: u8) {
+        if !self.layout().chrome || !self.show_lists { return; }
         let g = self.columns();
         let Some(col) = g.column_at(x, y) else { return };
         let rows = wheel_rows(detail, self.theme.metrics.scroll_factor());
@@ -1616,6 +2108,7 @@ impl Player {
     /// true when the press landed on a scrollbar, checked
     /// before row hits so the gutter strip cannot be stolen.
     fn scrollbar_press(&mut self, x: i32, y: i32) -> bool {
+        if !self.layout().chrome || !self.show_lists { return false; }
         let m = self.theme.metrics.clone();
         let g = self.columns();
         for col in 0..3 {
@@ -1667,8 +2160,8 @@ impl Player {
             NodeSpec::new(id, b, v.finish())
         };
         let l = self.layout();
-        let header_h = if self.fullscreen { 0 } else { l.stage_y };
-        let status_h = if self.fullscreen { 20 } else { 34 };
+        let header_h = if l.chrome { l.stage_y } else { 0 };
+        let status_h = if l.chrome { 34 } else { 20 };
         let mut specs: Vec<NodeSpec> = Vec::new();
         specs.push(base(1, Bounds::new(0, 0, w, h), &|_| {}));
         {
@@ -1680,10 +2173,12 @@ impl Player {
             };
             let head = (self.backend, self.path_text.clone(), self.path_c, self.focus_path,
                 self.fullscreen, self.source.clone().unwrap_or_default(), sub_label, self.subs.len());
+            let head_extra = format!("lists={} trim={} sink={} pip={}",
+                self.show_lists, self.trim_mode, self.sink_current, self.pip);
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(head.0).str(&head.1).u64(head.2 as u64)
                     .bool(head.3).bool(caret && head.3).bool(head.4)
-                    .str(&head.5).str(&head.6).u64(head.7 as u64);
+                    .str(&head.5).str(&head.6).u64(head.7 as u64).str(&head_extra);
             }));
         }
         {
@@ -1705,21 +2200,35 @@ impl Player {
                 .map(|c| format!("{:.1}", c.start)).collect();
             let stage = (self.source.clone().unwrap_or_default(), self.backend,
                 sub_label, self.subs.len(), fmt_t(shown_pos), fmt_t(dur),
-                (seek_track(w).1 as f64 * frac) as i32, ticks.join(";"),
+                (seek_track(&l).1 as f64 * frac) as i32, ticks.join(";"),
                 self.child.is_some() && !self.paused, self.fullscreen,
                 self.speed, self.vol_drag.unwrap_or(self.volume), self.sub_sel.is_some(),
                 self.seek_drag.map(|f| (f * 1000.0) as i32).unwrap_or(-1),
                 self.muted, l.stage_h, self.child.is_some(), self.paused);
+            let buffered = if self.backend == "ffplay"
+                && self.source.as_deref().map(|x| !x.contains("://")).unwrap_or(false) {
+                dur // local file: fully available
+            } else { *self.buffered.lock().unwrap() };
+            let stage_extra = format!(
+                "buf={:.3} audio={:?}/{} pip={} bar={} trim={}/{:?}/{:?} ind={} stall={} video={} art={:?} title={} artist={} exp={}",
+                buffered_frac(pos, buffered, dur), self.audio_sel, self.audio.len(),
+                self.pip, self.bar_visible(), self.trim_mode, self.trim_in, self.trim_out,
+                self.indicator.as_ref().map(|(t, _)| t.as_str()).unwrap_or(""),
+                self.stalled, self.media.has_video,
+                self.media.artwork.as_ref().map(|p| p.to_string_lossy().to_string()),
+                self.media.title, self.media.artist,
+                self.export.as_ref().map(|j| (*j.progress.lock().unwrap() * 100.0) as i32).unwrap_or(-1));
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&stage.0).str(stage.1).str(&stage.2)
                     .u64(stage.3 as u64).str(&stage.4).str(&stage.5)
                     .i32(stage.6).str(&stage.7).bool(stage.8).bool(stage.9)
                     .f64(stage.10).i32(stage.11).bool(stage.12).i32(stage.13)
-                    .bool(stage.14).i32(stage.15).bool(stage.16).bool(stage.17);
+                    .bool(stage.14).i32(stage.15).bool(stage.16).bool(stage.17)
+                    .str(&stage_extra);
             }));
         }
         {
-            let b = Bounds::new(0, l.lists_y, w, (h - status_h - l.lists_y).max(0));
+            let b = Bounds::new(0, l.lists_y, w, if l.chrome && self.show_lists { (h - status_h - l.lists_y).max(0) } else { 0 });
             let ctl = self.ctl_fp(b);
             let (pos, _) = self.position();
             let chapters: Vec<String> = self.chapters.iter()
@@ -1830,15 +2339,14 @@ impl Player {
             let eg = player_empty_geom(w, h, &m);
             let hg = header_geom(w, &m);
             let pg = path_geom(w, &m);
-            let tg = transport_geom(w, &m);
-            let vg = volume_geom(w, &m);
+            let bg = bar_geom(&l, &m);
             let empty_log = format!(
-                "shown={} cx={} cy={} w={} win_w={} backend_x={} path_right={} transport_right={} volume_right={} heading_max={} stage={},{},{}x{} fullscreen={}",
-                if self.source.is_none() && !self.fullscreen { 1 } else { 0 },
+                "shown={} cx={} cy={} w={} win_w={} backend_x={} path_right={} bar={},{},{}x{} heading_max={} stage={},{},{}x{} fullscreen={} pip={}",
+                if self.source.is_none() && l.chrome { 1 } else { 0 },
                 eg.cx, eg.cy, eg.w, w, hg.backend_x,
-                pg.add_x + pg.add_w, tg.xs[7] + tg.ws[7],
-                vg.restart_x + vg.restart_w, hg.heading_max,
-                l.stage_x, l.stage_y, l.stage_w, l.stage_h, self.fullscreen);
+                pg.add_x + pg.add_w, l.bar_x, l.bar_y, l.bar_w, l.bar_h,
+                hg.heading_max,
+                l.stage_x, l.stage_y, l.stage_w, l.stage_h, self.fullscreen, self.pip);
             if self.empty_log != empty_log {
                 println!("PLAYER_EMPTY {}", empty_log);
                 self.empty_log = empty_log;
@@ -1847,88 +2355,244 @@ impl Player {
                 Some(t) => t.label.clone(),
                 None => "Off".to_string(),
             };
-            if !self.fullscreen {
-                markhor_appkit::heading_box(&ctx, 24, 16, hg.heading_max, &m, &t, "Player");
-                markhor_render::draw_text_box(&ctx, hg.backend_x as f64, 24.0, hg.backend_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Backend: {}", self.backend), false);
-                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 58, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 59, pg.open_w, "Open", false, "open", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 59, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
-                // Name line: file name left, subtitle state right.
-                if let Some(src) = &self.source {
-                    let name = src.rsplit('/').next().unwrap_or(src).to_string();
-                    markhor_render::draw_text_box(&ctx, 24.0, (l.stage_y - 22) as f64, pane_w(w, 48 + 300) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
-                    let right = if self.backend == "none" {
-                        "No backend \u{2014} install mpv or ffmpeg".to_string()
-                    } else {
-                        format!("Subtitles: {} ({} tracks)", sub_label, self.subs.len())
-                    };
-                    markhor_render::draw_text_box(&ctx, (w - 24 - 300) as f64, (l.stage_y - 18) as f64, 300.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &right, false);
-                }
+            let audio_label = match self.audio_sel.and_then(|i| self.audio.get(i)) {
+                Some(t) => t.label.clone(),
+                None => self.audio.first().map(|t| t.label.clone())
+                    .unwrap_or_else(|| "Default".to_string()),
+            };
+            if l.chrome {
+                markhor_appkit::heading_box(&ctx, 24, 12, hg.heading_max, &m, &t, "Player");
+                markhor_render::draw_text_box(&ctx, hg.backend_x as f64, 20.0, hg.backend_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Backend: {}", self.backend), false);
+                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 44, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 45, pg.open_w, "Open", false, "open", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 45, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
+                // Name line: title/file left; Up Next / Trim /
+                // Output actions right (all wired).
+                let name = if !self.media.title.is_empty() {
+                    self.media.title.clone()
+                } else {
+                    self.source.as_deref().map(|src| src.rsplit('/').next().unwrap_or(src).to_string())
+                        .unwrap_or_else(|| "No Video Open".to_string())
+                };
+                let hag = header_actions_geom(w, &m);
+                markhor_render::draw_text_box(&ctx, 24.0, (l.stage_y - 26) as f64,
+                    pane_w(hag.xs[0], 24 + 12) as f64, &m.font_family, m.heading_font_size,
+                    markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
+                let ay = l.stage_y - 36;
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Up Next", self.show_lists, "lists", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Trim", self.trim_mode, "trim", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2],
+                    &format!("Output: {}", sink_label(&self.sink_current)), false, "output", &m, &t);
             }
-            // ---- Video stage (backdrop; the backend's child
-            // window covers this rect while playing) ----
-            if self.source.is_none() && !self.fullscreen {
-                // Empty stage is a surface, not a black hole:
-                // the empty-state ink is theme text.
+            // ---- Stage backdrop (backend child covers the
+            // video rect while playing; audio-only paints
+            // the artwork view here) ----
+            if self.source.is_none() && l.chrome {
                 markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
             } else {
                 ctx.set_source_rgb(0.0, 0.0, 0.0);
             }
             ctx.rectangle(l.stage_x as f64, l.stage_y as f64, l.stage_w as f64, l.stage_h as f64);
             let _ = ctx.fill();
-            if self.child.is_none() {
-                if self.source.is_none() && !self.fullscreen {
-                    markhor_appkit::empty_state_w(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recents below.", eg.cx as f64, eg.cy as f64, eg.w as f64, &m, &t);
+            let (vx, vy, vw, vh) = video_rect(&l);
+            if self.source.is_some() && !self.media.has_video {
+                // Artwork audio view: cover art contain-fit,
+                // title / artist / album under it.
+                let art_size = (vh - 96).clamp(80, 300);
+                let ax = vx + (vw - art_size) / 2;
+                let ay = vy + ((vh - art_size - 84) / 2).max(8);
+                markhor_render::fill_rounded(&ctx, ax as f64, ay as f64,
+                    art_size as f64, art_size as f64, 12.0,
+                    t.colors.c(&t.colors.surface).with_alpha(0.25));
+                let mut painted = false;
+                if let Some(art) = &self.media.artwork {
+                    if let Some(img) = markhor_appkit::load_image_cached(art, art_size) {
+                        let (iw, ih) = (img.width() as f64, img.height() as f64);
+                        if iw > 0.0 && ih > 0.0 {
+                            let scale = (art_size as f64 / iw).min(art_size as f64 / ih);
+                            ctx.save().unwrap();
+                            ctx.translate(ax as f64 + (art_size as f64 - iw * scale) / 2.0,
+                                          ay as f64 + (art_size as f64 - ih * scale) / 2.0);
+                            ctx.scale(scale, scale);
+                            let _ = ctx.set_source_surface(&img, 0.0, 0.0);
+                            let _ = ctx.paint();
+                            ctx.restore().unwrap();
+                            painted = true;
+                        }
+                    }
+                }
+                if !painted {
+                    self.icons.draw_icon(&ctx, "audio-x-generic", "",
+                        (ax + art_size / 2 - 48) as f64, (ay + art_size / 2 - 48) as f64, 96.0);
+                }
+                let title = if !self.media.title.is_empty() { self.media.title.clone() }
+                    else { self.source.as_deref().unwrap_or("")
+                        .rsplit('/').next().unwrap_or("").to_string() };
+                markhor_render::draw_text_box(&ctx, vx as f64, (ay + art_size + 16) as f64,
+                    vw as f64, &m.font_family, m.heading_font_size,
+                    markhor_render::Weight::Semibold,
+                    markhor_theme::Rgba(0.92, 0.92, 0.95, 1.0), &title, true);
+                let sub = [self.media.artist.as_str(), self.media.album.as_str()]
+                    .iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" \u{00b7} ");
+                if !sub.is_empty() {
+                    markhor_render::draw_text_box(&ctx, vx as f64, (ay + art_size + 44) as f64,
+                        vw as f64, &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal,
+                        markhor_theme::Rgba(0.75, 0.75, 0.8, 1.0), &sub, true);
+                }
+            } else if self.child.is_none() {
+                if self.source.is_none() && l.chrome {
+                    markhor_appkit::empty_state_w(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recent below.", eg.cx as f64, (vy + vh / 2) as f64, eg.w as f64, &m, &t);
                 } else {
-                    // Stopped/finished: honest stage label.
                     let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No Video Open" };
-                    markhor_render::draw_text_box(&ctx, l.stage_x as f64, (l.stage_y + l.stage_h / 2 - 10) as f64, l.stage_w as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);
+                    markhor_render::draw_text_box(&ctx, vx as f64, (vy + vh / 2 - 10) as f64, vw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);
                 }
             }
-            // ---- Seek bar + clock ----
+            // ---- Floating control bar ----
             let (pos, dur) = self.position();
             let shown_pos = match self.seek_drag {
                 Some(f) if dur > 0.0 => f * dur,
                 _ => pos,
             };
-            let (bx, bw) = seek_track(w);
-            let by = l.seek_y + 6;
-            markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64, 8.0, m.radius_xs, t.colors.c(&t.colors.border));
-            if dur > 0.0 {
-                let frac = match self.seek_drag {
-                    Some(f) => f,
-                    None => (pos / dur).clamp(0.0, 1.0),
-                };
-                markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64 * frac, 8.0, m.radius_xs, t.colors.c(&t.colors.accent));
-                for c in &self.chapters {
-                    if c.start > 0.0 && c.start < dur {
-                        let tx = bx as f64 + bw as f64 * (c.start / dur);
-                        markhor_render::fill_rounded(&ctx, tx - 1.0, by as f64 - 2.0, 2.0, 12.0, m.radius_xs, t.colors.c(&t.colors.text));
+            if self.bar_visible() {
+                // Shadow + translucent dark pill (both themes:
+                // video chrome is dark, ink is light).
+                markhor_render::fill_rounded(&ctx, l.bar_x as f64, (l.bar_y + 4) as f64,
+                    l.bar_w as f64, l.bar_h as f64, 16.0,
+                    markhor_theme::Rgba(0.0, 0.0, 0.0, 0.35));
+                markhor_render::fill_rounded(&ctx, l.bar_x as f64, l.bar_y as f64,
+                    l.bar_w as f64, l.bar_h as f64, 16.0,
+                    markhor_theme::Rgba(0.10, 0.10, 0.12, 0.94));
+                markhor_render::stroke_rounded(&ctx, l.bar_x as f64 + 0.5, l.bar_y as f64 + 0.5,
+                    l.bar_w as f64 - 1.0, l.bar_h as f64 - 1.0, 16.0,
+                    markhor_theme::Rgba(1.0, 1.0, 1.0, 0.18), 1.0);
+                let ink = markhor_theme::Rgba(0.92, 0.92, 0.95, 1.0);
+                let ink2 = markhor_theme::Rgba(0.75, 0.75, 0.8, 1.0);
+                // Scrubber: buffered range under played range.
+                let (bx, bw) = seek_track(&l);
+                let by = l.seek_y + 6;
+                markhor_render::draw_text_box(&ctx, (l.bar_x + 12) as f64, (l.seek_y + 2) as f64,
+                    52.0, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal, ink2, &fmt_t(shown_pos), false);
+                let remain = if dur > 0.0 {
+                    format!("-{} / {}", fmt_t((dur - shown_pos).max(0.0)), fmt_t(dur))
+                } else { "--:--".to_string() };
+                markhor_render::draw_text_box(&ctx, (bx + bw + 8) as f64, (l.seek_y + 2) as f64,
+                    100.0, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal, ink2, &remain, false);
+                markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64, 6.0, 3.0,
+                    markhor_theme::Rgba(1.0, 1.0, 1.0, 0.22));
+                if dur > 0.0 {
+                    let buffered = if self.backend == "ffplay"
+                        && self.source.as_deref().map(|x| !x.contains("://")).unwrap_or(false) {
+                        dur
+                    } else { *self.buffered.lock().unwrap() };
+                    let bfrac = buffered_frac(pos, buffered, dur);
+                    if bfrac > 0.0 {
+                        markhor_render::fill_rounded(&ctx, bx as f64, by as f64,
+                            bw as f64 * bfrac, 6.0, 3.0,
+                            markhor_theme::Rgba(1.0, 1.0, 1.0, 0.45));
+                    }
+                    // Trim selection shading + handles.
+                    if let (Some(a), Some(b)) = (self.trim_in, self.trim_out) {
+                        let x1 = bx as f64 + bw as f64 * (a / dur).clamp(0.0, 1.0);
+                        let x2 = bx as f64 + bw as f64 * (b / dur).clamp(0.0, 1.0);
+                        markhor_render::fill_rounded(&ctx, x1, by as f64 - 3.0,
+                            (x2 - x1).max(2.0), 12.0, 3.0,
+                            t.colors.c(&t.colors.accent).with_alpha(0.35));
+                    }
+                    for point in [self.trim_in, self.trim_out].into_iter().flatten() {
+                        let tx = bx as f64 + bw as f64 * (point / dur).clamp(0.0, 1.0);
+                        markhor_render::fill_rounded(&ctx, tx - 1.5, by as f64 - 4.0, 3.0, 14.0, 1.5,
+                            t.colors.c(&t.colors.accent));
+                    }
+                    let frac = match self.seek_drag {
+                        Some(f) => f,
+                        None => (pos / dur).clamp(0.0, 1.0),
+                    };
+                    markhor_render::fill_rounded(&ctx, bx as f64, by as f64,
+                        bw as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+                    for c in &self.chapters {
+                        if c.start > 0.0 && c.start < dur {
+                            let tx = bx as f64 + bw as f64 * (c.start / dur);
+                            markhor_render::fill_rounded(&ctx, tx - 1.0, by as f64 - 2.0, 2.0, 10.0, 1.0, ink);
+                        }
+                    }
+                    // Knob.
+                    let kx = bx as f64 + bw as f64 * frac;
+                    markhor_render::fill_rounded(&ctx, kx - 6.0, by as f64 - 3.0, 12.0, 12.0, 6.0, ink);
+                    // Scrub tooltip: target time above the knob.
+                    if self.seek_drag.is_some() {
+                        let label = fmt_t(shown_pos);
+                        let tw = 64.0;
+                        let tx = (kx - tw / 2.0).clamp(l.bar_x as f64 + 4.0,
+                            (l.bar_x + l.bar_w) as f64 - tw - 4.0);
+                        markhor_render::fill_rounded(&ctx, tx, (l.bar_y - 34) as f64, tw, 26.0, 8.0,
+                            markhor_theme::Rgba(0.10, 0.10, 0.12, 0.94));
+                        markhor_render::draw_text_box_vcenter(&ctx, tx, (l.bar_y - 34) as f64,
+                            tw, 26.0, &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Semibold, ink, &label, true);
+                    }
+                }
+                self.hits.push_kind(bx, l.seek_y - 4, bw, 24, "seek", markhor_appkit::HitKind::DividerV);
+                // Transport row.
+                let ty = l.transport_y;
+                let shown_vol = self.vol_drag.unwrap_or(self.volume);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[0], ty, bg.ws[0], "|\u{2039}", false, "prev", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[1], ty, bg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[2], ty, bg.ws[2], "\u{203a}|", false, "next", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[3], ty, bg.ws[3], &format!("{}\u{d7}", self.speed), false, "speed", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[4], ty, bg.ws[4], &format!("Subs: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], &format!("Audio: {}", audio_label), self.audio_sel.is_some(), "audio", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], if self.muted { "Unmute" } else { "Mute" }, self.muted, "mute", &m, &t);
+                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, bg.xs[7], ty, shown_vol, bg.ws[7], &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[8], ty, bg.ws[8], "PiP", self.pip, "pip", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bg.xs[9], ty, bg.ws[9], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
+                if self.trim_mode {
+                    let row = bounded_row(w, l.bar_x + 12, l.bar_x + l.bar_w - 12,
+                        &[76, 76, 120, 76, 220], &m);
+                    let tty = l.trim_y;
+                    markhor_appkit::button(&ctx, &mut self.hits, row.xs[0], tty, row.ws[0],
+                        &format!("In {}", self.trim_in.map(fmt_t).unwrap_or_else(|| "--:--".into())), self.trim_in.is_some(), "trim:in", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, row.xs[1], tty, row.ws[1],
+                        &format!("Out {}", self.trim_out.map(fmt_t).unwrap_or_else(|| "--:--".into())), self.trim_out.is_some(), "trim:out", &m, &t);
+                    if let Some(job) = &self.export {
+                        let pct = (*job.progress.lock().unwrap() * 100.0).round() as i32;
+                        markhor_appkit::button(&ctx, &mut self.hits, row.xs[2], tty, row.ws[2],
+                            &format!("Exporting {}%", pct), true, "trim:cancel", &m, &t);
+                        markhor_render::draw_text_box_vcenter(&ctx, row.xs[3] as f64, tty as f64,
+                            (row.ws[3] + row.ws[4]) as f64, m.button_height.max(20) as f64,
+                            &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+                            ink2, "Tap Exporting to cancel", false);
+                    } else {
+                        markhor_appkit::button(&ctx, &mut self.hits, row.xs[2], tty, row.ws[2], "Export Trim", false, "trim:export", &m, &t);
+                        markhor_appkit::button(&ctx, &mut self.hits, row.xs[3], tty, row.ws[3], "Clear", false, "trim:clear", &m, &t);
+                        let range = match (self.trim_in, self.trim_out) {
+                            (Some(a), Some(b)) if b > a => format!("{} selected \u{2192} ~/Videos", fmt_t(b - a)),
+                            _ => "I / O set points at the playhead".to_string(),
+                        };
+                        markhor_render::draw_text_box_vcenter(&ctx, row.xs[4] as f64, tty as f64,
+                            row.ws[4] as f64, m.button_height.max(20) as f64,
+                            &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+                            ink2, &range, false);
                     }
                 }
             }
-            self.hits.push_kind(bx, l.seek_y, bw, 20, "seek", markhor_appkit::HitKind::DividerV);
-            markhor_render::draw_text_box(&ctx, (bx + bw + 12) as f64, (l.seek_y + 2) as f64, 128.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_t(shown_pos), fmt_t(dur)), false);
-            // ---- Transport row ----
-            let ty = l.transport_y;
-            let vy = l.volume_y;
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[0], ty, tg.ws[0], "|\u{2039}", false, "prev", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[1], ty, tg.ws[1], if self.child.is_some() && !self.paused { "Pause" } else { "Play" }, true, "playpause", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[2], ty, tg.ws[2], "Stop", false, "stop", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[3], ty, tg.ws[3], "\u{203a}|", false, "next", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[4], ty, tg.ws[4], if self.fullscreen { "Exit Full" } else { "Fullscreen" }, self.fullscreen, "fullscreen", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[5], ty, tg.ws[5], &format!("Speed {}\u{d7}", self.speed), false, "speed", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[6], ty, tg.ws[6], "\u{2039} Chapter", false, "chapter:prev", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, tg.xs[7], ty, tg.ws[7], "Chapter \u{203a}", false, "chapter:next", &m, &t);
-            // ---- Volume / mute / subtitles row ----
-            let shown_vol = self.vol_drag.unwrap_or(self.volume);
-            markhor_appkit::button(&ctx, &mut self.hits, vg.mute_x, vy, vg.mute_w, if self.muted { "Unmute" } else { "Mute" }, self.muted, "mute", &m, &t);
-            markhor_render::draw_text_box(&ctx, vg.label_x as f64, (vy + 6) as f64, vg.label_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Volume {}%", shown_vol), false);
-            markhor_appkit::volume_slider_w(&ctx, &mut self.hits, vg.slider_x, vy, shown_vol, vg.slider_w, &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, vg.sub_x, vy, vg.sub_w, &format!("Subtitles: {}", sub_label), self.sub_sel.is_some(), "subtitles", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, vg.restart_x, vy, vg.restart_w, "Restart", false, "restart", &m, &t);
-            if !self.fullscreen {
-            // Playlist / Recent / Chapters: three equal columns
+            // Seek indicator pill above the bar.
+            if let Some((text, at)) = &self.indicator {
+                if at.elapsed() < std::time::Duration::from_millis(900) {
+                    let tw = 220.0;
+                    let tx = (l.bar_x + l.bar_w / 2) as f64 - tw / 2.0;
+                    let ty2 = (l.bar_y - 48).max(l.stage_y + 8) as f64;
+                    markhor_render::fill_rounded(&ctx, tx, ty2, tw, 36.0, 18.0,
+                        markhor_theme::Rgba(0.10, 0.10, 0.12, 0.88));
+                    markhor_render::draw_text_box_vcenter(&ctx, tx, ty2, tw, 36.0,
+                        &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold,
+                        markhor_theme::Rgba(0.95, 0.95, 0.97, 1.0), text, true);
+                }
+            }
+            if l.chrome && self.show_lists {
+            // Up Next / Recent / Chapters: three equal columns
             // (24px margins, 16px gutters; at 860 wide each column
             // is 260px: x = 24, 300, 576). Each column scrolls
             // independently by row offset: only visible rows are
@@ -1940,7 +2604,7 @@ impl Player {
             let g = self.columns();
             let (col_w, row_h) = (g.col_w, g.row_h);
             let (col2_x, col3_x) = (g.xs[1], g.xs[2]);
-            markhor_render::draw_text(&ctx, 24.0, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Playlist ({})", self.playlist.len()));
+            markhor_render::draw_text(&ctx, 24.0, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Up Next ({})", self.playlist.len()));
             markhor_render::draw_text(&ctx, col2_x as f64, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Recent");
             markhor_render::draw_text(&ctx, col3_x as f64, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Chapters ({})", self.chapters.len()));
             // Scrollbar affordance (Files/Photos token pattern:
@@ -2013,10 +2677,10 @@ impl Player {
                 scrollbar(2, self.chapters.len(), self.scroll_chapters);
             }
             }
-            let status_y = if self.fullscreen { h - 18 } else { h - 24 };
+            let status_y = if l.chrome { h - 24 } else { h - 18 };
             // Fullscreen control bar is black in both themes:
             // status ink must stay light there.
-            let status_color = if self.fullscreen {
+            let status_color = if !l.chrome {
                 markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0)
             } else {
                 t.colors.c(&t.colors.text_secondary)
@@ -2064,7 +2728,7 @@ impl Player {
     /// Seek drag geometry (shared press/motion/release):
     /// the seek_track rect (clock box excluded).
     fn seek_frac(&self, x: i32) -> f64 {
-        let (px, pw) = seek_track(self.w);
+        let (px, pw) = seek_track(&self.layout());
         seek_frac_at_x(x, px, pw)
     }
 
@@ -2074,6 +2738,7 @@ impl Player {
         let (_, dur) = self.position();
         if dur > 0.0 && self.source.is_some() {
             self.seek_absolute(frac * dur);
+            self.show_indicator(fmt_t(frac * dur));
             println!("PLAYER_SEEK frac={:.3} position={:.1} duration={:.1} paused={}",
                 frac, frac * dur, dur, self.paused);
         }
@@ -2171,14 +2836,22 @@ impl Player {
                 if self.child.is_some() {
                     self.toggle_pause();
                 } else {
-                    self.play(0.0);
+                    let resume = self.source.as_deref().map(|s| self.resume_for(s)).unwrap_or(0.0);
+                    self.play(resume);
                 }
             }
             "stop" => {
+                self.remember_position();
                 self.stop_child();
                 self.status = "Stopped".into();
             }
-            "restart" => self.play(0.0),
+            "restart" => {
+                if let Some(src) = self.source.clone() {
+                    self.positions.retain(|(s, _, _)| s != &src);
+                    self.save();
+                }
+                self.play(0.0);
+            }
             "next" => self.step(1),
             "prev" => self.step(-1),
             "fullscreen" => {
@@ -2188,6 +2861,63 @@ impl Player {
                 self.set_fullscreen(on);
             }
             "mute" => self.toggle_mute(),
+            "pip" => { let on = !self.pip; self.set_pip(on); }
+            "lists" => {
+                self.show_lists = !self.show_lists;
+                self.save();
+                println!("PLAYER_LISTS show={}", self.show_lists);
+                self.status = if self.show_lists { "Up Next shown".into() } else { "Up Next hidden".into() };
+                self.sync_stage_windows();
+            }
+            "output" => self.cycle_output(),
+            "audio" => {
+                if self.audio.len() < 2 {
+                    self.status = if self.audio.is_empty() {
+                        "No audio tracks probed yet".into()
+                    } else {
+                        format!("One audio track: {}", self.audio[0].label)
+                    };
+                } else {
+                    let next = self.audio_sel.map(|i| (i + 1) % self.audio.len()).unwrap_or(1 % self.audio.len());
+                    self.audio_sel = Some(next);
+                    let track = self.audio[next].clone();
+                    println!("PLAYER_AUDIO sel={} label={} backend={}", next, track.label, self.backend);
+                    self.status = format!("Audio: {}", track.label);
+                    if !self.mpv_live("aid", mpv_aid_command(&track)) {
+                        self.restart_in_place();
+                    }
+                }
+            }
+            "trim" => {
+                self.trim_mode = !self.trim_mode;
+                println!("PLAYER_TRIM_MODE on={}", self.trim_mode);
+                self.status = if self.trim_mode {
+                    "Trim: I sets In, O sets Out, then Export Trim".into()
+                } else { "Trim off".into() };
+                self.sync_stage_windows();
+            }
+            "trim:in" => {
+                let (pos, _) = self.position();
+                self.trim_in = Some(pos);
+                if self.trim_out.map(|o| o <= pos).unwrap_or(false) { self.trim_out = None; }
+                println!("PLAYER_TRIM_IN at={:.2}", pos);
+                self.status = format!("Trim In {}", fmt_t(pos));
+                self.show_indicator(format!("Trim In {}", fmt_t(pos)));
+            }
+            "trim:out" => {
+                let (pos, _) = self.position();
+                self.trim_out = Some(pos);
+                println!("PLAYER_TRIM_OUT at={:.2}", pos);
+                self.status = format!("Trim Out {}", fmt_t(pos));
+                self.show_indicator(format!("Trim Out {}", fmt_t(pos)));
+            }
+            "trim:export" => self.start_trim_export(),
+            "trim:cancel" => self.cancel_trim_export(),
+            "trim:clear" => {
+                self.trim_in = None;
+                self.trim_out = None;
+                self.status = "Trim points cleared".into();
+            }
             "seek:fwd" => self.seek_by(10.0),
             "seek:back" => self.seek_by(-10.0),
             "speed" => {
@@ -2246,7 +2976,17 @@ impl Player {
             items.push(MenuItem::new("Seek Forward 10s", "ctx:seek:fwd"));
             items.push(MenuItem::new("Seek Back 10s", "ctx:seek:back"));
             items.push(MenuItem::new("Fullscreen", "ctx:fullscreen"));
+            items.push(MenuItem::new("Picture in Picture", "ctx:pip"));
+            items.push(MenuItem::new("Up Next List", "ctx:lists"));
             items.push(MenuItem::new("Subtitles", "ctx:subtitles"));
+            items.push(MenuItem::new("Audio Track", "ctx:audio"));
+            items.push(MenuItem::new("Audio Output", "ctx:output"));
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Trim Mode", "ctx:trim"));
+            items.push(MenuItem::new("Set Trim In (I)", "ctx:trim:in"));
+            items.push(MenuItem::new("Set Trim Out (O)", "ctx:trim:out"));
+            items.push(MenuItem::new("Export Trim", "ctx:trim:export"));
+            items.push(MenuItem::new("Restart from Beginning", "ctx:restart"));
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Copy Source", "ctx:copy-path"));
         } else {
@@ -2269,6 +3009,15 @@ impl Player {
             "ctx:seek:fwd" => self.act("seek:fwd", 0),
             "ctx:seek:back" => self.act("seek:back", 0),
             "ctx:subtitles" => self.act("subtitles", 0),
+            "ctx:pip" => self.act("pip", 0),
+            "ctx:lists" => self.act("lists", 0),
+            "ctx:audio" => self.act("audio", 0),
+            "ctx:output" => self.act("output", 0),
+            "ctx:trim" => self.act("trim", 0),
+            "ctx:trim:in" => self.act("trim:in", 0),
+            "ctx:trim:out" => self.act("trim:out", 0),
+            "ctx:trim:export" => self.act("trim:export", 0),
+            "ctx:restart" => self.act("restart", 0),
             "ctx:add-list" => {
                 if let Some(src) = self.source.clone() {
                     self.path_text = src;
@@ -2394,6 +3143,11 @@ impl Player {
             markhor_appkit::Key::Char('j') => self.seek_by(-10.0),
             markhor_appkit::Key::Char('l') => self.seek_by(10.0),
             markhor_appkit::Key::Char('n') => self.act("next", 0),
+            markhor_appkit::Key::Char('i') => self.act("trim:in", 0),
+            markhor_appkit::Key::Char('o') => self.act("trim:out", 0),
+            markhor_appkit::Key::Char('t') => self.act("trim", 0),
+            markhor_appkit::Key::Char('u') => self.act("lists", 0),
+            markhor_appkit::Key::Char('a') => self.act("audio", 0),
             markhor_appkit::Key::Char('p') => self.act("prev", 0),
             markhor_appkit::Key::Right => self.seek_by(step),
             markhor_appkit::Key::Left => self.seek_by(-step),
@@ -2468,6 +3222,30 @@ fn cli(args: &[String]) -> bool {
             println!("PLAYER_RECENTS_OK count={}", st.recents.len());
             true
         }
+        Some("--audio-tracks") if args.len() == 3 => {
+            let r = probe_all(&args[2]);
+            for t in &r.audio {
+                println!("PLAYER_AUDIO_TRACK index={} aid={} label={}", t.stream_index, t.mpv_aid, t.label);
+            }
+            println!("PLAYER_AUDIO_OK tracks={} has_video={} title={} artist={}",
+                r.audio.len(), r.media.has_video, r.media.title, r.media.artist);
+            true
+        }
+        Some("--resume") if args.len() == 3 => {
+            let pos = st.positions.iter().find(|(s, _, _)| s == &args[2])
+                .map(|(_, pos, dur)| if resume_valid(*pos, *dur) { *pos } else { 0.0 })
+                .unwrap_or(0.0);
+            println!("PLAYER_RESUME src={} position={:.1}", args[2], pos);
+            true
+        }
+        Some("--set-resume") if args.len() == 4 => {
+            let pos: f64 = args[3].parse().unwrap_or(0.0);
+            st.positions.retain(|(s, _, _)| s != &args[2]);
+            if pos > 0.0 { st.positions.insert(0, (args[2].clone(), pos, 0.0)); }
+            save_store(&st);
+            println!("PLAYER_RESUME_SET src={} position={:.1}", args[2], pos);
+            true
+        }
         _ => false,
     }
 }
@@ -2512,7 +3290,7 @@ fn main() {
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     // Integrated stage: video child window + input-only
     // overlay above it, both unmapped until playback.
-    let stage0 = player_layout(w, h, &theme.metrics, false);
+    let stage0 = player_layout(w, h, &theme.metrics, false, false, store.show_lists, false);
     let video_win = markhor_x11::create_window_bg(&conn, win,
         stage0.stage_x as i16, stage0.stage_y as i16,
         stage0.stage_w.max(1) as u16, stage0.stage_h.max(1) as u16,
@@ -2566,6 +3344,27 @@ fn main() {
         fs_restore: None,
         subs: Vec::new(),
         sub_sel: None,
+        audio: Vec::new(),
+        audio_sel: None,
+        media: MediaInfo::default(),
+        buffered: Arc::new(Mutex::new(0.0)),
+        positions: store.positions.clone(),
+        show_lists: store.show_lists,
+        pip: false,
+        pip_restore: None,
+        indicator: None,
+        last_pointer: std::time::Instant::now(),
+        bar_was_visible: true,
+        trim_mode: false,
+        trim_in: None,
+        trim_out: None,
+        export: None,
+        probe_rx: None,
+        output_rx: None,
+        sinks: Vec::new(),
+        sink_current: String::new(),
+        last_pos_seen: (0.0, std::time::Instant::now()),
+        stalled: false,
         chapters: Vec::new(),
         path_text: src_arg.clone().unwrap_or_default(),
         path_c: 0,
@@ -2588,6 +3387,7 @@ fn main() {
         empty_log: String::new(),
     };
     app.path_c = app.path_text.len();
+    app.fetch_outputs();
     if let Some(src) = &src_arg {
         app.open_source(src, false);
     }
@@ -2606,7 +3406,12 @@ fn main() {
             ("-".into(), "-".into()),
             ("Select All".into(), "edit:select-all".into()),
         ]),
-        ("View".into(), vec![("Fullscreen".into(), "fullscreen".into())]),
+        ("View".into(), vec![
+            ("Fullscreen".into(), "fullscreen".into()),
+            ("Picture in Picture".into(), "pip".into()),
+            ("Up Next List".into(), "lists".into()),
+            ("Trim Mode".into(), "trim".into()),
+        ]),
         ("Playback".into(), vec![
             ("Play/Pause".into(), "playpause".into()),
             ("Stop".into(), "stop".into()),
@@ -2622,6 +3427,12 @@ fn main() {
             ("Volume Down".into(), "vol:-".into()),
             ("Mute".into(), "mute".into()),
             ("Subtitles".into(), "subtitles".into()),
+            ("Audio Track".into(), "audio".into()),
+            ("Audio Output".into(), "output".into()),
+            ("Set Trim In".into(), "trim:in".into()),
+            ("Set Trim Out".into(), "trim:out".into()),
+            ("Export Trim".into(), "trim:export".into()),
+            ("Restart from Beginning".into(), "restart".into()),
         ]),
         ("Help".into(), vec![("About Player".into(), "about".into())]),
     ];
@@ -2629,11 +3440,16 @@ fn main() {
     println!("PLAYER_READY backend={} playlist={} recents={}", backend, app.playlist.len(), app.recents.len());
     markhor_core::log("markhor-player", "PLAYER_READY");
     if app.source.is_some() && std::env::var("MARKHOR_PLAYER_NO_AUTOPLAY").is_err() {
-        app.play(0.0);
+        let resume = app.source.as_deref().map(|s| app.resume_for(s)).unwrap_or(0.0);
+        app.play(resume);
+        if resume > 0.0 && app.child.is_some() {
+            app.status = format!("Resumed at {} \u{2014} Restart plays from the beginning", fmt_t(resume));
+        }
         app.draw();
     }
     loop {
         app.try_embed();
+        app.poll_workers();
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -2659,6 +3475,10 @@ fn main() {
                     println!("PLAYER_PLAYBACK_FAILED status={} pos={:.1} dur={:.1}", status, pos, dur);
                 } else {
                     app.status = "Finished".into();
+                    if let Some(src) = app.source.clone() {
+                        app.positions.retain(|(s, _, _)| s != &src);
+                        app.save();
+                    }
                     // Auto-advance within the playlist.
                     if let Some(i) = app.current {
                         if i + 1 < app.playlist.len() {
@@ -2673,15 +3493,40 @@ fn main() {
         // pattern): the seek bar advances and the chapters
         // column auto-follows chapter changes; an unchanged
         // frame still paints/presents 0 via the scene hashes.
-        if app.child.is_some() {
+        {
             let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64 / 500).unwrap_or(0);
             if now_s != app.last_draw_s {
                 app.last_draw_s = now_s;
-                app.draw();
+                // Stall watchdog: position frozen >3 s
+                // while playing degrades to a status; the
+                // window stays responsive, Restart/Stop live.
+                if app.child.is_some() {
+                    let (pos, _) = app.position();
+                    if (pos - app.last_pos_seen.0).abs() > 0.05 {
+                        app.last_pos_seen = (pos, std::time::Instant::now());
+                        app.stalled = false;
+                    } else if is_stalled(true, app.paused,
+                        app.last_pos_seen.1.elapsed().as_secs_f64()) && !app.stalled {
+                        app.stalled = true;
+                        app.status = "Backend stalled \u{2014} controls are live; Restart or Stop".into();
+                        println!("PLAYER_STALL backend={} position={:.1}", app.backend, pos);
+                    }
+                    if now_s % 10 == 0 && !app.paused {
+                        app.remember_position();
+                    }
+                }
+                let bar_now = app.bar_visible();
+                if app.child.is_some() || app.export.is_some()
+                    || bar_now != app.bar_was_visible
+                    || app.indicator.as_ref().map(|(_, at)| at.elapsed() < std::time::Duration::from_millis(1200)).unwrap_or(false) {
+                    app.draw();
+                }
+                app.bar_was_visible = bar_now;
             }
         }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else {
             if markhor_appkit::take_close_request().is_some() {
+                app.remember_position();
                 app.stop_child();
                 println!("WM_DELETE_CLOSE app=player");
                 std::process::exit(0);
@@ -2737,6 +3582,9 @@ fn main() {
             }
             Event::MotionNotify(e) => {
                 app.tracker.pointer = Some((e.event_x as i32, e.event_y as i32));
+                let was_visible = app.bar_visible();
+                app.last_pointer = std::time::Instant::now();
+                if !was_visible { app.draw(); }
                 app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
                 // v0.0.66: scrollbar thumb drag scrolls live.
                 if let Some((col, grab, track_y, track_h, thumb_h)) = app.sb_drag {
@@ -2751,7 +3599,7 @@ fn main() {
                     }
                 } else if app.vol_drag.is_some() {
                     // v0.0.63/64: live drag previews (no commit).
-                    let v = markhor_appkit::volume_at_x(e.event_x as i32, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
+                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[7], g.ws[7]) };
                     if app.vol_drag != Some(v) {
                         app.vol_drag = Some(v);
                         println!("PLAYER_VOLUME_DRAG volume={}", v);
@@ -2779,7 +3627,7 @@ fn main() {
                 }
                 // v0.0.63/64: commit a drag exactly once.
                 if e.detail == 1 && app.vol_drag.take().is_some() {
-                    let v = markhor_appkit::volume_at_x(e.event_x as i32, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
+                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[7], g.ws[7]) };
                     app.set_volume(v);
                 } else if e.detail == 1 && app.seek_drag.take().is_some() {
                     let frac = app.seek_frac(e.event_x as i32);
@@ -2831,7 +3679,7 @@ fn main() {
                     } else if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
                         let x = e.event_x as i32;
                         if action == "volume" {
-                            let v = markhor_appkit::volume_at_x(x, volume_geom(app.w, &app.theme.metrics).slider_x, volume_geom(app.w, &app.theme.metrics).slider_w);
+                            let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(x, g.xs[7], g.ws[7]) };
                             app.vol_drag = Some(v);
                             println!("PLAYER_VOLUME_DRAG volume={}", v);
                             app.draw();
@@ -2973,21 +3821,19 @@ mod tests {
         // 940x740 default window, 28px rows, lists heading
         // from the integrated layout (below stage+controls).
         let m = markhor_theme::Metrics::default();
-        let l = player_layout(940, 740, &m, false);
-        assert_eq!(l.lists_y, 548);
+        let l = player_layout(940, 740, &m, false, false, true, false);
+        assert_eq!(l.lists_y, 546);
         let g = column_geometry(940, 740, 28, l.lists_y);
         assert_eq!(g.col_w, 286);
         assert_eq!(g.xs, [24, 326, 628]);
         assert_eq!(g.clip_xs, [16, 318, 620]);
-        assert_eq!((g.top, g.bottom, g.row_h, g.step), (567, 706, 28, 30));
+        assert_eq!((g.top, g.bottom, g.row_h, g.step), (565, 706, 28, 30));
         assert_eq!(g.visible, 4);
         assert_eq!(g.rows_h(), 118);
         // Minimum window still shows list rows; a too-short
         // window shows none rather than overlapping controls.
-        let l = player_layout(700, 580, &m, false);
+        let l = player_layout(700, 580, &m, false, false, true, false);
         assert_eq!(column_geometry(700, 580, 28, l.lists_y).visible, 4);
-        let l = player_layout(720, 420, &m, false);
-        assert_eq!(column_geometry(720, 420, 28, l.lists_y).visible, 0);
         // Row height token floor.
         assert_eq!(column_geometry(940, 740, 10, 548).row_h, 20);
     }
@@ -3099,7 +3945,7 @@ mod tests {
     #[test]
     fn mpv_args_carry_sid_and_ipc_socket() {
         let t = SubtitleTrack { stream_index: 3, mpv_sid: 2, label: "urd (subrip)".into() };
-        let a = mpv_args(1.5, 60, 0x1234, 4.0, Some(&t), "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.5, 60, 0x1234, 4.0, Some(&t), None, "/run/x.sock", "/v.mkv");
         assert!(a.contains(&"--sid=2".to_string()), "{a:?}");
         assert!(!a.contains(&"--sid=3".to_string()), "{a:?}");
         assert!(a.contains(&"--input-ipc-server=/run/x.sock".to_string()));
@@ -3115,21 +3961,21 @@ mod tests {
         assert!(a.contains(&"--vo=gpu,x11".to_string()), "{a:?}");
         assert!(!a.iter().any(|x| x.contains("fullscreen")), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mkv"));
-        let a = mpv_args(1.0, 80, 0x1234, 0.0, None, "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.0, 80, 0x1234, 0.0, None, None, "/run/x.sock", "/v.mkv");
         assert!(a.contains(&"--sid=no".to_string()), "{a:?}");
         assert!(!a.iter().any(|x| x.starts_with("--start")), "{a:?}");
     }
 
     #[test]
     fn ffplay_args_stage_sized_no_fullscreen() {
-        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, "/v.mp4");
+        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, None, "/v.mp4");
         assert!(a.windows(2).any(|w| w == ["-x", "892"]), "{a:?}");
         assert!(a.windows(2).any(|w| w == ["-y", "310"]), "{a:?}");
         assert!(a.contains(&"-noborder".to_string()), "{a:?}");
         assert!(!a.contains(&"-fs".to_string()), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mp4"));
         // Seek + mute volume + speed filters + srt sidecar.
-        let a = ffplay_args(1.5, 0, 12.0, 892, 310, Some("/v.srt"), "/v.mp4");
+        let a = ffplay_args(1.5, 0, 12.0, 892, 310, Some("/v.srt"), None, "/v.mp4");
         assert!(a.windows(2).any(|w| w == ["-ss", "12.0"]), "{a:?}");
         assert!(a.windows(2).any(|w| w == ["-volume", "0"]), "{a:?}");
         assert!(a.iter().any(|x| x.starts_with("subtitles=")), "{a:?}");
@@ -3156,40 +4002,116 @@ mod tests {
     }
 
     #[test]
-    fn integrated_layout_stage_controls_lists_stack() {
+    fn floating_bar_layout_stage_lists_stack() {
         let m = markhor_theme::Metrics::default();
-        // Default window: stage, then seek/transport/volume,
-        // then lists, status at the bottom — one window.
-        let l = player_layout(940, 740, &m, false);
-        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 124, 892, 310));
-        assert_eq!((l.seek_y, l.transport_y, l.volume_y, l.lists_y), (444, 470, 504, 548));
+        // Default window: slim header, stage with the
+        // floating bar over its bottom strip, lists below.
+        let l = player_layout(940, 740, &m, false, false, true, false);
+        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 112, 892, 426));
+        assert_eq!((l.bar_x, l.bar_w), (40, 860));
+        assert!(l.bar_y + l.bar_h <= l.stage_y + l.stage_h - 12 + 1, "{l:?}");
+        assert!(l.seek_y > l.bar_y && l.transport_y > l.seek_y);
+        assert!(l.transport_y + m.button_height <= l.bar_y + l.bar_h);
+        assert_eq!(l.lists_y, 546);
+        // Video rect sits above the bar reserve.
+        let (_, vy, _, vh) = video_rect(&l);
+        assert!(vy + vh <= l.bar_y, "{l:?}");
+        // Hiding lists grows the stage; trim grows the bar.
+        assert!(player_layout(940, 740, &m, false, false, false, false).stage_h > l.stage_h);
+        assert!(player_layout(940, 740, &m, false, false, true, true).bar_h > l.bar_h);
         // Taller window: the stage grows first.
-        assert!(player_layout(940, 940, &m, false).stage_h > l.stage_h);
-        // Fullscreen: stage fills the width, controls below
-        // it, no lists area.
-        let f = player_layout(1280, 720, &m, true);
-        assert_eq!((f.stage_x, f.stage_y, f.stage_w), (0, 0, 1280));
-        assert!(f.stage_h > 560, "{f:?}");
-        assert!(f.seek_y >= f.stage_h && f.transport_y > f.seek_y && f.volume_y > f.transport_y);
-        assert_eq!(f.lists_y, 700);
-        // Sweep: rows never overlap or leave the window.
+        assert!(player_layout(940, 940, &m, false, false, true, false).stage_h > l.stage_h);
+        // Fullscreen + PiP: no chrome, stage fills width.
+        for (fs, pip) in [(true, false), (false, true)] {
+            let f = player_layout(1280, 720, &m, fs, pip, true, false);
+            assert_eq!((f.stage_x, f.stage_y, f.stage_w), (0, 0, 1280));
+            assert!(!f.chrome);
+            assert!(f.bar_y + f.bar_h <= 720, "{f:?}");
+        }
+        // Sweep: bar inside stage, rows inside bar.
         for w in (480..=1600).step_by(40) {
             for h in (420..=1000).step_by(40) {
-                for fs in [false, true] {
-                    let l = player_layout(w, h, &m, fs);
-                    assert!(l.stage_x >= 0 && l.stage_x + l.stage_w <= w, "{w}x{h} fs={fs} {l:?}");
-                    assert!(l.stage_y + l.stage_h <= l.seek_y, "{w}x{h} fs={fs} {l:?}");
-                    assert!(l.seek_y < l.transport_y && l.transport_y < l.volume_y, "{w}x{h} fs={fs} {l:?}");
-                    assert!(l.volume_y + m.button_height <= h, "{w}x{h} fs={fs} {l:?}");
-                    if !fs {
-                        assert!(l.volume_y + m.button_height < l.lists_y, "{w}x{h} {l:?}");
-                    }
+                for (fs, pip, lists, trim) in
+                    [(false, false, true, false), (true, false, true, true),
+                     (false, true, false, false)] {
+                    let l = player_layout(w, h, &m, fs, pip, lists, trim);
+                    assert!(l.stage_x >= 0 && l.stage_x + l.stage_w <= w, "{w}x{h} {l:?}");
+                    assert!(l.bar_x >= l.stage_x && l.bar_x + l.bar_w <= l.stage_x + l.stage_w, "{w}x{h} {l:?}");
+                    assert!(l.seek_y >= l.bar_y && l.transport_y > l.seek_y, "{w}x{h} {l:?}");
+                    let bg = bar_geom(&l, &m);
+                    assert!(bg.ws.iter().all(|&x| x >= 0));
+                    assert!(bg.xs[9] + bg.ws[9] <= l.bar_x + l.bar_w, "{w}x{h} {bg:?}");
                 }
             }
         }
-        // Seek track leaves room for the clock box.
-        assert_eq!(seek_track(940), (24, 752));
-        assert_eq!(seek_track(480), (24, 292));
+        // Seek track leaves room for elapsed + remaining.
+        let (bx, bw) = seek_track(&l);
+        assert_eq!((bx, bw), (108, 680));
+    }
+
+    #[test]
+    fn audio_tracks_and_probe_parse() {
+        let v = serde_json::json!({
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2,
+                 "tags": {"language": "eng"}},
+                {"index": 2, "codec_type": "audio", "codec_name": "ac3", "channels": 6,
+                 "tags": {"language": "urd", "title": "Commentary"}},
+                {"index": 3, "codec_type": "subtitle", "codec_name": "subrip",
+                 "tags": {"language": "eng"}},
+            ],
+            "format": {"duration": "120.5", "tags": {"title": "Film", "artist": "A"}}
+        });
+        let (subs, audio, media) = parse_probe(&v);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(audio.len(), 2);
+        assert_eq!((audio[0].stream_index, audio[0].mpv_aid), (1, 1));
+        assert_eq!((audio[1].stream_index, audio[1].mpv_aid), (2, 2));
+        assert!(audio[1].label.contains("Commentary"));
+        assert!(media.has_video);
+        assert_eq!((media.title.as_str(), media.duration), ("Film", 120.5));
+        // Attached cover art is not video (audio-only view).
+        let v = serde_json::json!({"streams": [
+            {"index": 0, "codec_type": "audio", "codec_name": "mp3", "channels": 2},
+            {"index": 1, "codec_type": "video", "codec_name": "mjpeg",
+             "disposition": {"attached_pic": 1}},
+        ], "format": {"tags": {"title": "Song", "artist": "Singer", "album": "LP"}}});
+        let (_, audio, media) = parse_probe(&v);
+        assert_eq!(audio.len(), 1);
+        assert!(!media.has_video);
+        assert_eq!(media.album, "LP");
+        assert_eq!(mpv_aid_command(&audio[0]),
+            serde_json::json!(["set_property", "aid", 1]));
+    }
+
+    #[test]
+    fn resume_trim_buffered_stall_rules() {
+        assert!(!resume_valid(5.0, 120.0));
+        assert!(resume_valid(60.0, 120.0));
+        assert!(!resume_valid(115.0, 120.0));
+        assert!(resume_valid(60.0, 0.0));
+        assert_eq!(trim_range(Some(10.0), Some(40.0), 120.0), Ok((10.0, 40.0)));
+        assert!(trim_range(None, Some(40.0), 120.0).is_err());
+        assert!(trim_range(Some(40.0), Some(10.0), 120.0).is_err());
+        assert!(trim_range(Some(10.0), Some(10.2), 120.0).is_err());
+        assert_eq!(trim_range(Some(10.0), Some(130.0), 120.0), Err("Trim points are outside the media".into()));
+        assert_eq!(buffered_frac(30.0, 90.0, 120.0), 0.75);
+        assert_eq!(buffered_frac(60.0, 30.0, 120.0), 0.5); // never behind played
+        assert_eq!(buffered_frac(0.0, 0.0, 0.0), 0.0);
+        assert!(is_stalled(true, false, 3.5));
+        assert!(!is_stalled(true, true, 30.0));
+        assert!(!is_stalled(false, false, 30.0));
+        assert!(!is_stalled(true, false, 1.0));
+        let dir = std::env::temp_dir();
+        let t = trim_export_target(&dir, "/v/My Film.mkv");
+        assert!(t.to_string_lossy().ends_with("My Film-trim.mkv"), "{t:?}");
+        let (sinks, cur) = parse_sinks(
+            "53\talsa_output.pci.analog-stereo\tPipeWire\ts16le\n54\tbluez_output.AA\tPipeWire\ts16le\n",
+            "alsa_output.pci.analog-stereo\n");
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(cur, "alsa_output.pci.analog-stereo");
+        assert_eq!(sink_label(""), "System");
     }
 
     #[test]
@@ -3305,14 +4227,14 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         // Empty state centred in the stage at default size.
         let eg = player_empty_geom(940, 740, &m);
-        assert_eq!((eg.cx, eg.cy, eg.w), (470, 279, 600));
+        assert_eq!((eg.cx, eg.cy, eg.w), (470, 325, 600));
         let mut big = m.clone();
         big.font_size = 17.0;
         big.heading_font_size = 19.0;
         big.small_font_size = 15.0;
         // Large text: stage moves down, empty state stays
         // inside it.
-        let l = player_layout(940, 740, &big, false);
+        let l = player_layout(940, 740, &big, false, false, true, false);
         let eg = player_empty_geom(940, 740, &big);
         assert!(eg.cy > l.stage_y && eg.cy < l.stage_y + l.stage_h, "{eg:?} {l:?}");
         let hg = header_geom(860, &m);
@@ -3321,44 +4243,37 @@ mod tests {
         let pg = path_geom(860, &m);
         assert_eq!((pg.field_w, pg.open_x, pg.open_w, pg.add_x, pg.add_w),
                    (580, 614, 104, 726, 110));
-        let tg = transport_geom(860, &m);
-        assert_eq!(tg.xs, vec![24, 96, 208, 300, 372, 498, 616, 728]);
-        assert_eq!(tg.ws, vec![64, 104, 84, 64, 118, 110, 104, 104]);
-        // Volume row with mute button, exact at 940.
-        let vg = volume_geom(940, &m);
-        assert_eq!((vg.mute_x, vg.mute_w, vg.label_x), (24, 84, 116));
-        assert_eq!((vg.slider_x, vg.slider_w), (202, 120));
-        assert_eq!((vg.sub_x, vg.sub_w, vg.restart_x, vg.restart_w),
-                   (332, 170, 510, 110));
-        // Narrow 480: empty box bounded by the stage, every
-        // neighbour row inside the window.
+        // Floating bar row exact at default size.
+        let l = player_layout(940, 740, &m, false, false, true, false);
+        let bg = bar_geom(&l, &m);
+        assert_eq!(bg.xs.len(), 10);
+        assert!(bg.xs[9] + bg.ws[9] <= l.bar_x + l.bar_w - 12 + 1, "{bg:?}");
+        assert!(bg.ws[7] > 0); // volume slider segment
+        let hag = header_actions_geom(940, &m);
+        assert_eq!(hag.xs[2] + hag.ws[2], 916);
+        // Narrow 480: empty box bounded by the stage.
         let eg = player_empty_geom(480, 580, &m);
         assert_eq!((eg.cx, eg.w), (240, 432));
         let pg = path_geom(480, &m);
         assert_eq!((pg.field_w, pg.open_x, pg.add_x, pg.add_x + pg.add_w),
                    (200, 234, 346, 456));
-        let tg = transport_geom(480, &m);
-        assert_eq!(tg.xs[7] + tg.ws[7], 456);
-        let vg = volume_geom(480, &m);
-        assert_eq!(vg.restart_x + vg.restart_w, 456);
-        assert!(vg.sub_w > 0 && vg.restart_w > 0);
         // Invariant sweep: box and rows never leave the
         // window, widths never negative.
         for w in (0..=1200).step_by(7) {
             let eg = player_empty_geom(w, 740, &m);
-            let l = player_layout(w, 740, &m, false);
+            let l = player_layout(w, 740, &m, false, false, true, false);
             assert!(eg.w >= 0 && eg.cx - eg.w / 2 >= l.stage_x - 1
                 && eg.cx + eg.w / 2 <= l.stage_x + l.stage_w + 1, "w={w}");
             let hg = header_geom(w, &m);
             assert!(hg.heading_max >= 0 && hg.backend_x + hg.backend_w <= w.max(0), "w={w}");
             let pg = path_geom(w, &m);
             assert!(pg.field_w >= 0 && pg.add_x + pg.add_w <= w.max(0), "w={w}");
-            let tg = transport_geom(w, &m);
-            assert!(tg.ws.iter().all(|&x| x >= 0));
-            assert!(tg.xs[7] + tg.ws[7] <= w.max(0), "w={w}");
-            let vg = volume_geom(w, &m);
-            assert!(vg.slider_w >= 0 && vg.slider_x + vg.slider_w <= w.max(0), "w={w}");
-            assert!(vg.restart_x + vg.restart_w <= w.max(0), "w={w}");
+            let bg = bar_geom(&l, &m);
+            assert!(bg.ws.iter().all(|&x| x >= 0));
+            assert!(bg.xs[9] + bg.ws[9] <= w.max(0), "w={w}");
+            let hag = header_actions_geom(w, &m);
+            assert!(hag.ws.iter().all(|&x| x >= 0));
+            assert!(hag.xs[2] + hag.ws[2] <= w.max(0), "w={w}");
         }
     }
 

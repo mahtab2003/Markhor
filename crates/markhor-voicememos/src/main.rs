@@ -338,6 +338,7 @@ fn undo_trim(stem_or_path: &str) -> Result<std::path::PathBuf, String> {
     Ok(memo.path.clone())
 }
 
+#[derive(Clone)]
 struct Memo {
     name: String,
     path: std::path::PathBuf,
@@ -360,6 +361,31 @@ fn list_memos() -> Vec<Memo> {
     }
     out.sort_by(|a, b| b.name.cmp(&a.name));
     out
+}
+
+/// RMS level 0..=1 of little-endian s16 PCM bytes (recording meter).
+fn rms_level(bytes: &[u8]) -> f64 {
+    if bytes.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for pair in bytes.chunks_exact(2) {
+        let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+        sum += v * v;
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { (sum / n as f64).sqrt().clamp(0.0, 1.0) }
+}
+
+/// Recording elapsed excluding paused spans.
+fn rec_elapsed(base: f64, started: std::time::Instant, paused: bool,
+               now: std::time::Instant) -> f64 {
+    if paused {
+        base
+    } else {
+        base + now.duration_since(started).as_secs_f64()
+    }
 }
 
 struct Memos {
@@ -390,6 +416,12 @@ struct Memos {
     rec_started: std::time::Instant,
     rec_path: Option<std::path::PathBuf>,
     playing: Option<Child>,
+    playing_idx: Option<usize>,
+    play_paused: bool,
+    play_state: std::sync::Arc<std::sync::Mutex<(f64, f64)>>,
+    rec_paused: bool,
+    rec_base: f64,
+    rec_level: f64,
     /// Playback speed multiplier (PLAY_SPEEDS), session
     /// state; applies to the next Play press.
     play_speed: f64,
@@ -1021,9 +1053,31 @@ impl Memos {
             }
             markhor_appkit::text_field(&ctx, &mut self.hits, hg.search_x, 12, hg.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search memos", "field:search", &m, &t);
             if self.recording.is_some() {
-                let el = self.rec_started.elapsed().as_secs_f64();
-                markhor_render::draw_text_box(&ctx, 24.0, 64.0, line_max, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), &format!("● Recording {}", fmt_dur(el)), false);
+                let el = rec_elapsed(self.rec_base, self.rec_started,
+                    self.rec_paused, std::time::Instant::now());
+                markhor_render::draw_text_box(&ctx, 24.0, 64.0, line_max, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), &format!("{} {}", if self.rec_paused { "❚❚ Paused" } else { "● Recording" }, fmt_dur(el)), false);
                 markhor_appkit::button(&ctx, &mut self.hits, 24, 100, hg.stop_w, "Stop", false, "stop", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, 24 + hg.stop_w + 8, 100, 110,
+                    if self.rec_paused { "Resume" } else { "Pause" }, self.rec_paused,
+                    "record:pause", &m, &t);
+                // Input level meter from the recording file tail.
+                let meter_x = 24 + hg.stop_w + 146;
+                let meter_w = (w - meter_x - 24).clamp(60, 260);
+                markhor_render::fill_rounded(&ctx, meter_x as f64, 108.0,
+                    meter_w as f64, 10.0, 5.0, t.colors.c(&t.colors.border));
+                let lvl = if self.rec_paused { 0.0 } else { self.rec_level };
+                let colour = if lvl > 0.85 {
+                    markhor_theme::Rgba::rgb("#ff453a")
+                } else if lvl > 0.6 {
+                    markhor_theme::Rgba::rgb("#ff9f0a")
+                } else {
+                    t.colors.c(&t.colors.accent)
+                };
+                markhor_render::fill_rounded(&ctx, meter_x as f64, 108.0,
+                    meter_w as f64 * lvl, 10.0, 5.0, colour);
+                markhor_render::draw_text_box(&ctx, meter_x as f64, 122.0, meter_w as f64,
+                    &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary), "Input level", false);
             } else if self.device_rx.is_some() {
                 markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Looking for a microphone…", false);
             } else if self.device.is_none() && !self.memos.is_empty() {
@@ -1074,7 +1128,11 @@ impl Memos {
                     markhor_render::fill_rounded(&ctx, 24.0, y as f64, rg.row_w as f64, list_row_h(&m) as f64, m.selection_radius, bg);
                     markhor_render::draw_text_box(&ctx, 40.0, y as f64 + m.spacing_sm as f64, rg.name_max as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &memo.name, false);
                     markhor_render::draw_text_box(&ctx, 40.0, y as f64 + dur_dy(&m) as f64, rg.dur_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_dur(memo.dur), false);
-                    markhor_appkit::button(&ctx, &mut self.hits, rg.play_x, y + 9, rg.play_w, "Play", false, &format!("play:{}", i), &m, &t);
+                    let is_playing = self.playing.is_some() && self.playing_idx == Some(i);
+                    markhor_appkit::button(&ctx, &mut self.hits, rg.play_x, y + 9, rg.play_w,
+                        if is_playing && !self.play_paused { "Pause" }
+                        else if is_playing { "Resume" } else { "Play" },
+                        is_playing, &format!("play:{}", i), &m, &t);
                     markhor_appkit::button(&ctx, &mut self.hits, rg.del_x, y + 9, rg.del_w, "Delete", false, &format!("del:{}", i), &m, &t);
                     y += list_row_pitch(&m);
                 }
@@ -1095,7 +1153,13 @@ impl Memos {
                     // v0.0.120: boxed waveform header
                     // (was unbounded; a long memo name
                     // ran past the edge).
-                    let header = format!("{} · {}", sel.name, fmt_dur(sel.dur));
+                    let (play_pos, _) = *self.play_state.lock().unwrap();
+                    let header = if self.playing.is_some()
+                        && self.selected == self.playing_idx {
+                        format!("{} · {} / {}", sel.name, fmt_dur(play_pos), fmt_dur(sel.dur))
+                    } else {
+                        format!("{} · {}", sel.name, fmt_dur(sel.dur))
+                    };
                     let (hw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &header);
                     let header_max = header_max_w(w, m.spacing_lg);
                     let header_log = format!("line_w={} max_w={} x=24 w={} chars={}",
@@ -1117,6 +1181,17 @@ impl Memos {
                             let inside = !self.trim_mode || (frac >= self.trim_start && frac <= self.trim_end);
                             let colour = if inside { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.text_secondary).with_alpha(0.35) };
                             markhor_render::fill_rounded(&ctx, 24.0 + i as f64 * bw, wy as f64 + bars_top as f64 + (area_h as f64 - bh) / 2.0, (bw - 2.0).max(0.0).min(bw), bh, 1.0, colour);
+                        }
+                        if self.playing.is_some() && self.selected == self.playing_idx
+                            && sel.dur > 0.0 {
+                            let (play_pos, _) = *self.play_state.lock().unwrap();
+                            let frac = (play_pos / sel.dur).clamp(0.0, 1.0);
+                            let hx = 24.0 + frac * pane_w(w, 48) as f64;
+                            let (bars_top, area_h, _) = wave_geom(&m);
+                            markhor_render::fill_rounded(&ctx, hx - 1.0,
+                                wy as f64 + (bars_top - 4) as f64, 2.0,
+                                (area_h + 8) as f64, 1.0,
+                                markhor_theme::Rgba::rgb("#ff453a"));
                         }
                         if self.trim_mode {
                             // Selection handles + hint (drag on the waveform).
@@ -1198,7 +1273,111 @@ impl Memos {
         true
     }
 
+    fn start_play(&mut self, i: usize, at_secs: f64) {
+        let Some(memo) = self.memos.get(i).cloned() else { return };
+        if let Some(mut c) = self.playing.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        *self.play_state.lock().unwrap() = (at_secs, memo.dur);
+        let mut cmd = Command::new("ffplay");
+        cmd.args(["-nodisp", "-autoexit", "-loglevel", "info"]);
+        if at_secs > 0.05 {
+            cmd.args(["-ss", &format!("{:.2}", at_secs)]);
+        }
+        if let Some(f) = speed_filter(self.play_speed) {
+            cmd.args(["-af", &f]);
+        }
+        let mut child = cmd
+            .arg(&memo.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok();
+        if let Some(c) = child.as_mut() {
+            if let Some(err) = c.stderr.take() {
+                let state = self.play_state.clone();
+                let offset = at_secs;
+                std::thread::spawn(move || {
+                    use std::io::Read as _;
+                    let mut err = err;
+                    let mut buf = [0u8; 512];
+                    let mut text = String::new();
+                    loop {
+                        match err.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                // ffplay prints "  1.23 M-A: ..." lines.
+                                for token in text.split_whitespace() {
+                                    if let Ok(v) = token.parse::<f64>() {
+                                        if (0.0..=86400.0).contains(&v) {
+                                            let mut g = state.lock().unwrap();
+                                            if v + offset >= g.0 - 1.0 {
+                                                g.0 = v + offset;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if text.len() > 4096 {
+                                    text.drain(..2048);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        self.playing = child;
+        self.playing_idx = Some(i);
+        self.play_paused = false;
+        self.status = format!("Playing {} at {}", memo.name, speed_label(self.play_speed));
+        println!("VOICEMEMOS_PLAY name={} speed={} at={:.2}",
+            memo.name, self.play_speed, at_secs);
+    }
+
+    /// Click on the waveform (outside trim mode) seeks playback.
+    fn wave_seek(&mut self, x: i32, y: i32) -> bool {
+        if self.trim_mode || self.peaks.is_empty() {
+            return false;
+        }
+        let Some(i) = self.selected else { return false };
+        let wy = self.h - 104;
+        if x < 24 || x > self.w - 24 || y < wy + 14 || y > wy + 66 {
+            return false;
+        }
+        let Some(memo) = self.memos.get(i) else { return false };
+        let frac = ((x - 24) as f64 / (self.w - 48) as f64).clamp(0.0, 1.0);
+        let at = frac * memo.dur;
+        println!("VOICEMEMOS_SEEK frac={:.3} at={:.2}", frac, at);
+        self.start_play(i, at);
+        self.draw();
+        true
+    }
+
     fn act(&mut self, action: &str) {
+        if action == "record:pause" {
+            if let Some(c) = &self.recording {
+                if self.rec_paused {
+                    let _ = Command::new("kill")
+                        .args(["-CONT", &c.id().to_string()]).status();
+                    self.rec_started = std::time::Instant::now();
+                    self.rec_paused = false;
+                    self.status = "Recording…".into();
+                } else {
+                    let _ = Command::new("kill")
+                        .args(["-STOP", &c.id().to_string()]).status();
+                    self.rec_base += self.rec_started.elapsed().as_secs_f64();
+                    self.rec_paused = true;
+                    self.status = "Paused — the gap is not recorded".into();
+                }
+                println!("VOICEMEMOS_REC_PAUSED paused={}", self.rec_paused);
+            }
+            self.draw();
+            return;
+        }
         if action.starts_with("trim:") {
             match action {
                 "trim:toggle" => {
@@ -1309,6 +1488,9 @@ impl Memos {
                 match child {
                     Ok(c) => {
                         self.recording = Some(c);
+                        self.rec_paused = false;
+                        self.rec_base = 0.0;
+                        self.rec_level = 0.0;
                         self.rec_started = std::time::Instant::now();
                         self.rec_path = Some(path);
                         self.status = "Recording…".into();
@@ -1318,6 +1500,11 @@ impl Memos {
             }
         } else if action == "stop" {
             if let Some(mut c) = self.recording.take() {
+                if self.rec_paused {
+                    let _ = Command::new("kill")
+                        .args(["-CONT", &c.id().to_string()]).status();
+                    self.rec_paused = false;
+                }
                 // SIGINT lets ffmpeg finalise the WAV header.
                 let _ = Command::new("kill").args(["-INT", &c.id().to_string()]).status();
                 let _ = c.wait();
@@ -1337,27 +1524,23 @@ impl Memos {
             }
         } else if let Some(i) = action.strip_prefix("play:") {
             if let Ok(i) = i.parse::<usize>() {
-                self.select(i);
-            }
-            if let Some(memo) = i.parse::<usize>().ok().and_then(|i| self.memos.get(i)) {
-                if let Some(mut c) = self.playing.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                if self.playing.is_some() && self.playing_idx == Some(i) {
+                    if let Some(c) = &self.playing {
+                        let sig = if self.play_paused { "-CONT" } else { "-STOP" };
+                        let _ = Command::new("kill")
+                            .args([sig, &c.id().to_string()]).status();
+                    }
+                    self.play_paused = !self.play_paused;
+                    self.status = if self.play_paused {
+                        "Paused".into()
+                    } else {
+                        "Playing".into()
+                    };
+                    println!("VOICEMEMOS_PLAY_PAUSED paused={}", self.play_paused);
+                } else {
+                    self.select(i);
+                    self.start_play(i, 0.0);
                 }
-                let mut cmd = Command::new("ffplay");
-                cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);
-                if let Some(f) = speed_filter(self.play_speed) {
-                    cmd.args(["-af", &f]);
-                }
-                self.playing = cmd
-                    .arg(&memo.path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok();
-                self.status = format!("Playing {} at {}", memo.name, speed_label(self.play_speed));
-                println!("VOICEMEMOS_PLAY name={} speed={}", memo.name, self.play_speed);
             }
         } else if let Some(i) = action.strip_prefix("del:") {
             if let Some(memo) = i.parse::<usize>().ok().and_then(|i| self.memos.get(i)) {
@@ -1677,6 +1860,12 @@ fn main() {
         rec_started: std::time::Instant::now(),
         rec_path: None,
         playing: None,
+        playing_idx: None,
+        play_paused: false,
+        play_state: std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0))),
+        rec_paused: false,
+        rec_base: 0.0,
+        rec_level: 0.0,
         play_speed: 1.0,
         selected: None,
         f_rename: String::new(),
@@ -1747,14 +1936,36 @@ fn main() {
                 app.draw();
             }
         }
-        // 1 Hz redraw while recording (elapsed clock).
-        if app.recording.is_some() && last_tick.elapsed().as_secs() >= 1 {
+        // Redraw while recording (elapsed + level) or playing
+        // (playhead), throttled to ~5 Hz.
+        if (app.recording.is_some() || app.playing.is_some())
+            && last_tick.elapsed().as_millis() >= 200 {
             last_tick = std::time::Instant::now();
+            if app.recording.is_some() && !app.rec_paused {
+                if let Some(path) = &app.rec_path {
+                    let raw = path.with_extension("raw");
+                    let src = if raw.exists() { raw } else { path.clone() };
+                    if let Ok(mut f) = std::fs::File::open(&src) {
+                        use std::io::{Read as _, Seek as _, SeekFrom};
+                        if let Ok(meta) = f.metadata() {
+                            let tail = meta.len().min(16384);
+                            if f.seek(SeekFrom::End(-(tail as i64))).is_ok() {
+                                let mut buf = vec![0u8; tail as usize];
+                                if f.read_exact(&mut buf).is_ok() {
+                                    app.rec_level = rms_level(&buf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             app.draw();
         }
         if let Some(c) = &mut app.playing {
             if let Ok(Some(_)) = c.try_wait() {
                 app.playing = None;
+                app.playing_idx = None;
+                app.play_paused = false;
                 app.status = "Ready".into();
                 app.draw();
             }
@@ -1876,6 +2087,8 @@ fn main() {
                 } else if e.detail == 1 {
                     if app.trim_pointer(e.event_x as i32, e.event_y as i32, true) {
                         // waveform trim handle grab
+                    } else if app.wave_seek(e.event_x as i32, e.event_y as i32) {
+                        // waveform click seek
                     } else if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
                         app.act(&action);
                     } else {
@@ -2161,4 +2374,16 @@ mod tests {
         assert_eq!(speed_label(1.0), "1x");
         assert_eq!(speed_label(2.0), "2x");
     }
+    #[test]
+    fn level_and_elapsed_helpers() {
+        assert_eq!(rms_level(&[]), 0.0);
+        assert_eq!(rms_level(&[0, 0, 0, 0]), 0.0);
+        let loud: Vec<u8> = (0..100).flat_map(|_| [0xFFu8, 0x7F]).collect();
+        assert!(rms_level(&loud) > 0.99);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert!((rec_elapsed(10.0, t0, true, t1) - 10.0).abs() < 0.001);
+        assert!((rec_elapsed(10.0, t0, false, t1) - 15.0).abs() < 0.001);
+    }
+
 }

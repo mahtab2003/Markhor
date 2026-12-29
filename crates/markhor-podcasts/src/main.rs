@@ -227,24 +227,103 @@ fn downloads_dir() -> std::path::PathBuf {
     d
 }
 
-/// Download an episode to disk with curl (http/https/file all
-/// work); returns the local path.
-fn download_episode(ep: &Episode) -> Result<std::path::PathBuf, String> {
+fn download_target(ep: &Episode) -> std::path::PathBuf {
     let safe: String = ep.title.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
     let ext = ep.url.rsplit('.').next().filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_alphanumeric())).unwrap_or("mp3");
-    let path = downloads_dir().join(format!("{}.{}", safe.trim(), ext));
-    let out = Command::new("curl")
-        .args(["-sL", "--max-time", "120", "-o"])
-        .arg(&path)
+    downloads_dir().join(format!("{}.{}", safe.trim(), ext))
+}
+
+/// Parse a curl --progress-bar stderr chunk: last "NN.N%" wins.
+fn parse_curl_progress(text: &str) -> Option<f64> {
+    let mut found = None;
+    for token in text.split(|c: char| c.is_whitespace() || c == '#') {
+        if let Some(num) = token.strip_suffix('%') {
+            if let Ok(v) = num.parse::<f64>() {
+                if (0.0..=100.0).contains(&v) {
+                    found = Some(v / 100.0);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Download an episode with curl progress + cancel (Phase 5).
+/// Writes to "<target>.part" and renames on success; cancel kills
+/// curl and removes the part file. `pid_out` receives the curl pid
+/// so the UI cancel button can stop it. http/https/file all work.
+fn download_episode_progress(
+    ep: &Episode,
+    progress: &std::sync::Arc<std::sync::Mutex<f64>>,
+    pid_out: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<std::path::PathBuf, String> {
+    let path = download_target(ep);
+    let part = path.with_extension(format!(
+        "{}.part",
+        path.extension().map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "mp3".into())));
+    let mut child = Command::new("curl")
+        .args(["-L", "--progress-bar", "--max-time", "600", "-o"])
+        .arg(&part)
         .arg(&ep.url)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("curl failed to start: {}", e))?;
-    if out.status.success() && path.exists() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
+    *pid_out.lock().unwrap() = Some(child.id());
+    if let Some(err) = child.stderr.take() {
+        let progress = progress.clone();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut err = err;
+            let mut buf = [0u8; 512];
+            loop {
+                match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(frac) = parse_curl_progress(&text) {
+                            *progress.lock().unwrap() = frac;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let status = child.wait().map_err(|e| format!("curl wait failed: {}", e))?;
+    *pid_out.lock().unwrap() = None;
+    if status.success() && part.exists()
+        && std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) > 0 {
+        std::fs::rename(&part, &path)
+            .map_err(|e| format!("download rename failed: {}", e))?;
+        *progress.lock().unwrap() = 1.0;
         println!("PODCASTS_DOWNLOADED path={}", path.to_string_lossy());
         Ok(path)
     } else {
-        Err(format!("download failed for {}", ep.url))
+        let _ = std::fs::remove_file(&part);
+        Err(format!("download failed or cancelled for {}", ep.url))
     }
+}
+
+fn download_episode(ep: &Episode) -> Result<std::path::PathBuf, String> {
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(0.0));
+    let pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+    download_episode_progress(ep, &progress, &pid)
+}
+
+/// Sleep timer choices: minutes, 0 = off, -1 = end of episode.
+const SLEEP_CHOICES: [i64; 6] = [0, 5, 15, 30, 60, -1];
+fn sleep_label(minutes: i64) -> String {
+    match minutes {
+        0 => "Sleep: Off".into(),
+        -1 => "Sleep: Episode End".into(),
+        m => format!("Sleep: {}m", m),
+    }
+}
+fn sleep_next(current: i64) -> i64 {
+    let i = SLEEP_CHOICES.iter().position(|x| *x == current).unwrap_or(0);
+    SLEEP_CHOICES[(i + 1) % SLEEP_CHOICES.len()]
 }
 
 // --- Directory search (v0.0.60, Discover) ---------------------------------
@@ -734,6 +813,11 @@ struct Pods {
     up_next: Vec<Episode>,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
+    download_job: Option<(String,
+        std::sync::Arc<std::sync::Mutex<f64>>,
+        std::sync::Arc<std::sync::Mutex<Option<u32>>>)>,
+    sleep_minutes: i64,
+    sleep_deadline: Option<std::time::Instant>,
 }
 
 /// v0.0.74 episode-list scrollbar. Audit: the episode
@@ -1495,6 +1579,7 @@ impl Pods {
                     }
                 }
                 FetchMsg::Download { url, result } => {
+                    self.download_job = None;
                     match result {
                         Ok(path) => {
                             self.downloads.insert(url, path.to_string_lossy().to_string());
@@ -1598,15 +1683,22 @@ impl Pods {
                 self.play_episode(&ep, resume);
             }
             "ctx:download" => {
-                // v0.0.164: download on a worker thread too.
-                self.status = "Downloading episode…".into();
-                println!("PODCASTS_DOWNLOAD_LOADING url={}", ep.url);
-                let tx = self.fetch_tx.clone();
-                let ep = ep.clone();
-                std::thread::spawn(move || {
-                    let result = download_episode(&ep);
-                    let _ = tx.send(FetchMsg::Download { url: ep.url.clone(), result });
-                });
+                if self.download_job.is_some() {
+                    self.status = "A download is already running".into();
+                } else {
+                    self.status = "Downloading episode…".into();
+                    println!("PODCASTS_DOWNLOAD_LOADING url={}", ep.url);
+                    let progress = std::sync::Arc::new(std::sync::Mutex::new(0.0));
+                    let pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    self.download_job = Some((ep.title.clone(),
+                        progress.clone(), pid.clone()));
+                    let tx = self.fetch_tx.clone();
+                    let ep = ep.clone();
+                    std::thread::spawn(move || {
+                        let result = download_episode_progress(&ep, &progress, &pid);
+                        let _ = tx.send(FetchMsg::Download { url: ep.url.clone(), result });
+                    });
+                }
             }
             "ctx:delete-download" => {
                 if let Some(path) = self.downloads.remove(&ep.url) {
@@ -2075,6 +2167,16 @@ impl Pods {
                         sub += " · downloaded";
                     }
                     markhor_render::draw_text_box_vcenter(&ctx, ex as f64, (ey - 2 + title_h) as f64, row_text_w as f64, sub_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+                    if ep.duration > 0.0 && played > 0.0 {
+                        let frac = (played / ep.duration).clamp(0.0, 1.0);
+                        let bar_y = ey - 2 + title_h + sub_h + 2;
+                        markhor_render::fill_rounded(&ctx, ex as f64, bar_y as f64,
+                            row_text_w as f64, 4.0, 2.0,
+                            t.colors.c(&t.colors.border).with_alpha(0.5));
+                        markhor_render::fill_rounded(&ctx, ex as f64, bar_y as f64,
+                            row_text_w as f64 * frac, 4.0, 2.0,
+                            t.colors.c(&t.colors.accent));
+                    }
                     self.hits.push(ex - 8, ey - 4, pane_text_w(w - ex, 12), m.card_row_height - 16, &format!("eprow:{}", i));
                     markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, if is_current && !self.player.paused { "Pause" } else { "Play" }, false, &format!("play:{}", i), &m, &t);
                     ey += list_row_pitch(&m);
@@ -2100,6 +2202,23 @@ impl Pods {
                     }
                 }
             }
+            // Download progress + cancel, sleep timer (above bar).
+            if let Some((title, progress, _)) = &self.download_job {
+                let frac = *progress.lock().unwrap();
+                let dy = h - bar_h(&m) - 44;
+                markhor_render::draw_text_box(&ctx, 24.0, dy as f64,
+                    (w - 220).max(80) as f64, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+                    &format!("Downloading {} — {:.0}%", title, frac * 100.0), false);
+                markhor_render::fill_rounded(&ctx, 24.0, (dy + 20) as f64,
+                    (w - 220).max(80) as f64, 6.0, 3.0,
+                    t.colors.c(&t.colors.border).with_alpha(0.5));
+                markhor_render::fill_rounded(&ctx, 24.0, (dy + 20) as f64,
+                    (w - 220).max(80) as f64 * frac, 6.0, 3.0,
+                    t.colors.c(&t.colors.accent));
+                markhor_appkit::button(&ctx, &mut self.hits, w - 180, dy, 156,
+                    "Cancel Download", false, "download:cancel", &m, &t);
+            }
             // Player bar.
             let by = h - bar_h(&m);
             markhor_render::set(&ctx, t.colors.c(&t.colors.border));
@@ -2109,7 +2228,8 @@ impl Pods {
                 Some(url) => episodes.iter().find(|e| &e.url == url).map(|e| e.title.clone()).unwrap_or_else(|| url.clone()),
                 None => "Nothing playing".to_string(),
             };
-            markhor_render::draw_text_box_vcenter(&ctx, 24.0, (by + 4) as f64, player_g.title_max as f64, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &now, false);
+            self.icons.draw_icon(&ctx, "podcasts", "", 16.0, (by + 6) as f64, 48.0);
+            markhor_render::draw_text_box_vcenter(&ctx, 72.0, (by + 4) as f64, (player_g.title_max - 48).max(40) as f64, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &now, false);
             let (pos, dur) = self.player.position();
             // v0.0.63: while seek-dragging the clock + bar
             // preview the drag target; the seek itself
@@ -2119,7 +2239,7 @@ impl Pods {
                 _ => pos,
             };
             if self.player.current.is_some() {
-                markhor_render::draw_text_box_vcenter(&ctx, m.spacing_xl as f64, (by + 28) as f64, player_g.clock_max as f64, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / {}", fmt_t(shown_pos), fmt_t(dur)), false);
+                markhor_render::draw_text_box_vcenter(&ctx, 72.0, (by + 28) as f64, player_g.clock_max as f64, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / -{}", fmt_t(shown_pos), fmt_t((dur - shown_pos).max(0.0))), false);
             }
             // Seek bar across the bar's lower half (track
             // geometry from the spacing_xl token).
@@ -2149,6 +2269,17 @@ impl Pods {
             let mut vol_m = m.clone();
             vol_m.volume_slider_width = player_g.vol_w;
             markhor_appkit::volume_slider(&ctx, &mut self.hits, player_g.vol_x, by + 20, shown_vol, &vol_m, &t);
+            if player_g.vol_x > 300 {
+                let sleep_text = match self.sleep_deadline {
+                    Some(d) => format!("Sleep {}",
+                        fmt_t(d.saturating_duration_since(std::time::Instant::now())
+                            .as_secs_f64())),
+                    None => sleep_label(self.sleep_minutes),
+                };
+                markhor_appkit::button(&ctx, &mut self.hits,
+                    player_g.vol_x - 158, by + 10, 150, &sleep_text,
+                    self.sleep_minutes != 0, "sleep", &m, &t);
+            }
             markhor_appkit::button(&ctx, &mut self.hits, player_g.speed_x, by + 10, player_g.speed_w, &speed_label, false, "speed", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if self.player.paused { "Resume" } else { "Pause" }, false, "pause", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", &m, &t);
@@ -2443,6 +2574,25 @@ impl Pods {
                     let ep = ep.clone();
                     self.play_episode(&ep, resume);
                 }
+            }
+        } else if action == "sleep" {
+            self.sleep_minutes = sleep_next(self.sleep_minutes);
+            self.sleep_deadline = if self.sleep_minutes > 0 {
+                Some(std::time::Instant::now()
+                    + std::time::Duration::from_secs(self.sleep_minutes as u64 * 60))
+            } else {
+                None
+            };
+            self.status = sleep_label(self.sleep_minutes);
+            println!("PODCASTS_SLEEP minutes={}", self.sleep_minutes);
+        } else if action == "download:cancel" {
+            if let Some((_, _, pid)) = &self.download_job {
+                if let Some(pid) = *pid.lock().unwrap() {
+                    let _ = Command::new("kill")
+                        .args([&pid.to_string()]).status();
+                }
+                self.status = "Cancelling download…".into();
+                println!("PODCASTS_DOWNLOAD_CANCEL");
             }
         } else if action == "pause" {
             self.player.toggle_pause();
@@ -2831,6 +2981,9 @@ fn main() {
         up_next: Vec::new(),
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
+        download_job: None,
+        sleep_minutes: 0,
+        sleep_deadline: None,
     };
     app.draw();
     println!("PODCASTS_FIRST_PAINT ms={} loading={}",
@@ -2862,6 +3015,8 @@ fn main() {
             ("Seek Forward 30s".into(), "seek:fwd".into()),
             ("Seek Back 30s".into(), "seek:back".into()),
             ("Playback Speed".into(), "speed".into()),
+            ("Sleep Timer".into(), "sleep".into()),
+            ("Cancel Download".into(), "download:cancel".into()),
             ("Volume Up".into(), "vol:+".into()),
             ("Volume Down".into(), "vol:-".into()),
         ]),
@@ -2874,6 +3029,22 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
         // v0.0.164: land finished fetches and repaint.
         if app.poll_fetch() {
             app.draw();
+        }
+        if app.download_job.is_some() {
+            app.draw();
+        }
+        if let Some(deadline) = app.sleep_deadline {
+            if std::time::Instant::now() >= deadline {
+                app.sleep_deadline = None;
+                app.sleep_minutes = 0;
+                if app.player.current.is_some() && !app.player.paused {
+                    app.save_progress_now();
+                    app.player.toggle_pause();
+                }
+                app.status = "Sleep timer: playback paused".into();
+                println!("PODCASTS_SLEEP_FIRED");
+                app.draw();
+            }
         }
         if app.theme.poll() {
             { let (mw, mh) = window_min();
@@ -2896,6 +3067,12 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                     }
                 }
                 app.save();
+                if app.sleep_minutes == -1 {
+                    app.sleep_minutes = 0;
+                    app.status = "Sleep timer: episode finished, not advancing".into();
+                    println!("PODCASTS_SLEEP_FIRED episode_end=1");
+                    app.up_next.clear();
+                }
                 // Item I3: a queued Play Next episode starts now.
                 if !app.up_next.is_empty() {
                     let next = app.up_next.remove(0);
@@ -3472,4 +3649,15 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn curl_progress_and_sleep_cycle() {
+        assert!((parse_curl_progress("#### 42.5%").unwrap() - 0.425).abs() < 1e-9);
+        assert_eq!(parse_curl_progress("no percent here"), None);
+        assert!((parse_curl_progress("10% then 99.9%").unwrap() - 0.999).abs() < 1e-9);
+        assert_eq!(sleep_next(0), 5);
+        assert_eq!(sleep_next(60), -1);
+        assert_eq!(sleep_next(-1), 0);
+        assert_eq!(sleep_label(-1), "Sleep: Episode End");
+    }
+
 }

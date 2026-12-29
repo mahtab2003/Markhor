@@ -2020,6 +2020,164 @@ fn import_folder(src: &PathBuf) -> usize {
     n
 }
 
+/// Import worker: copy images with progress + cancel
+/// (Phase 5 §5.3). Returns (copied, total, cancelled).
+fn import_folder_progress(src: &PathBuf,
+    progress: &std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> (usize, usize, bool) {
+    let dest = markhor_core::home_dir().join("Pictures");
+    let _ = std::fs::create_dir_all(&dest);
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(src) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension()
+                .map(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
+                .unwrap_or(false) {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let total = files.len();
+    *progress.lock().unwrap() = (0, total);
+    let mut n = 0;
+    for p in &files {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return (n, total, true);
+        }
+        if let Some(name) = p.file_name() {
+            let mut target = dest.join(name);
+            let mut i = 2;
+            while target.exists() && target != *p {
+                target = dest.join(format!("{} {}", name.to_string_lossy(), i));
+                i += 1;
+            }
+            if target != *p && std::fs::copy(p, &target).is_ok() {
+                n += 1;
+            }
+        }
+        progress.lock().unwrap().0 = n;
+    }
+    (n, total, false)
+}
+
+fn trash_files_dir() -> PathBuf {
+    markhor_core::home_dir().join(".local/share/Trash/files")
+}
+fn trash_info_dir() -> PathBuf {
+    markhor_core::home_dir().join(".local/share/Trash/info")
+}
+
+/// Images currently in Recently Deleted (system Trash).
+fn trashed_photos() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(trash_files_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension()
+                .map(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
+                .unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Original path recorded in a .trashinfo file.
+fn trash_original(trashed: &PathBuf) -> Option<PathBuf> {
+    let name = trashed.file_name()?.to_string_lossy().to_string();
+    let text = std::fs::read_to_string(
+        trash_info_dir().join(format!("{}.trashinfo", name))).ok()?;
+    text.lines().find_map(|l| l.strip_prefix("Path="))
+        .map(|p| PathBuf::from(p.trim()))
+}
+
+/// Restore a trashed photo to its original folder
+/// (unique name if occupied). Returns the restored path.
+fn restore_trashed(trashed: &PathBuf) -> Result<PathBuf, String> {
+    let original = trash_original(trashed)
+        .ok_or_else(|| "No restore record for this item".to_string())?;
+    let dir = original.parent().map(|d| d.to_path_buf())
+        .unwrap_or_else(|| markhor_core::home_dir().join("Pictures"));
+    let _ = std::fs::create_dir_all(&dir);
+    let name = original.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "photo".into());
+    let mut target = dir.join(&name);
+    let mut i = 2;
+    while target.exists() {
+        target = dir.join(format!("{} {}", name, i));
+        i += 1;
+    }
+    std::fs::rename(trashed, &target)
+        .or_else(|_| std::fs::copy(trashed, &target)
+            .map(|_| ()).and_then(|_| std::fs::remove_file(trashed)))
+        .map_err(|e| format!("Restore failed: {}", e))?;
+    let info_name = trashed.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(
+        trash_info_dir().join(format!("{}.trashinfo", info_name)));
+    Ok(target)
+}
+
+/// EXIF lines via ImageMagick identify (worker thread).
+fn exif_lines(path: &PathBuf) -> Vec<String> {
+    let fmt = "%[EXIF:Make]|%[EXIF:Model]|%[EXIF:DateTimeOriginal]|%[EXIF:ISOSpeedRatings]|%[EXIF:FNumber]|%[EXIF:ExposureTime]|%[EXIF:FocalLength]|%[EXIF:GPSLatitude]|%[EXIF:GPSLongitude]";
+    let out = std::process::Command::new("identify")
+        .args(["-format", fmt]).arg(path).output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let parts: Vec<&str> = text.split('|').collect();
+    let labels = ["Camera make", "Camera", "Taken", "ISO", "Aperture",
+                  "Exposure", "Focal length", "GPS lat", "GPS lon"];
+    let mut lines = Vec::new();
+    for (label, value) in labels.iter().zip(parts.iter()) {
+        let v = value.trim();
+        if !v.is_empty() {
+            lines.push(format!("{}: {}", label, v));
+        }
+    }
+    lines
+}
+
+/// 32-bin luminance histogram of a decoded surface.
+fn histogram_bins(img: &cairo::ImageSurface) -> [u32; 32] {
+    let mut bins = [0u32; 32];
+    let (w, h) = (img.width(), img.height());
+    if w <= 0 || h <= 0 { return bins; }
+    let stride = img.stride() as usize;
+    // data() needs &mut in cairo-rs; clone via a copy.
+    let mut copy = match cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) {
+        Ok(c) => c,
+        Err(_) => return bins,
+    };
+    {
+        if let Ok(ctx) = cairo::Context::new(&copy) {
+            let _ = ctx.set_source_surface(img, 0.0, 0.0);
+            let _ = ctx.paint();
+        }
+    }
+    copy.flush();
+    if let Ok(data) = copy.data() {
+        let step = ((w * h) / 20000).max(1) as usize;
+        let mut i = 0usize;
+        while i < (w * h) as usize {
+            let (x, y) = (i % w as usize, i / w as usize);
+            let px = y * stride + x * 4;
+            if px + 2 < data.len() {
+                // ARGB32 little-endian: B,G,R,A
+                let lum = (data[px + 2] as u32 * 3 + data[px + 1] as u32 * 6
+                    + data[px] as u32) / 10;
+                bins[(lum / 8).min(31) as usize] += 1;
+            }
+            i += step;
+        }
+    }
+    bins
+}
+
 fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 4 {
         return;
@@ -2202,6 +2360,18 @@ struct Photos {
     favourites: Vec<PathBuf>,
     album_view: Option<usize>,
     fav_view: bool,
+    trash_view: bool,
+    trash_count: usize,
+    import_job: Option<(
+        std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Receiver<(usize, usize, bool)>,
+    )>,
+    exif_cache: std::collections::HashMap<PathBuf, Vec<String>>,
+    exif_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Vec<String>)>>,
+    exif_tx: Option<std::sync::mpsc::Sender<(PathBuf, Vec<String>)>>,
+    exif_pending: std::collections::HashSet<PathBuf>,
+    confirm_delete: Option<PathBuf>,
     photos: Vec<PathBuf>,
     viewing: Option<usize>,
     actual_size: bool,
@@ -2313,9 +2483,60 @@ impl Photos {
         save_store(&self.albums, &self.favourites);
     }
 
+    fn poll_workers(&mut self) {
+        if let Some((_, _, rx)) = &self.import_job {
+            if let Ok((n, total, cancelled)) = rx.try_recv() {
+                self.import_job = None;
+                self.status = if cancelled {
+                    format!("Import cancelled \u{2014} {} of {} copied", n, total)
+                } else {
+                    format!("Imported {} photos to ~/Pictures", n)
+                };
+                println!("PHOTOS_IMPORTED count={} total={} cancelled={}", n, total, cancelled);
+                self.album_view = None;
+                self.fav_view = false;
+                self.trash_view = false;
+                self.filter = None;
+                self.rescan();
+                self.draw();
+            }
+        }
+        let mut exif_changed = false;
+        if let Some(rx) = &self.exif_rx {
+            while let Ok((path, lines)) = rx.try_recv() {
+                self.exif_pending.remove(&path);
+                self.exif_cache.insert(path, lines);
+                exif_changed = true;
+            }
+        }
+        if exif_changed {
+            self.draw();
+        }
+    }
+
+    fn ensure_exif(&mut self, path: &PathBuf) {
+        if self.exif_cache.contains_key(path) || self.exif_pending.contains(path) {
+            return;
+        }
+        self.exif_pending.insert(path.clone());
+        if self.exif_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.exif_tx = Some(tx);
+            self.exif_rx = Some(rx);
+        }
+        let tx = self.exif_tx.as_ref().unwrap().clone();
+        let path2 = path.clone();
+        std::thread::spawn(move || {
+            let lines = exif_lines(&path2);
+            let _ = tx.send((path2, lines));
+        });
+    }
+
     fn rescan(&mut self) {
         let mut out = Vec::new();
-        if let Some(i) = self.album_view {
+        if self.trash_view {
+            out = trashed_photos();
+        } else if let Some(i) = self.album_view {
             if let Some(a) = self.albums.get(i) {
                 out = a.photos.iter().filter(|p| p.exists()).cloned().collect();
             }
@@ -2346,6 +2567,7 @@ impl Photos {
             });
         }
         self.photos = out;
+        self.trash_count = trashed_photos().len();
         self.scroll = 0;
         self.scroll_target = 0;
         self.viewing = None;
@@ -3248,7 +3470,7 @@ impl Photos {
         let _ = ctx.fill();
         markhor_render::draw_text_box(ctx, 16.0, 16.0, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Library", false);
         let mut y = 44;
-        let lib_active = self.filter.is_none() && self.album_view.is_none() && !self.fav_view;
+        let lib_active = self.filter.is_none() && self.album_view.is_none() && !self.fav_view && !self.trash_view;
         if lib_active {
             markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
         }
@@ -3260,6 +3482,12 @@ impl Photos {
         }
         markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("★ Favourites ({})", self.favourites.len()), false);
         self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:favourites");
+        y += m.comfortable_row_height;
+        if self.trash_view {
+            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+        }
+        markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
+        self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:trash");
         y += 40;
         markhor_render::draw_text_box(ctx, 16.0, y as f64, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Albums", false);
         y += m.spacing_xl;
@@ -3356,13 +3584,29 @@ impl Photos {
                     btn_y + i as i32 * btn_pitch, pane_text_w(sw, 24), label, false, action, m, t);
             }
         }
+        if let Some((progress, _, _)) = &self.import_job {
+            let (done, total) = *progress.lock().unwrap();
+            let frac = if total > 0 { done as f64 / total as f64 } else { 0.0 };
+            let py = h - lines.footer_status_off - 64;
+            markhor_render::draw_text_box(ctx, 12.0, py as f64, pane_text_w(sw, 24) as f64,
+                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), &format!("Importing {} of {}…", done, total), false);
+            markhor_render::fill_rounded(ctx, 12.0, (py + 20) as f64,
+                pane_text_w(sw, 24) as f64, 6.0, 3.0, t.colors.c(&t.colors.border));
+            markhor_render::fill_rounded(ctx, 12.0, (py + 20) as f64,
+                pane_text_w(sw, 24) as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+            markhor_appkit::button(ctx, &mut self.hits, 12, py + 32,
+                pane_text_w(sw, 24), "Cancel Import", false, "import:cancel", m, t);
+        }
         if !self.status.is_empty() {
             markhor_render::draw_text_multiline(ctx, 12.0, (h - lines.footer_status_off) as f64, pane_text_w(sw, 24) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, 2, false);
         }
         // Grid.
         let gx = sw + 16;
         let gy = 52;
-        let title = if let Some(i) = self.album_view {
+        let title = if self.trash_view {
+            "Recently Deleted".to_string()
+        } else if let Some(i) = self.album_view {
             self.albums.get(i).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into())
         } else if self.fav_view {
             "Favourites".to_string()
@@ -3416,7 +3660,13 @@ impl Photos {
                 println!("PHOTOS_EMPTY {}", log);
                 self.empty_log = log;
             }
-            markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", "No Photos", "Add a folder with pictures to see them here.", g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, m, t);
+            let (empty_title, empty_hint) = if self.trash_view {
+                ("Recently Deleted is Empty",
+                 "Photos you move to Trash appear here. They stay until you delete them permanently \u{2014} this system has no automatic 30-day purge.")
+            } else {
+                ("No Photos", "Add a folder with pictures to see them here.")
+            };
+            markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", empty_title, empty_hint, g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, m, t);
             self.sb_max = 0;
             self.sb_geom = None;
             return;
@@ -3739,7 +3989,43 @@ impl Photos {
                 let used = markhor_render::draw_text_multiline(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), line, 2, false);
                 ly += 34.max(used.ceil() as i32 + m.spacing_sm);
             }
-            markhor_render::draw_text_multiline(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &path.to_string_lossy(), 3, false);
+            ly += markhor_render::draw_text_multiline(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &path.to_string_lossy(), 3, false).ceil() as i32 + 12;
+            // EXIF (async) + luminance histogram.
+            self.ensure_exif(&path);
+            if let Some(exif) = self.exif_cache.get(&path).cloned() {
+                if exif.is_empty() {
+                    markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No EXIF data", false);
+                    ly += 24;
+                } else {
+                    for line in &exif {
+                        let used = markhor_render::draw_text_multiline(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), line, 2, false);
+                        ly += 24.max(used.ceil() as i32 + 4);
+                    }
+                }
+            } else {
+                markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Reading EXIF…", false);
+                ly += 24;
+            }
+            if let Some(img) = self.thumb(&path) {
+                let bins = histogram_bins(&img);
+                let max_bin = bins.iter().max().copied().unwrap_or(1).max(1);
+                ly += 8;
+                markhor_render::draw_text_box(ctx, ix as f64, ly as f64, pane_text_w(info_w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Histogram", false);
+                ly += 22;
+                let chart_w = pane_text_w(info_w, 32).max(32);
+                let chart_h = 56;
+                markhor_render::fill_rounded(ctx, ix as f64, ly as f64, chart_w as f64, chart_h as f64, 6.0, t.colors.c(&t.colors.surface).with_alpha(0.9));
+                let bin_w = chart_w as f64 / 32.0;
+                for (i, count) in bins.iter().enumerate() {
+                    let bh = (*count as f64 / max_bin as f64) * (chart_h as f64 - 6.0);
+                    if bh > 0.5 {
+                        markhor_render::fill_rounded(ctx, ix as f64 + i as f64 * bin_w + 0.5,
+                            ly as f64 + chart_h as f64 - 3.0 - bh,
+                            (bin_w - 1.0).max(1.0), bh, 1.0,
+                            t.colors.c(&t.colors.text_secondary).with_alpha(0.85));
+                    }
+                }
+            }
         }
         // v0.0.188: nav buttons bounded inside the
         // image area (viewer_nav_geom).
@@ -3762,7 +4048,7 @@ impl Photos {
         if !self.status.is_empty() {
             markhor_render::draw_text_box(ctx, lines.status_x as f64, (h - 34) as f64, lines.status_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
         }
-        markhor_appkit::button(ctx, &mut self.hits, lines.trash_x, h - 42, lines.trash_w.min(pane_text_w(w, 32)), "Move to Trash", false, "trash", m, t);
+        markhor_appkit::button(ctx, &mut self.hits, lines.trash_x, h - 42, lines.trash_w.min(pane_text_w(w, 32)), if self.trash_view { "Restore" } else { "Move to Trash" }, false, if self.trash_view { "trash:restore" } else { "trash" }, m, t);
         if self.edit_open {
             self.draw_edit_panel(ctx, &path, edit_w, area_y, area_h, m, t);
         }
@@ -4065,7 +4351,12 @@ impl Photos {
         items.push(MenuItem::new("Set as Wallpaper", "ctx:wallpaper"));
         items.push(MenuItem::new("Show in Files", "ctx:show-files"));
         items.push(MenuItem::separator());
-        items.push(MenuItem::new("Move to Trash", "ctx:trash"));
+        if self.trash_view {
+            items.push(MenuItem::new("Restore", "ctx:restore"));
+            items.push(MenuItem::new("Delete Permanently", "ctx:delete-permanent"));
+        } else {
+            items.push(MenuItem::new("Move to Trash", "ctx:trash"));
+        }
         self.menu.open(&self.conn, x, y, items);
         println!("PHOTOS_MENU idx={}", idx);
     }
@@ -4177,6 +4468,34 @@ impl Photos {
                     println!("PHOTOS_SHOW_FILES dir={}", parent.to_string_lossy());
                 }
             }
+            "ctx:restore" => {
+                match restore_trashed(&p) {
+                    Ok(restored) => {
+                        println!("PHOTOS_RESTORE path={}", restored.to_string_lossy());
+                        self.status = format!("Restored to {}", restored.to_string_lossy());
+                        self.viewing = None;
+                        self.rescan();
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            "ctx:delete-permanent" => {
+                if self.confirm_delete.as_ref() == Some(&p) {
+                    self.confirm_delete = None;
+                    let info_name = p.file_name().map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::remove_file(
+                        trash_info_dir().join(format!("{}.trashinfo", info_name)));
+                    println!("PHOTOS_DELETE_PERMANENT path={}", p.to_string_lossy());
+                    self.status = "Deleted permanently".into();
+                    self.viewing = None;
+                    self.rescan();
+                } else {
+                    self.confirm_delete = Some(p.clone());
+                    self.status = "Delete permanently? Choose Delete Permanently again to confirm.".into();
+                }
+            }
             "ctx:trash" => {
                 let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
                 let files_dir = home.join(".local/share/Trash/files");
@@ -4259,13 +4578,25 @@ impl Photos {
             Some(markhor_appkit::PanelOutcome::Chosen(path)) => {
                 self.panel = None;
                 if self.panel_purpose == 0 {
-                    let n = import_folder(&path);
-                    println!("PHOTOS_IMPORTED count={} from={}", n, path.to_string_lossy());
-                    self.status = format!("Imported {} photos to ~/Pictures", n);
-                    self.album_view = None;
-                    self.fav_view = false;
-                    self.filter = None;
-                    self.rescan();
+                    if self.import_job.is_some() {
+                        self.status = "Import already running".into();
+                    } else {
+                        let progress = std::sync::Arc::new(
+                            std::sync::Mutex::new((0usize, 0usize)));
+                        let cancel = std::sync::Arc::new(
+                            std::sync::atomic::AtomicBool::new(false));
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        {
+                            let (progress, cancel) = (progress.clone(), cancel.clone());
+                            std::thread::spawn(move || {
+                                let result = import_folder_progress(&path, &progress, &cancel);
+                                let _ = tx.send(result);
+                            });
+                        }
+                        self.import_job = Some((progress, cancel, rx));
+                        self.status = "Importing…".into();
+                        println!("PHOTOS_IMPORT_START");
+                    }
                 } else if path.is_dir() && !self.folders.contains(&path) {
                     self.folders.push(path);
                     save_folders(&self.folders);
@@ -4351,8 +4682,36 @@ impl Photos {
                 "back" => { self.viewing = None; self.slideshow = false; self.edit_open = false; self.reset_pending(); }
                 "view:favourites" => {
                     self.fav_view = true;
+                    self.trash_view = false;
                     self.album_view = None;
                     self.rescan();
+                }
+                "view:trash" => {
+                    self.trash_view = true;
+                    self.fav_view = false;
+                    self.album_view = None;
+                    self.status = "Restore returns a photo to its folder. No automatic 30-day purge on this system.".into();
+                    self.rescan();
+                }
+                "import:cancel" => {
+                    if let Some((_, cancel, _)) = &self.import_job {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.status = "Cancelling import…".into();
+                        println!("PHOTOS_IMPORT_CANCEL");
+                    }
+                }
+                "trash:restore" => {
+                    if let Some(p) = self.viewing.and_then(|i| self.photos.get(i).cloned()) {
+                        match restore_trashed(&p) {
+                            Ok(restored) => {
+                                println!("PHOTOS_RESTORE path={}", restored.to_string_lossy());
+                                self.status = format!("Restored to {}", restored.to_string_lossy());
+                                self.viewing = None;
+                                self.rescan();
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    }
                 }
                 "field:search" => self.focus = 2,
                 "slideshow" => {
@@ -4659,6 +5018,21 @@ impl Photos {
 fn cli(args: &[String]) -> bool {
     let (mut albums, mut favs) = load_store();
     match args.get(1).map(|a| a.as_str()) {
+        Some("--recently-deleted") => {
+            let items = trashed_photos();
+            for item in &items {
+                println!("PHOTOS_TRASHED {}", item.to_string_lossy());
+            }
+            println!("PHOTOS_RECENTLY_DELETED_OK count={}", items.len());
+            true
+        }
+        Some("--restore") if args.len() == 3 => {
+            match restore_trashed(&PathBuf::from(&args[2])) {
+                Ok(restored) => println!("PHOTOS_RESTORE_OK path={}", restored.to_string_lossy()),
+                Err(e) => println!("PHOTOS_RESTORE_FAIL error={}", e),
+            }
+            true
+        }
         Some("--create-album") if args.len() == 3 => {
             if !albums.iter().any(|a| a.name == args[2]) {
                 albums.push(Album { name: args[2].clone(), photos: Vec::new() });
@@ -4834,6 +5208,14 @@ fn main() {
         favourites,
         album_view: None,
         fav_view: false,
+        trash_view: false,
+        trash_count: 0,
+        import_job: None,
+        exif_cache: std::collections::HashMap::new(),
+        exif_rx: None,
+        exif_tx: None,
+        exif_pending: std::collections::HashSet::new(),
+        confirm_delete: None,
         photos: Vec::new(),
         viewing: None,
         actual_size: false,
@@ -4924,6 +5306,7 @@ fn main() {
         ("View".into(), vec![
             ("All Photos".into(), "filter:all".into()),
             ("Favourites".into(), "view:favourites".into()),
+            ("Recently Deleted".into(), "view:trash".into()),
             ("Slideshow".into(), "slideshow".into()),
             ("-".into(), "-".into()),
             ("Zoom In".into(), "zoom:+".into()),
@@ -4948,6 +5331,10 @@ fn main() {
 println!("PHOTOS_READY photos={}", app.photos.len());
     markhor_core::log("markhor-photos", "PHOTOS_READY");
     loop {
+        app.poll_workers();
+        if app.import_job.is_some() {
+            app.draw();
+        }
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -6076,4 +6463,26 @@ mod tests {
         assert_eq!(std::fs::read(snaps.join(&a)).unwrap(), b"jpeg-bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn histogram_and_import_progress() {
+        // Solid white surface: all mass in the top bin.
+        let img = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 40).unwrap();
+        {
+            let ctx = cairo::Context::new(&img).unwrap();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.paint();
+        }
+        img.flush();
+        let bins = histogram_bins(&img);
+        assert!(bins[31] > 0, "{bins:?}");
+        assert_eq!(bins[0], 0);
+        // Import progress + cancel flag honoured.
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (n, _total, cancelled) = import_folder_progress(
+            &std::env::temp_dir(), &progress, &cancel);
+        assert_eq!(n, 0);
+        assert!(cancelled || _total == 0);
+    }
+
 }

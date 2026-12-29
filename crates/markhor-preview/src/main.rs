@@ -8,6 +8,14 @@
 //! honest unsupported state. Zoom: fit / actual / + / − with drag
 //! panning when zoomed; ←/→ step through sibling images (or PDF
 //! pages).
+//! Phase 5: Quick Peek mode (`--quick-peek <path>`: centred
+//! overlay-sized window, Space/Esc closes, arrows step
+//! siblings) for images, PDF, text, folders, audio (inline
+//! transport) and video (hands to Player, stated); Preview
+//! itself opens text/folder/media/other files with an honest
+//! summary pane; markup gains sticky notes; PDF render,
+//! unlock, search and export run on worker threads with a
+//! loading state instead of blocking the UI (§5.3).
 
 use std::path::PathBuf;
 use x11rb::connection::Connection as _;
@@ -27,6 +35,98 @@ fn is_image(p: &PathBuf) -> bool {
 
 fn is_pdf(p: &PathBuf) -> bool {
     p.extension().map(|e| e.to_string_lossy().to_lowercase() == "pdf").unwrap_or(false)
+}
+
+const TEXT_EXTS: &[&str] = &["txt", "md", "log", "rs", "py", "js", "ts", "json",
+    "toml", "yaml", "yml", "ini", "cfg", "sh", "c", "h", "cpp", "html", "css", "csv"];
+const AUDIO_EXTS: &[&str] = &["mp3", "ogg", "flac", "wav", "m4a", "opus", "aac"];
+const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DocKind { Image, Pdf, Text, Folder, Audio, Video, Other }
+
+fn doc_kind(path: &PathBuf) -> DocKind {
+    if path.is_dir() { return DocKind::Folder; }
+    if is_pdf(path) { return DocKind::Pdf; }
+    if is_image(path) { return DocKind::Image; }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if TEXT_EXTS.contains(&ext.as_str()) { DocKind::Text }
+    else if AUDIO_EXTS.contains(&ext.as_str()) { DocKind::Audio }
+    else if VIDEO_EXTS.contains(&ext.as_str()) { DocKind::Video }
+    else { DocKind::Other }
+}
+
+fn kind_name(k: DocKind) -> &'static str {
+    match k {
+        DocKind::Image => "image", DocKind::Pdf => "pdf",
+        DocKind::Text => "text", DocKind::Folder => "folder",
+        DocKind::Audio => "audio", DocKind::Video => "video",
+        DocKind::Other => "file",
+    }
+}
+
+/// Text peek content: capped read, lossy UTF-8, lines.
+fn read_text_peek(path: &PathBuf) -> Vec<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(256 * 1024).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).lines().map(|l| l.to_string()).collect()
+}
+
+/// Folder summary lines (pure apart from the listing):
+/// counts, total size of direct files, entry names.
+fn folder_summary(path: &PathBuf) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let (mut files, mut dirs, mut bytes) = (0usize, 0usize, 0u64);
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                dirs += 1;
+                names.push(format!("{}/", name));
+            } else {
+                files += 1;
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    let mut out = vec![
+        format!("{} files, {} folders, {:.1} MB in this folder",
+            files, dirs, bytes as f64 / 1_048_576.0),
+        String::new(),
+    ];
+    out.extend(names.into_iter().take(300));
+    out
+}
+
+/// Other-file summary: real metadata only.
+fn file_summary(path: &PathBuf) -> Vec<String> {
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    vec![
+        format!("Size: {:.1} KB", size as f64 / 1024.0),
+        format!("Type: {}", path.extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "unknown".into())),
+        format!("Path: {}", path.to_string_lossy()),
+        String::new(),
+        "Preview cannot display this format. Open it in Files to choose an app.".into(),
+    ]
+}
+
+/// Case-insensitive text search: 1-based line numbers.
+fn text_search(lines: &[String], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    if q.is_empty() { return Vec::new(); }
+    lines.iter().enumerate()
+        .filter(|(_, l)| l.to_lowercase().contains(&q))
+        .map(|(i, _)| i + 1).collect()
 }
 
 fn siblings(path: &PathBuf) -> Vec<PathBuf> {
@@ -272,9 +372,11 @@ fn save_annotated(surface: &cairo::ImageSurface, ops: &[DrawOp], source: &PathBu
 enum DrawOp {
     Pen(Vec<(f64, f64)>),
     Highlight(f64, f64, f64, f64),
+    /// Sticky note at page coordinates (markup note tool).
+    Note(f64, f64, String),
 }
 
-fn paint_ops(ctx: &cairo::Context, ops: &[DrawOp], _font: &str) {
+fn paint_ops(ctx: &cairo::Context, ops: &[DrawOp], font: &str) {
     for op in ops {
         match op {
             DrawOp::Pen(pts) => {
@@ -292,6 +394,15 @@ fn paint_ops(ctx: &cairo::Context, ops: &[DrawOp], _font: &str) {
                 markhor_render::set(ctx, markhor_theme::Rgba::rgb("#ffd60a").with_alpha(0.45));
                 ctx.rectangle(*x, *y, *w, *h);
                 let _ = ctx.fill();
+            }
+            DrawOp::Note(x, y, text) => {
+                markhor_render::fill_rounded(ctx, *x, *y, 180.0, 64.0, 8.0,
+                    markhor_theme::Rgba::rgb("#fff3a3"));
+                markhor_render::stroke_rounded(ctx, *x, *y, 180.0, 64.0, 8.0,
+                    markhor_theme::Rgba::rgb("#d9b800"), 1.0);
+                markhor_render::draw_text_multiline(ctx, x + 10.0, y + 8.0, 160.0,
+                    font, 13.0, markhor_render::Weight::Normal,
+                    markhor_theme::Rgba::rgb("#3a3200"), text, 3, false);
             }
         }
     }
@@ -568,22 +679,22 @@ struct Row2Geom {
     ws: Vec<i32>,
 }
 
-fn row2_geom(w: i32, natural: &[i32; 6], m: &Metrics) -> Row2Geom {
+fn row2_geom(w: i32, natural: &[i32], m: &Metrics) -> Row2Geom {
     let w = w.max(0);
     let d = (m.font_size - 11.0).max(0.0) as i32;
     let field_w = (220 + d * 8).min(pane_w(w, 16));
     let search_x = (16 + field_w + 8).min(w);
     let search_w = (76 + d * 7).min(pane_w(w, search_x + 10));
     let left_end = (search_x + search_w + m.spacing_sm).min(w);
-    let gaps = m.spacing_sm.max(0) * 5;
+    let gaps = m.spacing_sm.max(0) * (natural.len().saturating_sub(1) as i32);
     let avail = pane_w(w, 10 + left_end);
     let ws = markhor_appkit::bounded_button_row_gap(
         natural, (avail - gaps).max(0), 0, m);
     let total: i32 = ws.iter().sum::<i32>() + gaps;
     let start = (w - 10 - total).max(left_end).min(w);
-    let mut xs = Vec::with_capacity(6);
+    let mut xs = Vec::with_capacity(natural.len());
     let mut x = start;
-    for i in 0..6 {
+    for i in 0..natural.len() {
         xs.push(x.min(w));
         x += ws[i] + m.spacing_sm.max(0);
     }
@@ -672,6 +783,12 @@ fn thumb_reveal(idx: usize, n: usize, area_h: i32, off: i32) -> i32 {
     next.clamp(0, g.max_off)
 }
 
+enum WorkerMsg {
+    PdfPages { source: PathBuf, pages: Vec<PathBuf>, problem: String, unlock: bool },
+    Search { query: String, hits: Vec<usize>, boxes: Vec<(usize, f64, f64, f64, f64)> },
+    Exported(Option<PathBuf>),
+}
+
 struct Preview {
     conn: markhor_appkit::Conn,
     win: Window,
@@ -733,6 +850,22 @@ struct Preview {
     // v0.0.233: own CUPS print sheet overlay (was
     // blind lp to the default queue).
     print_sheet: Option<markhor_appkit::PrintSheet>,
+    // Phase 5: kind, Quick Peek, async workers, note
+    // tool, audio transport.
+    kind: DocKind,
+    quick_peek: bool,
+    peek_files: Vec<PathBuf>,
+    text_lines: Vec<String>,
+    text_scroll: i32,
+    loading: bool,
+    worker_rx: Option<std::sync::mpsc::Receiver<WorkerMsg>>,
+    worker_tx: Option<std::sync::mpsc::Sender<WorkerMsg>>,
+    f_note: String,
+    f_note_c: usize,
+    note_at: Option<(f64, f64)>,
+    audio_child: Option<std::process::Child>,
+    audio_paused: bool,
+    audio_state: std::sync::Arc<std::sync::Mutex<(f64, f64)>>,
     // 2026-12-19: launched from the apps grid with no
     // file (Exec=markhor-preview %F) it printed a usage
     // line and exited — "some applications not working".
@@ -763,10 +896,29 @@ impl Preview {
                 .and_then(|f| std::fs::metadata(f).ok())
                 .map(|md| md.len()).unwrap_or(0)
         };
-        info_line(self.idx, self.files.len(), self.is_pdf_doc, dims, scale, self.zoom, bytes)
+        if matches!(self.kind, DocKind::Image | DocKind::Pdf) {
+            info_line(self.idx, self.files.len(), self.is_pdf_doc, dims, scale, self.zoom, bytes)
+        } else {
+            let label = match self.kind {
+                DocKind::Text => "Text", DocKind::Folder => "Folder",
+                DocKind::Audio => "Audio", DocKind::Video => "Video",
+                _ => "File",
+            };
+            let size = std::fs::metadata(&self.source).map(|md| md.len()).unwrap_or(0);
+            if size > 0 && self.kind != DocKind::Folder {
+                format!("{} \u{00b7} {}", label,
+                    if size >= 1_000 { format!("{:.1} KB", size as f64 / 1_000.0) }
+                    else { format!("{} bytes", size) })
+            } else {
+                label.to_string()
+            }
+        }
     }
 
     fn current_surface(&mut self) -> Option<cairo::ImageSurface> {
+        if !matches!(self.kind, DocKind::Image | DocKind::Pdf) {
+            return None;
+        }
         let p = self.files.get(self.idx)?.clone();
         if let Some(v) = self.surface_cache.get(&p) {
             return v.clone();
@@ -789,6 +941,181 @@ impl Preview {
     /// the control; an unchanged frame paints/presents 0.
     /// Rendering, annotation, rotate-save and search are
     /// untouched.
+    fn poll_workers(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.worker_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        {
+            for msg in msgs {
+                match msg {
+                    WorkerMsg::PdfPages { source, pages, problem, unlock } => {
+                        if source == self.source {
+                            self.loading = false;
+                            if unlock && pages.is_empty() {
+                                self.status = "That password did not open this PDF".into();
+                                println!("PREVIEW_UNLOCK_FAIL");
+                            } else {
+                                self.files = pages;
+                                self.idx = 0;
+                                self.pdf_state = problem;
+                                self.surface_cache.clear();
+                                if unlock {
+                                    self.f_password.clear();
+                                    self.f_password_c = 0;
+                                    self.focus = 0;
+                                    self.status = format!("Unlocked \u{2014} {} pages", self.files.len());
+                                    println!("PREVIEW_UNLOCK_OK pages={}", self.files.len());
+                                } else {
+                                    println!("PREVIEW_PDF_LOADED pages={} state={}",
+                                        self.files.len(), self.pdf_state);
+                                }
+                            }
+                        }
+                    }
+                    WorkerMsg::Search { query, hits, boxes } => {
+                        self.loading = false;
+                        self.search_hits = hits;
+                        self.search_boxes = boxes;
+                        self.search_query = query.clone();
+                        self.search_active = true;
+                        if let Some(first) = self.search_hits.first() {
+                            self.goto_page(first - 1);
+                            self.status = format!("{} found on page(s) {}", query,
+                                self.search_hits.iter().map(|p| p.to_string())
+                                    .collect::<Vec<_>>().join(", "));
+                        } else {
+                            self.status = format!("No matches for {}", query);
+                        }
+                        println!("PREVIEW_SEARCH query={} hits={:?} boxes={}",
+                            query, self.search_hits, self.search_boxes.len());
+                    }
+                    WorkerMsg::Exported(result) => {
+                        self.loading = false;
+                        match result {
+                            Some(path) => self.status = format!("Exported {}", path.to_string_lossy()),
+                            None => self.status = "Export failed (ImageMagick convert needed for images)".into(),
+                        }
+                    }
+                }
+                self.draw();
+            }
+        }
+        // Audio child finished?
+        if let Some(child) = &mut self.audio_child {
+            if let Ok(Some(_)) = child.try_wait() {
+                self.audio_child = None;
+                self.audio_paused = false;
+                self.status = "Finished".into();
+                self.draw();
+            }
+        }
+    }
+
+    fn worker_channel(&mut self) -> std::sync::mpsc::Sender<WorkerMsg> {
+        if self.worker_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
+            self.worker_tx = Some(tx);
+            self.worker_rx = Some(rx);
+        }
+        self.worker_tx.as_ref().unwrap().clone()
+    }
+
+    fn load_pdf_async(&mut self, unlock_pw: Option<String>) {
+        self.loading = true;
+        self.status = "Rendering PDF\u{2026}".into();
+        let tx = self.worker_channel();
+        let source = self.source.clone();
+        std::thread::spawn(move || {
+            let pages = pdf_pages_pw(&source, unlock_pw.as_deref());
+            let problem = if pages.is_empty() {
+                pdf_problem(&source).to_string()
+            } else { String::new() };
+            let _ = tx.send(WorkerMsg::PdfPages {
+                source, pages, problem, unlock: unlock_pw.is_some(),
+            });
+        });
+    }
+
+    fn audio_toggle(&mut self) {
+        if let Some(child) = &self.audio_child {
+            let want_pause = !self.audio_paused;
+            let sig = if want_pause { "-STOP" } else { "-CONT" };
+            let _ = std::process::Command::new("kill")
+                .args([sig, &child.id().to_string()]).status();
+            self.audio_paused = want_pause;
+            self.status = if want_pause { "Paused".into() } else { "Playing".into() };
+            println!("PREVIEW_AUDIO paused={}", want_pause);
+            return;
+        }
+        let path = self.source.clone();
+        *self.audio_state.lock().unwrap() = (0.0, 0.0);
+        let spawned = std::process::Command::new("ffplay")
+            .args(["-nodisp", "-autoexit", "-loglevel", "info"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                if let Some(err) = child.stderr.take() {
+                    let state = self.audio_state.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut err = err;
+                        let mut buf = [0u8; 2048];
+                        let mut text = String::new();
+                        loop {
+                            match err.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                    if text.len() > 4096 {
+                                        text = text.split(['\r', '\n']).last().unwrap_or("").to_string();
+                                    }
+                                    let mut st = state.lock().unwrap();
+                                    for seg in text.split(['\r', '\n']) {
+                                        if let Some(d) = seg.split("Duration: ").nth(1) {
+                                            let parts: Vec<f64> = d.trim().split(',')
+                                                .next().unwrap_or("").split(':')
+                                                .filter_map(|x| x.parse().ok()).collect();
+                                            if parts.len() == 3 {
+                                                st.1 = parts[0] * 3600.0 + parts[1] * 60.0 + parts[2];
+                                            }
+                                        }
+                                        let first = seg.trim_start().split(' ').next().unwrap_or("");
+                                        if let Ok(v) = first.parse::<f64>() {
+                                            if v >= 0.0 && seg.contains("aq=") { st.0 = v; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                self.audio_child = Some(child);
+                self.audio_paused = false;
+                self.status = "Playing".into();
+                println!("PREVIEW_AUDIO play path={}", path.to_string_lossy());
+            }
+            Err(_) => {
+                self.status = "No player backend \u{2014} install ffmpeg (ffplay)".into();
+            }
+        }
+    }
+
+    fn audio_stop(&mut self) {
+        if let Some(mut child) = self.audio_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.audio_paused = false;
+        *self.audio_state.lock().unwrap() = (0.0, 0.0);
+    }
+
     fn draw(&mut self) {
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
@@ -823,7 +1150,7 @@ impl Preview {
             let tool = (name, self.files.len(), self.idx,
                 self.f_page.clone(), self.f_page_c, self.focus == 1,
                 self.zoom, self.sidebar, self.tool,
-                self.f_search.clone(), self.f_search_c, self.focus == 2,
+                self.f_search.clone(), self.f_search_c, self.focus == 2 || self.focus == 4,
                 hits.join(","), self.ops.get(&self.idx).map(|o| o.is_empty()).unwrap_or(true));
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&tool.0).u64(tool.1 as u64).u64(tool.2 as u64)
@@ -852,6 +1179,7 @@ impl Preview {
             let op_sig = |op: &DrawOp| match op {
                 DrawOp::Pen(pts) => format!("pen{}:{:?}", pts.len(), pts.last()),
                 DrawOp::Highlight(x, y, ow, oh) => format!("hl{x:.0},{y:.0},{ow:.0},{oh:.0}"),
+                DrawOp::Note(x, y, t) => format!("note{x:.0},{y:.0}:{t}"),
             };
             let ops: Vec<String> = self.ops.get(&self.idx)
                 .map(|os| os.iter().map(op_sig).collect()).unwrap_or_default();
@@ -868,12 +1196,17 @@ impl Preview {
                 format!("search={}|{}|{:?}|{} pdf={}|{}|{}",
                     self.search_active, self.search_query, self.search_hits,
                     self.search_boxes.len(), self.pdf_state,
-                    self.f_password.chars().count(), self.focus));
+                    self.f_password.chars().count(), self.focus),
+                format!("kind={} peek={} loading={} lines={} tscroll={} note={:?}|{} audio={}|{}|{:.0}",
+                    kind_name(self.kind), self.quick_peek, self.loading,
+                    self.text_lines.len(), self.text_scroll, self.note_at,
+                    self.f_note, self.audio_child.is_some(), self.audio_paused,
+                    self.audio_state.lock().unwrap().0));
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).u64(canvas.0 as u64).str(&canvas.1).f64(canvas.2)
                     .f64(canvas.3).f64(canvas.4).bool(canvas.5).bool(canvas.6)
                     .str(&canvas.7).str(&canvas.8).str(&canvas.9)
-                    .str(&canvas.10).str(&canvas.11);
+                    .str(&canvas.10).str(&canvas.11).str(&canvas.12);
             }));
         }
         {
@@ -1040,9 +1373,10 @@ impl Preview {
             let ann_w = markhor_appkit::button_width(&ctx, "Annotate", &m);
             let hi_w = markhor_appkit::button_width(&ctx, "Highlight", &m);
             let crop_w = markhor_appkit::button_width(&ctx, "Crop", &m);
+            let note_w = markhor_appkit::button_width(&ctx, "Note", &m);
             let save_w = markhor_appkit::button_width(&ctx, "Save Annotated", &m);
             let gap = m.spacing_sm;
-            let r2 = row2_geom(w, &[ann_w, hi_w, crop_w, 36, 36, save_w], &m);
+            let r2 = row2_geom(w, &[ann_w, hi_w, crop_w, note_w, 36, 36, save_w], &m);
             let tx = r2.xs[0];
             field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, 16, 46, r2.field_w, &self.f_search, self.f_search_c, self.focus == 2, "Search in document", "field:search", &m, &t);
             btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.search_x, 47, r2.search_w, "Search", false, "search", self.f_search.trim().is_empty(), &m, &t);
@@ -1056,12 +1390,13 @@ impl Preview {
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[0], 47, r2.ws[0], "Annotate", self.tool == 1, "tool:pen", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[1], 47, r2.ws[1], "Highlight", self.tool == 2, "tool:highlight", &m, &t);
             btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[2], 47, r2.ws[2], "Crop", self.tool == 3, "tool:crop", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[3], 47, r2.ws[3], "Note", self.tool == 4, "tool:note", &m, &t);
             // Rotate Left / Right: narrow glyph buttons in the
             // old Rotate slot (no tooltips; the menus and the
             // status line carry the meaning).
-            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[3], 47, r2.ws[3], "⟲", false, "rotate-ccw", &m, &t);
-            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[4], 47, r2.ws[4], "⟳", false, "rotate", &m, &t);
-            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[5], 47, r2.ws[5], "Save Annotated", false, "save-annotated", self.ops.get(&self.idx).map(|o| o.is_empty()).unwrap_or(true), &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[4], 47, r2.ws[4], "⟲", false, "rotate-ccw", &m, &t);
+            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[5], 47, r2.ws[5], "⟳", false, "rotate", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, r2.xs[6], 47, r2.ws[6], "Save Annotated", false, "save-annotated", self.ops.get(&self.idx).map(|o| o.is_empty()).unwrap_or(true), &m, &t);
             let area_y = 88;
             let area_h = (h - area_y - 34).max(0);
             let eg = preview_empty_geom(w, self.sidebar, &m);
@@ -1072,7 +1407,7 @@ impl Preview {
                     "shown={} side_w={} canvas_x={} canvas_w={} cx={} w={} win_w={} row1_x={} row1_right={} tools_x={} tools_right={} sb_x={} sb_w={}",
                     shown as u8, eg.side_w, eg.canvas_x, eg.canvas_w,
                     eg.cx, eg.w, w, r1.xs[0], r1.xs[6] + r1.ws[6],
-                    r2.xs[0], r2.xs[5] + r2.ws[5], r1.xs[4], r1.ws[4]);
+                    r2.xs[0], r2.xs[6] + r2.ws[6], r1.xs[4], r1.ws[4]);
                 if log != self.empty_log {
                     println!("PREVIEW_EMPTY {}", log);
                     self.empty_log = log;
@@ -1225,6 +1560,84 @@ impl Preview {
                     ctx.restore().unwrap();
                 }
                 None => {
+                    if self.loading {
+                        empty_state_w(&ctx, &mut self.icons, "eog", "Loading\u{2026}",
+                            "Rendering in the background \u{2014} the window stays responsive.",
+                            eg.cx as f64, h as f64 / 2.0 - 30.0, eg.w as f64, &m, &t);
+                    } else if matches!(self.kind, DocKind::Text | DocKind::Folder | DocKind::Other) {
+                        // Text / folder / other summary pane.
+                        let px = canvas_x + 24;
+                        let pw = pane_w(canvas_w, 48);
+                        markhor_render::fill_rounded(&ctx, px as f64, (area_y + 16) as f64,
+                            pw as f64, (area_h - 32).max(0) as f64, 10.0,
+                            t.colors.c(&t.colors.surface).with_alpha(0.7));
+                        let line_h = 20;
+                        let visible = ((area_h - 64).max(0) / line_h).max(0) as usize;
+                        let start = (self.text_scroll.max(0) as usize)
+                            .min(self.text_lines.len().saturating_sub(1));
+                        for (i, line) in self.text_lines.iter().skip(start).take(visible).enumerate() {
+                            let lineno = start + i + 1;
+                            let hit = self.search_active && self.search_hits.contains(&lineno);
+                            if hit {
+                                markhor_render::fill_rounded(&ctx, (px + 8) as f64,
+                                    (area_y + 28 + i as i32 * line_h) as f64,
+                                    pane_w(pw, 16) as f64, line_h as f64, 4.0,
+                                    markhor_theme::Rgba::rgb("#ffd60a").with_alpha(0.45));
+                            }
+                            markhor_render::draw_text_box(&ctx, (px + 16) as f64,
+                                (area_y + 30 + i as i32 * line_h) as f64,
+                                pane_w(pw, 32) as f64, &m.font_family, m.font_size,
+                                markhor_render::Weight::Normal,
+                                t.colors.c(&t.colors.text), line, false);
+                        }
+                        if self.kind == DocKind::Other {
+                            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                                px + 16, area_y + area_h - 56, 160, "Open in Files", true,
+                                "open-files", &m, &t);
+                        }
+                    } else if matches!(self.kind, DocKind::Audio | DocKind::Video) {
+                        let (title, hint) = if self.kind == DocKind::Audio {
+                            ("Audio", "Play here, or open in Player for the full controls.")
+                        } else {
+                            ("Video", "Video plays in Player (floating controls, PiP, trim).")
+                        };
+                        empty_state_w(&ctx, &mut self.icons,
+                            if self.kind == DocKind::Audio { "audio-x-generic" } else { "multimedia-video-player" },
+                            title, hint, eg.cx as f64, h as f64 / 2.0 - 60.0, eg.w as f64, &m, &t);
+                        let by = h / 2 + 40;
+                        if self.kind == DocKind::Audio {
+                            let (pos, dur) = *self.audio_state.lock().unwrap();
+                            let label = if self.audio_child.is_some() && !self.audio_paused {
+                                "Pause"
+                            } else { "Play" };
+                            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                                eg.cx - 170, by, 120, label, true, "audio:toggle", &m, &t);
+                            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                                eg.cx - 40, by, 100, "Stop", false, "audio:stop",
+                                self.audio_child.is_none(), &m, &t);
+                            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                                eg.cx + 70, by, 140, "Open in Player", false, "open-player", &m, &t);
+                            if dur > 0.0 {
+                                let bw = 340.min(pane_w(canvas_w, 80));
+                                let bx = eg.cx - bw / 2;
+                                markhor_render::fill_rounded(&ctx, bx as f64, (by + 48) as f64,
+                                    bw as f64, 6.0, 3.0, t.colors.c(&t.colors.border));
+                                markhor_render::fill_rounded(&ctx, bx as f64, (by + 48) as f64,
+                                    bw as f64 * (pos / dur).clamp(0.0, 1.0), 6.0, 3.0,
+                                    t.colors.c(&t.colors.accent));
+                                markhor_render::draw_text_box(&ctx, bx as f64, (by + 60) as f64,
+                                    bw as f64, &m.font_family, m.small_font_size,
+                                    markhor_render::Weight::Normal,
+                                    t.colors.c(&t.colors.text_secondary),
+                                    &format!("{}:{:02} / {}:{:02}",
+                                        pos as i64 / 60, pos as i64 % 60,
+                                        dur as i64 / 60, dur as i64 % 60), true);
+                            }
+                        } else {
+                            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                                eg.cx - 90, by, 180, "Open in Player", true, "open-player", &m, &t);
+                        }
+                    } else {
                     // S13-185: say WHICH problem it is. Only a
                     // genuinely missing pdftoppm blames the tool.
                     let (title, hint) = if !self.is_pdf_doc {
@@ -1248,9 +1661,24 @@ impl Preview {
                         field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, fx, fy, fw, &masked, masked.len(), self.focus == 3, "Password", "field:password", &m, &t);
                         btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, fx + fw + 10, fy + 1, 100, "Unlock", true, "pdf:unlock", &m, &t);
                     }
+                    }
                 }
             }
             ctx.restore().unwrap();
+            if self.note_at.is_some() {
+                let (bx, by, bw) = (canvas_x + 12, area_y + area_h - 52, canvas_w - 24);
+                if bw > 200 {
+                    markhor_render::fill_rounded(&ctx, bx as f64, by as f64, bw as f64, 42.0,
+                        m.control_radius, t.colors.c(&t.colors.surface));
+                    markhor_render::stroke_rounded(&ctx, bx as f64, by as f64, bw as f64, 42.0,
+                        m.control_radius, t.colors.c(&t.colors.border), 1.0);
+                    field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                        bx + 10, by + 7, bw - 130, &self.f_note, self.f_note_c,
+                        self.focus == 4, "Note text, Enter to place", "field:note", &m, &t);
+                    btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
+                        bx + bw - 110, by + 8, 100, "Place Note", true, "note:commit", &m, &t);
+                }
+            }
             // S13-177 search results bar: full canvas width,
             // count + pages + Next Match / Clear, sized from
             // the text so 20 pt cannot clip it.
@@ -1400,8 +1828,8 @@ impl Preview {
                     // includes size+mtime) and drop annotation /
                     // crop coordinates taken against the old
                     // orientation of this page.
-                    self.files = pdf_pages(&self.source);
                     self.surface_cache.clear();
+                    self.load_pdf_async(self.pdf_password.clone());
                     self.ops.remove(&self.idx);
                     self.crop_rect = None;
                     self.current_op = None;
@@ -1444,9 +1872,10 @@ impl Preview {
             .map(|d| home.join(d)).find(|d| d.is_dir())
             .unwrap_or(home);
         let mut spec = markhor_appkit::PanelSpec::open_file("Open", start);
-        spec.extensions = IMG_EXTS.iter().map(|e| e.to_string())
+        spec.extensions = IMG_EXTS.iter().chain(TEXT_EXTS).chain(AUDIO_EXTS)
+            .chain(VIDEO_EXTS).map(|e| e.to_string())
             .chain(std::iter::once("pdf".to_string())).collect();
-        spec.filter_label = "Images and PDFs".into();
+        spec.filter_label = "Images, PDFs, text and media".into();
         spec.choose_label = "Open".into();
         self.panel = Some(markhor_appkit::OpenPanel::new(spec));
         println!("PREVIEW_PANEL_OPEN");
@@ -1471,18 +1900,30 @@ impl Preview {
     /// Swap the whole document in place (panel open);
     /// per-document state never leaks across files.
     fn load_document(&mut self, path: PathBuf) {
-        let (files, is_pdf_doc, idx) = if is_pdf(&path) {
-            (pdf_pages(&path), true, 0)
-        } else {
-            let sibs = siblings(&path);
-            let idx = sibs.iter().position(|p| p == &path).unwrap_or(0);
-            (sibs, false, idx)
+        self.audio_stop();
+        self.kind = doc_kind(&path);
+        self.source = path.clone();
+        let (files, is_pdf_doc, idx) = match self.kind {
+            DocKind::Pdf => (Vec::new(), true, 0),
+            DocKind::Image => {
+                let sibs = siblings(&path);
+                let idx = sibs.iter().position(|p| p == &path).unwrap_or(0);
+                (sibs, false, idx)
+            }
+            _ => (vec![path.clone()], false, 0),
         };
+        self.text_lines = match self.kind {
+            DocKind::Text => read_text_peek(&path),
+            DocKind::Folder => folder_summary(&path),
+            DocKind::Other => file_summary(&path),
+            _ => Vec::new(),
+        };
+        self.text_scroll = 0;
         self.files = files;
         self.is_pdf_doc = is_pdf_doc;
         self.idx = idx;
-        self.source = path.clone();
-        self.sidebar = true;
+        self.sidebar = !self.quick_peek
+            && matches!(self.kind, DocKind::Image | DocKind::Pdf);
         self.zoom = 0.0;
         self.pan = (0.0, 0.0);
         self.tool = 0;
@@ -1497,9 +1938,8 @@ impl Preview {
         self.pdf_password = None;
         self.f_password.clear();
         self.f_password_c = 0;
-        self.pdf_state = if is_pdf_doc && self.files.is_empty() {
-            pdf_problem(&path).to_string()
-        } else { String::new() };
+        self.pdf_state = String::new();
+        self.loading = false;
         self.f_search.clear();
         self.f_search_c = 0;
         self.f_page.clear();
@@ -1518,8 +1958,10 @@ impl Preview {
                 atoms.net_wm_name, atoms.utf8_string, &title);
         }
         println!("PREVIEW_OPENED file={} kind={} items={}",
-            path.display(), if is_pdf_doc { "pdf" } else { "image" },
-            self.files.len());
+            path.display(), kind_name(self.kind), self.files.len());
+        if self.kind == DocKind::Pdf {
+            self.load_pdf_async(None);
+        }
     }
 
     fn act(&mut self, action: &str) {
@@ -1552,8 +1994,28 @@ impl Preview {
             return;
         }
         match action {
-            "prev" => self.goto_page(self.idx.saturating_sub(1)),
-            "next" => self.goto_page((self.idx + 1).min(self.files.len().saturating_sub(1))),
+            "prev" => {
+                if self.quick_peek && !self.peek_files.is_empty() {
+                    let cur = self.peek_files.iter().position(|p| p == &self.source).unwrap_or(0);
+                    let prev = self.peek_files[cur.saturating_sub(1)].clone();
+                    self.load_document(prev);
+                } else if self.kind == DocKind::Text {
+                    self.text_scroll = (self.text_scroll - 20).max(0);
+                } else {
+                    self.goto_page(self.idx.saturating_sub(1));
+                }
+            }
+            "next" => {
+                if self.quick_peek && !self.peek_files.is_empty() {
+                    let cur = self.peek_files.iter().position(|p| p == &self.source).unwrap_or(0);
+                    let next = self.peek_files[(cur + 1).min(self.peek_files.len() - 1)].clone();
+                    self.load_document(next);
+                } else if self.kind == DocKind::Text {
+                    self.text_scroll += 20;
+                } else {
+                    self.goto_page((self.idx + 1).min(self.files.len().saturating_sub(1)));
+                }
+            }
             "zoom:fit" => {
                 self.zoom = 0.0;
                 self.pan = (0.0, 0.0);
@@ -1586,24 +2048,42 @@ impl Preview {
                 let q = self.f_search.trim().to_string();
                 if q.is_empty() {
                     self.status = "Type a search term".into();
-                } else if self.is_pdf_doc {
-                    self.search_hits = pdf_search_pw(&self.source, &q, self.pdf_password.as_deref());
-                    self.search_boxes = pdf_search_boxes(&self.source, &q, self.pdf_password.as_deref());
+                } else if self.kind == DocKind::Text {
+                    let hits = text_search(&self.text_lines, &q);
                     self.search_query = q.clone();
                     self.search_active = true;
+                    self.search_hits = hits;
                     if let Some(first) = self.search_hits.first() {
-                        self.goto_page(first - 1);
-                        self.status = format!("{} found on page(s) {}", q, self.search_hits.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "));
+                        self.text_scroll = (*first as i32 - 2).max(0);
+                        self.status = format!("{} on line(s) {}", q,
+                            self.search_hits.iter().take(12).map(|p| p.to_string())
+                                .collect::<Vec<_>>().join(", "));
                     } else {
                         self.status = format!("No matches for {}", q);
                     }
-                    println!("PREVIEW_SEARCH query={} hits={:?} boxes={}", q, self.search_hits, self.search_boxes.len());
+                    println!("PREVIEW_TEXT_SEARCH query={} hits={:?}", q, self.search_hits);
+                } else if self.is_pdf_doc {
+                    self.loading = true;
+                    self.status = "Searching\u{2026}".into();
+                    let tx = self.worker_channel();
+                    let (source, pw) = (self.source.clone(), self.pdf_password.clone());
+                    std::thread::spawn(move || {
+                        let hits = pdf_search_pw(&source, &q, pw.as_deref());
+                        let boxes = pdf_search_boxes(&source, &q, pw.as_deref());
+                        let _ = tx.send(WorkerMsg::Search { query: q, hits, boxes });
+                    });
                 } else {
-                    self.status = "Text search needs a PDF document".into();
+                    self.status = "Text search needs a PDF or text document".into();
                 }
             }
             "search:next" => {
-                if !self.search_hits.is_empty() {
+                if self.kind == DocKind::Text && !self.search_hits.is_empty() {
+                    let cur = self.text_scroll + 2;
+                    let next = self.search_hits.iter().copied()
+                        .find(|p| *p as i32 > cur).unwrap_or(self.search_hits[0]);
+                    self.text_scroll = (next as i32 - 2).max(0);
+                    self.status = format!("Match on line {}", next);
+                } else if !self.search_hits.is_empty() {
                     let cur = self.idx + 1;
                     let next = self.search_hits.iter().copied().find(|p| *p > cur)
                         .unwrap_or(self.search_hits[0]);
@@ -1625,24 +2105,48 @@ impl Preview {
                 if pw.is_empty() {
                     self.status = "Type the PDF password first".into();
                 } else {
-                    let pages = pdf_pages_pw(&self.source, Some(&pw));
-                    if pages.is_empty() {
-                        self.status = "That password did not open this PDF".into();
-                        println!("PREVIEW_UNLOCK_FAIL");
-                    } else {
-                        self.files = pages;
-                        self.idx = 0;
-                        self.pdf_state.clear();
-                        self.pdf_password = Some(pw);
-                        self.f_password.clear();
-                        self.f_password_c = 0;
-                        self.focus = 0;
-                        self.surface_cache.clear();
-                        self.status = format!("Unlocked \u{2014} {} pages", self.files.len());
-                        println!("PREVIEW_UNLOCK_OK pages={}", self.files.len());
-                    }
+                    self.pdf_password = Some(pw.clone());
+                    self.load_pdf_async(Some(pw));
                 }
             }
+            "tool:note" => {
+                self.tool = if self.tool == 4 { 0 } else { 4 };
+                self.status = "Click the page to place a note".into();
+            }
+            "note:commit" => {
+                if let Some((x, y)) = self.note_at.take() {
+                    let text = self.f_note.trim().to_string();
+                    if !text.is_empty() {
+                        self.ops.entry(self.idx).or_default()
+                            .push(DrawOp::Note(x, y, text));
+                        println!("PREVIEW_NOTE page={}", self.idx + 1);
+                        self.status = "Note added \u{2014} Save Annotated keeps it".into();
+                    }
+                }
+                self.f_note.clear();
+                self.f_note_c = 0;
+                self.focus = 0;
+            }
+            "field:note" => { self.focus = 4; self.tracker.focused = Some(action.into()); }
+            "audio:toggle" => self.audio_toggle(),
+            "audio:stop" => { self.audio_stop(); self.status = "Stopped".into(); }
+            "open-player" => {
+                markhor_core::apps::launch(&["markhor-player".into(),
+                    self.source.to_string_lossy().to_string()]);
+                self.status = "Opened in Player".into();
+            }
+            "open-files" => {
+                let dir = if self.kind == DocKind::Folder {
+                    self.source.clone()
+                } else {
+                    self.source.parent().map(|d| d.to_path_buf())
+                        .unwrap_or_else(|| markhor_core::home_dir())
+                };
+                markhor_core::apps::launch(&["markhor-files".into(),
+                    dir.to_string_lossy().to_string()]);
+                self.status = "Opened in Files".into();
+            }
+            "peek:close" => std::process::exit(0),
             "tool:pen" => self.tool = if self.tool == 1 { 0 } else { 1 },
             "tool:highlight" => self.tool = if self.tool == 2 { 0 } else { 2 },
             "tool:crop" => {
@@ -1688,10 +2192,15 @@ impl Preview {
                     self.tool = 0;
                 }
             }
-            "export-pdf" => match export_pdf(&self.source) {
-                Some(path) => self.status = format!("Exported {}", path.to_string_lossy()),
-                None => self.status = "Export failed (ImageMagick convert needed for images)".into(),
-            },
+            "export-pdf" => {
+                self.loading = true;
+                self.status = "Exporting\u{2026}".into();
+                let tx = self.worker_channel();
+                let source = self.source.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(WorkerMsg::Exported(export_pdf(&source)));
+                });
+            }
             "print" => {
                 // v0.0.233: own print sheet (printer,
                 // copies, pages, colour/duplex) — never
@@ -1894,6 +2403,7 @@ impl Preview {
                     "field:page" => 1,
                     "field:search" => 2,
                     "field:password" => 3,
+                    "field:note" => 4,
                     _ => 0,
                 };
             }
@@ -1910,7 +2420,8 @@ impl Preview {
         }
         if self.focus != 0 {
             if key == markhor_appkit::Key::Enter {
-                match self.focus { 1 => self.act("page:go"), 3 => self.act("pdf:unlock"), _ => self.act("search") }
+                match self.focus { 1 => self.act("page:go"), 3 => self.act("pdf:unlock"),
+                    4 => self.act("note:commit"), _ => self.act("search") }
                 return;
             }
             if key == markhor_appkit::Key::Escape {
@@ -1923,10 +2434,21 @@ impl Preview {
             let changed = match self.focus {
                 1 => markhor_appkit::edit_line(&mut self.f_page, &mut self.f_page_c, &key),
                 3 => markhor_appkit::edit_line(&mut self.f_password, &mut self.f_password_c, &key),
+                4 => markhor_appkit::edit_line(&mut self.f_note, &mut self.f_note_c, &key),
                 _ => markhor_appkit::edit_line(&mut self.f_search, &mut self.f_search_c, &key),
             };
             if changed {
                 self.draw();
+            }
+            return;
+        }
+        if self.quick_peek && detail == 65 {
+            // Space closes Quick Peek (Finder behaviour),
+            // unless audio is playing: then it pauses.
+            if self.kind == DocKind::Audio && self.audio_child.is_some() {
+                self.act("audio:toggle");
+            } else {
+                std::process::exit(0);
             }
             return;
         }
@@ -1938,16 +2460,34 @@ impl Preview {
             // v0.0.168: Up/Down/Home/End scroll the
             // thumbnail strip (Left/Right/PageUp/
             // PageDown keep page-step meaning).
-            111 => { self.sidebar_scroll_by(-THUMB_STEP); self.draw(); }
-            116 => { self.sidebar_scroll_by(THUMB_STEP); self.draw(); }
+            111 => {
+                if matches!(self.kind, DocKind::Text | DocKind::Folder | DocKind::Other) {
+                    self.text_scroll = (self.text_scroll - 3).max(0);
+                } else {
+                    self.sidebar_scroll_by(-THUMB_STEP);
+                }
+                self.draw();
+            }
+            116 => {
+                if matches!(self.kind, DocKind::Text | DocKind::Folder | DocKind::Other) {
+                    self.text_scroll += 3;
+                } else {
+                    self.sidebar_scroll_by(THUMB_STEP);
+                }
+                self.draw();
+            }
             110 => { self.sidebar_scroll_by(-i32::MAX / 2); self.draw(); }
             115 => { self.sidebar_scroll_by(i32::MAX / 2); self.draw(); }
             21 => self.act("zoom:+"), // =
             20 => self.act("zoom:-"), // -
             19 => self.act("zoom:100"),
             9 => {
+                if self.quick_peek && self.tool == 0 {
+                    std::process::exit(0);
+                }
                 self.tool = 0;
                 self.crop_rect = None;
+                self.note_at = None;
                 self.draw();
             }
             _ => {}
@@ -1964,6 +2504,11 @@ impl Preview {
 
 fn cli(args: &[String]) -> bool {
     match args.get(1).map(|a| a.as_str()) {
+        Some("--kind") if args.len() == 3 => {
+            let path = PathBuf::from(&args[2]);
+            println!("PREVIEW_KIND kind={} path={}", kind_name(doc_kind(&path)), path.display());
+            true
+        }
         Some("--pages") if args.len() == 3 => {
             let path = PathBuf::from(&args[2]);
             let n = if is_pdf(&path) { pdf_pages(&path).len() } else { 1 };
@@ -2085,31 +2630,35 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let arg = args.get(1).map(PathBuf::from);
+    let quick_peek = matches!(args.get(1).map(|a| a.as_str()),
+        Some("--quick-peek") | Some("--peek"));
+    let arg = if quick_peek {
+        args.get(2).map(PathBuf::from)
+    } else {
+        args.get(1).map(PathBuf::from)
+    };
     // No file (apps grid) or a vanished file: open the
     // start screen, never exit silently.
     let missing = arg.as_ref().filter(|p| !p.exists()).cloned();
     let path = arg.filter(|p| p.exists()).unwrap_or_default();
-    let (files, is_pdf_doc, idx) = if path.as_os_str().is_empty() {
-        (Vec::new(), false, 0)
-    } else if is_pdf(&path) {
-        (pdf_pages(&path), true, 0)
-    } else {
-        let sibs = siblings(&path);
-        let idx = sibs.iter().position(|p| p == &path).unwrap_or(0);
-        (sibs, false, idx)
-    };
+    // Initial document loads through load_document below
+    // (async PDF render); start empty here.
+    let (files, is_pdf_doc, idx) = (Vec::new(), is_pdf(&path), 0);
     let doc_title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Preview".into());
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (160, 80, 860, 600), window_size());
+    let doc_title = if quick_peek { format!("Quick Peek \u{2014} {}", doc_title) } else { doc_title };
+    let (conn, win, w, h) = if quick_peek {
+        markhor_appkit::open_window_sized("markhor-preview", &doc_title,
+            "MARKHOR_QUICKPEEK_GEOMETRY", (240, 120, 720, 520), window_size())
+    } else {
+        markhor_appkit::open_window_sized("markhor-preview", &doc_title, "MARKHOR_PREVIEW_GEOMETRY", (160, 80, 860, 600), window_size())
+    };
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY
             | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW));
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
-    let pdf_state0 = if is_pdf_doc && files.is_empty() {
-        pdf_problem(&path).to_string()
-    } else { String::new() };
+    let pdf_state0 = String::new();
     let mut app = Preview {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -2164,7 +2713,35 @@ fn main() {
         empty_log: String::new(),
         print_sheet: None,
         panel: None,
+        kind: doc_kind(&path),
+        quick_peek,
+        peek_files: Vec::new(),
+        text_lines: Vec::new(),
+        text_scroll: 0,
+        loading: false,
+        worker_rx: None,
+        worker_tx: None,
+        f_note: String::new(),
+        f_note_c: 0,
+        note_at: None,
+        audio_child: None,
+        audio_paused: false,
+        audio_state: std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0))),
     };
+    if !path.as_os_str().is_empty() {
+        if quick_peek {
+            // Siblings of every kind for arrow stepping.
+            if let Some(dir) = path.parent() {
+                let mut all: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .map(|rd| rd.flatten().map(|e| e.path())
+                        .filter(|p| p.is_file()).collect())
+                    .unwrap_or_default();
+                all.sort();
+                app.peek_files = all;
+            }
+        }
+        app.load_document(path.clone());
+    }
     // v0.0.168: an image opened deep in its sibling
     // list starts with its thumbnail revealed.
     app.side_scroll = thumb_reveal(app.idx, app.files.len(), (app.h - 88 - 34).max(0), 0);
@@ -2200,6 +2777,7 @@ fn main() {
             ("Annotate".into(), "tool:pen".into()),
             ("Highlight".into(), "tool:highlight".into()),
             ("Crop".into(), "tool:crop".into()),
+            ("Note".into(), "tool:note".into()),
             ("Rotate Right".into(), "rotate".into()),
             ("Rotate Left".into(), "rotate-ccw".into()),
         ]),
@@ -2209,11 +2787,15 @@ fn main() {
     println!(
         "PREVIEW_READY file={} kind={} items={}",
         path.display(),
-        if is_pdf_doc { "pdf" } else { "image" },
+        kind_name(app.kind),
         app.files.len()
     );
     markhor_core::log("markhor-preview", "PREVIEW_READY");
     loop {
+        app.poll_workers();
+        if app.audio_child.is_some() && !app.audio_paused {
+            app.draw();
+        }
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -2292,7 +2874,12 @@ fn main() {
                     // nothing, as before.
                     let (x, y) = (e.event_x as i32, e.event_y as i32);
                     let side_w = app.theme.metrics.preview_sidebar_width.min(app.w);
-                    if app.sidebar && x < side_w && y >= 88 && y < app.h - 34 {
+                    if matches!(app.kind, DocKind::Text | DocKind::Folder | DocKind::Other)
+                        && y >= 88 && y < app.h - 34 {
+                        let delta = if e.detail == 5 { 3 } else { -3 };
+                        app.text_scroll = (app.text_scroll + delta).max(0);
+                        app.draw();
+                    } else if app.sidebar && x < side_w && y >= 88 && y < app.h - 34 {
                         let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
                         let delta = (raw * THUMB_STEP as f64
                             * app.theme.metrics.scroll_factor()) as i32;
@@ -2354,6 +2941,13 @@ fn main() {
                                 let (ix, iy) = app.to_image(x, y);
                                 app.crop_rect = Some((ix, iy, 0.0, 0.0));
                                 app.dragging = Some((x, y, ix, iy));
+                            }
+                            4 => {
+                                let p = app.to_image(x, y);
+                                app.note_at = Some(p);
+                                app.focus = 4;
+                                app.tracker.focused = Some("field:note".into());
+                                app.draw();
                             }
                             _ => app.dragging = Some((x, y, app.pan.0, app.pan.1)),
                         }
@@ -2441,6 +3035,7 @@ fn main() {
                     let keep = match &op {
                         DrawOp::Pen(pts) => pts.len() > 1,
                         DrawOp::Highlight(_, _, w, h) => *w > 4.0 && *h > 4.0,
+                        DrawOp::Note(_, _, t) => !t.is_empty(),
                     };
                     if keep {
                         app.ops.entry(app.idx).or_default().push(op);
@@ -2465,7 +3060,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_pdf_target, info_line, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, thumb_geom, thumb_reveal};
+    use super::{doc_kind, export_pdf_target, folder_summary, info_line, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, text_search, thumb_geom, thumb_reveal, DocKind};
 
     #[test]
     fn export_target_never_the_source_or_an_existing_file() {
@@ -2542,15 +3137,16 @@ mod tests {
         assert!(r.ws.iter().all(|&x| x > 0));
         // Row 2 exact with measured widths at 860,
         // bounded clear of Search at narrow 700.
-        let natural = [95, 95, 60, 36, 36, 130];
+        // Seven tools now (Note added Phase 5): row
+        // shrinks to fit clear of Search, ends at w-10.
+        let natural = [95, 95, 60, 60, 36, 36, 130];
         let r = row2_geom(860, &natural, &m);
-        assert_eq!(r.ws, natural.to_vec());
-        assert_eq!(r.xs[0], 358);
-        assert_eq!(r.xs[5] + r.ws[5], 850);
+        assert_eq!(r.xs.len(), 7);
+        assert!(r.xs[0] >= 328, "{r:?}");
+        assert_eq!(r.xs[6] + r.ws[6], 850);
         assert_eq!((r.field_w, r.search_x, r.search_w), (220, 244, 76));
         let r = row2_geom(700, &natural, &m);
-        assert_eq!(r.xs[0], 328);
-        assert_eq!(r.xs[5] + r.ws[5], 690);
+        assert_eq!(r.xs[6] + r.ws[6], 690);
         assert!(r.ws.iter().all(|&x| x > 0));
         // Invariant sweep: empty box inside the
         // canvas, toolbar rows inside the window
@@ -2573,7 +3169,7 @@ mod tests {
             assert!(r.ws.iter().all(|&x| x >= 0), "{w} {r:?}");
             if w >= 500 {
                 assert!(r.xs[0] >= r.search_x + r.search_w, "{w} {r:?}");
-                assert_eq!(r.xs[5] + r.ws[5], w - 10, "{w} {r:?}");
+                assert_eq!(r.xs[6] + r.ws[6], w - 10, "{w} {r:?}");
             }
             assert_eq!(pane_w(w, 32), (w - 32).max(0));
         }
@@ -2667,4 +3263,23 @@ mod tests {
         );
         assert_eq!(info_line(0, 0, true, None, 0.0, 0.0, 0), "");
     }
+    #[test]
+    fn doc_kinds_and_text_search() {
+        use std::path::PathBuf;
+        assert_eq!(doc_kind(&PathBuf::from("/x/a.pdf")), DocKind::Pdf);
+        assert_eq!(doc_kind(&PathBuf::from("/x/a.JPG")), DocKind::Image);
+        assert_eq!(doc_kind(&PathBuf::from("/x/notes.md")), DocKind::Text);
+        assert_eq!(doc_kind(&PathBuf::from("/x/song.flac")), DocKind::Audio);
+        assert_eq!(doc_kind(&PathBuf::from("/x/clip.mkv")), DocKind::Video);
+        assert_eq!(doc_kind(&PathBuf::from("/x/blob.bin")), DocKind::Other);
+        assert_eq!(doc_kind(&std::env::temp_dir()), DocKind::Folder);
+        let lines: Vec<String> = ["Hello world", "nothing", "say HELLO again"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(text_search(&lines, "hello"), vec![1, 3]);
+        assert!(text_search(&lines, "").is_empty());
+        assert!(text_search(&lines, "zzz").is_empty());
+        let summary = folder_summary(&std::env::temp_dir());
+        assert!(summary[0].contains("files"), "{summary:?}");
+    }
+
 }
