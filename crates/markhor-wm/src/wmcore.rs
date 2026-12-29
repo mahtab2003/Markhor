@@ -318,6 +318,122 @@ pub fn lerp_rect(
     (li(from.0, to.0), li(from.1, to.1), lu(from.2, to.2), lu(from.3, to.3))
 }
 
+/// Mac-like geometry-animation duration (2026-12-29 owner
+/// round): minimise/restore/maximise/fullscreen/open run
+/// 300–450 ms. The token defaults (window 240 ms, minimise
+/// 340 ms) and the reduced/governor shortening used to land
+/// maximise at ~130–240 ms — a jump, not an animation — on
+/// exactly the slow/remote machines where each presented
+/// frame is precious. A longer, frame-paced run presents
+/// MORE steps there, not fewer. 0 stays 0: Reduce Motion /
+/// animations-off is instant, always.
+pub fn mac_anim_duration_ms(base: u64) -> u64 {
+    if base == 0 {
+        0
+    } else {
+        base.clamp(300, 450)
+    }
+}
+
+/// Ease-out cubic for geometry animations: fast departure,
+/// gentle settle into the Dock icon / maximised rect (the
+/// macOS feel). Endpoints exact, monotonic on [0,1].
+pub fn anim_ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// One animation frame rect at progress `t` (0..=1).
+/// Non-genie: every component lerps on the same ease-out, so
+/// maximise grows smoothly to the maximised rect, minimise
+/// shrinks into the Dock icon rect, and restore is the exact
+/// reverse. Genie (Magic Lamp approximation): width/x funnel
+/// on a smoothstep while the height squash is delayed to the
+/// last 65%, bottom-anchored. Both shapes hit `from` at t=0
+/// and `to` at t=1 EXACTLY (no final snap), and every
+/// component moves monotonically toward its target, on whole
+/// pixels (fractional geometry pixelates borders).
+pub fn anim_rect(
+    from: (i32, i32, u32, u32),
+    to: (i32, i32, u32, u32),
+    t: f64,
+    genie: bool,
+) -> (i32, i32, u32, u32) {
+    let t = t.clamp(0.0, 1.0);
+    if t == 0.0 {
+        return from;
+    }
+    if t == 1.0 {
+        return to;
+    }
+    if !genie {
+        return lerp_rect(from, to, anim_ease(t));
+    }
+    let ss = |u: f64| u * u * (3.0 - 2.0 * u);
+    let ew = ss(t);
+    let eh = ss(((t - 0.35) / 0.65).clamp(0.0, 1.0));
+    let w = (from.2 as f64 + (to.2 as f64 - from.2 as f64) * ew).round().max(1.0) as u32;
+    let h = (from.3 as f64 + (to.3 as f64 - from.3 as f64) * eh).round().max(1.0) as u32;
+    let x = from.0 + ((to.0 - from.0) as f64 * ew).round() as i32;
+    let bottom_from = from.1 + from.3 as i32;
+    let bottom_to = to.1 + to.3 as i32;
+    let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh).round() as i32;
+    (x, bottom - h as i32, w, h)
+}
+
+/// Foreign screen-locker identity (2026-12-29: a light-locker
+/// window stranded on login, non-closable). Matched on
+/// normalised WM_CLASS class/instance so "Light-locker",
+/// "light_locker" and "org.xfce.ScreenSaver" style variants
+/// all count; a settings UI ("light-locker-settings") does
+/// not. Markhor has its own lock; a foreign locker's window
+/// is dismissed, never framed/focused/task-listed.
+pub fn is_foreign_locker_identity(class: &str, instance: &str) -> bool {
+    const LOCKERS: &[&str] = &[
+        "lightlocker",
+        "xfce4screensaver",
+        "gnomescreensaver",
+        "xscreensaver",
+        "matescreensaver",
+        "cinnamonscreensaver",
+        "kscreenlocker",
+        "screensaver",
+        "i3lock",
+        "slock",
+        "swaylock",
+    ];
+    for raw in [class, instance] {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if norm.ends_with("settings") {
+            continue;
+        }
+        // Exact, or reverse-DNS tail (org.xfce.xfce4screensaver).
+        if LOCKERS.iter().any(|l| norm == *l || norm.ends_with(l)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Background window types: splash/utility/toolbar palettes
+/// and anything asking to skip the taskbar. These must not
+/// steal focus on map and must not appear in the Dock/task
+/// list (2026-12-29 background non-closable windows); they
+/// stay framed and closable, and a user click still focuses
+/// them. Pure over the type flags the WM read from X.
+pub fn is_background_window(
+    splash: bool,
+    utility: bool,
+    toolbar: bool,
+    skip_taskbar: bool,
+) -> bool {
+    splash || utility || toolbar || skip_taskbar
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +483,80 @@ mod tests {
         // Out-of-range progress clamps.
         assert_eq!(lerp_rect(from, to, 2.0), to);
         assert_eq!(lerp_rect(from, to, -1.0), from);
+    }
+
+    #[test]
+    fn anim_duration_mac_range_reduce_motion_instant() {
+        assert_eq!(mac_anim_duration_ms(0), 0, "Reduce Motion stays instant");
+        assert_eq!(mac_anim_duration_ms(240), 300, "window token floored");
+        assert_eq!(mac_anim_duration_ms(132), 300, "governor-shortened floored");
+        assert_eq!(mac_anim_duration_ms(340), 340, "minimise token unchanged");
+        assert_eq!(mac_anim_duration_ms(900), 450, "capped");
+    }
+
+    #[test]
+    fn anim_rect_endpoints_monotonic_maximise_minimise_restore() {
+        // Maximise: window rect -> maximised (work-area) rect.
+        let win = (200, 150, 700, 480);
+        let max = (0, 28, 1920, 1000);
+        // Minimise: window -> its Dock icon rect; restore reverse.
+        let icon = (900, 1010, 54, 54);
+        for (from, to, genie) in [
+            (win, max, false),
+            (max, win, false),   // un-maximise
+            (win, icon, false),  // minimise (scale)
+            (icon, win, false),  // restore
+            (win, (900, 1058, 54, 6), true),  // minimise (genie slit)
+            ((900, 1058, 54, 6), win, true),  // restore (genie)
+        ] {
+            assert_eq!(anim_rect(from, to, 0.0, genie), from, "t=0 exact");
+            assert_eq!(anim_rect(from, to, 1.0, genie), to, "t=1 exact, no snap");
+            assert_eq!(anim_rect(from, to, -1.0, genie), from);
+            assert_eq!(anim_rect(from, to, 2.0, genie), to);
+            // Every component monotonic toward its target.
+            let mut prev = from;
+            for i in 1..=20 {
+                let r = anim_rect(from, to, i as f64 / 20.0, genie);
+                let mono = |p: i64, c: i64, target: i64| {
+                    if target >= p { c >= p && c <= target.max(p) } else { c <= p && c >= target.min(p) }
+                };
+                assert!(mono(prev.0 as i64, r.0 as i64, to.0 as i64), "x {prev:?}->{r:?}->{to:?}");
+                assert!(mono(prev.2 as i64, r.2 as i64, to.2 as i64), "w {prev:?}->{r:?}->{to:?}");
+                assert!(mono(prev.3 as i64, r.3 as i64, to.3 as i64), "h {prev:?}->{r:?}->{to:?}");
+                if !genie {
+                    assert!(mono(prev.1 as i64, r.1 as i64, to.1 as i64), "y {prev:?}->{r:?}->{to:?}");
+                }
+                prev = r;
+            }
+            assert_eq!(prev, to);
+        }
+        // Ease-out: ahead of linear early, exact endpoints,
+        // monotonic — the settle is gentle, not a jump.
+        assert_eq!(anim_ease(0.0), 0.0);
+        assert_eq!(anim_ease(1.0), 1.0);
+        assert!(anim_ease(0.25) > 0.25 && anim_ease(0.5) > 0.5);
+        let mut last = 0.0;
+        for i in 0..=20 {
+            let e = anim_ease(i as f64 / 20.0);
+            assert!(e >= last && (0.0..=1.0).contains(&e));
+            last = e;
+        }
+    }
+
+    #[test]
+    fn foreign_locker_and_background_classification() {
+        assert!(is_foreign_locker_identity("Light-locker", "light-locker"));
+        assert!(is_foreign_locker_identity("Xfce4-screensaver", ""));
+        assert!(is_foreign_locker_identity("org.xfce.ScreenSaver", "xfce4-screensaver"));
+        assert!(is_foreign_locker_identity("", "xscreensaver"));
+        assert!(!is_foreign_locker_identity("Light-locker-settings", "light-locker-settings"));
+        assert!(!is_foreign_locker_identity("Firefox", "firefox"));
+        assert!(!is_foreign_locker_identity("markhor-lock", "markhor-lock"));
+        assert!(is_background_window(true, false, false, false), "splash");
+        assert!(is_background_window(false, true, false, false), "utility");
+        assert!(is_background_window(false, false, true, false), "toolbar");
+        assert!(is_background_window(false, false, false, true), "skip-taskbar");
+        assert!(!is_background_window(false, false, false, false), "normal window");
     }
 
     #[test]

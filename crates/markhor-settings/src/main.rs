@@ -297,6 +297,25 @@ struct Settings {
     home_usage_cache: Option<(std::time::Instant, Vec<String>)>,
     sample_cache: std::collections::HashMap<String, String>,
     host_last_tick: std::time::Instant,
+    /// Phase1: last verified config-write failure in
+    /// the current dispatch; overrides the optimistic
+    /// success status so a toggle never claims "on"
+    /// when nothing was saved.
+    cfg_write_error: Option<String>,
+    /// Phase1 scroll: config fingerprint cache
+    /// (250 ms) — read_dir+stat of every TOML ran on
+    /// every draw, wheel frames included.
+    fp_cache: Option<(std::time::Instant, u64)>,
+    /// Phase1 scroll: key for the SETTINGS_LINES
+    /// geometry log; ~50 Pango measurements ran on
+    /// every draw even though the log is deduped.
+    lines_key: String,
+    /// Phase1: throttle for slow-draw timing log.
+    draw_log_at: Option<std::time::Instant>,
+    /// Phase1 network edit: DNS servers field for
+    /// the active connection (nmcli ipv4.dns).
+    net_dns: String,
+    net_dns_c: usize,
 }
 
 /// Draw-to-draw state snapshot (v0.0.40): what changed decides
@@ -355,6 +374,68 @@ fn config_fingerprint() -> u64 {
         }
     }
     v.finish()
+}
+
+/// Phase1 scroll: parsed-TOML cache validated by
+/// (len, mtime-nanos) stat. Page painters re-read the
+/// same component TOMLs on every frame (68 call
+/// sites); a scroll frame paid full read+parse per
+/// read. Stat-only validation matches
+/// config_fingerprint's existing tradeoff.
+fn cached_toml(path: &std::path::Path) -> serde_json::Value {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<
+            std::path::PathBuf, (u64, u64, serde_json::Value)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let stamp = std::fs::metadata(path).ok().map(|md| {
+        (md.len(), md.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64).unwrap_or(0))
+    });
+    if let Some((len, nanos)) = stamp {
+        let hit = CACHE.with(|c| c.borrow().get(path)
+            .filter(|(l, n, _)| *l == len && *n == nanos)
+            .map(|(_, _, v)| v.clone()));
+        if let Some(v) = hit { return v; }
+        let v = markhor_core::read_toml_json(path);
+        CACHE.with(|c| c.borrow_mut()
+            .insert(path.to_path_buf(), (len, nanos, v.clone())));
+        v
+    } else {
+        markhor_core::read_toml_json(path)
+    }
+}
+
+fn toml_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if a.is_number() && b.is_number() =>
+            (x - y).abs() < 1e-9,
+        _ => a == b,
+    }
+}
+
+/// Phase1 toggle wiring: write a config table and
+/// READ IT BACK (uncached). Success means the key
+/// on disk equals the value the UI is about to
+/// claim; anything else is an error with a remedy,
+/// never a silent no-op toggle.
+fn write_toml_verified(path: &std::path::Path,
+                       value: &serde_json::Value,
+                       key: &str,
+                       expected: &serde_json::Value)
+    -> Result<(), String>
+{
+    markhor_core::write_toml_json(path, value)
+        .map_err(|e| format!("writing {} failed: {}",
+                             path.display(), e))?;
+    let back = markhor_core::read_toml_json(path);
+    match back.get(key) {
+        Some(v) if toml_values_equal(v, expected) => Ok(()),
+        other => Err(format!(
+            "{} did not save ({} read back as {:?}, wanted {:?}) —              check the file is writable and valid TOML, then try again",
+            path.display(), key, other, expected)),
+    }
 }
 
 /// v0.0.226 (audit B): the honest icon-pack list from
@@ -533,6 +614,8 @@ fn page_keywords(id: &str) -> &'static str {
         "desktop-dock" => "dock magnification opacity transparency bounce animation speed autohide reserve space overlay floating recents running minimise hot corners position desktop widgets widget clock calendar weather reminders up next show hide enable disable cards",
         "lockscreen" => "lock idle sleep saver password wake",
         "login-screen" => "login lock box position avatar picture clock greeting wallpaper logo power card customise customize",
+        "appearance" => "customize customisation visual accent colour color dark light auto theme wallpaper dock size magnification autohide corner radius translucency transparency font text size icon",
+        "theme-editor" => "customize customisation visual colour color radius spacing opacity theme preset",
         "screen-saver" => "saver idle sleep lock",
         _ => "",
     }
@@ -671,6 +754,7 @@ fn responsive_sidebar_w(w: i32, preferred: i32, label_need: i32,
 /// Editor notes) word-wrap into cw instead of
 /// ellipsising, rows below shifting by the wrapped
 /// extra height (standalone_row / note_line).
+#[derive(Clone)]
 struct SettingsLines {
     sidebar_max: f64,
     content_max: f64,
@@ -1309,7 +1393,7 @@ fn paint_login_preview_uncached(ctx: &cairo::Context, rect: (i32, i32, i32, i32)
     }
     {
         let mut chip_x = l.chips_x as f64;
-        let layout = markhor_core::read_toml_json(
+        let layout = cached_toml(
             &markhor_core::config_file("keyboard.toml"))
             .get("layout").and_then(|v| v.as_str())
             .unwrap_or("us").to_uppercase();
@@ -1333,7 +1417,7 @@ fn paint_login_preview(ctx: &cairo::Context, rect: (i32, i32, i32, i32),
                        m: &markhor_theme::Metrics, t: &Theme) {
     thread_local! {
         static CACHE: std::cell::RefCell<Option<(String, cairo::ImageSurface)>> =
-            const { std::cell::RefCell::new(None) };
+            std::cell::RefCell::new(None);
     }
     let face_mtime = std::fs::metadata(
         markhor_core::home_dir().join(".face"))
@@ -1653,10 +1737,34 @@ fn system_default_app(mime: &str) -> Option<String> {
 }
 
 fn seen_notify_apps() -> Vec<String> {
-    std::fs::read_to_string(markhor_core::data_dir().join("notify-apps.json"))
-        .ok()
-        .and_then(|tx| serde_json::from_str::<Vec<String>>(&tx).ok())
-        .unwrap_or_default()
+    // Phase1 scroll: stat-validated cache (painters
+    // and the wheel handler call this per frame).
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(u64, u64, Vec<String>)>> =
+            std::cell::RefCell::new(None);
+    }
+    let path = markhor_core::data_dir().join("notify-apps.json");
+    let stamp = std::fs::metadata(&path).ok().map(|md| {
+        (md.len(), md.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64).unwrap_or(0))
+    });
+    if let Some((len, nanos)) = stamp {
+        if let Some(hit) = CACHE.with(|c| c.borrow().as_ref()
+            .filter(|(l, n, _)| *l == len && *n == nanos)
+            .map(|(_, _, v)| v.clone()))
+        {
+            return hit;
+        }
+        let v: Vec<String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|tx| serde_json::from_str::<Vec<String>>(&tx).ok())
+            .unwrap_or_default();
+        CACHE.with(|c| *c.borrow_mut() = Some((len, nanos, v.clone())));
+        v
+    } else {
+        Vec::new()
+    }
 }
 
 /// v0.0.212 selection modal (owner defects: font /
@@ -2283,6 +2391,270 @@ fn run_cmd_long(cmd: &str, args: &[&str], secs: u64)
 /// Primary status for a backend error: permission/auth
 /// failures get the honest reason + remedy, never a bare
 /// "permission denied" (raw detail stays in status_detail).
+/// Phase1 network: error + remedy, never a bare
+/// backend string. Pure.
+fn wifi_error_remedy(err: &str) -> String {
+    let low = err.to_lowercase();
+    let remedy = if low.contains("secrets were required")
+        || low.contains("802-11-wireless-security")
+        || low.contains("password") || low.contains("psk")
+    {
+        "check the password and try again; if it keeps failing,          Forget the saved connection below and join again"
+    } else if low.contains("no network with ssid")
+        || low.contains("not found") || low.contains("no such")
+    {
+        "move closer to the access point and Rescan, then join again"
+    } else if low.contains("not available") || low.contains("no networkmanager")
+        || low.contains("networkmanager is not running")
+    {
+        "NetworkManager is not running — start it (systemctl start          NetworkManager) or check the Wi-Fi adapter is present"
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "the access point did not answer in time — Rescan and try          again, or restart the router"
+    } else if low.contains("permission") || low.contains("not authorized")
+        || low.contains("polkit")
+    {
+        "your account is not allowed to change network settings —          an administrator must allow it in polkit/NetworkManager policy"
+    } else {
+        "Rescan and try again; if it persists, Forget the saved          connection and join again"
+    };
+    format!("{} — {}", err.trim().trim_end_matches('.'), remedy)
+}
+
+/// Parse `nmcli -t -f ACTIVE,SSID,SIGNAL,SECURITY
+/// device wifi list` (terse escaping honoured, so
+/// SSIDs containing ':' survive — the core parser
+/// split on ':' and broke those). Pure.
+fn parse_wifi_list(text: &str) -> Vec<markhor_core::WifiNetwork> {
+    let mut v: Vec<markhor_core::WifiNetwork> = text.lines()
+        .filter_map(|l| {
+            let f = split_nmcli_terse(l);
+            if f.len() < 4 || f[1].is_empty() { return None; }
+            Some(markhor_core::WifiNetwork {
+                active: f[0] == "yes", ssid: f[1].clone(),
+                signal: f[2].parse().unwrap_or(0),
+                security: f[3].clone(),
+            })
+        }).collect();
+    v.sort_by(|a, b| b.signal.cmp(&a.signal));
+    v.dedup_by(|a, b| a.ssid == b.ssid);
+    v
+}
+
+/// Timed Wi-Fi list (worker threads only). Replaces
+/// markhor_core::wifi_list, whose subprocesses have
+/// no deadline and could wedge the snap collector.
+fn wifi_list_timed() -> Vec<markhor_core::WifiNetwork> {
+    if cmd_exists("nmcli") {
+        if let Ok(out) = run_cmd_long("nmcli",
+            &["-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY",
+              "device", "wifi", "list"], 10)
+        {
+            let v = parse_wifi_list(&out);
+            if !v.is_empty() { return v; }
+        }
+    }
+    if cmd_exists("iw") {
+        if let Ok(devs) = run_cmd_long("iw", &["dev"], 5) {
+            for line in devs.lines() {
+                if let Some(iface) = line.trim().strip_prefix("Interface ") {
+                    if let Ok(scan) = run_cmd_long("iw",
+                        &["dev", iface.trim(), "scan"], 10)
+                    {
+                        return markhor_core::hw::parse_iw_scan(&scan);
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn wifi_radio_on() -> Option<bool> {
+    run_cmd_long("nmcli", &["radio", "wifi"], 5).ok()
+        .map(|o| o.contains("enabled"))
+        .or_else(|| run_cmd_long("rfkill", &["list", "wifi"], 5).ok()
+            .map(|o| !o.contains("Soft blocked: yes")))
+}
+
+/// Timed radio toggle with readback: success is
+/// only claimed when the radio actually reports
+/// the requested state.
+fn wifi_set_enabled_timed(on: bool) -> Result<String, String> {
+    if cmd_exists("nmcli") {
+        run_cmd_long("nmcli", &["radio", "wifi",
+            if on { "on" } else { "off" }], 15)
+            .map_err(|e| wifi_error_remedy(&e))?;
+    } else if cmd_exists("rfkill") {
+        run_cmd_long("rfkill",
+            &[if on { "unblock" } else { "block" }, "wifi"], 15)
+            .map_err(|e| wifi_error_remedy(&e))?;
+    } else {
+        return Err(wifi_error_remedy(
+            "no NetworkManager/rfkill to control Wi-Fi"));
+    }
+    match wifi_radio_on() {
+        Some(now) if now == on =>
+            Ok(if on { "on".into() } else { "off".into() }),
+        Some(_) => Err(wifi_error_remedy(
+            "Wi-Fi radio did not change state (hardware switch or              rfkill hard block?)")),
+        None => Ok(if on { "on".into() } else { "off".into() }),
+    }
+}
+
+/// Timed join with readback: nmcli --wait bounds
+/// activation; afterwards the active SSID must
+/// match, otherwise the error says why + remedy.
+fn wifi_connect_timed(ssid: &str, password: Option<&str>)
+    -> Result<String, String>
+{
+    if !cmd_exists("nmcli") {
+        return Err(wifi_error_remedy(
+            "no NetworkManager to join Wi-Fi (host-managed interface)"));
+    }
+    let mut args = vec!["--wait", "30", "device", "wifi",
+                        "connect", ssid];
+    if let Some(pw) = password {
+        args.push("password");
+        args.push(pw);
+    }
+    run_cmd_long("nmcli", &args, 45)
+        .map_err(|e| wifi_error_remedy(&e))?;
+    let active = wifi_list_timed().into_iter()
+        .find(|n| n.active).map(|n| n.ssid);
+    match active.as_deref() {
+        Some(a) if a == ssid => Ok(format!("connected to {}", ssid)),
+        Some(a) => Err(wifi_error_remedy(&format!(
+            "joined {} instead of {}", a, ssid))),
+        None => Err(wifi_error_remedy(&format!(
+            "nmcli reported success but {} is not active", ssid))),
+    }
+}
+
+fn wifi_disconnect_timed() -> Result<String, String> {
+    if !cmd_exists("nmcli") {
+        return Err(wifi_error_remedy(
+            "no NetworkManager to disconnect Wi-Fi"));
+    }
+    let devs = run_cmd_long("nmcli",
+        &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"], 10)
+        .map_err(|e| wifi_error_remedy(&e))?;
+    for l in devs.lines() {
+        let f = split_nmcli_terse(l);
+        if f.len() >= 3 && f[1] == "wifi" && f[2].starts_with("connected") {
+            run_cmd_long("nmcli", &["device", "disconnect", &f[0]], 15)
+                .map_err(|e| wifi_error_remedy(&e))?;
+            return Ok("disconnected".into());
+        }
+    }
+    Err(wifi_error_remedy("no connected Wi-Fi device"))
+}
+
+/// Validate a comma/space separated DNS server
+/// list; empty = automatic (DHCP). Pure.
+fn parse_dns_list(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+    {
+        match tok.parse::<std::net::IpAddr>() {
+            Ok(ip) => out.push(ip.to_string()),
+            Err(_) => return Err(format!(
+                "“{}” is not a DNS server address — enter IPs like                  1.1.1.1, 8.8.8.8, or leave blank for automatic", tok)),
+        }
+    }
+    Ok(out)
+}
+
+/// Edit DNS on a saved connection via nmcli, with
+/// readback, then reapply to the live device so
+/// the change takes effect without a reconnect
+/// where NetworkManager allows it.
+fn nm_dns_apply(uuid: &str, device: &str, dns: &[String])
+    -> Result<String, String>
+{
+    if !cmd_exists("nmcli") {
+        return Err(wifi_error_remedy(
+            "no NetworkManager to edit DNS settings"));
+    }
+    let joined = dns.join(",");
+    let ignore = if dns.is_empty() { "no" } else { "yes" };
+    run_cmd_long("nmcli", &["connection", "modify", uuid,
+        "ipv4.dns", &joined, "ipv4.ignore-auto-dns", ignore], 15)
+        .map_err(|e| wifi_error_remedy(&e))?;
+    let back = run_cmd_long("nmcli",
+        &["-g", "ipv4.dns", "connection", "show", uuid], 10)
+        .map_err(|e| wifi_error_remedy(&e))?;
+    let back_list: Vec<String> = back.split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty()).collect();
+    if back_list != dns {
+        return Err(wifi_error_remedy(&format!(
+            "DNS did not save (read back {:?})", back_list)));
+    }
+    if !device.is_empty() {
+        // Best effort live apply; the saved profile
+        // is already verified above.
+        let _ = run_cmd_long("nmcli",
+            &["device", "reapply", device], 15);
+    }
+    Ok(if dns.is_empty() {
+        "DNS set to automatic (DHCP)".into()
+    } else {
+        format!("DNS servers set to {}", dns.join(", "))
+    })
+}
+
+/// Timed Bluetooth device list (collector worker).
+fn bt_devices_timed() -> Vec<markhor_core::BtDevice> {
+    let mut out = Vec::new();
+    if let Ok(list) = run_cmd_long("bluetoothctl", &["devices"], 10) {
+        for l in list.lines() {
+            let parts: Vec<&str> = l.splitn(3, ' ').collect();
+            if parts.len() < 3 || parts[0] != "Device" { continue; }
+            let mac = parts[1].to_string();
+            let info = run_cmd_long("bluetoothctl",
+                &["info", &mac], 5).unwrap_or_default();
+            let raw_name = parts[2].trim().to_string();
+            let name = if raw_name.is_empty()
+                || raw_name.eq_ignore_ascii_case(&mac)
+                || raw_name.replace('-', ":").eq_ignore_ascii_case(&mac)
+            {
+                "Unknown device".to_string()
+            } else { raw_name };
+            let kind = info.lines()
+                .find_map(|l| l.trim().strip_prefix("Icon: "))
+                .map(markhor_core::names::bt_kind_friendly)
+                .unwrap_or_default();
+            out.push(markhor_core::BtDevice { name, mac,
+                connected: info.contains("Connected: yes"),
+                paired: info.contains("Paired: yes"), kind,
+                trusted: info.contains("Trusted: yes"),
+                battery: markhor_core::hw::parse_bt_battery(&info) });
+        }
+    }
+    out
+}
+
+/// Timed sound-device list (collector worker).
+fn sound_devices_timed(sources: bool)
+    -> Vec<markhor_core::SoundDevice>
+{
+    let (list, def) = if sources {
+        ("sources", "get-default-source")
+    } else {
+        ("sinks", "get-default-sink")
+    };
+    let default = run_cmd_long("pactl", &[def], 5)
+        .unwrap_or_default();
+    let long = run_cmd_long("pactl", &["list", list], 10)
+        .unwrap_or_default();
+    let mut devs = markhor_core::hw::parse_pactl_devices(&long, &default);
+    if sources {
+        devs.retain(|d| !d.name.ends_with(".monitor"));
+    }
+    devs
+}
+
 fn honest_error_status(what: &str, err: &str) -> String {
     markhor_appkit::hw_async::permission_reason(err)
         .unwrap_or_else(|| {
@@ -2342,7 +2714,7 @@ fn apply_slider_backend(key: &str, value: i32)
     } else if let Some(id) = key.strip_prefix("hslider:app-vol:") {
         hw::sound_set_app_volume(id, value)
     } else if key == "hslider:kb-delay" || key == "hslider:kb-rate" {
-        let kv = markhor_core::read_toml_json(
+        let kv = cached_toml(
             &markhor_core::config_file("keyboard.toml"));
         let delay = kv.get("repeat_delay")
             .and_then(|v| v.as_i64()).unwrap_or(500);
@@ -2377,13 +2749,14 @@ fn apply_slider_backend(key: &str, value: i32)
             }
             if applied > 0 {
                 let path = markhor_core::config_file("mouse.toml");
-                let mut cur = markhor_core::read_toml_json(&path);
+                let mut cur = cached_toml(&path);
                 if let Some(obj) = cur.as_object_mut() {
                     obj.insert("accel_speed".into(),
                         serde_json::json!(value as f64 / 100.0));
                 }
-                let _ = markhor_core::write_toml_json(&path, &cur);
-                Ok(String::new())
+                write_toml_verified(&path, &cur, "accel_speed",
+                    &serde_json::json!(value as f64 / 100.0))
+                    .map(|_| String::new())
             } else {
                 Err("no device accepted the property".into())
             }
@@ -3806,6 +4179,8 @@ fn dir_size_bounded(path: &std::path::Path, secs: u64) -> Option<u64> {
 struct NetConn {
     name: String, uuid: String, kind: String,
     device: String, active: bool,
+    /// Phase1 network edit: connection.autoconnect.
+    autoconnect: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -3851,6 +4226,7 @@ fn parse_nmcli_conns(text: &str, active_text: &str) -> Vec<NetConn> {
             active: active.iter().any(|u| u == &f[1]),
             name: f[0].clone(), uuid: f[1].clone(),
             kind: f[2].clone(), device: f[3].clone(),
+            autoconnect: f.get(4).map(|v| v == "yes").unwrap_or(true),
         })
     }).collect()
 }
@@ -4599,16 +4975,16 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
                 s.bt_pairable = pa;
                 s.bt_alias = alias;
             }
-            s.bt_devs = markhor_core::bt_devices();
+            s.bt_devs = bt_devices_timed();
         }
         "sound" => {
-            s.snd_vol = markhor_core::sound_volume();
-            s.snd_muted = markhor_core::sound_muted();
-            s.sinks = markhor_core::sound_devices(false);
-            s.sources = markhor_core::sound_devices(true);
-            s.in_vol = markhor_core::sound_input_volume();
-            s.in_muted = markhor_core::sound_input_muted();
-            s.snd_apps = markhor_core::sound_apps();
+            s.snd_vol = run_cmd_long("pactl", &["get-sink-volume", "@DEFAULT_SINK@"], 5).ok().and_then(|o| markhor_core::hw::parse_percent(&o));
+            s.snd_muted = run_cmd_long("pactl", &["get-sink-mute", "@DEFAULT_SINK@"], 5).map(|o| o.contains("yes")).unwrap_or(false);
+            s.sinks = sound_devices_timed(false);
+            s.sources = sound_devices_timed(true);
+            s.in_vol = run_cmd_long("pactl", &["get-source-volume", "@DEFAULT_SOURCE@"], 5).ok().and_then(|o| markhor_core::hw::parse_percent(&o));
+            s.in_muted = run_cmd_long("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"], 5).map(|o| o.contains("yes")).unwrap_or(false);
+            s.snd_apps = run_cmd_long("pactl", &["list", "sink-inputs"], 10).map(|o| markhor_core::hw::parse_sink_inputs(&o)).unwrap_or_default();
             let mut sounds: Vec<String> = Vec::new();
             let home_sounds = format!(
                 "{}/.local/share/sounds/freedesktop/stereo",
@@ -4733,13 +5109,13 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
                 .map(|o| o.contains("enabled"))
                 .or_else(|| run_cmd("rfkill", &["list", "wifi"]).ok()
                     .map(|o| !o.contains("Soft blocked: yes")));
-            s.wifi_nets = markhor_core::wifi_list();
+            s.wifi_nets = wifi_list_timed();
             if cmd_exists("nmcli") {
                 let all = run_cmd("nmcli",
-                    &["-t", "-f", "NAME,UUID,TYPE,DEVICE",
+                    &["-t", "-f", "NAME,UUID,TYPE,DEVICE,AUTOCONNECT",
                       "connection", "show"]).unwrap_or_default();
                 let act = run_cmd("nmcli",
-                    &["-t", "-f", "NAME,UUID,TYPE,DEVICE",
+                    &["-t", "-f", "NAME,UUID,TYPE,DEVICE,AUTOCONNECT",
                       "connection", "show", "--active"])
                     .unwrap_or_default();
                 s.conns = parse_nmcli_conns(&all, &act);
@@ -4966,7 +5342,7 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
             }
         }
         "keyboard" => {
-            let kv = markhor_core::read_toml_json(
+            let kv = cached_toml(
                 &markhor_core::config_file("keyboard.toml"));
             s.kb_layout = kv.get("layout").and_then(|v| v.as_str())
                 .map(|v| v.to_string())
@@ -5409,29 +5785,59 @@ impl Settings {
         true
     }
 
-    fn metrics_override_set(&mut self, key: &str, value: serde_json::Value) {
-        let path = markhor_core::config_file("metrics.toml");
-        let mut cur = markhor_core::read_toml_json(&path);
-        if let Some(obj) = cur.as_object_mut() {
-            obj.insert(key.to_string(), value);
+    /// Phase1: every config write is verified by
+    /// readback (write_toml_verified). A failure is
+    /// recorded in cfg_write_error, which dispatch()
+    /// surfaces over any optimistic success status —
+    /// a toggle can no longer show "on" while the
+    /// file on disk says otherwise.
+    /// Phase1: theme.toml save with the same
+    /// no-fake-success rule as cfg writes.
+    fn theme_save(&mut self, t: &Theme) -> bool {
+        match t.save() {
+            Ok(()) => { self.fp_cache = None; true }
+            Err(e) => {
+                self.cfg_write_error = Some(
+                    "Could not save theme.toml — check ~/.config/markhor                      is writable, then try again".into());
+                self.status_detail = e.to_string();
+                false
+            }
         }
-        let _ = markhor_core::write_toml_json(&path, &cur);
     }
 
-    fn cfg_set(&mut self, file: &str, key: &str, value: serde_json::Value) {
+    fn cfg_write_value(&mut self, file: &str,
+                       value: &serde_json::Value,
+                       key: &str,
+                       expected: &serde_json::Value) -> bool {
         let path = markhor_core::config_file(file);
-        let mut cur = markhor_core::read_toml_json(&path);
-        if let Some(obj) = cur.as_object_mut() {
-            obj.insert(key.to_string(), value);
+        match write_toml_verified(&path, value, key, expected) {
+            Ok(()) => { self.fp_cache = None; true }
+            Err(e) => {
+                self.cfg_write_error = Some(format!(
+                    "Could not save {} — check ~/.config/markhor                      is writable, then try again", file));
+                self.status_detail = e;
+                false
+            }
         }
-        let _ = markhor_core::write_toml_json(&path, &cur);
+    }
+
+    fn metrics_override_set(&mut self, key: &str, value: serde_json::Value) -> bool {
+        self.cfg_set("metrics.toml", key, value)
+    }
+
+    fn cfg_set(&mut self, file: &str, key: &str, value: serde_json::Value) -> bool {
+        let path = markhor_core::config_file(file);
+        let mut cur = cached_toml(&path);
+        if !cur.is_object() { cur = serde_json::json!({}); }
+        cur[key] = value.clone();
+        self.cfg_write_value(file, &cur, key, &value)
     }
 
     /// Re-apply the Terminal profile from terminal.toml + live
     /// metrics (profile buttons and the menu-bar switch share
     /// this; v0.0.54).
     fn apply_terminal_from_config(&self) -> String {
-        let tcfg = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"));
+        let tcfg = cached_toml(&markhor_core::config_file("terminal.toml"));
         let prof = tcfg.get("profile").and_then(|v| v.as_str()).unwrap_or("pro").to_string();
         let blink = tcfg.get("cursor_blink").and_then(|v| v.as_bool()).unwrap_or(true);
         let pad = tcfg.get("padding_px").and_then(|v| v.as_i64()).unwrap_or(10) as i32;
@@ -5449,7 +5855,7 @@ impl Settings {
     }
 
     fn cfg_bool_toggle(&mut self, file: &str, key: &str, default: bool) -> bool {
-        let cur = markhor_core::read_toml_json(&markhor_core::config_file(file))
+        let cur = cached_toml(&markhor_core::config_file(file))
             .get(key)
             .and_then(|v| v.as_bool())
             .unwrap_or(default);
@@ -5532,13 +5938,8 @@ impl Settings {
         Some(cfg)
     }
 
-    fn lock_toml_set(&mut self, key: &str, value: serde_json::Value) {
-        let path = markhor_core::config_file("lock.toml");
-        let mut cur = markhor_core::read_toml_json(&path);
-        if let Some(obj) = cur.as_object_mut() {
-            obj.insert(key.to_string(), value);
-        }
-        let _ = markhor_core::write_toml_json(&path, &cur);
+    fn lock_toml_set(&mut self, key: &str, value: serde_json::Value) -> bool {
+        self.cfg_set("lock.toml", key, value)
     }
 
     /// Retained scene (v0.0.40): background + sidebar surface +
@@ -5557,6 +5958,66 @@ impl Settings {
     /// transparent retained rasters (as panel menus v0.0.39).
     /// Settings has no hover state, so there is no hover node
     /// churn to partialise.
+    /// Phase1 scroll: one wheel notch, no draw.
+    /// The event loop drains every queued notch and
+    /// draws once, so a fast wheel cannot build a
+    /// backlog of stale frames that makes scrolling
+    /// feel seconds behind the hand.
+    fn handle_wheel(&mut self, x: i32, y: i32, detail: u8) {
+    // v0.0.94: wheel over the Notifications
+    // per-app list (rows + thumb gutter)
+    // scrolls that list only, 3 rows/notch
+    // via scroll_factor, clamped at both
+    // ends; wheel over Do Not Disturb or
+    // below the list scrolls nothing and
+    // never toggles a switch.
+    let notif_track_h = (notif_visible_rows(self.h, &self.theme.metrics) - 1) * notif_pitch(&self.theme.metrics) + notif_row_h(&self.theme.metrics);
+    let vp_shift = content_viewport(self.w, self.h,
+        self.eff_sidebar_w(&self.theme.metrics), &self.theme.metrics).offset
+        - self.content_scroll;
+    let over_notif = self.page == "notifications"
+        && x >= content_column(self.w, self.eff_sidebar_w(&self.theme.metrics),
+            &self.theme.metrics).0
+        && y >= NOTIF_TOP + vp_shift
+        && y < NOTIF_TOP + vp_shift + notif_track_h;
+    if over_notif {
+        let max_off = notif_max_off(self.h, seen_notify_apps().len(), &self.theme.metrics);
+        let raw: f64 = if detail == 5 { 3.0 } else { -3.0 };
+        let delta = (raw * self.theme.metrics.scroll_factor()) as i32;
+        self.notif_scroll = (self.notif_scroll + delta).clamp(0, max_off);
+        self.last_notif_scroll = std::time::Instant::now();
+        println!("SETTINGS_NOTIF_SCROLL offset={} max={}", self.notif_scroll, max_off);
+    } else if x >= self.eff_sidebar_w(&self.theme.metrics) {
+        // v0.0.153: wheel over the content
+        // pane scrolls the page (clamped;
+        // pages that fit scroll nothing).
+        let max_off = content_scroll_max(
+            self.h, &self.theme.metrics, self.content_h);
+        let step = content_wheel_step(
+            &self.theme.metrics);
+        self.content_scroll = (self.content_scroll
+            + if detail == 5 { step } else { -step })
+            .clamp(0, max_off);
+        self.last_content_scroll =
+            std::time::Instant::now();
+        println!("SETTINGS_CONTENT_SCROLL offset={} max={} content_h={}",
+            self.content_scroll, max_off,
+            self.content_h);
+    } else if x < self.eff_sidebar_w(&self.theme.metrics) {
+        // v0.0.70: clamped at both ends (was
+        // clamped only in draw).
+        let max_off = (self.visible_page_count() as i32
+            * sidebar_row_pitch(&self.theme.metrics) - (self.h - sidebar_list_top(&self.theme.metrics) - 4)).max(0);
+        let step = sidebar_wheel_step(
+            &self.theme.metrics);
+        self.sidebar_scroll = (self.sidebar_scroll
+            + if detail == 5 { step } else { -step })
+            .clamp(0, max_off);
+        self.last_scroll = std::time::Instant::now();
+        println!("SETTINGS_SCROLL offset={} max={}", self.sidebar_scroll, max_off);
+    }
+    }
+
     fn te_state_string(&self) -> String {
         format!("{}|{}|{}|{:?}|{}",
             self.te_selected, self.te_hex, self.te_name,
@@ -5564,6 +6025,7 @@ impl Settings {
     }
 
     fn draw(&mut self) {
+        let draw_started = std::time::Instant::now();
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
@@ -5583,7 +6045,22 @@ impl Settings {
                             markhor_render::Weight::Normal, label).0.ceil() as i32)
                         .max().unwrap_or(0);
                 }
-                self.log_settings_lines(&ctx, &m);
+                // Phase1 scroll: the lines log is
+                // deduped, but computing it cost ~50
+                // Pango measurements on EVERY draw.
+                // Only recompute when an input moved.
+                let lines_key = format!(
+                    "{}x{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                    self.w, self.h, self.sidebar_w,
+                    m.font_family, m.font_size, m.small_font_size,
+                    m.heading_font_size, m.title_font_size,
+                    m.spacing_xs, m.spacing_sm, m.spacing_lg,
+                    m.spacing_xl, m.label_control_gap,
+                    m.line_height_factor);
+                if lines_key != self.lines_key {
+                    self.lines_key = lines_key;
+                    self.log_settings_lines(&ctx, &m);
+                }
             }
         }
         let swd = self.eff_sidebar_w(&m);
@@ -5661,7 +6138,18 @@ impl Settings {
         }
 
         // What repainted content wholesale since the last frame?
-        let config_fp = config_fingerprint();
+        // Phase1 scroll: fingerprint at most every
+        // 250 ms (own writes clear fp_cache, so a
+        // toggle still repaints immediately; external
+        // edits land within a quarter second).
+        let config_fp = match self.fp_cache {
+            Some((at, fp)) if at.elapsed().as_millis() < 250 => fp,
+            _ => {
+                let fp = config_fingerprint();
+                self.fp_cache = Some((std::time::Instant::now(), fp));
+                fp
+            }
+        };
         let storage_hash = {
             let mut v = VersionBuilder::new();
             for line in &self.storage_cache {
@@ -5727,31 +6215,24 @@ impl Settings {
         if content_all {
             self.content_epoch = self.content_epoch.wrapping_add(1);
         }
-        // Content row bands: one settings row pitch
-        // (list_row_height + spacing_md tokens).
-        let band_h = (m.list_row_height + m.spacing_md).max(1);
-        let nbands = (((vp.card_h + band_h - 1) / band_h).max(1)) as usize;
-        self.band_epochs.resize(nbands, 0);
-        if let Some((dy, dh)) = pending {
-            for i in 0..nbands {
-                let by = vp.card_y + i as i32 * band_h;
-                if by < dy + dh + m.spacing_sm && dy - m.spacing_sm < by + band_h {
-                    self.band_epochs[i] = self.band_epochs[i].wrapping_add(1);
-                }
-            }
+        // Phase1 scroll root cause: content was split
+        // into ~12 row bands and EVERY band re-ran the
+        // whole page painter (file reads, Pango layout
+        // for every row) clipped to its strip. One
+        // wheel tick changed content_scroll, which
+        // invalidated all bands: ~12 full page paints
+        // per notch, queued behind each other. Now
+        // ONE content node paints the page once per
+        // frame, clipped to the card viewport, with
+        // paint_band set to the visible range so
+        // primitives can cull off-screen rows.
+        self.band_epochs.resize(1, 0);
+        if pending.is_some() {
+            self.band_epochs[0] = self.band_epochs[0].wrapping_add(1);
         }
-
-        // Switch knob: repaint only its band per frame.
-        if let Some((_, _, _, sy, sh2)) = self.switch_anim.clone() {
-            let wy = sy + vp.offset - self.content_scroll;
-            for i in 0..nbands {
-                let by = vp.card_y + i as i32 * band_h;
-                if by < wy + sh2 && wy < by + band_h {
-                    self.band_epochs[i] = self.band_epochs[i].wrapping_add(1);
-                }
-            }
+        if self.switch_anim.is_some() {
+            self.band_epochs[0] = self.band_epochs[0].wrapping_add(1);
             if self.switch_anim.as_ref().map(|a| !a.2.active()).unwrap_or(false) {
-                // Settled frame already dirtied above.
                 self.switch_anim = None;
             }
         }
@@ -5852,19 +6333,16 @@ impl Settings {
                 }),
             ));
         }
-        for i in 0..nbands {
-            let by = vp.card_y + i as i32 * band_h;
-            let bh = band_h.min(vp.card_y + vp.card_h - by).max(1);
-            let (page, epoch, band_epoch) = (self.page.clone(), self.content_epoch, self.band_epochs[i]);
-            // v0.0.180: scroll + viewport in the band
-            // version explicitly — a band must never
-            // reuse a raster painted at another offset
-            // (duplicated/overlapping rows mid-scroll).
+        {
+            let (page, epoch, band_epoch) = (self.page.clone(),
+                self.content_epoch, self.band_epochs[0]);
             let (scroll, off) = (self.content_scroll, vp.offset);
             let version = common(&move |v: &mut VersionBuilder| {
-                v.str(&page).u64(epoch).u64(band_epoch).i32(scroll).i32(off).i32(by);
+                v.str(&page).u64(epoch).u64(band_epoch).i32(scroll).i32(off);
             });
-            specs.push(NodeSpec::new(2000 + i as u64, Bounds::new(swd, by + page_dy, w - swd, bh), version).with_opacity(page_alpha));
+            specs.push(NodeSpec::new(2000,
+                Bounds::new(swd, vp.card_y + page_dy, w - swd, vp.card_h),
+                version).with_opacity(page_alpha));
         }
         // v0.0.153 content scrollbar thumb (node 13);
         // v0.0.224 drag/track wired + paint gated on
@@ -5988,6 +6466,18 @@ impl Settings {
             modal_open: self.modal.is_some(),
             panel_open: self.panel.is_some(),
         });
+        // Phase1 timing evidence: log slow frames
+        // (throttled to 1/s) so scroll cost is
+        // measurable on real hardware, not guessed.
+        let draw_ms = draw_started.elapsed().as_millis();
+        if draw_ms >= 16
+            && self.draw_log_at.map(|at| at.elapsed().as_secs() >= 1)
+                .unwrap_or(true)
+        {
+            self.draw_log_at = Some(std::time::Instant::now());
+            println!("SETTINGS_DRAW_MS page={} ms={} scroll={}",
+                     self.page, draw_ms, self.content_scroll);
+        }
     }
 
     fn paint_node(&mut self, id: u64, ctx: &cairo::Context, nw: i32, nh: i32, m: &markhor_theme::Metrics, t: &Theme) {
@@ -6179,8 +6669,9 @@ impl Settings {
                 // clip — nothing paints above/below the
                 // card or under the status band.
                 let vp = content_viewport(self.w, self.h, swd, m);
-                let by = vp.card_y
-                    + (id - 2000) as i32 * (m.list_row_height + m.spacing_md).max(1);
+                // Phase1: single content node (see draw).
+                let by = vp.card_y;
+                let _ = id;
                 ctx.rectangle(0.0, 0.0, nw as f64, nh as f64);
                 ctx.clip();
                 ctx.translate(-(swd as f64),
@@ -6273,10 +6764,26 @@ impl Settings {
     /// current window/metrics, canonical labels
     /// measured live (see settings_lines_geometry).
     fn lines_geometry(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics) -> SettingsLines {
+        // Phase1 scroll: this measured 6 labels via
+        // Pango and is called by every switch/slider
+        // row — cache on its exact inputs.
+        thread_local! {
+            static CACHE: std::cell::RefCell<Option<(String, SettingsLines)>> =
+                std::cell::RefCell::new(None);
+        }
+        let cache_key = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.w, self.eff_sidebar_w(m), m.font_family,
+            m.font_size, m.spacing_sm, m.spacing_lg,
+            m.spacing_xl, m.label_control_gap, m.line_height_factor);
+        if let Some(hit) = CACHE.with(|c| c.borrow().as_ref()
+            .filter(|(k, _)| *k == cache_key).map(|(_, v)| v.clone()))
+        {
+            return hit;
+        }
         let meas = |text: &str| -> i32 {
             markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, text).0.ceil() as i32
         };
-        settings_lines_geometry(content_column(self.w, self.eff_sidebar_w(m), m).1,
+        let out = settings_lines_geometry(content_column(self.w, self.eff_sidebar_w(m), m).1,
             self.eff_sidebar_w(m), m.spacing_sm, m.spacing_lg,
             m.spacing_xl, m.label_control_gap,
             meas("Mac-style icons for Linux apps")
@@ -6286,7 +6793,9 @@ impl Settings {
             meas("Press a key\u{2026}") + 2 * m.row_padding_x.max(0),
             meas("Mission Deck"),
             meas("Part of the Markhor desktop environment."),
-            m.font_size, m.line_height_factor)
+            m.font_size, m.line_height_factor);
+        CACHE.with(|c| *c.borrow_mut() = Some((cache_key, out.clone())));
+        out
     }
 
     /// v0.0.160: log the bounded-lines geometry with
@@ -6389,7 +6898,15 @@ impl Settings {
         }
     }
 
+    /// Phase1 scroll: is this content row inside
+    /// the visible card viewport? Primitives skip
+    /// painting (not layout/hits) when it is not.
+    fn row_visible(&self, y: i32, h: i32) -> bool {
+        band_visible(self.paint_band, y, h)
+    }
+
     fn heading(&mut self, ctx: &cairo::Context, x: i32, y: i32, m: &markhor_theme::Metrics, t: &Theme, text: &str) {
+        if !self.row_visible(y, m.settings_control_height) { return; }
         // v0.0.160: bounded to the content edge (was
         // unbounded; a long page title at larger text
         // sizes ran past the window edge).
@@ -6415,6 +6932,7 @@ impl Settings {
     }
 
     fn row_label_w(&mut self, ctx: &cairo::Context, x: i32, y: i32, max_w: f64, m: &markhor_theme::Metrics, t: &Theme, text: &str) {
+        if !self.row_visible(y, m.settings_control_height) { return; }
         // Item M2: the label shares its row with the controls
         // (switches, segmented buttons) whose top is at y — centre
         // the label's ink in that same span so label and control
@@ -6577,6 +7095,10 @@ impl Settings {
         let w = w.max(need).min((edge - x).max(0));
         if w <= 0 { return; }
         let ch = m.settings_control_height;
+        if !self.row_visible(y, ch) {
+            self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
+            return;
+        }
         // Active = filled pair (white ink, accent minimally
         // deepened to >=4.6:1; yellow keeps black), like the
         // shared appkit button — this bespoke copy painted
@@ -6655,7 +7177,8 @@ impl Settings {
                 serde_json::json!(v as i64));
         }
         let shown_key = spec.map(|s| s.1).unwrap_or(key);
-        self.status = format!("{} set to {} (live)", shown_key, fmt_metric_value(v, spec.map(|s| s.5).unwrap_or(false)));
+        self.status = self.cfg_write_error.take().unwrap_or_else(||
+            format!("{} set to {} (live)", shown_key, fmt_metric_value(v, spec.map(|s| s.5).unwrap_or(false))));
         println!("SETTINGS_TE_METRIC {} {}", key, v);
     }
 
@@ -6819,6 +7342,11 @@ impl Settings {
     fn te_field(&mut self, ctx: &cairo::Context, x: i32, y: i32, w: i32, text: &str, cursor: usize, field: &'static str, placeholder: &str, m: &markhor_theme::Metrics, t: &Theme) {
         let focused = self.te_focus == Some(field);
         let ch = m.settings_control_height;
+        if !self.row_visible(y, ch) {
+            self.hits.push(Hit { x, y, w, h: ch,
+                action: format!("te-field:{}", field) });
+            return;
+        }
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, t.colors.c(&t.colors.background));
         let stroke = if focused { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) };
         markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, stroke, if focused { 2.0 } else { 1.0 });
@@ -7002,7 +7530,7 @@ let mut bx = x;
         // Desktop & Dock / Menu Bar / Control Hub pages write).
         self.row_label(ctx, x, y, m, t, "Positioning");
         y += m.sidebar_row_height;
-        let dv = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+        let dv = cached_toml(&markhor_core::config_file("dock.toml"));
         let magn = dv.get("magnification").and_then(|v| v.as_bool()).unwrap_or(false);
         let hide = dv.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
         let size = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(m.dock_icon_size as i64);
@@ -7035,7 +7563,7 @@ let mut bx = x;
         y += m.form_row_height;
         self.row_label(ctx, x, y, m, t, "Hot Edges");
         y += m.sidebar_row_height;
-        let cv = markhor_core::read_toml_json(&markhor_core::config_file("corners.toml"));
+        let cv = cached_toml(&markhor_core::config_file("corners.toml"));
         let corner_label = |k: &str| -> String {
             match cv.get(k).and_then(|v| v.as_str()).unwrap_or("none") {
                 "mission-control" => "Mission Deck".into(),
@@ -7224,7 +7752,7 @@ let mut bx = x;
         y += m.form_row_height + self.switch_row(ctx, x, y, "GTK apps follow Markhor theme", m.gtk_follow_theme, "gtkfollow", m, t);
         // Terminal profile (v0.0.10, H2).
         self.row_label(ctx, x, y, m, t, "Terminal");
-        let tprof = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"))
+        let tprof = cached_toml(&markhor_core::config_file("terminal.toml"))
             .get("profile")
             .and_then(|v| v.as_str())
             .unwrap_or("pro")
@@ -7236,13 +7764,13 @@ let mut bx = x;
         y += m.form_row_height;
         // Terminal menu bar (v0.0.54): macOS Terminal has none;
         // terminal.toml show_menubar, default off.
-        let show_menubar = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"))
+        let show_menubar = cached_toml(&markhor_core::config_file("terminal.toml"))
             .get("show_menubar")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         y += m.form_row_height + self.switch_row(ctx, x, y, "Show Terminal menu bar", show_menubar, "termmenu", m, t);
         {
-            let tv = markhor_core::read_toml_json(
+            let tv = cached_toml(
                 &markhor_core::config_file("terminal.toml"));
             let blink = tv.get("cursor_blink")
                 .and_then(|v| v.as_bool()).unwrap_or(true);
@@ -7265,7 +7793,7 @@ let mut bx = x;
         // the segmented row stacks under the label at
         // full content width (v0.0.242 pattern).
         self.row_label(ctx, x, y, m, t, "Compositing");
-        let comp_mode = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+        let comp_mode = cached_toml(&markhor_core::config_file("wm.toml"))
             .get("comp_mode")
             .and_then(|v| v.as_str())
             .unwrap_or("auto")
@@ -7383,11 +7911,72 @@ let mut bx = x;
             println!("{}", log);
             self.lines_log.push(log);
         }
+        // Phase1 Visual Customization: one place for
+        // the look-and-feel controls that were spread
+        // over Desktop & Dock / Accessibility / Theme
+        // Editor. Every control here writes a token
+        // with a verified consumer (grep-checked):
+        // dock.toml icon_size/magnification/autohide
+        // (markhor-dock), metrics window_radius +
+        // card_radius (wm + every app card),
+        // translucency_alpha (control/launcher/notify
+        // frosted surfaces via
+        // effective_translucency_alpha),
+        // reduce_transparency (panel/session/theme).
+        // Mode, accent, wallpaper and text size are
+        // the rows at the top of this page.
+        let mut vy = gy + card_h + m.section_gap;
+        self.row_label(ctx, x, vy, m, t, "Visual Customization");
+        vy += m.sidebar_row_height;
+        let dv = cached_toml(&markhor_core::config_file("dock.toml"));
+        let dock_size = dv.get("icon_size").and_then(|v| v.as_i64())
+            .unwrap_or(m.dock_icon_size as i64);
+        self.row_label_w(ctx, x, vy,
+            (loff - m.label_control_gap).max(0) as f64, m, t,
+            "Dock size");
+        self.stepper_at(ctx, x + loff, vy,
+            &format!("{} px", dock_size),
+            "dock-size:-", "dock-size:+", m, t);
+        vy += m.form_row_height;
+        let magn = dv.get("magnification")
+            .and_then(|v| v.as_bool()).unwrap_or(false);
+        vy += m.form_row_height + self.switch_row(ctx, x, vy,
+            "Dock magnification", magn, "dock:magnification", m, t);
+        let hide = dv.get("autohide")
+            .and_then(|v| v.as_bool()).unwrap_or(false);
+        vy += m.form_row_height + self.switch_row(ctx, x, vy,
+            "Dock automatically hide", hide, "dock:autohide", m, t);
+        self.row_label_w(ctx, x, vy,
+            (loff - m.label_control_gap).max(0) as f64, m, t,
+            "Corner radius");
+        self.stepper_at(ctx, x + loff, vy,
+            &format!("{} px", m.window_radius.round() as i32),
+            "vis:corner:-", "vis:corner:+", m, t);
+        vy += m.form_row_height;
+        self.row_label_w(ctx, x, vy,
+            (loff - m.label_control_gap).max(0) as f64, m, t,
+            "Translucency");
+        self.stepper_at(ctx, x + loff, vy,
+            &format!("{}%", (m.translucency_alpha * 100.0).round() as i32),
+            "vis:translucency:-", "vis:translucency:+", m, t);
+        vy += m.form_row_height;
+        vy += m.form_row_height + self.switch_row(ctx, x, vy,
+            "Reduce Transparency", m.reduce_transparency,
+            "a11y-transparency", m, t);
+        let extra = self.note_line(ctx, x, vy as f64, cw,
+            m.small_font_size,
+            t.colors.c(&t.colors.text_secondary), m,
+            "Mode, accent colour, wallpaper and text size are at the              top of this page. Every change applies live.");
+        vy += m.sidebar_row_height + extra;
+        self.button(ctx, x, vy, 190, "Wallpaper…", false,
+            "page:wallpaper", m, t);
+        self.button(ctx, x + 202, vy, 220, "Theme Editor…", false,
+            "page:theme-editor", m, t);
     }
 
     fn page_keyboard(&mut self, ctx: &cairo::Context, x: i32, cw: i32, m: &markhor_theme::Metrics, t: &Theme) {
         self.heading(ctx, x, heading_y(m), m, t, "Keyboard");
-        let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));
+        let kv = cached_toml(&markhor_core::config_file("keyboard.toml"));
         let delay = kv.get("repeat_delay").and_then(|v| v.as_i64()).unwrap_or(500);
         let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
         // v0.0.232: repeat delay/rate are sliders
@@ -7496,7 +8085,7 @@ let mut bx = x;
             "  Applying takes effect now and is saved so the session can              re-apply it at login.".into(),
         ], m, t) + m.section_gap;
         // v0.0.232 modifier remap (Caps Lock via xmodmap).
-        let caps_cur = markhor_core::read_toml_json(
+        let caps_cur = cached_toml(
             &markhor_core::config_file("keyboard.toml"))
             .get("caps_remap").and_then(|v| v.as_str())
             .unwrap_or("none").to_string();
@@ -7864,11 +8453,13 @@ let mut bx = x;
             let (top_off, _, ex) = switch_wrap_layout(
                 nlines, lh, m.settings_control_height);
             extra = ex;
+            if self.row_visible(y, m.settings_control_height + extra) {
             markhor_render::draw_text_multiline(ctx, x as f64,
                 (y + top_off) as f64,
                 lines.switch_label_max, &m.font_family,
                 m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text), label, 0, false);
+            }
         }
         let sx = x + lines.switch_off;
         // v0.0.215: switch glyph stays macOS 44x24, centred
@@ -7900,9 +8491,11 @@ let mut bx = x;
                        off_c.1 + (on_c.1 - off_c.1) * frac,
                        off_c.2 + (on_c.2 - off_c.2) * frac,
                        off_c.3 + (on_c.3 - off_c.3) * frac);
-        markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 44.0, 24.0, 12.0, col);
-        let knob_x = sx as f64 + 2.0 + 20.0 * frac;
-        markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 20.0, 20.0, 10.0, Rgba(1.0, 1.0, 1.0, 1.0));
+        if self.row_visible(y, ch + extra) {
+            markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 44.0, 24.0, 12.0, col);
+            let knob_x = sx as f64 + 2.0 + 20.0 * frac;
+            markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 20.0, 20.0, 10.0, Rgba(1.0, 1.0, 1.0, 1.0));
+        }
         self.hits.push(Hit { x: sx, y, w: 44, h: ch, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
@@ -9038,7 +9631,7 @@ let mut bx = x;
                 self.content_bottom = self.content_bottom.max(py + 36);
             }
             "desktop-dock" => {
-                let dv = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+                let dv = cached_toml(&markhor_core::config_file("dock.toml"));
                 let size = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(m.dock_icon_size as i64);
                 let magn = dv.get("magnification").and_then(|v| v.as_bool()).unwrap_or(false);
                 let showr = dv.get("show_running").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_running"));
@@ -9123,7 +9716,7 @@ let mut bx = x;
                 let indicators = dv.get("show_indicators").and_then(|v| v.as_bool()).unwrap_or(true);
                 let e = self.switch_row(ctx, x, 240 + shift, "Show indicators for open applications", indicators, "dock:show_indicators", m, t);
                 extra += e; shift += pitch + e;
-                let desk_icons = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+                let desk_icons = cached_toml(&markhor_core::config_file("wm.toml"))
                     .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
                 let e = self.switch_row(ctx, x, 240 + shift, "Show icons on the desktop", desk_icons, "desktop-icons", m, t);
                 extra += e; shift += pitch + e;
@@ -9169,7 +9762,7 @@ let mut bx = x;
                 markhor_render::draw_text_box_vcenter(ctx, (x + ah_value_off) as f64, (356 + pos_extra + shift) as f64, ah_value_max as f64, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{:.2} s", hide_delay as f64 / 1000.0), true);
                 self.button(ctx, x + ah_plus_off, 356 + pos_extra + shift, 30, "+", false, "dockhide:+", m, t);
                 let hot_extra = self.standalone_row(ctx, x, 404 + pos_extra + shift, cw, m, t, "Hot Edges (move the pointer into a corner)");
-                let cv = markhor_core::read_toml_json(&markhor_core::config_file("corners.toml"));
+                let cv = cached_toml(&markhor_core::config_file("corners.toml"));
                 let corner_label = |k: &str| -> String {
                     match cv.get(k).and_then(|v| v.as_str()).unwrap_or("none") {
                         "mission-control" => "Mission Deck".into(),
@@ -9247,7 +9840,7 @@ let mut bx = x;
                 // Per-app notification switches (v0.0.9): DND plus
                 // one switch per app markhor-notify has seen; consumers
                 // read notify.toml live.
-                let nv = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+                let nv = cached_toml(&markhor_core::config_file("notify.toml"));
                 let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false);
                 let disabled: Vec<String> = nv
                     .get("disabled_apps")
@@ -9304,7 +9897,7 @@ let mut bx = x;
             "spotlight" => {
                 // Moonlight category toggles (v0.0.9): markhor-search
                 // reads search.toml on every query.
-                let sv = markhor_core::read_toml_json(&markhor_core::config_file("search.toml"));
+                let sv = cached_toml(&markhor_core::config_file("search.toml"));
                 let on = |k: &str| sv.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
                 // v0.0.240: sequential reflow (token
                 // form pitch + wrap extra); "Calculator
@@ -9353,7 +9946,7 @@ let mut bx = x;
             "panel-items" => {
                 // Item P7: Menu Bar items — panel.toml, read live
                 // by markhor-panel on its per-second refresh.
-                let pv = markhor_core::read_toml_json(&markhor_core::config_file("panel.toml"));
+                let pv = cached_toml(&markhor_core::config_file("panel.toml"));
                 let getb = |k: &str, d: bool| pv.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
                 // v0.0.240: sequential reflow (token
                 // form pitch + wrap extra), rows below
@@ -9450,7 +10043,7 @@ let mut bx = x;
                 // saver_idle_minutes starts markhor-saver (0 = never for
                 // both) — and markhor-saver reads require_password when
                 // input wakes it.
-                let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+                let lv = cached_toml(&markhor_core::config_file("lock.toml"));
                 let lock_min = lv.get("lock_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let saver_min = lv.get("saver_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let req_pw = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -9559,7 +10152,7 @@ let mut bx = x;
                 // v0.0.156 (item 6c): which Control Hub
                 // modules show (control.toml show_<id>,
                 // markhor-control reads it on every open).
-                let cv = markhor_core::read_toml_json(&markhor_core::config_file("control.toml"));
+                let cv = cached_toml(&markhor_core::config_file("control.toml"));
                 let getb = |k: &str| cv.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
                 let mut y = page_top(m);
                 for (key, label) in [
@@ -9719,7 +10312,7 @@ let mut bx = x;
                 y += m.form_row_height + m.spacing_sm;
                 self.row_label(ctx, x, y, m, t, "Notifications by app");
                 y += m.form_row_height;
-                let nv = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+                let nv = cached_toml(&markhor_core::config_file("notify.toml"));
                 let disabled: Vec<String> = nv.get("disabled_apps")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
@@ -9742,7 +10335,7 @@ let mut bx = x;
                 // v0.0.228 General hub (audit C C3): live
                 // summary rows into the real pages.
                 let info = self.about_info();
-                let lang = markhor_core::read_toml_json(
+                let lang = cached_toml(
                     &markhor_core::config_file("language.toml"))
                     .get("locale").and_then(|v| v.as_str())
                     .map(|s| s.to_string())
@@ -9842,7 +10435,7 @@ let mut bx = x;
                 self.page_wallpaper(ctx, x, cw, m, t);
             }
             "screen-saver" => {
-                let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+                let lv = cached_toml(&markhor_core::config_file("lock.toml"));
                 let saver_min = lv.get("saver_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let req_pw = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);
                 // v0.0.160: stepper column yields for the
@@ -9877,7 +10470,7 @@ let mut bx = x;
             "focus" => {
                 // v0.0.232: Focus schedule (markhor-notify reads
                 // focus_schedule_* in notify.toml live).
-                let nv = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+                let nv = cached_toml(&markhor_core::config_file("notify.toml"));
                 let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false);
                 let sched = nv.get("focus_schedule_enabled")
                     .and_then(|v| v.as_bool()).unwrap_or(false);
@@ -9999,10 +10592,16 @@ let mut bx = x;
             "printer-name" => (self.printer_name.clone(), self.printer_name_c),
             "printer-uri" => (self.printer_uri.clone(), self.printer_uri_c),
             "login-greeting" => (self.login_greeting.clone(), self.login_greeting_c),
+            "net-dns" => (self.net_dns.clone(), self.net_dns_c),
             _ => (self.manual_time.clone(), self.manual_time_c),
         };
         let focused = self.host_focus == Some(field);
         let ch = m.settings_control_height;
+        if !self.row_visible(y, ch) {
+            self.hits.push(Hit { x, y, w, h: ch,
+                action: format!("host-field:{}", field) });
+            return;
+        }
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, ch as f64,
             m.control_radius, t.colors.c(&t.colors.background));
         let stroke = if focused { t.colors.c(&t.colors.accent) }
@@ -10251,6 +10850,31 @@ let mut bx = x;
             if self.status.is_empty() {
                 self.status = "Showing current system state \
                     — it refreshes automatically".into();
+            }
+            // Phase1 network edit: seed editable
+            // fields with saved values so editing one
+            // field never demands retyping the other
+            // (proxy host/port) and DNS shows current.
+            if snap.page == "network" {
+                if self.proxy_host.is_empty()
+                    && self.host_focus != Some("proxy-host")
+                {
+                    self.proxy_host = snap.proxy_host.clone();
+                    self.proxy_host_c = self.proxy_host.len();
+                }
+                if self.proxy_port.is_empty()
+                    && self.host_focus != Some("proxy-port")
+                {
+                    self.proxy_port = snap.proxy_port.clone();
+                    self.proxy_port_c = self.proxy_port.len();
+                }
+                if self.net_dns.is_empty()
+                    && self.host_focus != Some("net-dns")
+                    && !snap.dns.is_empty()
+                {
+                    self.net_dns = snap.dns.join(", ");
+                    self.net_dns_c = self.net_dns.len();
+                }
             }
             self.host_snap = Some(snap);
             self.host_epoch = self.host_epoch.wrapping_add(1);
@@ -10779,9 +11403,15 @@ let mut bx = x;
                     if c.active && !c.device.is_empty() {
                         format!(" · {}", c.device)
                     } else { String::new() });
-                let bw = (cw - 130).clamp(160, 400);
+                let bw = (cw - 250).clamp(140, 320);
                 self.row_label_w(ctx, x, y, bw as f64, m, t, &label);
                 self.button(ctx, x + bw + m.spacing_sm, y, 110,
+                    if c.autoconnect { "Auto: On" } else { "Auto: Off" },
+                    c.autoconnect,
+                    &format!("host:conn-autoconnect:{}:{}",
+                        c.uuid, if c.autoconnect { "off" } else { "on" }),
+                    m, t);
+                self.button(ctx, x + bw + 110 + 2 * m.spacing_sm, y, 110,
                     "Forget…", false,
                     &format!("host:conn-forget:{}", c.uuid), m, t);
                 y += pitch;
@@ -10864,6 +11494,26 @@ let mut bx = x;
         }
         y = self.grouped_info_lines(ctx, x, cw, y, &detail, m, t)
             + m.section_gap;
+        // Phase1 network edit: DNS servers for the
+        // active connection (nmcli ipv4.dns +
+        // ignore-auto-dns, readback-verified).
+        if let Some(active) = snap.conns.iter().find(|c| c.active
+            && !is_vpn_kind(&c.kind))
+        {
+            self.row_label(ctx, x, y, m, t,
+                &format!("DNS servers for “{}”", active.name));
+            y += m.sidebar_row_height;
+            let fw = (cw - 130).clamp(140, 340);
+            self.host_field(ctx, x, y, fw, "net-dns",
+                "e.g. 1.1.1.1, 8.8.8.8 (blank = automatic)",
+                false, m, t);
+            self.button(ctx, x + fw + m.spacing_sm, y, 110,
+                "Apply DNS", true, "host:dns-apply", m, t);
+            y += pitch;
+            y = self.info_lines(ctx, x, y, &[
+                "Saved to the NetworkManager connection and reapplied                  live; blank restores automatic (DHCP) DNS.".into(),
+            ], m, t) + m.section_gap;
+        }
         // Hotspot.
         self.row_label(ctx, x, y, m, t, "Personal Hotspot");
         y += m.sidebar_row_height;
@@ -11212,7 +11862,7 @@ let mut bx = x;
             }
         }
         // Alert sound + bell.
-        let sv = markhor_core::read_toml_json(&markhor_core::config_file("sound.toml"));
+        let sv = cached_toml(&markhor_core::config_file("sound.toml"));
         let alert = sv.get("alert_sound").and_then(|v| v.as_str())
             .unwrap_or("").to_string();
         if snap.alert_sounds.is_empty() {
@@ -11268,7 +11918,7 @@ let mut bx = x;
             self.info_lines(ctx, x, y, &["Reading displays…".into()], m, t);
             return;
         };
-        let dv = markhor_core::read_toml_json(&markhor_core::config_file("display.toml"));
+        let dv = cached_toml(&markhor_core::config_file("display.toml"));
         let saved_scale = xrandr_scale_to_ui(dv.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0));
         if let Some(disp) = self.disp_confirm.clone() {
             let secs = disp.deadline
@@ -11622,14 +12272,27 @@ let mut bx = x;
         } else if let Some(name) = action.strip_prefix("login-preset:") {
             let mut cfg = c.clone();
             if cfg.apply_preset(name) {
-                let path = markhor_core::config_file("login.toml");
-                let _ = markhor_core::write_toml_json(&path, &cfg.to_value());
-                self.status = format!("Login preset: {}", name.replace('-', " "));
+                let value = cfg.to_value();
+                let first = value.as_object()
+                    .and_then(|o| o.iter().next())
+                    .map(|(k, v)| (k.clone(), v.clone()));
+                let ok = match &first {
+                    Some((k, v)) => self.cfg_write_value(
+                        "login.toml", &value, k, v),
+                    None => false,
+                };
+                if ok {
+                    self.status = format!("Login preset: {}", name.replace('-', " "));
+                }
                 println!("SETTINGS_LOGIN preset {}", name);
             }
         } else if action == "login-reset" {
             let path = markhor_core::config_file("login.toml");
-            let _ = markhor_core::write_toml_json(&path, &serde_json::json!({}));
+            if let Err(e) = markhor_core::write_toml_json(&path, &serde_json::json!({})) {
+                self.cfg_write_error = Some(
+                    "Could not save login.toml — check ~/.config/markhor is writable, then try again".into());
+                self.status_detail = e.to_string();
+            }
             self.login_greeting.clear();
             self.login_greeting_c = 0;
             self.status = "Login screen back to the classic look".into();
@@ -11686,7 +12349,7 @@ let mut bx = x;
             }
         }
         // Low-power automation.
-        let bv = markhor_core::read_toml_json(&markhor_core::config_file("battery.toml"));
+        let bv = cached_toml(&markhor_core::config_file("battery.toml"));
         let auto = bv.get("low_power_auto").and_then(|v| v.as_bool())
             .unwrap_or(false);
         let threshold = bv.get("low_power_threshold")
@@ -11717,7 +12380,7 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         }
         // Sleep/idle timers: the real lock.toml tokens.
-        let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+        let lv = cached_toml(&markhor_core::config_file("lock.toml"));
         let fmt_min = |v: f64| if v <= 0.0 { "Never".to_string() }
             else { format!("{} min", v as i64) };
         for (label, key, act) in [
@@ -12455,7 +13118,7 @@ let mut bx = x;
                      authentication.",
                 dd, month_name(mo), yy, hh, mi),
         ], m, t) + m.section_gap;
-        let pv = markhor_core::read_toml_json(&markhor_core::config_file("panel.toml"));
+        let pv = cached_toml(&markhor_core::config_file("panel.toml"));
         let is24 = pv.get("clock_24h").and_then(|v| v.as_bool())
             .unwrap_or(true);
         let secs = pv.get("clock_seconds").and_then(|v| v.as_bool())
@@ -12483,7 +13146,7 @@ let mut bx = x;
         let pitch = m.form_row_height;
         let mut y = page_top(m);
         let lang = std::env::var("LANG").unwrap_or_else(|_| "unset".into());
-        let saved = markhor_core::read_toml_json(&markhor_core::config_file("language.toml"))
+        let saved = cached_toml(&markhor_core::config_file("language.toml"))
             .get("locale").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let current = if saved.is_empty() { lang.clone() } else { saved.clone() };
         y = self.info_lines(ctx, x, y, &[
@@ -12849,7 +13512,7 @@ let mut bx = x;
                  cur)
             }
             ModalKind::MinimiseEffect => {
-                let cur = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+                let cur = cached_toml(&markhor_core::config_file("dock.toml"))
                     .get("minimise_effect").and_then(|v| v.as_str())
                     .unwrap_or("scale").to_string();
                 ("Minimise Effect".into(), vec![
@@ -12865,7 +13528,7 @@ let mut bx = x;
                     "bl" => ("bottom_left", "Bottom-left"),
                     _ => ("bottom_right", "Bottom-right"),
                 };
-                let cur = markhor_core::read_toml_json(&markhor_core::config_file("corners.toml"))
+                let cur = cached_toml(&markhor_core::config_file("corners.toml"))
                     .get(key).and_then(|v| v.as_str())
                     .unwrap_or("none").to_string();
                 (format!("Hot Edge — {}", label), vec![
@@ -12886,7 +13549,7 @@ let mut bx = x;
             ),
             ModalKind::KeyboardLayout => {
                 let (layouts, _) = xkb_layouts();
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("keyboard.toml"))
                     .get("layout").and_then(|v| v.as_str())
                     .unwrap_or("us").to_string();
@@ -12900,7 +13563,7 @@ let mut bx = x;
             }
             ModalKind::KeyboardVariant(layout) => {
                 let (_, variants) = xkb_layouts();
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("keyboard.toml"))
                     .get("variant").and_then(|v| v.as_str())
                     .unwrap_or("").to_string();
@@ -12956,7 +13619,7 @@ let mut bx = x;
                 let snap = self.snap_for("sound");
                 let sounds = snap.map(|s| s.alert_sounds)
                     .unwrap_or_default();
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("sound.toml"))
                     .get("alert_sound").and_then(|v| v.as_str())
                     .unwrap_or("").to_string();
@@ -13091,7 +13754,7 @@ let mut bx = x;
                  cur)
             }
             ModalKind::Locale => {
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("language.toml"))
                     .get("locale").and_then(|v| v.as_str())
                     .map(|s| s.to_string())
@@ -13214,7 +13877,7 @@ let mut bx = x;
                 ], cur)
             }
             ModalKind::CapsRemap => {
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("keyboard.toml"))
                     .get("caps_remap").and_then(|v| v.as_str())
                     .unwrap_or("none").to_string();
@@ -14466,14 +15129,16 @@ let mut bx = x;
         // lands in host_tick/host_poll. Local state
         // changes (confirm arm/cancel, selection,
         // terminal spawns) stay synchronous.
-        fn cfg_write(file: &str, key: &str, value: serde_json::Value) {
+        fn cfg_write(file: &str, key: &str, value: serde_json::Value)
+            -> Result<(), String>
+        {
             let path = markhor_core::config_file(file);
-            let mut cur = markhor_core::read_toml_json(&path);
+            let mut cur = cached_toml(&path);
             if !cur.is_object() {
                 cur = serde_json::json!({});
             }
-            cur[key] = value;
-            let _ = markhor_core::write_toml_json(&path, &cur);
+            cur[key] = value.clone();
+            write_toml_verified(&path, &cur, key, &value)
         }
         if let Some(field) = action.strip_prefix("host-field:") {
             self.host_focus = match field {
@@ -14489,6 +15154,7 @@ let mut bx = x;
                 "printer-name" => Some("printer-name"),
                 "printer-uri" => Some("printer-uri"),
                 "login-greeting" => Some("login-greeting"),
+                "net-dns" => Some("net-dns"),
                 _ => Some("manual-time"),
             };
             self.focus_search = false;
@@ -14550,7 +15216,7 @@ let mut bx = x;
                             }
                             if applied > 0 {
                                 cfg_write("mouse.toml", &key,
-                                    serde_json::json!(value));
+                                    serde_json::json!(value))?;
                                 Ok(format!("{} set to {} on {} device(s)",
                                     label, value, applied))
                             } else { last }
@@ -14592,7 +15258,7 @@ let mut bx = x;
                             }
                             if applied > 0 {
                                 cfg_write("mouse.toml", &key,
-                                    serde_json::json!(!cur));
+                                    serde_json::json!(!cur))?;
                                 Ok(format!("{} {} on {} device(s)",
                                     label, if cur { "off" } else { "on" },
                                     applied))
@@ -14611,13 +15277,13 @@ let mut bx = x;
                         .or_else(|| run_cmd("rfkill", &["list", "wifi"]).ok()
                             .map(|o| !o.contains("Soft blocked: yes")))
                         .unwrap_or(false);
-                    markhor_core::wifi_set_enabled(!on)
+                    wifi_set_enabled_timed(!on)
                         .map(|_| if on { "off".into() } else { "on".into() })
                 });
             }
             "wifi-disconnect" => {
                 self.host_async(action, "Wi-Fi disconnect", Some("network"), None,
-                    move || markhor_core::wifi_disconnect());
+                    move || wifi_disconnect_timed());
             }
             "wifi-connect" => {
                 let ssid = if self.wifi_sel.is_empty() {
@@ -14633,7 +15299,7 @@ let mut bx = x;
                     self.wifi_pw_c = 0;
                     let what = format!("Join {}", ssid);
                     self.host_async(action, &what, Some("network"), None, move || {
-                        markhor_core::wifi_connect(&ssid,
+                        wifi_connect_timed(&ssid,
                             if pw.is_empty() { None } else { Some(pw.as_str()) })
                     });
                 }
@@ -14644,12 +15310,12 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Bluetooth off" } else { "Bluetooth on" },
                     Some("bluetooth"), None,
-                    move || markhor_core::bt_set_power(!on));
+                    move || run_cmd_long("bluetoothctl", &["power", if !on { "on" } else { "off" }], 20));
             }
             "bt-scan" => {
                 self.host_async(action, "Scan for Bluetooth devices",
                     Some("bluetooth"), None,
-                    move || markhor_core::bt_scan(8)
+                    move || run_cmd_long("bluetoothctl", &["--timeout", "8", "scan", "on"], 20)
                         .map(|_| "scan complete — found devices are listed".into()));
             }
             "bt-discoverable" => {
@@ -14658,7 +15324,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Discoverable off" } else { "Discoverable on" },
                     Some("bluetooth"), None,
-                    move || markhor_core::bt_set_discoverable(!on));
+                    move || run_cmd_long("bluetoothctl", &["discoverable", if !on { "on" } else { "off" }], 20));
             }
             "bt-pairable" => {
                 let on = self.host_snap.as_ref()
@@ -14666,7 +15332,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "New pairings off" } else { "New pairings on" },
                     Some("bluetooth"), None,
-                    move || markhor_core::bt_set_pairable(!on));
+                    move || run_cmd_long("bluetoothctl", &["pairable", if !on { "on" } else { "off" }], 20));
             }
             "mute-toggle" => {
                 let on = self.host_snap.as_ref()
@@ -14674,7 +15340,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Unmute" } else { "Mute" },
                     Some("sound"), None,
-                    move || markhor_core::sound_set_mute(!on));
+                    move || run_cmd_long("pactl", &["set-sink-mute", "@DEFAULT_SINK@", if !on { "1" } else { "0" }], 10));
             }
             "input-mute-toggle" => {
                 let on = self.host_snap.as_ref()
@@ -14682,10 +15348,10 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Unmute microphone" } else { "Mute microphone" },
                     Some("sound"), None,
-                    move || markhor_core::sound_set_input_mute(!on));
+                    move || run_cmd_long("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if !on { "1" } else { "0" }], 10));
             }
             "alert-play" => {
-                let alert = markhor_core::read_toml_json(
+                let alert = cached_toml(
                     &markhor_core::config_file("sound.toml"))
                     .get("alert_sound").and_then(|v| v.as_str())
                     .unwrap_or("").to_string();
@@ -14895,6 +15561,31 @@ let mut bx = x;
                 self.status = "Add the printer with the name +                     address fields on this page (driverless IPP)".into();
             }
             // ---- v0.0.232 wave 2 ----
+            "dns-apply" => {
+                match parse_dns_list(&self.net_dns.clone()) {
+                    Err(e) => self.status = e,
+                    Ok(dns) => {
+                        let active = self.host_snap.as_ref()
+                            .and_then(|s| s.conns.iter()
+                                .find(|c| c.active
+                                    && !is_vpn_kind(&c.kind))
+                                .map(|c| (c.uuid.clone(),
+                                          c.device.clone(),
+                                          c.name.clone())));
+                        match active {
+                            None => self.status =
+                                "No active connection to edit DNS on —                                  connect first, then apply DNS".into(),
+                            Some((uuid, device, name)) => {
+                                self.host_async(action,
+                                    &format!("DNS for {}", name),
+                                    Some("network"), None,
+                                    move || nm_dns_apply(
+                                        &uuid, &device, &dns));
+                            }
+                        }
+                    }
+                }
+            }
             "wifi-rescan" => {
                 self.host_async(action, "Rescan Wi-Fi",
                     Some("network"), None, move || {
@@ -15097,7 +15788,7 @@ let mut bx = x;
                 }
             }
             "low-power-auto" => {
-                let cur = markhor_core::read_toml_json(
+                let cur = cached_toml(
                     &markhor_core::config_file("battery.toml"))
                     .get("low_power_auto").and_then(|v| v.as_bool())
                     .unwrap_or(false);
@@ -15143,7 +15834,7 @@ let mut bx = x;
                         }
                         if applied > 0 {
                             cfg_write("mouse.toml", key,
-                                serde_json::json!(!cur));
+                                serde_json::json!(!cur))?;
                             Ok(format!("{} {} on {} device(s)",
                                 label, if cur { "off" } else { "on" },
                                 applied))
@@ -15231,9 +15922,32 @@ let mut bx = x;
 
     fn host_dispatch_prefixed(
         &mut self, action: &str, rest: &str,
-        cfg_write: fn(&str, &str, serde_json::Value),
+        cfg_write: fn(&str, &str, serde_json::Value) -> Result<(), String>,
     ) {
-        if let Some(ssid) = rest.strip_prefix("wifi-sel:") {
+        if let Some(spec) = rest.strip_prefix("conn-autoconnect:") {
+            if let Some((uuid, want)) = spec.rsplit_once(':') {
+                let (uuid, on) = (uuid.to_string(), want == "on");
+                self.host_async(action,
+                    if on { "Auto-connect on" } else { "Auto-connect off" },
+                    Some("network"), None, move || {
+                        run_cmd_long("nmcli", &["connection", "modify",
+                            &uuid, "connection.autoconnect",
+                            if on { "yes" } else { "no" }], 15)
+                            .map_err(|e| wifi_error_remedy(&e))?;
+                        let back = run_cmd_long("nmcli",
+                            &["-g", "connection.autoconnect",
+                              "connection", "show", &uuid], 10)
+                            .map_err(|e| wifi_error_remedy(&e))?;
+                        if (back.trim() == "yes") == on {
+                            Ok(format!("auto-connect {}",
+                                if on { "on" } else { "off" }))
+                        } else {
+                            Err(wifi_error_remedy(
+                                "auto-connect did not save"))
+                        }
+                    });
+            }
+        } else if let Some(ssid) = rest.strip_prefix("wifi-sel:") {
             self.wifi_sel = ssid.to_string();
             self.status = format!(
                 "Selected {} — enter its password and Connect", ssid);
@@ -15242,21 +15956,21 @@ let mut bx = x;
             let mac = mac.to_string();
             self.host_async(action, &format!("Connect {}", name),
                 Some("bluetooth"), None,
-                move || markhor_core::bt_connect(&mac));
+                move || run_cmd_long("bluetoothctl", &["connect", &mac], 30));
         } else if let Some(mac) = rest.strip_prefix("bt-disconnect:") {
             let name = self.bt_name_for(mac);
             let mac = mac.to_string();
             self.host_async(action, &format!("Disconnect {}", name),
                 Some("bluetooth"), None,
-                move || markhor_core::bt_disconnect(&mac));
+                move || run_cmd_long("bluetoothctl", &["disconnect", &mac], 30));
         } else if let Some(mac) = rest.strip_prefix("bt-pair:") {
             let name = self.bt_name_for(mac);
             let mac = mac.to_string();
             self.host_async(action, &format!("Pair {}", name),
                 Some("bluetooth"), None,
-                move || markhor_core::bt_pair(&mac)
-                    .and_then(|o| markhor_core::bt_set_trusted(&mac, true)
-                        .map(|_| o)));
+                move || run_cmd_long("bluetoothctl", &["pair", &mac], 60)
+                    .and_then(|o| run_cmd_long("bluetoothctl",
+                        &["trust", &mac], 20).map(|_| o)));
         } else if let Some(mac) = rest.strip_prefix("bt-trust:") {
             let dev = self.host_snap.as_ref()
                 .and_then(|s| s.bt_devs.iter()
@@ -15269,7 +15983,7 @@ let mut bx = x;
                 &format!("{} {}", if trusted { "Untrust" } else { "Trust" },
                     name),
                 Some("bluetooth"), None,
-                move || markhor_core::bt_set_trusted(&mac, !trusted));
+                move || run_cmd_long("bluetoothctl", &[if !trusted { "trust" } else { "untrust" }, &mac], 20));
         } else if let Some(mac) = rest.strip_prefix("bt-forget:") {
             let name = self.bt_name_for(mac);
             self.confirm_action = Some(format!("bt-forget:{}", mac));
@@ -15286,7 +16000,7 @@ let mut bx = x;
                     self.host_async(action,
                         &format!("Output device {}", desc),
                         Some("sound"), None,
-                        move || markhor_core::sound_set_sink(&sink));
+                        move || run_cmd_long("pactl", &["set-default-sink", &sink], 10));
                 }
                 None => {
                     self.status = format!(
@@ -15304,7 +16018,7 @@ let mut bx = x;
                     self.host_async(action,
                         &format!("Input device {}", desc),
                         Some("sound"), None,
-                        move || markhor_core::sound_set_source(&source));
+                        move || run_cmd_long("pactl", &["set-default-source", &source], 10));
                 }
                 None => {
                     self.status = format!(
@@ -15326,7 +16040,7 @@ let mut bx = x;
                     self.host_async(action,
                         &format!("Output port {}", desc),
                         Some("sound"), None,
-                        move || markhor_core::sound_set_port(true, &name, &port));
+                        move || run_cmd_long("pactl", &["set-sink-port", &name, &port], 10));
                 }
                 None => {
                     self.status = "No output device selected".into();
@@ -15346,7 +16060,7 @@ let mut bx = x;
                     self.host_async(action,
                         &format!("Input port {}", desc),
                         Some("sound"), None,
-                        move || markhor_core::sound_set_port(false, &name, &port));
+                        move || run_cmd_long("pactl", &["set-source-port", &name, &port], 10));
                 }
                 None => {
                     self.status = "No input device selected".into();
@@ -15363,7 +16077,7 @@ let mut bx = x;
                         &format!("{} {}", if a.muted { "Unmute" }
                             else { "Mute" }, a.app),
                         Some("sound"), None,
-                        move || markhor_core::sound_set_app_mute(&id, !a.muted));
+                        move || run_cmd_long("pactl", &["set-sink-input-mute", &id, if !a.muted { "1" } else { "0" }], 10));
                 }
                 None => {
                     self.status = "That app is no longer playing".into();
@@ -15397,14 +16111,14 @@ let mut bx = x;
                     None, None, move || {
                         run_cmd("setxkbmap", &[&code])?;
                         cfg_write("keyboard.toml", "layout",
-                            serde_json::json!(code));
+                            serde_json::json!(code))?;
                         cfg_write("keyboard.toml", "variant",
-                            serde_json::json!(""));
+                            serde_json::json!(""))?;
                         Ok("applied; saved for re-apply at login".into())
                     });
             }
         } else if let Some(var) = rest.strip_prefix("kb-variant:") {
-            let layout = markhor_core::read_toml_json(
+            let layout = cached_toml(
                 &markhor_core::config_file("keyboard.toml"))
                 .get("layout").and_then(|v| v.as_str())
                 .unwrap_or("us").to_string();
@@ -15420,7 +16134,7 @@ let mut bx = x;
                         run_cmd("setxkbmap", &[&layout, &var])?;
                     }
                     cfg_write("keyboard.toml", "variant",
-                        serde_json::json!(var));
+                        serde_json::json!(var))?;
                     Ok("applied; saved for re-apply at login".into())
                 });
         } else if let Some(zone) = rest.strip_prefix("timezone:") {
@@ -15449,9 +16163,9 @@ let mut bx = x;
                             "language {} is not available", loc));
                     }
                     cfg_write("language.toml", "locale",
-                        serde_json::json!(loc));
+                        serde_json::json!(loc))?;
                     cfg_write("language.toml", "lang",
-                        serde_json::json!(loc));
+                        serde_json::json!(loc))?;
                     Ok("saved — takes effect at next login".into())
                 });
         } else if let Some(printer) = rest.strip_prefix("printer-default:") {
@@ -15517,7 +16231,7 @@ let mut bx = x;
                         }
                         if applied > 0 {
                             cfg_write("mouse.toml", "accel_profile",
-                                serde_json::json!(profile));
+                                serde_json::json!(profile))?;
                             last = Ok(String::new());
                         }
                         last
@@ -15826,7 +16540,7 @@ let mut bx = x;
         } else if let Some(dir) =
             rest.strip_prefix("low-power-threshold:")
         {
-            let cur = markhor_core::read_toml_json(
+            let cur = cached_toml(
                 &markhor_core::config_file("battery.toml"))
                 .get("low_power_threshold").and_then(|v| v.as_i64())
                 .unwrap_or(20);
@@ -15859,7 +16573,7 @@ let mut bx = x;
                             run_cmd("xmodmap", &["-e", e])?;
                         }
                         cfg_write("keyboard.toml", "caps_remap",
-                            serde_json::json!(choice));
+                            serde_json::json!(choice))?;
                         Ok(format!("Caps Lock is now {} \
                             (re-applied at login)", friendly))
                     });
@@ -15957,7 +16671,7 @@ let mut bx = x;
                 markhor_core::names::resolution_friendly(&mode, hz));
             return;
         }
-        let scale = markhor_core::read_toml_json(
+        let scale = cached_toml(
             &markhor_core::config_file("display.toml"))
             .get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
         let mut args: Vec<String> = vec![
@@ -16208,7 +16922,7 @@ let mut bx = x;
             let mac = mac.to_string();
             self.host_async(&action, &format!("Forget {}", name),
                 Some("bluetooth"), None,
-                move || markhor_core::bt_forget(&mac));
+                move || run_cmd_long("bluetoothctl", &["remove", &mac], 20));
         } else if let Some(dev) = pending.strip_prefix("eject:") {
             let name = self.disk_name_for(dev);
             let dev = dev.to_string();
@@ -16470,8 +17184,9 @@ let mut bx = x;
             }
             _ => return false,
         };
+        self.cfg_write_error = None;
         self.metrics_override_set(key, value.clone());
-        self.status = status;
+        self.status = self.cfg_write_error.take().unwrap_or(status);
         println!("SETTINGS_MOTION_SLIDER action={} {}={}", action, key, value);
         self.theme.poll();
         self.draw();
@@ -16552,15 +17267,15 @@ let mut bx = x;
         // v0.0.232 local-token sliders write their config
         // immediately (the worker applies xset/xinput).
         match action {
-            "hslider:kb-delay" => self.cfg_set("keyboard.toml",
-                "repeat_delay", serde_json::json!(value)),
-            "hslider:kb-rate" => self.cfg_set("keyboard.toml",
-                "repeat_rate", serde_json::json!(value)),
-            "hslider:pointer-speed" => self.metrics_override_set(
+            "hslider:kb-delay" => { self.cfg_set("keyboard.toml",
+                "repeat_delay", serde_json::json!(value)); }
+            "hslider:kb-rate" => { self.cfg_set("keyboard.toml",
+                "repeat_rate", serde_json::json!(value)); }
+            "hslider:pointer-speed" => { self.metrics_override_set(
                 "pointer_speed",
-                serde_json::json!(value as f64 / 100.0)),
-            "hslider:dblclick" => self.metrics_override_set(
-                "double_click_ms", serde_json::json!(value)),
+                serde_json::json!(value as f64 / 100.0)); }
+            "hslider:dblclick" => { self.metrics_override_set(
+                "double_click_ms", serde_json::json!(value)); }
             "hslider:charge-limit" => {
                 // Auth prompt must not fire per drag tick:
                 // commit on release (charge_limit_commit).
@@ -16602,6 +17317,9 @@ let mut bx = x;
         } else {
             format!("{} {}%", what, value)
         };
+        if let Some(err) = self.cfg_write_error.take() {
+            self.status = err;
+        }
         self.host_epoch = self.host_epoch.wrapping_add(1);
         let line = format!("SETTINGS_ACTION action={} value={} status={:?}",
             action, value, self.status);
@@ -16708,8 +17426,15 @@ let mut bx = x;
                 .find(|hh| hh.action == action)
                 .map(|hh| (hh.y, hh.h))
         };
+        self.cfg_write_error = None;
         self.dispatch_inner(action);
         self.pending_dirty = None;
+        if let Some(err) = self.cfg_write_error.take() {
+            // Verified-write failure beats the
+            // optimistic success status (Phase1).
+            self.status = err;
+            self.draw();
+        }
     }
 
     fn dispatch_inner(&mut self, action: &str) {
@@ -16734,7 +17459,7 @@ let mut bx = x;
                 "perf" => self.open_modal(ModalKind::PerformanceMode, None, false),
                 "kb-layout" => self.open_modal(ModalKind::KeyboardLayout, None, false),
                 "kb-variant" => {
-                    let layout = markhor_core::read_toml_json(
+                    let layout = cached_toml(
                         &markhor_core::config_file("keyboard.toml"))
                         .get("layout").and_then(|v| v.as_str())
                         .unwrap_or("us").to_string();
@@ -16963,13 +17688,17 @@ let mut bx = x;
             t.mode = mode.to_string();
             t.colors.accent = accent.to_string();
             t.colors.selection = accent.to_string();
-            let _ = t.save();
+            self.theme_save(&t);
             // Mode drives the derived palette; re-apply accent after.
-            let _ = Theme::set_mode(mode);
+            if let Err(e) = Theme::set_mode(mode) {
+                self.cfg_write_error = Some(
+                    "Could not save theme.toml — check ~/.config/markhor                      is writable, then try again".into());
+                self.status_detail = e.to_string();
+            }
             let mut t2 = Theme::load();
             t2.colors.accent = accent.to_string();
             t2.colors.selection = accent.to_string();
-            let _ = t2.save();
+            self.theme_save(&t2);
             // A preset is an explicit theme choice, so it
             // also sets its Aurora wallpaper — through
             // the store, for all Places, and says so.
@@ -16982,7 +17711,11 @@ let mut bx = x;
             self.status = format!("Theme {} applied (wallpaper {})",
                 name, markhor_core::names::wallpaper_friendly(wallpaper));
         } else if let Some(mode) = action.strip_prefix("mode:") {
-            let _ = Theme::set_mode(mode);
+            if let Err(e) = Theme::set_mode(mode) {
+                self.cfg_write_error = Some(
+                    "Could not save theme.toml — check ~/.config/markhor                      is writable, then try again".into());
+                self.status_detail = e.to_string();
+            }
             self.status = format!("Appearance set to {}", match mode {
                 "dark" => "Dark",
                 "high-contrast" => "High Contrast",
@@ -16991,17 +17724,19 @@ let mut bx = x;
         } else if action == "accent-custom" {
             // Portal picker on a worker: Settings stays
             // responsive while the user picks (was a blocking
-            // .output() on the UI thread). No deadline — the
-            // picker is user-paced; result lands in host_poll.
+            // .output() on the UI thread). Phase1: bounded
+            // at 300 s so a wedged portal cannot leak the
+            // worker forever; result lands in host_poll.
             let cur = Theme::load().colors.accent;
             let tx = self.accent_tx.clone();
             self.status = "Pick an accent colour…".into();
             std::thread::spawn(move || {
-                let out = std::process::Command::new("markhor-portal")
-                    .args(["--colour", "Accent colour", &cur])
-                    .output();
-                let picked = out.ok().and_then(|o| {
-                    String::from_utf8_lossy(&o.stdout).lines()
+                let out = markhor_appkit::hw_async::run_timed(
+                    "markhor-portal",
+                    &["--colour", "Accent colour", &cur],
+                    std::time::Duration::from_secs(300));
+                let picked = out.ok().and_then(|stdout| {
+                    stdout.lines()
                         .find_map(|l| l.strip_prefix("SHEET_RESULT ")
                             .map(|v| v.trim().to_string()))
                 }).filter(|v| v.len() == 7 && v.starts_with('#'));
@@ -17017,7 +17752,7 @@ let mut bx = x;
             let mut t = Theme::load();
             t.colors.accent = hex.to_string();
             t.colors.selection = hex.to_string();
-            let _ = t.save();
+            self.theme_save(&t);
             self.status = format!("Accent colour {}", hex);
         } else if let Some(v) = action.strip_prefix("textaa:") {
             if ["system", "gray", "subpixel", "none"].contains(&v) {
@@ -17057,22 +17792,26 @@ let mut bx = x;
         } else if let Some(prof) = action.strip_prefix("termprof:") {
             let prof = prof.to_string();
             self.cfg_set("terminal.toml", "profile", serde_json::json!(prof));
+            // Explicit Settings action = opt-in to Markhor terminal
+            // profile (2026-12-29 non-overwrite rule); login never sets this.
+            self.cfg_set("terminal.toml", "apply_profile", serde_json::json!(true));
             let applied = self.apply_terminal_from_config();
             self.status = if applied.is_empty() {
-                "Terminal profile template not found".into()
+                "Terminal profile not applied — existing terminal config preserved".into()
             } else {
                 format!("Terminal profile {} applied (new terminals use it)", applied)
             };
         } else if action == "termmenu" {
             // v0.0.54: terminal.toml show_menubar (macOS default off).
-            let cur = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"))
+            let cur = cached_toml(&markhor_core::config_file("terminal.toml"))
                 .get("show_menubar")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             self.cfg_set("terminal.toml", "show_menubar", serde_json::json!(!cur));
+            self.cfg_set("terminal.toml", "apply_profile", serde_json::json!(true));
             let applied = self.apply_terminal_from_config();
             self.status = if applied.is_empty() {
-                "Terminal profile template not found".into()
+                "Terminal profile not applied — existing terminal config preserved".into()
             } else {
                 format!(
                     "Terminal menu bar {} (new terminals use it)",
@@ -17109,7 +17848,7 @@ let mut bx = x;
                 println!("SETTINGS_FONT_FAMILY {}", next);
             }
         } else if action == "termblink" {
-            let cur = markhor_core::read_toml_json(
+            let cur = cached_toml(
                 &markhor_core::config_file("terminal.toml"))
                 .get("cursor_blink").and_then(|v| v.as_bool())
                 .unwrap_or(true);
@@ -17118,7 +17857,7 @@ let mut bx = x;
             self.status = format!("Terminal cursor blink {}",
                 if !cur { "on" } else { "off" });
         } else if action.starts_with("termpad:") {
-            let cur = markhor_core::read_toml_json(
+            let cur = cached_toml(
                 &markhor_core::config_file("terminal.toml"))
                 .get("padding_px").and_then(|v| v.as_i64())
                 .unwrap_or(10);
@@ -17144,7 +17883,7 @@ let mut bx = x;
             let mut t = Theme::load();
             t.cursor_theme = name.to_string();
             let label = t.cursor_theme.clone();
-            let _ = t.save();
+            self.theme_save(&t);
             self.status = format!("Cursor theme {} — applied live",
                 markhor_core::names::theme_friendly(&label));
             println!("SETTINGS_CURSOR_THEME {}", label);
@@ -17152,7 +17891,7 @@ let mut bx = x;
             let mut t = Theme::load();
             let next = (t.cursor_size + if action.ends_with('+') { 4 } else { -4 }).clamp(16, 48);
             t.cursor_size = next;
-            let _ = t.save();
+            self.theme_save(&t);
             self.status = format!("Cursor size {} px — applied live", next);
             println!("SETTINGS_CURSOR_SIZE {}", next);
         } else if let Some(file) = action.strip_prefix("loginitem:")
@@ -17250,12 +17989,12 @@ let mut bx = x;
         } else if let Some(key) = action.strip_prefix("ccmod:") {
             // v0.0.156 Control Hub module visibility.
             let path = markhor_core::config_file("control.toml");
-            let mut cv = markhor_core::read_toml_json(&path);
+            let mut cv = cached_toml(&path);
             let cur = cv.get(key).and_then(|v| v.as_bool()).unwrap_or(true);
             if let Some(obj) = cv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(!cur));
             }
-            let _ = markhor_core::write_toml_json(&path, &cv);
+            self.cfg_write_value("control.toml", &cv, key, &serde_json::json!(!cur));
             self.status = format!("Control Hub module {} {}",
                 key.trim_start_matches("show_"),
                 if !cur { "shown" } else { "hidden" });
@@ -17263,12 +18002,12 @@ let mut bx = x;
         } else if let Some(key) = action.strip_prefix("panelitem:") {
             // Item P7: menu-bar item visibility (panel.toml).
             let path = markhor_core::config_file("panel.toml");
-            let mut pv = markhor_core::read_toml_json(&path);
+            let mut pv = cached_toml(&path);
             let cur = pv.get(key).and_then(|v| v.as_bool()).unwrap_or(matches!(key, "show_battery" | "show_wifi" | "show_bluetooth" | "show_sound" | "show_spotlight" | "show_control_center"));
             if let Some(obj) = pv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(!cur));
             }
-            let _ = markhor_core::write_toml_json(&path, &pv);
+            self.cfg_write_value("panel.toml", &pv, key, &serde_json::json!(!cur));
             self.status = format!("Menu bar item {} {}", key, if !cur { "shown" } else { "hidden" });
             println!("SETTINGS_PANEL_ITEM {} {}", key, !cur);
         } else if let Some(f) = action.strip_prefix("panelclock:") {
@@ -17292,7 +18031,7 @@ let mut bx = x;
             let mut t = Theme::load();
             t.icon_theme = name.to_string();
             let label = t.icon_theme.clone();
-            let _ = t.save();
+            self.theme_save(&t);
             self.status = format!("Icon theme {} — Dock and Markpad re-render live",
                 markhor_core::names::theme_friendly(&label));
         } else if action == "wallpaper:next" {
@@ -17321,14 +18060,14 @@ let mut bx = x;
         } else if action == "desktop-icons" {
             // S2-030: wm.toml desktop_icons; markhor-wm
             // re-reads it on its desktop-icon refresh.
-            let cur = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
+            let cur = cached_toml(&markhor_core::config_file("wm.toml"))
                 .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
             self.cfg_set("wm.toml", "desktop_icons", serde_json::json!(!cur));
             self.status = format!("Desktop icons {}", if !cur { "shown" } else { "hidden" });
             println!("SETTINGS_DESKTOP_ICONS {}", !cur);
         } else if let Some(key) = action.strip_prefix("dock:") {
             let path = markhor_core::config_file("dock.toml");
-            let mut dv = markhor_core::read_toml_json(&path);
+            let mut dv = cached_toml(&path);
             // v0.0.214: default must match the painter
             // (show_running/show_recents default true) —
             // the old false default ate the first click.
@@ -17337,7 +18076,7 @@ let mut bx = x;
             if let Some(obj) = dv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(!cur));
             }
-            let _ = markhor_core::write_toml_json(&path, &dv);
+            self.cfg_write_value("dock.toml", &dv, key, &serde_json::json!(!cur));
             self.status = format!("{} {}", match key {
                 "magnification" => "Dock magnification",
                 "show_running" => "Show running apps in Dock",
@@ -17347,15 +18086,37 @@ let mut bx = x;
                 "show_indicators" => "Show indicators for open applications",
                 _ => "Dock setting",
             }, if !cur { "on" } else { "off" });
+        } else if action.starts_with("vis:corner:") {
+            // Window + card radius together (both are
+            // consumed: wm window corners, app cards).
+            let cur = Theme::load().metrics().window_radius;
+            let next = (cur + if action.ends_with('+') { 2.0 } else { -2.0 })
+                .clamp(0.0, 28.0);
+            self.metrics_override_set("window_radius", serde_json::json!(next));
+            self.metrics_override_set("card_radius", serde_json::json!(next));
+            self.status = format!("Corner radius {} px (live)", next.round() as i32);
+            println!("SETTINGS_VIS_CORNER {}", next);
+        } else if action.starts_with("vis:translucency:") {
+            let cur = Theme::load().metrics().translucency_alpha;
+            let next = ((cur + if action.ends_with('+') { 0.05 } else { -0.05 })
+                .clamp(0.3, 1.0) * 100.0).round() / 100.0;
+            self.metrics_override_set("translucency_alpha", serde_json::json!(next));
+            self.status = if Theme::load().metrics().reduce_transparency {
+                format!("Translucency {}% — Reduce Transparency is on,                          so surfaces stay opaque until it is off",
+                        (next * 100.0).round() as i32)
+            } else {
+                format!("Translucency {}% (live)", (next * 100.0).round() as i32)
+            };
+            println!("SETTINGS_VIS_TRANSLUCENCY {}", next);
         } else if action.starts_with("dock-size:") {
             let path = markhor_core::config_file("dock.toml");
-            let mut dv = markhor_core::read_toml_json(&path);
+            let mut dv = cached_toml(&path);
             let cur = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(48);
             let next = (cur + if action.ends_with('+') { 4 } else { -4 }).clamp(24, 96);
             if let Some(obj) = dv.as_object_mut() {
                 obj.insert("icon_size".to_string(), serde_json::json!(next));
             }
-            let _ = markhor_core::write_toml_json(&path, &dv);
+            self.cfg_write_value("dock.toml", &dv, "icon_size", &serde_json::json!(next));
             self.status = format!("Dock icon size {} px", next);
         } else if action.starts_with("vol:") {
             // pactl relative volume syntax is "+5%" / "-5%"; the
@@ -17405,23 +18166,31 @@ let mut bx = x;
             self.status = format!("Scroll speed {:.2}×", next);
         } else if let Some(mode) = action.strip_prefix("disp-mode:") {
             let path = markhor_core::config_file("display.toml");
-            let mut cur = markhor_core::read_toml_json(&path);
+            let mut cur = cached_toml(&path);
             let scale = cur.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
             if let Some(obj) = cur.as_object_mut() {
                 obj.insert("mode".into(), serde_json::json!(mode));
             }
-            let _ = markhor_core::write_toml_json(&path, &cur);
-            self.status = match xrandr_apply(mode, scale) {
-                Ok(_) => format!("Resolution {} applied (saved for login)", markhor_core::names::resolution_friendly(mode, None)),
-                Err(e) => format!("Resolution was not applied: {}", e),
-            };
+            self.cfg_write_value("display.toml", &cur, "mode", &serde_json::json!(mode));
+            // Phase1 hang resilience: xrandr on a
+            // worker with a deadline, never the UI
+            // thread (was up to 30 s frozen).
+            let mode_owned = mode.to_string();
+            let friendly = markhor_core::names::resolution_friendly(mode, None);
+            self.host_async(action,
+                &format!("Resolution {}", friendly),
+                Some("displays"), None, move || {
+                    with_cmd_timeout(10, || xrandr_apply(&mode_owned, scale))
+                        .map(|_| "applied (saved for login)".into())
+                        .map_err(|e| format!("not applied: {}", e))
+                });
         } else if let Some(val) = action.strip_prefix("disp-scale:") {
             // S14-120: reciprocal xrandr scale, real exit
             // status, 15s Keep/Revert like every other
             // display change; saved only on Keep.
             let ui: f64 = val.parse().unwrap_or(1.0);
             let token = ui_scale_to_xrandr(ui);
-            let old_token = markhor_core::read_toml_json(
+            let old_token = cached_toml(
                 &markhor_core::config_file("display.toml"))
                 .get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
             let output = self.host_snap.as_ref()
@@ -17461,7 +18230,7 @@ let mut bx = x;
             }
         } else if action.starts_with("lockidle:") || action.starts_with("saveridle:") {
             let key = if action.starts_with("lockidle:") { "lock_idle_minutes" } else { "saver_idle_minutes" };
-            let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+            let lv = cached_toml(&markhor_core::config_file("lock.toml"));
             let cur = lv.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
             let next = step_idle_preset(cur, action.ends_with('+'));
             self.lock_toml_set(key, serde_json::json!(next));
@@ -17473,7 +18242,7 @@ let mut bx = x;
                 self.status = format!("Screen saver style: {}", style);
             }
         } else if action == "lockreqpw" {
-            let lv = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+            let lv = cached_toml(&markhor_core::config_file("lock.toml"));
             let cur = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);
             self.lock_toml_set("require_password", serde_json::json!(!cur));
             self.status = format!("Require password to wake {}", if !cur { "on" } else { "off" });
@@ -17493,7 +18262,7 @@ let mut bx = x;
                 println!("SETTINGS_MINFX {}", val);
             }
         } else if action == "dockminfx" {
-            let cur = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+            let cur = cached_toml(&markhor_core::config_file("dock.toml"))
                 .get("minimise_effect")
                 .and_then(|v| v.as_str())
                 .unwrap_or("scale")
@@ -17506,7 +18275,7 @@ let mut bx = x;
             self.cfg_set("dock.toml", "minimise_effect", serde_json::json!(next));
             self.status = format!("Minimise effect: {} (markhor-wm reads it live)", next);
         } else if action.starts_with("dockhide:") {
-            let cur = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+            let cur = cached_toml(&markhor_core::config_file("dock.toml"))
                 .get("autohide_delay_ms")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
@@ -17539,7 +18308,7 @@ let mut bx = x;
                 "bl" => "bottom_left",
                 _ => "bottom_right",
             };
-            let cur = markhor_core::read_toml_json(&markhor_core::config_file("corners.toml"))
+            let cur = cached_toml(&markhor_core::config_file("corners.toml"))
                 .get(key)
                 .and_then(|v| v.as_str())
                 .unwrap_or("none")
@@ -17562,7 +18331,7 @@ let mut bx = x;
             let (key, dflt) = if action.starts_with("focus-start:") {
                 ("focus_start_minutes", 22 * 60)
             } else { ("focus_end_minutes", 7 * 60) };
-            let cur = markhor_core::read_toml_json(
+            let cur = cached_toml(
                 &markhor_core::config_file("notify.toml"))
                 .get(key).and_then(|v| v.as_i64()).unwrap_or(dflt);
             let next = (cur + if action.ends_with('+') { 30 } else { -30 })
@@ -17573,7 +18342,7 @@ let mut bx = x;
                 else { "ends" }, next / 60, next % 60);
         } else if let Some(app) = action.strip_prefix("notif-app:") {
             let path = markhor_core::config_file("notify.toml");
-            let mut nv = markhor_core::read_toml_json(&path);
+            let mut nv = cached_toml(&path);
             let mut disabled: Vec<String> = nv
                 .get("disabled_apps")
                 .and_then(|v| v.as_array())
@@ -17588,9 +18357,9 @@ let mut bx = x;
             }
             let now_on = !disabled.iter().any(|d| d == app);
             if let Some(obj) = nv.as_object_mut() {
-                obj.insert("disabled_apps".into(), serde_json::json!(disabled));
+                obj.insert("disabled_apps".into(), serde_json::json!(disabled.clone()));
             }
-            let _ = markhor_core::write_toml_json(&path, &nv);
+            self.cfg_write_value("notify.toml", &nv, "disabled_apps", &serde_json::json!(disabled));
             println!("SETTINGS_NOTIF_APP app={} on={}", app, now_on);
         } else if action == "clip-history" {
             let now = self.cfg_bool_toggle("clipboard.toml", "history_enabled", true);
@@ -17660,7 +18429,7 @@ let mut bx = x;
             self.status = format!("Audible bell {} (xset applied; markhor-session re-applies at login)", if now { "on" } else { "off" });
         } else if action.starts_with("delay:") || action.starts_with("rate:") {
             let path = markhor_core::config_file("keyboard.toml");
-            let mut kv = markhor_core::read_toml_json(&path);
+            let mut kv = cached_toml(&path);
             let (key, delta) = if action.starts_with("delay:") {
                 ("repeat_delay", if action.ends_with('+') { 50 } else { -50 })
             } else {
@@ -17671,7 +18440,7 @@ let mut bx = x;
             if let Some(obj) = kv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(next));
             }
-            let _ = markhor_core::write_toml_json(&path, &kv);
+            self.cfg_write_value("keyboard.toml", &kv, key, &serde_json::json!(next));
             let delay = kv.get("repeat_delay").and_then(|v| v.as_i64()).unwrap_or(500);
             let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
             self.slider_applier.submit("hslider:kb-delay", delay as i32);
@@ -18857,7 +19626,7 @@ fn main() {
     };
     let root = markhor_x11::root(&conn, screen);
     let theme = LiveTheme::new();
-    let ui = markhor_core::read_toml_json(&markhor_core::config_file("settings-ui.toml"));
+    let ui = cached_toml(&markhor_core::config_file("settings-ui.toml"));
     let sidebar_w = ui
         .get("sidebar_width")
         .and_then(|v| v.as_i64())
@@ -19051,6 +19820,9 @@ fn main() {
         home_usage_cache: None,
         sample_cache: std::collections::HashMap::new(),
         host_last_tick: std::time::Instant::now(),
+        cfg_write_error: None, fp_cache: None,
+        lines_key: String::new(), draw_log_at: None,
+        net_dns: String::new(), net_dns_c: 0,
         thumb_cache: std::collections::HashMap::new(),
         wp_sources: Vec::new(), paint_band: None,
         modal_icons: None, page_anim: None, modal_anim: None, switch_anim: None, switch_seen: std::collections::HashMap::new(),
@@ -19071,6 +19843,7 @@ fn main() {
     println!("SETTINGS_READY");
     markhor_core::log("markhor-settings", "SETTINGS_READY");
 
+    let mut queued_event: Option<Event> = None;
     loop {
         if settings.theme.poll() {
             settings.draw();
@@ -19091,7 +19864,9 @@ fn main() {
                 || settings.switch_anim.as_ref().map(|a| a.2.due(iv)).unwrap_or(false);
             if due { settings.draw(); }
         }
-        let event = match settings.conn.poll_for_event() {
+        let event = match queued_event.take() {
+            Some(e) => e,
+            None => match settings.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
                 // Socket wait, not sleep (perf 2026-12-23):
@@ -19101,6 +19876,7 @@ fn main() {
                 continue;
             }
             Err(_) => break,
+            },
         };
         if markhor_appkit::wm_delete_window_of(&settings.conn, &event).is_some() {
             println!("WM_DELETE_CLOSE app=settings");
@@ -19171,6 +19947,7 @@ fn main() {
                                 "proxy-host" | "proxy-port" => settings.dispatch("host:proxy-apply"),
                                 "printer-name" | "printer-uri" => settings.dispatch("host:printer-add-lpadmin"),
                                 "login-greeting" => settings.dispatch("login-greeting-save"),
+                                "net-dns" => settings.dispatch("host:dns-apply"),
                                 _ => settings.dispatch("host:set-time"),
                             }
                         } else if key == markhor_appkit::Key::Escape {
@@ -19191,6 +19968,7 @@ fn main() {
                                 "printer-name" => (&mut settings.printer_name, &mut settings.printer_name_c),
                                 "printer-uri" => (&mut settings.printer_uri, &mut settings.printer_uri_c),
                                 "login-greeting" => (&mut settings.login_greeting, &mut settings.login_greeting_c),
+                                "net-dns" => (&mut settings.net_dns, &mut settings.net_dns_c),
                                 _ => (&mut settings.manual_time, &mut settings.manual_time_c),
                             };
                             if markhor_appkit::edit_line(text, cursor, &key) {
@@ -19381,61 +20159,27 @@ fn main() {
                     settings.modal_press(x, y, e.detail);
                 } else
                 if e.detail == 4 || e.detail == 5 {
-                    // v0.0.94: wheel over the Notifications
-                    // per-app list (rows + thumb gutter)
-                    // scrolls that list only, 3 rows/notch
-                    // via scroll_factor, clamped at both
-                    // ends; wheel over Do Not Disturb or
-                    // below the list scrolls nothing and
-                    // never toggles a switch.
-                    let notif_track_h = (notif_visible_rows(settings.h, &settings.theme.metrics) - 1) * notif_pitch(&settings.theme.metrics) + notif_row_h(&settings.theme.metrics);
-                    let vp_shift = content_viewport(settings.w, settings.h,
-                        settings.eff_sidebar_w(&settings.theme.metrics), &settings.theme.metrics).offset
-                        - settings.content_scroll;
-                    let over_notif = settings.page == "notifications"
-                        && x >= content_column(settings.w, settings.eff_sidebar_w(&settings.theme.metrics),
-                            &settings.theme.metrics).0
-                        && y >= NOTIF_TOP + vp_shift
-                        && y < NOTIF_TOP + vp_shift + notif_track_h;
-                    if over_notif {
-                        let max_off = notif_max_off(settings.h, seen_notify_apps().len(), &settings.theme.metrics);
-                        let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
-                        let delta = (raw * settings.theme.metrics.scroll_factor()) as i32;
-                        settings.notif_scroll = (settings.notif_scroll + delta).clamp(0, max_off);
-                        settings.last_notif_scroll = std::time::Instant::now();
-                        println!("SETTINGS_NOTIF_SCROLL offset={} max={}", settings.notif_scroll, max_off);
-                        settings.draw();
-                    } else if x >= settings.eff_sidebar_w(&settings.theme.metrics) {
-                        // v0.0.153: wheel over the content
-                        // pane scrolls the page (clamped;
-                        // pages that fit scroll nothing).
-                        let max_off = content_scroll_max(
-                            settings.h, &settings.theme.metrics, settings.content_h);
-                        let step = content_wheel_step(
-                            &settings.theme.metrics);
-                        settings.content_scroll = (settings.content_scroll
-                            + if e.detail == 5 { step } else { -step })
-                            .clamp(0, max_off);
-                        settings.last_content_scroll =
-                            std::time::Instant::now();
-                        println!("SETTINGS_CONTENT_SCROLL offset={} max={} content_h={}",
-                            settings.content_scroll, max_off,
-                            settings.content_h);
-                        settings.draw();
-                    } else if x < settings.eff_sidebar_w(&settings.theme.metrics) {
-                        // v0.0.70: clamped at both ends (was
-                        // clamped only in draw).
-                        let max_off = (settings.visible_page_count() as i32
-                            * sidebar_row_pitch(&settings.theme.metrics) - (settings.h - sidebar_list_top(&settings.theme.metrics) - 4)).max(0);
-                        let step = sidebar_wheel_step(
-                            &settings.theme.metrics);
-                        settings.sidebar_scroll = (settings.sidebar_scroll
-                            + if e.detail == 5 { step } else { -step })
-                            .clamp(0, max_off);
-                        settings.last_scroll = std::time::Instant::now();
-                        println!("SETTINGS_SCROLL offset={} max={}", settings.sidebar_scroll, max_off);
-                        settings.draw();
+                    settings.handle_wheel(x, y, e.detail);
+                    // Coalesce queued notches into this
+                    // frame; stash the first non-wheel
+                    // event for the next loop turn.
+                    loop {
+                        match settings.conn.poll_for_event() {
+                            Ok(Some(Event::ButtonPress(be)))
+                                if be.detail == 4 || be.detail == 5 =>
+                            {
+                                settings.handle_wheel(
+                                    be.event_x as i32,
+                                    be.event_y as i32, be.detail);
+                            }
+                            Ok(Some(other)) => {
+                                queued_event = Some(other);
+                                break;
+                            }
+                            _ => break,
+                        }
                     }
+                    settings.draw();
                 } else if e.detail == 3 {
                     // Sidebar row context menu: open page / copy name.
                     if let Some(hit) = settings.hits.iter().find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h).cloned() {
@@ -20793,6 +21537,56 @@ mod tests {
         let claimed = claimed_mimes("image",
             &["image/png", "image/svg+xml"], &["image/png".into()]);
         assert_eq!(claimed, vec!["image/png"]);
+    }
+
+    #[test]
+    fn phase1_wifi_dns_and_verified_write() {
+        // SSID with an escaped colon survives terse parsing.
+        let nets = parse_wifi_list(
+            "yes:Home\\:5G:82:WPA2\nno:Cafe:40:\nno:Cafe:30:WPA2\n");
+        assert_eq!(nets.len(), 2);
+        assert_eq!(nets[0].ssid, "Home:5G");
+        assert!(nets[0].active);
+        // Errors carry a remedy, not just backend text.
+        assert!(wifi_error_remedy("Secrets were required, but not provided")
+            .contains("Forget the saved connection"));
+        assert!(wifi_error_remedy("No network with SSID 'x' found")
+            .contains("Rescan"));
+        // DNS list validation.
+        assert_eq!(parse_dns_list("1.1.1.1, 8.8.8.8").unwrap(),
+                   vec!["1.1.1.1", "8.8.8.8"]);
+        assert!(parse_dns_list("").unwrap().is_empty());
+        assert!(parse_dns_list("not-an-ip").is_err());
+        // Autoconnect column parses; missing column defaults on.
+        let conns = parse_nmcli_conns(
+            "Home:uuid-1:802-11-wireless:wlan0:no\nWired:uuid-2:802-3-ethernet:eth0\n",
+            "Home:uuid-1:802-11-wireless:wlan0\n");
+        assert_eq!(conns.len(), 2);
+        assert!(!conns[0].autoconnect && conns[0].active);
+        assert!(conns[1].autoconnect);
+        // Verified write: readback must match.
+        let dir = std::env::temp_dir()
+            .join(format!("markhor-settings-phase1-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("dock.toml");
+        let value = serde_json::json!({"magnification": true, "icon_size": 56});
+        assert!(write_toml_verified(&path, &value, "magnification",
+                                     &serde_json::json!(true)).is_ok());
+        assert!(write_toml_verified(&path, &value, "magnification",
+                                     &serde_json::json!(false)).is_err());
+        // Cached TOML sees the new file after a size change.
+        assert_eq!(cached_toml(&path).get("icon_size")
+                       .and_then(|v| v.as_i64()), Some(56));
+        let value2 = serde_json::json!({"magnification": false,
+                                        "icon_size": 64000});
+        assert!(write_toml_verified(&path, &value2, "icon_size",
+                                     &serde_json::json!(64000)).is_ok());
+        assert_eq!(cached_toml(&path).get("icon_size")
+                       .and_then(|v| v.as_i64()), Some(64000));
+        // Numeric equality across int/float spellings.
+        assert!(toml_values_equal(&serde_json::json!(12),
+                                  &serde_json::json!(12.0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

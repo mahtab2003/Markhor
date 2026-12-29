@@ -504,11 +504,11 @@ fn zone_offset(zone: &str) -> Option<String> {
             return v.clone();
         }
     }
-    let out = std::process::Command::new("date")
-        .arg("+%z")
-        .env("TZ", zone)
-        .output()
-        .ok()
+    let out = crate::run_command_timeout(
+        std::process::Command::new("date").arg("+%z").env("TZ", zone),
+        crate::COMMAND_TIMEOUT,
+    )
+    .ok()
         .and_then(|o| {
             utc_offset_friendly(&String::from_utf8_lossy(&o.stdout))
         });

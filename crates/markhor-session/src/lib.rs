@@ -145,6 +145,50 @@ pub const FOREIGN_AGENTS: &[(&str, &str)] = &[
     ("xfce4-notifyd", "replaced by Markhor"),
     ("dunst", "replaced by Markhor"),
     ("mako", "replaced by Markhor"),
+    // Foreign desktop shells from the user's other session
+    // (2026-12-29: background non-closable windows on login).
+    // xfdesktop/xfce4-panel/xfsettingsd autostarted into
+    // Markhor draw a second desktop/panel with no close
+    // button and fight the WM/panel for struts and focus.
+    ("xfdesktop", "replaced by Markhor"),
+    ("xfce4-panel", "replaced by Markhor"),
+    ("xfsettingsd", "replaced by Markhor"),
+    ("xfwm4", "replaced by Markhor"),
+    ("xfce4-session", "replaced by Markhor"),
+    ("caja", "replaced by Markhor"),
+    ("nemo-desktop", "replaced by Markhor"),
+    ("pcmanfm", "replaced by Markhor"),
+];
+
+/// Foreign screen lockers / screensavers (2026-12-29 owner
+/// defect: a light-locker window on login with no way to
+/// close it). Markhor has its own lock (markhor-lock) and
+/// saver; a second locker autostarted from the user's XFCE
+/// setup can grab the screen, strand an override-redirect
+/// window, or lock behind Markhor's back. Suppressed by
+/// .desktop stem AND by any Exec token basename, so wrappers
+/// (`sh -c light-locker`, absolute paths, flags) cannot slip
+/// one through. Deliberately NOT here: ibus-daemon and
+/// indicator helpers — input methods must keep working
+/// (Urdu/Arabic input depends on ibus) and indicators are
+/// D-Bus services that draw no window of their own; the
+/// tray applets that DO draw (nm-applet, blueman) are
+/// already in FOREIGN_AGENTS above.
+pub const SCREEN_LOCKERS: &[&str] = &[
+    "light-locker",
+    "xfce4-screensaver",
+    "gnome-screensaver",
+    "xscreensaver",
+    "mate-screensaver",
+    "cinnamon-screensaver",
+    "kscreenlocker",
+    "kscreenlocker_greet",
+    "xss-lock",
+    "i3lock",
+    "slock",
+    "swaylock",
+    "hyprlock",
+    "betterlockscreen",
 ];
 
 /// Why an autostart entry must not run in Markhor, or
@@ -172,6 +216,27 @@ pub fn autostart_hidden_reason(
     let exe = exec.first()
         .map(|e| e.rsplit('/').next().unwrap_or(e).to_string())
         .unwrap_or_default();
+    // Screen lockers first, with their own reason: matched on
+    // the stem (incl. light-locker-settings style suffixes is
+    // NOT wanted — settings UIs are harmless and stay; only
+    // the daemon names below, exact or stem-prefixed by the
+    // daemon name + "-") and on any Exec token basename.
+    for name in SCREEN_LOCKERS {
+        let stem_hit = stem == *name
+            || (stem.starts_with(&format!("{}-", name))
+                && !stem.ends_with("-settings"));
+        // Any Exec token, and any word inside a token: a
+        // wrapper's `sh -c "/usr/bin/light-locker --flag"`
+        // carries the daemon inside one quoted string.
+        let exec_hit = exec.iter().any(|t| {
+            t.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+                .any(|w| w.rsplit('/').next().unwrap_or(w) == *name)
+        });
+        if stem_hit || exec_hit {
+            return Some(format!(
+                "screen locker suppressed ({name}): Markhor has its own lock"));
+        }
+    }
     for (name, why) in FOREIGN_AGENTS {
         if stem == *name || stem.starts_with(&format!("{}-", name))
             || exe == *name
@@ -757,6 +822,44 @@ mod tests {
         // Our own entries run.
         assert!(autostart_hidden_reason("markhor-polkit-agent.desktop",
             &ex("markhor-polkit-agent"), Some("Markhor;"), None, "Markhor").is_none());
+    }
+
+    #[test]
+    fn autostart_screen_lockers_suppressed_ibus_kept() {
+        // 2026-12-29: light-locker (and friends) autostarted
+        // from the user's XFCE setup stranded a non-closable
+        // window on Markhor login. Every locker is hidden
+        // with a logged reason, by stem and by Exec token.
+        let ex = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (file, exec) in [
+            ("light-locker.desktop", ex(&["light-locker"])),
+            ("xfce4-screensaver.desktop", ex(&["xfce4-screensaver"])),
+            ("org.gnome.ScreenSaver.desktop", ex(&["gnome-screensaver"])),
+            ("xscreensaver.desktop", ex(&["xscreensaver", "-no-splash"])),
+            ("mate-screensaver.desktop", ex(&["mate-screensaver"])),
+            // Wrapper / absolute path cannot slip one through.
+            ("custom.desktop", ex(&["/bin/sh", "-c", "/usr/bin/light-locker --lock-after-screensaver=5"])),
+            ("custom2.desktop", ex(&["xss-lock", "--", "i3lock"])),
+        ] {
+            let why = autostart_hidden_reason(file, &exec, None, None, "Markhor")
+                .unwrap_or_else(|| panic!("{file} must be suppressed"));
+            assert!(why.contains("screen locker suppressed"), "{file}: {why}");
+            assert!(why.contains("own lock"), "{file}: {why}");
+        }
+        // Foreign XFCE shell pieces draw non-closable
+        // background windows; suppressed as replaced.
+        for f in ["xfdesktop.desktop", "xfce4-panel.desktop", "xfsettingsd.desktop"] {
+            assert!(autostart_hidden_reason(f, &ex(&["whatever"]), None, None, "Markhor").is_some(), "{f}");
+        }
+        // Input methods and ordinary apps still run: ibus
+        // must never be suppressed (Urdu/Arabic input), and
+        // a locker's settings UI is harmless.
+        assert!(autostart_hidden_reason("ibus.desktop",
+            &ex(&["ibus-daemon", "--xim"]), None, None, "Markhor").is_none());
+        assert!(autostart_hidden_reason("light-locker-settings.desktop",
+            &ex(&["light-locker-settings"]), None, None, "Markhor").is_none());
+        assert!(autostart_hidden_reason("chat.desktop",
+            &ex(&["chat"]), None, None, "Markhor").is_none());
     }
 
     #[test]

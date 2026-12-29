@@ -82,6 +82,12 @@ struct Client {
     above: bool,
     transient_for: Option<Window>,
     tiled: Option<String>,
+    /// Splash/utility/toolbar/skip-taskbar (2026-12-29
+    /// background windows): no focus steal on map, excluded
+    /// from _NET_CLIENT_LIST(_STACKING) so Dock/task list
+    /// never show it, _NET_WM_STATE_SKIP_TASKBAR preserved.
+    /// Still framed/closable; a click focuses it normally.
+    background: bool,
 }
 
 /// EWMH _NET_WM_STATE action: 0=REMOVE, 1=ADD, 2=TOGGLE.
@@ -1941,6 +1947,14 @@ impl Wm {
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         let mut repaired = 0;
         for win in wins {
+            // Mid-animation geometry is owned by tick_anim:
+            // repairing a maximising window to its target here
+            // (500 ms poll / ConfigureRequest) snapped it the
+            // rest of the way — the maximise "jump". The next
+            // poll after settle repairs any real drift.
+            if self.anim.as_ref().map(|a| a.win) == Some(win) {
+                continue;
+            }
             let target = match self.clients.get(&win) {
                 Some(cl) if cl.fullscreen => { let tb = self.tb_for(cl); Some((
                     0, tb, sw.max(1) as u32, (sh as i32 - tb).max(1) as u32, true)) }
@@ -1974,9 +1988,16 @@ impl Wm {
     }
 
     fn publish_clients(&self) {
-        let list: Vec<u32> = self.clients.keys().copied().collect();
+        // Background (splash/utility/toolbar/skip-taskbar)
+        // windows are not task-list citizens: publishing them
+        // put stray non-closable tiles in the Dock (2026-12-29).
+        let is_task = |w: &u32| {
+            self.clients.get(w).map(|c| !c.background).unwrap_or(false)
+        };
+        let list: Vec<u32> = self.clients.keys().copied().filter(is_task).collect();
+        let stacking: Vec<u32> = self.stacking.iter().copied().filter(is_task).collect();
         markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_client_list, &list);
-        markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_client_list_stacking, &self.stacking);
+        markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_client_list_stacking, &stacking);
         let active = self.active.unwrap_or(0);
         markhor_x11::set_window_list(&self.conn, self.root, self.atoms.net_active_window, &[active]);
     }
@@ -1994,6 +2015,7 @@ impl Wm {
             states.push(self.atoms.net_wm_state_fullscreen);
         }
         if c.above { states.push(self.atoms.net_wm_state_above); }
+        if c.background { states.push(self.atoms.net_wm_state_skip_taskbar); }
         let _ = self.conn.change_property(
             PropMode::REPLACE,
             c.win,
@@ -2038,6 +2060,34 @@ impl Wm {
         };
         let attrs = self.conn.get_window_attributes(win).ok().and_then(|c| c.reply().ok());
         let was_mapped = attrs.as_ref().map(|a| a.map_state != MapState::UNMAPPED).unwrap_or(false);
+        // Foreign screen locker (2026-12-29: light-locker
+        // stranded non-closable on login): never frame, focus
+        // or task-list it — dismiss it. WM_DELETE when the
+        // app advertises it, else unmap + kill the client
+        // (an override-redirect locker window otherwise sits
+        // over the desktop forever with no close path; the
+        // session autostart denylist stops it starting, this
+        // covers one already running / D-Bus-activated).
+        // Markhor's own lock is first-party and unaffected.
+        {
+            let (inst, class) = markhor_x11::window_class(&self.conn, win);
+            if wmcore::is_foreign_locker_identity(&class, &inst) {
+                println!("FOREIGN_LOCKER_SUPPRESSED win={:#x} class={} instance={}", win, class, inst);
+                markhor_core::log("markhor-wm", &format!(
+                    "FOREIGN_LOCKER_SUPPRESSED win={:#x} class={} instance={} (Markhor has its own lock)",
+                    win, class, inst));
+                let protocols = markhor_x11::get_cardinals(
+                    &self.conn, win, self.atoms.wm_protocols);
+                if protocols.contains(&self.atoms.wm_delete_window) {
+                    self.close_client(win);
+                } else {
+                    let _ = self.conn.unmap_window(win);
+                    let _ = self.conn.kill_client(win);
+                    let _ = self.conn.flush();
+                }
+                return;
+            }
+        }
         if let Some(a) = attrs {
             if a.override_redirect {
                 if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} override-redirect", win)); }
@@ -2312,10 +2362,21 @@ impl Wm {
         // (fullscreen/above/maximised were wiped by set_wm_state),
         // WM_TRANSIENT_FOR, and utility type (= above).
         let init_states = markhor_x11::get_cardinals(&self.conn, win, self.atoms.net_wm_state);
-        let utility = self.conn.intern_atom(true, b"_NET_WM_WINDOW_TYPE_UTILITY").ok()
+        let type_atom = |name: &[u8]| self.conn.intern_atom(true, name).ok()
             .and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        let utility = type_atom(b"_NET_WM_WINDOW_TYPE_UTILITY");
+        let splash = type_atom(b"_NET_WM_WINDOW_TYPE_SPLASH");
+        let toolbar = type_atom(b"_NET_WM_WINDOW_TYPE_TOOLBAR");
         let init_above = init_states.contains(&self.atoms.net_wm_state_above)
             || (utility != 0 && types.contains(&utility));
+        // Background palette/splash/skip-taskbar: framed and
+        // closable, but no focus steal and no Dock/task tile.
+        let background = wmcore::is_background_window(
+            splash != 0 && types.contains(&splash),
+            utility != 0 && types.contains(&utility),
+            toolbar != 0 && types.contains(&toolbar),
+            init_states.contains(&self.atoms.net_wm_state_skip_taskbar),
+        );
         let init_fs = init_states.contains(&self.atoms.net_wm_state_fullscreen);
         let init_max = !init_fs && (init_states.contains(&self.atoms.net_wm_state_maximized_horz)
             || init_states.contains(&self.atoms.net_wm_state_maximized_vert));
@@ -2346,6 +2407,7 @@ impl Wm {
             class,
             instance,
             csd, above: init_above, transient_for, tiled: None,
+            background,
         };
         self.set_wm_state(&client);
         self.frame_of.insert(frame, win);
@@ -2365,7 +2427,14 @@ impl Wm {
         self.stacking.push(win);
         let _ = self.conn.map_window(frame);
         let _ = self.conn.map_window(win);
-        self.focus(win);
+        if background {
+            // Map without stealing focus/active; the user
+            // can still click it (click-to-focus is separate).
+            println!("BACKGROUND_WINDOW win={:#x} class={} (no focus steal, no task tile)", win, client.class);
+            self.publish_clients();
+        } else {
+            self.focus(win);
+        }
         self.sync_grips(win);
         self.draw_frame(win);
         self.publish_clients();
@@ -2520,7 +2589,9 @@ impl Wm {
     fn focus_fallback(&mut self, why: &str) {
         let n = self.current_desktop;
         let target = self.stacking.iter().rev().find(|w| {
-            self.clients.get(w).map(|c| c.desktop == n && !c.minimised).unwrap_or(false)
+            self.clients.get(w)
+                .map(|c| c.desktop == n && !c.minimised && !c.background)
+                .unwrap_or(false)
         }).copied();
         match target {
             Some(t) => self.focus(t),
@@ -2938,6 +3009,14 @@ impl Wm {
     }
 
     fn layout(&mut self, win: Window) {
+        // Never snap an animating window to its stored
+        // (target) geometry: ConfigureRequest/theme/dock-cfg
+        // layout calls mid-maximise were the jump/corner
+        // defect. tick_anim layouts the settled frame itself
+        // (after taking the Anim, so this guard passes then).
+        if self.anim.as_ref().map(|a| a.win) == Some(win) {
+            return;
+        }
         if let Some(c) = self.clients.get(&win).cloned() {
             let tb = self.tb_for(&c);
             let _ = self.conn.configure_window(
@@ -3262,7 +3341,10 @@ impl Wm {
     }
 
     fn anim_duration_ms(&self) -> u64 {
-        self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced())
+        // 300–450 ms mac-like (wmcore::mac_anim_duration_ms);
+        // 0 under Reduce Motion stays instant.
+        wmcore::mac_anim_duration_ms(
+            self.theme.metrics.motion_ms_perf(MotionKind::Minimise, self.reduced()))
     }
 
     /// Dock icon rect for a window (2026-12-28: animations
@@ -3325,7 +3407,7 @@ impl Wm {
         if c.minimised == on {
             return;
         }
-        let dur = self.governor.duration_ms(self.anim_duration_ms());
+        let dur = self.anim_duration_ms();
         if dur == 0 {
             // Instant path: publish a 0 measured duration so proofs
             // can tell Reduce Motion / zero scale from an animation.
@@ -3603,7 +3685,8 @@ impl Wm {
     /// layout() on the settled frame reapplies grips/titlebar.
     fn start_geometry_anim(&mut self, win: Window, from: (i32, i32, u32, u32),
                            kind: &'static str) -> bool {
-        let dur = self.governor.duration_ms(self.theme.metrics.motion_ms_perf(MotionKind::Window, self.reduced()));
+        let dur = wmcore::mac_anim_duration_ms(
+            self.theme.metrics.motion_ms_perf(MotionKind::Window, self.reduced()));
         if dur == 0 || self.anim.is_some() || self.switch_anim.is_some() {
             return false;
         }
@@ -3717,34 +3800,13 @@ impl Wm {
         } else {
             (elapsed as f64 / a.dur_ms as f64).min(1.0)
         };
-        // Maximise/fullscreen ease in-out (both ends are
-        // resting states); open/minimise/restore ease out.
-        let e = if matches!(a.kind, "maximise" | "fullscreen") {
-            markhor_theme::ease_in_out(t)
-        } else {
-            markhor_theme::ease_out_cubic(t)
-        };
-        // Integer-rounded frames (wmcore::lerp_rect): the old
-        // truncating lerp left fractional geometry that made
-        // borders shimmer/pixelate mid-animation.
-        let rect = if a.genie {
-            // Per-component easing (see Anim::genie): width and x
-            // funnel on a smoothstep; height squash is delayed to
-            // the last 65% and the rect stays bottom-anchored, so
-            // the window pours downward into the Dock.
-            let ss = |u: f64| u * u * (3.0 - 2.0 * u);
-            let ew = ss(t);
-            let eh = ss(((t - 0.35) / 0.65).clamp(0.0, 1.0));
-            let w = (a.from.2 as f64 + (a.to.2 as f64 - a.from.2 as f64) * ew).round().max(1.0) as u32;
-            let h = (a.from.3 as f64 + (a.to.3 as f64 - a.from.3 as f64) * eh).round().max(1.0) as u32;
-            let x = a.from.0 + ((a.to.0 - a.from.0) as f64 * ew).round() as i32;
-            let bottom_from = a.from.1 + a.from.3 as i32;
-            let bottom_to = a.to.1 + a.to.3 as i32;
-            let bottom = bottom_from + ((bottom_to - bottom_from) as f64 * eh).round() as i32;
-            (x, bottom - h as i32, w, h)
-        } else {
-            wmcore::lerp_rect(a.from, a.to, e)
-        };
+        // Ease-out for every geometry kind (maximise settles
+        // gently into the work area; minimise pours into the
+        // Dock icon; restore is the exact reverse), whole
+        // pixels, exact endpoints — wmcore::anim_rect, unit-
+        // tested for monotonicity. The old maximise ease-in-
+        // out + governor-shortened duration read as a jump.
+        let rect = wmcore::anim_rect(a.from, a.to, t, a.genie);
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
         if let Some(c) = self.clients.get(&win).cloned() {
             self.apply_frame_rect(&c, rect, client);
@@ -3807,7 +3869,8 @@ impl Wm {
                 .stacking
                 .iter()
                 .rev()
-                .find(|w| **w != win && !self.clients.get(w).map(|c| c.minimised).unwrap_or(true))
+                .find(|w| **w != win && !self.clients.get(w)
+                    .map(|c| c.minimised || c.background).unwrap_or(true))
                 .copied();
             match self.active {
                 Some(a) => {
@@ -5045,7 +5108,8 @@ impl Wm {
         // MRU: stacking is bottom..top and focus() pushes to
         // the top, so reversed stacking is most-recent-first.
         let wins: Vec<Window> = self.stacking.iter().rev().copied()
-            .filter(|w| self.clients.contains_key(w)).collect();
+            .filter(|w| self.clients.get(w)
+                .map(|c| !c.background).unwrap_or(false)).collect();
         if wins.is_empty() {
             return;
         }

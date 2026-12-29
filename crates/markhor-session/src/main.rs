@@ -39,6 +39,46 @@ impl Running {
     }
 }
 
+/// Bounded subprocess for login token application
+/// (2026-12-29 hang resilience): xrandr/xinput/xmodmap/
+/// setxkbmap/xset/powerprofilesctl all talk to the X server
+/// or a D-Bus daemon, and several run BEFORE components
+/// start (keyboard layout, display, night mode) — one wedged
+/// helper used to stall the whole login with a blank screen.
+/// Every blocking call in this file goes through here
+/// (3 s bound, core's run_command_timeout); spawns that
+/// never wait are unaffected.
+fn run_cmd(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    markhor_core::command_output_timeout(program, args)
+}
+
+fn run_cmd_owned(program: &str, args: &[String]) -> std::io::Result<std::process::Output> {
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    run_cmd(program, &refs)
+}
+
+/// Kill + reap with a bound: a child in uninterruptible
+/// sleep must not hang logout / idle-lock / alarm reaping
+/// forever on wait(). Gives up after 2 s (init reaps it).
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn run_cmd_status(
+    program: &str,
+    args: &[&str],
+) -> std::io::Result<std::process::ExitStatus> {
+    run_cmd(program, args).map(|o| o.status)
+}
+
 /// Parse $DISPLAY into (host, display number). Local forms
 /// (":10", ":10.0", "unix/:10") return host None.
 fn parse_display() -> Option<(Option<String>, u32)> {
@@ -254,8 +294,7 @@ fn apply_display_tokens() {
     {
         return;
     }
-    let query = std::process::Command::new("xrandr")
-        .arg("--query").output().ok()
+    let query = run_cmd("xrandr", &["--query"]).ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     let connected: Vec<String> = query.lines()
@@ -306,7 +345,7 @@ fn apply_display_tokens() {
             }
         }
     }
-    match std::process::Command::new("xrandr").args(&args).status() {
+    match run_cmd_owned("xrandr", &args).map(|o| o.status) {
         Ok(s) if s.success() => {
             println!("DISPLAY_APPLIED output={} mode={} scale={}", output, mode, scale);
             markhor_core::log("markhor-session", "DISPLAY_APPLIED");
@@ -315,8 +354,7 @@ fn apply_display_tokens() {
         Err(e) => markhor_core::log("markhor-session", &format!("DISPLAY_APPLY_FAIL {}", e)),
     }
     if !primary.is_empty() && connected.iter().any(|o| o == &primary) {
-        let _ = std::process::Command::new("xrandr")
-            .args(["--output", &primary, "--primary"]).status();
+        let _ = run_cmd_status("xrandr", &["--output", &primary, "--primary"]);
     }
 }
 
@@ -355,7 +393,7 @@ fn apply_night_mode() {
         Some((true, source)) => {
             // Plain `xrandr`, exactly as markhor-control's toggle
             // queries, and the same first-connected selection.
-            let output = match Command::new("xrandr").output() {
+            let output = match run_cmd("xrandr", &[]) {
                 Ok(o) if o.status.success() => {
                     markhor_session::login::first_connected_output(
                         &String::from_utf8_lossy(&o.stdout),
@@ -388,7 +426,7 @@ fn apply_night_mode() {
                 return;
             };
             let args = markhor_session::login::night_mode_xrandr_args(&output);
-            match Command::new("xrandr").args(&args).output() {
+            match run_cmd_owned("xrandr", &args) {
                 Ok(o) if o.status.success() => {
                     println!(
                         "NIGHT_MODE_APPLIED output={} gamma={} brightness={} source={}",
@@ -458,7 +496,7 @@ fn apply_accel_profile() {
         }
         Some(Ok(p)) => p,
     };
-    let list = match Command::new("xinput").arg("list").output() {
+    let list = match run_cmd("xinput", &["list"]) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -488,7 +526,7 @@ fn apply_accel_profile() {
     let mut last_fail = String::new();
     for id in &ids {
         let args = markhor_session::login::accel_set_prop_args(id, &profile);
-        match Command::new("xinput").args(&args).output() {
+        match run_cmd_owned("xinput", &args) {
             Ok(o) if o.status.success() => applied += 1,
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -542,7 +580,7 @@ fn apply_pointer_keyboard_tokens() {
         .collect();
     if natural.is_some() || tapping.is_some() || accel_speed.is_some()
         || !choices.is_empty() || !toggles.is_empty() {
-        if let Ok(o) = Command::new("xinput").arg("list").output() {
+        if let Ok(o) = run_cmd("xinput", &["list"]) {
             let ids = markhor_session::login::parse_xinput_pointer_ids(
                 &String::from_utf8_lossy(&o.stdout));
             let mut applied = 0usize;
@@ -561,9 +599,8 @@ fn apply_pointer_keyboard_tokens() {
                                 format!("{:.2}", sp)));
                 }
                 for (prop, val) in props {
-                    if Command::new("xinput")
-                        .args(["set-prop", id, prop, &val])
-                        .output().map(|o| o.status.success())
+                    if run_cmd("xinput", &["set-prop", id, prop, &val])
+                        .map(|o| o.status.success())
                         .unwrap_or(false)
                     {
                         applied += 1;
@@ -572,18 +609,17 @@ fn apply_pointer_keyboard_tokens() {
                 for (prop, values) in &choices {
                     let mut args = vec!["set-prop", id.as_str(), prop];
                     args.extend(values.iter().copied());
-                    if Command::new("xinput").args(&args)
-                        .output().map(|o| o.status.success())
+                    if run_cmd("xinput", &args)
+                        .map(|o| o.status.success())
                         .unwrap_or(false)
                     {
                         applied += 1;
                     }
                 }
                 for (prop, on) in &toggles {
-                    if Command::new("xinput")
-                        .args(["set-prop", id, prop,
+                    if run_cmd("xinput", &["set-prop", id, prop,
                                if *on { "1" } else { "0" }])
-                        .output().map(|o| o.status.success())
+                        .map(|o| o.status.success())
                         .unwrap_or(false)
                     {
                         applied += 1;
@@ -598,7 +634,7 @@ fn apply_pointer_keyboard_tokens() {
     let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));
     if let Some(choice) = kv.get("caps_remap").and_then(|v| v.as_str()) {
         if choice != "none" && !choice.is_empty() {
-            let pke = Command::new("xmodmap").arg("-pke").output()
+            let pke = run_cmd("xmodmap", &["-pke"])
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             // After a remap Caps_Lock may be gone from the
@@ -609,8 +645,8 @@ fn apply_pointer_keyboard_tokens() {
                 Some(exprs) => {
                     let mut ok = true;
                     for e in &exprs {
-                        ok &= Command::new("xmodmap").args(["-e", e])
-                            .output().map(|o| o.status.success())
+                        ok &= run_cmd("xmodmap", &["-e", e])
+                            .map(|o| o.status.success())
                             .unwrap_or(false);
                     }
                     markhor_core::log("markhor-session", &format!(
@@ -652,8 +688,7 @@ fn low_power_tick(latched: &mut bool) {
         true, percent, discharging, threshold, *latched);
     *latched = new_latch;
     if switch {
-        let r = Command::new("powerprofilesctl")
-            .args(["set", "power-saver"]).output();
+        let r = run_cmd("powerprofilesctl", &["set", "power-saver"]);
         let ok = r.map(|o| o.status.success()).unwrap_or(false);
         println!("LOW_POWER_SWITCH percent={} threshold={} ok={}",
                  percent, threshold, ok);
@@ -670,9 +705,7 @@ fn apply_sound_tokens() {
         .get("bell")
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
-    let _ = std::process::Command::new("xset")
-        .args(["b", if bell { "on" } else { "off" }])
-        .status();
+    let _ = run_cmd_status("xset", &["b", if bell { "on" } else { "off" }]);
     markhor_core::log("markhor-session", &format!("BELL_APPLIED {}", if bell { "on" } else { "off" }));
     // Batch 6 startup chime: off by default, played only
     // when the user opted in (sound.toml startup_chime).
@@ -746,7 +779,7 @@ fn apply_keyboard_layout() {
         ),
         Some(Ok(choice)) => {
             let args = markhor_session::login::setxkbmap_args(&choice);
-            match Command::new("setxkbmap").args(&args).output() {
+            match run_cmd_owned("setxkbmap", &args) {
                 Ok(o) if o.status.success() => {
                     println!("KEYBOARD_LAYOUT_APPLIED setxkbmap {}", args.join(" "));
                     markhor_core::log(
@@ -775,11 +808,15 @@ fn apply_keyboard_layout() {
     }
 }
 
-/// Apply the mac-style terminal profile (terminal.toml, v0.0.10
-/// H2) at login: renders the shipped xfce4-terminal template for
-/// the chosen profile into the account's terminal config. Values
-/// come from terminal.toml + the user's metrics override (the
-/// Settings path applies with the exact live metrics).
+/// Apply the mac-style terminal profile at login — ONLY on a
+/// fresh account, explicit terminal.toml `apply_profile =
+/// true` opt-in, or over Markhor-marked files (2026-12-29
+/// owner defect: this used to overwrite his existing XFCE
+/// terminal setup at every login). An existing unmarked
+/// terminalrc/xfconf channel is preserved byte-for-byte and
+/// logged as such. Values come from terminal.toml + the
+/// user's metrics override (the Settings path applies with
+/// the exact live metrics, under the same core decision).
 fn apply_terminal_tokens() {
     let cfg = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"));
     let profile = cfg.get("profile").and_then(|x| x.as_str()).unwrap_or("pro").to_string();
@@ -809,9 +846,18 @@ fn apply_terminal_tokens() {
         show_menubar,
     );
     if applied.is_empty() {
-        markhor_core::log("markhor-session", "TERMINAL_PROFILE_MISSING template not found");
+        match markhor_core::terminal_profile_decision() {
+            markhor_core::TerminalProfileDecision::PreserveExisting => {
+                markhor_core::log("markhor-session",
+                    "TERMINAL_PROFILE_PRESERVED existing user terminal/XFCE config left untouched (set terminal.toml apply_profile=true to opt in)");
+            }
+            _ => {
+                markhor_core::log("markhor-session", "TERMINAL_PROFILE_MISSING template not found");
+            }
+        }
     } else {
-        markhor_core::log("markhor-session", &format!("TERMINAL_PROFILE_APPLIED profile={}", applied));
+        markhor_core::log("markhor-session", &format!("TERMINAL_PROFILE_APPLIED profile={} decision={:?}",
+            applied, markhor_core::terminal_profile_decision()));
     }
 }
 
@@ -992,8 +1038,7 @@ fn polkit_agent_supervisor(
             if fail_reason.is_empty() {
                 fail_reason = "registration timed out".into();
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             markhor_core::log(
                 "markhor-session",
                 &format!(
@@ -1270,12 +1315,9 @@ fn sweep_session_apps(reason: &str) -> usize {
         if targets.is_empty() {
             return;
         }
-        let mut cmd = Command::new("kill");
-        cmd.arg(sig);
-        for pid in targets {
-            cmd.arg(pid.to_string());
-        }
-        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut args: Vec<String> = vec![sig.to_string()];
+        args.extend(targets.iter().map(|pid| pid.to_string()));
+        let _ = run_cmd_owned("kill", &args);
     };
     signal("-TERM", &pids);
     // Grace period: apps exit on SIGTERM/display loss in well
@@ -1445,13 +1487,12 @@ fn main() {
         let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));
         let delay = kv.get("repeat_delay").and_then(|v| v.as_i64()).unwrap_or(500);
         let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
-        let _ = Command::new("xset")
-            .args(["r", "rate", &delay.to_string(), &rate.to_string()])
-            .status();
+        let _ = run_cmd("xset",
+            &["r", "rate", &delay.to_string(), &rate.to_string()]);
         let mv = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
         let speed = mv.get("pointer_speed").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.5, 2.0);
         let num = (speed * 20.0).round() as i32;
-        let _ = Command::new("xset").args(["m", &format!("{}/20", num), "4"]).status();
+        let _ = run_cmd("xset", &["m", &format!("{}/20", num), "4"]);
         markhor_core::log("markhor-session", &format!("applied xset r rate {} {} and xset m {}/20 (pointer_speed {})", delay, rate, num, speed));
     }
 
@@ -1594,8 +1635,7 @@ fn main() {
             let mut map = state.lock().unwrap();
             for (_, mut r) in map.drain() {
                 if let Some(child) = r.child.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap(child);
                 }
             }
             drop(map);
@@ -1632,8 +1672,7 @@ fn main() {
                     let mut map = state.lock().unwrap();
                     for (_, mut r) in map.drain() {
                         if let Some(child) = r.child.as_mut() {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_and_reap(child);
                         }
                     }
                     drop(map);
@@ -1669,8 +1708,7 @@ fn main() {
                     false
                 }
                 Ok(None) if started.elapsed() >= markhor_session::alarm::CHECK_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap(child);
                     if alarm_error_logged.insert(name) {
                         markhor_core::log(
                             "markhor-session",
@@ -1723,11 +1761,10 @@ fn main() {
                         let saver_running = saver_child.is_some() || proc_running("markhor-saver");
                         if lock_min > 0.0 && idle_s >= lock_min * 60.0 && !lock_running {
                             if let Some(mut c) = saver_child.take() {
-                                let _ = c.kill();
-                                let _ = c.wait();
+                                kill_and_reap(&mut c);
                             }
                             if proc_running("markhor-saver") {
-                                let _ = Command::new("pkill").arg("-x").arg("markhor-saver").status();
+                                let _ = run_cmd("pkill", &["-x", "markhor-saver"]);
                             }
                             lock_child = spawn_idle("markhor-lock");
                             if lock_child.is_some() {

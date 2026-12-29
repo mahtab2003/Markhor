@@ -184,6 +184,102 @@ pub fn log(component: &str, msg: &str) {
     eprintln!("[{}] {}", component, msg);
 }
 
+/// Default bound for a probe/helper subprocess (2026-12-29
+/// hang-resilience round): nmcli/bluetoothctl/pactl/xfconf-query
+/// and friends talk to D-Bus daemons that can wedge; an
+/// unbounded `.output()` on one of them used to be able to
+/// stall session start / a Settings paint forever. Every
+/// blocking subprocess in core/session goes through
+/// `run_command_timeout` (or a spawn, which never waits).
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Run `cmd` to completion, capturing stdout+stderr, killing
+/// it after `timeout`. Reader threads drain both pipes while
+/// we poll, so a chatty child cannot deadlock on a full pipe
+/// buffer (the naive poll-then-wait_with_output shape can).
+/// Timeout is an io error of kind TimedOut naming the bound;
+/// callers already treat any Err as "probe unavailable".
+pub fn run_command_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // Own process group: on timeout the whole tree dies.
+        // Killing only the direct child left grandchildren
+        // (sh -c 'sleep …', dbus helpers) holding the pipes,
+        // and joining the reader threads then blocked for
+        // the grandchild's whole lifetime (proved by test).
+        .process_group(0);
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
+        (true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
+        (false, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
+    ];
+    for (is_out, pipe) in pipes {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send((is_out, buf));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    // SIGKILL the group, reap the child, and
+                    // return WITHOUT joining readers: a
+                    // grandchild that escaped the group could
+                    // still hold a pipe, and the caller must
+                    // never wait on it.
+                    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+                    unsafe { kill(-pid, 9); }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    };
+    // Collect pipes with a short grace: a backgrounded
+    // grandchild inheriting stdout must not hang us either.
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok((true, buf)) => stdout = buf,
+            Ok((false, buf)) => stderr = buf,
+            Err(_) => break,
+        }
+    }
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// Convenience: program + args, bounded by COMMAND_TIMEOUT.
+pub fn command_output_timeout(
+    program: &str,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    run_command_timeout(
+        std::process::Command::new(program).args(args),
+        COMMAND_TIMEOUT,
+    )
+}
+
 /// A shipped asset group directory ("terminal", "shell", ...):
 /// the installed package data first, then the repo assets next to
 /// the running executable / cwd (development), mirroring the
@@ -310,6 +406,10 @@ pub fn merge_xfconf_xml(existing: &str, props: &[XfconfProp]) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<channel name=\"xfce4-terminal\" version=\"1.0\">\n",
     );
+    // Managed marker (2026-12-29): proves a later login may
+    // re-apply over this channel; a channel without it is the
+    // user's own XFCE setup and is never overwritten.
+    out.push_str(&format!("  <!-- {} -->\n", TERMINAL_MANAGED_MARKER));
     for line in kept {
         out.push_str(&line);
         out.push('\n');
@@ -326,21 +426,140 @@ pub fn merge_xfconf_xml(existing: &str, props: &[XfconfProp]) -> String {
     out
 }
 
-/// Apply the mac-style terminal profile (v0.0.10, H2): render the
-/// shipped xfce4-terminal template for `profile` ("pro" | "basic")
-/// into ~/.config/xfce4/terminal/terminalrc (older
-/// xfce4-terminal) AND the xfconf channel xfce4-terminal
-/// (>= 1.1, v0.0.54 — per-channel XML merged with the user's
-/// other properties, plus live xfconf-query sets when a session
-/// bus is present so a running xfconfd/terminal picks it up),
-/// and maintain the Markhor-marked padding block in
-/// ~/.config/gtk-3.0/gtk.css. `show_menubar` is the
-/// terminal.toml token (default false: macOS Terminal has no
-/// in-window menubar). Called by markhor-session at login and by
-/// Settings when the profile changes — i.e. only ever inside
-/// the Markhor session's account scope; no other application
-/// config is touched. Returns the profile applied, or "" when
-/// the template is missing.
+/// Marker written into every terminal config file Markhor
+/// creates/replaces (terminalrc comment, xfconf XML comment).
+/// Its presence is the ONLY proof a file is Markhor-managed
+/// and may be re-applied over at login (2026-12-29 owner
+/// defect: Markhor overwrote his existing XFCE terminal
+/// setup at every login). Files written by older builds have
+/// no marker and are therefore treated as the user's own —
+/// preserved, never touched again without explicit opt-in.
+pub const TERMINAL_MANAGED_MARKER: &str = "markhor-managed-terminal-profile v1";
+
+/// Whether the terminal profile may be written at all, and
+/// why. `PreserveExisting` is the default for any account
+/// that already has a terminalrc and/or an xfce4-terminal
+/// xfconf channel without our marker: that is the user's
+/// own XFCE setup, and Markhor leaves it byte-for-byte
+/// untouched (no terminalrc, no xfconf, no gtk.css block,
+/// no live xfconf-query).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalProfileDecision {
+    /// Neither terminalrc nor the xfconf channel exists:
+    /// a fresh account, safe to create the profile.
+    Fresh,
+    /// Explicit opt-in: `apply_profile = true` in Markhor's
+    /// own terminal.toml (set by a Settings action).
+    OptIn,
+    /// Existing file(s) carry our managed marker.
+    Managed,
+    /// Existing unmarked user config: never overwrite.
+    PreserveExisting,
+}
+
+fn terminal_paths(
+    home: &std::path::Path,
+    xdg_config: &std::path::Path,
+) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        home.join(".config/xfce4/terminal/terminalrc"),
+        xdg_config.join("xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml"),
+        home.join(".config/gtk-3.0/gtk.css"),
+    )
+}
+
+fn xdg_config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
+/// Explicit opt-in token: terminal.toml `apply_profile = true`.
+/// Absent/false/unreadable is NOT consent.
+pub fn terminal_profile_opt_in() -> bool {
+    read_toml_json(&config_file("terminal.toml"))
+        .get("apply_profile")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Pure decision over explicit paths (unit-tested).
+pub fn terminal_profile_decision_in(
+    home: &std::path::Path,
+    xdg_config: &std::path::Path,
+    opt_in: bool,
+) -> TerminalProfileDecision {
+    if opt_in {
+        return TerminalProfileDecision::OptIn;
+    }
+    let (terminalrc, xml, _) = terminal_paths(home, xdg_config);
+    let state = |path: &std::path::Path| -> Option<bool> {
+        // None = absent, Some(true) = managed, Some(false) = user's.
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.contains(TERMINAL_MANAGED_MARKER))
+    };
+    match (state(&terminalrc), state(&xml)) {
+        (None, None) => TerminalProfileDecision::Fresh,
+        // One managed file + the other absent: ours to maintain.
+        (Some(true), None) | (None, Some(true)) | (Some(true), Some(true)) => {
+            TerminalProfileDecision::Managed
+        }
+        // Any unmarked existing file is the user's setup.
+        _ => TerminalProfileDecision::PreserveExisting,
+    }
+}
+
+/// Decision for this account right now (session logging).
+pub fn terminal_profile_decision() -> TerminalProfileDecision {
+    terminal_profile_decision_in(&home_dir(), &xdg_config_dir(), terminal_profile_opt_in())
+}
+
+/// First-time timestamped backup of a file we are about to
+/// replace/modify: `<name>.<epoch-secs>.markhor-backup`
+/// beside the original. Only the FIRST backup is ever made
+/// (a later opt-in re-apply must not bury the original user
+/// config under newer copies, and the pristine copy is the
+/// one that matters). Returns the backup path when made.
+fn backup_once(path: &std::path::Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let prefix = format!("{}.", name);
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&prefix) && n.ends_with(".markhor-backup") {
+                return None; // first backup already exists
+            }
+        }
+    }
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dest = parent.join(format!("{}.{}.markhor-backup", name, epoch));
+    std::fs::copy(path, &dest).ok().map(|_| dest)
+}
+
+/// Apply the mac-style terminal profile — ONLY when
+/// `terminal_profile_decision` allows it (fresh account,
+/// explicit `apply_profile = true` opt-in in terminal.toml,
+/// or files already carrying our managed marker). An
+/// existing unmarked terminalrc / xfconf channel is the
+/// user's own XFCE setup and is left completely untouched:
+/// this function returns "" and writes nothing (2026-12-29
+/// owner defect — it previously overwrote all three files
+/// at every login). Any existing file an allowed apply does
+/// replace/modify first gets a one-time timestamped
+/// `.markhor-backup`. gtk.css only ever gains/updates the
+/// marked block, under the same decision. Live xfconf-query
+/// sets are timeout-bounded with an overall deadline so a
+/// wedged xfconfd cannot stall login. Returns the profile
+/// applied, or "" when preserved / template missing.
 pub fn apply_terminal_profile(
     profile: &str,
     font_family: &str,
@@ -351,16 +570,62 @@ pub fn apply_terminal_profile(
     show_menubar: bool,
 ) -> String {
     let Some(dir) = asset_dir("terminal") else { return String::new() };
-    let tmpl_path = dir.join(format!("{}.terminalrc", profile));
+    apply_terminal_profile_in(
+        &home_dir(),
+        &xdg_config_dir(),
+        &dir,
+        terminal_profile_opt_in(),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+        profile,
+        font_family,
+        font_size,
+        darkness,
+        cursor_blink,
+        pad_px,
+        show_menubar,
+    )
+}
+
+/// Path-explicit core of `apply_terminal_profile` (tests).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_terminal_profile_in(
+    home: &std::path::Path,
+    xdg_config: &std::path::Path,
+    asset_terminal_dir: &std::path::Path,
+    opt_in: bool,
+    live_xfconf: bool,
+    profile: &str,
+    font_family: &str,
+    font_size: f64,
+    darkness: f64,
+    cursor_blink: bool,
+    pad_px: i32,
+    show_menubar: bool,
+) -> String {
+    if terminal_profile_decision_in(home, xdg_config, opt_in)
+        == TerminalProfileDecision::PreserveExisting
+    {
+        return String::new();
+    }
+    let tmpl_path = asset_terminal_dir.join(format!("{}.terminalrc", profile));
     let Ok(tmpl) = std::fs::read_to_string(&tmpl_path) else { return String::new() };
-    let rendered = tmpl
-        .replace("%FONT%", &format!("{} {}", font_family, font_size as i32))
-        .replace("%DARKNESS%", &format!("{:.3}", darkness.clamp(0.30, 1.0)))
-        .replace("%BLINK%", if cursor_blink { "TRUE" } else { "FALSE" })
-        .replace("%MENUBAR%", if show_menubar { "TRUE" } else { "FALSE" });
-    let cfg_dir = home_dir().join(".config/xfce4/terminal");
-    let _ = std::fs::create_dir_all(&cfg_dir);
-    if std::fs::write(cfg_dir.join("terminalrc"), &rendered).is_err() {
+    let rendered = format!(
+        "# {}\n# Written by Markhor only on a fresh account, explicit\n\
+         # terminal.toml apply_profile=true opt-in, or over this\n\
+         # marked file. Delete the marker line to take the file\n\
+         # back: Markhor will then never overwrite it.\n{}",
+        TERMINAL_MANAGED_MARKER,
+        tmpl.replace("%FONT%", &format!("{} {}", font_family, font_size as i32))
+            .replace("%DARKNESS%", &format!("{:.3}", darkness.clamp(0.30, 1.0)))
+            .replace("%BLINK%", if cursor_blink { "TRUE" } else { "FALSE" })
+            .replace("%MENUBAR%", if show_menubar { "TRUE" } else { "FALSE" })
+    );
+    let (terminalrc, xml_path, css_path) = terminal_paths(home, xdg_config);
+    if let Some(parent) = terminalrc.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    backup_once(&terminalrc);
+    if std::fs::write(&terminalrc, &rendered).is_err() {
         return String::new();
     }
     // xfconf channel (xfce4-terminal >= 1.1). The tab command
@@ -369,7 +634,7 @@ pub fn apply_terminal_profile(
     let launcher = if installed.is_file() {
         installed
     } else {
-        let cand = dir.join("markhor-terminal");
+        let cand = asset_terminal_dir.join("markhor-terminal");
         if cand.is_absolute() {
             cand
         } else {
@@ -380,22 +645,27 @@ pub fn apply_terminal_profile(
     };
     let tab_command = format!("{} --tab-shell", launcher.display());
     let props = terminal_xfconf_props(&rendered, &tab_command);
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home_dir().join(".config"));
-    let xml_dir = xdg_config.join("xfce4/xfconf/xfce-perchannel-xml");
-    let _ = std::fs::create_dir_all(&xml_dir);
-    let xml_path = xml_dir.join("xfce4-terminal.xml");
+    if let Some(parent) = xml_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    backup_once(&xml_path);
     let existing = std::fs::read_to_string(&xml_path).unwrap_or_default();
     let _ = std::fs::write(&xml_path, merge_xfconf_xml(&existing, &props));
     // Live-apply through xfconf-query when a session bus exists
     // (it dbus-activates xfconfd; without a bus it would only
     // fail, and the XML above covers the next xfconfd start).
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+    // Bounded per call AND overall: a wedged xfconfd costs at
+    // most ~3 s of the login side thread, never a hang.
+    if live_xfconf {
+        let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
         for p in &props {
-            let _ = std::process::Command::new("xfconf-query")
-                .args([
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                log("markhor-core", "TERMINAL_XFCONF_LIVE_TIMEOUT remaining props skipped (XML written)");
+                break;
+            }
+            let _ = run_command_timeout(
+                std::process::Command::new("xfconf-query").args([
                     "-c",
                     "xfce4-terminal",
                     "-p",
@@ -405,17 +675,17 @@ pub fn apply_terminal_profile(
                     p.ty,
                     "-s",
                     &p.value,
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+                ]),
+                remaining.min(std::time::Duration::from_millis(500)),
+            );
         }
     }
     // Padding: a marked block inside the user's gtk.css (created
-    // when absent; only the marked block is ever rewritten).
-    let gtk_dir = home_dir().join(".config/gtk-3.0");
-    let _ = std::fs::create_dir_all(&gtk_dir);
-    let css_path = gtk_dir.join("gtk.css");
+    // when absent; only the marked block is ever rewritten, and
+    // only under the same fresh/opt-in/managed decision above).
+    if let Some(parent) = css_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let block = format!(
         "/* markhor-terminal begin */\nvte-terminal, .terminal-screen {{ padding: {}px; }}\n/* markhor-terminal end */\n",
         pad_px.max(0)
@@ -429,7 +699,10 @@ pub fn apply_terminal_profile(
     } else {
         format!("{}\n{}", existing.trim_end(), block)
     };
-    let _ = std::fs::write(&css_path, next);
+    if next != existing {
+        backup_once(&css_path);
+        let _ = std::fs::write(&css_path, next);
+    }
     profile.to_string()
 }
 
@@ -695,7 +968,7 @@ pub mod probe {
         // possible at all (system bus + nmcli).
         let mut managed = "host".to_string();
         if system_bus_present() && cmd_exists("nmcli") {
-            if let Ok(out) = std::process::Command::new("nmcli").args(["-t", "-f", "DEVICE,STATE", "device", "status"]).output() {
+            if let Ok(out) = crate::command_output_timeout("nmcli", &["-t", "-f", "DEVICE,STATE", "device", "status"]) {
                 let text = String::from_utf8_lossy(&out.stdout);
                 if text.lines().any(|l| l.starts_with(&format!("{}:", iface))) {
                     managed = "NetworkManager".to_string();
@@ -705,7 +978,7 @@ pub mod probe {
         // SSID via iw when present (read-only query).
         let mut ssid = String::new();
         if cmd_exists("iw") {
-            if let Ok(out) = std::process::Command::new("iw").args(["dev", &iface, "info"]).output() {
+            if let Ok(out) = crate::command_output_timeout("iw", &["dev", &iface, "info"]) {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     if let Some(s) = line.trim().strip_prefix("ssid ") {
                         ssid = s.trim().to_string();
@@ -745,7 +1018,7 @@ pub mod probe {
         if let Some(first) = controllers.into_iter().next() {
             let mut powered: Option<bool> = None;
             if system_bus_present() && cmd_exists("bluetoothctl") {
-                if let Ok(out) = std::process::Command::new("bluetoothctl").arg("show").output() {
+                if let Ok(out) = crate::command_output_timeout("bluetoothctl", &["show"]) {
                     let text = String::from_utf8_lossy(&out.stdout);
                     if text.contains("Powered: yes") {
                         powered = Some(true);
@@ -805,10 +1078,10 @@ pub mod probe {
 
     pub fn sound_at(asound_cards: &Path) -> Probe {
         if cmd_exists("pactl") {
-            if let Ok(out) = std::process::Command::new("pactl")
-                .args(["get-sink-volume", "@DEFAULT_SINK@"])
-                .output()
-            {
+            if let Ok(out) = crate::command_output_timeout(
+                "pactl",
+                &["get-sink-volume", "@DEFAULT_SINK@"],
+            ) {
                 if out.status.success() {
                     return Probe::Available(json!({
                         "backend": "PulseAudio/PipeWire",
@@ -834,9 +1107,7 @@ pub mod probe {
             let cards = parse_asound_cards(&text);
             if !cards.is_empty() {
                 let vol = if cmd_exists("amixer") {
-                    std::process::Command::new("amixer")
-                        .args(["get", "Master"])
-                        .output()
+                    crate::command_output_timeout("amixer", &["get", "Master"])
                         .ok()
                         .and_then(|o| parse_amixer(&String::from_utf8_lossy(&o.stdout)))
                 } else {
@@ -1016,7 +1287,13 @@ pub mod hw {
     }
 
     fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-        match std::process::Command::new(cmd).args(args).output() {
+        // Bounded (2026-12-29): nmcli/bluetoothctl/pactl talk
+        // to daemons that can wedge; 10 s covers a wifi scan
+        // or connect without ever hanging the caller forever.
+        match crate::run_command_timeout(
+            std::process::Command::new(cmd).args(args),
+            std::time::Duration::from_secs(10),
+        ) {
             Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
             Ok(o) => Err(format!("{} {} failed: {}", cmd, args.join(" "),
                 String::from_utf8_lossy(&o.stderr).trim().chars().take(160).collect::<String>())),
@@ -2534,6 +2811,138 @@ mod tests {
         // Empty existing file still yields a valid channel doc.
         let fresh = merge_xfconf_xml("", &props);
         assert!(fresh.contains("<channel name=\"xfce4-terminal\""));
+    }
+
+    // 2026-12-29 owner defect: Markhor overwrote his existing
+    // XFCE terminal setup at every login. The profile may now
+    // only land on a fresh account, explicit opt-in, or over
+    // our own marked files; anything else is byte-preserved.
+    fn terminal_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "markhor-terminal-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("pro.terminalrc"),
+            "[Configuration]\nColorForeground=#f5f5f7\nFont=%FONT%\n\
+             BackgroundDarkness=%DARKNESS%\nMiscCursorBlinks=%BLINK%\n\
+             MiscMenubarDefault=%MENUBAR%\n").unwrap();
+        (root, home, assets)
+    }
+
+    fn apply_in(home: &std::path::Path, assets: &std::path::Path, opt_in: bool) -> String {
+        apply_terminal_profile_in(
+            home, &home.join(".config"), assets, opt_in, false,
+            "pro", "DejaVu Sans Mono", 12.0, 0.72, true, 10, false)
+    }
+
+    #[test]
+    fn terminal_existing_user_config_untouched() {
+        let (root, home, assets) = terminal_fixture("preserve");
+        let (rc, xml, css) = terminal_paths(&home, &home.join(".config"));
+        std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(xml.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(css.parent().unwrap()).unwrap();
+        std::fs::write(&rc, "[Configuration]\nColorForeground=#mine\n").unwrap();
+        std::fs::write(&xml, "<channel name=\"xfce4-terminal\"><property name=\"color-foreground\" type=\"string\" value=\"#mine\"/></channel>\n").unwrap();
+        std::fs::write(&css, "/* my css */\n").unwrap();
+        assert_eq!(terminal_profile_decision_in(&home, &home.join(".config"), false),
+                   TerminalProfileDecision::PreserveExisting);
+        assert_eq!(apply_in(&home, &assets, false), "", "preserved = nothing applied");
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(),
+                   "[Configuration]\nColorForeground=#mine\n", "terminalrc byte-identical");
+        assert!(std::fs::read_to_string(&xml).unwrap().contains("#mine"),
+                "xfconf channel untouched");
+        assert_eq!(std::fs::read_to_string(&css).unwrap(), "/* my css */\n",
+                   "gtk.css untouched, no marked block appended");
+        // Only ONE of the pair existing is still the user's setup:
+        // xfconf-only (xfce4-terminal >= 1.1) must not gain a
+        // terminalrc, and terminalrc-only must not gain xfconf.
+        std::fs::remove_file(&rc).unwrap();
+        assert_eq!(apply_in(&home, &assets, false), "");
+        assert!(!rc.exists(), "no terminalrc created over xfconf-only setup");
+        std::fs::remove_file(&xml).unwrap();
+        std::fs::write(&rc, "[Configuration]\nColorForeground=#mine\n").unwrap();
+        assert_eq!(apply_in(&home, &assets, false), "");
+        assert!(!xml.exists(), "no xfconf created over terminalrc-only setup");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_fresh_account_gets_profile_then_managed() {
+        let (root, home, assets) = terminal_fixture("fresh");
+        let (rc, xml, css) = terminal_paths(&home, &home.join(".config"));
+        assert_eq!(terminal_profile_decision_in(&home, &home.join(".config"), false),
+                   TerminalProfileDecision::Fresh);
+        assert_eq!(apply_in(&home, &assets, false), "pro");
+        let rc_text = std::fs::read_to_string(&rc).unwrap();
+        assert!(rc_text.contains(TERMINAL_MANAGED_MARKER), "marker written: {rc_text}");
+        assert!(rc_text.contains("Font=DejaVu Sans Mono 12"));
+        assert!(std::fs::read_to_string(&xml).unwrap().contains(TERMINAL_MANAGED_MARKER));
+        assert!(std::fs::read_to_string(&css).unwrap().contains("markhor-terminal begin"));
+        // Second login: managed files may be re-applied (new pad),
+        // gtk.css keeps exactly one marked block.
+        assert_eq!(terminal_profile_decision_in(&home, &home.join(".config"), false),
+                   TerminalProfileDecision::Managed);
+        assert_eq!(apply_terminal_profile_in(
+            &home, &home.join(".config"), &assets, false, false,
+            "pro", "DejaVu Sans Mono", 12.0, 0.72, true, 4, false), "pro");
+        let css_text = std::fs::read_to_string(&css).unwrap();
+        assert_eq!(css_text.matches("markhor-terminal begin").count(), 1);
+        assert!(css_text.contains("padding: 4px"), "{css_text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_opt_in_applies_with_first_time_backup() {
+        let (root, home, assets) = terminal_fixture("optin");
+        let (rc, xml, css) = terminal_paths(&home, &home.join(".config"));
+        std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(xml.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(css.parent().unwrap()).unwrap();
+        std::fs::write(&rc, "USER-RC\n").unwrap();
+        std::fs::write(&xml, "USER-XML\n").unwrap();
+        std::fs::write(&css, "/* mine */\n").unwrap();
+        assert_eq!(apply_in(&home, &assets, true), "pro", "opt-in applies");
+        assert!(std::fs::read_to_string(&rc).unwrap().contains(TERMINAL_MANAGED_MARKER));
+        let backups = |path: &std::path::Path| -> Vec<String> {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::read_dir(path.parent().unwrap()).unwrap().flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&format!("{name}.")) && n.ends_with(".markhor-backup"))
+                .collect()
+        };
+        for (path, original) in [(&rc, "USER-RC\n"), (&xml, "USER-XML\n"), (&css, "/* mine */\n")] {
+            let b = backups(path);
+            assert_eq!(b.len(), 1, "one timestamped backup for {path:?}: {b:?}");
+            assert_eq!(std::fs::read_to_string(path.parent().unwrap().join(&b[0])).unwrap(),
+                       original, "backup holds the user's original");
+        }
+        // User gtk.css content survives beside the marked block.
+        assert!(std::fs::read_to_string(&css).unwrap().contains("/* mine */"));
+        // Re-apply under opt-in: still exactly one backup each
+        // (the pristine original is never buried).
+        assert_eq!(apply_in(&home, &assets, true), "pro");
+        assert_eq!(backups(&rc).len(), 1);
+        assert_eq!(backups(&xml).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn command_timeout_kills_hung_child_and_captures_output() {
+        let out = command_output_timeout("sh", &["-c", "printf hi; printf err >&2"]).unwrap();
+        assert_eq!(out.stdout, b"hi");
+        assert_eq!(out.stderr, b"err");
+        let t0 = std::time::Instant::now();
+        let err = run_command_timeout(
+            std::process::Command::new("sh").args(["-c", "sleep 30"]),
+            std::time::Duration::from_millis(200),
+        ).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5),
+                "hung child killed promptly, took {:?}", t0.elapsed());
     }
 
     #[test]
