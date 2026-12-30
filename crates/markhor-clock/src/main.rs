@@ -236,6 +236,34 @@ fn time_in(tz: &str) -> Option<(u32, u32, u32, String)> {
     }
 }
 
+/// Zone UTC offset in seconds via one `date +%z`.
+fn tz_offset(tz: &str) -> Option<i64> {
+    let out = std::process::Command::new("date")
+        .arg("+%z").env("TZ", tz).output().ok()?;
+    parse_offset(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+fn parse_offset(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') { return None; }
+    let h: i64 = s[1..3].parse().ok()?;
+    let m: i64 = s[3..5].parse().ok()?;
+    if h > 14 || m > 59 { return None; }
+    let v = h * 3600 + m * 60;
+    Some(if b[0] == b'-' { -v } else { v })
+}
+
+/// (h, m, s, weekday) for unix+offset. 1970-01-01 = Thursday
+/// (Monday-first index 3).
+fn time_from_offset(unix: i64, off: i64) -> (u32, u32, u32, String) {
+    let local = unix + off;
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    let wd = (days + 3).rem_euclid(7) as usize;
+    ((sod / 3600) as u32, ((sod % 3600) / 60) as u32,
+     (sod % 60) as u32, markhor_appkit::WEEKDAYS[wd].to_string())
+}
+
 /// S14-243: an alarm time as shown/edited — the chosen
 /// 12/24-hour format (panel.toml clock_24h via core).
 /// Storage stays canonical 24-hour HH:MM (fmt_time), so
@@ -452,7 +480,7 @@ struct Clock {
     sw_lap_top: i32,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
-    tz_cache: std::collections::HashMap<String, (i64, (u32, u32, u32, String))>,
+    tz_cache: std::collections::HashMap<String, (i64, i64)>, // tz -> (fetched_unix, offset_secs)
 }
 
 /// v0.0.81 Alarms list scrollbar. Audit: alarms were
@@ -1669,19 +1697,26 @@ impl Clock {
         }
     }
 
-    /// time_in cached per wall-clock second: the scene
-    /// painter may run the body once per repainted node, and
-    /// each uncached call is a `date` subprocess.
+    /// R22: measured 28 successful `date` execs in 3 s
+    /// (7 cities x per-second cache expiry) for as long as
+    /// Clock stayed open. Cache the zone OFFSET instead
+    /// (one `date +%z` per city per hour — DST transitions
+    /// are picked up within the hour) and derive h/m/s +
+    /// weekday in-process from unix time.
     fn time_in_cached(&mut self, tz: &str) -> Option<(u32, u32, u32, String)> {
-        let sec = markhor_appkit::now_unix();
-        if let Some((s, v)) = self.tz_cache.get(tz) {
-            if *s == sec {
-                return Some(v.clone());
+        let now = markhor_appkit::now_unix();
+        let fresh = self.tz_cache.get(tz)
+            .filter(|(fetched, _)| now - fetched < 3600)
+            .map(|(_, off)| *off);
+        let off = match fresh {
+            Some(o) => o,
+            None => {
+                let o = tz_offset(tz)?;
+                self.tz_cache.insert(tz.to_string(), (now, o));
+                o
             }
-        }
-        let v = time_in(tz)?;
-        self.tz_cache.insert(tz.to_string(), (sec, v.clone()));
-        Some(v)
+        };
+        Some(time_from_offset(now, off))
     }
 
     fn draw_world(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
@@ -2921,6 +2956,19 @@ println!("CLOCK_READY cities={} alarms={}", app.cities.len(), app.alarms.len());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tz_offset_math() {
+        assert_eq!(parse_offset("+0500"), Some(5 * 3600));
+        assert_eq!(parse_offset("-0530"), Some(-(5 * 3600 + 1800)));
+        assert_eq!(parse_offset("garbage"), None);
+        assert_eq!(parse_offset("+1560"), None);
+        // 2026-12-30 00:00 UTC = Wednesday.
+        let (h, mi, s, wd) = time_from_offset(1_798_588_800, 5 * 3600);
+        assert_eq!((h, mi, s, wd.as_str()), (5, 0, 0, "Wednesday"));
+        let (h, _, _, wd) = time_from_offset(1_798_588_800, -5 * 3600);
+        assert_eq!((h, wd.as_str()), (19, "Tuesday"));
+    }
 
     #[test]
     fn alarm_editor_parses_both_clock_formats() {

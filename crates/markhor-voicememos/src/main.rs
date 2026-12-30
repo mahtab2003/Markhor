@@ -159,6 +159,35 @@ fn export_memo(stem: &str, dest_dir: &std::path::Path) -> Result<std::path::Path
 }
 
 fn duration_of(path: &std::path::Path) -> f64 {
+    // R22: list_memos() ffprobed every memo on every
+    // refresh (N forks per repaint-triggering action).
+    // Cache by (path, size, mtime); a re-recorded file
+    // changes size/mtime and re-probes.
+    thread_local! {
+        static DUR_CACHE: std::cell::RefCell<std::collections::HashMap<
+            std::path::PathBuf, (u64, i64, f64)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let meta = std::fs::metadata(path).ok();
+    let key = meta.as_ref().map(|m| {
+        let mt = m.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64).unwrap_or(0);
+        (m.len(), mt)
+    });
+    if let Some((len, mt)) = key {
+        let hit = DUR_CACHE.with(|c| c.borrow().get(path)
+            .filter(|(l, t, _)| *l == len && *t == mt)
+            .map(|(_, _, d)| *d));
+        if let Some(d) = hit { return d; }
+        let d = duration_probe(path);
+        DUR_CACHE.with(|c| { c.borrow_mut().insert(path.to_path_buf(), (len, mt, d)); });
+        return d;
+    }
+    duration_probe(path)
+}
+
+fn duration_probe(path: &std::path::Path) -> f64 {
     let out = Command::new("ffprobe")
         .args(["-v", "quiet", "-print_format", "json", "-show_format", "--"])
         .arg(path)
@@ -1835,10 +1864,11 @@ fn main() {
         return;
     }
     if args.len() == 2 && args[1] == "--list" {
-        for memo in list_memos() {
+        let memos = list_memos();
+        for memo in &memos {
             println!("VOICEMEMOS_MEMO {} duration={:.1}", memo.name, memo.dur);
         }
-        println!("VOICEMEMOS_LIST_OK count={}", list_memos().len());
+        println!("VOICEMEMOS_LIST_OK count={}", memos.len());
         return;
     }
     if args.len() >= 5 && args[1] == "--trim" {
