@@ -99,6 +99,38 @@ impl Clipboard {
         self.win
     }
 
+    /// R27: atoms the watcher needs to classify a TARGETS
+    /// list it already fetched (one conversion, not three).
+    pub fn file_image_atoms(&self) -> [Atom; 3] {
+        [self.uri_list, self.gnome_files, self.png]
+    }
+
+    /// R27: get_text with a TARGETS list the caller already
+    /// has — the clipboard watcher polled has_files_or_image
+    /// (TARGETS) + get_text (TARGETS + UTF8) = 3 selection
+    /// conversions against the owner app every 750 ms,
+    /// forever, even when nothing changed.
+    pub fn get_text_with_targets(&self, conn: &Conn,
+                                 targets: Option<&[Atom]>)
+        -> Option<String>
+    {
+        if self.owner(conn) == 0 { return None; }
+        let has = |a: Atom| targets.map(|t| t.contains(&a));
+        for target in [self.utf8, self.text_plain_utf8, self.text_plain] {
+            if has(target) == Some(false) { continue; }
+            if let Some(t) = self.get_target(conn, target) {
+                return Some(t);
+            }
+            if targets.is_none() { return None; }
+        }
+        if has(u32::from(AtomEnum::STRING)) == Some(true) {
+            if let Some(b) = self.get_target_bytes(conn, u32::from(AtomEnum::STRING)) {
+                return Some(latin1_decode(&b));
+            }
+        }
+        None
+    }
+
     /// Current CLIPBOARD owner window (0 = nobody). Cheap
     /// round-trip; lets callers tell "foreign app holds
     /// something" from "clipboard is empty" (R7 stale-paste
@@ -467,20 +499,7 @@ impl Clipboard {
         // owners). Without TARGETS, UTF8_STRING only, so a
         // hung owner costs one wait, not three.
         let targets = self.targets(conn);
-        let has = |a: Atom| targets.as_ref().map(|t| t.contains(&a));
-        for target in [self.utf8, self.text_plain_utf8, self.text_plain] {
-            if has(target) == Some(false) { continue; }
-            if let Some(t) = self.get_target(conn, target) {
-                return Some(t);
-            }
-            if targets.is_none() { return None; }
-        }
-        if has(u32::from(AtomEnum::STRING)) == Some(true) {
-            if let Some(b) = self.get_target_bytes(conn, u32::from(AtomEnum::STRING)) {
-                return Some(latin1_decode(&b));
-            }
-        }
-        None
+        self.get_text_with_targets(conn, targets.as_deref())
     }
 }
 

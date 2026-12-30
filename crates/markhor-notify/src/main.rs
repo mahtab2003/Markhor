@@ -488,7 +488,9 @@ struct Daemon {
     /// R8: banners held by lock/Mission Deck/fullscreen,
     /// re-shown when the block clears (DND/Focus-held stay
     /// Center-only, like macOS).
-    held: Vec<(Notif, i32)>,
+    /// (notif, expire_ms, held_since) — R27 capped +
+    /// stale-held expiry (see show_banner / re-show).
+    held: Vec<(Notif, i32, std::time::Instant)>,
     center_grabbed: bool,
     /// v0.1.4 stage 2: Notice Center slide (entrance,
     /// closing, final x, y, width). Window move only —
@@ -704,35 +706,25 @@ impl Daemon {
         if self.banners.iter().any(|b| b.id == n.id) {
             self.dismiss_silent(n.id);
         }
-        // Flood guard: a chatty app could stack banners
-        // past the bottom of the screen. Cap visible
-        // banners; oldest non-critical goes first (it
-        // remains in history / Notice Center).
-        // R8: cap by screen fit as well as count — five
-        // tall banners on a 600px screen stacked past the
-        // bottom edge, unreachable (critical ones never
-        // expire). Oldest non-critical goes first.
-        let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let avail_h = sh as i32 - self.theme.metrics.panel_height - 24;
-        let (new_h, _) = self.banner_height(n);
-        while self.banners.len() >= 5
-            || (!self.banners.is_empty()
-                && self.banners.iter().map(|b| b.height + 10).sum::<i32>()
-                    + new_h > avail_h)
-        {
-            let victim = self.banners.iter()
-                .position(|b| b.notif.urgency < 2)
-                .unwrap_or(0);
-            let id = self.banners[victim].id;
-            self.dismiss_silent(id);
-        }
         if let Some(why) = self.banner_block() {
             if why == "lock" || n.urgency < 2 {
                 println!("BANNER_HELD id={} reason={} urgency={}", n.id, why, n.urgency);
                 // R8: re-show once the block clears instead
                 // of silently dropping to history-only.
-                self.held.retain(|(h, _)| h.id != n.id);
-                self.held.push((n.clone(), expire_ms));
+                self.held.retain(|(h, _, _)| h.id != n.id);
+                // R27: held was unbounded — a flood while
+                // locked grew memory and re-showed hundreds
+                // of stale banners at unlock. Cap 20,
+                // oldest non-critical dropped first (it is
+                // still in history).
+                while self.held.len() >= 20 {
+                    let victim = self.held.iter()
+                        .position(|(h, _, _)| h.urgency < 2)
+                        .unwrap_or(0);
+                    self.held.remove(victim);
+                }
+                self.held.push((n.clone(), expire_ms,
+                                std::time::Instant::now()));
                 return;
             }
         }
@@ -758,6 +750,31 @@ impl Daemon {
                     return;
                 }
             }
+        }
+        // R27: flood cap AFTER the hold checks — a
+        // DND/lock-held notification used to evict a
+        // visible banner even though it never showed.
+        // Flood guard: a chatty app could stack banners
+        // past the bottom of the screen. Cap visible
+        // banners; oldest non-critical goes first (it
+        // remains in history / Notice Center).
+        // R8: cap by screen fit as well as count — five
+        // tall banners on a 600px screen stacked past the
+        // bottom edge, unreachable (critical ones never
+        // expire). Oldest non-critical goes first.
+        let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let avail_h = sh as i32 - self.theme.metrics.panel_height - 24;
+        let (new_h, _) = self.banner_height(n);
+        while self.banners.len() >= 5
+            || (!self.banners.is_empty()
+                && self.banners.iter().map(|b| b.height + 10).sum::<i32>()
+                    + new_h > avail_h)
+        {
+            let victim = self.banners.iter()
+                .position(|b| b.notif.urgency < 2)
+                .unwrap_or(0);
+            let id = self.banners[victim].id;
+            self.dismiss_silent(id);
         }
         let idx = self.banners.len();
         let (bh, truncated) = self.banner_height(n);
@@ -1476,15 +1493,31 @@ impl NotifyService {
             replaces_id
         } else {
             let mut n = self.next_id.lock().unwrap();
-            *n += 1;
+            // R27: wrapping, never 0 (0 = no replacement).
+            *n = n.wrapping_add(1);
+            if *n == 0 { *n = 1; }
             *n
         };
-        record_seen_app(app_name);
+        // R27: bound + sanitise sender fields BEFORE
+        // strip_markup / seen-apps (cap_notif ran after:
+        // a MB app name landed in notify-apps.json, a MB
+        // body was markup-stripped whole).
+        let cap_in = |s: &str, max: usize| -> String {
+            s.chars().take(max)
+                .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+                .collect()
+        };
+        let app_name = cap_in(app_name, 128);
+        let summary = cap_in(summary, 2048);
+        let body = cap_in(body, 16384);
+        let actions: Vec<String> = actions.iter().take(16)
+            .map(|a| cap_in(a, 256)).collect();
+        record_seen_app(&app_name);
         let mut notif = Notif {
             id,
-            app: if app_name.is_empty() { "App".into() } else { app_name.into() },
-            summary: strip_markup(summary),
-            body: strip_markup(body),
+            app: if app_name.is_empty() { "App".into() } else { app_name },
+            summary: strip_markup(&summary),
+            body: strip_markup(&body),
             urgency: match hints.get("urgency") {
                 Some(zbus::zvariant::Value::U8(u)) => (*u).min(2),
                 Some(zbus::zvariant::Value::I32(u)) => (*u).clamp(0, 2) as u8,
@@ -1694,7 +1727,7 @@ fn main() {
                     }
                 }
                 Msg::Close(id) => {
-                    daemon.held.retain(|(h, _)| h.id != id);
+                    daemon.held.retain(|(h, _, _)| h.id != id);
                     daemon.dismiss(id, 3);
                 }
                 Msg::ToggleCenter => daemon.toggle_center(),
@@ -1714,7 +1747,17 @@ fn main() {
         // R8: held banners re-show when the block clears.
         if !daemon.held.is_empty() && daemon.banner_block().is_none() {
             let held = std::mem::take(&mut daemon.held);
-            for (n, expire) in held {
+            for (n, expire, since) in held {
+                // R27: a banner held past its own expiry
+                // (locked for an hour, expire 5 s) is stale
+                // news; history has it, don't re-banner it.
+                // Critical / never-expire still re-show.
+                let eff = effective_expire(expire, n.urgency);
+                if eff > 0 && since.elapsed().as_millis() as i64
+                    > (eff as i64).max(30_000) {
+                    println!("BANNER_HELD_EXPIRED id={}", n.id);
+                    continue;
+                }
                 println!("BANNER_UNHELD id={}", n.id);
                 daemon.show_banner(&n, expire);
             }

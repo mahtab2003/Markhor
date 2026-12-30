@@ -40,17 +40,25 @@ fn is_sensitive_owner(class: &str, instance: &str) -> bool {
     })
 }
 
-/// Current CLIPBOARD owner's (instance, class), if any.
-fn clipboard_owner_class(
-    conn: &markhor_x11::Conn,
-) -> Option<(String, String)> {
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    let atom = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
-    let owner = conn.get_selection_owner(atom).ok()?.reply().ok()?.owner;
-    if owner == 0 {
-        return None;
+/// R27: config cached by (mtime, len) — Config::load read
+/// + parsed clipboard.toml on every 750 ms poll.
+fn config_cached(
+    cache: &mut Option<((std::time::SystemTime, u64),
+                         markhor_core::clipboard::Config)>,
+) -> markhor_core::clipboard::Config {
+    let path = markhor_core::config_file("clipboard.toml");
+    let stamp = std::fs::metadata(&path).ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    if let (Some(stamp), Some((old, cfg))) = (stamp, cache.as_ref()) {
+        if *old == stamp {
+            return cfg.clone();
+        }
     }
-    Some(markhor_x11::window_class(conn, owner))
+    let cfg = markhor_core::clipboard::Config::load();
+    if let Some(stamp) = stamp {
+        *cache = Some((stamp, cfg.clone()));
+    }
+    cfg
 }
 
 fn now_secs() -> i64 {
@@ -163,13 +171,24 @@ fn main() {
 
     let mut last_seen: Option<String> = None;
     let mut last_sensitive = false;
+    // R27: owner-keyed caches. The old poll ran three
+    // selection conversions (TARGETS for files/image,
+    // TARGETS again + UTF8 in get_text), an intern_atom
+    // and a window_class lookup against the owner app
+    // every 750 ms forever. Now: TARGETS + class once per
+    // owner change, one text conversion per poll (a
+    // same-owner re-copy is only visible that way), config
+    // by mtime.
+    let mut cfg_cache = None;
+    let mut owner_cache: Option<(u32, bool, Option<Vec<u32>>)> = None;
     loop {
         // Drain our own selection events so requests aimed
         // at the helper window never pile up.
         while let Ok(Some(ev)) = conn.poll_for_event() {
             clip.handle_event(&conn, &ev);
         }
-        let cfg = markhor_core::clipboard::Config::load();
+        let cfg = config_cached(&mut cfg_cache);
+        let owner = clip.owner(&conn);
         // R7 preservation: X11 clipboard dies with its
         // owner. Copy text, close the app, paste failed
         // even though this watcher held the text. When the
@@ -178,7 +197,8 @@ fn main() {
         // history is paused/disabled), take ownership so
         // paste keeps working. Files/images are not
         // preserved (Minder's JSON covers files).
-        if clip.owner(&conn) == 0 {
+        if owner == 0 {
+            owner_cache = None;
             if cfg.recording() && !last_sensitive {
                 if let Some(text) = last_seen.clone().filter(|t| !t.is_empty()) {
                     clip.set_text(&conn, &text);
@@ -190,25 +210,34 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(750));
             continue;
         }
+        if owner_cache.as_ref().map(|(o, _, _)| *o) != Some(owner) {
+            let (instance, class) = markhor_x11::window_class(&conn, owner);
+            let sensitive = is_sensitive_owner(&class, &instance);
+            let targets = if owner == clip.window() {
+                None // our own preserved text: plain text
+            } else {
+                clip.targets(&conn)
+            };
+            owner_cache = Some((owner, sensitive, targets));
+        }
+        let (_, sensitive, targets) = owner_cache.clone().unwrap();
         // R7: a file/image copy also offers a text target
         // (the path list); recording that polluted history
-        // with paths and preserved them as "text".
-        let file_or_image = clip.has_files_or_image(&conn);
-        // §6.1 sensitive-owner exclusion: text copied from a
-        // password manager is never recorded (and last_seen
-        // tracks it so it is not recorded later either).
-        let sensitive = clipboard_owner_class(&conn)
-            .map(|(instance, class)| is_sensitive_owner(&class, &instance))
-            .unwrap_or(false);
+        // with paths and preserved them as "text". An owner
+        // that won't list TARGETS is assumed text (as
+        // has_files_or_image assumed pasteable).
+        let file_or_image = targets.as_ref().map(|t| {
+            clip.file_image_atoms().iter().any(|a| t.contains(a))
+        }).unwrap_or(false);
         if file_or_image {
             last_seen = None;
             last_sensitive = false;
         } else if sensitive {
             last_sensitive = true;
-            last_seen = clip.get_text(&conn);
+            last_seen = clip.get_text_with_targets(&conn, targets.as_deref());
         } else if cfg.recording() {
             last_sensitive = false;
-            match clip.get_text(&conn) {
+            match clip.get_text_with_targets(&conn, targets.as_deref()) {
                 // Owner holds no text (consumed cut, empty
                 // copy): forget, never resurrect stale text.
                 None => last_seen = None,
@@ -235,7 +264,7 @@ fn main() {
             // so resuming does not record stale text that
             // was copied while paused.
             last_sensitive = false;
-            last_seen = clip.get_text(&conn);
+            last_seen = clip.get_text_with_targets(&conn, targets.as_deref());
         }
         std::thread::sleep(std::time::Duration::from_millis(750));
     }

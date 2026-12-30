@@ -152,7 +152,11 @@ impl PasswordSheet {
                         }
                     }
                 }
-                markhor_appkit::edit_line(&mut self.value, &mut self.cursor, key);
+                // R27: cap the secret field (held key).
+                if self.value.chars().count() < 256
+                    || matches!(key, Key::Backspace | Key::Delete) {
+                    markhor_appkit::edit_line(&mut self.value, &mut self.cursor, key);
+                }
                 SheetOutcome::Pending
             }
         }
@@ -338,6 +342,14 @@ fn run_host(mut host: Host, title: &str) -> Option<String> {
 /// Spawn a sheet mode of this binary and collect its
 /// SHEET_RESULT (None = cancelled / failed).
 fn spawn_sheet(args: &[&str]) -> Option<String> {
+    // R27: one sheet at a time. Concurrent portal calls
+    // (two apps' file choosers, a pairing prompt over a
+    // password sheet) stacked modal windows racing for
+    // focus; later calls now queue behind the open sheet.
+    static SHEET_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _guard = SHEET_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock().unwrap_or_else(|e| e.into_inner());
     let exe = std::env::current_exe().ok()?;
     let out = std::process::Command::new(exe).args(args)
         .stdin(std::process::Stdio::null())
@@ -474,6 +486,13 @@ fn opt_filters(opts: &Options) -> Vec<(String, Vec<(u32, String)>)> {
 
 /// Panel SHEET_RESULT is a JSON path array (multiple);
 /// a plain string still parses as one path.
+/// R27: client titles go to argv + window title; bound.
+fn cap_title(title: &str) -> String {
+    let t: String = title.chars().take(256)
+        .map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if t.trim().is_empty() { "Open".into() } else { t }
+}
+
 fn result_paths(v: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(v)
         .unwrap_or_else(|_| vec![v.to_string()])
@@ -511,7 +530,7 @@ impl Portal {
         if opt_bool(&options, "directory") { flags.push("directory"); }
         markhor_core::log("markhor-portal", &format!(
             "PORTAL_OPEN_FILE title={:?} exts={:?} flags={:?}", title, exts, flags));
-        match spawn_sheet(&["--open-panel", title, &start, "",
+        match spawn_sheet(&["--open-panel", &cap_title(title), &start, "",
                             &exts.join(","), &flags.join(",")]) {
             Some(v) => (0, results_uris(&result_paths(&v))),
             None => (1, HashMap::new()),
@@ -532,7 +551,7 @@ impl Portal {
         };
         let name = opt_string(&options, "current_name");
         let exts = markhor_portal::filter_extensions(&opt_filters(&options));
-        match spawn_sheet(&["--save-panel", title, &start, &name,
+        match spawn_sheet(&["--save-panel", &cap_title(title), &start, &name,
                             &exts.join(",")]) {
             Some(v) => (0, results_uris(&result_paths(&v))),
             None => (1, HashMap::new()),
@@ -557,6 +576,12 @@ impl Portal {
             })
             .filter(|n| !n.is_empty() && n != "." && n != "..")
             .collect();
+        // R27: dedupe (duplicate names returned duplicate
+        // URIs for one file) and cap the batch.
+        let mut names = names;
+        names.sort();
+        names.dedup();
+        names.truncate(256);
         if names.is_empty() {
             return (2, HashMap::new());
         }
@@ -571,7 +596,7 @@ impl Portal {
         // S16-006: a FOLDER chooser (was a file open panel
         // whose chosen file was treated as a directory),
         // then one overwrite confirmation naming collisions.
-        let Some(v) = spawn_sheet(&["--open-panel", title, &start,
+        let Some(v) = spawn_sheet(&["--open-panel", &cap_title(title), &start,
                                     "", "", "directory"]) else {
             return (1, HashMap::new());
         };
@@ -660,9 +685,24 @@ struct PortalScreenshot;
 #[zbus::interface(name = "org.freedesktop.impl.portal.Screenshot")]
 impl PortalScreenshot {
     fn screenshot(&self, _handle: OwnedObjectPath, _app_id: &str,
-                  _parent: &str, _options: Options)
+                  _parent: &str, options: Options)
         -> (u32, HashMap<String, OwnedValue>)
     {
+        // R27: any portal client could screenshot silently
+        // (interactive option ignored). Confirm unless the
+        // client explicitly said interactive=false (the
+        // frontend's own consent flow).
+        let interactive = options.get("interactive")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(true);
+        if interactive {
+            match spawn_sheet(&["--confirm", "Share a screenshot?",
+                "An application is asking for a picture of your screen.",
+                "Share"]) {
+                Some(v) if v == "confirmed" => {}
+                _ => return (1, HashMap::new()),
+            }
+        }
         // Reuse markhor-screenshot's full-screen capture; the
         // file lands in the owner's screenshot folder.
         let exe = std::env::current_exe().ok()
@@ -699,18 +739,34 @@ impl PortalPrint {
         -> (u32, HashMap<String, OwnedValue>)
     {
         use std::os::fd::AsFd as _;
-        let mut file = std::fs::File::from(
+        let file = std::fs::File::from(
             fd.as_fd().try_clone_to_owned()
                 .unwrap_or_else(|_| {
                     std::fs::File::open("/dev/null").unwrap().into()
                 }));
-        let tmp = std::env::temp_dir()
-            .join(format!("markhor-portal-print-{}.pdf", std::process::id()));
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err()
-            || std::fs::write(&tmp, &buf).is_err()
-        {
-            return (2, HashMap::new());
+        // R27: was read_to_end (unbounded RAM from a
+        // client fd) into a predictable /tmp name
+        // (symlink-follow write). Stream with a cap into
+        // the runtime dir, create_new, owner-only.
+        let tmp = markhor_core::runtime_dir().join(format!(
+            "portal-print-{}-{}.pdf", std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0)));
+        let copied = (|| -> std::io::Result<u64> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true).create_new(true).mode(0o600)
+                .open(&tmp)?;
+            let mut limited = file.take(256 * 1024 * 1024 + 1);
+            std::io::copy(&mut limited, &mut out)
+        })();
+        match copied {
+            Ok(n) if n <= 256 * 1024 * 1024 => {}
+            _ => {
+                let _ = std::fs::remove_file(&tmp);
+                return (2, HashMap::new());
+            }
         }
         let r = spawn_sheet(&["--print-sheet",
             &tmp.to_string_lossy()]);

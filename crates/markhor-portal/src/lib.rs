@@ -33,6 +33,15 @@ pub fn path_to_uri(path: &std::path::Path) -> String {
 /// for page.html. Character classes (case pairs), braces
 /// ("*.{png,jpg}") and plain globs all parse here.
 pub fn glob_extensions(pat: &str) -> Vec<String> {
+    glob_extensions_depth(pat, 0)
+}
+
+fn glob_extensions_depth(pat: &str, depth: usize) -> Vec<String> {
+    // R27: nested braces recursed per brace — a portal
+    // client sending "*.{{{{…}}}}" overflowed the stack.
+    if depth > 4 || pat.len() > 512 {
+        return Vec::new();
+    }
     let pat = pat.trim();
     // One brace group: *.{png,jpg} / *.{[pP][nN][gG],jpg}
     if let (Some(o), Some(c)) = (pat.find('{'), pat.rfind('}')) {
@@ -40,7 +49,7 @@ pub fn glob_extensions(pat: &str) -> Vec<String> {
             let mut out = Vec::new();
             for alt in pat[o + 1..c].split(',') {
                 let expanded = format!("{}{}{}", &pat[..o], alt.trim(), &pat[c + 1..]);
-                for e in glob_extensions(&expanded) {
+                for e in glob_extensions_depth(&expanded, depth + 1) {
                     if !out.contains(&e) { out.push(e); }
                 }
             }
@@ -101,8 +110,9 @@ pub fn filter_extensions(
             exts.push(e);
         }
     };
-    for (_, rules) in filters {
-        for (kind, pat) in rules {
+    // R27: bound client-supplied filter volume.
+    for (_, rules) in filters.iter().take(64) {
+        for (kind, pat) in rules.iter().take(64) {
             match kind {
                 0 => {
                     for ext in glob_extensions(pat) {
@@ -132,6 +142,7 @@ pub fn filter_extensions(
             }
         }
     }
+    exts.truncate(64);
     exts
 }
 
@@ -154,7 +165,7 @@ pub fn accent_rgb(hex: &str) -> (f64, f64, f64) {
 pub fn secret_key(setting_name: &str, hints: &[String]) -> String {
     if let Some(h) = hints.first() {
         if !h.is_empty() {
-            return h.clone();
+            return h.chars().take(128).collect();
         }
     }
     match setting_name {
@@ -169,6 +180,13 @@ pub fn secret_key(setting_name: &str, hints: &[String]) -> String {
 /// Human label for an NM GetSecrets prompt from the
 /// connection dict: SSID (802-11-wireless ssid ay) wins,
 /// then connection id, then the setting name.
+fn cap_label(s: String) -> String {
+    // R27: SSID / connection id are attacker-adjacent
+    // strings shown in a sheet title and logged.
+    s.chars().take(64)
+        .map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 pub fn nm_prompt_label(
     connection: &HashMap<String, HashMap<String, zbus::zvariant::OwnedValue>>,
     setting_name: &str,
@@ -178,7 +196,7 @@ pub fn nm_prompt_label(
             if let Ok(bytes) = <Vec<u8>>::try_from(ssid.clone()) {
                 let s = String::from_utf8_lossy(&bytes).to_string();
                 if !s.is_empty() {
-                    return s;
+                    return cap_label(s);
                 }
             }
         }
@@ -187,12 +205,12 @@ pub fn nm_prompt_label(
         if let Some(id) = conn.get("id") {
             if let Ok(s) = <String>::try_from(id.clone()) {
                 if !s.is_empty() {
-                    return s;
+                    return cap_label(s);
                 }
             }
         }
     }
-    setting_name.to_string()
+    cap_label(setting_name.to_string())
 }
 
 pub fn home_dir() -> PathBuf {
@@ -260,5 +278,16 @@ mod tests {
     fn secret_keys() {
         assert_eq!(secret_key("802-11-wireless-security", &[]), "psk");
         assert_eq!(secret_key("vpn", &["token".into()]), "token");
+    }
+
+    #[test]
+    fn r27_glob_recursion_and_filter_volume_bounded() {
+        let deep = format!("*.{}png{}", "{".repeat(500), "}".repeat(500));
+        assert!(glob_extensions(&deep).is_empty());
+        assert_eq!(glob_extensions("*.{png,jpg}"), vec!["png", "jpg"]);
+        let many: Vec<(String, Vec<(u32, String)>)> = (0..500)
+            .map(|i| (format!("f{i}"), vec![(0, format!("*.e{i}"))]))
+            .collect();
+        assert!(filter_extensions(&many).len() <= 64);
     }
 }
