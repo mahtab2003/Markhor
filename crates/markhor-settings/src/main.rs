@@ -11269,7 +11269,8 @@ let mut bx = x;
                 // one switch per app markhor-notify has seen; consumers
                 // read notify.toml live.
                 let nv = cached_toml(&markhor_core::config_file("notify.toml"));
-                let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || nv.get("focus_mode").and_then(|v| v.as_str()) == Some("dnd");
                 let disabled: Vec<String> = nv
                     .get("disabled_apps")
                     .and_then(|v| v.as_array())
@@ -11489,8 +11490,9 @@ let mut bx = x;
                 // both) — and markhor-saver reads require_password when
                 // input wakes it.
                 let lv = cached_toml(&markhor_core::config_file("lock.toml"));
-                let lock_min = lv.get("lock_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let saver_min = lv.get("saver_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                // R8: absent = secure defaults (core), explicit 0 = Never.
+                let lock_min = markhor_core::lock_idle_minutes(&lv);
+                let saver_min = markhor_core::saver_idle_minutes(&lv);
                 let req_pw = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);
                 let fmt_min = |v: f64| -> String {
                     if v <= 0.0 {
@@ -11853,7 +11855,7 @@ let mut bx = x;
             }
             "screen-saver" => {
                 let lv = cached_toml(&markhor_core::config_file("lock.toml"));
-                let saver_min = lv.get("saver_idle_minutes").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let saver_min = markhor_core::saver_idle_minutes(&lv);
                 let req_pw = lv.get("require_password").and_then(|v| v.as_bool()).unwrap_or(true);
                 // v0.0.160: stepper column yields for the
                 // measured label (293 at font_size 17).
@@ -11888,7 +11890,8 @@ let mut bx = x;
                 // v0.0.232: Focus schedule (markhor-notify reads
                 // focus_schedule_* in notify.toml live).
                 let nv = cached_toml(&markhor_core::config_file("notify.toml"));
-                let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dnd = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || nv.get("focus_mode").and_then(|v| v.as_str()) == Some("dnd");
                 let sched = nv.get("focus_schedule_enabled")
                     .and_then(|v| v.as_bool()).unwrap_or(false);
                 let start = nv.get("focus_start_minutes")
@@ -13500,8 +13503,8 @@ let mut bx = x;
     /// modal (Apply/Cancel, cancel writes nothing).
     /// Honest scope, said on the page: this is
     /// Markhor's own lock screen; the LightDM greeter
-    /// before login is LightDM's, Markhor ships no
-    /// greeter of its own yet.
+    /// before login (markhor-greeter) is opt-in and the
+    /// page says so.
     fn page_login_screen(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
                          m: &markhor_theme::Metrics, t: &Theme) {
         let c = markhor_core::login::LoginCfg::load();
@@ -13829,7 +13832,9 @@ let mut bx = x;
             ("Lock screen after idle", "lock_idle_minutes", "lockidle"),
             ("Screen saver after idle", "saver_idle_minutes", "saveridle"),
         ] {
-            let val = lv.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let val = if key == "lock_idle_minutes" {
+                markhor_core::lock_idle_minutes(&lv)
+            } else { markhor_core::saver_idle_minutes(&lv) };
             self.row_label(ctx, x, y, m, t, label);
             self.button(ctx, x + 260, y, 30, "−", false,
                 &format!("{}:-", act), m, t);
@@ -19790,7 +19795,9 @@ let mut bx = x;
         } else if action.starts_with("lockidle:") || action.starts_with("saveridle:") {
             let key = if action.starts_with("lockidle:") { "lock_idle_minutes" } else { "saver_idle_minutes" };
             let lv = cached_toml(&markhor_core::config_file("lock.toml"));
-            let cur = lv.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur = if key == "lock_idle_minutes" {
+                markhor_core::lock_idle_minutes(&lv)
+            } else { markhor_core::saver_idle_minutes(&lv) };
             let next = step_idle_preset(cur, action.ends_with('+'));
             self.lock_toml_set(key, serde_json::json!(next));
             let label = if next <= 0.0 { "Never".to_string() } else { format!("{} min", next as i64) };
@@ -19877,7 +19884,21 @@ let mut bx = x;
             self.cfg_set("corners.toml", key, serde_json::json!(next));
             self.status = format!("Hot corner {}: {} (markhor-wm reads it live)", key.replace('_', " "), next);
         } else if action == "notif-dnd" {
-            let now = self.cfg_bool_toggle("notify.toml", "dnd", false);
+            // R8: keep focus_mode in sync (Control Center
+            // writes both; Settings wrote only the bool, so
+            // the two surfaces disagreed about DND state).
+            let nv = cached_toml(&markhor_core::config_file("notify.toml"));
+            let cur = nv.get("dnd").and_then(|v| v.as_bool()).unwrap_or(false)
+                || nv.get("focus_mode").and_then(|v| v.as_str()) == Some("dnd");
+            let now = !cur;
+            self.cfg_set("notify.toml", "dnd", serde_json::json!(now));
+            let mode = nv.get("focus_mode").and_then(|v| v.as_str())
+                .unwrap_or("").to_string();
+            if now {
+                self.cfg_set("notify.toml", "focus_mode", serde_json::json!("dnd"));
+            } else if mode == "dnd" {
+                self.cfg_set("notify.toml", "focus_mode", serde_json::json!(""));
+            }
             self.status = format!("Do Not Disturb {}", if now { "on" } else { "off" });
         } else if action == "focus-schedule" {
             let now = self.cfg_bool_toggle(

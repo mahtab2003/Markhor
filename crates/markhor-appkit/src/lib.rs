@@ -743,6 +743,21 @@ impl Keymap {
     pub fn keysym(&self, detail: u8, state: u16) -> u32 {
         let idx = (detail as usize).saturating_sub(self.min_keycode as usize);
         let shift = state & 1 != 0;
+        // R8: keypad keys carry nav keysyms at level 0 and
+        // digits at level 1; NumLock (Mod2) selects digits,
+        // Shift+NumLock inverts (XKB keypad behaviour).
+        // Ignoring Mod2 meant numpad digits typed nothing
+        // anywhere — including the lock screen password.
+        let base = self.keysyms.get(idx * self.per).copied().unwrap_or(0);
+        if self.per > 1 && (0xff95..=0xff9f).contains(&base) {
+            let numlock = state & 0x10 != 0;
+            if numlock != shift {
+                let digit = self.keysyms.get(idx * self.per + 1)
+                    .copied().unwrap_or(0);
+                if digit != 0 { return digit; }
+            }
+            return base;
+        }
         // S12-013: AltGr (Mod5, 0x80) selects levels 2/3 —
         // where European layouts keep @ € { } and accents.
         let level = if state & 0x80 != 0 && self.per > 2 {
@@ -2451,6 +2466,17 @@ mod tests {
         assert!((short - ada).abs() <= 1.0, "short {short} natural {ada}");
         assert_eq!(heading_box(&ctx, 0, 0, 0, &m, &t, long), 0.0);
         assert_eq!(heading_box(&ctx, 0, 0, -50, &m, &t, long), 0.0);
+    }
+
+    #[test]
+    fn keymap_numlock_selects_keypad_digits() {
+        // One keycode (min 8): KP_End / KP_1 levels.
+        let km = Keymap { min_keycode: 8, per: 2,
+            keysyms: vec![0xff9c, 0xffb1] };
+        assert_eq!(km.decode(8, 0), Some(Key::End));
+        assert_eq!(km.decode(8, 0x10), Some(Key::Char('1')));
+        // Shift+NumLock inverts back to navigation.
+        assert_eq!(km.decode(8, 0x11), Some(Key::End));
     }
 
     #[test]

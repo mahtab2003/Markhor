@@ -23465,3 +23465,91 @@ while history recording is on; events queued during a
 hung owner's 400 ms conversion wait are still dropped by
 the pump. Nothing installed on the owner's laptop or
 .67; no bump/release/announcement; X11 only.
+
+## Refinement R8 — notifications + lock/login + first-run (2026-12-30, dev, no bump)
+
+Notifications: Notice Center window was 380 px while its
+paint/scrollbar geometry used 360 — a 20 px unpainted strip
+and the scrollbar thumb (x=370) sat outside its own press
+hit-test, so drag/track-click were dead; unified at 380
+(drag proven offset 0→5). Notification ids restarted at 1
+after a daemon restart and collided with persisted history,
+deleting the old entry; seeded past history max. Clear All
+left live banners up; banners now own their notification
+(transient ones are banner-only, never recorded) and Clear
+All dismisses them. Center cards were inert — click now
+invokes the default action and removes the entry. Banners
+held by lock/Mission Deck/fullscreen were dropped to
+history-only; they re-show when the block clears (DND/Focus
+stay Center-only). Hover pauses banner expiry. Stack cap is
+screen-fit as well as count (tall banners ran off a 600 px
+screen). Hints honoured: transient, suppress-sound,
+desktop-entry icon fallback; history entries carry epoch and
+old ones are dated in the Center; Focus modes are named in
+the Center header, and Settings' DND toggle now syncs
+focus_mode with Control Center instead of disagreeing.
+
+Lock/login: the lock typed passwords through a hardcoded
+US-evdev table — wrong characters on AZERTY/QWERTZ/Urdu
+layouts, Caps Lock case ignored, numpad digits dropped,
+Ctrl/Alt combos inserted letters. It now decodes through
+the server keymap (appkit Keymap also learned NumLock level
+selection — numpad digits typed nothing shell-wide).
+unix_chkpwd fallback ran on ANY PAM failure, bypassing
+faillock/expired-account refusal; fallback is now only for
+a broken PAM service. The "login" PAM fallback's pam_nologin
+refused correct passwords for an already-logged-in user
+(proven in this VM); common-auth is used when the shipped
+markhor service is absent. Power buttons need a confirming
+second click and report real systemctl failure async. A
+failed keyboard grab is retried instead of silently
+accepted; resolution/monitor changes while locked resize
+the cover. Saver dismiss was fail-open (desktop exposed
+150 ms, spawn failure returned to the unlocked session);
+it now stays up until markhor-lock is running, and motion
+jitter no longer accumulates forever. Nothing listened for
+suspend: Sleep resumed into the unlocked session and
+loginctl lock-session did nothing — markhor-session now
+holds a logind delay inhibitor, locks on PrepareForSleep
+and on the session Lock signal (require_password honoured).
+Greeter: "Other…" manual login exists when LightDM allows
+it (a user missing from the list could not log in), user
+chips wrap at four per row, first interaction cancels the
+autologin timer, keymap decoding as the lock. Greeter stays
+opt-in, never switched by the package.
+
+First-run: there was no welcome/setup and fresh defaults
+were saver Never + idle-lock Never. markhor-welcome shows
+once on a fresh profile only (existing profiles get the
+marker silently): appearance Light/Dark/Auto, idle-lock
+choice, honest defaults summary; size adapts so Get Started
+is not under the Dock at 1024x600 (measured defect in
+proof). Absent lock.toml keys now default saver 5 min /
+lock 15 min / require password (explicit 0 = Never still
+honoured) across session, Settings and welcome via shared
+markhor-core helpers.
+
+Verified: 834 tests passed / 1 failed — the failure is
+R6's read-only-dir write test, untestable as root in this
+VM (uid 0 ignores the read-only bit; untouched crate),
+0 warnings, explicit workspace build. Audits
+privacy/hardcoded/settings-wiring/text-scale OK. Xvfb
+proofs (demo Alex, real PAM password): 1024x600 light
+comp-off — fresh-profile welcome, marker + seeded
+lock.toml (15/5/require), banners, Notice Center, DND held
++ header, lock wrong-password message, power-confirm arm,
+unlock with Caps-Lock letter + numpad digits, saver→lock→
+unlock. 1600x900 dark comp-on — 14 notifications, Center
+scrollbar drag offset 0→5, banner held while locked with
+no leak then re-shown after unlock (BANNER_HELD/UNHELD),
+greeter --demo with Other… chip. Screenshots:
+screenshots/refine-r8-20261230/ (20).
+Gaps: no real-hardware or real LightDM-seat proof (greeter
+daemon conversation still state-machine + demo only);
+suspend lock proven at code/log level only in this VM (no
+logind sleep cycle run); notification image-data icons and
+inline reply still unsupported; welcome is one screen, not
+a full setup assistant (no account/network steps — the
+account already exists by then). Nothing installed on the
+owner's laptop or .67; no bump/release/announcement;
+X11 only.

@@ -433,6 +433,9 @@ struct Ui {
     can_shutdown: bool,
     can_restart: bool,
     can_suspend: bool,
+    /// R8: server keymap (layout/Caps/numpad), as lock.
+    keymap: Option<markhor_appkit::Keymap>,
+    autologin_cancelled: bool,
 }
 
 impl Ui {
@@ -456,14 +459,22 @@ impl Ui {
 
         self.hits.clear();
         let card_w = 420.min(w - 32);
-        let mut rows = 0;
-        if !self.state.hints.hide_users && !self.state.users.is_empty() {
-            rows += 1;
-        }
+        // R8: chips wrap at 4 per row (many users used to
+        // squeeze chip_w to nothing) and "Other…" appears
+        // when manual login is allowed.
+        let chip_count = if self.state.hints.hide_users {
+            0
+        } else {
+            self.state.users.len()
+                + usize::from(self.state.hints.show_manual_login
+                    && !self.state.users.is_empty())
+        };
+        let mut rows = chip_count.div_ceil(4) as i32;
+        let chip_rows = rows;
         if self.state.use_manual {
             rows += 1;
         }
-        let card_h = 262 + rows * (m.field_height + m.spacing_md);
+        let card_h = 262 + rows * (m.field_height + m.spacing_sm) + if rows > 0 { m.spacing_md - m.spacing_sm } else { 0 };
         let cx = (w - card_w) / 2;
         let cy = (h - card_h) / 2;
         markhor_render::fill_rounded(&ctx, cx as f64, cy as f64,
@@ -484,32 +495,43 @@ impl Ui {
             t.colors.c(&t.colors.text_secondary), &clock, true);
         y += m.spacing_2xl.max(0) + m.spacing_xs.max(0);
 
-        if !self.state.hints.hide_users && !self.state.users.is_empty() {
-            let n = self.state.users.len() as i32;
-            let chip_w = (inner_w - (n - 1) * m.spacing_sm) / n.max(1);
-            for (i, user) in self.state.users.iter().enumerate() {
-                let x = inner_x + i as i32 * (chip_w + m.spacing_sm);
-                let selected = !self.state.use_manual
-                    && !self.state.guest_selected
-                    && self.state.selected_user == i;
+        if chip_count > 0 {
+            let per_row = chip_count.min(4) as i32;
+            let chip_w = (inner_w - (per_row - 1) * m.spacing_sm) / per_row.max(1);
+            let mut labels: Vec<(String, String, bool)> = self.state.users
+                .iter().enumerate().map(|(i, user)| {
+                    let label = if user.logged_in {
+                        format!("{} \u{2022}", user.display)
+                    } else { user.display.clone() };
+                    let selected = !self.state.use_manual
+                        && !self.state.guest_selected
+                        && self.state.selected_user == i;
+                    (label, format!("user:{}", i), selected)
+                }).collect();
+            if self.state.hints.show_manual_login && !self.state.users.is_empty() {
+                labels.push(("Other\u{2026}".into(), "manual".into(),
+                    self.state.use_manual));
+            }
+            for (i, (label, action, selected)) in labels.iter().enumerate() {
+                let col = (i % 4) as i32;
+                let row = (i / 4) as i32;
+                let x = inner_x + col * (chip_w + m.spacing_sm);
+                let y = y + row * (m.field_height + m.spacing_sm);
+                let selected = *selected;
                 markhor_render::fill_rounded(&ctx, x as f64, y as f64,
                     chip_w as f64, m.field_height as f64, 10.0,
                     if selected { t.colors.accent_pair().0 }
                     else { t.colors.c(&t.colors.background) });
-                let label = if user.logged_in {
-                    format!("{} •", user.display)
-                } else {
-                    user.display.clone()
-                };
                 markhor_render::draw_text_box_vcenter(&ctx, x as f64, y as f64,
                     chip_w as f64, m.field_height as f64, &m.font_family,
                     m.font_size, markhor_render::Weight::Normal,
                     if selected { t.colors.accent_pair().1 }
                     else { t.colors.c(&t.colors.text) },
-                    &label, true);
-                self.hits.push((x, y, chip_w, m.field_height, format!("user:{}", i)));
+                    label, true);
+                self.hits.push((x, y, chip_w, m.field_height, action.clone()));
             }
-            y += m.field_height + m.spacing_md;
+            y += chip_rows as i32 * (m.field_height + m.spacing_sm)
+                - m.spacing_sm + m.spacing_md;
         }
 
         if self.state.use_manual {
@@ -712,6 +734,8 @@ fn main() {
         can_shutdown: dm.as_ref().map(|d| d.can("shutdown")).unwrap_or(false),
         can_restart: dm.as_ref().map(|d| d.can("restart")).unwrap_or(false),
         can_suspend: dm.as_ref().map(|d| d.can("suspend")).unwrap_or(false),
+        keymap: None,
+        autologin_cancelled: false,
     };
 
     // Fullscreen window on the greeter seat (no WM).
@@ -741,6 +765,7 @@ fn main() {
         .expect("create greeter window");
     let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME,
         AtomEnum::STRING, b"Markhor Greeter");
+    ui.keymap = markhor_appkit::Keymap::load(&conn);
     conn.map_window(win).expect("map greeter window");
     let _ = conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
     let _ = conn.flush();
@@ -844,6 +869,15 @@ fn main() {
             }
             Ok(Some(Event::ButtonPress(e))) => {
                 dirty = true;
+                // R8: first interaction cancels the autologin
+                // timer (it used to fire mid-typing and race
+                // the manual login).
+                if !ui.autologin_cancelled {
+                    ui.autologin_cancelled = true;
+                    if let Some(dm) = &dm {
+                        unsafe { (dm.cancel_autologin)(dm.greeter) };
+                    }
+                }
                 if let Some(hit) = ui.hit(e.event_x as i32, e.event_y as i32) {
                     if let Some(idx) = hit.strip_prefix("user:") {
                         if let Ok(i) = idx.parse::<usize>() {
@@ -871,6 +905,10 @@ fn main() {
                         }
                     } else {
                         match hit.as_str() {
+                            "manual" => {
+                                ui.state.use_manual_login();
+                                ui.focus = Focus::User;
+                            }
                             "field:user" => ui.focus = Focus::User,
                             "field:entry" => ui.focus = Focus::Entry,
                             "session" => ui.state.cycle_session(true),
@@ -887,7 +925,20 @@ fn main() {
             Ok(Some(Event::KeyPress(e))) => {
                 dirty = true;
                 ui.confirm_power = None;
-                match markhor_appkit::decode_key(e.detail, e.state.into()) {
+                if !ui.autologin_cancelled {
+                    ui.autologin_cancelled = true;
+                    if let Some(dm) = &dm {
+                        unsafe { (dm.cancel_autologin)(dm.greeter) };
+                    }
+                }
+                // R8: keymap decode; Ctrl/Alt never insert.
+                let state: u16 = e.state.into();
+                if state & 0x0c != 0 {
+                    // Ctrl or Alt combo: not text input.
+                } else {
+                match ui.keymap.as_ref()
+                    .and_then(|km| km.decode(e.detail, state))
+                    .or_else(|| markhor_appkit::decode_key(e.detail, state)) {
                     Some(markhor_appkit::Key::Enter) => {
                         if ui.focus == Focus::User {
                             ui.focus = Focus::Entry;
@@ -932,6 +983,7 @@ fn main() {
                         }
                     }
                     _ => {}
+                }
                 }
             }
             Ok(Some(_)) => {}

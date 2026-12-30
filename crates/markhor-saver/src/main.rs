@@ -68,6 +68,8 @@ struct Saver {
     started: std::time::Instant,
     motion_acc: f64,
     last_xy: Option<(i32, i32)>,
+    last_motion: std::time::Instant,
+    last_lock_try: std::time::Instant,
 }
 
 impl Saver {
@@ -219,30 +221,59 @@ impl Saver {
         self.scene = scene;
     }
 
-    fn dismiss(&mut self) -> ! {
-        let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
-        let _ = self.conn.ungrab_pointer(Time::CURRENT_TIME);
-        let _ = self.conn.destroy_window(self.win);
-        let _ = self.conn.flush();
+    /// R8 fail-closed: when a password is required the
+    /// saver window stays up until markhor-lock is
+    /// actually running. The old order destroyed the saver
+    /// first, slept 150 ms with the desktop exposed, and
+    /// on spawn failure returned to the UNLOCKED session.
+    /// Returns true when the saver should exit; false
+    /// keeps it up (next input retries, throttled).
+    fn dismiss(&mut self) -> bool {
         if self.cfg.require_password {
-            // Give the grabs a moment to release before markhor-lock
-            // takes its own.
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            match std::process::Command::new("markhor-lock").stdin(std::process::Stdio::null()).spawn() {
-                Ok(_) => {
-                    println!("SAVER_DISMISSED target=lock");
-                    markhor_core::log("markhor-saver", "dismissed -> markhor-lock");
+            if self.last_lock_try.elapsed() < std::time::Duration::from_secs(1) {
+                return false;
+            }
+            self.last_lock_try = std::time::Instant::now();
+            // Resolve beside our own binary first (dev trees
+            // are not on PATH), then PATH.
+            let lock_bin = std::env::current_exe().ok()
+                .and_then(|e| e.parent().map(|d| d.join("markhor-lock")))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "markhor-lock".into());
+            match std::process::Command::new(&lock_bin)
+                .stdin(std::process::Stdio::null()).spawn() {
+                Ok(mut child) => {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    match child.try_wait() {
+                        Ok(None) => {
+                            println!("SAVER_DISMISSED target=lock");
+                            markhor_core::log("markhor-saver", "dismissed -> markhor-lock");
+                        }
+                        _ => {
+                            println!("SAVER_LOCK_FAILED lock exited immediately; staying locked");
+                            markhor_core::log("markhor-saver",
+                                "markhor-lock exited immediately; saver stays up");
+                            return false;
+                        }
+                    }
                 }
                 Err(e) => {
-                    println!("SAVER_DISMISSED target=session (markhor-lock spawn failed: {})", e);
-                    markhor_core::log("markhor-saver", &format!("markhor-lock spawn failed: {}", e));
+                    println!("SAVER_LOCK_FAILED spawn {}: {}; staying locked", lock_bin, e);
+                    markhor_core::log("markhor-saver",
+                        &format!("markhor-lock spawn failed: {}; saver stays up", e));
+                    return false;
                 }
             }
         } else {
             println!("SAVER_DISMISSED target=session");
             markhor_core::log("markhor-saver", "dismissed -> session");
         }
-        std::process::exit(0);
+        let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
+        let _ = self.conn.ungrab_pointer(Time::CURRENT_TIME);
+        let _ = self.conn.destroy_window(self.win);
+        let _ = self.conn.flush();
+        true
     }
 }
 
@@ -317,6 +348,9 @@ fn main() {
         started: std::time::Instant::now(),
         motion_acc: 0.0,
         last_xy: None,
+        last_motion: std::time::Instant::now(),
+        last_lock_try: std::time::Instant::now()
+            - std::time::Duration::from_secs(2),
     };
     saver.draw();
     println!("SAVER_READY require_password={}", saver.cfg.require_password);
@@ -334,17 +368,24 @@ fn main() {
                 saver.scene.invalidate_present();
                 saver.draw();
             }
-            Some(Event::KeyPress(_)) | Some(Event::ButtonPress(_)) => saver.dismiss(),
+            Some(Event::KeyPress(_)) | Some(Event::ButtonPress(_)) => {
+                if saver.dismiss() { std::process::exit(0); }
+            }
             Some(Event::MotionNotify(e)) => {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
+                // R8: jitter accumulated forever, so hours of
+                // sensor noise eventually woke the saver.
+                // Only motion inside a 2 s window counts.
+                if saver.last_motion.elapsed() > std::time::Duration::from_secs(2) {
+                    saver.motion_acc = 0.0;
+                }
+                saver.last_motion = std::time::Instant::now();
                 if let Some((lx, ly)) = saver.last_xy {
                     saver.motion_acc += (x - lx).abs() as f64 + (y - ly).abs() as f64;
                 }
                 saver.last_xy = Some((x, y));
-                // Small threshold so sensor jitter alone never
-                // wakes the saver; a deliberate move always does.
-                if saver.motion_acc > 12.0 {
-                    saver.dismiss();
+                if saver.motion_acc > 12.0 && saver.dismiss() {
+                    std::process::exit(0);
                 }
             }
             _ => {}

@@ -9,4 +9,9 @@ markhor-core = { path = "../markhor-core" }
 markhor-ipc = { path = "../markhor-ipc" }
 markhor-x11 = { path = "../markhor-x11" }
 x11rb.workspace = true
+zbus.workspace = true
+markhor-theme = { path = "../markhor-theme" }
+markhor-render = { path = "../markhor-render" }
+markhor-appkit = { path = "../markhor-appkit" }
+cairo = { version = "0.20", package = "cairo-rs" }
 serde_json.workspace = true

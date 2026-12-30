@@ -101,26 +101,43 @@ fn libc_malloc_responses(n: usize) -> *mut PamResponse {
     p
 }
 
-fn verify_pam(user: &str, password: &str) -> bool {
+fn verify_pam(user: &str, password: &str) -> PamOutcome {
     // Use the shipped "markhor" service (pam_unix only, installed by the
-    // package at /etc/pam.d/markhor) when it exists; otherwise "login".
-    // (Trying both would double PAM's built-in failure delay.)
+    // package at /etc/pam.d/markhor) when it exists. R8: the
+    // fallback was "login", whose pam_nologin refuses an
+    // already-logged-in user during boot/shutdown windows
+    // (and in this VM, where /run/nologin exists) — correct
+    // password, locked out forever. "common-auth" is the
+    // Debian auth stack without nologin/session modules;
+    // "login" only when neither exists. One service only:
+    // trying several would multiply failure delays.
     let service = if std::path::Path::new("/etc/pam.d/markhor").exists() {
         "markhor"
+    } else if std::path::Path::new("/etc/pam.d/common-auth").exists() {
+        "common-auth"
     } else {
         "login"
     };
     verify_pam_service(user, password, service)
 }
 
-fn verify_pam_service(user: &str, password: &str, service_name: &str) -> bool {
+/// R8: PAM outcome class. The unix_chkpwd fallback used to
+/// run on ANY PAM failure — bypassing faillock lockout and
+/// expired-account refusal, since chkpwd only compares the
+/// password. Fallback is now only for a broken/missing PAM
+/// service (start failure, PAM_SYSTEM_ERR/SERVICE_ERR/
+/// MODULE_UNKNOWN), never for a refused authentication.
+#[derive(PartialEq, Debug)]
+enum PamOutcome { Ok, Refused, Unavailable }
+
+fn verify_pam_service(user: &str, password: &str, service_name: &str) -> PamOutcome {
     let dbg = std::env::var("MARKHOR_LOCK_DEBUG").is_ok();
     if dbg { eprintln!("[markhor-lock] pam service {} start", service_name); }
     *PASSWORD.lock().unwrap() = password.to_string();
     let service = CString::new(service_name).unwrap();
     let user_c = match CString::new(user) {
         Ok(u) => u,
-        Err(_) => return false,
+        Err(_) => return PamOutcome::Refused,
     };
     let conv = PamConv {
         conv: Some(conv_fn),
@@ -129,7 +146,7 @@ fn verify_pam_service(user: &str, password: &str, service_name: &str) -> bool {
     let mut handle: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { pam_start(service.as_ptr(), user_c.as_ptr(), &conv, &mut handle) };
     if rc != 0 || handle.is_null() {
-        return false;
+        return PamOutcome::Unavailable;
     }
     let auth = unsafe { pam_authenticate(handle, 0) };
     if dbg { eprintln!("[markhor-lock] pam service {} auth rc={}", service_name, auth); }
@@ -140,7 +157,21 @@ fn verify_pam_service(user: &str, password: &str, service_name: &str) -> bool {
     };
     unsafe { pam_end(handle, auth) };
     *PASSWORD.lock().unwrap() = String::new();
-    auth == 0 && acct == 0
+    pam_classify(auth, acct)
+}
+
+fn pam_classify(auth: c_int, acct: c_int) -> PamOutcome {
+    if auth == 0 && acct == 0 {
+        PamOutcome::Ok
+    } else if matches!(auth, 3 | 4 | 12) {
+        // PAM_SERVICE_ERR / PAM_SYSTEM_ERR / PAM_MODULE_UNKNOWN:
+        // the service itself is broken, not the password.
+        PamOutcome::Unavailable
+    } else {
+        // Includes PAM_AUTH_ERR (7, wrong password / faillock)
+        // and account refusal: never fall back.
+        PamOutcome::Refused
+    }
 }
 
 fn verify_unix_chkpwd(password: &str) -> bool {
@@ -173,13 +204,18 @@ fn verify(user: &str, password: &str) -> bool {
     if password.is_empty() {
         return false;
     }
-    verify_pam(user, password) || verify_unix_chkpwd(password)
+    match verify_pam(user, password) {
+        PamOutcome::Ok => true,
+        PamOutcome::Refused => false,
+        PamOutcome::Unavailable => verify_unix_chkpwd(password),
+    }
 }
 
 // --- UI ----------------------------------------------------------------------
 
 struct Lock {
     conn: Conn,
+    screen: usize,
     win: Window,
     w: i32,
     h: i32,
@@ -215,6 +251,19 @@ struct Lock {
     alpha_override: Option<f64>,
     /// S10-004: live Caps Lock state (query_pointer mask).
     caps: bool,
+    /// R8: server keymap (layout/Caps/numpad/dead keys).
+    /// The old hardcoded US-evdev table typed the wrong
+    /// password on AZERTY/QWERTZ/Urdu layouts, ignored
+    /// Caps Lock case, dropped numpad digits, and inserted
+    /// letters for Ctrl/Alt combos.
+    keymap: Option<markhor_appkit::Keymap>,
+    /// R8: power buttons need a confirming second click
+    /// (one stray click shut the machine down from the
+    /// lock screen, unsaved work and all).
+    confirm_power: Option<usize>,
+    power_rx: std::sync::mpsc::Receiver<String>,
+    power_tx: std::sync::mpsc::Sender<String>,
+    grabbed: bool,
 }
 
 /// Real keyboard layout from setxkbmap (v0.0.249 chip),
@@ -404,6 +453,7 @@ impl Lock {
         // Power buttons (bottom right): real logind actions,
         // hit-tested in the event loop from these same rects.
         let power_labels = ["Sleep", "Restart", "Shut Down"];
+        let confirm_power = self.confirm_power;
         let pw_w = l.power_w;
         self.power_rects = if c.show_power {
             (0..3)
@@ -438,7 +488,9 @@ impl Lock {
             NodeSpec::new(8, if c.show_logo { Bounds::new(l.logo_x, l.logo_y, c.logo_size, c.logo_size) } else { hidden },
                 ver("lock-logo", &|_v: &mut VersionBuilder| {})),
             NodeSpec::new(11, if c.show_power { Bounds::new(w - 28 - 3 * (pw_w + 10), l.power_y - pad, 3 * (pw_w + 10), l.power_h + 2 * pad) } else { hidden },
-                ver("lock-power", &|_v: &mut VersionBuilder| {})),
+                ver("lock-power", &|v: &mut VersionBuilder| {
+                    v.u64(confirm_power.map(|i| i as u64 + 1).unwrap_or(0));
+                })),
             NodeSpec::new(12, if c.show_keyboard || c.show_session { Bounds::new(l.chips_x - pad, l.chips_y - pad, 340, l.power_h + 2 * pad) } else { hidden },
                 ver("lock-chips", &|v: &mut VersionBuilder| { v.str(&self.keyboard_label).str(&self.session_label); })),
         ];
@@ -648,7 +700,8 @@ impl Lock {
                             Rgba(1.0, 1.0, 1.0, 0.24), 1.0);
                         markhor_render::draw_text_box_vcenter(ctx, x, pad as f64, *rw as f64, *rh as f64,
                             &m.font_family, m.font_size, markhor_render::Weight::Semibold,
-                            Rgba(1.0, 1.0, 1.0, 0.96), power_labels[i], true);
+                            Rgba(1.0, 1.0, 1.0, 0.96),
+                            if confirm_power == Some(i) { "Confirm?" } else { power_labels[i] }, true);
                     }
                 }
                 12 => {
@@ -667,56 +720,6 @@ impl Lock {
             }
         });
         self.scene = scene;
-    }
-}
-
-fn keycode_char(detail: u8, state: u16) -> Option<char> {
-    let shift = state & 1 != 0;
-    let base = match detail {
-        24..=33 => "qwertyuiop".chars().nth((detail - 24) as usize),
-        38..=46 => "asdfghjkl".chars().nth((detail - 38) as usize),
-        52..=58 => "zxcvbnm".chars().nth((detail - 52) as usize),
-        10..=19 => "1234567890".chars().nth((detail - 10) as usize),
-        65 => Some(' '),
-        59 => Some(','),
-        60 => Some('.'),
-        61 => Some('/'),
-        47 => Some(';'),
-        48 => Some('\''),
-        20 => Some('-'),
-        21 => Some('='),
-        34 => Some('['),
-        35 => Some(']'),
-        51 => Some('\\'),
-        _ => None,
-    }?;
-    if shift {
-        let shifted = match base {
-            '1' => '!',
-            '2' => '@',
-            '3' => '#',
-            '4' => '$',
-            '5' => '%',
-            '6' => '^',
-            '7' => '&',
-            '8' => '*',
-            '9' => '(',
-            '0' => ')',
-            '-' => '_',
-            '=' => '+',
-            ';' => ':',
-            '\'' => '"',
-            ',' => '<',
-            '.' => '>',
-            '/' => '?',
-            '[' => '{',
-            ']' => '}',
-            '\\' => '|',
-            c => c.to_ascii_uppercase(),
-        };
-        Some(shifted)
-    } else {
-        Some(base)
     }
 }
 
@@ -769,22 +772,32 @@ fn main() {
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
     // Grabs: retry briefly (another client may hold a transient grab).
+    // R8: success is tracked — a failed grab used to be
+    // silently accepted, leaving keys going to whoever
+    // held the grab; the loop now keeps retrying.
+    let mut grabbed = false;
     for _ in 0..20 {
         let kg = conn.grab_keyboard(false, win, Time::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
         if let Ok(cookie) = kg {
             if let Ok(reply) = cookie.reply() {
                 if reply.status == GrabStatus::SUCCESS {
+                    grabbed = true;
                     break;
                 }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    if !grabbed {
+        println!("LOCK_GRAB_PENDING");
+        markhor_core::log("markhor-lock", "keyboard grab pending, retrying");
+    }
     let _ = conn.grab_pointer(false, win, EventMask::BUTTON_PRESS, GrabMode::ASYNC, GrabMode::ASYNC, win, 0u32, Time::CURRENT_TIME);
     conn.flush().unwrap();
 
+    let (power_tx, power_rx) = std::sync::mpsc::channel::<String>();
     let mut lock = Lock {
-        conn,
+        conn, screen,
         win,
         w: sw as i32,
         h: sh as i32,
@@ -805,7 +818,11 @@ fn main() {
             .unwrap_or_else(|| "Markhor".into()),
         layout_key: String::new(),
         entrance: None, shake: None, alpha_override: None, caps: false,
+        keymap: None, confirm_power: None,
+        power_rx, power_tx,
+        grabbed,
     };
+    lock.keymap = markhor_appkit::Keymap::load(&lock.conn);
     lock.entrance = Some(markhor_appkit::Entrance::named(
         lock.theme.metrics.motion_ms(markhor_theme::MotionKind::MissionDeck), "lock"));
     lock.draw();
@@ -822,6 +839,37 @@ fn main() {
             last_tick = std::time::Instant::now();
             lock.theme.poll();
             lock.caps = caps_lock_on(&lock.conn, lock.win);
+            // R8: keep retrying a failed keyboard grab.
+            if !lock.grabbed {
+                if let Ok(cookie) = lock.conn.grab_keyboard(false, lock.win,
+                    Time::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC) {
+                    if let Ok(reply) = cookie.reply() {
+                        if reply.status == GrabStatus::SUCCESS {
+                            lock.grabbed = true;
+                            println!("LOCK_GRABBED");
+                        }
+                    }
+                }
+            }
+            // R8: a resolution/monitor change while locked
+            // left the desktop exposed beyond the window.
+            let (nsw, nsh) = markhor_x11::screen_size(&lock.conn, lock.screen);
+            if nsw as i32 != lock.w || nsh as i32 != lock.h {
+                lock.w = nsw as i32;
+                lock.h = nsh as i32;
+                lock.bg_for = None;
+                let _ = lock.conn.configure_window(lock.win,
+                    &ConfigureWindowAux::new().width(nsw as u32).height(nsh as u32));
+                lock.scene.invalidate_present();
+                println!("LOCK_RESIZED {}x{}", lock.w, lock.h);
+            }
+            // R8: async power-action result (systemctl can
+            // fail after spawn; the old message claimed
+            // success forever).
+            while let Ok(msg) = lock.power_rx.try_recv() {
+                lock.message = msg;
+            }
+            lock.keymap = markhor_appkit::Keymap::load(&lock.conn);
             lock.draw();
             let _ = lock.conn.flush();
         }
@@ -857,9 +905,25 @@ fn main() {
                     println!("LOCK_CAPS on={}", lock.caps);
                     lock.draw();
                 }
-                match e.detail {
+                // R8: decode through the server keymap
+                // (layout/Caps/numpad/dead keys), not a
+                // hardcoded US table. Ctrl/Alt combos never
+                // insert (Ctrl+C used to type 'c'); Ctrl+U
+                // clears, as before.
+                let decoded = lock.keymap.as_ref()
+                    .and_then(|km| km.decode(e.detail, state))
+                    .or_else(|| markhor_appkit::decode_key(e.detail, state));
+                if state & 4 != 0 {
+                    if matches!(decoded, Some(markhor_appkit::Key::Char('u' | 'U'))) {
+                        lock.entry.clear();
+                        lock.draw();
+                    }
+                } else if state & 8 != 0 {
+                    // Alt combos: not password input.
+                } else {
+                match decoded {
                     // Return and keypad Enter both verify.
-                    36 | 104 => {
+                    Some(markhor_appkit::Key::Enter) => {
                         // Never log the entry, debug flag or not.
                         // Empty entry: no PAM round (it only
                         // adds a failure delay / count).
@@ -869,6 +933,9 @@ fn main() {
                             let _ = lock.conn.flush();
                             continue;
                         }
+                        lock.message = "Verifying\u{2026}".into();
+                        lock.draw();
+                        let _ = lock.conn.flush();
                         let pw = std::mem::take(&mut lock.entry);
                         if verify(&lock.user, &pw) {
                             // Fade content out before the window
@@ -901,33 +968,21 @@ fn main() {
                             lock.draw();
                         }
                     }
-                    22 => {
+                    Some(markhor_appkit::Key::Backspace) => {
                         lock.entry.pop();
                         lock.draw();
                     }
-                    9 => {} // Escape does nothing on a lock screen.
-                    _ => {
-                        if state & 4 != 0 && e.detail == 30 {
-                            // Ctrl+U clears.
-                            lock.entry.clear();
-                            lock.draw();
-                        } else if std::env::var("MARKHOR_LOCK_DEBUG").is_ok() {
-                            eprintln!("[markhor-lock] key detail={} state={}", e.detail, state);
-                            if let Some(ch) = keycode_char(e.detail, state) {
-                                if lock.entry.len() < 128 {
-                                    lock.entry.push(ch);
-                                }
-                                lock.message.clear();
-                                lock.draw();
-                            }
-                        } else if let Some(ch) = keycode_char(e.detail, state) {
-                            if lock.entry.len() < 128 {
-                                lock.entry.push(ch);
-                            }
-                            lock.message.clear();
-                            lock.draw();
+                    Some(markhor_appkit::Key::Escape) => {}
+                    Some(markhor_appkit::Key::Char(ch)) => {
+                        if lock.entry.chars().count() < 128 {
+                            lock.entry.push(ch);
                         }
+                        lock.message.clear();
+                        lock.confirm_power = None;
+                        lock.draw();
                     }
+                    _ => {}
+                }
                 }
             }
             Event::ButtonPress(e) => {
@@ -935,34 +990,74 @@ fn main() {
                 // logind actions. Nothing else on the lock
                 // screen is clickable, and these never unlock.
                 let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                let mut hit_power = false;
                 for (i, (x, y, w2, h2)) in lock.power_rects.clone().iter().enumerate() {
                     if mx >= *x && mx < x + w2 && my >= *y && my < y + h2 {
+                        hit_power = true;
+                        // R8: first click arms, second confirms.
+                        if lock.confirm_power != Some(i) {
+                            lock.confirm_power = Some(i);
+                            lock.message = format!(
+                                "Click {} again to confirm",
+                                ["Sleep", "Restart", "Shut Down"][i]);
+                            println!("LOCK_POWER_CONFIRM i={}", i);
+                            lock.draw();
+                            break;
+                        }
+                        lock.confirm_power = None;
                         let verb = ["suspend", "reboot", "poweroff"][i];
                         markhor_core::log("markhor-lock", &format!("POWER {verb}"));
-                        // Round-4: a failed power action on the
-                        // lock screen was silent — the button
-                        // looked dead. Say so in the message
-                        // line (never unlocks anything).
-                        match std::process::Command::new("systemctl").arg(verb).spawn() {
-                            Ok(_) => {
-                                lock.message = match verb {
-                                    "suspend" => "Suspending\u{2026}".into(),
-                                    "reboot" => "Restarting\u{2026}".into(),
-                                    _ => "Shutting down\u{2026}".into(),
-                                };
+                        lock.message = match verb {
+                            "suspend" => "Suspending\u{2026}".into(),
+                            "reboot" => "Restarting\u{2026}".into(),
+                            _ => "Shutting down\u{2026}".into(),
+                        };
+                        // R8: wait for systemctl off-thread and
+                        // report a real failure (polkit denial
+                        // etc.) instead of claiming success.
+                        let tx = lock.power_tx.clone();
+                        std::thread::spawn(move || {
+                            let r = std::process::Command::new("systemctl")
+                                .arg(verb).output();
+                            match r {
+                                Ok(o) if o.status.success() => {}
+                                Ok(o) => {
+                                    let err = String::from_utf8_lossy(&o.stderr)
+                                        .trim().lines().next().unwrap_or("")
+                                        .to_string();
+                                    let _ = tx.send(format!(
+                                        "Could not {}: {}", verb,
+                                        if err.is_empty() { o.status.to_string() } else { err }));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(format!("Could not {}: {}", verb, e));
+                                }
                             }
-                            Err(e) => {
-                                lock.message = format!("Could not {}: {}", verb, e);
-                                markhor_core::log("markhor-lock",
-                                    &format!("POWER_FAIL {verb} {e}"));
-                            }
-                        }
+                        });
                         lock.draw();
                     }
+                }
+                if !hit_power && lock.confirm_power.is_some() {
+                    lock.confirm_power = None;
+                    lock.draw();
                 }
             }
             _ => {}
         }
         let _ = lock.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pam_fallback_only_for_broken_service() {
+        assert_eq!(pam_classify(0, 0), PamOutcome::Ok);
+        assert_eq!(pam_classify(7, -1), PamOutcome::Refused); // wrong pw/faillock
+        assert_eq!(pam_classify(0, 13), PamOutcome::Refused); // acct expired
+        assert_eq!(pam_classify(3, -1), PamOutcome::Unavailable);
+        assert_eq!(pam_classify(4, -1), PamOutcome::Unavailable);
+        assert_eq!(pam_classify(12, -1), PamOutcome::Unavailable);
     }
 }

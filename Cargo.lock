@@ -1218,11 +1218,16 @@ dependencies = [
 name = "markhor-session"
 version = "0.1.4"
 dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
  "markhor-core",
  "markhor-ipc",
+ "markhor-render",
+ "markhor-theme",
  "markhor-x11",
  "serde_json",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

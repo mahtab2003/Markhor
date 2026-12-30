@@ -4136,6 +4136,22 @@ pub const FOCUS_MODES: &[(&str, &str, &str)] = &[
     ("sleep", "Sleep", "Only allowed apps break through"),
 ];
 
+/// R8 first-run defaults: a fresh profile used to default
+/// saver AND idle-lock to Never (0), so a new install
+/// never locked. Absent key = these defaults; an explicit
+/// 0 in lock.toml still means Never (user's choice wins).
+pub const DEFAULT_SAVER_IDLE_MINUTES: f64 = 5.0;
+pub const DEFAULT_LOCK_IDLE_MINUTES: f64 = 15.0;
+
+pub fn lock_idle_minutes(v: &serde_json::Value) -> f64 {
+    v.get("lock_idle_minutes").and_then(|x| x.as_f64())
+        .filter(|n| n.is_finite()).unwrap_or(DEFAULT_LOCK_IDLE_MINUTES)
+}
+pub fn saver_idle_minutes(v: &serde_json::Value) -> f64 {
+    v.get("saver_idle_minutes").and_then(|x| x.as_f64())
+        .filter(|n| n.is_finite()).unwrap_or(DEFAULT_SAVER_IDLE_MINUTES)
+}
+
 pub fn focus_mode_label(id: &str) -> Option<&'static str> {
     FOCUS_MODES.iter().find(|(m, _, _)| *m == id).map(|(_, l, _)| *l)
 }

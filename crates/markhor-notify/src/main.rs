@@ -64,9 +64,8 @@ fn center_scrollbar(h: i32, total: usize, visible: usize, off: usize) -> Option<
     }
     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
         track_y, track_h, visible as i32, max_off as i32, off.min(max_off) as i32);
-    // Thumb painted 6 px wide at the panel's right edge
-    // (x = 380 - 10), as since v0.0.8.
-    Some(CenterScrollbar { track_x: 380 - 10, track_y, track_h, thumb_y, thumb_h, max_off })
+    // Thumb painted 6 px wide at the panel's right edge.
+    Some(CenterScrollbar { track_x: CENTER_W - 10, track_y, track_h, thumb_y, thumb_h, max_off })
 }
 
 /// v0.0.67 scrollbar thumb drag: row offset for a pointer
@@ -104,6 +103,17 @@ struct Notif {
     /// whole-banner click, the rest are buttons.
     #[serde(default)]
     actions: Vec<(String, String)>,
+    /// R8: epoch seconds, so the Center can date old
+    /// entries (time alone read as today forever).
+    #[serde(default)]
+    epoch: i64,
+    /// R8: freedesktop `transient` hint — banner only,
+    /// never recorded in history.
+    #[serde(default)]
+    transient: bool,
+    /// R8: `suppress-sound` hint.
+    #[serde(default)]
+    suppress_sound: bool,
 }
 
 /// S8-004: notification markup to plain text. We do NOT
@@ -184,7 +194,7 @@ fn action_rects(w: i32, h: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
 /// 10, line box 17) that is a 65 px one-line card with an
 /// 8 px body-ink-to-meta-ink gap, 82 px for two lines and
 /// 48 px with no body; cards keep spacing_sm between them.
-const CENTER_W: i32 = 360; // §3.5 Notice Center panel
+const CENTER_W: i32 = 380; // §3.5 Notice Center panel (R8: was 360 while the window was 380 — a 20px unpainted strip and the scrollbar at x=370 sat outside the press hit-test, so drag/track-click were dead)
 const CENTER_TOP: i32 = 74;
 const CENTER_ICON: f64 = 32.0;
 
@@ -202,6 +212,25 @@ fn group_by_app(apps: &[String]) -> Vec<usize> {
         }
     }
     groups.into_iter().flat_map(|(_, idx)| idx).collect()
+}
+
+/// R8: Center meta time — HH:MM today, "Mon 29 Dec
+/// 14:05" before that. Pure given now-parts.
+fn center_time_label(n: &Notif, now: Option<&markhor_core::LocalParts>) -> String {
+    if n.epoch <= 0 { return n.time.clone(); }
+    let Some(p) = markhor_core::local_time_parts_at(n.epoch) else {
+        return n.time.clone();
+    };
+    let same_day = now.map(|q| q.y == p.y && q.m == p.m && q.d == p.d)
+        .unwrap_or(false);
+    if same_day {
+        format!("{:02}:{:02}", p.h, p.mi)
+    } else {
+        const MON: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun",
+            "Jul","Aug","Sep","Oct","Nov","Dec"];
+        format!("{} {} {:02}:{:02}",
+            MON[(p.m.saturating_sub(1) % 12) as usize], p.d, p.h, p.mi)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -344,7 +373,7 @@ fn gray_aa(ctx: &cairo::Context) {
 /// from the top edge and 3 px from the bottom (owner: "text
 /// is too down"). The shared appkit button was never wrong;
 /// this call site bypassed it.
-fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, dnd_on: bool, total: usize) {
+fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, held_label: &str, total: usize) {
     gray_aa(ctx);
     markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
     // Clear All only when there is something to clear;
@@ -354,8 +383,10 @@ fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &mar
         markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.8));
         markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, bh as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Clear All", true);
     }
-    if dnd_on {
-        markhor_render::draw_text(ctx, 18.0, 44.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.accent), "Do Not Disturb is on — banners are held");
+    if !held_label.is_empty() {
+        // R8: Focus modes held banners too but the header
+        // only ever named Do Not Disturb.
+        markhor_render::draw_text(ctx, 18.0, 44.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.accent), held_label);
     }
 }
 
@@ -371,7 +402,7 @@ fn paint_center_card(ctx: &cairo::Context, icons: &mut markhor_render::IconCache
     }
     // Boxed (ellipsised) so a long app name cannot run past
     // the card's right inset.
-    markhor_render::draw_text_box_vcenter(ctx, c.text_x, c.meta_y, c.text_w, c.line_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} · {}", n.app, n.time), false);
+    markhor_render::draw_text_box_vcenter(ctx, c.text_x, c.meta_y, c.text_w, c.line_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} · {}", n.app, center_time_label(n, markhor_core::local_time_parts().as_ref())), false);
 }
 
 enum Msg {
@@ -385,6 +416,11 @@ enum Msg {
 /// retained scene; was a 7-tuple).
 struct Banner {
     id: u32,
+    /// R8: the banner owns its notification (transient
+    /// ones are not in history; Clear All must not blank
+    /// a live banner by deleting its lookup target).
+    notif: Notif,
+    hover_since: Option<std::time::Instant>,
     win: Window,
     shown: std::time::Instant,
     expire_ms: i32,
@@ -428,6 +464,10 @@ struct Daemon {
     center_exposes: u32,
     /// Item P8: popup epoch set when the Center opens + grab state.
     center_epoch: u32,
+    /// R8: banners held by lock/Mission Deck/fullscreen,
+    /// re-shown when the block clears (DND/Focus-held stay
+    /// Center-only, like macOS).
+    held: Vec<(Notif, i32)>,
     center_grabbed: bool,
     /// v0.1.4 stage 2: Notice Center slide (entrance,
     /// closing, final x, y, width). Window move only —
@@ -635,14 +675,20 @@ impl Daemon {
         // past the bottom of the screen. Cap visible
         // banners; oldest non-critical goes first (it
         // remains in history / Notice Center).
-        while self.banners.len() >= 5 {
+        // R8: cap by screen fit as well as count — five
+        // tall banners on a 600px screen stacked past the
+        // bottom edge, unreachable (critical ones never
+        // expire). Oldest non-critical goes first.
+        let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let avail_h = sh as i32 - self.theme.metrics.panel_height - 24;
+        let (new_h, _) = self.banner_height(n);
+        while self.banners.len() >= 5
+            || (!self.banners.is_empty()
+                && self.banners.iter().map(|b| b.height + 10).sum::<i32>()
+                    + new_h > avail_h)
+        {
             let victim = self.banners.iter()
-                .position(|b| {
-                    self.history.iter()
-                        .find(|h| h.id == b.id)
-                        .map(|h| h.urgency < 2)
-                        .unwrap_or(true)
-                })
+                .position(|b| b.notif.urgency < 2)
                 .unwrap_or(0);
             let id = self.banners[victim].id;
             self.dismiss_silent(id);
@@ -650,6 +696,10 @@ impl Daemon {
         if let Some(why) = self.banner_block() {
             if why == "lock" || n.urgency < 2 {
                 println!("BANNER_HELD id={} reason={} urgency={}", n.id, why, n.urgency);
+                // R8: re-show once the block clears instead
+                // of silently dropping to history-only.
+                self.held.retain(|(h, _)| h.id != n.id);
+                self.held.push((n.clone(), expire_ms));
                 return;
             }
         }
@@ -694,7 +744,8 @@ impl Daemon {
             (h + 2 * mg) as u16,
             self.visual,
             self.colormap,
-            EventMask::BUTTON_PRESS | EventMask::EXPOSURE,
+            EventMask::BUTTON_PRESS | EventMask::EXPOSURE
+                | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW,
             true,
             if mg == 0 { 0xff00_0000 | self.theme.theme.colors.surface_pixel() } else { 0 },
         ) {
@@ -722,6 +773,8 @@ impl Daemon {
         println!("ENTRANCE kind=banner dur_ms={}", entrance.duration_ms());
         self.banners.push(Banner {
             id: n.id,
+            notif: n.clone(),
+            hover_since: None,
             win,
             shown: std::time::Instant::now(),
             expire_ms: effective_expire(expire_ms, n.urgency),
@@ -744,7 +797,7 @@ impl Daemon {
                 .unwrap_or(true);
             let alert = sv.get("alert_sound")
                 .and_then(|v| v.as_str()).unwrap_or("");
-            if bell && !alert.is_empty()
+            if bell && !n.suppress_sound && !alert.is_empty()
                 && !alert.contains('/')
             {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -788,9 +841,7 @@ impl Daemon {
             let b = &self.banners[idx];
             (b.win, b.height, b.entrance.clone())
         };
-        let Some(n) = self.history.iter().find(|n| n.id == id).cloned() else {
-            return;
-        };
+        let n = self.banners[idx].notif.clone();
         let (bx, by, w, _) = self.banner_geom(idx);
         let h = bh;
         let m = self.theme.metrics.clone();
@@ -1016,7 +1067,7 @@ impl Daemon {
                 self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
             if dur > 0 && !closing {
                 let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-                let cw = 380;
+                let cw = CENTER_W;
                 self.center_anim = Some((Entrance::named(dur, "notice-center-out"),
                     true, sw as i32 - cw, self.theme.metrics.panel_height, cw));
                 return;
@@ -1044,7 +1095,7 @@ impl Daemon {
         );
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = &self.theme.metrics;
-        let w = 380;
+        let w = CENTER_W;
         let x = sw as i32 - w;
         let y = m.panel_height;
         let h = sh as i32 - y;
@@ -1193,7 +1244,15 @@ impl Daemon {
             self.center_scroll = max_off;
         }
         let off = self.center_scroll;
-        let dnd_on = dnd();
+        let held_label = {
+            let v = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
+            let mode = v.get("focus_mode").and_then(|x| x.as_str()).unwrap_or("");
+            if dnd() {
+                "Do Not Disturb is on — banners are held".to_string()
+            } else if let Some(label) = markhor_core::focus_mode_label(mode) {
+                format!("Focus ({}) is on — banners are held", label)
+            } else { String::new() }
+        };
         // Rows actually on screen, whole cards only.
         let rows: Vec<(i32, Notif, CenterCard)> = center_row_tops(&heights, off, h, gap)
             .into_iter()
@@ -1217,7 +1276,7 @@ impl Daemon {
         };
         let header_version = {
             let mut v = VersionBuilder::new();
-            v.u64(self.theme.generation).bool(dnd_on).u64(total as u64);
+            v.u64(self.theme.generation).str(&held_label).u64(total as u64);
             v.finish()
         };
         let mut specs: Vec<NodeSpec> = vec![
@@ -1293,7 +1352,7 @@ impl Daemon {
                     ctx.rectangle(0.0, 0.0, 1.0, h as f64);
                     let _ = ctx.fill();
                 }
-                2 => paint_center_header(ctx, &m, &t, dnd_on, total),
+                2 => paint_center_header(ctx, &m, &t, &held_label, total),
                 3 => {
                     // Designed empty state, node-local (origin
                     // y=74): centred glyph + caption.
@@ -1399,10 +1458,24 @@ impl NotifyService {
                 _ => 1,
             },
             actions: parse_actions(&actions),
-            icon: if app_icon.is_empty() { "dialog-information".into() } else { app_icon.into() },
+            // R8: desktop-entry hint is the icon fallback
+            // when app_icon is empty (many apps send only it).
+            icon: if !app_icon.is_empty() { app_icon.into() }
+                else if let Some(zbus::zvariant::Value::Str(de)) =
+                    hints.get("desktop-entry") {
+                    if de.is_empty() { "dialog-information".into() }
+                    else { de.to_string() }
+                } else { "dialog-information".into() },
             time: markhor_core::local_time_parts()
                 .map(|p| format!("{:02}:{:02}", p.h, p.mi))
                 .unwrap_or_default(),
+            epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64).unwrap_or(0),
+            transient: matches!(hints.get("transient"),
+                Some(zbus::zvariant::Value::Bool(true))),
+            suppress_sound: matches!(hints.get("suppress-sound"),
+                Some(zbus::zvariant::Value::Bool(true))),
         };
         let _ = self.tx.send(Msg::New(notif, expire_timeout));
         if let Some(w) = self.wake { w.wake(); }
@@ -1473,7 +1546,11 @@ fn main() {
         std::thread::spawn(move || {
             let service = NotifyService {
                 tx,
-                next_id: Arc::new(Mutex::new(0)),
+                // R8: seed past persisted history ids — restarting
+                // at 1 made a fresh notification replace (and
+                // delete) an old history entry with the same id.
+                next_id: Arc::new(Mutex::new(
+                    load_history().iter().map(|n| n.id).max().unwrap_or(0))),
                 wake,
             };
             let built: zbus::Result<zbus::blocking::Connection> = (|| {
@@ -1554,7 +1631,7 @@ fn main() {
         center_bg_gen: 0,
         center_exposes: 0,
         center_epoch: 0,
-        center_grabbed: false, center_anim: None,
+        center_grabbed: false, center_anim: None, held: Vec::new(),
         epoch_atom,
         tx,
     };
@@ -1569,34 +1646,51 @@ fn main() {
                         markhor_core::log("markhor-notify", &format!("NOTIF_DROPPED app={} (disabled in Settings)", n.app));
                         continue;
                     }
-                    daemon.history.retain(|h| h.id != n.id);
-                    daemon.history.push(n.clone());
-                    if daemon.history.len() > 50 {
-                        daemon.history.remove(0);
+                    if !n.transient {
+                        daemon.history.retain(|h| h.id != n.id);
+                        daemon.history.push(n.clone());
+                        if daemon.history.len() > 50 {
+                            daemon.history.remove(0);
+                        }
+                        save_history(&daemon.history);
                     }
-                    save_history(&daemon.history);
                     daemon.show_banner(&n, expire);
                     if daemon.center.is_some() {
                         daemon.draw_center();
                     }
                 }
-                Msg::Close(id) => daemon.dismiss(id, 3),
+                Msg::Close(id) => {
+                    daemon.held.retain(|(h, _)| h.id != id);
+                    daemon.dismiss(id, 3);
+                }
                 Msg::ToggleCenter => daemon.toggle_center(),
                 Msg::ClearHistory => {
                     daemon.history.clear();
                     save_history(&daemon.history);
+                    // R8: Clear All left live banners up.
+                    let ids: Vec<u32> = daemon.banners.iter().map(|b| b.id).collect();
+                    for id in ids { daemon.dismiss(id, 2); }
+                    daemon.held.clear();
                     if daemon.center.is_some() {
                         daemon.draw_center();
                     }
                 }
             }
         }
-        // Expire banners.
+        // R8: held banners re-show when the block clears.
+        if !daemon.held.is_empty() && daemon.banner_block().is_none() {
+            let held = std::mem::take(&mut daemon.held);
+            for (n, expire) in held {
+                println!("BANNER_UNHELD id={}", n.id);
+                daemon.show_banner(&n, expire);
+            }
+        }
+        // Expire banners (hover pauses the clock, macOS-style).
         let now = std::time::Instant::now();
         let expired: Vec<u32> = daemon
             .banners
             .iter()
-            .filter(|b| b.expire_ms > 0
+            .filter(|b| b.expire_ms > 0 && b.hover_since.is_none()
                 && now.duration_since(b.shown).as_millis() as i32 >= b.expire_ms)
             .map(|b| b.id)
             .collect();
@@ -1711,6 +1805,22 @@ fn main() {
                     daemon.draw_center();
                 }
             }
+            Event::EnterNotify(e) => {
+                if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.event) {
+                    if b.hover_since.is_none() {
+                        b.hover_since = Some(std::time::Instant::now());
+                        println!("BANNER_HOVER id={}", b.id);
+                    }
+                }
+            }
+            Event::LeaveNotify(e) => {
+                if let Some(b) = daemon.banners.iter_mut().find(|b| b.win == e.event) {
+                    if let Some(since) = b.hover_since.take() {
+                        b.shown += since.elapsed();
+                        println!("BANNER_UNHOVER id={}", b.id);
+                    }
+                }
+            }
             Event::ButtonPress(e) => {
                 if let Some((id, bh, truncated)) = daemon.banners.iter().find(|b| b.win == e.event).map(|b| (b.id, b.height, b.truncated)) {
                     // Item K1: a click in the shadow margin is
@@ -1721,7 +1831,7 @@ fn main() {
                     if cx >= 4 && cx < bw - 4 && cy >= 2 && cy < bh - 2 {
                         // S8-002: button first, then the
                         // "default" whole-banner action.
-                        if let Some(n) = daemon.history.iter().find(|n| n.id == id).cloned() {
+                        if let Some(n) = daemon.banners.iter().find(|b| b.id == id).map(|b| b.notif.clone()) {
                             let buttons = action_buttons(&n);
                             let hit = action_rects(bw, bh, buttons.len()).iter()
                                 .position(|(rx, ry, rw, rh)|
@@ -1748,7 +1858,7 @@ fn main() {
                     if daemon.center_grabbed && e.detail != 4 && e.detail != 5 {
                         let (sw2, _) = markhor_x11::screen_size(&daemon.conn, daemon.screen);
                         let (rx, ry) = (e.root_x as i32, e.root_y as i32);
-                        if rx < sw2 as i32 - 380 || ry < daemon.theme.metrics.panel_height {
+                        if rx < sw2 as i32 - CENTER_W || ry < daemon.theme.metrics.panel_height {
                             daemon.toggle_center();
                             let _ = daemon.conn.flush();
                             continue;
@@ -1778,8 +1888,42 @@ fn main() {
                         // Clear All button zone.
                         daemon.history.clear();
                         save_history(&daemon.history);
+                        let ids: Vec<u32> = daemon.banners.iter().map(|b| b.id).collect();
+                        for id in ids { daemon.dismiss(id, 2); }
+                        daemon.held.clear();
                         daemon.center_scroll = 0;
                         daemon.draw_center();
+                    } else if e.detail == 1 {
+                        // R8: Center cards were inert — the
+                        // default action was unreachable once
+                        // the banner expired. Click invokes it
+                        // (if any) and removes the entry, the
+                        // macOS notification-click behaviour.
+                        let cards = daemon.center_cards();
+                        let heights: Vec<i32> = cards.iter().map(|(_, c)| c.h).collect();
+                        let (_, sh2) = markhor_x11::screen_size(&daemon.conn, daemon.screen);
+                        let panel_h = sh2 as i32 - daemon.theme.metrics.panel_height;
+                        let gap = daemon.theme.metrics.spacing_sm.max(0);
+                        let rows = center_row_tops(&heights, daemon.center_scroll, panel_h, gap);
+                        let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                        for (i, top) in rows {
+                            let (n, card) = &cards[i];
+                            if my >= top && my < top + card.h
+                                && (mx as f64) >= card.card_x
+                                && (mx as f64) < card.card_x + card.card_w
+                            {
+                                let n = n.clone();
+                                if n.actions.iter().any(|(k, _)| k == "default") {
+                                    emit_action(n.id, "default");
+                                }
+                                println!("CENTER_CLICK id={} app={}", n.id, n.app);
+                                daemon.history.retain(|h| h.id != n.id);
+                                save_history(&daemon.history);
+                                daemon.dismiss(n.id, 2);
+                                daemon.draw_center();
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2004,13 +2148,13 @@ mod tests {
                 .with_alpha(m.effective_translucency_alpha()));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
-            paint_center_header(&ctx, &m, &t, true, 1);
+            paint_center_header(&ctx, &m, &t, "Do Not Disturb is on — banners are held", 1);
             button = clear_all_rect(&ctx, &m);
             let mut icons = markhor_render::IconCache::new(&t.icon_theme);
             let mut y = CENTER_TOP;
             for (i, (app, summary, body, icon, time)) in notifs.iter().enumerate() {
                 let n = Notif { id: i as u32 + 1, app: (*app).into(), summary: (*summary).into(),
-                    body: (*body).into(), icon: (*icon).into(), time: (*time).into(), urgency: 1, actions: Vec::new() };
+                    body: (*body).into(), icon: (*icon).into(), time: (*time).into(), urgency: 1, actions: Vec::new(), epoch: 0, transient: false, suppress_sound: false };
                 let c = center_card_layout(&ctx, &m, body);
                 ctx.save().unwrap();
                 ctx.translate(0.0, y as f64);
@@ -2092,7 +2236,7 @@ mod tests {
         assert_eq!(a.len(), 2);
         let n = Notif { id: 1, app: "A".into(), summary: "s".into(),
             body: String::new(), icon: String::new(), time: String::new(),
-            urgency: 2, actions: a };
+            urgency: 2, actions: a, epoch: 0, transient: false, suppress_sound: false };
         assert_eq!(action_buttons(&n), vec![("snooze".to_string(), "Snooze".to_string())]);
         let rects = action_rects(360, 124, 2);
         assert_eq!(rects.len(), 2);
@@ -2104,6 +2248,33 @@ mod tests {
     }
 
     #[test]
+    fn center_width_covers_scrollbar() {
+        // R8 regression: window/scrollbar/press all share
+        // CENTER_W; the thumb must be inside it.
+        let sb = center_scrollbar(772, 30, 8, 0).unwrap();
+        assert!(sb.track_x + 6 <= CENTER_W);
+        assert_eq!(sb.track_x, CENTER_W - 10);
+    }
+
+    #[test]
+    fn center_time_label_dates_old_entries() {
+        let now = markhor_core::local_time_parts().unwrap();
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let mut n = Notif { id: 1, app: "Mail".into(), summary: "s".into(),
+            body: String::new(), icon: String::new(), time: "09:41".into(),
+            urgency: 1, actions: vec![], epoch, transient: false,
+            suppress_sound: false };
+        assert_eq!(center_time_label(&n, Some(&now)),
+            format!("{:02}:{:02}", now.h, now.mi));
+        n.epoch = epoch - 3 * 86400;
+        let old = center_time_label(&n, Some(&now));
+        assert!(old.len() > 5 && old.contains(' '), "dated: {old}");
+        n.epoch = 0;
+        assert_eq!(center_time_label(&n, Some(&now)), "09:41");
+    }
+
+    #[test]
     fn center_groups_by_app_newest_first() {
         let apps: Vec<String> = ["Mail", "Chat", "Mail", "Files", "Chat"]
             .iter().map(|s| s.to_string()).collect();
@@ -2111,6 +2282,6 @@ mod tests {
         // then Files(3), then Mail (2,0).
         assert_eq!(group_by_app(&apps), vec![4, 1, 3, 2, 0]);
         assert!(group_by_app(&[]).is_empty());
-        assert_eq!(CENTER_W, 360, "§3.5 panel width");
+        assert_eq!(CENTER_W, 380, "R8: panel width = window width (was 360 vs 380 window)");
     }
 }

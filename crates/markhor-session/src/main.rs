@@ -232,16 +232,24 @@ fn lock_idle_tokens() -> (f64, f64) {
     // hand-edited 0.001 min re-locked almost
     // immediately after unlock — a lock loop. The
     // idle-lock proof's 0.05 min still works.
-    let get = |k: &str| {
-        let n = v.get(k).and_then(|x| x.as_f64())
-            .filter(|n| n.is_finite()).unwrap_or(0.0);
-        if n <= 0.0 { 0.0 } else { n.clamp(0.05, 1440.0) }
-    };
-    (get("lock_idle_minutes"), get("saver_idle_minutes"))
+    // R8: absent key = secure default (saver 5, lock 15);
+    // explicit 0 = Never, honoured exactly.
+    let clamp = |n: f64| if n <= 0.0 { 0.0 } else { n.clamp(0.05, 1440.0) };
+    (clamp(markhor_core::lock_idle_minutes(&v)),
+     clamp(markhor_core::saver_idle_minutes(&v)))
 }
 
 fn spawn_idle(name: &str) -> Option<Child> {
-    Command::new(name)
+    // Sibling of markhor-session wins (dev tree / absolute
+    // start), PATH otherwise — same rule as alarm checks.
+    let sibling = std::env::current_exe().ok()
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .filter(|p| p.is_file());
+    let program: std::ffi::OsString = match sibling {
+        Some(p) => p.into_os_string(),
+        None => name.into(),
+    };
+    Command::new(program)
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| {
@@ -1371,6 +1379,131 @@ fn sweep_session_apps(reason: &str) -> usize {
     pids.len()
 }
 
+/// R8: lock on suspend + logind Lock signal. Nothing
+/// listened before, so Sleep (panel/launcher/lid) resumed
+/// straight into the unlocked session, and
+/// `loginctl lock-session` did nothing. A delay inhibitor
+/// holds sleep until the lock window is up (bounded).
+/// require_password=false in lock.toml opts out, exactly
+/// like the saver wake path. No system bus = logged, the
+/// idle watcher still covers idle.
+fn start_sleep_lock_listener() {
+    std::thread::spawn(|| {
+        let conn = match zbus::blocking::Connection::system() {
+            Ok(c) => c,
+            Err(e) => {
+                markhor_core::log("markhor-session",
+                    &format!("sleep-lock listener: no system bus ({e})"));
+                return;
+            }
+        };
+        let mgr = match zbus::blocking::Proxy::new(&conn,
+            "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager") {
+            Ok(p) => p,
+            Err(e) => {
+                markhor_core::log("markhor-session",
+                    &format!("sleep-lock listener: logind unavailable ({e})"));
+                return;
+            }
+        };
+        // Delay inhibitor fd: held while we lock, released
+        // after. Re-taken after every resume.
+        let take_inhibitor = |mgr: &zbus::blocking::Proxy| {
+            mgr.call::<_, _, zbus::zvariant::OwnedFd>("Inhibit",
+                &("sleep", "Markhor", "Lock screen before sleep", "delay"))
+                .ok()
+        };
+        let mut inhibitor: Option<zbus::zvariant::OwnedFd> = take_inhibitor(&mgr);
+        let _ = &inhibitor; // held for its Drop (delay lock)
+        let signals = match mgr.receive_all_signals() {
+            Ok(s) => s,
+            Err(e) => {
+                markhor_core::log("markhor-session",
+                    &format!("sleep-lock listener: signals failed ({e})"));
+                return;
+            }
+        };
+        // Session Lock signal (loginctl lock-session).
+        if let Ok(path) = mgr.call::<_, _, zbus::zvariant::OwnedObjectPath>(
+            "GetSessionByPID", &(std::process::id(),)) {
+            if let Ok(sess) = zbus::blocking::Proxy::new(&conn,
+                "org.freedesktop.login1", path.as_str(),
+                "org.freedesktop.login1.Session") {
+                if let Ok(lock_signals) = sess.receive_signal("Lock") {
+                    std::thread::spawn(move || {
+                        for _ in lock_signals {
+                            lock_now("logind Lock signal");
+                        }
+                    });
+                }
+            }
+        }
+        markhor_core::log("markhor-session",
+            "sleep-lock listener ready (PrepareForSleep + Lock)");
+        println!("SLEEP_LOCK_LISTENER_READY");
+        for msg in signals {
+            let member = msg.header().member()
+                .map(|m| m.to_string()).unwrap_or_default();
+            if member != "PrepareForSleep" { continue; }
+            let going_down: bool = msg.body().deserialize().unwrap_or(false);
+            if going_down {
+                lock_now("PrepareForSleep");
+                // Give the lock window time to map before
+                // releasing the delay inhibitor.
+                std::thread::sleep(Duration::from_millis(600));
+                drop(inhibitor.take());
+            } else {
+                inhibitor = take_inhibitor(&mgr);
+                let _ = &inhibitor;
+                markhor_core::log("markhor-session", "resumed from sleep");
+            }
+        }
+    });
+}
+
+fn lock_now(why: &str) {
+    let v = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
+    let require = v.get("require_password").and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    if !require {
+        markhor_core::log("markhor-session",
+            &format!("{why}: require_password off, not locking"));
+        return;
+    }
+    if proc_running("markhor-lock") || proc_running("markhor-saver") {
+        return;
+    }
+    match spawn_idle("markhor-lock") {
+        Some(mut child) => {
+            markhor_core::log("markhor-session",
+                &format!("{why}: lock started"));
+            println!("SLEEP_LOCK_STARTED why={why}");
+            std::thread::spawn(move || { let _ = child.wait(); });
+        }
+        None => markhor_core::log("markhor-session",
+            &format!("{why}: markhor-lock spawn FAILED")),
+    }
+}
+
+/// R8 first-run: fresh profile = no Markhor config yet and
+/// no welcome marker. Existing users (config present, no
+/// marker) get the marker written silently — no surprise
+/// setup window on upgrade.
+fn first_run_welcome_needed() -> bool {
+    let marker = markhor_core::config_file("welcome-done");
+    if marker.exists() { return false; }
+    let known = ["theme.toml", "dock.toml", "session.toml",
+        "lock.toml", "notify.toml", "metrics.toml"];
+    let has_config = known.iter()
+        .any(|f| markhor_core::config_file(f).exists());
+    if has_config {
+        let _ = markhor_core::write_atomic(&marker, "existing profile\n");
+        return false;
+    }
+    true
+}
+
 fn main() {
     // Item Q2 first: nothing (polkit agent, xrandr/xset token
     // application, components) starts against a display that is
@@ -1512,6 +1645,27 @@ fn main() {
                 "markhor-session", &name, "empty Exec line in autostart entry");
         } else {
             markhor_core::apps::launch(&exec);
+        }
+    }
+
+    // R8: sleep/lock listener + first-run welcome.
+    start_sleep_lock_listener();
+    if first_run_welcome_needed() {
+        markhor_core::log("markhor-session", "first run: welcome");
+        println!("FIRST_RUN_WELCOME");
+        let sibling = std::env::current_exe().ok()
+            .and_then(|e| e.parent().map(|d| d.join("markhor-welcome")))
+            .filter(|p| p.is_file());
+        let program: std::ffi::OsString = match sibling {
+            Some(p) => p.into_os_string(),
+            None => "markhor-welcome".into(),
+        };
+        match Command::new(program).stdin(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || { let _ = child.wait(); });
+            }
+            Err(e) => markhor_core::log("markhor-session",
+                &format!("welcome spawn failed: {e}")),
         }
     }
 

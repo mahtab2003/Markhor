@@ -166,6 +166,18 @@ impl GreeterState {
         }
     }
 
+    /// R8: switch to manual username entry ("Other…").
+    /// show_manual_login was honoured only when the user
+    /// list was hidden/empty — a user missing from the
+    /// list had no way to log in at all.
+    pub fn use_manual_login(&mut self) {
+        if self.phase == Phase::Entry {
+            self.use_manual = true;
+            self.guest_selected = false;
+            self.clear_entry();
+        }
+    }
+
     pub fn cycle_session(&mut self, forward: bool) {
         if self.sessions.is_empty() {
             return;
@@ -397,6 +409,19 @@ mod tests {
         assert_eq!(s.phase, Phase::Entry);
         s.guest_selected = true;
         assert_eq!(s.submit(), Some(Action::AuthenticateGuest));
+    }
+
+    #[test]
+    fn manual_login_switch_from_user_list() {
+        let mut s = fixture();
+        s.entry = "pw".into();
+        s.use_manual_login();
+        assert!(s.use_manual && s.entry.is_empty());
+        assert_eq!(s.submit(), None, "username still needed");
+        s.manual_user = "other".into();
+        s.entry = "pw".into();
+        assert_eq!(s.submit(),
+            Some(Action::Authenticate(Some("other".into()))));
     }
 
     #[test]
