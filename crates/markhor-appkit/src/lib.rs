@@ -27,7 +27,7 @@ pub use markhor_theme::MotionKind;
 pub use clipboard::{Clipboard, TextEdit};
 pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
 pub use sheets::{AlertButton, AlertSheet, ColourPanel, PrintSheet, SheetOutcome};
-pub use menu::{menu_item_at, menu_reveal, menu_step, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
+pub use menu::{menu_item_at, menu_reveal, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
 
 /// Build a shared context menu bound to this app's connection
 /// (item I1): resolves the root window and the ARGB
@@ -128,6 +128,72 @@ pub fn fit_default_geometry(
     let x = default.0.clamp(margin, (sw - margin - w).max(margin));
     let y = default.1.clamp(top, (sh - dock - h).max(top));
     (x, y, w, h)
+}
+
+/// R5 edge-aware fit: `insets` = (left, right, top, bottom)
+/// bands a default window must clear (panel on its edge +
+/// titlebar, Dock on its edge). fit_default_geometry only
+/// knew top-panel/bottom-Dock, so with the panel or Dock on
+/// a side edge (owner items 26/28) new windows opened under
+/// the bar and still wasted the bottom band at 1024x600.
+/// Pure; degenerate insets degrade to the screen.
+pub fn fit_in_workarea(
+    screen: (i32, i32),
+    default: (i32, i32, i32, i32),
+    insets: (i32, i32, i32, i32),
+    margin: i32,
+) -> (i32, i32, i32, i32) {
+    let (sw, sh) = (screen.0.max(1), screen.1.max(1));
+    let margin = margin.max(0).min(sw / 4).min(sh / 4);
+    let l = insets.0.max(0).min(sw / 2);
+    let r = insets.1.max(0).min(sw / 2);
+    let t = insets.2.max(0).min(sh / 2);
+    let b = insets.3.max(0).min(sh / 2);
+    let avail_w = (sw - l - r - 2 * margin).max(1);
+    let avail_h = (sh - t - b - margin).max(1);
+    let w = default.2.min(avail_w).max(1);
+    let h = default.3.min(avail_h).max(1);
+    let x = default.0.clamp(l + margin, (sw - r - margin - w).max(l + margin));
+    let y = default.1.clamp(t, (sh - b - h).max(t));
+    (x, y, w, h)
+}
+
+/// Default geometry clearing the panel and Dock on
+/// WHICHEVER edges panel.toml/dock.toml put them (R5).
+/// Autohidden bars reserve nothing; the Dock band is
+/// cleared visually even in overlay mode, as before.
+pub fn default_geometry(
+    screen: (i32, i32),
+    default: (i32, i32, i32, i32),
+    m: &Metrics,
+) -> (i32, i32, i32, i32) {
+    let panel = markhor_core::read_toml_json(&markhor_core::config_file("panel.toml"));
+    let panel_pos = panel.get("position").and_then(|v| v.as_str()).unwrap_or("top");
+    let panel_hide = panel.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
+    let thick = if matches!(panel_pos, "left" | "right") {
+        m.panel_height.max(44)
+    } else {
+        m.panel_height
+    };
+    let dock = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+    let dock_pos = dock.get("position").and_then(|v| v.as_str()).unwrap_or("bottom");
+    let band = dock_reserve(m);
+    let (mut l, mut r, mut t, mut b) = (0, 0, m.titlebar_height, 0);
+    if !panel_hide {
+        match panel_pos {
+            "bottom" => b += thick,
+            "left" => l += thick,
+            "right" => r += thick,
+            _ => t += thick,
+        }
+    }
+    match dock_pos {
+        "top" => t += band,
+        "left" => l += band,
+        "right" => r += band,
+        _ => b += band,
+    }
+    fit_in_workarea(screen, default, (l, r, t, b), m.spacing_md)
 }
 
 /// Dock band a default window should clear, from the
@@ -243,13 +309,7 @@ pub fn open_window_sized(
     let fitted = {
         let m = theme.metrics();
         let (sw, sh) = markhor_x11::screen_size(&conn, screen);
-        fit_default_geometry(
-            (sw as i32, sh as i32),
-            default,
-            m.panel_height + m.titlebar_height,
-            dock_reserve(&m),
-            m.spacing_md,
-        )
+        default_geometry((sw as i32, sh as i32), default, &m)
     };
     let (gx, gy, gw, gh) = match std::env::var(geo_env) {
         Ok(g) => {
@@ -484,6 +544,8 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    /// R5: Menu key (context-menu key), Shift+F10 peer.
+    Menu,
 }
 
 /// Decode an X keycode (evdev layout, as the rest of the shell
@@ -493,7 +555,7 @@ pub fn decode_key(detail: u8, state: u16) -> Option<Key> {
     match detail {
         9 => return Some(Key::Escape),
         22 => return Some(Key::Backspace),
-        36 => return Some(Key::Enter),
+        36 | 104 => return Some(Key::Enter), // Return, KP_Enter
         23 => return Some(Key::Tab),
         65 => return Some(Key::Char(' ')),
         113 => return Some(Key::Left),
@@ -505,6 +567,7 @@ pub fn decode_key(detail: u8, state: u16) -> Option<Key> {
         115 => return Some(Key::End),
         112 => return Some(Key::PageUp),
         117 => return Some(Key::PageDown),
+        135 => return Some(Key::Menu),
         _ => {}
     }
     let shift = state & 1 != 0;
@@ -563,6 +626,7 @@ pub fn keysym_key(keysym: u32) -> Option<Key> {
         0xff57 | 0xff9c => Key::End,
         0xff55 | 0xff9a => Key::PageUp,
         0xff56 | 0xff9b => Key::PageDown,
+        0xff67 => Key::Menu,
         // Keypad digits/operators type their characters.
         0xffb0..=0xffb9 => Key::Char((b'0' + (keysym - 0xffb0) as u8) as char),
         0xffaa => Key::Char('*'),
@@ -2022,6 +2086,14 @@ mod tests {
         // Owner-class QEMU 1024x768: Calendar's old
         // 1120x660 at (90,60) is capped inside the margins,
         // below the panel and above the Dock band.
+        // R5 edges: panel left (44) + dock left (92) at
+        // 1024x600: window starts right of both, full height
+        // band usable; panel bottom + dock right likewise.
+        let g = fit_in_workarea((1024, 600), (120, 80, 920, 640), (136, 0, 28, 0), 12);
+        assert_eq!(g, (148, 40, 864, 560));
+        let g = fit_in_workarea((1024, 600), (120, 80, 920, 640), (0, 92, 28, 28), 12);
+        assert_eq!(g.0 + g.2, 1024 - 92 - 12);
+        assert!(g.1 + g.3 <= 600 - 28);
         let (x, y, w, h) = fit_default_geometry((1024, 768), (90, 60, 1120, 660), 56, 92, 12);
         assert_eq!((w, h), (1000, 620));
         assert!(x >= 12 && x + w <= 1024 - 12, "{x}+{w}");

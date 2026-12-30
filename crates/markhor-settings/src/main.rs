@@ -21334,12 +21334,9 @@ fn main() {
         // audit): +36px width per pt over the 11pt base,
         // fitted to the usable screen as before.
         let delta = (m.font_size - 11.0).max(0.0) as i32;
-        markhor_appkit::fit_default_geometry(
+        markhor_appkit::default_geometry(
             (sw as i32, sh as i32),
-            (120, 80, 920 + delta * 38, 640 + delta * 12),
-            m.panel_height + m.titlebar_height,
-            m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
-            m.spacing_md)
+            (120, 80, 920 + delta * 38, 640 + delta * 12), m)
     };
     let win = markhor_x11::create_window_bg(
         &conn,

@@ -72,6 +72,52 @@ pub fn clamp_rect(
     (x, y, w, h)
 }
 
+/// R5 tile geometry (left/right/top/bottom): the VISIBLE
+/// rect is exactly half the work area — odd widths give the
+/// extra pixel to the right/bottom half instead of leaving
+/// a 1 px gap at the seam (the old `aw / 2` for both sides
+/// plus right-flush x did exactly that at 1023 px). A client
+/// whose minimum exceeds the half (Settings 520 in a 512
+/// half at 1024x600) keeps its minimum and stays flush with
+/// its own edge, overlapping the seam rather than sliding
+/// off-screen. CSD extents offset the client so the visible
+/// window, not its shadow margin, is flush (maximised_rect
+/// rule). Returns the client rect (x, y, w, h); client y is
+/// tb below the frame top for framed windows.
+pub fn tile_rect(
+    work: (i32, i32, u32, u32),
+    tb: i32,
+    side: &str,
+    min_w: u32,
+    min_h: u32,
+    max_w: u32,
+    max_h: u32,
+    extents: (i32, i32, i32, i32),
+) -> (i32, i32, u32, u32) {
+    let (ax, ay, aw, ah) = work;
+    let tb = tb.max(0);
+    let frame_h = ah.saturating_sub(tb as u32).max(1);
+    let (el, er, et, eb) = extents;
+    // Visible half rect in frame coords (y includes tb).
+    let (vx, vy, vw, vh) = match side {
+        "right" => (ax + (aw / 2) as i32, ay, aw - aw / 2, ah),
+        "top" => (ax, ay, aw, ah / 2),
+        "bottom" => (ax, ay + (ah / 2) as i32, aw, ah - ah / 2),
+        _ => (ax, ay, aw / 2, ah), // left
+    };
+    let want_w = vw as i64 + (el + er) as i64;
+    let want_h = vh.saturating_sub(tb as u32) as i64 + (et + eb) as i64;
+    let (cw, ch) = clamp_size(want_w, want_h, min_w, min_h, max_w, max_h,
+        aw, frame_h);
+    // Flush with the tile's own outer edge when clamped
+    // smaller/larger than the half.
+    let vis_w = cw as i32 - el - er;
+    let vis_h = ch as i32 - et - eb;
+    let x = if side == "right" { ax + aw as i32 - vis_w } else { vx };
+    let y = if side == "bottom" { ay + ah as i32 - vis_h } else { vy + tb };
+    (x - el, y - et, cw, ch)
+}
+
 /// Adaptive frame governor. The compositor decision probe
 /// (DRI render node + DRI3) passes on QEMU virtio/qxl, so a
 /// 2-core software-rendered guest ran the FULL profile:
@@ -1095,5 +1141,34 @@ mod phase3_tests {
         // A single window is never upscaled past its real size.
         let one = mission_deck_layout(&[(400, 300)], 1920, 1080);
         assert_eq!((one[0].2, one[0].3), (400, 300));
+    }
+    #[test]
+    fn tile_rect_halves_flush_no_seam_gap() {
+        // 1024x600, panel 28 -> work (0,28,1024,572), tb 28.
+        let work = (0, 28, 1024, 572);
+        let l = tile_rect(work, 28, "left", 520, 400, u32::MAX, u32::MAX, (0,0,0,0));
+        let r = tile_rect(work, 28, "right", 520, 400, u32::MAX, u32::MAX, (0,0,0,0));
+        // Min 520 > half 512: kept, flush with own edge.
+        assert_eq!(l, (0, 56, 520, 544));
+        assert_eq!(r, (504, 56, 520, 544));
+        assert_eq!(r.0 + r.2 as i32, 1024);
+        // Odd width: no 1px seam gap, halves sum to work.
+        let work = (0, 28, 1023, 571);
+        let l = tile_rect(work, 28, "left", 240, 160, u32::MAX, u32::MAX, (0,0,0,0));
+        let r = tile_rect(work, 28, "right", 240, 160, u32::MAX, u32::MAX, (0,0,0,0));
+        assert_eq!(l.2 + r.2, 1023);
+        assert_eq!(l.0 + l.2 as i32, r.0);
+        // Top/bottom halves meet at the seam, fill height.
+        let t = tile_rect(work, 28, "top", 240, 160, u32::MAX, u32::MAX, (0,0,0,0));
+        let b = tile_rect(work, 28, "bottom", 240, 160, u32::MAX, u32::MAX, (0,0,0,0));
+        assert_eq!(t.1, 56);
+        assert_eq!(t.1 + t.3 as i32, 28 + 571 / 2);
+        assert_eq!(b.1, 28 + 571 / 2 + 28);
+        assert_eq!(b.1 + b.3 as i32, 28 + 571);
+        // CSD: visible rect flush, shadow margin outside it.
+        let c = tile_rect((0, 28, 1024, 572), 0, "right", 240, 160,
+                          u32::MAX, u32::MAX, (12, 12, 12, 12));
+        assert_eq!(c.0 + 12 + (c.2 as i32 - 24), 1024);
+        assert_eq!(c.1 + 12, 28);
     }
 }

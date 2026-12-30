@@ -152,6 +152,15 @@ pub struct ContextMenu {
     /// outside click reaches the host and dismisses (consumed)
     /// instead of leaking to whatever window sits beneath.
     grabbed: bool,
+    /// R5: input focus before the first level opened.
+    /// push_level set_input_focus()s the menu window and
+    /// close_all destroyed it, so focus reverted to root
+    /// and the host app silently lost the keyboard until
+    /// the next click (window-switch input loss class).
+    prev_focus: Option<Window>,
+    /// R5 type-ahead (panel menus had it, context menus
+    /// did not): buffer + last keystroke, 800 ms window.
+    type_buf: (String, std::time::Instant),
 }
 
 /// Width of the reserved checkmark column (v0.0.31): reserved
@@ -208,6 +217,26 @@ pub fn menu_view(content_h: i32, avail_h: i32, pad_y: i32) -> MenuView {
     let card_h = (content_h + 2 * pad_y).min(avail_h.max(2 * pad_y + 1));
     let view_h = (card_h - 2 * pad_y).max(0);
     MenuView { card_h, view_h, max_scroll: (content_h - view_h).max(0) }
+}
+
+/// R5 shared menu type-ahead: first enabled, non-separator
+/// row whose label starts with `query` (case-insensitive),
+/// searching from `from` and wrapping once. -1 = no match.
+/// `rows` is (label, enabled) per row; "-" is a separator.
+pub fn menu_type_ahead(rows: &[(&str, bool)], query: &str, from: i32) -> i32 {
+    if query.is_empty() || rows.is_empty() {
+        return -1;
+    }
+    let q = query.to_lowercase();
+    let n = rows.len() as i32;
+    for k in 0..n {
+        let i = (from.max(0) + k).rem_euclid(n);
+        let (label, enabled) = rows[i as usize];
+        if enabled && label != "-" && label.to_lowercase().starts_with(&q) {
+            return i;
+        }
+    }
+    -1
 }
 
 /// Hit-test a card-relative y against row `heights` under a
@@ -296,7 +325,7 @@ fn item_top(menu: &OpenMenu, m: &Metrics, idx: i32) -> i32 {
 
 impl ContextMenu {
     pub fn new(screen: usize, root: Window, visual: Visualid, colormap: Colormap) -> Self {
-        ContextMenu { screen, root, visual, colormap, theme: LiveTheme::new(), stack: Vec::new(), keymap: None, keymap_at: None, atoms: None, size_cache: Vec::new(), tick_atom: 0, popup_type_atom: 0, grabbed: false }
+        ContextMenu { screen, root, visual, colormap, theme: LiveTheme::new(), stack: Vec::new(), keymap: None, keymap_at: None, atoms: None, size_cache: Vec::new(), tick_atom: 0, popup_type_atom: 0, grabbed: false, prev_focus: None, type_buf: (String::new(), std::time::Instant::now()) }
     }
 
     pub fn is_open(&self) -> bool {
@@ -499,6 +528,12 @@ impl ContextMenu {
         let _ = conn.map_window(win);
         let _ = conn.configure_window(win,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        if self.stack.is_empty() {
+            self.prev_focus = conn.get_input_focus().ok()
+                .and_then(|c| c.reply().ok()).map(|r| r.focus)
+                .filter(|f| *f != 0 && *f != self.root);
+            self.type_buf.0.clear();
+        }
         let _ = conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
         // Item P8: the first level takes the pointer grab.
         if self.stack.is_empty() {
@@ -565,8 +600,17 @@ impl ContextMenu {
             self.grabbed = false;
             markhor_x11::ungrab_popup_pointer(conn);
         }
+        let was_open = !self.stack.is_empty();
         for l in self.stack.drain(..) {
             let _ = conn.destroy_window(l.win);
+        }
+        // R5: hand the keyboard back to whoever had it
+        // before the menu stole it (see prev_focus). A
+        // since-destroyed target just errors async.
+        if was_open {
+            if let Some(f) = self.prev_focus.take() {
+                let _ = conn.set_input_focus(InputFocus::PARENT, f, Time::CURRENT_TIME);
+            }
         }
         let _ = conn.flush();
     }
@@ -1142,6 +1186,29 @@ impl ContextMenu {
                         self.close_all(conn);
                         Outcome::Action(action)
                     }
+                    Some(crate::Key::Char(c)) if c.is_alphanumeric() => {
+                        // R5 type-ahead, same 800 ms rule as
+                        // the panel menus: a fresh letter
+                        // cycles from after the selection,
+                        // a run accumulates ("lo" -> Log Out).
+                        if self.type_buf.1.elapsed() > std::time::Duration::from_millis(800) {
+                            self.type_buf.0.clear();
+                        }
+                        self.type_buf.0.push(c);
+                        self.type_buf.1 = std::time::Instant::now();
+                        let rows: Vec<(&str, bool)> = self.stack[li].items.iter()
+                            .map(|i| (i.label.as_str(), i.enabled)).collect();
+                        let from = if self.type_buf.0.chars().count() == 1 {
+                            self.stack[li].hover + 1
+                        } else { 0 };
+                        let idx = menu_type_ahead(&rows, &self.type_buf.0.clone(), from);
+                        if idx >= 0 {
+                            self.stack[li].hover = idx;
+                            self.reveal_hover(conn, li);
+                            println!("MENU_KEY typeahead={:?} hover={}", self.type_buf.0, idx);
+                        }
+                        Outcome::Consumed
+                    }
                     _ => Outcome::Consumed,
                 }
             }
@@ -1158,6 +1225,18 @@ impl ContextMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_type_ahead_wraps_and_skips() {
+        let rows = [("About", true), ("-", true), ("Lock Screen", true),
+                    ("Log Out", true), ("Log Disabled", false)];
+        assert_eq!(menu_type_ahead(&rows, "lo", 0), 2);
+        assert_eq!(menu_type_ahead(&rows, "log ", 0), 3);
+        assert_eq!(menu_type_ahead(&rows, "l", 3), 3);
+        assert_eq!(menu_type_ahead(&rows, "a", 2), 0); // wraps
+        assert_eq!(menu_type_ahead(&rows, "z", 0), -1);
+        assert_eq!(menu_type_ahead(&rows, "", 0), -1);
+    }
 
     #[test]
     fn menu_view_caps_tall_menus_and_keeps_short_ones() {

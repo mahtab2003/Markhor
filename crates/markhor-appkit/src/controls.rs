@@ -308,14 +308,26 @@ impl HoverTracker {
     /// is not a focus key (caller keeps its existing handling,
     /// incl. Escape and text editing in a focused field).
     pub fn focus_key(&mut self, hits: &Hits, detail: u8, state: u16) -> Option<FocusKey> {
-        if detail == 23 && state & (4 | 64) == 0 {
+        // R5: Alt (8) is a modifier too — Alt+Tab is the
+        // window switcher and Alt+Enter an app shortcut;
+        // both used to traverse/activate here because only
+        // Ctrl/Super were masked out.
+        if detail == 23 && state & (4 | 8 | 64) == 0 {
             let action = self.tab(hits, state & 1 != 0)?;
             let kind = hits.kind_of(&action);
             return Some(FocusKey::Moved(action, kind));
         }
-        if (detail == 36 || detail == 65) && state & (4 | 64) == 0 {
+        // 36 Return, 104 KP_Enter, 65 Space.
+        if (detail == 36 || detail == 104 || detail == 65) && state & (4 | 8 | 64) == 0 {
             if let Some(action) = self.focused.clone() {
-                if hits.kind_of(&action) != HitKind::TextField && !hits.is_disabled(&action) {
+                // R5: the focused action must still be ON
+                // screen. kind_of() defaults to Plain for a
+                // vanished action, so Enter after a page/
+                // dialog change activated a control that no
+                // longer existed (stale-focus activation).
+                if !hits.focus_order().contains(&action) {
+                    self.focused = None;
+                } else if hits.kind_of(&action) != HitKind::TextField {
                     return Some(FocusKey::Activate(action));
                 }
             }
@@ -507,6 +519,16 @@ mod tests {
             Some(FocusKey::Moved("ok".into(), HitKind::Button))
         );
         assert_eq!(tr.focus_key(&h, 23, 4), None);
+        // R5: Alt+Tab / Alt+Enter are not traversal/activation,
+        // KP_Enter activates, and a stale focused action (gone
+        // from the hit list after a page change) never fires.
+        assert_eq!(tr.focus_key(&h, 23, 8), None);
+        assert_eq!(tr.focused.as_deref(), Some("ok"));
+        assert_eq!(tr.focus_key(&h, 36, 8), None);
+        assert_eq!(tr.focus_key(&h, 104, 0), Some(FocusKey::Activate("ok".into())));
+        tr.focused = Some("vanished".into());
+        assert_eq!(tr.focus_key(&h, 36, 0), None);
+        assert_eq!(tr.focused, None);
         // Busy override wins the cursor everywhere.
         tr.busy = true;
         tr.on_motion(&h, 120, 10);

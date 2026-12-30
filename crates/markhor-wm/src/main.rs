@@ -4867,7 +4867,7 @@ impl Wm {
                 if markhor_ipc::call("control",
                     &serde_json::json!({"cmd": "toggle"})).is_err() {
                     markhor_core::apps::launch(
-                        &["markhor-control".to_string()]);
+                        &["markhor-control".to_string(), "gui".to_string()]);
                 }
             }
             "space-prev" => {
@@ -5859,6 +5859,25 @@ impl Wm {
             "tile-right" => {
                 self.ipc(&serde_json::json!({"cmd": "tile", "side": "right"}));
             }
+            "tile-top" => {
+                self.ipc(&serde_json::json!({"cmd": "tile", "side": "top"}));
+            }
+            "tile-bottom" => {
+                self.ipc(&serde_json::json!({"cmd": "tile", "side": "bottom"}));
+            }
+            "minimise" => {
+                self.ipc(&serde_json::json!({"cmd": "minimise"}));
+            }
+            "focus-dock" => {
+                if markhor_ipc::call("dock", &serde_json::json!({"cmd": "focus"})).is_err() {
+                    markhor_core::log("markhor-wm", "FOCUS_DOCK no dock IPC (dock not running?)");
+                }
+            }
+            "focus-menubar" => {
+                if markhor_ipc::call("panel", &serde_json::json!({"cmd": "focus-menubar"})).is_err() {
+                    markhor_core::log("markhor-wm", "FOCUS_MENUBAR no panel IPC (panel not running?)");
+                }
+            }
             "maximise" => {
                 self.ipc(&serde_json::json!({"cmd": "zoom"}));
             }
@@ -5902,7 +5921,14 @@ impl Wm {
             "space-prev" => { self.ipc(&serde_json::json!({"cmd": "space-prev"})); }
             "space-next" => { self.ipc(&serde_json::json!({"cmd": "space-next"})); }
             "control-center" => {
-                let _ = markhor_ipc::call("panel", &serde_json::json!({"cmd": "control-center"}));
+                // R5: this called "panel" IPC, which nobody
+                // served — Super+C was a dead shortcut. The
+                // Control Hub serves "control" (hot-corner
+                // path already knew); spawn it with "gui"
+                // (bare markhor-control is probe mode).
+                if markhor_ipc::call("control", &serde_json::json!({"cmd": "toggle"})).is_err() {
+                    markhor_core::apps::launch(&["markhor-control".to_string(), "gui".to_string()]);
+                }
             }
             _ => {
                 if let Some(n) = action.strip_prefix("space-").and_then(|s| s.parse::<u32>().ok()) {
@@ -6024,12 +6050,14 @@ impl Wm {
                             c.saved = Some((c.x, c.y, c.w, c.h));
                         }
                         c.tiled = Some(side.to_string()); c.fullscreen = false;
-                        let half = aw / 2;
-                        c.x = if side == "left" { ax } else { ax + half as i32 };
-                        c.y = ay + self.tb_for(&c);
-                        (c.w, c.h) = self.clamp_for(&c, half as i64,
-                            ah.saturating_sub(self.tb_for(&c) as u32) as i64);
-                        if side != "left" { c.x = ax + aw as i32 - c.w as i32; }
+                        // R5: one pure geometry for all four
+                        // sides (odd-width seam, min>half,
+                        // CSD extents) — see wmcore::tile_rect.
+                        let ext = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
+                        let (tx, ty, tw, th) = wmcore::tile_rect(
+                            (ax, ay, aw, ah), self.tb_for(&c), side,
+                            c.min_w, c.min_h, c.max_w, c.max_h, ext);
+                        (c.x, c.y, c.w, c.h) = (tx, ty, tw, th);
                         c.maximised = false;
                         self.clients.insert(w, c);
                         self.layout(w);

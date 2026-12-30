@@ -23241,3 +23241,58 @@ live-proven (notify path unit-adjacent only); Notes
 save-failure close-block not Xvfb-proven. Nothing installed
 on the owner's laptop or .67; announcement hold unchanged;
 X11 only.
+
+## Refinement round 5 (2026-12-30, dev only, no bump/release)
+
+Keyboard-only operation + small/large windows. The Dock had
+no KeyPress handling at all and the menu bar could not be
+opened without the pointer: new rebindable actions (Settings
+> Keyboard lists them automatically) focus-dock Ctrl+F3 and
+focus-menubar Ctrl+F2 (macOS mapping), minimise Super+M
+(none existed), tile-top/bottom Ctrl+Alt+Up/Down (tiling was
+left/right only; Window menu gained both items). Dock
+keyboard mode: IPC "dock" focus, reveal if autohidden,
+keyboard grab with retry (the WM passive grab is still held
+until key release — measured), arrows on any edge, Home/End,
+label type-ahead, Enter/Space activate (never minimise),
+Menu/Shift+F10 item menu, Esc/Tab restore focus, accent
+focus ring + immediate label. Panel now serves IPC "panel"
+(focus-menubar opens first menu keyboard-selected; Left/Right
+walk menus) — before, nobody served it and the WM's Super+C
+control-center shortcut called that dead socket (now calls
+"control" directly, spawn with "gui"; hot-corner spawn fixed
+the same way). Focus loss: context menus, panel dropdowns
+and the logout confirm stole input focus and destroyed their
+window, reverting focus to root so the app lost the keyboard
+until a click — all now capture and restore the previous
+focus. Context menus gained type-ahead (panel menus had it).
+Appkit focus_key: Alt+Tab/Alt+Enter no longer traverse/
+activate, KP_Enter activates, and a stale focused action
+(gone after a page change) can no longer fire. Key::Menu +
+KP_Enter decode added. Small/large: tile geometry is one
+pure wmcore::tile_rect (odd-width seam gap fixed, min>half
+flush with own edge, CSD extents flush visible rect);
+default window geometry now clears panel/Dock on whichever
+edges panel.toml/dock.toml choose (was top/bottom assumed,
+so side-edge bars overlapped new windows and wasted the
+bottom band at 1024x600).
+
+Verified: 824 tests passed / 0 failed (821 + 3 new: menu
+type-ahead, tile_rect, dock kb_step), 0 warnings. Real Xvfb
+proofs (demo Alex): 1024x600 light comp-off — Settings
+maximised, tile-left (520 min flush), tile-bottom flush,
+Ctrl+F3 dock focus on Settings, Right wraps past separator
+Trash->Minder, type-ahead "s" back to Settings, Esc focus
+returns to Settings (xdotool), Ctrl+F2 menu opens with
+About selected, Right walks menus, Esc focus restored,
+Super+M minimises, dock Enter restores it, resize below min
+clamps to 520x400 with usable layout; 1600x900 dark comp-on
+— dock ring+label on Trash, menubar keyboard walk.
+Screenshots: screenshots/refine-r5-20261230/ (5).
+Gaps: no real-hardware proof; Settings sidebar at 520 min
+is icon-only (labels hidden, search/arrows still work);
+Stickies/Screenshot toolbar still pointer-first for some
+controls; status-item menus (Wi-Fi/clock) not yet reachable
+from focus-menubar (left menus only); dock keyboard reorder
+not implemented. Nothing installed on the owner's laptop
+or .67; announcement hold unchanged; X11 only.

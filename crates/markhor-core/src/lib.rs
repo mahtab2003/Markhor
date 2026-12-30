@@ -3486,6 +3486,15 @@ pub mod keybinds {
         ("files", "Open Files", "super+e"),
         ("tile-left", "Tile Window Left", "ctrl+alt+left"),
         ("tile-right", "Tile Window Right", "ctrl+alt+right"),
+        // R5 keyboard-only round: minimise had NO shortcut
+        // (macOS Cmd+M), tiling was left/right only, and
+        // neither the Dock nor the menu bar could be reached
+        // without the pointer (macOS Ctrl+F3 / Ctrl+F2).
+        ("tile-top", "Tile Window Top", "ctrl+alt+up"),
+        ("tile-bottom", "Tile Window Bottom", "ctrl+alt+down"),
+        ("minimise", "Minimise Window", "super+m"),
+        ("focus-dock", "Move Focus to Dock", "ctrl+f3"),
+        ("focus-menubar", "Move Focus to Menu Bar", "ctrl+f2"),
         ("maximise", "Zoom Window", "ctrl+alt+return"),
         ("space-1", "Switch to Place 1", "ctrl+1"),
         ("space-2", "Switch to Place 2", "ctrl+2"),
@@ -4290,7 +4299,9 @@ mod keybind_tests {
                 "duplicate default {} for {}", binding, action);
         }
         for action in ["app-expose", "show-desktop", "stage-manager",
-                       "control-center", "space-prev", "space-next"] {
+                       "control-center", "space-prev", "space-next",
+                       "tile-top", "tile-bottom", "minimise",
+                       "focus-dock", "focus-menubar"] {
             assert!(default_for(action).is_some(), "missing {}", action);
         }
     }

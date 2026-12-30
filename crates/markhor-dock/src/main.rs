@@ -26,6 +26,24 @@ const SEP_SLOT_W: i32 = 13;
 /// Card inset inside the bar window (shadow room), each side.
 const CARD_INSET: i32 = 4;
 
+/// R5 keyboard Dock navigation: step `delta` items from
+/// `cur`, wrapping, skipping separators. None when no
+/// actionable item exists. Pure.
+fn kb_step(separators: &[bool], cur: Option<usize>, delta: i32) -> Option<usize> {
+    let n = separators.len() as i32;
+    if n == 0 || separators.iter().all(|s| *s) {
+        return None;
+    }
+    let start = cur.map(|c| c as i32).unwrap_or(if delta < 0 { 0 } else { -1 });
+    for k in 1..=n {
+        let i = (start + delta.signum() * k).rem_euclid(n);
+        if !separators[i as usize] {
+            return Some(i as usize);
+        }
+    }
+    None
+}
+
 /// Pure Dock geometry (v0.0.31): given per-item slot widths
 /// (icon size, or SEP_SLOT_W for separators), the dock padding
 /// and inter-slot gap, returns (total bar width, slot x/width
@@ -810,6 +828,13 @@ struct Dock {
     xdnd: markhor_appkit::xdnd::Atoms,
     xdnd_hover: Option<(Window, u32, Vec<Atom>)>, // source, version, types
     xdnd_pending: Option<(Window, u32, Atom, std::time::Instant)>, // source, version, chosen, deadline
+    /// R5 keyboard mode (Ctrl+F3): focused item index while
+    /// the Dock holds the keyboard grab; None = pointer mode.
+    /// The Dock had NO KeyPress handling at all before.
+    kb_focus: Option<usize>,
+    kb_prev_focus: Option<Window>,
+    kb_type: (String, std::time::Instant),
+    keymap: Option<markhor_appkit::Keymap>,
 }
 
 /// Rectangles approximating a rounded rect, for X Shape bounding
@@ -2272,6 +2297,7 @@ impl Dock {
                     .bool(self.press.as_ref()
                         .map(|(id, _, d)| id == &item.id && !d).unwrap_or(false))
                     .bool(item.separator)
+                    .bool(self.kb_focus == Some(i))
                     .bool(comp_off)
                     .i32(slot_w)
                     .i32(bounce_offs[i])
@@ -2339,6 +2365,7 @@ impl Dock {
             .filter(|(_, _, dragging)| !dragging)
             .map(|(id, _, _)| id.clone());
         let drop_hover = self.xdnd_hover.is_some();
+        let kb_focus = self.kb_focus;
         let icons = &mut self.icons;
         let conn = &self.conn;
         let win = self.win;
@@ -2456,6 +2483,13 @@ impl Dock {
                 };
                 let (ix, iy2, _, _) = local(bu, bv, isz, isz);
                 icons.draw_icon_app(ctx, &item.icon, &item.label, &item.categories, ix, iy2, isz);
+                if kb_focus == Some(i) {
+                    // R5 visible keyboard focus: accent ring
+                    // at the shared focus_ring_width token.
+                    markhor_render::stroke_rounded(ctx, ix - 2.0, iy2 - 2.0,
+                        isz + 4.0, isz + 4.0, m.radius_xl,
+                        t.colors.c(&t.colors.accent), m.focus_ring_width);
+                }
                 let launching = launching_id.as_deref() == Some(item.id.as_str());
                 if launching || (item.running && show_indicators) {
                     let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
@@ -3534,6 +3568,176 @@ impl Dock {
     /// focused app minimises, minimised restores, inactive
     /// focuses). The context menu's Open passes false and
     /// always activates.
+    /// R5: enter keyboard mode (Ctrl+F3 / IPC focus).
+    /// Reveals an autohidden Dock, grabs the keyboard,
+    /// focuses the running app if any else the first item,
+    /// and shows its label immediately (no hover delay —
+    /// the label IS the focus readout).
+    fn kb_enter(&mut self) {
+        if self.launchpad_hidden || self.lock_hidden || self.items.is_empty() {
+            return;
+        }
+        if self.kb_focus.is_none() {
+            self.kb_prev_focus = self.conn.get_input_focus().ok()
+                .and_then(|c| c.reply().ok()).map(|r| r.focus)
+                .filter(|f| *f != 0 && *f != self.root && *f != self.win);
+        }
+        if self.hidden {
+            self.set_hidden(false, "keyboard-focus");
+        }
+        let seps: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
+        let active = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_active_window)
+            .first().copied();
+        let start = self.items.iter().position(|i| !i.separator
+                && i.running_win.is_some() && i.running_win == active)
+            .or_else(|| kb_step(&seps, None, 1));
+        self.kb_focus = start;
+        self.kb_type.0.clear();
+        if self.keymap.is_none() {
+            self.keymap = markhor_appkit::Keymap::load(&self.conn);
+        }
+        // The WM's passive Ctrl+F3 grab is still active
+        // until the key is released, so the first attempt
+        // legitimately fails AlreadyGrabbed (measured in
+        // the R5 Xvfb proof); retry like the launcher.
+        let mut grabbed = false;
+        for attempt in 0..10 {
+            grabbed = self.conn.grab_keyboard(false, self.win, Time::CURRENT_TIME,
+                GrabMode::ASYNC, GrabMode::ASYNC)
+                .ok().and_then(|c| c.reply().ok())
+                .map(|r| r.status == GrabStatus::SUCCESS).unwrap_or(false);
+            if grabbed || attempt == 9 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !grabbed {
+            // Another surface holds the keyboard (lock,
+            // launcher): do not strand kb_focus with no keys.
+            self.kb_focus = None;
+            self.kb_prev_focus = None;
+            println!("DOCK_KB_FOCUS refused=grab");
+            return;
+        }
+        self.dirty = true;
+        self.draw();
+        self.kb_show_label();
+        println!("DOCK_KB_FOCUS idx={:?} item={}", self.kb_focus,
+            self.kb_focus.and_then(|i| self.items.get(i)).map(|i| i.label.as_str()).unwrap_or(""));
+        let _ = self.conn.flush();
+    }
+
+    fn kb_show_label(&mut self) {
+        if let Some(idx) = self.kb_focus {
+            if let Some(item) = self.items.get(idx).filter(|i| !i.separator) {
+                let (label, cx) = (item.label.clone(), self.item_center_root(idx));
+                self.show_label(&label, cx);
+            }
+        }
+    }
+
+    /// Leave keyboard mode; `restore` hands focus back to
+    /// the window that had it (Esc), otherwise the action
+    /// being launched/activated takes focus itself.
+    fn kb_exit(&mut self, restore: bool) {
+        if self.kb_focus.take().is_none() {
+            return;
+        }
+        let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
+        self.hide_label();
+        self.label_pending = None;
+        if restore {
+            if let Some(f) = self.kb_prev_focus.take() {
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, f, Time::CURRENT_TIME);
+            }
+        } else {
+            self.kb_prev_focus = None;
+        }
+        self.dirty = true;
+        self.draw();
+        let _ = self.conn.flush();
+        println!("DOCK_KB_EXIT restore={}", restore);
+    }
+
+    fn kb_move(&mut self, delta: i32) {
+        let seps: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
+        if let Some(next) = kb_step(&seps, self.kb_focus, delta) {
+            self.kb_focus = Some(next);
+            self.dirty = true;
+            self.draw();
+            self.kb_show_label();
+            println!("DOCK_KB_MOVE idx={} item={}", next,
+                self.items.get(next).map(|i| i.label.as_str()).unwrap_or(""));
+        }
+    }
+
+    /// One key in keyboard mode. Arrows follow the bar axis
+    /// (both pairs work on any edge), Home/End jump,
+    /// type-ahead by label, Enter/Space activate (never
+    /// minimise — that is the click-toggle), Menu/Shift+F10
+    /// opens the item menu, Esc/Tab leave.
+    fn kb_key(&mut self, detail: u8, state: u16) {
+        use markhor_appkit::Key;
+        let key = match &self.keymap {
+            Some(km) => km.decode(detail, state),
+            None => markhor_appkit::decode_key(detail, state),
+        };
+        // Shift+F10 (evdev 76) is the Menu-key peer.
+        if detail == 76 && state & 1 != 0 {
+            if let Some(idx) = self.kb_focus {
+                let cx = self.item_center_root(idx);
+                self.kb_exit(true);
+                self.open_item_menu(idx, cx, 0);
+            }
+            return;
+        }
+        match key {
+            Some(Key::Escape | Key::Tab) => self.kb_exit(true),
+            Some(Key::Left | Key::Up) => self.kb_move(-1),
+            Some(Key::Right | Key::Down) => self.kb_move(1),
+            Some(Key::Home) => {
+                let seps: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
+                self.kb_focus = kb_step(&seps, None, 1);
+                self.dirty = true; self.draw(); self.kb_show_label();
+            }
+            Some(Key::End) => {
+                let seps: Vec<bool> = self.items.iter().map(|i| i.separator).collect();
+                self.kb_focus = kb_step(&seps, None, -1);
+                self.dirty = true; self.draw(); self.kb_show_label();
+            }
+            Some(Key::Enter) | Some(Key::Char(' ')) => {
+                if let Some(idx) = self.kb_focus {
+                    self.kb_exit(true);
+                    self.activate_or_launch(idx, false);
+                }
+            }
+            Some(Key::Menu) => {
+                if let Some(idx) = self.kb_focus {
+                    let cx = self.item_center_root(idx);
+                    self.kb_exit(true);
+                    self.open_item_menu(idx, cx, 0);
+                }
+            }
+            Some(Key::Char(c)) if c.is_alphanumeric() => {
+                if self.kb_type.1.elapsed() > std::time::Duration::from_millis(800) {
+                    self.kb_type.0.clear();
+                }
+                self.kb_type.0.push(c);
+                self.kb_type.1 = std::time::Instant::now();
+                let rows: Vec<(&str, bool)> = self.items.iter()
+                    .map(|i| (i.label.as_str(), !i.separator)).collect();
+                let from = if self.kb_type.0.chars().count() == 1 {
+                    self.kb_focus.map(|i| i as i32 + 1).unwrap_or(0)
+                } else { 0 };
+                let idx = markhor_appkit::menu_type_ahead(&rows, &self.kb_type.0.clone(), from);
+                if idx >= 0 {
+                    self.kb_focus = Some(idx as usize);
+                    self.dirty = true; self.draw(); self.kb_show_label();
+                    println!("DOCK_KB_TYPEAHEAD query={:?} idx={}", self.kb_type.0, idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn activate_or_launch(&mut self, idx: usize, toggle: bool) {
         let Some(item) = self.items.get(idx).cloned() else { return };
         if let Some(path) = &item.file {
@@ -3671,6 +3875,7 @@ fn main() {
             | EventMask::POINTER_MOTION
             | EventMask::ENTER_WINDOW
             | EventMask::LEAVE_WINDOW
+            | EventMask::KEY_PRESS
             | EventMask::EXPOSURE,
         true,
     )
@@ -3788,6 +3993,10 @@ fn main() {
         xdnd: xdnd_atoms,
         xdnd_hover: None,
         xdnd_pending: None,
+        kb_focus: None,
+        kb_prev_focus: None,
+        kb_type: (String::new(), std::time::Instant::now()),
+        keymap: None,
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
@@ -3797,6 +4006,22 @@ fn main() {
     let _ = dock.conn.flush();
     dock.draw();
     println!("DOCK_READY items={}", dock.items.len());
+    // R5 dock IPC: "focus" enters keyboard mode (Ctrl+F3).
+    let kb_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake_pipe = markhor_x11::WakePipe::new();
+    {
+        let flag = kb_flag.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
+        markhor_ipc::serve_background("dock", move |req| {
+            if req.get("cmd").and_then(|c| c.as_str()) == Some("focus") {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(w) = waker { w.wake(); }
+                serde_json::json!({"ok": true})
+            } else {
+                serde_json::json!({"ok": false})
+            }
+        });
+    }
     markhor_core::log("markhor-dock", &format!("DOCK_READY items={}", dock.items.len()));
 
     let mut cfg_mtime = std::fs::metadata(markhor_core::config_file("dock.toml"))
@@ -3855,6 +4080,10 @@ fn main() {
     let mut last_icon_sig = (dock.theme.theme.icon_theme.clone(), dock.theme.theme.mode.clone(), dock.theme.metrics.mac_style_icons);
     let mut last_calendar_date = markhor_render::calendar_icon_date();
     'main: loop {
+        if kb_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(p) = &wake_pipe { p.drain(); }
+            dock.kb_enter();
+        }
         // 2026-12-19 low-spec idle: housekeeping is several X
         // round-trips + config stats (launchpad, theme/cfg
         // mtimes, query_pointer, fullscreen/band/lock/restack
@@ -4039,7 +4268,7 @@ fn main() {
         // shown). Fullscreen hides regardless of autohide
         // (macOS); reveal on bottom-edge hover only, hide
         // again when the pointer leaves.
-        if !dock.launchpad_hidden && !dock.menu.is_open() {
+        if !dock.launchpad_hidden && !dock.menu.is_open() && dock.kb_focus.is_none() {
             let root_id = dock.root;
             let pointer = dock.conn.query_pointer(root_id)
                 .ok().and_then(|q| q.reply().ok())
@@ -4434,7 +4663,15 @@ fn main() {
                     }
                 }
             }
+            Event::KeyPress(e) => {
+                if dock.kb_focus.is_some() {
+                    dock.kb_key(e.detail, u16::from(e.state));
+                }
+            }
             Event::ButtonPress(e) => {
+                // Pointer use ends keyboard mode (focus is
+                // already wherever the click lands).
+                if dock.kb_focus.is_some() { dock.kb_exit(false); }
                 dock.label_pending = None;
                 let mg = dock.margin();
                 let (_, thick, _) = dock.layout();
@@ -4521,7 +4758,8 @@ fn main() {
             // 25 ms socket wait (was 8 ms sleep, 183 ctxt/s
             // measured) loses nothing — pointer/property
             // events wake it immediately.
-            markhor_x11::wait_readable(&dock.conn, 25);
+            let extra: Vec<i32> = wake_pipe.as_ref().map(|p| vec![p.read_fd()]).unwrap_or_default();
+            markhor_x11::wait_readable_fds(&dock.conn, &extra, 25);
         }
     }
 }
@@ -4534,6 +4772,18 @@ mod tests {
     /// in its slot, equal card insets at both ends — for the
     /// default metrics and a spread of icon sizes/paddings,
     /// with and without pinned files right of the separator.
+    #[test]
+    fn kb_step_wraps_and_skips_separators() {
+        let seps = [false, false, true, false];
+        assert_eq!(kb_step(&seps, None, 1), Some(0));
+        assert_eq!(kb_step(&seps, None, -1), Some(3));
+        assert_eq!(kb_step(&seps, Some(1), 1), Some(3));
+        assert_eq!(kb_step(&seps, Some(3), 1), Some(0));
+        assert_eq!(kb_step(&seps, Some(0), -1), Some(3));
+        assert_eq!(kb_step(&[true, true], None, 1), None);
+        assert_eq!(kb_step(&[], None, 1), None);
+    }
+
     #[test]
     fn dock_position_map_rect_edges() {
         // bar 400x70, mg 0 head 10 along_off 5

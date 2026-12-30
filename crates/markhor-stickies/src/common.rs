@@ -363,7 +363,7 @@ impl Field {
             }
             Key::Escape => false,
             // v0.0.224: page keys scroll views, not text.
-            Key::PageUp | Key::PageDown => false,
+            Key::PageUp | Key::PageDown | Key::Menu => false,
         }
     }
 }

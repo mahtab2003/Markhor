@@ -502,6 +502,10 @@ struct Panel {
     menu_geom_cache: std::cell::RefCell<Option<(u64, (i32, i32, i32, i32, i32))>>,
     /// Autohide state: true = slid off-edge (2px strip).
     hidden: bool,
+    /// R5: input focus before a dropdown/confirm stole it;
+    /// restored on close (was: focus reverted to root and
+    /// the app lost the keyboard until the next click).
+    prev_focus: Option<Window>,
 }
 
 /// Owner 2026-12-30: panel position (Xfce-grade, mac-like
@@ -1196,6 +1200,8 @@ impl Panel {
             Item { label: "-".into(), action: "".into(), enabled: false },
             Item { label: "Tile Window to Left of Screen".into(), action: "win-tile-left".into(), enabled: self.active_win != 0 },
             Item { label: "Tile Window to Right of Screen".into(), action: "win-tile-right".into(), enabled: self.active_win != 0 },
+            Item { label: "Tile Window to Top of Screen".into(), action: "win-tile-top".into(), enabled: self.active_win != 0 },
+            Item { label: "Tile Window to Bottom of Screen".into(), action: "win-tile-bottom".into(), enabled: self.active_win != 0 },
         ];
         if n_desktops > 1 && self.active_win != 0 {
             win_items.push(Item { label: "-".into(), action: "".into(), enabled: false });
@@ -1917,6 +1923,11 @@ impl Panel {
         let keep_open = self.open_menu;
         self.close_dropdown();
         self.open_menu = keep_open;
+        // R5: remember who had the keyboard (close_dropdown
+        // just handed it back when switching menus).
+        self.prev_focus = self.conn.get_input_focus().ok()
+            .and_then(|c| c.reply().ok()).map(|r| r.focus)
+            .filter(|f| *f != 0 && *f != self.root);
         let Some((w, h, content_h, view_h, max_scroll)) = self.dropdown_geom_for(&menu) else { return };
         // Card anchored to the bar edge for the panel
         // position (below top / above bottom / beside
@@ -2023,6 +2034,11 @@ impl Panel {
         let was_open = self.menu_win.is_some();
         if let Some(w) = self.menu_win.take() {
             let _ = self.conn.destroy_window(w);
+        }
+        if was_open {
+            if let Some(f) = self.prev_focus.take() {
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, f, Time::CURRENT_TIME);
+            }
         }
         self.open_menu = None;
         self.dropdown = None;
@@ -2569,6 +2585,9 @@ impl Panel {
         ) else { return };
         markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-logout-confirm");
         self.confirm = Some((win, sheet, w, h));
+        self.prev_focus = self.conn.get_input_focus().ok()
+            .and_then(|c| c.reply().ok()).map(|r| r.focus)
+            .filter(|f| *f != 0 && *f != self.root);
         let _ = self.conn.map_window(win);
         let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
@@ -2612,6 +2631,9 @@ impl Panel {
         if let Some((win, _, _, _)) = self.confirm.take() {
             markhor_x11::ungrab_popup_pointer(&self.conn);
             let _ = self.conn.destroy_window(win);
+            if let Some(f) = self.prev_focus.take() {
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, f, Time::CURRENT_TIME);
+            }
             let _ = self.conn.flush();
         }
         if logout {
@@ -2707,6 +2729,12 @@ impl Panel {
             }
             "win-tile-right" => {
                 let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "tile", "side": "right", "window": self.active_win}));
+            }
+            "win-tile-top" => {
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "tile", "side": "top", "window": self.active_win}));
+            }
+            "win-tile-bottom" => {
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "tile", "side": "bottom", "window": self.active_win}));
             }
             _ if action.starts_with("win-move-space:") => {
                 if let Ok(n) = action["win-move-space:".len()..].parse::<u32>() {
@@ -2970,6 +2998,7 @@ fn main() {
         apps_rx: None,
         menu_geom_cache: std::cell::RefCell::new(None),
         hidden: false,
+        prev_focus: None,
     };
     // Owner #14: keymap snapshot at startup, not on first
     // menu open (measured 76 ms first click vs 4-5 ms after).
@@ -2982,9 +3011,51 @@ fn main() {
     println!("PANEL_READY height={}", panel.bar_h());
     markhor_core::log("markhor-panel", "PANEL_READY");
 
+    // R5: panel IPC. Nobody served "panel" before, so the
+    // WM's control-center shortcut called a dead socket and
+    // the menu bar was unreachable keyboard-only. Commands:
+    // focus-menubar (Ctrl+F2: open first menu, first item
+    // selected), control-center (compat: toggle Control Hub).
+    let focus_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake_pipe = markhor_x11::WakePipe::new();
+    {
+        let flag = focus_flag.clone();
+        let waker = wake_pipe.as_ref().map(|p| p.waker());
+        markhor_ipc::serve_background("panel", move |req| {
+            match req.get("cmd").and_then(|c| c.as_str()) {
+                Some("focus-menubar") => {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(w) = waker { w.wake(); }
+                    serde_json::json!({"ok": true})
+                }
+                Some("control-center") => {
+                    if markhor_ipc::call("control", &serde_json::json!({"cmd": "toggle"})).is_err() {
+                        markhor_core::apps::launch(&["markhor-control".into(), "gui".into()]);
+                    }
+                    serde_json::json!({"ok": true})
+                }
+                _ => serde_json::json!({"ok": false}),
+            }
+        });
+    }
     let mut last_minute = String::new();
     let (mut last_sw, mut last_sh) = markhor_x11::screen_size(&panel.conn, panel.screen);
     loop {
+        if focus_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(p) = &wake_pipe { p.drain(); }
+            // Reveal an autohidden bar, then open the first
+            // menu keyboard-selected (Left/Right walk menus,
+            // Up/Down/type-ahead/Enter/Esc already wired).
+            if panel.hidden {
+                panel.hidden = false;
+                panel.apply_position_inner(false);
+            }
+            panel.build_menus_cached();
+            if !panel.menus.is_empty() {
+                panel.switch_to_menu(0, true, "focus-menubar");
+            }
+            println!("PANEL_FOCUS_MENUBAR hover={}", panel.menu_hover);
+        }
         // v0.0.213: panel.toml config sync by mtime — a
         // Settings toggle applies within one loop pass
         // (~30ms), not at the next minute tick.
@@ -3098,7 +3169,8 @@ fn main() {
                 // 100 ms still lands clock/config changes
                 // imperceptibly (was a 30 ms sleep loop).
                 let wait = if menu_animating { panel.theme.metrics.frame_interval_ms(panel.theme.metrics.reduced_performance(markhor_x11::comp_off(&panel.conn, panel.root))) } else { 100 };
-                markhor_x11::wait_readable(&panel.conn, wait);
+                let extra: Vec<i32> = wake_pipe.as_ref().map(|p| vec![p.read_fd()]).unwrap_or_default();
+                markhor_x11::wait_readable_fds(&panel.conn, &extra, wait);
                 continue;
             }
             Err(_) => break,

@@ -10440,11 +10440,8 @@ fn main() {
     let fitted = {
         let m = markhor_theme::Theme::load().metrics();
         let (sw, sh) = markhor_x11::screen_size(&conn, screen);
-        markhor_appkit::fit_default_geometry(
-            (sw as i32, sh as i32), (120, 80, 900, 560),
-            m.panel_height + m.titlebar_height,
-            m.dock_icon_size + 2 * m.dock_padding + 10 + m.dock_bottom_margin + m.spacing_md,
-            m.spacing_md)
+        markhor_appkit::default_geometry(
+            (sw as i32, sh as i32), (120, 80, 900, 560), &m)
     };
     let (gx, gy, gw, gh) = match std::env::var("MARKHOR_FILES_GEOMETRY") {
         Ok(g) => {
