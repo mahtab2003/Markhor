@@ -2785,9 +2785,9 @@ impl Rem {
             // stack and the form grows upward when the
             // pane is too narrow — Add stays anchored).
             let fy = h - form_h;
-            markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
-            ctx.rectangle(px as f64, (fy - 8) as f64, pw as f64, 1.0);
-            let _ = ctx.fill();
+            // Grouped form card (2026-12-30): the editor
+            // reads as one surface, header inside it.
+            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
             markhor_render::draw_text_box(
                 &ctx,
                 px as f64,

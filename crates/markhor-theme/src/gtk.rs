@@ -549,38 +549,6 @@ pub fn merge_settings_ini(existing: &str,
     text
 }
 
-fn write_settings_ini(home: &std::path::Path, theme: &Theme,
-                      m: &Metrics) -> Result<(), String> {
-    let pairs: Vec<(&str, String)> = vec![
-        ("gtk-theme-name", effective_gtk_theme(theme, m)),
-        ("gtk-icon-theme-name", theme.icon_theme.clone()),
-        ("gtk-cursor-theme-name", theme.cursor_theme.clone()),
-        ("gtk-cursor-theme-size",
-            theme.cursor_size.clamp(1, 128).to_string()),
-        ("gtk-font-name",
-            format!("{} {}", m.font_family, m.font_size as i32)),
-        ("gtk-application-prefer-dark-theme",
-            if theme.mode == "light" { "0" } else { "1" }.into()),
-        ("gtk-decoration-layout", "close,minimize,maximize:".into()),
-        ("gtk-enable-animations",
-            if m.reduce_motion { "0" } else { "1" }.into()),
-    ];
-    let refs: Vec<(&str, &str)> = pairs.iter()
-        .map(|(k, v)| (*k, v.as_str())).collect();
-    for ver in ["gtk-3.0", "gtk-4.0"] {
-        let path = home.join(format!(".config/{}/settings.ini", ver));
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let merged = merge_settings_ini(&existing, &refs);
-        if merged != existing {
-            if let Some(d) = path.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&path, merged).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 /// Write the generated theme under `home` (split out for
 /// tests/proof): ~/.local/share/themes/Markhor/{index.theme,
 /// gtk-3.0/gtk.css, gtk-3.0/gtk-dark.css, gtk-4.0/gtk.css,
@@ -625,56 +593,49 @@ pub fn qt_color_scheme(theme: &Theme) -> String {
         join(&active), join(&disabled), join(&active))
 }
 
-fn install_qt_schemes(home: &std::path::Path, theme: &Theme) {
-    let scheme = qt_color_scheme(theme);
-    for tool in ["qt5ct", "qt6ct"] {
-        let dir = home.join(format!(".config/{}/colors", tool));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("Markhor.conf");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(scheme.as_str()) {
-            let _ = std::fs::write(&path, &scheme);
-        }
-        // Point a FRESH qt*ct config at our scheme; an
-        // existing user config is never rewritten.
-        let cfg = home.join(format!(".config/{}/{}.conf", tool, tool));
-        if !cfg.exists() {
-            let _ = std::fs::write(&cfg, format!(
-                "[Appearance]\ncolor_scheme_path={}\ncustom_palette=true\nicon_theme={}\nstyle=Fusion\n",
-                path.display(), theme.icon_theme));
-        }
-    }
-}
-
 pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
     -> Result<String, String>
 {
-    let cfg4 = home.join(".config/gtk-4.0/gtk.css");
-    let cfg3 = home.join(".config/gtk-3.0/gtk.css");
+    // 2026-12-30 (owner: Markhor overwrote his Xfce/GTK/Qt
+    // setup): SESSION-SCOPED ONLY. This used to also write
+    // ~/.config/gtk-3.0/settings.ini, gtk-4.0/settings.ini,
+    // marked blocks in ~/.config/gtk-{3,4}.0/gtk.css and
+    // ~/.config/qt{5,6}ct configs — files his Xfce session
+    // then read, so Markhor's light theme followed him out
+    // of Markhor. Now the only writes are Markhor's OWN
+    // theme directory (~/.local/share/themes/Markhor,
+    // inert unless a session names it) and Markhor's own
+    // config dir (Qt scheme). The session applies it via
+    // XSETTINGS (Gtk/ThemeName, DecorationLayout, font,
+    // cursor — markhor-theme daemon), which dies with the
+    // session. Known cost, named: a distro
+    // /etc/gtk-3.0/settings.ini gtk-theme-name can outrank
+    // XSETTINGS on some installs, and libadwaita apps that
+    // ignore the theme name no longer get the user-css
+    // defines — both are preferable to rewriting the
+    // user's config. Legacy marked blocks/settings.ini
+    // keys from older builds are NOT touched here either;
+    // removing them is the user's call.
     if !m.gtk_follow_theme || theme.mode == "high-contrast" {
-        for cfg in [&cfg4, &cfg3] {
-            let existing = std::fs::read_to_string(cfg).unwrap_or_default();
-            let merged = merge_marked_block(&existing, None);
-            if merged != existing {
-                if let Some(d) = cfg.parent() {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(cfg, merged).map_err(|e| e.to_string())?;
-            }
-        }
-        write_settings_ini(home, theme, m)?;
         return Ok(format!(
-            "GTK_THEME_OFF published={} marked-block=removed",
+            "GTK_THEME_OFF published={} (session XSETTINGS only; no user config written)",
             effective_gtk_theme(theme, m)));
     }
     let mut dark = Theme::builtin("dark");
     dark.colors.accent = theme.colors.accent.clone();
     dark.colors.selection = theme.colors.selection.clone();
     dark.icon_theme = theme.icon_theme.clone();
+    // user_overrides ride inside the theme files now (they
+    // used to go into the user's gtk.css marked block).
     let files: Vec<(std::path::PathBuf, String)> = vec![
-        (home.join(".local/share/themes/Markhor/gtk-3.0/gtk.css"), gtk3_css(theme, m)),
-        (home.join(".local/share/themes/Markhor/gtk-3.0/gtk-dark.css"), gtk3_css(&dark, m)),
-        (home.join(".local/share/themes/Markhor/gtk-4.0/gtk.css"), gtk4_css(theme, m)),
-        (home.join(".local/share/themes/Markhor/gtk-4.0/gtk-dark.css"), gtk4_css(&dark, m)),
+        (home.join(".local/share/themes/Markhor/gtk-3.0/gtk.css"),
+         format!("{}{}", gtk3_css(theme, m), user_overrides(theme, false))),
+        (home.join(".local/share/themes/Markhor/gtk-3.0/gtk-dark.css"),
+         format!("{}{}", gtk3_css(&dark, m), user_overrides(&dark, false))),
+        (home.join(".local/share/themes/Markhor/gtk-4.0/gtk.css"),
+         format!("{}{}", gtk4_css(theme, m), user_overrides(theme, true))),
+        (home.join(".local/share/themes/Markhor/gtk-4.0/gtk-dark.css"),
+         format!("{}{}", gtk4_css(&dark, m), user_overrides(&dark, true))),
     ];
     // Gate first: nothing is written unless every file parses.
     for (path, css) in &files {
@@ -689,36 +650,28 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
     if let Some(d) = index_path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&index_path, index).map_err(|e| e.to_string())?;
+    if std::fs::read_to_string(&index_path).ok().as_deref() != Some(index) {
+        std::fs::write(&index_path, index).map_err(|e| e.to_string())?;
+    }
     for (path, css) in &files {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        // Write only on change: GTK apps watch these files
-        // and a same-content rewrite would restyle them
-        // on every daemon poll.
         if std::fs::read_to_string(path).ok().as_deref() != Some(css.as_str()) {
             std::fs::write(path, css).map_err(|e| e.to_string())?;
         }
     }
-    for (cfg, block) in [
-        (&cfg4, format!("{}{}", libadwaita_defines(theme),
-            user_overrides(theme, true))),
-        (&cfg3, user_overrides(theme, false)),
-    ] {
-        let existing = std::fs::read_to_string(cfg).unwrap_or_default();
-        let merged = merge_marked_block(&existing, Some(&block));
-        if merged != existing {
-            if let Some(d) = cfg.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(cfg, merged).map_err(|e| e.to_string())?;
-        }
+    // Qt scheme in Markhor's own config dir (was
+    // ~/.config/qt{5,6}ct — the user's Qt config).
+    let qt_dir = home.join(".config/markhor/qt");
+    let _ = std::fs::create_dir_all(&qt_dir);
+    let scheme = qt_color_scheme(theme);
+    let qt_path = qt_dir.join("Markhor.conf");
+    if std::fs::read_to_string(&qt_path).ok().as_deref() != Some(scheme.as_str()) {
+        let _ = std::fs::write(&qt_path, &scheme);
     }
-    write_settings_ini(home, theme, m)?;
-    install_qt_schemes(home, theme);
     Ok(format!(
-        "GTK_THEME_OK name=Markhor mode={} accent={} dark={}",
+        "GTK_THEME_OK name=Markhor mode={} accent={} dark={} scope=session",
         theme.mode, theme.colors.accent,
         palette(theme).dark))
 }
@@ -916,29 +869,44 @@ mod tests {
 
     #[test]
     fn install_writes_and_escape_removes() {
+        // 2026-12-30 guard: install writes ONLY Markhor's
+        // own theme/config dirs; pre-existing user GTK/Qt
+        // config is byte-identical afterwards, on AND off.
         let home = std::env::temp_dir()
             .join(format!("markhor-gtk-theme-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".config/gtk-4.0")).unwrap();
+        for d in [".config/gtk-4.0", ".config/gtk-3.0", ".config/qt6ct"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
         std::fs::write(home.join(".config/gtk-4.0/gtk.css"),
             "/* user */\n").unwrap();
+        std::fs::write(home.join(".config/gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-theme-name=WhiteSur-Dark\n").unwrap();
+        std::fs::write(home.join(".config/qt6ct/qt6ct.conf"),
+            "[Appearance]\nstyle=kvantum\n").unwrap();
         let t = Theme::builtin("dark");
         let mut m = Metrics::default();
         let log = install_gtk_theme(&home, &t, &m).unwrap();
-        assert!(log.contains("GTK_THEME_OK"));
+        assert!(log.contains("GTK_THEME_OK"), "{log}");
         for f in ["gtk-3.0/gtk.css", "gtk-3.0/gtk-dark.css",
                   "gtk-4.0/gtk.css", "gtk-4.0/gtk-dark.css"] {
             assert!(home.join(".local/share/themes/Markhor").join(f).exists(), "{}", f);
         }
-        let cfg = std::fs::read_to_string(home.join(".config/gtk-4.0/gtk.css")).unwrap();
-        assert!(cfg.contains("/* user */") && cfg.contains("accent_color #409cff"));
-        assert!(cfg.contains(&format!(
-            "accent_bg_color {}", crate::filled_pair_hex("#409cff").0)), "{}", cfg);
+        assert!(home.join(".config/markhor/qt/Markhor.conf").exists());
+        assert_eq!(std::fs::read_to_string(
+            home.join(".config/gtk-4.0/gtk.css")).unwrap(), "/* user */\n");
+        assert_eq!(std::fs::read_to_string(
+            home.join(".config/gtk-3.0/settings.ini")).unwrap(),
+            "[Settings]\ngtk-theme-name=WhiteSur-Dark\n");
+        assert_eq!(std::fs::read_to_string(
+            home.join(".config/qt6ct/qt6ct.conf")).unwrap(),
+            "[Appearance]\nstyle=kvantum\n");
+        assert!(!home.join(".config/gtk-4.0/settings.ini").exists());
         m.gtk_follow_theme = false;
         let log = install_gtk_theme(&home, &t, &m).unwrap();
-        assert!(log.contains("GTK_THEME_OFF"));
-        let cfg = std::fs::read_to_string(home.join(".config/gtk-4.0/gtk.css")).unwrap();
-        assert!(!cfg.contains(MARK_BEGIN) && cfg.contains("/* user */"));
+        assert!(log.contains("GTK_THEME_OFF"), "{log}");
+        assert_eq!(std::fs::read_to_string(
+            home.join(".config/gtk-4.0/gtk.css")).unwrap(), "/* user */\n");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

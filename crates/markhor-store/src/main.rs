@@ -1844,12 +1844,22 @@ impl Store {
                     markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
                 }
                 if st.focused { markhor_render::stroke_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
-                let text = if *tab == Tab::Updates && !self.updates.is_empty() {
-                    format!("{} ({})", label, self.updates.len())
-                } else {
-                    label.to_string()
+                // 2026-12-30 substance pass: real counts as
+                // right-aligned badges (Installed/Updates),
+                // label stays clean instead of "Updates (3)".
+                markhor_render::draw_text_box_vcenter(&ctx, 18.0, ty as f64, (sw - 70) as f64, tab_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, false);
+                let badge = match tab {
+                    Tab::Installed if !self.installed.is_empty() => Some(self.installed.len()),
+                    Tab::Updates if !self.updates.is_empty() => Some(self.updates.len()),
+                    _ => None,
                 };
-                markhor_render::draw_text_box_vcenter(&ctx, 18.0, ty as f64, (sw - 34) as f64, tab_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &text, false);
+                if let Some(n) = badge {
+                    let label_n = n.to_string();
+                    let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &label_n);
+                    let bw = (tw + 14.0).max(22.0);
+                    markhor_render::fill_rounded(&ctx, (sw - 16) as f64 - bw, ty as f64 + (tab_h as f64 - 20.0) / 2.0, bw, 20.0, 10.0, t.colors.c(&t.colors.accent).with_alpha(0.18));
+                    markhor_render::draw_text_box_vcenter(&ctx, (sw - 16) as f64 - bw, ty as f64 + (tab_h as f64 - 20.0) / 2.0, bw, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.accent), &label_n, true);
+                }
                 self.hits.push(8, ty, sw - 16, tab_h, tab_action);
             }
             if self.detail.is_some() {
@@ -1904,8 +1914,8 @@ impl Store {
             // at the widest plausible catalogue size so the
             // row does not jump as the filter changes.
             let result_count = self.visible().len();
-            let count_label = format!("{} results", result_count);
-            let (count_tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &format!("{} results", self.catalogue.len().max(result_count)));
+            let count_label = if self.loading { "Loading\u{2026}".to_string() } else { format!("{} results", result_count) };
+            let (count_tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &format!("{} results", self.catalogue.len().max(result_count).max(88888)));
             let count_w = count_tw.ceil() as i32 + m.spacing_xs;
             let refresh_w = markhor_appkit::button_width(&ctx, "Refresh", &m);
             let sort_w = ["Sort: Name", "Sort: Size", "Sort: Installed"]
@@ -1950,7 +1960,21 @@ impl Store {
             let list = self.visible();
             if list.is_empty() {
                 if self.loading {
-                    self.draw_empty(&ctx, "browse-loading", "Loading catalogue…", "Reading the system package lists.", px, pw, (h / 2 - 40) as f64, &m, &t);
+                    // 2026-12-30: skeleton rows (icon + two
+                    // text bars + pill) so the loading pane
+                    // reads as a list arriving, not a blank
+                    // page; spacing on the 12/16/20 scale.
+                    markhor_render::draw_text_box(&ctx, px as f64, (list_y + 4) as f64, pw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Loading catalogue\u{2026}", false);
+                    markhor_render::draw_text_box(&ctx, px as f64, (list_y + 32) as f64, pw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Reading the system package lists.", false);
+                    let skel = t.colors.c(&t.colors.border).with_alpha(0.45);
+                    for i in 0..6 {
+                        let ry = list_y + 72 + i * (row_h + 4);
+                        if ry + row_h > h - 48 { break; }
+                        markhor_render::fill_rounded(&ctx, px as f64, ry as f64 + 6.0, 34.0, 34.0, 8.0, skel);
+                        markhor_render::fill_rounded(&ctx, (px + 46) as f64, ry as f64 + 10.0, (pw as f64 * 0.42).min(280.0), 12.0, 6.0, skel);
+                        markhor_render::fill_rounded(&ctx, (px + 46) as f64, ry as f64 + 28.0, (pw as f64 * 0.62).min(420.0), 10.0, 5.0, skel.with_alpha(0.3));
+                        markhor_render::fill_rounded(&ctx, (px + pw - 96) as f64, ry as f64 + 8.0, 96.0, 28.0, 14.0, skel.with_alpha(0.35));
+                    }
                 } else {
                     self.draw_empty(&ctx, "browse", "No packages found", "Try a different search or category.", px, pw, (h / 2 - 40) as f64, &m, &t);
                 }
@@ -1982,6 +2006,11 @@ impl Store {
                     markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
                 } else if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).hovered {
                     markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+                }
+                if vi > skip {
+                    markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.45));
+                    ctx.rectangle((px + 46) as f64, ry as f64, (pw - 46) as f64, 1.0);
+                    let _ = ctx.fill();
                 }
                 self.icons.draw_icon(&ctx, "application-software", &p.name, px as f64, (ry + 6) as f64, 34.0);
                 // Item M4: two-line row — each line's ink centred
@@ -2040,7 +2069,7 @@ impl Store {
                 }
             }
             }
-            if !self.status.is_empty() {
+            if !self.status.is_empty() && !self.loading {
                 markhor_render::draw_text_box(&ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
             }
             self.draw_preview(&ctx, &m, &t);

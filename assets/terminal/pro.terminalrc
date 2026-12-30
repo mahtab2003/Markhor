@@ -1,5 +1,8 @@
-# Markhor macOS Terminal profile "Pro" (v0.0.10) — translucent
-# black, light text. Placeholders are substituted by
+# Markhor Terminal profile "Pro" — soft near-black (not pure
+# #000), light ink, blue cursor/selection, translucent when a
+# compositor is present. Balanced (2026-12-30) with a full
+# 16-colour palette tuned for dark backgrounds.
+# Placeholders are substituted by
 # markhor_core::apply_terminal_profile when the profile is applied at
 # Markhor login (session scope only): %FONT% = "<family> <size>",
 # %DARKNESS% = theme translucency token, %BLINK% = cursor token,
@@ -9,17 +12,44 @@
 # this file — apply_terminal_profile writes both (this file keeps
 # older xfce4-terminal working; the [Configuration] header and
 # the MiscMenubarDefault key name are the real ones, proven
-# against xfce4-terminal 1.1.3 in v0.0.54).
+# against xfce4-terminal 1.1.3 in v0.0.54). The markhor-terminal
+# wrapper itself never writes the user's xfce4/terminal,
+# xfconf, GTK or Qt config: xfce4-terminal has no --config-dir
+# and its xfconf channel is served by the shared xfconfd, so
+# the wrapper styles each window with per-window CLI flags
+# (--font/--color-text/--color-bg/--geometry) instead.
 [Configuration]
 ColorForeground=#f5f5f7
-ColorBackground=#000000
-ColorCursor=#f5f5f7
+ColorBackground=#141419
+ColorCursor=#0a84ff
+ColorCursorForeground=#ffffff
+ColorCursorUseDefault=FALSE
+ColorBold=#ffffff
+ColorBoldUseDefault=FALSE
+ColorBoldIsBright=TRUE
+ColorSelection=#ffffff
+ColorSelectionBackground=#2f5d8a
+ColorSelectionUseDefault=FALSE
+ColorPalette=#484f58;#ff7b72;#3fb950;#d29922;#58a6ff;#bc8cff;#39c5cf;#b1bac4;#6e7681;#ffa198;#56d364;#e3b341;#79b8ff;#d2a8ff;#56d4dd;#f0f6fc
+ColorUseTheme=FALSE
 Font=%FONT%
+FontAllowBold=TRUE
+CellWidthScale=1.05
+CellHeightScale=1.15
 BackgroundMode=TERMINAL_BACKGROUND_TRANSPARENT
 BackgroundDarkness=%DARKNESS%
 MiscCursorBlinks=%BLINK%
 CursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
+MiscCursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
 ScrollingLines=10000
+ScrollingBar=TERMINAL_SCROLLBAR_NONE
 MiscMenubarDefault=%MENUBAR%
 MiscToolbarDefault=FALSE
 MiscConfirmClose=TRUE
+MiscDefaultGeometry=110x32
+MiscSlimTabs=TRUE
+MiscTabCloseButtons=TRUE
+MiscHighlightUrls=TRUE
+MiscMouseAutohide=TRUE
+MiscCopyOnSelect=FALSE
+TabActivityColor=#0a84ff

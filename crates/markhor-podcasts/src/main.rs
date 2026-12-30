@@ -1995,6 +1995,12 @@ impl Pods {
                 self.hits.push(8, 10, pane_text_w(sw, 16), dh, "discover");
             }
             let mut y = SUB_TOP;
+            if self.subs.is_empty() {
+                // 2026-12-30: an empty sidebar says what
+                // belongs here instead of blank space.
+                markhor_render::draw_text_box(&ctx, 16.0, y as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "LIBRARY", false);
+                markhor_render::draw_text_multiline(&ctx, 16.0, (y + 24) as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No subscriptions yet. Discover a podcast or add a feed below.", 3, false);
+            }
             let (row_fill, row_ink) = t.colors.accent_pair();
             for (i, sub) in self.subs.iter().enumerate().skip(self.scroll_sub.max(0) as usize) {
                 if !self.discover && self.selected_feed == Some(i) {
@@ -2038,7 +2044,9 @@ impl Pods {
             let stack = self.selected_feed.is_some()
                 && add_nat0 + m.spacing_sm + unsub_nat0 > pane_text_w(sw, 24);
             let stack_h = if stack { m.button_height + m.spacing_sm } else { 0 };
-            markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - bar_h(&m) - 76 - stack_h, pane_text_w(sw, 24), &self.url_text, self.url_c, self.focus == 1, "Feed URL (https://…)", "field:url", &m, &t);
+            // Grouped add-feed card behind field + buttons.
+            markhor_render::fill_rounded(&ctx, 8.0, (h - bar_h(&m) - 84 - stack_h) as f64, pane_text_w(sw, 16) as f64, (80 + stack_h) as f64, 12.0, t.colors.c(&t.colors.background).with_alpha(0.65));
+            markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - bar_h(&m) - 76 - stack_h, pane_text_w(sw, 24), &self.url_text, self.url_c, self.focus == 1, "Feed URL (https://\u{2026})", "field:url", &m, &t);
             // v0.0.49: measured widths ("Unsubscribe"
             // ellipsised at the guessed 106).
             // v0.0.190: the row is bounded inside
@@ -2280,9 +2288,13 @@ impl Pods {
                     player_g.vol_x - 158, by + 10, 150, &sleep_text,
                     self.sleep_minutes != 0, "sleep", &m, &t);
             }
-            markhor_appkit::button(&ctx, &mut self.hits, player_g.speed_x, by + 10, player_g.speed_w, &speed_label, false, "speed", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if self.player.paused { "Resume" } else { "Pause" }, false, "pause", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", &m, &t);
+            // Transport controls are honestly disabled
+            // when nothing is playing.
+            let idle = self.player.current.is_none();
+            let dis = markhor_appkit::ControlState { disabled: idle, ..Default::default() };
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.speed_x, by + 10, player_g.speed_w, &speed_label, false, "speed", dis, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if self.player.paused { "Resume" } else { "Pause" }, false, "pause", dis, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", dis, &m, &t);
             if !self.player.backend {
                 markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
             } else if !self.status.is_empty() && !self.discover {
@@ -2336,7 +2348,7 @@ impl Pods {
                     s.term,
                     fmt_age(s.fetched_at, markhor_appkit::now_unix())
                 ),
-                None => "Search the podcast directory (iTunes Search API, no account needed)".to_string(),
+                None => "Search by title, author or topic \u{2014} no account needed.".to_string(),
             }
         } else {
             self.dir_status.clone()

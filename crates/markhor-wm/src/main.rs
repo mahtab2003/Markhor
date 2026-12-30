@@ -78,6 +78,15 @@ struct Client {
     /// WM corner shape — the app owns its silhouette).
     /// Before this every CSD app showed TWO titlebars.
     csd: bool,
+    /// _GTK_FRAME_EXTENTS (left, right, top, bottom): the
+    /// shadow margin GTK includes INSIDE its window
+    /// geometry. The visible window is the client rect
+    /// shrunk by these; maximise/fullscreen/clamp must
+    /// offset by them or the headerbar sits inset from
+    /// the workarea edge with a shadow gap (2026-12-30
+    /// owner (18) GNOME Software framing). Zero for
+    /// non-GTK / shadowless CSD.
+    gtk_extents: (i32, i32, i32, i32),
     /// Audit 2026-12-20: honoured client state/grouping.
     above: bool,
     transient_for: Option<Window>,
@@ -416,13 +425,20 @@ struct Wm {
     /// 1 s TTL caches: workarea() re-read+parsed dock.toml on
     /// EVERY call and corner_actions corners.toml every
     /// 150 ms — idle file I/O on a 2-core guest for nothing.
-    dock_reserve_cache: std::cell::RefCell<Option<(std::time::Instant, i32)>>,
+    dock_reserve_cache: std::cell::RefCell<Option<(std::time::Instant, (i32, i32, i32, i32))>>,
+    last_workarea: (i32, i32, u32, u32),
     corner_cache: std::cell::RefCell<Option<(std::time::Instant, [String; 4])>>,
     desktop_icons: Vec<(i32, i32, i32, i32, std::path::PathBuf)>,
     desktop_icon_sel: Option<std::path::PathBuf>,
     desktop_icons_stamp: String,
     desktop_drag: Option<(std::path::PathBuf, i32, i32, bool)>,
     confirm_logout: Option<Window>,
+    /// Close animation sent WM_DELETE at this instant; if
+    /// the client is still mapped 700 ms later it refused
+    /// (save prompt) and its geometry is restored.
+    pending_close: Option<(Window, std::time::Instant)>,
+    /// Compositor paints since start (sync-roundtrip pacing).
+    paint_count: u64,
 }
 
 /// An XDND drag hovering the desktop background (v0.0.32).
@@ -799,6 +815,22 @@ impl Wm {
             .unwrap_or(false)
     }
 
+    /// _GTK_FRAME_EXTENTS of a CSD window, clamped sane
+    /// (a bogus huge margin must not push the window
+    /// off-screen at maximise).
+    fn window_gtk_extents(&self, win: Window) -> (i32, i32, i32, i32) {
+        let atom = self.conn.intern_atom(true, b"_GTK_FRAME_EXTENTS")
+            .ok().and_then(|c| c.reply().ok()).map(|r| r.atom)
+            .filter(|a| *a != 0);
+        let Some(atom) = atom else { return (0, 0, 0, 0) };
+        let vals = markhor_x11::get_cardinals(&self.conn, win, atom);
+        if vals.len() < 4 {
+            return (0, 0, 0, 0);
+        }
+        let c = |v: u32| (v as i32).clamp(0, 128);
+        (c(vals[0]), c(vals[1]), c(vals[2]), c(vals[3]))
+    }
+
     /// Effective frame interval: theme token, slowed to what
     /// this machine can actually paint (wmcore::Governor).
     fn frame_interval(&self) -> u64 {
@@ -819,8 +851,18 @@ impl Wm {
     fn maximised_rect(&self, c: &Client) -> (i32, i32, u32, u32) {
         let (x, y, w, h) = self.workarea();
         let tb = self.tb_for(c);
-        let (cw, ch) = self.clamp_for(c, w as i64, h.saturating_sub(tb.max(0) as u32) as i64);
-        (x + (w as i32 - cw as i32) / 2, y + tb, cw, ch)
+        // CSD shadow margin lives inside the client rect:
+        // grow the client by the extents and offset it so
+        // the VISIBLE window (headerbar included) exactly
+        // fills the workarea — no shadow gap at the top,
+        // controls unstretched at their natural size.
+        let (el, er, et, eb) = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
+        let want_w = w as i64 + (el + er) as i64;
+        let want_h = h.saturating_sub(tb.max(0) as u32) as i64 + (et + eb) as i64;
+        let (cw, ch) = self.clamp_for(c, want_w, want_h);
+        let vx = x + (w as i32 - (cw as i32 - el - er)) / 2;
+        let vy = y + tb + (h as i32 - tb - (ch as i32 - et - eb)) / 2;
+        (vx - el, vy - et, cw, ch)
     }
 
     /// Persist a normal window's geometry per app class
@@ -859,25 +901,73 @@ impl Wm {
         let _ = shape::rectangles(&self.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, frame, 0, 0, &input);
     }
 
-    fn workarea(&self) -> (i32, i32, u32, u32) {
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let top = self.theme.metrics.panel_height;
-        // v0.0.246: full area below the menu bar by
-        // default (Dock = floating overlay, owner order);
-        // a band is subtracted only when the user turned
-        // on "Reserve space for Dock" (dock_band_reserve).
-        let reserve = {
-            let mut cache = self.dock_reserve_cache.borrow_mut();
-            match *cache {
-                Some((t, v)) if t.elapsed() < std::time::Duration::from_millis(400) => v,
-                _ => {
-                    let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
-                    let v = dock_band_reserve(&self.theme.metrics, &cfg);
-                    *cache = Some((std::time::Instant::now(), v));
-                    v
+    /// EWMH strut insets (left, right, top, bottom) from
+    /// viewable non-client windows (panel on any edge,
+    /// dock when reserve_space). Owner items 26/28:
+    /// panel/dock position must move the work area, not
+    /// just the bar. None when no strut exists (legacy
+    /// panel) so the caller falls back to panel_height.
+    fn strut_insets(&self) -> Option<(i32, i32, i32, i32)> {
+        let mut cache = self.dock_reserve_cache.borrow_mut();
+        if let Some((t, v)) = *cache {
+            if t.elapsed() < std::time::Duration::from_millis(400) {
+                return if v == (-1, -1, -1, -1) { None } else { Some(v) };
+            }
+        }
+        let mut insets: Option<(i32, i32, i32, i32)> = None;
+        let strut_atom = self.conn.intern_atom(true, b"_NET_WM_STRUT")
+            .ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        if let Ok(tree) = self.conn.query_tree(self.root) {
+            if let Ok(reply) = tree.reply() {
+                for w in reply.children {
+                    if self.clients.contains_key(&w)
+                        || self.frame_of.contains_key(&w)
+                        || w == self.desktop_win
+                    {
+                        continue;
+                    }
+                    let viewable = self.conn.get_window_attributes(w)
+                        .ok().and_then(|c| c.reply().ok())
+                        .map(|a| a.map_state == MapState::VIEWABLE)
+                        .unwrap_or(false);
+                    if !viewable {
+                        continue;
+                    }
+                    let mut vals = markhor_x11::get_cardinals(&self.conn, w, self.atoms.net_wm_strut_partial);
+                    if vals.len() < 4 && strut_atom != 0 {
+                        vals = markhor_x11::get_cardinals(&self.conn, w, strut_atom);
+                    }
+                    if vals.len() >= 4 {
+                        let cur = insets.unwrap_or((0, 0, 0, 0));
+                        insets = Some((
+                            cur.0.max(vals[0] as i32),
+                            cur.1.max(vals[1] as i32),
+                            cur.2.max(vals[2] as i32),
+                            cur.3.max(vals[3] as i32),
+                        ));
+                    }
                 }
             }
-        };
+        }
+        *cache = Some((std::time::Instant::now(), insets.unwrap_or((-1, -1, -1, -1))));
+        insets
+    }
+
+    fn workarea(&self) -> (i32, i32, u32, u32) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        if let Some((l, r, t, b)) = self.strut_insets() {
+            return (
+                l,
+                t,
+                (sw as i32 - l - r).max(1) as u32,
+                (sh as i32 - t - b).max(1) as u32,
+            );
+        }
+        // Legacy fallback (no struts published): menu bar
+        // on top + optional dock reserve band at bottom.
+        let top = self.theme.metrics.panel_height;
+        let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+        let reserve = dock_band_reserve(&self.theme.metrics, &cfg);
         (0, top, sw as u32, (sh as i32 - top - reserve).max(1) as u32)
     }
 
@@ -2115,6 +2205,11 @@ impl Wm {
             println!("WM_CSD win={:#x} motif-decorations-none (app titlebar only)", win);
             markhor_core::log("markhor-wm", &format!("WM_CSD win={:#x}", win));
         }
+        let gtk_extents = if csd { self.window_gtk_extents(win) } else { (0, 0, 0, 0) };
+        if gtk_extents != (0, 0, 0, 0) {
+            println!("WM_CSD_EXTENTS win={:#x} l={} r={} t={} b={}",
+                     win, gtk_extents.0, gtk_extents.1, gtk_extents.2, gtk_extents.3);
+        }
         let tb = if csd { 0 } else { self.titlebar() };
         let (mut x, mut y, mut w, mut h) = (
             geo.x as i32,
@@ -2406,7 +2501,7 @@ impl Wm {
             grips,
             class,
             instance,
-            csd, above: init_above, transient_for, tiled: None,
+            csd, gtk_extents, above: init_above, transient_for, tiled: None,
             background,
         };
         self.set_wm_state(&client);
@@ -2631,6 +2726,22 @@ impl Wm {
             }
         }
         self.raise_above_windows();
+        // 2026-12-30 owner (19): a restack that lands in the
+        // same stacking slot may generate NO ConfigureNotify,
+        // so nothing noted the repaint and the overlay kept
+        // showing the OLD window's image over the newly
+        // focused one (clicks landed, pixels lied — Chrome
+        // tabs clickable, page stale). Note both frames
+        // explicitly; paint is region-scoped to their boxes.
+        if let Some(comp) = &mut self.comp {
+            comp.note_window(c.frame);
+            if let Some(old) = old_active.filter(|o| *o != win) {
+                if let Some(oc) = self.clients.get(&old) {
+                    comp.note_window(oc.frame);
+                }
+            }
+            comp.dirty = true;
+        }
         let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
         // Redraw old + new frames only (the comment always
         // said this; the code redrew EVERY frame on every
@@ -2805,9 +2916,14 @@ impl Wm {
             NodeSpec::new(1, Bounds::new(0, 0, w, tb + 1), ver("frame-bg", &|_| {})),
             NodeSpec::new(
                 2,
-                Bounds::new(0, 0, cluster_w, tb),
+                Bounds::new(if m.window_controls_side == "right" { (w - cluster_w).max(0) } else { 0 }, 0, cluster_w, tb),
                 ver("frame-traffic", &|v: &mut VersionBuilder| {
-                    v.bool(active).bool(glyphs);
+                    v.bool(active).bool(glyphs)
+                        .str(&m.window_controls_side)
+                        .str(&m.window_controls_style)
+                        .str(&m.window_control_close_color)
+                        .str(&m.window_control_min_color)
+                        .str(&m.window_control_max_color);
                 }),
             ),
             NodeSpec::new(
@@ -2869,27 +2985,39 @@ impl Wm {
                 2 => {
                     let d = m.traffic_diameter as f64;
                     let cy = tb as f64 / 2.0;
+                    let pick = |custom: &str, theme: &str| {
+                        if custom.trim().is_empty() { t.colors.c(theme) } else { t.colors.c(custom.trim()) }
+                    };
                     let cols = [
-                        t.colors.c(&t.colors.traffic_close),
-                        t.colors.c(&t.colors.traffic_min),
-                        t.colors.c(&t.colors.traffic_max),
+                        pick(&m.window_control_close_color, &t.colors.traffic_close),
+                        pick(&m.window_control_min_color, &t.colors.traffic_min),
+                        pick(&m.window_control_max_color, &t.colors.traffic_max),
                     ];
+                    // Right side: minimise, maximise, close
+                    // (close outermost); left: macOS order.
+                    let order = window_controls_order(&m);
+                    let square_btn = m.window_controls_style == "square";
                     // v0.0.19: hovering ANY traffic light shows
                     // the glyphs on ALL three (drawn vectorially
                     // — no Apple assets); inactive windows keep
                     // grey dots.
-                    for i in 0..3 {
+                    for slot in 0..3 {
+                        let i = order[slot];
                         let cx = m.traffic_margin as f64 + d / 2.0
-                            + i as f64 * (d + m.traffic_gap as f64);
+                            + slot as f64 * (d + m.traffic_gap as f64);
                         let col = if active {
                             cols[i]
                         } else {
                             t.colors.c(&t.colors.text_secondary).with_alpha(0.45)
                         };
-                        ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
                         markhor_render::set(ctx, col);
-                        let _ = ctx.fill();
-                        if glyphs {
+                        if square_btn {
+                            markhor_render::fill_rounded(ctx, cx - d / 2.0, cy - d / 2.0, d, d, 3.0, col);
+                        } else {
+                            ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
+                            let _ = ctx.fill();
+                        }
+                        if glyphs || square_btn {
                             let gr = d * 0.22;
                             let ink = if active {
                                 Rgba(0.0, 0.0, 0.0, 0.55)
@@ -3299,8 +3427,13 @@ impl Wm {
         if on && !c.fullscreen {
             c.saved = Some((c.x, c.y, c.w, c.h));
             let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-            c.x = 0; c.y = 0; // S2-010 true fullscreen, no titlebar
-            c.w = sw as u32; c.h = (sh as i32).max(1) as u32; c.tiled = None;
+            // S2-010 true fullscreen, no titlebar; CSD
+            // shadow margin offset so the visible window
+            // fills the screen exactly.
+            let (el, er, et, eb) = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
+            c.x = -el; c.y = -et;
+            c.w = (sw as i32 + el + er).max(1) as u32;
+            c.h = (sh as i32 + et + eb).max(1) as u32; c.tiled = None;
             c.fullscreen = true;
         } else if !on && c.fullscreen {
             if let Some((x, y, w, h)) = c.saved.take() {
@@ -3525,9 +3658,15 @@ impl Wm {
         // Client held at the animation's frozen size (see
         // Anim::client); the frame clips it. Configure with
         // the same size is a no-op for the app — no reflow.
+        // Centre-anchored (bottom for minimise) so a CSD
+        // headerbar never stretches/pours from the top.
+        let minimise = self.anim.as_ref()
+            .map(|a| a.win == c.win && a.minimise).unwrap_or(false);
+        let (ox, oy) = wmcore::anim_client_offset(
+            (r.2, r.3), client, tb, minimise);
         let _ = self.conn.configure_window(
             c.win,
-            &ConfigureWindowAux::new().x(0).y(tb).width(client.0.max(1)).height(client.1.max(1)),
+            &ConfigureWindowAux::new().x(ox).y(oy).width(client.0.max(1)).height(client.1.max(1)),
         );
         // Corners stay rounded for every step, maximised
         // target included (layout() squares it on settle).
@@ -3592,6 +3731,8 @@ impl Wm {
                 return; // coalesce; idle wake paints when due
             }
         }
+        self.paint_count += 1;
+        let paint_sync = self.paint_count % 8 == 0;
         let fresh: Vec<Window> = match &mut self.comp {
             Some(c) if c.dirty => {
                 // Window drop shadows (v0.0.9): every framed,
@@ -3646,7 +3787,15 @@ impl Wm {
                 // the measurement honest (and paces us to the
                 // server instead of queueing frames it is still
                 // drawing — input lag on a slow guest).
-                let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+                // Sync round-trip every 8th paint only
+                // (2026-12-30): per-paint sync serialised
+                // the WM behind software XRender and was a
+                // direct cause of 2-3 frame animations; the
+                // governor EMA stays honest from the sampled
+                // paints, frames queue at most 8 deep.
+                if paint_sync {
+                    let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+                }
                 let paint_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if area > 10_000 { self.governor.note_paint(paint_ms); }
                 if area > 0 {
@@ -3776,6 +3925,18 @@ impl Wm {
     }
 
     fn tick_anim(&mut self) {
+        // Close refused (save prompt): restore geometry.
+        if let Some((win, at)) = self.pending_close {
+            if !self.clients.contains_key(&win) {
+                self.pending_close = None;
+            } else if at.elapsed() > std::time::Duration::from_millis(700)
+                && self.anim.as_ref().map(|a| a.win) != Some(win)
+            {
+                self.pending_close = None;
+                println!("CLOSE_REFUSED win={:#x} geometry restored", win);
+                self.layout(win);
+            }
+        }
         // v0.1.4 stage 2: Mission Deck entrance ticks here,
         // every loop pass. It used to sit after event handling,
         // and the idle path (no event -> sleep -> continue)
@@ -3821,7 +3982,16 @@ impl Wm {
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
         if let Some(c) = self.clients.get(&win).cloned() {
             self.apply_frame_rect(&c, rect, client);
-            if rect.3 > self.tb_for(&c) as u32 + 8 {
+            // Titlebar re-raster+present EVERY tick was a
+            // large share of the 2-3-frames-per-animation
+            // budget on weak boxes (2026-12-30 measured).
+            // The frame bg pixel carries the strip between
+            // redraws; draw at the midpoint and on settle
+            // (layout) — traffic lights appear as the
+            // window reaches readable size.
+            let frames = self.anim.as_ref().map(|a| a.frames).unwrap_or(0);
+            if rect.3 > self.tb_for(&c) as u32 + 8
+                && (t >= 1.0 || (t >= 0.5 && frames % 3 == 0)) {
                 self.frame_draw_size = Some((win, rect.2, rect.3));
                 self.draw_frame_forced(win);
                 self.frame_draw_size = None;
@@ -3846,10 +4016,13 @@ impl Wm {
                 println!("WM_ANIM kind={} frames={} dur_ms={} measured_ms={} paint_ema_ms={:.1}",
                     a.kind, a.frames, a.dur_ms, a.start.elapsed().as_millis(), self.governor.paint_ema_ms);
             }
+            let kind = done.as_ref().map(|a| a.kind).unwrap_or("");
             let measured = done.map(|a| a.start.elapsed().as_millis() as u32).unwrap_or(0);
             markhor_x11::set_cardinal(&self.conn, self.root, self.atoms.markhor_last_anim_ms, &[measured]);
             if minimise {
                 self.set_minimised_now(win, true);
+            } else if kind == "close" {
+                self.close_client_now(win);
             } else {
                 self.layout(win); // snap to the exact stored geometry
             }
@@ -3895,7 +4068,38 @@ impl Wm {
         let _ = self.conn.flush();
     }
 
-    fn close_client(&self, win: Window) {
+    fn close_client(&mut self, win: Window) {
+        // Close animation (2026-12-30 owner (2)): shrink
+        // toward the window centre, THEN WM_DELETE. If the
+        // app refuses (save prompt) pending_close restores
+        // the geometry. Instant when motion is off, another
+        // animation runs, or the window is tiny/background.
+        let animate = self.clients.get(&win).map(|c| {
+            !c.background && !c.minimised && c.w >= 200 && c.h >= 140
+        }).unwrap_or(false);
+        if animate && self.anim.is_none() && self.switch_anim.is_none()
+            && self.theme.metrics.animations_on()
+            && self.theme.metrics.effective_intensity() > 0.001
+        {
+            if let Some(c) = self.clients.get(&win).cloned() {
+                let tb = self.tb_for(&c);
+                let from = (c.x, c.y - tb, c.w, c.h + tb as u32);
+                let to = wmcore::close_target_rect(from);
+                if self.start_geometry_anim(win, from, "close") {
+                    // start_geometry_anim targets stored geo;
+                    // retarget to the shrink rect.
+                    if let Some(a) = &mut self.anim {
+                        a.to = to;
+                    }
+                    return; // tick_anim sends the delete
+                }
+            }
+        }
+        self.close_client_now(win);
+    }
+
+    fn close_client_now(&mut self, win: Window) {
+        self.pending_close = Some((win, std::time::Instant::now()));
         // Prefer WM_DELETE_WINDOW; fall back to killing the client.
         let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
         if protocols.contains(&self.atoms.wm_delete_window) {
@@ -4075,10 +4279,15 @@ impl Wm {
             return None;
         }
         let d = m.traffic_diameter;
-        for i in 0..3 {
-            let cx = m.traffic_margin + d / 2 + i as i32 * (d + m.traffic_gap);
+        let order = window_controls_order(m);
+        let cluster_w = m.traffic_margin + 3 * d + 2 * m.traffic_gap + m.spacing_md;
+        let origin = if m.window_controls_side == "right" {
+            (c.w as i32 - cluster_w).max(0)
+        } else { 0 };
+        for slot in 0..3 {
+            let cx = origin + m.traffic_margin + d / 2 + slot as i32 * (d + m.traffic_gap);
             if (fx - cx).abs() <= d / 2 + 2 && (fy - self.titlebar() / 2).abs() <= d / 2 + 2 {
-                return Some(i as usize);
+                return Some(order[slot]);
             }
         }
         None
@@ -5457,6 +5666,24 @@ impl Wm {
                 };
                 markhor_core::log("markhor-wm", &format!("MEDIA_KEY {} -> {}", a, note.unwrap_or_else(|| "no device".into())));
             }
+            // Owner item 25: free-form command bindings
+            // ([[binding]] action="command:..."). Run via
+            // sh -c so arguments/pipes work as written;
+            // watched spawn surfaces early failure.
+            a if a.starts_with("command:") => {
+                let cmd = a.trim_start_matches("command:").trim().to_string();
+                if !cmd.is_empty() {
+                    markhor_core::apps::launch(&["sh".to_string(), "-c".to_string(), cmd]);
+                }
+            }
+            "app-expose" => { self.ipc(&serde_json::json!({"cmd": "app-expose"})); }
+            "show-desktop" => { self.ipc(&serde_json::json!({"cmd": "show-desktop"})); }
+            "stage-manager" => { self.ipc(&serde_json::json!({"cmd": "stage-manager"})); }
+            "space-prev" => { self.ipc(&serde_json::json!({"cmd": "space-prev"})); }
+            "space-next" => { self.ipc(&serde_json::json!({"cmd": "space-next"})); }
+            "control-center" => {
+                let _ = markhor_ipc::call("panel", &serde_json::json!({"cmd": "control-center"}));
+            }
             _ => {
                 if let Some(n) = action.strip_prefix("space-").and_then(|s| s.parse::<u32>().ok()) {
                     if n >= 1 {
@@ -5720,6 +5947,26 @@ impl Wm {
     }
 }
 
+
+/// Window-button order from metrics.toml
+/// window_controls_order ("close,minimise,maximise"
+/// any permutation); empty/invalid = side default
+/// (left: close,min,max; right: min,max,close).
+fn window_controls_order(m: &markhor_theme::Metrics) -> [usize; 3] {
+    let mut out = [usize::MAX; 3];
+    for (slot, name) in m.window_controls_order.split(',').enumerate() {
+        if slot >= 3 { break; }
+        out[slot] = match name.trim() {
+            "close" => 0, "minimise" | "minimize" => 1,
+            "maximise" | "maximize" => 2, _ => usize::MAX,
+        };
+    }
+    let mut seen = [false; 3];
+    for &i in &out { if i < 3 { seen[i] = true; } }
+    if seen.iter().all(|&v| v) { out }
+    else if m.window_controls_side == "right" { [1, 2, 0] } else { [0, 1, 2] }
+}
+
 fn main() {
     let (conn, screen) = match markhor_x11::connect() {
         Ok(v) => v,
@@ -5867,9 +6114,11 @@ fn main() {
         mod_masks: (8, 64, 16),
         saved_geo: load_saved_geo(),
         dock_reserve_cache: std::cell::RefCell::new(None),
+        last_workarea: (0, 0, 0, 0),
         corner_cache: std::cell::RefCell::new(None),
         desktop_icons: Vec::new(), desktop_icon_sel: None,
         desktop_icons_stamp: String::new(), desktop_drag: None, confirm_logout: None,
+        pending_close: None, paint_count: 0,
     };
     wm.refresh_wallpaper(true);
     wm.publish_workarea();
@@ -6122,6 +6371,13 @@ fn main() {
             // drift under a maximised/fullscreen flag is
             // fixed within 500 ms even without a config
             // change.
+            let wa = wm.workarea();
+            if wm.last_workarea != (0, 0, 0, 0) && wa != wm.last_workarea {
+                println!("WORKAREA_CHANGED {:?} -> {:?}", wm.last_workarea, wa);
+                wm.publish_workarea();
+                wm.relayout_maximised();
+            }
+            wm.last_workarea = wa;
             let dock_fp = dock_cfg_fingerprint(&markhor_core::config_file("dock.toml"));
             if dock_fp != wm.dock_cfg_fingerprint {
                 wm.dock_cfg_fingerprint = dock_fp;
@@ -6345,17 +6601,75 @@ fn main() {
         // Item I1: an open desktop context menu claims events
         // before anything else in the WM.
         if wm.menu.is_open() {
+            // 2026-12-30 owner (19) ROOT CAUSE: a press on a
+            // client while the menu was open arrives FROZEN
+            // by the passive SYNC button grab; the menu
+            // consumed/closed and `continue` skipped
+            // allow_events, freezing the pointer for the
+            // rest of the session — old window image stayed,
+            // content clicks dead. Any claimed client press
+            // must thaw (ASYNC: menu swallows the click,
+            // macOS-style, but the pointer lives).
+            let frozen_client_press = match &event {
+                Event::ButtonPress(e) => wm.clients.contains_key(&e.event),
+                _ => false,
+            };
+            let press_win = match &event {
+                Event::ButtonPress(e) if wm.clients.contains_key(&e.event) => Some(e.event),
+                _ => None,
+            };
             match wm.menu.handle_event(&wm.conn, &event) {
                 markhor_appkit::menu::Outcome::Action(a) => {
+                    if frozen_client_press {
+                        let _ = wm.conn.allow_events(Allow::ASYNC_POINTER, Time::CURRENT_TIME);
+                    }
                     wm.desktop_menu_action(&a);
                     let _ = wm.conn.flush();
                     continue;
                 }
                 markhor_appkit::menu::Outcome::Closed | markhor_appkit::menu::Outcome::Consumed => {
+                    if frozen_client_press {
+                        // Focus the clicked client too: the
+                        // release still lands in it, and
+                        // active-window/keyboard focus must
+                        // agree with where input goes (19).
+                        if let Some(w) = press_win {
+                            wm.focus(w);
+                        }
+                        let _ = wm.conn.allow_events(Allow::ASYNC_POINTER, Time::CURRENT_TIME);
+                        println!("MENU_PRESS_DISMISS focus={:?} pointer thawed", press_win);
+                    }
                     let _ = wm.conn.flush();
                     continue;
                 }
                 markhor_appkit::menu::Outcome::Ignored => {}
+            }
+        }
+        // Same frozen-press guard for the other WM overlays:
+        // a client press while the switcher / Mission Deck /
+        // logout confirm is open must dismiss the overlay
+        // and thaw, never replay into the app under a live
+        // keyboard grab (switcher) or leave the overlay
+        // painted over a focused window (stale image).
+        if let Event::ButtonPress(e) = &event {
+            if wm.clients.contains_key(&e.event)
+                && (wm.switcher.is_some() || wm.mc.is_some()
+                    || wm.confirm_logout.is_some())
+            {
+                wm.focus(e.event);
+                let _ = wm.conn.allow_events(Allow::ASYNC_POINTER, Time::CURRENT_TIME);
+                if wm.switcher.is_some() {
+                    wm.close_switcher(false);
+                }
+                if wm.mc.is_some() {
+                    wm.close_mission_control();
+                }
+                if wm.confirm_logout.is_some() {
+                    wm.close_confirm_logout();
+                }
+                println!("OVERLAY_PRESS_DISMISS win={:#x} pointer thawed", e.event);
+                let _ = wm.conn.flush();
+                continue;
             }
         }
         match event {
@@ -7190,6 +7504,35 @@ fn main() {
                     && wm.desktop_pending.as_ref().map(|p| p.incr.is_some() && p.prop == e.atom).unwrap_or(false)
                 {
                     wm.handle_desktop_incr_chunk(e.atom);
+                } else if wm.clients.contains_key(&e.window)
+                    && e.atom == wm.atoms.motif_wm_hints
+                {
+                    // Late CSD declaration (2026-12-30 owner
+                    // (18) "top boxes clutter"): some GTK apps
+                    // set _MOTIF_WM_HINTS decorations=none
+                    // AFTER map; framed with a WM titlebar by
+                    // then, they showed WM strip + headerbar
+                    // stacked. Adopt CSD live: drop the strip,
+                    // keep the visible top edge where it was.
+                    let now_csd = wm.window_csd(e.window);
+                    let was = wm.clients.get(&e.window).map(|c| c.csd).unwrap_or(false);
+                    if now_csd && !was {
+                        let tb = wm.titlebar();
+                        let ext = wm.window_gtk_extents(e.window);
+                        if let Some(c) = wm.clients.get_mut(&e.window) {
+                            c.csd = true;
+                            c.gtk_extents = ext;
+                            c.y -= tb;
+                            c.h += tb as u32;
+                        }
+                        println!("WM_CSD_LATE win={:#x} titlebar strip dropped", e.window);
+                        markhor_core::log("markhor-wm",
+                            &format!("WM_CSD_LATE win={:#x}", e.window));
+                        wm.layout(e.window);
+                        if let Some(comp) = &mut wm.comp {
+                            comp.request_full();
+                        }
+                    }
                 } else if wm.clients.contains_key(&e.window)
                     && (e.atom == wm.atoms.net_wm_name || e.atom == u32::from(AtomEnum::WM_NAME))
                 {

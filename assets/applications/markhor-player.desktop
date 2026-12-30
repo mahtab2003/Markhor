@@ -2,8 +2,8 @@
 Type=Application
 Name=Player
 Comment=Video player (ffplay)
-Exec=markhor-player %f
+Exec=markhor-player %F
 Icon=markhor-player
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-ogm+ogg;video/3gpp;video/x-flv;video/mp2t;video/x-m4v;application/x-matroska;

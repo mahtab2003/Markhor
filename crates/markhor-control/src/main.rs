@@ -111,6 +111,16 @@ fn cc_geometry(m: &markhor_theme::Metrics, panel_w: i32, n_tiles: usize) -> CcGe
 /// track -> 0..=100, and the inverse for the knob centre.
 /// The knob centre travels the full track width, so the
 /// track ends are exactly 0 and 100.
+/// Effective Control Hub panel width (2026-12-30 owner
+/// verdict: tile labels truncated "Blueto…/Brightn…/Dark M…").
+/// The 320 token left text_w=66px beside the 32px disc —
+/// "Bluetooth"/"Brightness" need ~86px at the tile font.
+/// Floor the panel at 360 (tile 158, text 86) while still
+/// honouring a wider user token; geometry math is unchanged.
+fn panel_width(m: &markhor_theme::Metrics) -> i32 {
+    m.control_panel_width.clamp(360, 640)
+}
+
 fn slider_pct_at(x: i32, track_x: i32, track_w: i32) -> i32 {
     if track_w <= 0 {
         return 0;
@@ -387,10 +397,10 @@ fn list_scrollbar(m: &markhor_theme::Metrics, panel_w: i32, l: &ListLayout,
 fn short_reason(id: &str, raw: &str) -> String {
     let r = raw.to_lowercase();
     let short = match id {
-        "wifi" if r.contains("wireless") => "No Wi-Fi device",
-        "bluetooth" if r.contains("controller") => "No Bluetooth device",
-        "sound" if r.contains("not responding") => "Audio server off",
-        "sound" if r.contains("audio") => "No audio device",
+        "wifi" if r.contains("wireless") => "No Wi-Fi",
+        "bluetooth" if r.contains("controller") => "No Bluetooth",
+        "sound" if r.contains("not responding") => "Audio off",
+        "sound" if r.contains("audio") => "No audio",
         "brightness" if r.contains("backlight") => "No backlight",
         _ => return raw.to_string(),
     };
@@ -957,7 +967,7 @@ impl Control {
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let w = m.control_panel_width.clamp(280, 640);
+        let w = panel_width(&m);
         let geo = cc_geometry(&m, w, self.tiles.len());
         let rows = self.list_rows();
         let layout = if self.view == View::Tiles {
@@ -1404,6 +1414,7 @@ impl Control {
                             "weather-clear-night" => "lucide:moon",
                             "notification-disabled-symbolic" => "lucide:bell-off",
                             "night-light-symbolic" => "lucide:eye",
+                            "view-grid-symbolic" => "lucide:layout-grid",
                             _ => "",
                         };
                         if !glyph.is_empty() {
@@ -1618,7 +1629,7 @@ impl Control {
         // v0.0.224 scrollbar geometry for proof/RDP logs.
         if let Some(l) = self.list_layout_cur.clone() {
             let m = self.theme.metrics.clone();
-            let panel_w = m.control_panel_width.clamp(280, 640);
+            let panel_w = panel_width(&m);
             if let Some((tx, ty, th, thumb_y, thumb_h, max_off, _)) =
                 list_scrollbar(&m, panel_w, &l, self.list_len(), self.list_scroll) {
                 println!("CONTROL_SB_GEOM track_x={} track_y={} track_h={} thumb_y={} thumb_h={} max={} win_x={} win_y={} mg={}",
@@ -1882,7 +1893,7 @@ impl Control {
             return false;
         }
         let Some(l) = self.list_layout_cur.clone() else { return false };
-        let panel_w = m.control_panel_width.clamp(280, 640);
+        let panel_w = panel_width(&m);
         let Some((track_x, track_y, track_h, thumb_y, thumb_h, max_off, page)) =
             list_scrollbar(&m, panel_w, &l, self.list_len(), self.list_scroll)
         else {
@@ -2174,8 +2185,8 @@ fn main() {
     // fetch lands via poll_caches (was: synchronous
     // build_tiles before the window could even map).
     let tiles0 = placeholder_tiles();
-    let panel_h0 = cc_geometry(&theme.metrics, theme.metrics.control_panel_width.clamp(280, 640), tiles0.len()).panel_h;
-    let win_x = sw as i32 - theme.metrics.control_panel_width.clamp(280, 640)
+    let panel_h0 = cc_geometry(&theme.metrics, panel_width(&theme.metrics), tiles0.len()).panel_h;
+    let win_x = sw as i32 - panel_width(&theme.metrics)
         - markhor_appkit::hw_async::spacing::MD;
     let win_y = theme.metrics.panel_height
         + markhor_appkit::hw_async::spacing::SM;
@@ -2190,7 +2201,7 @@ fn main() {
         root,
         (win_x - mg) as i16,
         (win_y - mg) as i16,
-        (theme.metrics.control_panel_width.clamp(280, 640) + 2 * mg) as u16,
+        (panel_width(&theme.metrics) + 2 * mg) as u16,
         (panel_h0 + 2 * mg) as u16,
         visual,
         colormap,
@@ -2336,7 +2347,7 @@ fn main() {
                 let mg_now = markhor_render::popup_margin_live(&control.theme.metrics, markhor_x11::comp_off(&control.conn, control.root));
                 if mg_now != control.mg {
                     control.mg = mg_now;
-                    let cw = control.theme.metrics.control_panel_width.clamp(280, 640);
+                    let cw = panel_width(&control.theme.metrics);
                     let _ = control.conn.configure_window(
                         control.win,
                         &ConfigureWindowAux::new()
@@ -2467,7 +2478,7 @@ fn main() {
                 // (consumed) instead of hitting a tile.
                 if control.grabbed {
                     let (rx, ry) = (e.root_x as i32, e.root_y as i32);
-                    let cw = control.theme.metrics.control_panel_width.clamp(280, 640);
+                    let cw = panel_width(&control.theme.metrics);
                     let (wx, wy) = (control.win_x - control.mg, control.win_y - control.mg);
                     let card_h = if control.panel_h_cur > 0 {
                         control.panel_h_cur
@@ -2616,8 +2627,8 @@ mod tests {
 
     #[test]
     fn audit_20261220_reasons_and_tile_keys() {
-        assert_eq!(short_reason("wifi", "no wireless interface in /proc/net/wireless or /sys/class/net"), "No Wi-Fi device");
-        assert_eq!(short_reason("sound", "No audio device shared with this session"), "No audio device");
+        assert_eq!(short_reason("wifi", "no wireless interface in /proc/net/wireless or /sys/class/net"), "No Wi-Fi");
+        assert_eq!(short_reason("sound", "No audio device shared with this session"), "No audio");
         assert_eq!(short_reason("brightness", "no backlight device in /sys/class/backlight"), "No backlight");
         assert_eq!(short_reason("wifi", "something else"), "something else");
         // 7 tiles, 2 columns
@@ -2668,6 +2679,14 @@ mod tests {
         // Narrow panel token still yields positive text.
         let n = cc_geometry(&m, 280, 7);
         assert!(n.text_w > 0 && n.tile_w > n.text_x);
+        // 2026-12-30: effective width floors at 360 so tile
+        // labels fit (text_w 86 >= "Bluetooth" at tile font);
+        // a wider user token still wins.
+        assert_eq!(panel_width(&m), 360);
+        assert_eq!(cc_geometry(&m, panel_width(&m), 8).text_w, 86);
+        let mut wide = m.clone();
+        wide.control_panel_width = 420;
+        assert_eq!(panel_width(&wide), 420);
     }
 
     #[test]

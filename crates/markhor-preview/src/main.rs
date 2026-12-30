@@ -1321,14 +1321,27 @@ impl Preview {
             if self.source.as_os_str().is_empty() {
                 // No document: a real start screen, not a
                 // dead toolbar over "1 of 0".
-                markhor_render::draw_text_box(&ctx, 16.0, 16.0, (w - 32).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Preview", false);
+                markhor_render::draw_text_box(&ctx, 20.0, 16.0, (w - 40).max(0) as f64, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Preview", false);
+                markhor_render::draw_text_box(&ctx, 20.0, 48.0, (w - 40).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "View, annotate and print images and PDFs.", false);
                 empty_state_w(&ctx, &mut self.icons, "eog", "No document open",
                     "Open an image or a PDF to view, annotate and print it.",
                     w as f64 / 2.0, h as f64 / 2.0 - 24.0,
                     (w - 64).clamp(0, 600) as f64, &m, &t);
                 let bw = markhor_appkit::button_width(&ctx, "Open…", &m).max(120);
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
-                    (w - bw) / 2, h / 2 + 96, bw, "Open…", true, "open-file", &m, &t);
+                    (w - bw) / 2, h / 2 + 96, bw, "Open\u{2026}", true, "open-file", &m, &t);
+                // Supported-format chips under the CTA.
+                let chips = ["PDF", "PNG", "JPEG", "GIF", "WebP", "BMP"];
+                let chip_ws: Vec<i32> = chips.iter().map(|c| {
+                    markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, c).0.ceil() as i32 + 24
+                }).collect();
+                let total: i32 = chip_ws.iter().sum::<i32>() + 8 * (chips.len() as i32 - 1);
+                let mut cx = (w - total) / 2;
+                for (chip, cw) in chips.iter().zip(chip_ws.iter()) {
+                    markhor_render::fill_rounded(&ctx, cx as f64, (h / 2 + 148) as f64, *cw as f64, 26.0, 13.0, t.colors.c(&t.colors.surface));
+                    markhor_render::draw_text_box_vcenter(&ctx, cx as f64, (h / 2 + 148) as f64, *cw as f64, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), chip, true);
+                    cx += cw + 8;
+                }
                 if !self.status.is_empty() {
                     markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
                 }

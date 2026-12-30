@@ -847,9 +847,11 @@ fn apply_terminal_tokens() {
     );
     if applied.is_empty() {
         match markhor_core::terminal_profile_decision() {
-            markhor_core::TerminalProfileDecision::PreserveExisting => {
+            _ if !markhor_core::terminal_profile_opt_in() => {
+                // 2026-12-30: no opt-in = no writes into
+                // xfce/gtk config, fresh account included.
                 markhor_core::log("markhor-session",
-                    "TERMINAL_PROFILE_PRESERVED existing user terminal/XFCE config left untouched (set terminal.toml apply_profile=true to opt in)");
+                    "TERMINAL_PROFILE_PRESERVED no opt-in; user terminal/XFCE/GTK config left untouched (set terminal.toml apply_profile=true to opt in)");
             }
             _ => {
                 markhor_core::log("markhor-session", "TERMINAL_PROFILE_MISSING template not found");

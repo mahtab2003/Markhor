@@ -89,7 +89,7 @@ fn http_get(url: &str) -> Option<String> {
 
 fn fetch_forecast(place: &Place) -> Option<serde_json::Value> {
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,pressure_msl&hourly=temperature_2m,apparent_temperature,weather_code,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max&forecast_days=10&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,pressure_msl&hourly=temperature_2m,apparent_temperature,weather_code,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_probability_max&forecast_days=10&timezone=auto",
         place.lat, place.lon
     );
     let text = http_get(&url)?;
@@ -219,11 +219,21 @@ fn hourly_entries(data: &serde_json::Value) -> Vec<HourEntry> {
         .collect()
 }
 
-/// How many ~64px hour cells fit in a main-pane width of `pw`,
-/// leaving room for the 20px ‹ / › buttons and 4px gaps at both
-/// ends of the strip.
+/// How many hour cells fit in a main-pane width of `pw` on
+/// the one spacing scale (owner verdict 2026-12-30: boxes
+/// had no spacing — cells touched): 20px ‹ / › buttons, a
+/// 12px gap after each button and between every cell card,
+/// cells at least 64px wide.
 fn hourly_capacity(pw: i32) -> usize {
-    (((pw - 48) / 64).max(1)) as usize
+    let avail = pw - 40 - 24;
+    (((avail + 12) / 76).max(1)) as usize
+}
+
+/// Detail-card columns for a pane width: three across when
+/// the pane can afford them beside the hero (each card
+/// >= 128px, 16px gaps), two otherwise, none when narrow.
+fn card_cols(pw: i32) -> i32 {
+    if pw >= 680 { 3 } else if pw > 556 { 2 } else { 0 }
 }
 
 
@@ -518,7 +528,7 @@ fn status_band_top(h: i32, m: &markhor_theme::Metrics) -> i32 {
     (h - m.weather_status_band_height.clamp(0, h.max(0))).max(0)
 }
 
-fn daily_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
+fn daily_visible_rows(w: i32, h: i32, m: &markhor_theme::Metrics) -> i32 {
     // v0.0.207: painted rows end above the status
     // band. Before, rows painted while the next
     // top stayed <= h-44: at h=560 the last row
@@ -531,13 +541,14 @@ fn daily_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
     // h=600 default: 8 rows.
     let row_bound = daily_pitch(m) - m.spacing_xs;
     let last_top = status_band_top(h, m) - row_bound;
+    let daily_top = daily_top_w(w, m);
     // 2026-12-17: 0, not a forced 1, when even the
     // first row would cross the band (short window at
     // large text after the cards grew) — a half-clipped
     // row over the status line is worse than none, and
     // growing the window brings the list back.
-    if daily_top(m) > last_top { return 0; }
-    (last_top - daily_top(m)) / daily_pitch(m) + 1
+    if daily_top > last_top { return 0; }
+    (last_top - daily_top) / daily_pitch(m) + 1
 }
 
 struct DailyScrollbar {
@@ -551,19 +562,19 @@ struct DailyScrollbar {
 }
 
 fn daily_scrollbar(w: i32, h: i32, total: usize, off: i32, m: &markhor_theme::Metrics) -> Option<DailyScrollbar> {
-    let visible = daily_visible_rows(h, &m);
+    let visible = daily_visible_rows(w, h, &m);
     let max_off = total as i32 - visible;
     if max_off <= 0 || visible <= 0 {
         return None;
     }
     let track_h = (visible - 1) * daily_pitch(&m) + daily_row_h(&m);
     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
-        daily_top(m), track_h, visible, max_off, off.clamp(0, max_off));
+        daily_top_w(w, m), track_h, visible, max_off, off.clamp(0, max_off));
     // Thumb painted 6 px wide in the gutter right of the
     // rows (the temperature column ends at w-24); the
     // press is checked before the control hits.
     Some(DailyScrollbar {
-        track_x: w - 14, track_y: daily_top(m), track_h,
+        track_x: w - 14, track_y: daily_top_w(w, m), track_h,
         thumb_y, thumb_h, max_off, page: visible,
     })
 }
@@ -583,7 +594,7 @@ fn daily_scrollbar(w: i32, h: i32, total: usize, off: i32, m: &markhor_theme::Me
 /// when scrolled, and only the visible rows paint/hit, so
 /// they can never cover the Add location block.
 const PLACES_TOP: i32 = 44;
-fn places_pitch(m: &markhor_theme::Metrics) -> i32 { m.comfortable_row_height }
+fn places_pitch(m: &markhor_theme::Metrics) -> i32 { m.comfortable_row_height + m.spacing_xs }
 fn places_row_h(m: &markhor_theme::Metrics) -> i32 { m.comfortable_row_height - m.spacing_xs }
 
 fn places_visible_rows(h: i32, m: &markhor_theme::Metrics) -> i32 {
@@ -799,6 +810,9 @@ struct WeatherLines {
     card_h: i32,
     card_value_off: i32,
     cards_top: i32,
+    cards_header_y: i32,
+    card_cols: i32,
+    summary_y: i32,
     addloc_off: i32,
     hero_temp_size: f64,
     // v0.0.161 vertical chain below Next-24 and
@@ -842,6 +856,8 @@ struct WeatherVertical {
     card_h: i32,
     card_value_off: i32,
     cards_top: i32,
+    cards_header_y: i32,
+    summary_y: i32,
     addloc_off: i32,
     addloc_search_off: i32,
     addloc_block_h: i32,
@@ -851,8 +867,10 @@ struct WeatherVertical {
 #[allow(clippy::too_many_arguments)]
 fn weather_vertical(font_size: f64, small_font_size: f64,
                     line_height_factor: f64, spacing_xs: i32,
-                    spacing_sm: i32, spacing_md: i32, spacing_xl: i32,
-                    field_height: i32, button_height: i32) -> WeatherVertical {
+                    spacing_sm: i32, spacing_md: i32, spacing_lg: i32,
+                    spacing_xl: i32,
+                    field_height: i32, button_height: i32,
+                    card_rows: i32) -> WeatherVertical {
     // 2026-12-17 (owner: "too small space between lines
     // and in cards like humidity and other stats padding
     // bottom is too small"): every stacked advance below
@@ -875,13 +893,28 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
     let card = markhor_appkit::two_line_card_geom_for(
         font_size, small_font_size, line_height_factor,
         spacing_xs, spacing_sm, 0);
-    // Below the header buttons (y=16) by spacing_sm;
-    // three rows on a spacing_sm gap. Sized for the
-    // cards-shown case even when narrow hides them, so
-    // daily_top (scrollbar/wheel/paint) never depends
-    // on width — narrow just gets the extra air.
-    let cards_top = 16 + button_height + spacing_sm;
-    let cards_end = cards_top + 3 * card.height + 2 * spacing_sm;
+    // One spacing scale (owner verdict 2026-12-30: the
+    // boxes/elements had NO spacing): 16px between card
+    // rows/columns and between sections, 12px between
+    // hourly cells, section headers outside their cards.
+    // Large text keeps the tighter chain — its line boxes
+    // already carry the air, and the 10-day list must not
+    // fall off the bottom (S13-195).
+    let big = font_size > 14.0;
+    let card_gap = if big { spacing_sm } else { spacing_lg };
+    let section_gap = if big { spacing_sm } else { spacing_lg };
+    // "Conditions" header outside the card grid when the
+    // grid is two rows (three columns); a three-row grid
+    // starts straight below the header buttons so the
+    // daily list keeps its rows at the default height.
+    let cards_header_y = 16 + button_height + spacing_md;
+    let cards_top = if card_rows <= 2 && !big {
+        cards_header_y + font_line + spacing_sm
+    } else {
+        16 + button_height + spacing_sm
+    };
+    let rows = card_rows.clamp(1, 3);
+    let cards_end = cards_top + rows * card.height + (rows - 1) * card_gap;
     // Strip below the cards AND below the hero text with
     // its heading block, whichever is lower; the
     // Hourly/Next-24 headings anchor directly above the
@@ -892,9 +925,13 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
     // whole 10-day list below the status band (heading
     // only, no rows). Large text keeps real line boxes
     // but drops the decorative air between blocks.
-    let big = font_size > 14.0;
-    let strip_y = (cards_end + if big { spacing_xs } else { spacing_md })
-        .max(details_y + font_line + if big { spacing_sm } else { spacing_xl } + heading_block);
+    let summary_y = details_y + font_line + spacing_xs;
+    let strip_y = (cards_end + if big { spacing_xs } else { section_gap })
+        .max(if big {
+            details_y + font_line + spacing_sm + heading_block
+        } else {
+            summary_y + font_line + spacing_xl + heading_block
+        });
     let next_y = strip_y - (small_line + spacing_sm);
     let hourly_y = next_y - (font_line + spacing_xs);
     // Strip cell: label at spacing_sm (paint agrees),
@@ -903,9 +940,9 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
     let strip_temp_off = strip_icon_off + if big { 20 } else { 28 } + spacing_xs;
     let strip_precip_off = strip_temp_off + font_line;
     let strip_h = strip_precip_off + small_line + spacing_xs;
-    let detail_y = strip_y + strip_h + spacing_sm;
-    let daily_heading_y = detail_y + font_line + spacing_sm;
-    let daily_top = daily_heading_y + font_line + spacing_xs;
+    let detail_y = strip_y + strip_h + if big { spacing_sm } else { spacing_md };
+    let daily_heading_y = detail_y + font_line + section_gap;
+    let daily_top = daily_heading_y + font_line + if big { spacing_xs } else { spacing_md };
     let addloc_off = small_line + spacing_sm;
     let addloc_search_off = addloc_off + field_height + spacing_sm;
     WeatherVertical {
@@ -915,6 +952,8 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
         card_h: card.height,
         card_value_off: card.value_off,
         cards_top,
+        cards_header_y,
+        summary_y,
         addloc_off, addloc_search_off,
         addloc_block_h: addloc_search_off + button_height + spacing_xl,
         hero_temp_size,
@@ -923,13 +962,22 @@ fn weather_vertical(font_size: f64, small_font_size: f64,
 
 fn weather_vertical_m(m: &markhor_theme::Metrics) -> WeatherVertical {
     weather_vertical(m.font_size, m.small_font_size, m.line_height_factor,
-        m.spacing_xs, m.spacing_sm, m.spacing_md, m.spacing_xl,
-        m.field_height, m.button_height)
+        m.spacing_xs, m.spacing_sm, m.spacing_md, m.spacing_lg,
+        m.spacing_xl, m.field_height, m.button_height, 3)
 }
 
-/// Daily rows top (372 at default; lower at large
-/// text) — scrollbar/wheel/paint share it.
-fn daily_top(m: &markhor_theme::Metrics) -> i32 { weather_vertical_m(m).daily_top }
+/// Daily rows top for a window width — the card grid is
+/// two rows at wide widths, three below, so the chain
+/// (and the scrollbar/wheel/paint sharing it) is
+/// width-aware. Narrow (cards hidden) sizes as three
+/// rows, exactly the old chain.
+fn daily_top_w(w: i32, m: &markhor_theme::Metrics) -> i32 {
+    let pw = w - (weather_sidebar_w(w, m) + 28) - 24;
+    let rows = match card_cols(pw) { 3 => 2, _ => 3 };
+    weather_vertical(m.font_size, m.small_font_size, m.line_height_factor,
+        m.spacing_xs, m.spacing_sm, m.spacing_md, m.spacing_lg,
+        m.spacing_xl, m.field_height, m.button_height, rows).daily_top
+}
 
 /// Add-location label top (h-108 at default; the
 /// block grows upward at large text).
@@ -944,29 +992,35 @@ fn weather_lines_geometry(sw: i32, pw: i32, label_w: i32,
                           font_size: f64, small_font_size: f64,
                           line_height_factor: f64, spacing_xl: i32,
                           field_height: i32, button_height: i32) -> WeatherLines {
-    let cards_shown = pw - 316 > 240;
-    let mut cards_x_off = pw - 316;
+    let cols = card_cols(pw);
+    let cards_shown = cols > 0;
+    // Card grid on the spacing scale: 16px column gaps,
+    // cards 152px (2-col) / ~132px (3-col) at the default
+    // pane, hero keeps a 16px gap before the grid.
+    let grid_w = if cols == 3 { 3 * 132 + 2 * spacing_lg } else { 2 * 152 + spacing_lg };
+    let mut cards_x_off = pw - grid_w;
     if cards_shown {
         // Cards yield for the measured hero label,
         // shrinking to a 110 floor, before the
         // label itself ellipsises.
-        let want = 102 + label_w + spacing_sm;
-        let cap = (pw - 2 * 110 - spacing_md).max(cards_x_off);
+        let want = 102 + label_w + spacing_lg;
+        let cap = (pw - cols * 110 - (cols - 1) * spacing_lg).max(cards_x_off);
         cards_x_off = cards_x_off.max(want.min(cap));
     }
     let card_w = if cards_shown {
-        (pw - cards_x_off - spacing_md) / 2
+        (pw - cards_x_off - (cols - 1) * spacing_lg) / cols
     } else {
         152
     };
     let hero_right = if cards_shown {
-        cards_x_off - spacing_sm
+        cards_x_off - spacing_lg
     } else {
         pw + (24 - spacing_lg).max(0)
     };
+    let rows = if cols == 3 { 2 } else { 3 };
     let v = weather_vertical(font_size, small_font_size, line_height_factor,
-        spacing_xs, spacing_sm, spacing_md, spacing_xl,
-        field_height, button_height);
+        spacing_xs, spacing_sm, spacing_md, spacing_lg, spacing_xl,
+        field_height, button_height, rows);
     WeatherLines {
         label_y: v.label_y,
         details_y: v.details_y,
@@ -975,6 +1029,9 @@ fn weather_lines_geometry(sw: i32, pw: i32, label_w: i32,
         card_h: v.card_h,
         card_value_off: v.card_value_off,
         cards_top: v.cards_top,
+        cards_header_y: v.cards_header_y,
+        card_cols: cols,
+        summary_y: v.summary_y,
         addloc_off: v.addloc_off,
         hero_temp_size: v.hero_temp_size,
         strip_y: v.strip_y,
@@ -994,7 +1051,7 @@ fn weather_lines_geometry(sw: i32, pw: i32, label_w: i32,
         cards_shown,
         cards_x_off,
         card_w,
-        card_text_max: (card_w - 10 - spacing_sm).max(0) as f64,
+        card_text_max: (card_w - 2 * spacing_lg).max(0) as f64,
         map_max: (pw - 20).max(0) as f64,
     }
 }
@@ -1055,7 +1112,11 @@ fn weather_header_daily_geometry(w: i32, pw: i32, spacing_md: i32,
     // Narrow: the button row ellipsises inside the
     // main pane instead of painting under the
     // sidebar (640 wide at font_size 17).
-    let mut excess = forecast_w + radar_w + units_w + refresh_w + 20 - pw;
+    // 12px gaps between header buttons (spacing scale);
+    // degenerate panes shrink the gaps with the buttons
+    // so the row never paints left over the sidebar.
+    let gap = 12.min((pw.max(0) / 4).max(0));
+    let mut excess = forecast_w + radar_w + units_w + refresh_w + 3 * gap - pw;
     for (btn, floor) in [(&mut forecast_w, 64), (&mut radar_w, 56),
                          (&mut refresh_w, 72)] {
         if excess <= 0 { break; }
@@ -1069,7 +1130,7 @@ fn weather_header_daily_geometry(w: i32, pw: i32, spacing_md: i32,
     // proportionally inside the pane instead
     // (exact geometry while pw >= 280).
     if excess > 0 {
-        let room = (pw - 20).max(0);
+        let room = (pw - 3 * gap).max(0);
         let widths = [forecast_w, radar_w, units_w, refresh_w];
         let total: i32 = widths.iter().sum();
         let mut out: Vec<i32> = widths.iter()
@@ -1090,9 +1151,9 @@ fn weather_header_daily_geometry(w: i32, pw: i32, spacing_md: i32,
         refresh_w = out[3];
     }
     let refresh_x = w - 24 - refresh_w;
-    let units_x = refresh_x - 8 - units_w;
-    let radar_x = units_x - 6 - radar_w;
-    let forecast_x = radar_x - 6 - forecast_w;
+    let units_x = refresh_x - gap - units_w;
+    let radar_x = units_x - gap - radar_w;
+    let forecast_x = radar_x - gap - forecast_w;
     // v0.0.189: daily columns cap inside the pane
     // (day/temps floors painted past it and the
     // temps offset went negative below pw=130;
@@ -1952,7 +2013,7 @@ impl Weather {
             // v0.0.86: clamp here (and in draw_forecast) so
             // a fetch or resize cannot strand the daily
             // offset past the end.
-            let daily_max = (self.daily_total() as i32 - daily_visible_rows(h, &self.theme.metrics)).max(0);
+            let daily_max = (self.daily_total() as i32 - daily_visible_rows(self.w, h, &self.theme.metrics)).max(0);
             self.daily_scroll = self.daily_scroll.clamp(0, daily_max);
             let daily_scroll = self.daily_scroll;
             let daily_sb_shown = self.daily_scrollbar_shown(&m);
@@ -2236,7 +2297,7 @@ impl Weather {
             meas(m.font_size, markhor_render::Weight::Semibold, "Wednesday"),
             meas(m.font_size, markhor_render::Weight::Normal, "104°F / 104°F"));
         let log = format!(
-            "font_size_x10={} w={} sw={} place_name_w={} place_ctl_w={} px={} pw={} sidebar_max={} locations_w={} addloc_w={} main_max={} fetch_w={} hourly_w={} next24_w={} nohourly_w={} tenday_w={} hero_temp_max={} hero_temp_w={} hero_label_max={} hero_label_w={} feels_w={} cards_x_off={} card_w={} card_text_max={} card_key_w={} card_val_w={} map_max={} map_w={} label_y={} details_y={} hourly_y={} next_y={} card_h={} card_value_off={} addloc_off={} forecast_x={} forecast_btn_w={} forecast_w={} radar_btn_w={} radar_w={} units_btn_w={} refresh_btn_w={} loading_w={} daily_day_max={} wed_w={} daily_icon_off={} daily_label_off={} daily_label_max={} daily_temps_off={} daily_temps_max={} daily_temps_w={} daily_pitch={} strip_y={} strip_h={} precip_off={} detail_y={} daily_heading_y={} daily_top={} addloc_search_off={} addloc_block_h={} status_top={} daily_visible={} daily_last_bottom={}",
+            "font_size_x10={} w={} sw={} place_name_w={} place_ctl_w={} px={} pw={} sidebar_max={} locations_w={} addloc_w={} main_max={} fetch_w={} hourly_w={} next24_w={} nohourly_w={} tenday_w={} hero_temp_max={} hero_temp_w={} hero_label_max={} hero_label_w={} feels_w={} cards_x_off={} card_w={} card_text_max={} card_key_w={} card_val_w={} map_max={} map_w={} label_y={} details_y={} hourly_y={} next_y={} card_h={} card_value_off={} addloc_off={} forecast_x={} forecast_btn_w={} forecast_w={} radar_btn_w={} radar_w={} units_btn_w={} refresh_btn_w={} loading_w={} daily_day_max={} wed_w={} daily_icon_off={} daily_label_off={} daily_label_max={} daily_temps_off={} daily_temps_max={} daily_temps_w={} daily_pitch={} strip_y={} strip_h={} precip_off={} detail_y={} daily_heading_y={} daily_top={} addloc_search_off={} addloc_block_h={} status_top={} daily_visible={} daily_last_bottom={} card_gap={} hourly_gap={} card_pad={} section_gap={} header_gap=12 cols={}",
             (m.font_size * 10.0).round() as i32, self.w, weather_sidebar_w(self.w, m), place_row_geom(weather_sidebar_w(self.w, m)).name_w, place_row_geom(weather_sidebar_w(self.w, m)).ctl_w, px, pw,
             lines.sidebar_max.round() as i32,
             meas(m.small_font_size, markhor_render::Weight::Semibold, "Locations"),
@@ -2278,9 +2339,10 @@ impl Weather {
             lines.detail_y, lines.daily_heading_y, lines.daily_top,
             lines.addloc_search_off, lines.addloc_block_h,
             status_band_top(self.h, m),
-            daily_visible_rows(self.h, m),
-            lines.daily_top + (daily_visible_rows(self.h, m) - 1) * daily_pitch(m)
-                + daily_pitch(m) - m.spacing_xs);
+            daily_visible_rows(self.w, self.h, m),
+            lines.daily_top + (daily_visible_rows(self.w, self.h, m) - 1) * daily_pitch(m)
+                + daily_pitch(m) - m.spacing_xs,
+            m.spacing_lg, m.spacing_md, m.spacing_lg, m.spacing_lg, lines.card_cols);
         if !self.lines_log.contains(&log) {
             println!("WEATHER_LINES {}", log);
             self.lines_log.push(log);
@@ -2304,6 +2366,25 @@ impl Weather {
         markhor_render::draw_text_box(ctx, (px + 102) as f64, lines.label_y as f64, lines.hero_label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
         let details = format!("Feels like {}", self.temp(cur["apparent_temperature"].as_f64().unwrap_or(0.0)));
         markhor_render::draw_text_box(ctx, (px + 102) as f64, lines.details_y as f64, lines.hero_label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &details, false);
+        // Hero summary from real fields only: today's
+        // high/low and rain chance; a missing field drops
+        // its segment instead of inventing a value.
+        let mut summary_parts: Vec<String> = Vec::new();
+        if let (Some(hi), Some(lo)) = (
+            data["daily"]["temperature_2m_max"][0].as_f64(),
+            data["daily"]["temperature_2m_min"][0].as_f64(),
+        ) {
+            summary_parts.push(format!("H {} · L {}", self.temp(hi), self.temp(lo)));
+        }
+        if let Some(rain) = data["daily"]["precipitation_probability_max"][0].as_i64() {
+            summary_parts.push(format!("Rain {}%", rain));
+        }
+        if !summary_parts.is_empty() && m.font_size <= 14.0 {
+            markhor_render::draw_text_box(ctx, (px + 102) as f64, lines.summary_y as f64, lines.hero_label_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &summary_parts.join("  ·  "), false);
+        }
+        if lines.cards_shown && lines.card_cols == 3 {
+            markhor_render::draw_text_box(ctx, (px + lines.cards_x_off) as f64, lines.cards_header_y as f64, (pw - lines.cards_x_off).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Conditions", false);
+        }
         // Details grid (real fields; missing = em dash, never invented).
         let sunrise = data["daily"]["sunrise"][0].as_str().and_then(|s| s.get(11..16)).unwrap_or("—").to_string();
         let sunset = data["daily"]["sunset"][0].as_str().and_then(|s| s.get(11..16)).unwrap_or("—").to_string();
@@ -2318,12 +2399,13 @@ impl Weather {
             // chain (cards_top, spacing_sm rows); the
             // strip below is derived from this grid's
             // bottom, so they can never overlap.
-            let gx = px + lines.cards_x_off + (i % 2) as i32 * (lines.card_w + m.spacing_md);
-            let gy = lines.cards_top + (i / 2) as i32 * (lines.card_h + m.spacing_sm);
+            let cols = lines.card_cols.max(1);
+            let gx = px + lines.cards_x_off + (i as i32 % cols) * (lines.card_w + m.spacing_lg);
+            let gy = lines.cards_top + (i as i32 / cols) * (lines.card_h + if m.font_size > 14.0 { m.spacing_sm } else { m.spacing_lg });
             if lines.cards_shown {
                 markhor_render::fill_rounded(ctx, gx as f64, gy as f64, lines.card_w as f64, lines.card_h as f64, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.7));
-                markhor_render::draw_text_box(ctx, (gx + m.row_padding_x) as f64, (gy + m.spacing_sm) as f64, lines.card_text_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), k, false);
-                markhor_render::draw_text_box(ctx, (gx + m.row_padding_x) as f64, (gy + lines.card_value_off) as f64, lines.card_text_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), v, false);
+                markhor_render::draw_text_box(ctx, (gx + m.spacing_lg) as f64, (gy + m.spacing_sm) as f64, lines.card_text_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), k, false);
+                markhor_render::draw_text_box(ctx, (gx + m.spacing_lg) as f64, (gy + lines.card_value_off) as f64, lines.card_text_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), v, false);
             }
         }
         // Hourly forecast: next 24 hours from the place's current
@@ -2365,16 +2447,21 @@ impl Weather {
                 markhor_render::draw_text_box_vcenter(ctx, bx as f64, strip_y as f64, strip_btn_w as f64, strip_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Bold, fg, glyph, true);
                 self.hits.push(bx, strip_y, strip_btn_w, strip_h, action);
             }
-            let avail = pane_text_w(pw, 48);
-            let cell_w = avail / capacity as i32;
+            // Each hour is its own card, 12px from its
+            // neighbours and from the ‹ › buttons.
+            let avail = pane_text_w(pw, 40 + 24);
+            let cell_w = (avail - (capacity as i32 - 1) * m.spacing_md) / capacity as i32;
             let shown = capacity.min(entries.len() - self.hourly_offset);
             for k in 0..shown {
                 let i = self.hourly_offset + k;
                 let e = &entries[i];
-                let cx = px + 24.min(pw.max(0)) + k as i32 * cell_w;
-                if i == self.hourly_selected {
-                    markhor_render::fill_rounded(ctx, (cx + 2) as f64, (strip_y + 2) as f64, pane_text_w(cell_w, 4) as f64, (strip_h - 4) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
-                }
+                let cx = px + 32.min(pw.max(0)) + k as i32 * (cell_w + m.spacing_md);
+                let cell_fill = if i == self.hourly_selected {
+                    t.colors.c(&t.colors.selection).with_alpha(0.45)
+                } else {
+                    t.colors.c(&t.colors.surface).with_alpha(0.7)
+                };
+                markhor_render::fill_rounded(ctx, cx as f64, strip_y as f64, cell_w.max(0) as f64, strip_h as f64, m.radius_md, cell_fill);
                 let hour = e.time.get(11..13).unwrap_or("--");
                 let label = if i == 0 { "Now".to_string() } else { format!("{}:00", hour) };
                 markhor_render::draw_text_box(ctx, cx as f64, (strip_y + m.spacing_sm) as f64, cell_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &label, true);
@@ -2418,7 +2505,7 @@ impl Weather {
         // cannot strand the offset past the end; rows keep
         // absolute indices so weekday names stay correct.
         let daily_total = dmax.len().min(10);
-        let daily_max = (daily_total as i32 - daily_visible_rows(self.h, &self.theme.metrics)).max(0);
+        let daily_max = (daily_total as i32 - daily_visible_rows(self.w, self.h, &self.theme.metrics)).max(0);
         self.daily_scroll = self.daily_scroll.clamp(0, daily_max);
         let today = markhor_appkit::now_local().date;
         // v0.0.160: daily columns shift uniformly for
@@ -2433,8 +2520,21 @@ impl Weather {
         // count (daily_visible_rows), so no row can
         // cross into the status band; the rest scroll.
         let daily_last = (self.daily_scroll as usize
-            + daily_visible_rows(self.h, &self.theme.metrics) as usize)
+            + daily_visible_rows(self.w, self.h, &self.theme.metrics) as usize)
             .min(daily_total);
+        // The 10-day rows live in one card (heading
+        // outside it), inset 16px, hairlines between
+        // rows; the scrollbar gutter stays clear.
+        let daily_card_y = lines.daily_top - m.spacing_md;
+        let daily_card_h = (status_band_top(self.h, m) - m.spacing_sm - daily_card_y).max(0);
+        markhor_render::fill_rounded(ctx, px as f64, daily_card_y as f64, (pw - m.spacing_sm).max(0) as f64, daily_card_h as f64, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.7));
+        // Week temperature range for the per-day bars.
+        let week_lo = dmin.iter().take(10).filter_map(|v| v.as_f64()).fold(f64::INFINITY, f64::min);
+        let week_hi = dmax.iter().take(10).filter_map(|v| v.as_f64()).fold(f64::NEG_INFINITY, f64::max);
+        let week_span = (week_hi - week_lo).max(1.0);
+        let bar_w = 72i32;
+        let bar_x = px + daily.daily_temps_off - bar_w - m.spacing_lg;
+        let show_bar = bar_x > px + daily.daily_label_off + 48;
         for i in (self.daily_scroll as usize)..daily_last {
             let (lbl, ic) = wmo(dcodes.get(i).and_then(|c| c.as_i64()).unwrap_or(0));
             let day_name = if i == 0 {
@@ -2444,10 +2544,27 @@ impl Weather {
                 markhor_appkit::WEEKDAYS[markhor_appkit::weekday(d.y, d.m, d.d)].to_string()
             };
             let _ = dtimes;
-            markhor_render::draw_text_box(ctx, px as f64, y as f64, daily.daily_day_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &day_name, false);
-            self.icons.draw_icon(ctx, ic, "", (px + daily.daily_icon_off) as f64, (y - 4) as f64, 24.0);
-            markhor_render::draw_text_box(ctx, (px + daily.daily_label_off) as f64, y as f64, daily.daily_label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), lbl, false);
-            markhor_render::draw_text_box(ctx, (px + daily.daily_temps_off) as f64, y as f64, daily.daily_temps_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} / {}", self.temp(dmin.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0)), self.temp(dmax.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0))), false);
+            let inset = m.spacing_lg;
+            markhor_render::draw_text_box(ctx, (px + inset) as f64, y as f64, (daily.daily_day_max - inset as f64).max(0.0), &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &day_name, false);
+            self.icons.draw_icon(ctx, ic, "", (px + inset + daily.daily_icon_off) as f64, (y - 4) as f64, 24.0);
+            let label_max = if show_bar {
+                ((bar_x - m.spacing_md) - (px + inset + daily.daily_label_off)).max(0) as f64
+            } else {
+                daily.daily_label_max
+            };
+            markhor_render::draw_text_box(ctx, (px + inset + daily.daily_label_off) as f64, y as f64, label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), lbl, false);
+            if show_bar {
+                let lo = dmin.get(i).and_then(|v| v.as_f64()).unwrap_or(week_lo);
+                let hi = dmax.get(i).and_then(|v| v.as_f64()).unwrap_or(week_hi);
+                let bx = bar_x as f64 + (lo - week_lo) / week_span * bar_w as f64;
+                let bw = (((hi - lo) / week_span) * bar_w as f64).max(6.0);
+                markhor_render::fill_rounded(ctx, bar_x as f64, (y + 7) as f64, bar_w as f64, 5.0, 2.5, t.colors.c(&t.colors.text_secondary).with_alpha(0.18));
+                markhor_render::fill_rounded(ctx, bx, (y + 7) as f64, bw, 5.0, 2.5, t.colors.c(&t.colors.accent).with_alpha(0.75));
+            }
+            markhor_render::draw_text_box(ctx, (px + daily.daily_temps_off - inset) as f64, y as f64, daily.daily_temps_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} / {}", self.temp(dmin.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0)), self.temp(dmax.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0))), false);
+            if i + 1 < daily_last {
+                markhor_render::fill_rounded(ctx, (px + inset) as f64, (y + daily_pitch(&m) - 5) as f64, (pw - m.spacing_sm - 2 * inset).max(0) as f64, 1.0, 0.5, t.colors.c(&t.colors.text_secondary).with_alpha(0.14));
+            }
             y += daily_pitch(&m);
         }
         self.paint_daily_scrollbar(ctx, m, t);
@@ -2743,7 +2860,7 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (140, 80, 860, 600), window_size());
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-weather", "Weather", "MARKHOR_WEATHER_GEOMETRY", (120, 60, 980, 660), window_size());
     let theme = LiveTheme::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let (rtx, rrx) = std::sync::mpsc::channel();
@@ -3051,9 +3168,9 @@ fn main() {
                         app.draw();
                     }
                     let px = weather_sidebar_w(app.w, &app.theme.metrics) + 28;
-                    let track_h = (daily_visible_rows(app.h, &app.theme.metrics) - 1) * daily_pitch(&app.theme.metrics) + daily_row_h(&app.theme.metrics);
-                    if !app.view_radar && x >= px && y >= daily_top(&app.theme.metrics) && y < daily_top(&app.theme.metrics) + track_h {
-                        let max_off = (app.daily_total() as i32 - daily_visible_rows(app.h, &app.theme.metrics)).max(0);
+                    let track_h = (daily_visible_rows(app.w, app.h, &app.theme.metrics) - 1) * daily_pitch(&app.theme.metrics) + daily_row_h(&app.theme.metrics);
+                    if !app.view_radar && x >= px && y >= daily_top_w(app.w, &app.theme.metrics) && y < daily_top_w(app.w, &app.theme.metrics) + track_h {
+                        let max_off = (app.daily_total() as i32 - daily_visible_rows(app.w, app.h, &app.theme.metrics)).max(0);
                         let raw: f64 = if e.detail == 5 { 3.0 } else { -3.0 };
                         let delta = (raw * app.theme.metrics.scroll_factor()) as i32;
                         app.daily_scroll = (app.daily_scroll + delta).clamp(0, max_off);
@@ -3269,14 +3386,19 @@ mod tests {
         // Default 900x600 window: 8 visible rows, track
         // x=886 y=372 h=188, page = 8 rows. 10 days ->
         // max offset 2, thumb 188*8/10 = 150 px.
-        assert_eq!(daily_visible_rows(600, &markhor_theme::Metrics::default()), 5); // 2026-12-17 spacing: cards 58, daily_top 412 (was 372/6 rows)
-        assert_eq!(daily_visible_rows(648, &markhor_theme::Metrics::default()), 6);
-        assert!(daily_scrollbar(900, 648, 6, 0, &markhor_theme::Metrics::default()).is_none());
-        assert!(daily_scrollbar(900, 600, 5, 0, &markhor_theme::Metrics::default()).is_none());
+        // 2026-12-30 spacing scale: 16px card/section
+        // gaps + hero summary push daily_top to 452 at
+        // 900 wide (2-col grid); default window is now
+        // 980x660 (3-col, 5 rows). Rows scroll.
+        assert_eq!(daily_visible_rows(900, 600, &markhor_theme::Metrics::default()), 3);
+        assert_eq!(daily_visible_rows(900, 648, &markhor_theme::Metrics::default()), 5);
+        assert_eq!(daily_visible_rows(980, 660, &markhor_theme::Metrics::default()), 5);
+        assert!(daily_scrollbar(900, 648, 5, 0, &markhor_theme::Metrics::default()).is_none());
+        assert!(daily_scrollbar(900, 600, 3, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(daily_scrollbar(900, 600, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = daily_scrollbar(900, 600, 10, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (886, 412, 146));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (412, 73, 5, 5));
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (886, 452, 86));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (452, 28, 7, 3));
         // Grab at thumb centre (grab=75): no jump, half
         // travel (+19) lands at offset 1, ends clamp.
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(447, 75, 372, 188, 150, 2), 0);
@@ -3284,8 +3406,8 @@ mod tests {
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(485, 75, 372, 188, 150, 2), 2);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 75, 372, 188, 150, 2), 2);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 75, 372, 188, 150, 2), 0);
-        let end = daily_scrollbar(900, 600, 10, 5, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 412 + 146);
+        let end = daily_scrollbar(900, 600, 10, 7, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 452 + 86);
         // Track click pages one screen, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(552, 372, 188, 1, 2, 8, false), 2);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(380, 372, 188, 2, 2, 8, false), 0);
@@ -3301,33 +3423,33 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         assert_eq!(status_band_top(560, &m), 524);
         assert_eq!(status_band_top(600, &m), 564);
-        assert_eq!(daily_visible_rows(560, &m), 3);
-        assert_eq!(daily_visible_rows(600, &m), 5);
+        assert_eq!(daily_visible_rows(900, 560, &m), 2);
+        assert_eq!(daily_visible_rows(900, 600, &m), 3);
         let last_bottom = |h: i32, m: &markhor_theme::Metrics| {
-            daily_top(m) + (daily_visible_rows(h, m) - 1) * daily_pitch(m)
+            daily_top_w(900, m) + (daily_visible_rows(900, h, m) - 1) * daily_pitch(m)
                 + daily_pitch(m) - m.spacing_xs
         };
-        assert_eq!(last_bottom(560, &m), 498);
+        assert_eq!(last_bottom(560, &m), 508);
         assert!(last_bottom(560, &m) <= status_band_top(560, &m));
         assert!(last_bottom(600, &m) <= status_band_top(600, &m));
         // Scrollbar agrees: 10 days at h=560 scroll
         // by 4 so the bounded-out row is reachable.
         let sb = daily_scrollbar(920, 560, 10, 0, &m).unwrap();
-        assert_eq!((sb.max_off, sb.page), (7, 3));
+        assert_eq!((sb.max_off, sb.page), (8, 2));
         assert!(sb.track_y + sb.track_h <= status_band_top(560, &m));
         // font_size 17: the old loop painted 7
         // rows at h=600, the 7th crossing the band
         // top (564) into the status text; now 6.
         let mut m17 = markhor_theme::Metrics::default();
         m17.font_size = 17.0;
-        assert_eq!(daily_visible_rows(600, &m17), 3); // S13-195: large text drops decorative air, one more row
+        assert_eq!(daily_visible_rows(900, 600, &m17), 3); // S13-195: large text drops decorative air, one more row
         assert!(last_bottom(600, &m17) <= status_band_top(600, &m17));
         assert!(last_bottom(560, &m17) <= status_band_top(560, &m17));
         // Token-driven: a taller band reserves more.
         let mut tall = markhor_theme::Metrics::default();
         tall.weather_status_band_height = 84;
         assert_eq!(status_band_top(560, &tall), 476);
-        assert!(daily_visible_rows(560, &tall) < daily_visible_rows(560, &m));
+        assert!(daily_visible_rows(900, 560, &tall) < daily_visible_rows(900, 560, &m));
         assert!(last_bottom(560, &tall) <= status_band_top(560, &tall));
     }
 
@@ -3338,14 +3460,16 @@ mod tests {
         // location block, track x=228 y=44 h=414, page
         // = 11 rows. 15 places -> max offset 4, thumb
         // 414*11/15 = 303 px.
-        assert_eq!(places_visible_rows(600, &markhor_theme::Metrics::default()), 11);
-        assert_eq!(places_visible_rows(700, &markhor_theme::Metrics::default()), 14);
-        assert!(places_scrollbar(238, 700, 14, 0, &markhor_theme::Metrics::default()).is_none());
-        assert!(places_scrollbar(238, 600, 11, 0, &markhor_theme::Metrics::default()).is_none());
+        // 2026-12-30: pitch 42 (comfortable + spacing_xs)
+        // so rows breathe; 10 visible at h=600.
+        assert_eq!(places_visible_rows(600, &markhor_theme::Metrics::default()), 10);
+        assert_eq!(places_visible_rows(700, &markhor_theme::Metrics::default()), 12);
+        assert!(places_scrollbar(238, 700, 12, 0, &markhor_theme::Metrics::default()).is_none());
+        assert!(places_scrollbar(238, 600, 10, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(places_scrollbar(238, 600, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = places_scrollbar(238, 600, 15, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (228, 44, 414));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (44, 303, 4, 11));
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (228, 44, 412));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (44, 274, 5, 10));
         // Grab at thumb centre (grab=170): no jump, +29 px
         // (a third of the 86 px travel) lands at offset 1,
         // full travel at the end, ends clamp.
@@ -3354,8 +3478,8 @@ mod tests {
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(306, 151, 44, 414, 303, 4), 4);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 151, 44, 414, 303, 4), 4);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 151, 44, 414, 303, 4), 0);
-        let end = places_scrollbar(238, 600, 15, 4, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 44 + 414);
+        let end = places_scrollbar(238, 600, 15, 5, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 44 + 412);
         // Track click pages one screen, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(448, 44, 414, 1, 4, 11, false), 4);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(60, 44, 414, 4, 4, 11, false), 0);
@@ -3452,9 +3576,9 @@ mod tests {
         // 41, Loading 68, Wednesday 82, temps 92):
         // header and daily geometry unchanged.
         let g = weather_header_daily_geometry(900, 610, 12, 10, 58, 41, 68, 25, 82, 92);
-        assert_eq!((g.forecast_x, g.forecast_w), (900 - 372, 84));
-        assert_eq!((g.radar_x, g.radar_w), (900 - 282, 80));
-        assert_eq!(g.units_x, 900 - 196);
+        assert_eq!((g.forecast_x, g.forecast_w), (900 - 388, 84));
+        assert_eq!((g.radar_x, g.radar_w), (900 - 292, 80));
+        assert_eq!(g.units_x, 900 - 200);
         assert_eq!((g.refresh_x, g.refresh_w), (900 - 120, 96));
         assert_eq!(g.daily_day_max, 110.0);
         assert_eq!((g.daily_icon_off, g.daily_label_off), (118, 150));
@@ -3481,7 +3605,7 @@ mod tests {
         assert_eq!(daily_pitch(&m17), 35);
         // v0.0.207: 6, not 7 — the 7th row crossed
         // the status band (see band test).
-        assert_eq!(daily_visible_rows(600, &m17), 3); // S13-195: large text drops decorative air, one more row
+        assert_eq!(daily_visible_rows(900, 600, &m17), 3); // S13-195: large text drops decorative air, one more row
         // Narrow 640, pw=350: daily label ellipsises,
         // bounds never negative.
         let g = weather_header_daily_geometry(640, 350, 12, 10, 91, 63, 105, 39, 126, 142);
@@ -3547,10 +3671,10 @@ mod tests {
         assert_eq!(g.sidebar_max, 206.0);
         assert_eq!(g.main_max, 610.0);
         assert!(g.cards_shown);
-        assert_eq!((g.cards_x_off, g.card_w), (294, 152));
-        assert_eq!(g.hero_temp_max, 186.0);
-        assert_eq!(g.hero_label_max, 184.0);
-        assert_eq!(g.card_text_max, 134.0);
+        assert_eq!((g.cards_x_off, g.card_w), (290, 152));
+        assert_eq!(g.hero_temp_max, 174.0);
+        assert_eq!(g.hero_label_max, 172.0);
+        assert_eq!(g.card_text_max, 120.0);
         assert_eq!(g.map_max, 590.0);
         // 2026-12-17 spacing chain (real pixel lines
         // 20/18): cards 50..240, headings anchored
@@ -3559,14 +3683,14 @@ mod tests {
         // strip clears the card grid, every advance
         // covers a full line box.
         assert_eq!((g.label_y, g.details_y, g.hourly_y, g.next_y),
-                   (130, 154, 202, 226));
+                   (130, 154, 222, 246));
         assert_eq!((g.card_h, g.card_value_off, g.addloc_off),
                    (58, 30, 26));
         assert_eq!(g.cards_top, 50);
-        assert!(g.strip_y >= g.cards_top + 3 * g.card_h + 2 * 8 + 12);
+        assert!(g.strip_y >= g.cards_top + 3 * g.card_h + 2 * 16 + 16);
         assert!(g.next_y - g.hourly_y >= 20 && g.details_y - g.label_y >= 20);
-        assert_eq!((g.strip_y, g.strip_h, g.strip_precip_off), (252, 100, 78));
-        assert_eq!((g.detail_y, g.daily_heading_y, g.daily_top), (360, 388, 412));
+        assert_eq!((g.strip_y, g.strip_h, g.strip_precip_off), (272, 100, 78));
+        assert_eq!((g.detail_y, g.daily_heading_y, g.daily_top), (384, 420, 452));
         assert_eq!((g.addloc_search_off, g.addloc_block_h), (62, 112));
         // font_size 17 longest label (measured
         // 251 px): cards yield right and shrink
@@ -3575,12 +3699,12 @@ mod tests {
         // >= 110 and inside pw; vertical pitches
         // grow so hero/card/heading lines clear.
         let g = weather_lines_geometry(238, 610, 251, 4, 8, 12, 16, 17.0, 15.0, 1.35, 24, 28, 26);
-        assert_eq!(g.cards_x_off, 361);
-        assert_eq!(g.card_w, 118);
+        assert_eq!(g.cards_x_off, 369);
+        assert_eq!(g.card_w, 112);
         assert_eq!(g.hero_label_max, 251.0);
         assert!(g.card_w >= 110);
-        assert!(g.cards_x_off + 2 * g.card_w + 12 <= 610);
-        assert_eq!(g.card_text_max, 100.0);
+        assert!(g.cards_x_off + 2 * g.card_w + 16 <= 610);
+        assert_eq!(g.card_text_max, 80.0);
         assert_eq!((g.label_y, g.details_y, g.hourly_y, g.next_y),
                    (130, 165, 234, 269));
         assert_eq!(g.hero_temp_size, 40.0);
@@ -3597,8 +3721,8 @@ mod tests {
         // ellipsises: cards floor at 110.
         let g = weather_lines_geometry(238, 610, 400, 4, 8, 12, 16, 17.0, 15.0, 1.35, 24, 28, 26);
         assert_eq!(g.card_w, 110);
-        assert_eq!(g.cards_x_off, 378);
-        assert_eq!(g.hero_label_max, 268.0);
+        assert_eq!(g.cards_x_off, 374);
+        assert_eq!(g.hero_label_max, 256.0);
         // Narrow 640-wide window, pw=350: no
         // cards (existing rule), hero lines bound
         // a spacing_lg margin before the edge
@@ -3659,13 +3783,13 @@ mod tests {
         // inside the pane (was forecast_x=196 over
         // the sidebar at 500 wide).
         let g = weather_header_daily_geometry(900, 610, 12, 10, 58, 41, 68, 25, 82, 92);
-        assert_eq!((g.forecast_x, g.units_x, g.units_w), (528, 704, 68));
+        assert_eq!((g.forecast_x, g.units_x, g.units_w), (512, 700, 68));
         let g = weather_header_daily_geometry(700, 410, 12, 10, 91, 63, 105, 39, 126, 142);
         assert_eq!((g.forecast_x, g.forecast_w, g.radar_w, g.units_w, g.refresh_w),
-                   (269, 111, 83, 68, 125));
+                   (266, 98, 83, 68, 125));
         let g = weather_header_daily_geometry(500, 210, 12, 10, 91, 63, 105, 39, 126, 142);
         assert!(g.forecast_x >= 266, "{}", g.forecast_x);
-        assert_eq!(g.forecast_w + g.radar_w + g.units_w + g.refresh_w + 20, 210);
+        assert_eq!(g.forecast_w + g.radar_w + g.units_w + g.refresh_w + 36, 210);
         assert!(g.forecast_w > 0 && g.radar_w > 0 && g.units_w > 0 && g.refresh_w > 0);
         // Daily columns cap inside a degenerate
         // pane (v0.0.206: day yields to its 56

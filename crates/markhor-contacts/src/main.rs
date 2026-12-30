@@ -2427,7 +2427,7 @@ impl Contacts {
                         "Right-click a contact to add it to this group.",
                     )
                 } else {
-                    ("No Contacts", "Click New to add your first contact.")
+                    ("No Contacts", "Your contacts will appear here.")
                 };
                 markhor_render::draw_text_multiline(
                     &ctx,
@@ -2635,13 +2635,18 @@ impl Contacts {
                     &mut self.icons,
                     "address-book",
                     "No Contacts",
-                    "Click New to add your first contact, or Import a .vcf file.",
+                    "Add your first contact, or import a .vcf file.",
                     eg0.cx as f64,
-                    h as f64 / 2.0 - 20.0,
+                    h as f64 / 2.0 - 44.0,
                     eg0.w as f64,
                     &m,
                     &t,
                 );
+                // Empty-state CTAs (same wired actions as
+                // the sidebar footer).
+                let bw = 148;
+                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx - bw - 6, h / 2 + 52, bw, "+  New Contact", true, "new", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx + 6, h / 2 + 52, bw, "Import .vcf", false, "import", &m, &t);
             } else {
                 let heading_text = if self.selected.is_some() {
                     self.store

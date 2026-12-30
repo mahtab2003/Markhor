@@ -2,7 +2,10 @@
 //! markhor-music — Music for Markhor (v0.0.8 ecosystem).
 //!
 //! Library = ~/Music plus user folders (music.toml), scanned for
-//! mp3/ogg/flac/wav. Playback is a real ffplay subprocess (the
+//! mp3/ogg/flac/wav/m4a, plus tracks the user explicitly adds
+//! (Add Music / Open File panel, a file argument, or an XDND
+//! drop) — those persist in the store so a rescan of the Music
+//! folder never drops a track that lives elsewhere. Playback is a real ffplay subprocess (the
 //! system audio stack via ffmpeg): position/duration are parsed
 //! from its status stream, pause is SIGSTOP/SIGCONT, seek restarts
 //! at an offset, volume restarts at the current position with a
@@ -340,6 +343,9 @@ fn store_path() -> PathBuf {
 #[derive(Default)]
 struct Store {
     playlists: Vec<Playlist>,
+    /// Tracks added explicitly (panel / CLI arg / drop) that may
+    /// live outside the scanned folders; merged into every scan.
+    added: Vec<PathBuf>,
     hidden: Vec<PathBuf>, // deleted from library (files kept)
     queue: Vec<PathBuf>,  // Up Next, front plays first
     shuffle: bool,
@@ -367,6 +373,7 @@ fn load_store() -> Store {
             });
         }
     }
+    st.added = paths_of(&v, "added");
     st.hidden = paths_of(&v, "hidden");
     st.queue = paths_of(&v, "queue");
     st.shuffle = v.get("shuffle").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -405,6 +412,7 @@ fn save_store(st: &Store) {
         &store_path(),
         &serde_json::json!({
             "playlists": pls,
+            "added": st.added.iter().map(|t| t.to_string_lossy()).collect::<Vec<_>>(),
             "hidden": st.hidden.iter().map(|t| t.to_string_lossy()).collect::<Vec<_>>(),
             "queue": st.queue.iter().map(|t| t.to_string_lossy()).collect::<Vec<_>>(),
             "shuffle": st.shuffle, "repeat": st.repeat, "volume": st.volume,
@@ -539,6 +547,89 @@ fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
             }
         }
     }
+}
+
+/// Is this path a playable-by-extension audio file?
+fn is_audio_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Normalise a user-supplied path (CLI arg / panel / drop):
+/// `file://` URIs decode, `~/` expands, relative paths resolve
+/// against the cwd, and an existing file canonicalises so the
+/// same track added twice (relative + absolute, symlink + real)
+/// is one library row. None for an empty string.
+fn normalise_path(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(p) = markhor_appkit::xdnd::uri_decode_to_path(raw) {
+        return Some(p.canonicalize().unwrap_or(p));
+    }
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        markhor_core::home_dir().join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(expanded)
+    };
+    Some(abs.canonicalize().unwrap_or(abs))
+}
+
+/// Expand add/open/drop inputs into audio tracks: files pass
+/// through when their extension is audio, folders scan
+/// recursively (same depth/extension rules as the library
+/// scan), anything else is counted as skipped so the status
+/// line can say so honestly. Order preserved, duplicates out.
+fn expand_audio_inputs(inputs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut skipped = 0usize;
+    for input in inputs {
+        if input.is_dir() {
+            let before = out.len();
+            scan_folder(input, &mut out, 0);
+            if out.len() == before {
+                skipped += 1;
+            }
+        } else if input.is_file() && is_audio_path(input) {
+            out.push(input.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    (out, skipped)
+}
+
+/// Merge a fresh folder scan with the explicitly-added tracks
+/// (only ones that still exist), sorted + deduped — the one
+/// library shape every rescan lands in.
+fn merge_library(mut scanned: Vec<PathBuf>, added: &[PathBuf]) -> Vec<PathBuf> {
+    for p in added {
+        if p.is_file() && is_audio_path(p) {
+            scanned.push(p.clone());
+        }
+    }
+    scanned.sort();
+    scanned.dedup();
+    scanned
+}
+
+/// File/folder arguments from argv (everything that is not a
+/// `--flag`): `markhor-music song.mp3 ~/Albums` opens, adds
+/// and plays. Headless `--` hooks are handled by cli() first.
+fn file_args(args: &[String]) -> Vec<PathBuf> {
+    args.iter().skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .filter_map(|a| normalise_path(a))
+        .collect()
 }
 
 fn fmt_clock(secs: f64) -> String {
@@ -1379,6 +1470,18 @@ struct Music {
     art_cache: std::collections::HashMap<PathBuf, Option<PathBuf>>,
     art_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<PathBuf>)>>,
     art_tx: Option<std::sync::mpsc::Sender<(PathBuf, Option<PathBuf>)>>,
+    /// Explicitly-added tracks (persisted; see Store::added).
+    added: Vec<PathBuf>,
+    /// Add/Open panel overlay + what choosing does:
+    /// true = add and play the first chosen track.
+    panel: Option<markhor_appkit::OpenPanel>,
+    panel_play: bool,
+    /// XDND drop target state (hover source + offered types,
+    /// then the pending selection conversion).
+    xdnd: markhor_appkit::xdnd::Atoms,
+    drop_hover: Option<(u32, u32, Vec<u32>)>, // source, version, types
+    drop_pending: Option<(u32, u32, u32)>,    // source, version, chosen type
+    drop_incr: Option<markhor_appkit::xdnd::IncrReceiver>,
 }
 
 impl Music {
@@ -1415,6 +1518,7 @@ impl Music {
     fn save(&self) {
         save_store(&Store {
             playlists: self.playlists.clone(),
+            added: self.added.clone(),
             hidden: self.hidden.clone(),
             queue: self.up_next.clone(),
             shuffle: self.shuffle,
@@ -1497,7 +1601,7 @@ impl Music {
                         tracks.len());
                     println!("MUSIC_SCAN_CANCELLED found={}", tracks.len());
                 } else {
-                    self.library = tracks;
+                    self.library = merge_library(tracks, &self.added);
                     self.status = format!("Library: {} songs", self.library.len());
                     println!("MUSIC_RESCAN tracks={}", self.library.len());
                 }
@@ -1545,10 +1649,254 @@ impl Music {
         });
     }
 
+    /// Add tracks from any entry point (panel, CLI arg, drop):
+    /// folders expand, non-audio is skipped and counted, new
+    /// tracks join the library AND the persisted added list
+    /// (so rescans/restarts keep them wherever they live), a
+    /// previously deleted-from-library track comes back, and
+    /// `play` starts the first track. Returns tracks added
+    /// that were not already in the library.
+    fn add_tracks(&mut self, inputs: &[PathBuf], play: bool, source: &str) -> usize {
+        let (tracks, skipped) = expand_audio_inputs(inputs);
+        if tracks.is_empty() {
+            self.status = if skipped > 0 {
+                "No audio files in that selection — mp3, ogg, flac, wav or m4a".into()
+            } else {
+                "Nothing to add".into()
+            };
+            println!("MUSIC_ADD_NONE source={} skipped={}", source, skipped);
+            self.draw();
+            return 0;
+        }
+        let mut fresh = 0usize;
+        for t in &tracks {
+            if !self.library.contains(t) {
+                self.library.push(t.clone());
+                fresh += 1;
+            }
+            if !self.added.contains(t) {
+                self.added.push(t.clone());
+            }
+            self.hidden.retain(|h| h != t);
+        }
+        self.library.sort();
+        self.library.dedup();
+        self.view = None;
+        self.browse = 0;
+        self.group = None;
+        self.scroll = 0;
+        self.selected = tracks.first().cloned();
+        self.save();
+        println!("MUSIC_ADD source={} tracks={} fresh={} skipped={} library={} first={}",
+            source, tracks.len(), fresh, skipped, self.library.len(),
+            tracks.first().map(|t| t.to_string_lossy().to_string()).unwrap_or_default());
+        if play {
+            if let Some(first) = tracks.first().cloned() {
+                self.play_path(&first);
+            }
+        } else {
+            self.status = format!("Added {} song{} to your library{}",
+                tracks.len(), if tracks.len() == 1 { "" } else { "s" },
+                if skipped > 0 { format!(" ({} skipped — not audio)", skipped) } else { String::new() });
+        }
+        self.draw();
+        fresh
+    }
+
+    /// Open the shared appkit panel: Add Music (multi-select,
+    /// add only), Open File (multi-select, add + play first),
+    /// Add Folder (whole folder, add only).
+    fn open_add_panel(&mut self, play: bool, folder: bool) {
+        let home = markhor_core::home_dir();
+        let start = ["Music", "Downloads"].iter()
+            .map(|d| home.join(d)).find(|d| d.is_dir())
+            .unwrap_or(home);
+        let title = if folder { "Add Folder to Library" }
+            else if play { "Open Audio File" } else { "Add Music to Library" };
+        let mut spec = markhor_appkit::PanelSpec::open_file(title, start);
+        if folder {
+            spec.kind = markhor_appkit::PanelKind::OpenFolder;
+            spec.choose_label = "Add Folder".into();
+            spec.filter_label = "Folders of audio files".into();
+        } else {
+            spec.extensions = EXTS.iter().map(|e| e.to_string()).collect();
+            spec.filter_label = "Audio files".into();
+            spec.choose_label = if play { "Open".into() } else { "Add to Library".into() };
+            spec.multiple = true;
+        }
+        self.panel = Some(markhor_appkit::OpenPanel::new(spec));
+        self.panel_play = play;
+        println!("MUSIC_PANEL_OPEN play={} folder={}", play, folder);
+        self.draw();
+    }
+
+    fn panel_outcome(&mut self, outcome: Option<markhor_appkit::PanelOutcome>) {
+        match outcome {
+            None => { self.draw(); }
+            Some(markhor_appkit::PanelOutcome::Cancelled) => {
+                self.panel = None;
+                println!("MUSIC_PANEL_CANCEL");
+                self.draw();
+            }
+            Some(markhor_appkit::PanelOutcome::Chosen(first)) => {
+                let paths = self.panel.as_ref()
+                    .map(|p| p.chosen_paths(&first))
+                    .unwrap_or_else(|| vec![first]);
+                let play = self.panel_play;
+                self.panel = None;
+                let paths: Vec<PathBuf> = paths.iter()
+                    .filter_map(|p| normalise_path(&p.to_string_lossy()))
+                    .collect();
+                self.add_tracks(&paths, play, if play { "open-panel" } else { "add-panel" });
+            }
+        }
+    }
+
+    /// XDND drop target: dropping audio files/folders from
+    /// Files (or any XDND source) adds them and plays the
+    /// first. Always reports Copy — the source keeps its
+    /// files; we only reference them in the library.
+    fn handle_xdnd(&mut self, event: &Event) -> bool {
+        use markhor_appkit::xdnd::{self, Action as XAction};
+        let atoms = self.xdnd;
+        match event {
+            Event::ClientMessage(e) if e.type_ == atoms.enter => {
+                let data = e.data.as_data32();
+                let version = match data[1] >> 24 { 0 => 1, v => v.min(xdnd::XDND_VERSION) };
+                let types = xdnd::enter_types(&self.conn, &atoms, data[0], &data);
+                println!("MUSIC_XDND_ENTER source={:#x} version={} supported={}",
+                    data[0], version, atoms.choose_type(&types).is_some());
+                self.drop_hover = Some((data[0], version, types));
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.position => {
+                let data = e.data.as_data32();
+                let accept = self.drop_hover.as_ref()
+                    .filter(|(src, _, _)| *src == data[0])
+                    .map(|(_, _, types)| atoms.choose_type(types).is_some())
+                    .unwrap_or(false);
+                xdnd::send_status(&self.conn, &atoms, self.win, data[0], accept, XAction::Copy);
+                if accept && self.status != "Drop audio files to add them to your library" {
+                    self.status = "Drop audio files to add them to your library".into();
+                    self.draw();
+                }
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.leave => {
+                if self.drop_hover.as_ref().map(|(src, _, _)| *src == e.data.as_data32()[0]).unwrap_or(false) {
+                    self.drop_hover = None;
+                    println!("MUSIC_XDND_LEAVE");
+                }
+                true
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.drop => {
+                let data = e.data.as_data32();
+                let hover = if self.drop_hover.as_ref().map(|(src, _, _)| *src == data[0]).unwrap_or(false) {
+                    self.drop_hover.take()
+                } else { None };
+                match hover {
+                    Some((source, version, types)) if atoms.choose_type(&types).is_some() => {
+                        let chosen = atoms.choose_type(&types).unwrap();
+                        println!("MUSIC_XDND_DROP source={:#x} type={}", source, atoms.type_name(chosen));
+                        self.drop_pending = Some((source, version, chosen));
+                        let _ = self.conn.convert_selection(
+                            self.win, atoms.selection, chosen, atoms.selection, data[2]);
+                        let _ = self.conn.flush();
+                    }
+                    other => {
+                        let version = other.map(|(_, v, _)| v).unwrap_or(xdnd::XDND_VERSION);
+                        xdnd::send_finished(&self.conn, &atoms, self.win, data[0], version, false, XAction::Copy);
+                        println!("MUSIC_XDND_FINISHED success=false items=0 rejected=1");
+                        self.status = "That drop had no audio files".into();
+                        self.draw();
+                    }
+                }
+                true
+            }
+            Event::SelectionNotify(e) if e.selection == atoms.selection && e.requestor == self.win => {
+                let Some((source, version, chosen)) = self.drop_pending else { return true };
+                if e.property == 0 {
+                    self.drop_pending = None;
+                    xdnd::send_finished(&self.conn, &atoms, self.win, source, version, false, XAction::Copy);
+                    println!("MUSIC_XDND_FINISHED success=false items=0 refused=1");
+                    self.status = "Drop failed — the source refused the data".into();
+                    self.draw();
+                    return true;
+                }
+                let reply = self.conn
+                    .get_property(false, self.win, e.property, AtomEnum::ANY, 0, 4_000_000)
+                    .ok().and_then(|c| c.reply().ok());
+                let Some(reply) = reply else {
+                    self.drop_pending = None;
+                    xdnd::send_finished(&self.conn, &atoms, self.win, source, version, false, XAction::Copy);
+                    println!("MUSIC_XDND_FINISHED success=false items=0 unreadable=1");
+                    self.draw();
+                    return true;
+                };
+                if reply.type_ == atoms.incr {
+                    self.drop_incr = Some(xdnd::IncrReceiver::new());
+                    let _ = self.conn.delete_property(self.win, e.property);
+                    let _ = self.conn.flush();
+                    return true;
+                }
+                let _ = self.conn.delete_property(self.win, e.property);
+                let _ = self.conn.flush();
+                self.drop_pending = None;
+                let text = String::from_utf8_lossy(&reply.value).to_string();
+                self.finish_drop(source, version, chosen, &text);
+                true
+            }
+            Event::PropertyNotify(e) if e.window == self.win
+                && e.state == Property::NEW_VALUE
+                && self.drop_incr.is_some()
+                && e.atom == atoms.selection => {
+                let reply = self.conn
+                    .get_property(true, self.win, e.atom, AtomEnum::ANY, 0, 4_000_000)
+                    .ok().and_then(|c| c.reply().ok());
+                let _ = self.conn.flush();
+                let chunk = reply.map(|r| r.value).unwrap_or_default();
+                let result = self.drop_incr.as_mut().map(|r| r.push(&chunk));
+                if let Some(Ok(Some(bytes))) = result {
+                    self.drop_incr = None;
+                    if let Some((source, version, chosen)) = self.drop_pending.take() {
+                        let text = String::from_utf8_lossy(&bytes).to_string();
+                        self.finish_drop(source, version, chosen, &text);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_drop(&mut self, source: u32, version: u32, chosen: u32, text: &str) {
+        use markhor_appkit::xdnd::{self, Action as XAction};
+        let atoms = self.xdnd;
+        let paths = if chosen == atoms.gnome_copied_files {
+            xdnd::parse_gnome(text).map(|(_, ps)| ps).unwrap_or_default()
+        } else {
+            xdnd::parse_uri_list(text)
+        };
+        let paths: Vec<PathBuf> = paths.iter()
+            .filter_map(|p| normalise_path(&p.to_string_lossy()))
+            .collect();
+        let (tracks, _) = expand_audio_inputs(&paths);
+        let success = !tracks.is_empty();
+        if success {
+            self.add_tracks(&paths, true, "drop");
+        } else {
+            self.status = "That drop had no audio files".into();
+            self.draw();
+        }
+        xdnd::send_finished(&self.conn, &atoms, self.win, source, version, success, XAction::Copy);
+        println!("MUSIC_XDND_FINISHED success={} action=copy items={}", success, tracks.len());
+    }
+
     fn delete_from_library(&mut self, path: &PathBuf) {
         if !self.hidden.contains(path) {
             self.hidden.push(path.clone());
         }
+        self.added.retain(|t| t != path);
         for pl in &mut self.playlists {
             pl.tracks.retain(|t| t != path);
         }
@@ -2245,6 +2593,12 @@ impl Music {
                     .bool(bar.22);
             }));
         }
+        if let Some(panel) = &self.panel {
+            let sig = panel.log_line(w, h, &m);
+            specs.push(base(9, Bounds::new(0, 0, w, h), &move |v: &mut VersionBuilder| {
+                v.str(&sig);
+            }));
+        }
         self.hits_painted = false;
         let bounds: std::collections::HashMap<u64, Bounds> =
             specs.iter().map(|s| (s.id, s.bounds)).collect();
@@ -2268,6 +2622,13 @@ impl Music {
     /// node and keeps the previous hits. Named delta: text
     /// grayscale AA on transparent retained rasters.
     fn paint_node(&mut self, id: u64, ctx: &cairo::Context, b: markhor_render::scene::Bounds, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        if id == 9 {
+            if let Some(panel) = &mut self.panel {
+                let (w, h) = (self.w, self.h);
+                panel.paint(ctx, w, h, m, t);
+            }
+            return;
+        }
         if id == 1 {
             markhor_render::set(ctx, t.colors.c(&t.colors.background));
             ctx.rectangle(0.0, 0.0, b.w as f64, b.h as f64);
@@ -2330,8 +2691,20 @@ impl Music {
         }
         markhor_appkit::empty_state_w(ctx, &mut self.icons,
             "gnome-music", "No Songs",
-            "Put audio files in your Music folder to play them here.",
+            "Add music from anywhere on this computer, open a file, or drop audio files onto this window.",
             g.cx as f64, cy, g.w as f64, m, t);
+        // Empty-state call to action: the library is never a
+        // dead end (owner verdict 2026-12-30 — there was no
+        // way to add music at all). Two centred buttons under
+        // the hint, bounded inside the pane.
+        let bw = 168.min((pw - 12) / 2).max(0);
+        if bw >= 96 {
+            let by = cy as i32 + 132;
+            markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, by, bw,
+                "Add Music…", true, "add:music", m, t);
+            markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, by, bw,
+                "Open File…", false, "open:file", m, t);
+        }
     }
 
     fn draw_body(&mut self, ctx: cairo::Context, m: markhor_theme::Metrics, t: markhor_theme::Theme) {
@@ -2486,7 +2859,19 @@ impl Music {
                 println!("MUSIC_HEADER {}", header_log);
                 self.header_log = header_log;
             }
-            markhor_appkit::heading_box(&ctx, px, 16, hdr.heading_max_w, &m, &t, &view_title);
+            // Add/Open toolbar buttons between the heading and
+            // search (owner verdict 2026-12-30): always visible
+            // at usable widths; the heading ellipsises first.
+            // At narrow widths the File menu, Cmd+O and the
+            // empty-state buttons carry the same actions.
+            let toolbar = hdr.heading_max_w >= 320 && self.group.is_none();
+            let heading_max = if toolbar { hdr.heading_max_w - 224 } else { hdr.heading_max_w };
+            markhor_appkit::heading_box(&ctx, px, 16, heading_max, &m, &t, &view_title);
+            if toolbar {
+                let bx = px + hdr.search_off - 216;
+                markhor_appkit::button(&ctx, &mut self.hits, bx, 12, 104, "Add Music…", false, "add:music", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bx + 112, 12, 104, "Open File…", false, "open:file", &m, &t);
+            }
             markhor_appkit::text_field(&ctx, &mut self.hits, px + hdr.search_off, 12, hdr.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search", "field:search", &m, &t);
             if self.group.is_some() {
                 markhor_appkit::button(&ctx, &mut self.hits, px + hdr.back_off, 12, hdr.back_w, "‹ All", false, "group:back", &m, &t);
@@ -2912,6 +3297,18 @@ impl Music {
     }
 
     fn act(&mut self, action: &str) {
+        if action == "add:music" {
+            self.open_add_panel(false, false);
+            return;
+        }
+        if action == "add:folder" {
+            self.open_add_panel(false, true);
+            return;
+        }
+        if action == "open:file" {
+            self.open_add_panel(true, false);
+            return;
+        }
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-music".into()]);
             return;
@@ -3165,6 +3562,20 @@ impl Music {
     }
 
     fn key(&mut self, detail: u8, state: u16) {
+        if self.panel.is_some() {
+            if let Some(key) = markhor_appkit::decode_key(detail, state) {
+                let cmd = state & 64 != 0 && state & 4 != 0;
+                let m = self.theme.metrics.clone();
+                let (w, h) = (self.w, self.h);
+                if let Some(panel) = &mut self.panel {
+                    panel.set_modifiers(state & 4 != 0, state & 1 != 0);
+                }
+                let outcome = self.panel.as_mut()
+                    .and_then(|p| p.key(&key, cmd, w, h, &m));
+                self.panel_outcome(outcome);
+            }
+            return;
+        }
         // v0.0.20 Tab traversal across appkit controls.
         if true {
             if let Some(fk) = self.tracker.focus_key(&self.hits, detail, state) {
@@ -3187,6 +3598,7 @@ impl Music {
             if let markhor_appkit::Key::Char(c) = key {
                 match c.to_ascii_lowercase() {
                     'f' => { self.focus = 2; self.draw(); }
+                    'o' => { self.open_add_panel(true, false); }
                     'n' => { self.focus = 1; self.draw(); }
                     'a' => { self.edit_action("edit:select-all"); self.draw(); }
                     'c' => { self.edit_action("edit:copy"); self.draw(); }
@@ -3432,6 +3844,7 @@ fn main() {
     let library: Vec<PathBuf> = Vec::new();
     let store = load_store();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let xdnd_atoms = markhor_appkit::xdnd::Atoms::load(&conn);
     let mut app = Music {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -3498,10 +3911,28 @@ fn main() {
         art_cache: std::collections::HashMap::new(),
         art_rx: None,
         art_tx: None,
+        added: store.added.clone(),
+        panel: None,
+        panel_play: false,
+        xdnd: xdnd_atoms,
+        drop_hover: None,
+        drop_pending: None,
+        drop_incr: None,
     };
+    // XDND drop target (audio files/folders from Files).
+    markhor_appkit::xdnd::set_aware(&app.conn, app.win, &app.xdnd);
     app.draw();
     app.rescan();
     app.draw();
+    // File/folder arguments open + add + play (the desktop
+    // entry's %F, Files "Open With", a terminal path). The
+    // async rescan merges the persisted added list, so it
+    // cannot drop these when it lands.
+    let arg_tracks = file_args(&args);
+    if !arg_tracks.is_empty() {
+        println!("MUSIC_ARG_OPEN inputs={}", arg_tracks.len());
+        app.add_tracks(&arg_tracks, true, "cli-arg");
+    }
     if let Some(first) = app.library.first().cloned() {
         let tg = app.tags_for(&first);
         println!("MUSIC_TAGS title={:?} artist={:?} album={:?}", tg.title, tg.artist, tg.album);
@@ -3511,6 +3942,10 @@ fn main() {
     // Playback/Help, every item wired to act().
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![
+            ("Add Music…".into(), "add:music".into()),
+            ("Open File…".into(), "open:file".into()),
+            ("Add Folder to Library…".into(), "add:folder".into()),
+            ("-".into(), "-".into()),
             ("New Playlist".into(), "field:newpl".into()),
             ("Rescan Library".into(), "rescan".into()),
             ("-".into(), "-".into()),
@@ -3621,6 +4056,45 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
             continue;
         };
         app.clip.handle_event(&app.conn, &event);
+        if app.handle_xdnd(&event) {
+            let _ = app.conn.flush();
+            continue;
+        }
+        if app.panel.is_some() {
+            match &event {
+                Event::ButtonPress(e) => {
+                    let m = app.theme.metrics.clone();
+                    let (w, h) = (app.w, app.h);
+                    if let Some(panel) = &mut app.panel {
+                        panel.set_modifiers(u16::from(e.state) & 4 != 0, u16::from(e.state) & 1 != 0);
+                    }
+                    let outcome = app.panel.as_mut().and_then(|p| p.press(
+                        e.event_x as i32, e.event_y as i32, e.detail, w, h, &m));
+                    app.panel_outcome(outcome);
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                Event::KeyPress(e) => {
+                    app.key(e.detail, u16::from(e.state));
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                Event::Expose(e) if e.window == app.win => {
+                    app.scene.note_expose(e.x as i32, e.y as i32, e.width as i32, e.height as i32);
+                    if e.count == 0 { app.draw(); }
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                Event::ConfigureNotify(e) if e.window == app.win => {
+                    app.w = e.width as i32;
+                    app.h = e.height as i32;
+                    app.draw();
+                    let _ = app.conn.flush();
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if app.menu.is_open() {
             match app.menu.handle_event(&app.conn, &event) {
                 markhor_appkit::menu::Outcome::Action(a) => {
@@ -4357,6 +4831,38 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn add_open_input_expansion() {
+        // Owner verdict 2026-12-30: no way to add music.
+        // Files pass by audio extension, folders expand,
+        // everything else is counted skipped, dupes merge.
+        let dir = std::env::temp_dir().join(format!("mh-music-add-{}", std::process::id()));
+        let sub = dir.join("album");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["a.mp3", "b.FLAC", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(sub.join("c.wav"), b"x").unwrap();
+        let (tracks, skipped) = expand_audio_inputs(&[
+            dir.clone(), dir.join("a.mp3"), dir.join("missing.mp3"),
+        ]);
+        assert_eq!(tracks.len(), 3, "{:?}", tracks);
+        assert_eq!(skipped, 1);
+        assert!(is_audio_path(std::path::Path::new("x.M4A")));
+        assert!(!is_audio_path(std::path::Path::new("x.mp4")));
+        // Merge keeps added tracks outside the scan folders.
+        let merged = merge_library(vec![dir.join("a.mp3")], &[sub.join("c.wav"), dir.join("gone.mp3")]);
+        assert_eq!(merged.len(), 2);
+        // CLI args: flags out, file:// decoded, ~/ expanded.
+        let args: Vec<String> = ["markhor-music", "--eq-show", "file:///tmp/a%20b.mp3", "~/Music"]
+            .iter().map(|s| s.to_string()).collect();
+        let files = file_args(&args);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0], PathBuf::from("/tmp/a b.mp3"));
+        assert!(files[1].ends_with("Music"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn scan_progress_cancel() {
         let progress = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize)));

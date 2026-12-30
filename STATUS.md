@@ -22958,3 +22958,37 @@ is released until the next small release is ordered.
   styling yet; Player ffplay restart-in-place + foreign-WM
   flash possible; mpv/ffmpeg stay Recommends. Tray,
   ScreenCast, CJK IME partials unchanged.
+
+## Dev, unversioned — owner voice verdict round (2026-12-30, no bump, no release)
+
+Owner gave a 29-item voice verdict: apps slow/not loading, animations
+absent, Settings cluttered/plain (sidebar scroll bug, giant card,
+section labels inside card, General selection boxes, plain About),
+Music no add/open, Weather spacing, Player plain, Moonlight
+placeholder alignment, menu-bar menus slow, Minder no editable path,
+search, terminal/all-apps plain, GNOME Software CSD stretch, window
+switch stale-input, overall speed, customization too few — then
+Xfce-grade customization (custom keybindings add/change/remove,
+panel/dock any edge, window button side/style/order/colours),
+lightweight X11 only, balanced neither plain nor fancy.
+
+Implemented across settings/music/weather/player/files/launcher/
+search/panel/wm/dock/core/session/theme + remaining apps + terminal
+wrapper + desktop entries (Music/Player/Photos/Preview %F + MIME).
+Settings: single sidebar_content_h (group-gap scroll bug root
+cause), grouped cards with headers outside, preview appearance
+pickers, grouped General nav rows, richer About, customization
+pages (panel/dock position, window controls via metrics.toml
+window_controls_*, custom shortcuts [[custom]] in
+keybindings.toml). Dock/panel positions all four edges, WM
+work-area/struts, custom keybinding backend, window-control
+side/style/order/colours live. Menu menus open from cache.
+Minder Ctrl+L path edit + recursive async search. Music Add/Open +
+CLI arg. Player VLC-style icon transport/status. Weather spacing
+scale. Launch feedback + error surfacing, animation timing/origin
+comp on/off, switch focus/input audit, CSD geometry.
+Verified: full workspace tests green, privacy/settings-wiring/
+spacing/card-padding audits green, Xvfb screenshots light+dark
+(demo Alex) per surface. Real-hardware retest remains the gate;
+nothing installed on the owner's laptop or .67; announcement hold
+unchanged. Test build: markhor_0.1.4.1+dev20261230_amd64.deb.

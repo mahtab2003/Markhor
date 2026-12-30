@@ -6,4 +6,4 @@ Exec=markhor-preview %F
 Icon=markhor-preview
 Terminal=false
 Categories=Graphics;Viewer;
-MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;application/pdf;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/x-ms-bmp;image/webp;image/tiff;image/svg+xml;application/pdf;application/postscript;

@@ -118,7 +118,7 @@ impl Governor {
         if self.paint_ema_ms == 0.0 {
             return base;
         }
-        base.max(self.paint_ema_ms.ceil() as u64).min(50).max(1)
+        base.max(self.paint_ema_ms.ceil() as u64).min(33).max(1)
     }
     /// Animation duration under load: shorter, so the user
     /// waits less for a machine that is struggling — but
@@ -608,7 +608,7 @@ mod tests {
             g.note_paint(60.0);
         }
         assert!(g.very_slow());
-        assert_eq!(g.interval_ms(16), 50, "never below 20 fps");
+        assert_eq!(g.interval_ms(16), 33, "never below 30 fps (2026-12-30)");
         assert_eq!(g.duration_ms(240), 132);
         assert_eq!(g.duration_ms(0), 0, "motion off stays off");
         // No-op paints must not whitewash a slow machine.
@@ -779,7 +779,12 @@ pub fn ease(e: Ease, t: f64) -> f64 {
 /// maximise 350 ease-in-out, full-screen 450 ease-in-out.
 pub fn spec_motion_ms(kind: &str, genie: bool, token_ms: u64, token_default_ms: u64) -> (u64, Ease) {
     let (base, e) = match kind {
-        "open" => (200, Ease::OutCubic),
+        // 2026-12-30: open 200 ms at the 2-3 presented
+        // frames a weak box manages read as NO animation;
+        // 280 ms ease-out is the macOS window-open feel
+        // and survives a 30 fps cap with visible travel.
+        "open" => (280, Ease::OutCubic),
+        "close" => (170, Ease::InCubic),
         "minimise" if genie => (500, Ease::InOutCubic),
         "minimise" => (350, Ease::InOutCubic),
         "restore" if genie => (450, Ease::OutCubic),
@@ -793,6 +798,39 @@ pub fn spec_motion_ms(kind: &str, genie: bool, token_ms: u64, token_default_ms: 
     }
     let scaled = (base as f64 * token_ms as f64 / token_default_ms as f64).round() as u64;
     (scaled.max(1), e)
+}
+
+/// Close-animation target: shrink toward the centre to
+/// 82% (macOS close is a quick centre zoom-out, not a
+/// trip to the Dock). Pure.
+pub fn close_target_rect(from: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let w = ((from.2 as f64 * 0.82).round() as u32).max(1);
+    let h = ((from.3 as f64 * 0.82).round() as u32).max(1);
+    (from.0 + (from.2 as i32 - w as i32) / 2,
+     from.1 + (from.3 as i32 - h as i32) / 2, w, h)
+}
+
+/// Client offset inside an animating frame (2026-12-30
+/// owner (18): CSD headerbar controls "stretch, come
+/// from top toward bottom"). The client is frozen at
+/// full size and clipped by the frame; anchored at the
+/// top-left the headerbar revealed first and content
+/// poured downward. Centre-anchoring reveals the
+/// window centre-out (macOS zoom), controls at natural
+/// size throughout. Minimise anchors bottom-centre so
+/// the window pours into its Dock icon. Returns the
+/// client (x, y) inside the frame; y includes titlebar.
+pub fn anim_client_offset(
+    frame: (u32, u32), client: (u32, u32), tb: i32, minimise: bool,
+) -> (i32, i32) {
+    let x = (frame.0 as i32 - client.0 as i32) / 2;
+    let inner_h = frame.1 as i32 - tb;
+    let y = if minimise {
+        tb + inner_h - client.1 as i32
+    } else {
+        tb + (inner_h - client.1 as i32) / 2
+    };
+    (x, y)
 }
 
 /// anim_rect with an explicit easing family. Genie keeps its
@@ -931,7 +969,7 @@ mod phase3_tests {
     #[test]
     fn spec_motion_table_and_user_scale() {
         // At token defaults the §3.7 table holds exactly.
-        assert_eq!(spec_motion_ms("open", false, 240, 240), (200, Ease::OutCubic));
+        assert_eq!(spec_motion_ms("open", false, 240, 240), (280, Ease::OutCubic));
         assert_eq!(spec_motion_ms("minimise", true, 340, 340), (500, Ease::InOutCubic));
         assert_eq!(spec_motion_ms("minimise", false, 340, 340), (350, Ease::InOutCubic));
         assert_eq!(spec_motion_ms("restore", true, 340, 340), (450, Ease::OutCubic));
@@ -941,7 +979,7 @@ mod phase3_tests {
         // User motion scale multiplies; zero stays instant.
         assert_eq!(spec_motion_ms("minimise", true, 680, 340).0, 1000);
         assert_eq!(spec_motion_ms("minimise", true, 0, 340).0, 0);
-        assert_eq!(spec_motion_ms("open", false, 120, 240).0, 100);
+        assert_eq!(spec_motion_ms("open", false, 120, 240).0, 140);
     }
 
     #[test]

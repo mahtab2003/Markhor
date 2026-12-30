@@ -957,6 +957,10 @@ enum JobDone {
     Extract { created: Vec<PathBuf> },
     Eject { mp: String, ok: bool },
     Connect { url: String, edit: markhor_appkit::TextEdit, result: Result<(), String> },
+    /// Owner #16: recursive-search worker result. `gen`
+    /// must still be the live generation or the result is
+    /// stale (a newer keystroke superseded it) and dropped.
+    Search { gen: u64, paths: Vec<PathBuf>, truncated: bool, ms: u128 },
 }
 
 /// Load the full Quick Peek preview text for `path`
@@ -1498,6 +1502,36 @@ fn mime_of(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".into();
     }
+    // Owner 1/20 speed: known extensions resolve without
+    // forking `file` on the click path (that fork+wait was
+    // on every double-click). Only unknown extensions sniff.
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let known = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "txt" | "md" | "log" => Some("text/plain"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/x-wav"),
+        "ogg" => Some("audio/ogg"),
+        "mp4" => Some("video/mp4"),
+        "mkv" => Some("video/x-matroska"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "zip" => Some("application/zip"),
+        "tar" => Some("application/x-tar"),
+        "gz" => Some("application/gzip"),
+        "html" | "htm" => Some("text/html"),
+        "json" => Some("application/json"),
+        _ => None,
+    };
+    if let Some(m) = known {
+        return m.into();
+    }
     let mut fc = std::process::Command::new("file");
     fc.args(["--mime-type", "-b"]).arg(path);
     if let Some(out) = run_timed(fc, 2) {
@@ -1755,6 +1789,106 @@ fn expand_home(s: &str) -> PathBuf {
     }
 }
 
+/// Owner #15: resolve typed path-bar input. `~`/`~/…`
+/// expand to home, absolute paths stand, anything else is
+/// relative to the current folder. `.`/`..` components are
+/// folded lexically so the breadcrumb shows the real place.
+fn resolve_path_input(input: &str, cwd: &Path) -> PathBuf {
+    let s = input.trim();
+    let raw = if s == "~" || s.starts_with("~/") {
+        expand_home(s)
+    } else if s.starts_with('/') {
+        PathBuf::from(s)
+    } else {
+        cwd.join(s)
+    };
+    let mut out = PathBuf::new();
+    for c in raw.components() {
+        use std::path::Component::*;
+        match c {
+            RootDir => out.push("/"),
+            CurDir => {}
+            ParentDir => {
+                out.pop();
+            }
+            Normal(part) => out.push(part),
+            Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// Owner #15 completion candidates for the path bar: entries
+/// in the typed parent directory whose names start with the
+/// typed final component (case-insensitive), as full typed
+/// strings (preserving the `~/` or relative prefix the user
+/// typed), directories suffixed with `/`. Hidden entries
+/// only when the typed component starts with `.`.
+fn path_completions(input: &str, cwd: &Path) -> Vec<String> {
+    let s = input;
+    let (typed_parent, frag) = match s.rfind('/') {
+        Some(i) => (&s[..=i], &s[i + 1..]),
+        None => ("", s),
+    };
+    let parent_dir = if typed_parent.is_empty() {
+        cwd.to_path_buf()
+    } else {
+        resolve_path_input(typed_parent, cwd)
+    };
+    let frag_l = frag.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&parent_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && !frag.starts_with('.') {
+                continue;
+            }
+            if name.to_lowercase().starts_with(&frag_l) {
+                let mut cand = format!("{}{}", typed_parent, name);
+                if e.path().is_dir() {
+                    cand.push('/');
+                }
+                out.push(cand);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Longest common prefix of completion candidates (char-safe).
+fn common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else { return String::new() };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for item in &items[1..] {
+        let chars: Vec<char> = item.chars().collect();
+        let mut n = 0;
+        while n < prefix.len() && n < chars.len() && prefix[n] == chars[n] {
+            n += 1;
+        }
+        prefix.truncate(n);
+    }
+    prefix.into_iter().collect()
+}
+
+/// Owner #15: inline path-bar editing state (replaces the
+/// breadcrumb strip while active). Cursor is a byte offset.
+#[derive(Clone)]
+struct PathEdit {
+    text: String,
+    cursor: usize,
+    /// Ctrl+L / click-to-edit starts with the whole path
+    /// selected (browser-style): first typed char replaces.
+    select_all: bool,
+    error: Option<String>,
+    /// Tab-completion candidates last computed (for the
+    /// "N completions" hint); cleared on any edit.
+    completions: usize,
+}
+
 /// A saved search (smart folder). `scope` is the folder the
 /// recursive search runs in; `everywhere` searches the home
 /// folder instead (scope then records home). `tag` optionally
@@ -1982,6 +2116,20 @@ struct Files {
     search_recursive: bool,
     show_hidden: bool,
     search_all_selected: bool,
+    /// Owner #15: inline path-bar editor (None = breadcrumbs).
+    path_edit: Option<PathEdit>,
+    /// Owner #16: async recursive search. Generation bumps
+    /// per scheduled query; `search_due` is the debounce
+    /// deadline the loop tick spawns the worker at;
+    /// `search_running` = a worker for the live gen is out;
+    /// `search_truncated` = last applied result hit a cap.
+    search_gen: u64,
+    search_due: Option<std::time::Instant>,
+    search_running: bool,
+    search_truncated: bool,
+    /// Paths of the last applied search (status count +
+    /// "results" identity for the row path subtitle).
+    search_result_count: usize,
     info_h: i32,
     lasso: Option<((i32, i32), (i32, i32), std::collections::BTreeSet<usize>)>,
     rename: Option<(usize, markhor_appkit::TextEdit)>,
@@ -2520,6 +2668,9 @@ enum Undo {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+// GoTo kept for the dialog renderer; entry points now use
+// the inline path bar (owner #15).
+#[allow(dead_code)]
 enum PromptKind { GoTo, Connect, NewTag }
 
 enum Dialog {
@@ -3310,6 +3461,8 @@ impl Files {
             }
         } else if self.tag_filter.is_some() {
             "No items with this tag".into()
+        } else if self.search_running {
+            format!("Searching for \u{201c}{}\u{2026}", self.search_text.trim())
         } else if !self.search_text.is_empty() {
             format!("No items match \u{201c}{}\u{201d}", self.search_text)
         } else {
@@ -3814,13 +3967,24 @@ impl Files {
                 }
             )
         } else if !self.search_text.is_empty() {
-            format!(
-                "{} results for “{}” in {}{}",
-                self.entries.len(),
-                self.search_text,
-                self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.dir.to_string_lossy().to_string()),
-                if self.search_recursive { " (recursive)" } else { "" }
-            )
+            // Owner #16: scope + async state in the status bar.
+            let scope = if self.search_everywhere {
+                "Everywhere".to_string()
+            } else {
+                self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.dir.to_string_lossy().to_string())
+            };
+            if self.search_running {
+                format!("Searching \u{201c}{}\u{201d} in {}\u{2026}", self.search_text.trim(), scope)
+            } else {
+                format!(
+                    "{} result{} for \u{201c}{}\u{201d} in {}{}",
+                    self.entries.len(),
+                    if self.entries.len() == 1 { "" } else { "s" },
+                    self.search_text.trim(),
+                    scope,
+                    if self.search_truncated { " (first 500 shown)" } else { "" }
+                )
+            }
         } else {
             format!("{} items — {}", self.entries.len(), self.dir.to_string_lossy())
         };
@@ -3829,7 +3993,7 @@ impl Files {
         } else {
             base
         };
-        let text = if self.status.is_empty() { base } else { format!("{} · {}", base, self.status) };
+        let text = if self.status.is_empty() || self.search_active() { base } else { format!("{} · {}", base, self.status) };
         // Sort control (right side, before the slider zone).
         let sort_label = format!("Sort: {} {}", self.sort.label(), if self.sort_asc { "↑" } else { "↓" });
         let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &sort_label);
@@ -4526,7 +4690,7 @@ impl Files {
                 }
             }
             "select-all" => self.select_all(),
-            "goto" => self.prompt(PromptKind::GoTo, "~/"),
+            "goto" => self.path_edit_begin(Some("~/".into())),
             "open-with-other" => {
                 if let Some(i) = self.selected {
                     self.open_info(i);
@@ -4657,7 +4821,156 @@ impl Files {
         self.draw();
     }
 
+    /// Owner #16: a recursive search is live (This Folder /
+    /// Everywhere scope with a query, not Trash/tag filter).
+    fn search_active(&self) -> bool {
+        !self.in_trash
+            && self.tag_filter.is_none()
+            && !self.search_text.trim().is_empty()
+            && (self.search_recursive || self.search_everywhere)
+    }
+
+    fn entry_for(path: PathBuf) -> Entry {
+        let md = std::fs::metadata(&path).ok();
+        Entry {
+            name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            is_dir: path.is_dir(),
+            size: md.as_ref().map(|m| m.len()).unwrap_or(0),
+            mtime: md
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            path,
+        }
+    }
+
+    fn sort_entries(&mut self) {
+        // Item I2 sorting: folders first (Minder behaviour),
+        // then the chosen key; ascending flips the key order.
+        let (sort, asc) = (self.sort, self.sort_asc);
+        self.entries.sort_by(|a, b| {
+            match (a.is_dir, b.is_dir) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                _ => {}
+            }
+            let ord = match sort {
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Date => a.mtime.cmp(&b.mtime),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Kind => {
+                    let ka = a.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let kb = b.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    ka.cmp(&kb).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                }
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+    }
+
+    /// Owner #16: schedule the recursive search on a worker
+    /// thread (debounced 120 ms so a burst of keystrokes
+    /// spawns one walk, not one per character). The UI
+    /// thread never walks the tree or reads file contents —
+    /// that synchronous walk+content scan in refresh() was
+    /// the freeze. Previous results stay on screen with a
+    /// "Searching…" status until the worker lands.
+    fn schedule_search(&mut self) {
+        self.search_gen += 1;
+        self.search_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        self.search_running = true;
+        self.scroll = 0;
+        self.scroll_target = 0;
+        let scope = if self.search_everywhere { "Everywhere".to_string() } else { self.dir.to_string_lossy().to_string() };
+        self.set_status(format!("Searching \u{201c}{}\u{201d} in {}\u{2026}", self.search_text.trim(), scope));
+        println!("FILES_SEARCH_SCHEDULED gen={} q={} everywhere={}", self.search_gen, self.search_text, self.search_everywhere);
+    }
+
+    /// Loop-tick: spawn the debounced search worker when due.
+    fn spawn_search_if_due(&mut self) {
+        let Some(due) = self.search_due else { return };
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.search_due = None;
+        if !self.search_active() {
+            self.search_running = false;
+            return;
+        }
+        let gen = self.search_gen;
+        let base = if self.search_everywhere { home() } else { self.dir.clone() };
+        let query = self.search_text.trim().to_string();
+        let show_hidden = self.show_hidden;
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let deadline = started + std::time::Duration::from_secs(10);
+            let (mut found, mut truncated) =
+                markhor_search::search_tree(&base, &query, 500, show_hidden, Some(deadline));
+            // Content matches too (filename-only search
+            // missed the word inside the file), bounded —
+            // on this worker, never the UI thread.
+            for p in content_matches(&base, &query, 500, show_hidden) {
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+            if found.len() > 500 {
+                found.truncate(500);
+                truncated = true;
+            }
+            let _ = tx.send(JobDone::Search {
+                gen,
+                paths: found,
+                truncated,
+                ms: started.elapsed().as_millis(),
+            });
+        });
+    }
+
+    /// Owner #16: where a search result lives, relative to
+    /// the search scope ("Projects/Deep/Nested", or "in this
+    /// folder" for direct children) — shown under/beside the
+    /// name so same-named results are distinguishable.
+    fn search_parent_label(&self, e: &Entry) -> String {
+        let base = if self.search_everywhere { home() } else { self.dir.clone() };
+        let parent = e.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        if parent == base {
+            return "in this folder".into();
+        }
+        match parent.strip_prefix(&base) {
+            Ok(rel) if !rel.as_os_str().is_empty() => {
+                // Last two components fit the name column;
+                // deeper paths ellipsise from the left.
+                let comps: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect();
+                if comps.len() > 2 {
+                    format!("…/{}", comps[comps.len() - 2..].join("/"))
+                } else {
+                    comps.join("/")
+                }
+            }
+            _ => parent.to_string_lossy().to_string(),
+        }
+    }
+
     fn refresh(&mut self) {
+        if self.search_active() {
+            // Async (owner #16): keep current entries visible,
+            // worker replaces them via poll_jobs.
+            self.schedule_search();
+            self.removable = scan_removable();
+            return;
+        }
+        self.search_gen += 1; // invalidate any in-flight search
+        self.search_due = None;
+        self.search_running = false;
+        self.search_truncated = false;
+        self.search_result_count = 0;
         self.scroll = 0;
         self.scroll_target = 0;
         // Preserve selection by path across refreshes (ops that
@@ -4665,21 +4978,7 @@ impl Files {
         let prev_selected: Vec<PathBuf> = self.selected_paths();
         let prev_primary = self.selected_path();
         self.entries.clear();
-        let mk = |path: PathBuf| {
-            let md = std::fs::metadata(&path).ok();
-            Entry {
-                name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                is_dir: path.is_dir(),
-                size: md.as_ref().map(|m| m.len()).unwrap_or(0),
-                mtime: md
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-                path,
-            }
-        };
+        let mk = Self::entry_for;
         if self.in_trash {
             let (files, _) = trash_dirs();
             if let Ok(rd) = std::fs::read_dir(&files) {
@@ -4706,22 +5005,6 @@ impl Files {
                 self.entries.push(mk(p));
             }
             println!("FILES_TAG_FILTER tag={} results={}", tag, self.entries.len());
-        } else if !self.search_text.is_empty() && (self.search_recursive || self.search_everywhere) {
-            // Recursive search: This Folder, or Everywhere (home).
-            let base = if self.search_everywhere { home() } else { self.dir.clone() };
-            let mut found = markhor_search::search_files(&base, &self.search_text, 200);
-            if !self.show_hidden {
-                found.retain(|p| !p.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.') && c.as_os_str().len() > 1));
-            }
-            // Content matches too (audit: filename-only search
-            // missed the word inside the file), bounded.
-            for p in content_matches(&base, &self.search_text, 200, self.show_hidden) {
-                if !found.contains(&p) { found.push(p); }
-            }
-            for p in found {
-                self.entries.push(mk(p));
-            }
-            println!("FILES_SEARCH_RECURSIVE dir={} q={} results={} everywhere={}", base.to_string_lossy(), self.search_text, self.entries.len(), self.search_everywhere);
         } else if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -4734,31 +5017,7 @@ impl Files {
                 self.entries.push(mk(e.path()));
             }
         }
-        // Item I2 sorting: folders first (Minder behaviour),
-        // then the chosen key; ascending flips the key order.
-        let (sort, asc) = (self.sort, self.sort_asc);
-        self.entries.sort_by(|a, b| {
-            match (a.is_dir, b.is_dir) {
-                (true, false) => return std::cmp::Ordering::Less,
-                (false, true) => return std::cmp::Ordering::Greater,
-                _ => {}
-            }
-            let ord = match sort {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::Date => a.mtime.cmp(&b.mtime),
-                SortKey::Size => a.size.cmp(&b.size),
-                SortKey::Kind => {
-                    let ka = a.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    let kb = b.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    ka.cmp(&kb).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                }
-            };
-            if asc {
-                ord
-            } else {
-                ord.reverse()
-            }
-        });
+        self.sort_entries();
         if let Some(name) = &self.smart_active {
             println!("FILES_SMART_RESULTS name={} results={}", name, self.entries.len());
         }
@@ -5163,6 +5422,10 @@ impl Files {
                 .str(self.view.name())
                 .str(&self.search_text).u64(self.search_cursor as u64)
                 .bool(self.search_focus).bool(self.search_everywhere).bool(self.search_all_selected).bool(self.show_hidden);
+            match &self.path_edit {
+                Some(pe) => { v.str(&pe.text).u64(pe.cursor as u64).bool(pe.select_all).str(pe.error.as_deref().unwrap_or("")).u64(pe.completions as u64); }
+                None => { v.str(""); }
+            }
             match self.selected.and_then(|i| self.entries.get(i)) {
                 Some(e) => {
                     v.str(&e.path.to_string_lossy())
@@ -5244,6 +5507,8 @@ impl Files {
                 .bool(self.in_trash)
                 .str(self.smart_active.as_deref().unwrap_or(""))
                 .str(&self.search_text).bool(self.search_recursive)
+                .bool(self.search_running).bool(self.search_truncated)
+                .u64(self.search_result_count as u64)
                 .str(&self.dir.to_string_lossy())
                 .str(&self.status)
                 .str(self.sort.name()).bool(self.sort_asc)
@@ -5308,6 +5573,7 @@ impl Files {
     /// Entry pixels + every per-entry state the row painters
     /// read (selection, favourite star, tag dots, rename field).
     fn hash_entry_state(&self, v: &mut markhor_render::scene::VersionBuilder, i: usize) {
+        v.bool(self.search_active());
         if let Some(e) = self.entries.get(i) {
             Self::hash_entry(v, e);
             v.bool(self.selection.contains(&i))
@@ -6080,6 +6346,10 @@ impl Files {
                         self.draw_rename_field(ctx, m, t, cell_x + m.spacing_sm, label_y as i32 - 2, cell_w - 2 * m.spacing_sm, 24);
                     } else {
                         markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
+                        if self.search_active() {
+                            let label = self.search_parent_label(&e);
+                            markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y + m.file_grid_label_size + 4.0, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &label, true);
+                        }
                     }
                     self.hits.push(Hit { x: cell_x + inset, y: y + inset, w: cell_w - 2 * inset, h: cell_h - 2 * inset, action: format!("entry:{}", i) });
                 }
@@ -6100,6 +6370,17 @@ impl Files {
                         self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4);
                     } else {
                         markhor_render::draw_text_box_vcenter(ctx, (gx0 + rg.text_dx) as f64, y as f64, (name_w - rg.text_dx - 6) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
+                        if self.search_active() {
+                            // Owner #16: result's folder, muted,
+                            // right after the name.
+                            let (nw, _) = markhor_render::text_size(ctx, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, &e.name);
+                            let px = gx0 + rg.text_dx + nw as i32 + 10;
+                            let avail = (gx0 + name_w - 6 - px).max(0);
+                            if avail > 40 {
+                                let label = self.search_parent_label(&e);
+                                markhor_render::draw_text_box_vcenter(ctx, px as f64, y as f64, avail as f64, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &label, false);
+                            }
+                        }
                     }
                     let size = if e.is_dir { "\u{2014}".to_string() } else { fmt_bytes(e.size) };
                     let ft = files_text_geometry(self.w, self.sidebar_w, m.spacing_lg, m.spacing_sm, date_w);
@@ -6419,7 +6700,53 @@ impl Files {
                     self.hits.push(Hit { x: bx2, y: 10, w: put_w, h: 24, action: "restore".into() });
                 }
             } else {
+              if let Some(pe) = self.path_edit.clone() {
+                // Owner #15: inline path field in place of the
+                // breadcrumbs (Ctrl+L / click path area / '/').
+                // Accent ring while editing, red on invalid;
+                // text scrolls so the caret stays visible;
+                // unique-completion ghost suffix in muted ink.
+                let fx = tx + 76;
+                let fw = (tb.view_x0 - m.spacing_sm - fx).max(80);
+                markhor_render::fill_rounded(&ctx, fx as f64, 10.0, fw as f64, 24.0, m.control_radius, t.colors.c(&t.colors.surface));
+                let ring = if pe.error.is_some() {
+                    Rgba::rgb("#e5484d")
+                } else {
+                    t.colors.c(&t.colors.accent)
+                };
+                markhor_render::stroke_rounded(&ctx, fx as f64, 10.0, fw as f64, 24.0, m.control_radius, ring, 1.5);
+                let inner_w = (fw - 20).max(10) as f64;
+                let before: String = pe.text[..pe.cursor.min(pe.text.len())].to_string();
+                let (bw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &before);
+                let shift = if pe.select_all { 0.0 } else { (bw - inner_w + 12.0).max(0.0) };
+                ctx.save().unwrap();
+                ctx.rectangle((fx + 8) as f64, 10.0, (fw - 16).max(0) as f64, 24.0);
+                ctx.clip();
+                if pe.select_all {
+                    let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &pe.text);
+                    markhor_render::fill_rounded(&ctx, (fx + 8) as f64 - shift, 13.0, tw + 4.0, 18.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.55));
+                }
+                markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64 - shift, 10.0, 4000.0, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &pe.text, false);
+                // Ghost completion (unique candidate suffix).
+                if pe.cursor == pe.text.len() && pe.error.is_none() {
+                    let cands = path_completions(&pe.text, &self.dir.clone());
+                    if cands.len() == 1 && cands[0].len() > pe.text.len() {
+                        let ghost = &cands[0][pe.text.len()..];
+                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64 - shift + bw, 10.0, 2000.0, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(0.65), ghost, false);
+                    }
+                }
+                let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, "Ag");
+                fill_rect(&ctx, (fx + 10) as f64 - shift + bw + 0.5, 22.0 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
+                ctx.restore().unwrap();
+                self.hits.push(Hit { x: fx, y: 10, w: fw, h: 24, action: "path-edit-field".into() });
+              } else {
                 // Breadcrumbs: one hit per path component.
+                // Owner #15: the strip behind/around the crumbs
+                // is click-to-edit (hit pushed first; crumb
+                // hits pushed after win the rev() lookup), and
+                // clicking the CURRENT folder crumb edits too
+                // (navigating to itself was a no-op).
+                self.hits.push(Hit { x: tx + 76, y: 10, w: (tb.view_x0 - m.spacing_sm - (tx + 76)).max(0), h: 24, action: "path-edit".into() });
                 let mut bx = tx + 76;
                 let comps: Vec<String> = self
                     .dir
@@ -6465,10 +6792,20 @@ impl Files {
                     // running under it; hit follows.
                     let crumb_max = info_header_max_w(tb.view_x0, bx as f64, m.spacing_sm);
                     let shown_w = (tw as i32).min(crumb_max.round() as i32).max(0);
-                    markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, crumb_max, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), label, false);
-                    self.hits.push(Hit { x: bx, y: 10, w: shown_w + 6, h: 24, action: format!("crumb:{}", acc) });
-                    bx += shown_w + 14;
+                    let is_last = i + 1 == comps.len();
+                    // Ancestor crumbs muted, current folder
+                    // full ink (macOS path bar hierarchy).
+                    let ink = if is_last { t.colors.c(&t.colors.text) } else { t.colors.c(&t.colors.text_secondary) };
+                    markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, crumb_max, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, label, false);
+                    self.hits.push(Hit { x: bx, y: 10, w: shown_w + 6, h: 24,
+                        action: if is_last { "path-edit".into() } else { format!("crumb:{}", acc) } });
+                    bx += shown_w + 4;
+                    if !is_last {
+                        markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, 10.0, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(0.7), "\u{203a}", true);
+                        bx += m.spacing_md;
+                    }
                 }
+              }
                 // Minder-style view switcher. The selected mode is
                 // persisted in files-ui.toml and restored at launch.
                 let views = [
@@ -6581,7 +6918,9 @@ impl Files {
                     markhor_render::fill_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::stroke_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, if self.search_focus { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) }, 1.0);
                     if self.search_text.is_empty() && !self.search_focus {
-                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Search", false);
+                        let folder = self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".into());
+                        let placeholder = if self.search_everywhere { "Search Everywhere".to_string() } else { format!("Search {}", folder) };
+                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &placeholder, false);
                     } else {
                         if self.search_all_selected && !self.search_text.is_empty() {
                             let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &self.search_text);
@@ -6596,6 +6935,15 @@ impl Files {
                         }
                     }
                     self.hits.push(Hit { x: fx, y: ay, w: fw, h: 26, action: "search".into() });
+                    // Owner #16: clear button while a query is
+                    // live (Esc also clears). Pushed after the
+                    // field hit so it wins the rev() lookup.
+                    if !self.search_text.is_empty() {
+                        let cx = fx + fw - 22;
+                        markhor_render::fill_rounded(&ctx, cx as f64, (ay + 5) as f64, 16.0, 16.0, 8.0, t.colors.c(&t.colors.text_secondary).with_alpha(0.35));
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64, (ay + 5) as f64, 16.0, 16.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.surface), "\u{00d7}", true);
+                        self.hits.push(Hit { x: cx - 2, y: ay + 3, w: 20, h: 20, action: "search-clear".into() });
+                    }
                 }
             }
     }
@@ -6621,6 +6969,7 @@ impl Files {
     }
 
     fn open_entry(&mut self, idx: usize) {
+        let started = std::time::Instant::now();
         let Some(e) = self.entries.get(idx).cloned() else { return };
         if self.in_trash {
             return; // double-click in Trash does nothing; use Restore.
@@ -6628,49 +6977,72 @@ impl Files {
         if e.is_dir {
             let dir = e.path.clone();
             self.navigate_push(dir, false);
-        } else {
-            let mime = mime_of(&e.path);
-            if let Some(id) = default_app_id(&mime) {
-                if let Some(app) = app_by_id(&id) {
-                    let file = e.path.to_string_lossy().to_string();
-                    if markhor_core::apps::launch_entry(&app, &[file], &[], "markhor-files").is_ok() {
+            println!("FILES_OPEN_MS ms={} dir=1", started.elapsed().as_millis());
+            return;
+        }
+        // Owner 1/20: spawn is non-blocking and a failed
+        // launch says so in the status bar instead of
+        // silent nothing.
+        let mut launched = false;
+        let mime = mime_of(&e.path);
+        if let Some(id) = default_app_id(&mime) {
+            if let Some(app) = app_by_id(&id) {
+                let file = e.path.to_string_lossy().to_string();
+                match markhor_core::apps::launch_entry(&app, &[file], &[], "markhor-files") {
+                    Ok(_) => {
                         println!("FILES_OPEN_DEFAULT app={} path={}", app.name, e.path.to_string_lossy());
-                        println!("FILES_OPEN path={}", e.path.to_string_lossy());
-                        return;
+                        launched = true;
+                    }
+                    Err(err) => {
+                        println!("FILES_OPEN_DEFAULT_ERROR app={} err={}", app.name, err);
                     }
                 }
             }
+        }
+        if !launched {
             let ext = e.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
             let preview_exts = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "pdf"];
             let video_exts = ["mp4", "mkv", "webm", "mov", "avi", "mpg", "mpeg", "ogv"];
-            if video_exts.contains(&ext.as_str()) {
-                // markhor-player is the default handler for video
-                // (v0.0.10); same sibling-binary resolution.
-                let sibling = std::env::current_exe()
+            let sibling = |name: &str| {
+                std::env::current_exe()
                     .ok()
-                    .and_then(|exe| exe.parent().map(|dir| dir.join("markhor-player")))
-                    .filter(|p| p.exists());
-                let program = sibling.unwrap_or_else(|| PathBuf::from("markhor-player"));
-                let _ = std::process::Command::new(program).arg(&e.path).spawn();
-                println!("FILES_PLAYER path={}", e.path.to_string_lossy());
+                    .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| PathBuf::from(name))
+            };
+            let (program, tag) = if video_exts.contains(&ext.as_str()) {
+                (sibling("markhor-player"), "FILES_PLAYER")
             } else if preview_exts.contains(&ext.as_str()) {
-                // Preview is the default handler for images/PDFs.
-                // Prefer the sibling binary from this build/install;
-                // fall back to PATH lookup.
-                let sibling = std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(|dir| dir.join("markhor-preview")))
-                    .filter(|p| p.exists());
-                let program = sibling.unwrap_or_else(|| PathBuf::from("markhor-preview"));
-                let _ = std::process::Command::new(program).arg(&e.path).spawn();
-                println!("FILES_PREVIEW path={}", e.path.to_string_lossy());
+                (sibling("markhor-preview"), "FILES_PREVIEW")
             } else {
-                let _ = std::process::Command::new("xdg-open").arg(&e.path).spawn();
+                (PathBuf::from("xdg-open"), "FILES_XDG_OPEN")
+            };
+            match std::process::Command::new(&program).arg(&e.path).spawn() {
+                Ok(_) => {
+                    println!("{} path={}", tag, e.path.to_string_lossy());
+                    launched = true;
+                }
+                Err(err) => {
+                    println!("FILES_OPEN_ERROR program={} path={} err={}",
+                        program.to_string_lossy(), e.path.to_string_lossy(), err);
+                    if program != PathBuf::from("xdg-open") {
+                        match std::process::Command::new("xdg-open").arg(&e.path).spawn() {
+                            Ok(_) => launched = true,
+                            Err(err2) => println!("FILES_OPEN_ERROR program=xdg-open err={}", err2),
+                        }
+                    }
+                }
             }
-            println!("FILES_OPEN path={}", e.path.to_string_lossy());
         }
+        if launched {
+            self.set_status(format!("Opening {}\u{2026}", e.name));
+            println!("FILES_OPEN path={}", e.path.to_string_lossy());
+        } else {
+            self.set_status(format!("Could not open {} — no working app found", e.name));
+        }
+        println!("FILES_OPEN_MS ms={} dir=0 ok={}", started.elapsed().as_millis(), launched);
+        self.draw();
     }
-
     fn act(&mut self, action: &str) {
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-files".into()]);
@@ -6688,7 +7060,7 @@ impl Files {
                 }
                 return;
             }
-            "goto" => { self.prompt(PromptKind::GoTo, "~/"); return; }
+            "goto" => { self.path_edit_begin(Some("~/".into())); return; }
             "connect" => { self.prompt(PromptKind::Connect, "smb://"); return; }
             "shortcuts" => {
                 let rows: Vec<(String, String)> = [
@@ -6697,7 +7069,7 @@ impl Files {
                     ("Ctrl+O", "Open"), ("Enter", "Rename"),
                     ("Space", "Quick Peek"), ("Delete", "Move to Trash"),
                     ("Shift+Ctrl+Delete", "Empty Trash"), ("Ctrl+Shift+N", "New folder"),
-                    ("Ctrl+Shift+G", "Go to folder"), ("Ctrl+K", "Connect to server"),
+                    ("Ctrl+L / Ctrl+Shift+G", "Edit path / go to folder"), ("Ctrl+K", "Connect to server"),
                     ("Ctrl+F", "Search"), ("Ctrl+Z", "Undo"),
                     ("Ctrl+1–4", "Icons / List / Columns / Gallery"),
                     ("Ctrl+T / Ctrl+W", "New / close tab"), ("Ctrl+Tab", "Next tab"),
@@ -6848,6 +7220,18 @@ impl Files {
         } else if action == "search" {
             // Focus was set by the ButtonPress pre-handling; the
             // field is drawn focused on the next frame.
+            self.draw();
+        } else if action == "path-edit" {
+            // Owner #15: click on the path strip / current crumb.
+            self.path_edit_begin(None);
+        } else if action == "path-edit-field" {
+            self.draw();
+        } else if action == "search-clear" {
+            // Owner #16: × clears the query, keeps focus.
+            self.clear_search();
+            self.search_focus = true;
+            println!("FILES_SEARCH_CLEAR");
+            self.refresh();
             self.draw();
         } else if action == "search-scope" {
             self.smart_active = None;
@@ -7213,26 +7597,128 @@ impl Files {
     }
 
     // ---- navigation history ----
+    /// Owner #16: leaving a search by navigating (opening a
+    /// folder result, breadcrumb, sidebar) clears the query —
+    /// the old code kept it, so the new folder instantly
+    /// re-searched the same text and looked broken.
+    fn clear_search(&mut self) {
+        self.search_text.clear();
+        self.search_cursor = 0;
+        self.search_focus = false;
+        self.search_all_selected = false;
+        self.smart_active = None;
+    }
+
     fn navigate_push(&mut self, dir: PathBuf, in_trash: bool) {
         if dir != self.dir || in_trash != self.in_trash || self.smart_active.is_some() {
             self.back_stack.push((self.dir.clone(), self.in_trash));
             self.fwd_stack.clear();
         }
         self.tag_filter = None;
-        if self.smart_active.take().is_some() {
-            self.search_text.clear();
-            self.search_cursor = 0;
-        }
+        self.clear_search();
+        self.path_edit = None;
+        self.status.clear();
         self.navigate(dir, in_trash);
+    }
+
+    // ---- Owner #15: inline path bar ----
+    fn path_edit_begin(&mut self, initial: Option<String>) {
+        if self.in_trash {
+            return;
+        }
+        let select_all = initial.is_none();
+        let text = initial.unwrap_or_else(|| self.dir.to_string_lossy().to_string());
+        let cursor = text.len();
+        self.path_edit = Some(PathEdit { text, cursor, select_all, error: None, completions: 0 });
+        self.search_focus = false;
+        println!("FILES_PATH_EDIT_BEGIN text={}", self.path_edit.as_ref().map(|p| p.text.clone()).unwrap_or_default());
+        self.draw();
+    }
+
+    fn path_edit_cancel(&mut self) {
+        if self.path_edit.take().is_some() {
+            println!("FILES_PATH_EDIT_CANCEL");
+            self.draw();
+        }
+    }
+
+    fn path_edit_commit(&mut self) {
+        let Some(pe) = self.path_edit.clone() else { return };
+        let input = pe.text.trim().to_string();
+        if input.is_empty() {
+            self.path_edit_cancel();
+            return;
+        }
+        let path = resolve_path_input(&input, &self.dir.clone());
+        if path.is_dir() {
+            println!("FILES_PATH_EDIT_GO path={}", path.to_string_lossy());
+            self.path_edit = None;
+            self.navigate_push(path, false);
+        } else if path.exists() {
+            // A file: show it in its folder, selected.
+            let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
+            println!("FILES_PATH_EDIT_GO path={} file=1", path.to_string_lossy());
+            self.path_edit = None;
+            self.navigate_push(parent, false);
+            if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                self.set_single(idx);
+                self.draw();
+            }
+        } else {
+            // Invalid: stay editing, red field + status, no
+            // silent nothing.
+            let msg = format!("No such folder: {}", input);
+            if let Some(pe) = &mut self.path_edit {
+                pe.error = Some(msg.clone());
+            }
+            self.set_status(msg);
+            println!("FILES_PATH_EDIT_INVALID input={}", input);
+            self.draw();
+        }
+    }
+
+    /// Tab completion: extend to the common prefix; a unique
+    /// candidate completes fully (dirs get their `/`).
+    fn path_edit_complete(&mut self) {
+        let Some(pe) = self.path_edit.clone() else { return };
+        if pe.cursor != pe.text.len() {
+            return;
+        }
+        let cands = path_completions(&pe.text, &self.dir.clone());
+        if cands.is_empty() {
+            self.set_status("No completions");
+            self.draw();
+            return;
+        }
+        let completed = if cands.len() == 1 {
+            cands[0].clone()
+        } else {
+            common_prefix(&cands)
+        };
+        if let Some(pe) = &mut self.path_edit {
+            if completed.len() > pe.text.len() {
+                pe.text = completed;
+                pe.cursor = pe.text.len();
+                pe.error = None;
+            }
+            pe.completions = cands.len();
+        }
+        if cands.len() > 1 {
+            let names: Vec<String> = cands.iter().take(6)
+                .map(|c| c.trim_end_matches('/').rsplit('/').next().unwrap_or(c).to_string())
+                .collect();
+            self.set_status(format!("{} completions: {}{}", cands.len(), names.join("  "), if cands.len() > 6 { " …" } else { "" }));
+        }
+        println!("FILES_PATH_EDIT_COMPLETE candidates={} text={}", cands.len(),
+            self.path_edit.as_ref().map(|p| p.text.clone()).unwrap_or_default());
+        self.draw();
     }
     fn go_back(&mut self) {
         if let Some((dir, trash)) = self.back_stack.pop() {
             self.fwd_stack.push((self.dir.clone(), self.in_trash));
             self.tag_filter = None;
-            if self.smart_active.take().is_some() {
-                self.search_text.clear();
-                self.search_cursor = 0;
-            }
+            self.clear_search();
+            self.path_edit = None;
             self.navigate(dir, trash);
             println!("FILES_BACK path={}", self.dir.to_string_lossy());
         } else if self.in_trash {
@@ -7245,10 +7731,8 @@ impl Files {
         if let Some((dir, trash)) = self.fwd_stack.pop() {
             self.back_stack.push((self.dir.clone(), self.in_trash));
             self.tag_filter = None;
-            if self.smart_active.take().is_some() {
-                self.search_text.clear();
-                self.search_cursor = 0;
-            }
+            self.clear_search();
+            self.path_edit = None;
             self.navigate(dir, trash);
             println!("FILES_FORWARD path={}", self.dir.to_string_lossy());
         } else {
@@ -7509,7 +7993,7 @@ impl Files {
                     }
                 }
                 JobDone::Connect { url, edit, result } => match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.set_status(format!("Connected to {} — see Locations", url));
                         println!("FILES_CONNECT_OK url={}", url);
                     }
@@ -7518,6 +8002,42 @@ impl Files {
                         self.dialog = Some(Dialog::Prompt { kind: PromptKind::Connect, edit, error });
                     }
                 },
+                JobDone::Search { gen, paths, truncated, ms } => {
+                    // Owner #16: apply only the live generation;
+                    // a stale worker (superseded keystroke) is
+                    // dropped. No refresh() here — that would
+                    // reschedule the search forever.
+                    if gen == self.search_gen && self.search_active() {
+                        let prev_selected: Vec<PathBuf> = self.selected_paths();
+                        self.entries = paths.into_iter().map(Self::entry_for).collect();
+                        self.sort_entries();
+                        self.selection = prev_selected.iter()
+                            .filter_map(|p| self.entries.iter().position(|e| &e.path == p))
+                            .collect();
+                        self.selected = self.selection.iter().next().copied();
+                        self.search_running = false;
+                        self.search_truncated = truncated;
+                        self.search_result_count = self.entries.len();
+                        let scope = if self.search_everywhere { "Everywhere".to_string() } else { self.dir.to_string_lossy().to_string() };
+                        self.set_status(format!(
+                            "{} result{} for \u{201c}{}\u{201d} in {}{}",
+                            self.entries.len(),
+                            if self.entries.len() == 1 { "" } else { "s" },
+                            self.search_text.trim(),
+                            scope,
+                            if truncated { " (first 500 shown)" } else { "" },
+                        ));
+                        println!("FILES_SEARCH_RECURSIVE dir={} q={} results={} everywhere={} ms={} truncated={}",
+                            scope, self.search_text, self.entries.len(), self.search_everywhere, ms, truncated);
+                        if let Some(name) = &self.smart_active {
+                            println!("FILES_SMART_RESULTS name={} results={}", name, self.entries.len());
+                        }
+                    } else {
+                        println!("FILES_SEARCH_STALE gen={} live={}", gen, self.search_gen);
+                    }
+                    self.draw();
+                    continue;
+                }
             }
             self.refresh();
             self.draw();
@@ -9594,7 +10114,7 @@ fn smart_cli(args: &[String]) -> Option<i32> {
             };
             match store.upsert(None, def.clone()) {
                 Ok(_) => match store.save() {
-                    Ok(()) => {
+                    Ok(_) => {
                         println!(
                             "FILES_SMART_CREATED name={} q={} scope={} everywhere={} tag={} count={}",
                             def.name,
@@ -9879,6 +10399,12 @@ fn main() {
         search_recursive: true,
         show_hidden: ui.get("show_hidden").and_then(|v| v.as_bool()).unwrap_or(false),
         search_all_selected: false,
+        path_edit: None,
+        search_gen: 0,
+        search_due: None,
+        search_running: false,
+        search_truncated: false,
+        search_result_count: 0,
         info_h: 520,
         lasso: None,
         rename: None,
@@ -9993,6 +10519,7 @@ fn main() {
         if files.progress.is_some() {
             files.poll_progress();
         }
+        files.spawn_search_if_due();
         files.poll_jobs();
         files.xdnd_tick();
         // v0.0.28: menu rebuild+serialise was per-loop (25 ms);
@@ -10323,7 +10850,7 @@ fn main() {
                                         let mime = mime_of(&path);
                                         let id = if app.id.ends_with(".desktop") { app.id.clone() } else { format!("{}.desktop", app.id) };
                                         match set_default_app(&mime, &id) {
-                                            Ok(()) => {
+                                            Ok(_) => {
                                                 println!("FILES_DEFAULT_APP mime={} app={} id={}", mime, app.name, id);
                                                 files.set_status(format!("{} is now the default for {}", app.name, mime));
                                             }
@@ -10433,6 +10960,12 @@ fn main() {
                 }
                 if e.detail == 1 {
                     let hit = files.hits.iter().rev().find(|hh| x >= hh.x && x < hh.x + hh.w && y >= hh.y && y < hh.y + hh.h).map(|h| h.action.clone());
+                    // Owner #15: clicking away from the path
+                    // field cancels the edit (the click itself
+                    // still lands where it was aimed).
+                    if files.path_edit.is_some() && hit.as_deref() != Some("path-edit-field") {
+                        files.path_edit = None;
+                    }
                     // v0.0.97: the Quick Peek scrollbar owns
                     // its gutter before the card's close hit.
                     if files.quicklook.is_some() && files.ql_scrollbar_press(x, y) {
@@ -10509,6 +11042,7 @@ fn main() {
                             let cmd = state & 4 != 0 || state & 64 != 0;
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
                             let prev_click = files.last_click.0;
+                            let prev_pos = (files.last_click.1, files.last_click.2);
                             files.last_click = (now, x, y);
                             let mut pending_single: Option<usize> = None;
                             let paths = if let Some(idx) = idx_opt {
@@ -10516,10 +11050,23 @@ fn main() {
                                     let _ = files.conn.flush();
                                     continue;
                                 }
+                                // Owner 1/20: double-click must
+                                // ALWAYS open. The old
+                                // selection.len()==1 condition
+                                // dropped the second click
+                                // whenever the item was part of
+                                // a multi-selection (first click
+                                // keeps the selection for drag,
+                                // so the second never opened).
+                                // Same item + within the
+                                // double-click window + near the
+                                // first click position is enough.
+                                let (px, py) = prev_pos;
                                 let double = !cmd && state & 1 == 0
+                                    && prev_click != 0
                                     && now - prev_click < files.theme.metrics.double_click_ms as u64
                                     && files.selected == Some(idx)
-                                    && files.selection.len() == 1;
+                                    && (x - px).abs() <= 24 && (y - py).abs() <= 24;
                                 if double {
                                     // Double-click opens (a column
                                     // folder normally navigates on
@@ -10527,6 +11074,7 @@ fn main() {
                                     // this is the file case, plus a
                                     // folder whose first click was
                                     // released outside).
+                                    files.last_click = (0, 0, 0);
                                     files.open_entry(idx);
                                     let _ = files.conn.flush();
                                     continue;
@@ -11088,6 +11636,102 @@ fn main() {
                     let _ = files.conn.flush();
                     continue;
                 }
+                // Owner #15: path-bar editing owns keys.
+                if files.path_edit.is_some() {
+                    match markhor_appkit::decode_key(e.detail, state) {
+                        Some(markhor_appkit::Key::Escape) => files.path_edit_cancel(),
+                        Some(markhor_appkit::Key::Enter) => files.path_edit_commit(),
+                        Some(markhor_appkit::Key::Tab) => files.path_edit_complete(),
+                        Some(k) => {
+                            if cmd {
+                                if let markhor_appkit::Key::Char(c) = k {
+                                    match c.to_ascii_lowercase() {
+                                        'a' => {
+                                            if let Some(pe) = &mut files.path_edit {
+                                                pe.cursor = pe.text.len();
+                                                pe.select_all = true;
+                                            }
+                                        }
+                                        'u' => {
+                                            if let Some(pe) = &mut files.path_edit {
+                                                pe.text.clear();
+                                                pe.cursor = 0;
+                                                pe.error = None;
+                                                pe.completions = 0;
+                                            }
+                                        }
+                                        'w' => {
+                                            if let Some(pe) = &mut files.path_edit {
+                                                // Delete last path component.
+                                                let upto = pe.text[..pe.cursor].trim_end_matches('/');
+                                                let cut = upto.rfind('/').map(|i| i + 1).unwrap_or(0);
+                                                pe.text.replace_range(cut..pe.cursor, "");
+                                                pe.cursor = cut;
+                                                pe.error = None;
+                                                pe.completions = 0;
+                                            }
+                                        }
+                                        'v' => {
+                                            if let Some(text) = files.clip.get_text(&files.conn) {
+                                                if let Some(pe) = &mut files.path_edit {
+                                                    let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                                                    pe.text.insert_str(pe.cursor, &clean);
+                                                    pe.cursor += clean.len();
+                                                    pe.error = None;
+                                                    pe.completions = 0;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            } else if let Some(pe) = &mut files.path_edit {
+                                if pe.select_all {
+                                    pe.select_all = false;
+                                    match &k {
+                                        markhor_appkit::Key::Char(c) => {
+                                            pe.text = c.to_string();
+                                            pe.cursor = pe.text.len();
+                                            pe.error = None;
+                                            pe.completions = 0;
+                                            files.draw();
+                                            let _ = files.conn.flush();
+                                            continue;
+                                        }
+                                        markhor_appkit::Key::Backspace | markhor_appkit::Key::Delete => {
+                                            pe.text.clear();
+                                            pe.cursor = 0;
+                                            pe.error = None;
+                                            files.draw();
+                                            let _ = files.conn.flush();
+                                            continue;
+                                        }
+                                        markhor_appkit::Key::Left | markhor_appkit::Key::Home => {
+                                            pe.cursor = 0;
+                                            files.draw();
+                                            let _ = files.conn.flush();
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let mut text = std::mem::take(&mut pe.text);
+                                let mut cursor = pe.cursor;
+                                let changed = markhor_appkit::edit_line(&mut text, &mut cursor, &k);
+                                pe.text = text;
+                                pe.cursor = cursor;
+                                if changed {
+                                    pe.error = None;
+                                    pe.completions = 0;
+                                }
+                            }
+                            files.draw();
+                        }
+                        None => {}
+                    }
+                    let _ = files.conn.flush();
+                    continue;
+                }
                 // Quick Peek browsing.
                 if files.quicklook.is_some() {
                     match e.detail {
@@ -11320,13 +11964,14 @@ fn main() {
                             'o' => files.act("menu:open"),
                             'z' => files.do_undo(),
                             's' if shift => files.smart_save_current(),
+                            'l' if !shift => files.path_edit_begin(None),
                             'f' => {
                                 files.search_focus = true;
                                 println!("FILES_SEARCH_FOCUS");
                                 files.draw();
                             }
                             'n' if shift => files.act("new-folder"),
-                            'g' if shift => files.prompt(PromptKind::GoTo, "~/"),
+                            'g' if shift => files.path_edit_begin(Some("~/".into())),
                             'k' => files.prompt(PromptKind::Connect, "smb://"),
                             '1' => files.act("view:icon"),
                             '2' => files.act("view:list"),
@@ -11347,6 +11992,17 @@ fn main() {
                     }
                     if e.detail == 22 && shift {
                         files.act("empty-trash");
+                        let _ = files.conn.flush();
+                        continue;
+                    }
+                }
+                // Owner #15: typing '/' (or '~') starts path
+                // editing, GTK-style.
+                if !cmd && !files.search_focus {
+                    if let Some(markhor_appkit::Key::Char(c @ ('/' | '~'))) =
+                        markhor_appkit::decode_key(e.detail, state)
+                    {
+                        files.path_edit_begin(Some(c.to_string()));
                         let _ = files.conn.flush();
                         continue;
                     }
@@ -12338,6 +12994,21 @@ mod tests {
         assert!(!read_entries_for(&dir, false).iter().any(|e| e.name == ".secret"));
         assert!(read_entries_for(&dir, true).iter().any(|e| e.name == ".secret"));
         assert_eq!(content_matches(&dir, "zebra", 10, false), vec![dir.join("sub/note.txt")]);
+        // Owner #15 path bar: ~ expansion, relative, .. folding.
+        assert_eq!(resolve_path_input("~/Documents", &dir), home().join("Documents"));
+        assert_eq!(resolve_path_input("~", &dir), home());
+        assert_eq!(resolve_path_input("sub", &dir), dir.join("sub"));
+        assert_eq!(resolve_path_input("../elsewhere", &dir.join("sub")),
+            dir.join("elsewhere"));
+        assert_eq!(resolve_path_input("/a/b/../c", &dir), PathBuf::from("/a/c"));
+        // Completion: prefix match, dirs get /, hidden gated.
+        let cands = path_completions(&format!("{}/o", dir.to_string_lossy()), &dir);
+        assert_eq!(cands, vec![format!("{}/one.txt", dir.to_string_lossy())]);
+        let cands = path_completions(&format!("{}/s", dir.to_string_lossy()), &dir);
+        assert_eq!(cands, vec![format!("{}/sub/", dir.to_string_lossy())]);
+        assert!(path_completions(&format!("{}/.", dir.to_string_lossy()), &dir)
+            .iter().any(|c| c.ends_with(".secret")));
+        assert_eq!(common_prefix(&["/a/bc".into(), "/a/bd".into()]), "/a/b");
         assert!(looks_binary(&[0, 1, 2]));
         assert!(!looks_binary(b"plain text\n"));
         assert!(ql_load_text(&dir.join("bin.dat"), "dat")[0].contains("No preview"));

@@ -521,6 +521,14 @@ struct DockCfg {
     /// Batch 5: Downloads stack item (dock.toml show_stack).
     show_stack: bool,
     autohide_delay_ms: i64,
+    /// Owner items 26/28: dock.toml position =
+    /// "bottom" (default) | "left" | "right" | "top".
+    /// Vertical/horizontal follows the edge.
+    position: String,
+    /// dock.toml reserve_space = true: publish an EWMH
+    /// strut so the WM work area excludes the dock band
+    /// on whichever edge it sits (default overlay).
+    reserve_space: bool,
     pinned: Vec<String>,
     /// Item P5b: pinned file paths (right of the separator).
     files: Vec<String>,
@@ -552,6 +560,13 @@ fn load_cfg(metrics_default_icon: i32) -> DockCfg {
         show_recents: v.get("show_recents").and_then(|b| b.as_bool()).unwrap_or(true),
         show_stack: v.get("show_stack").and_then(|b| b.as_bool()).unwrap_or(true),
         autohide_delay_ms: v.get("autohide_delay_ms").and_then(|b| b.as_i64()).unwrap_or(0).clamp(0, 5000),
+        position: match v.get("position").and_then(|p| p.as_str()).unwrap_or("bottom") {
+            "left" => "left".into(),
+            "right" => "right".into(),
+            "top" => "top".into(),
+            _ => "bottom".into(),
+        },
+        reserve_space: v.get("reserve_space").and_then(|b| b.as_bool()).unwrap_or(false),
         pinned,
         files: v
             .get("files")
@@ -577,6 +592,7 @@ fn save_cfg(cfg: &DockCfg) {
     obj.insert("show_running".into(), serde_json::json!(cfg.show_running));
     obj.insert("show_indicators".into(), serde_json::json!(cfg.show_indicators));
     obj.insert("autohide".into(), serde_json::json!(cfg.autohide));
+    obj.insert("position".into(), serde_json::json!(cfg.position));
     obj.insert("pinned".into(), serde_json::json!(cfg.pinned));
     obj.insert("files".into(), serde_json::json!(cfg.files));
     let _ = markhor_core::write_toml_json(&path, &v);
@@ -771,6 +787,7 @@ struct Dock {
     /// Last configure_window sent (v0.1.4: identical
     /// geometry is not re-sent every animation frame).
     last_configure: (i32, i32, i32, i32, bool),
+    last_strut: Option<[u32; 12]>,
     /// 0.1.4: actual window depth. A depth-24 window has no
     /// alpha whatever the compositor does later, so it must
     /// never get a shadow margin (opaque black slab).
@@ -1171,7 +1188,33 @@ fn app_matches_identity(
     cands.iter().any(|c| !c.is_empty() && keys.contains(c))
 }
 
+/// Bar-coordinate transform (owner items 26/28). All dock
+/// layout stays in bar space: u along the bar, v across it
+/// measured from the centre-facing card edge (v=0) to the
+/// screen-edge side (v=thickness, where the running dot
+/// sits). map_rect_f turns a bar rect into window coords
+/// for the configured edge; icons are drawn upright at the
+/// mapped rect (never mirrored).
+fn map_rect_f(pos: &str, mg: f64, head: f64, along_off: f64, thick: f64,
+              u: f64, v: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    match pos {
+        "top" => (along_off + u, mg + thick - v - h, w, h),
+        "left" => (mg + thick - v - h, along_off + u, h, w),
+        "right" => (mg + head + v, along_off + u, h, w),
+        _ => (along_off + u, mg + head + v, w, h), // bottom
+    }
+}
+fn map_rect(pos: &str, mg: i32, head: i32, along_off: i32, thick: i32,
+            u: i32, v: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = map_rect_f(pos, mg as f64, head as f64, along_off as f64,
+        thick as f64, u as f64, v as f64, w as f64, h as f64);
+    (x as i32, y as i32, w as i32, h as i32)
+}
+
 impl Dock {
+    fn pos(&self) -> &str { &self.cfg.position }
+    fn vertical(&self) -> bool { matches!(self.cfg.position.as_str(), "left" | "right") }
+
     /// Shadow margin for this window: live comp margin only
     /// when the window itself can carry alpha (depth 32).
     /// Defence in depth behind the session/WM stale-decision
@@ -1200,11 +1243,12 @@ impl Dock {
         if self.items.is_empty() {
             return configured;
         }
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let along = if self.vertical() { sh } else { sw } as i32;
         let seps = self.items.iter().filter(|i| i.separator).count();
         let reserve = if self.cfg.magnification { (m.dock_magnification * 0.25).clamp(0.0, 0.2) } else { 0.0 };
         fitted_icon_size(configured, self.items.len() - seps, seps,
-            m.dock_padding, m.dock_gap, sw as i32 - 16, reserve)
+            m.dock_padding, m.dock_gap, along - 16, reserve)
     }
 
     fn rebuild_items(&mut self) {
@@ -1551,7 +1595,7 @@ impl Dock {
     fn bounce_offset(&self, item: &DockItem) -> i32 {
         let m = &self.theme.metrics;
         match &self.bounce {
-            Some((id, at)) if *id == item.id && m.dock_bounce => {
+            Some((id, at)) if *id == item.id && m.dock_bounce && m.animations_on() => {
                 bounce_lift(at.elapsed().as_secs_f64() * 1000.0,
                     m.scaled_ms(m.dock_bounce_ms), self.base_icon(),
                     m.effective_intensity()).round() as i32
@@ -1579,9 +1623,10 @@ impl Dock {
         let widths: Vec<i32> = self.items.iter()
             .map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
         let (resting_w, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let along_screen = if self.vertical() { sh } else { sw } as i32;
         let pointer_rest = if self.pointer_root_x >= 0 {
-            Some((self.pointer_root_x - (sw as i32 - resting_w) / 2) as f64)
+            Some((self.pointer_root_x - (along_screen - resting_w) / 2) as f64)
         } else if self.pointer_x >= 0 { Some(self.pointer_x as f64) } else { None };
         if self.anim_sizes.len() != self.items.len() {
             self.anim_sizes = vec![base as f64; self.items.len()];
@@ -1624,7 +1669,9 @@ impl Dock {
         if let Some((id, at)) = &self.bounce {
             let running = self.items.iter().any(|i| &i.id == id && i.running);
             let cap = (m.scaled_ms(m.dock_bounce_ms).max(1) * 6).min(5000);
-            if running || at.elapsed().as_millis() as u64 > cap || !m.animations_on() || !m.dock_bounce {
+            // Launching state survives animations-off: the
+            // indicator dot is the feedback then.
+            if running || at.elapsed().as_millis() as u64 > cap {
                 self.bounce = None;
                 self.dirty = true;
             } else {
@@ -1669,12 +1716,15 @@ impl Dock {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = &self.theme.metrics;
         let (total_w, height, _) = self.layout();
-        let band = (
-            (sw as i32 - total_w) / 2,
-            sh as i32 - height - m.dock_bottom_margin,
-            total_w,
-            height + m.dock_bottom_margin,
-        );
+        let band = match self.pos() {
+            "top" => ((sw as i32 - total_w) / 2, 0, total_w, height + m.dock_bottom_margin),
+            "left" => (0, (sh as i32 - total_w) / 2, height + m.dock_bottom_margin, total_w),
+            "right" => (sw as i32 - height - m.dock_bottom_margin,
+                        (sh as i32 - total_w) / 2, height + m.dock_bottom_margin, total_w),
+            _ => ((sw as i32 - total_w) / 2,
+                  sh as i32 - height - m.dock_bottom_margin,
+                  total_w, height + m.dock_bottom_margin),
+        };
         let current_desktop = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_current_desktop)
             .first()
             .copied();
@@ -1920,31 +1970,58 @@ impl Dock {
             }
             widest.max(total_w)
         };
-        let win_w = fixed_inner + 2 * mg;
+        // Owner items 26/28: window geometry per edge.
+        // bx = bar offset along the window's long axis;
+        // slide moves the window outward to a 4 px reveal
+        // strip on its own edge.
+        let pos = self.cfg.position.clone();
+        let vertical = self.vertical();
         let bx = mg + (fixed_inner - total_w) / 2;
         self.bar_bx = bx;
-        let x = (sw as i32 - win_w) / 2;
-        // v0.1.4 slide: shown y + slide x (distance to the
-        // 4 px reveal strip, headroom included), so settled
-        // hidden lands exactly on the old hidden geometry.
-        let y = if settled_hidden {
-            sh as i32 - 4 - mg
-        } else {
-            let shown = sh as i32 - height - m.dock_bottom_margin - mg - head;
-            shown + (self.slide * (height + m.dock_bottom_margin - 4 + head) as f64).round() as i32
+        let slide_dist = height + m.dock_bottom_margin - 4
+            + if matches!(pos.as_str(), "bottom" | "right") { head } else { 0 };
+        let slide_px = (self.slide * slide_dist as f64).round() as i32;
+        let (win_w, win_h, x, y) = match pos.as_str() {
+            "top" => {
+                let ww = fixed_inner + 2 * mg;
+                let wh = height + 2 * mg + head;
+                let y = if settled_hidden { 4 - wh + mg } else {
+                    m.dock_bottom_margin - mg - slide_px
+                };
+                (ww, wh, (sw as i32 - ww) / 2, y)
+            }
+            "left" => {
+                let ww = height + 2 * mg + head;
+                let wh = fixed_inner + 2 * mg;
+                let x = if settled_hidden { 4 - ww + mg } else {
+                    m.dock_bottom_margin - mg - slide_px
+                };
+                (ww, wh, x, (sh as i32 - wh) / 2)
+            }
+            "right" => {
+                let ww = height + 2 * mg + head;
+                let wh = fixed_inner + 2 * mg;
+                let shown = sw as i32 - m.dock_bottom_margin - mg - head - height;
+                let x = if settled_hidden { sw as i32 - 4 - mg } else { shown + slide_px };
+                (ww.min((sw as i32 - x).max(1)), wh, x, (sh as i32 - wh) / 2)
+            }
+            _ => { // bottom (v0.0.18 clamp comment applies)
+                let ww = fixed_inner + 2 * mg;
+                let y = if settled_hidden {
+                    sh as i32 - 4 - mg
+                } else {
+                    let shown = sh as i32 - height - m.dock_bottom_margin - mg - head;
+                    shown + slide_px
+                };
+                let wh = if settled_hidden {
+                    height + 2 * mg
+                } else {
+                    (height + 2 * mg + head).min((sh as i32 - y).max(1))
+                };
+                (ww, wh, (sw as i32 - ww) / 2, y)
+            }
         };
-        // v0.0.18 (D1): clamp the window to the screen bottom.
-        // Bar + full margin extended ~62 px past the bottom
-        // edge; the off-screen margin could never be repainted
-        // or verified and only existed to hold stale pixels.
-        // The card and its visible shadow halo sit well above
-        // the clamp. Headroom is above the card, so the clamp
-        // never clips a magnified icon at the screen bottom.
-        let win_h = if settled_hidden {
-            height + 2 * mg
-        } else {
-            (height + 2 * mg + head).min((sh as i32 - y).max(1))
-        };
+        let _ = vertical;
         let aux = ConfigureWindowAux::new().x(x).y(y).width(win_w as u32).height(win_h as u32);
         // Item P3: while shown, keep the Dock stacked above
         // client windows so the bottom-edge reveal is visible
@@ -1984,18 +2061,16 @@ impl Dock {
             // SetWindowShapeRegion fails silently.
             let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
             if let Ok(region) = self.conn.generate_id() {
+                let (ix, iy, iw, ih) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height + 6);
                 let mut rects = vec![Rectangle {
-                    x: bx as i16,
-                    y: (mg + head) as i16,
-                    width: total_w as u16,
-                    height: (height + 6) as u16,
+                    x: ix as i16, y: iy as i16,
+                    width: iw as u16, height: ih as u16,
                 }];
                 for &(rx, ry, rw, rh) in &icon_rects {
+                    let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, rx, ry, rw, rh);
                     rects.push(Rectangle {
-                        x: (bx + rx) as i16,
-                        y: (mg + head + ry) as i16,
-                        width: rw as u16,
-                        height: rh as u16,
+                        x: mx as i16, y: my as i16,
+                        width: mw as u16, height: mh as u16,
                     });
                 }
                 let _ = x11rb::protocol::xfixes::create_region(&self.conn, region, &rects);
@@ -2060,25 +2135,17 @@ impl Dock {
             None
         } else {
             let mut rects = if mg == 0 {
-                rounded_rects(bx, mg + head, total_w, height, m.dock_radius.round() as i32)
+                let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
+                rounded_rects(mx, my, mw, mh, m.dock_radius.round() as i32)
             } else {
                 let halo = 20;
-                rounded_rects(
-                    bx + 4 - halo,
-                    mg + head + 2 - halo,
-                    total_w - 8 + 2 * halo,
-                    height - 8 + 2 * halo,
-                    (m.dock_radius as i32 + halo).max(0),
-                )
+                let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height,
+                    4 - halo, 2 - halo, total_w - 8 + 2 * halo, height - 8 + 2 * halo);
+                rounded_rects(mx, my, mw, mh, (m.dock_radius as i32 + halo).max(0))
             };
             for &(rx, ry, rw, rh) in &icon_rects {
-                rects.extend(rounded_rects(
-                    bx + rx,
-                    mg + head + ry,
-                    rw,
-                    rh,
-                    icon_shape_radius(rw),
-                ));
+                let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, rx, ry, rw, rh);
+                rects.extend(rounded_rects(mx, my, mw, mh, icon_shape_radius(rw)));
             }
             Some(rects)
         };
@@ -2108,14 +2175,9 @@ impl Dock {
                 // BOUNDING to the card itself (card fills the
                 // bar comp-off, offset by headroom); corners
                 // show the window/desktop beneath, no slab.
+                let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
                 markhor_render::shape_window_rounded_bounding(
-                    &self.conn,
-                    self.win,
-                    bx,
-                    mg + head,
-                    total_w,
-                    height,
-                    m.dock_radius,
+                    &self.conn, self.win, mx, my, mw, mh, m.dock_radius,
                 );
             }
         }
@@ -2169,6 +2231,7 @@ impl Dock {
                 .i32(height)
                 .i32(mg)
                 .i32(head)
+                .str(&pos)
                 .bool(self.xdnd_hover.is_some())
                 .str(wallpaper.as_deref().and_then(|p| p.to_str()).unwrap_or(""));
             v.finish()
@@ -2205,6 +2268,9 @@ impl Dock {
                     // midnight. "" for every other item.
                     .str(&markhor_render::dynamic_icon_version(&item.icon, &item.categories))
                     .bool(item.running && self.cfg.show_indicators)
+                    .bool(self.is_launching(item))
+                    .bool(self.press.as_ref()
+                        .map(|(id, _, d)| id == &item.id && !d).unwrap_or(false))
                     .bool(item.separator)
                     .bool(comp_off)
                     .i32(slot_w)
@@ -2213,14 +2279,13 @@ impl Dock {
                     .i32(iy)
                     .i32(node_top)
                     .i32(height)
-                    .i32(mg);
+                    .i32(mg)
+                    .str(&pos);
                 v.finish()
             };
-            specs.push(NodeSpec::new(
-                id,
-                Bounds::new(bx + cx, mg + head + node_top, slot_w, height - node_top),
-                version,
-            ));
+            let (nx, ny, nw, nh) = map_rect(&pos, mg, head, bx, height,
+                cx, node_top, slot_w, height - node_top);
+            specs.push(NodeSpec::new(id, Bounds::new(nx, ny, nw, nh), version));
         }
 
         // v0.0.18 (D1): the BOUNDING shape clips DRAWING as
@@ -2269,6 +2334,10 @@ impl Dock {
 
         let items = self.items.clone();
         let show_indicators = self.cfg.show_indicators;
+        let launching_id = self.bounce.as_ref().map(|(id, _)| id.clone());
+        let pressed_id = self.press.as_ref()
+            .filter(|(_, _, dragging)| !dragging)
+            .map(|(id, _, _)| id.clone());
         let drop_hover = self.xdnd_hover.is_some();
         let icons = &mut self.icons;
         let conn = &self.conn;
@@ -2288,16 +2357,16 @@ impl Dock {
                     if let Some(p) = &wallpaper {
                         markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, x, y, total_w + 2 * mg, height + 2 * mg + head);
                     }
-                    ctx.translate(bx as f64, (mg + head) as f64);
                     // v0.0.53: comp-off the card fills the window
-                    // opaque (height = icon + symmetric padding +
-                    // dot row, icons centred); comp-on it insets
-                    // inside the shadow margin as before.
-                    let (cx0, cy0, cw0, ch0) = if mg == 0 {
+                    // opaque; comp-on it insets inside the
+                    // shadow margin. Mapped per edge (26/28).
+                    let (bu, bv, bw, bh) = if mg == 0 {
                         (0.0, 0.0, total_w as f64, height as f64)
                     } else {
                         (4.0, 2.0, (total_w - 8) as f64, (height - 8) as f64)
                     };
+                    let (cx0, cy0, cw0, ch0) = map_rect_f(&pos, mg as f64, head as f64,
+                        bx as f64, height as f64, bu, bv, bw, bh);
                     if !reduced && mg > 0 {
                         markhor_render::draw_shadow(ctx, &m, cx0, cy0, cw0, ch0, m.dock_radius);
                     }
@@ -2307,7 +2376,11 @@ impl Dock {
                         // S4-017/018: an XDND drag is over the Dock.
                         markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, m.dock_radius, t.colors.c(&t.colors.accent), 2.0);
                     } else {
-                        markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
+                        markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                        // Top inner highlight: the glass edge
+                        // that separates card from wallpaper.
+                        markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, (m.dock_radius - 1.0).max(0.0),
+                            markhor_theme::Rgba(1.0, 1.0, 1.0, if t.mode == "light" { 0.35 } else { 0.10 }), 1.0);
                     }
                     return;
                 }
@@ -2324,11 +2397,25 @@ impl Dock {
                 let (cx, slot_w) = slots[i];
                 let iy = dock_icon_top(height, mg, base_icon, slot_w, m.dock_dot_row_height) - bounce_offs[i];
                 let node_top = if item.separator { 0 } else { iy.min(0) };
-                ctx.translate(-cx as f64, -node_top as f64);
+                // Node-local origin: mapped node bounds.
+                let (nox, noy, _, _) = map_rect(&pos, mg, head, bx, height,
+                    cx, node_top, slot_w, height - node_top);
+                let local = |u: f64, v: f64, w: f64, h: f64| {
+                    let (x, y, w, h) = map_rect_f(&pos, mg as f64, head as f64,
+                        bx as f64, height as f64, u, v, w, h);
+                    (x - nox as f64, y - noy as f64, w, h)
+                };
                 if item.separator {
-                    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.8));
+                    // macOS separator: hairline inset well
+                    // inside the card, not a full-height rule.
+                    markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.22));
                     let (scy, sch) = dock_card_y_h(height, mg);
-                    ctx.rectangle(cx as f64 + ((SEP_SLOT_W - 1) / 2) as f64, (scy + m.dock_padding) as f64, 1.0, (sch - 2 * m.dock_padding).max(1) as f64);
+                    let inset = (m.dock_padding + 7).max(8);
+                    let (sx, sy, sw2, sh2) = local(
+                        cx as f64 + ((SEP_SLOT_W - 1) / 2) as f64,
+                        (scy + inset) as f64, 1.0,
+                        (sch - 2 * inset).max(1) as f64);
+                    ctx.rectangle(sx, sy, sw2, sh2);
                     let _ = ctx.fill();
                     return;
                 }
@@ -2346,34 +2433,39 @@ impl Dock {
                 let (card_y, _) = dock_card_y_h(height, mg);
                 if mg == 0 && (sz > base_icon || bounce_offs[i] > 0) && iy < card_y {
                     ctx.save().unwrap();
-                    ctx.rectangle(cx as f64, iy as f64, sz as f64, (card_y - iy) as f64);
+                    let (qx, qy, qw, qh) = local(cx as f64, iy as f64, sz as f64, (card_y - iy) as f64);
+                    ctx.rectangle(qx, qy, qw, qh);
                     ctx.clip();
-                    markhor_render::fill_rounded(
-                        ctx,
-                        cx as f64,
-                        iy as f64,
-                        sz as f64,
-                        sz as f64,
+                    let (qx, qy, qw, qh) = local(cx as f64, iy as f64, sz as f64, sz as f64);
+                    markhor_render::fill_rounded(ctx, qx, qy, qw, qh,
+                        icon_shape_radius(sz) as f64, card_fill.with_alpha(1.0));
+                    markhor_render::stroke_rounded(ctx, qx, qy, qw, qh,
                         icon_shape_radius(sz) as f64,
-                        card_fill.with_alpha(1.0),
-                    );
-                    markhor_render::stroke_rounded(
-                        ctx,
-                        cx as f64,
-                        iy as f64,
-                        sz as f64,
-                        sz as f64,
-                        icon_shape_radius(sz) as f64,
-                        t.colors.c(&t.colors.border).with_alpha(0.45),
-                        1.0,
-                    );
+                        t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
                     ctx.restore().unwrap();
                 }
-                icons.draw_icon_app(ctx, &item.icon, &item.label, &item.categories, cx as f64, iy as f64, sz as f64);
-                if item.running && show_indicators {
+                // Press feedback: icon dips to 90% under the
+                // pointer (macOS), centred in its slot.
+                let pressed = pressed_id.as_deref() == Some(item.id.as_str());
+                let (bu, bv, isz) = if pressed {
+                    let s2 = sz as f64 * 0.90;
+                    (cx as f64 + (sz as f64 - s2) / 2.0,
+                     iy as f64 + (sz as f64 - s2) / 2.0, s2)
+                } else {
+                    (cx as f64, iy as f64, sz as f64)
+                };
+                let (ix, iy2, _, _) = local(bu, bv, isz, isz);
+                icons.draw_icon_app(ctx, &item.icon, &item.label, &item.categories, ix, iy2, isz);
+                let launching = launching_id.as_deref() == Some(item.id.as_str());
+                if launching || (item.running && show_indicators) {
                     let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
-                    ctx.arc(cx as f64 + sz as f64 / 2.0, dot_y, 2.0, 0.0, std::f64::consts::TAU);
-                    markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.75));
+                    let (dx, dy, _, _) = local(cx as f64 + sz as f64 / 2.0, dot_y, 0.0, 0.0);
+                    ctx.arc(dx, dy, 2.5, 0.0, std::f64::consts::TAU);
+                    if launching && !item.running {
+                        markhor_render::set(ctx, t.colors.c(&t.colors.accent).with_alpha(0.95));
+                    } else {
+                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.85));
+                    }
                     let _ = ctx.fill();
                 }
             },
@@ -2402,14 +2494,9 @@ impl Dock {
                     let _ = x11rb::protocol::xfixes::destroy_region(&self.conn, region);
                 }
             } else {
+                let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
                 markhor_render::shape_window_rounded_bounding(
-                    &self.conn,
-                    self.win,
-                    bx,
-                    mg + head,
-                    total_w,
-                    height,
-                    m.dock_radius,
+                    &self.conn, self.win, mx, my, mw, mh, m.dock_radius,
                 );
             }
             let _ = self.conn.flush();
@@ -2431,6 +2518,7 @@ impl Dock {
                 println!("{}", line);
             }
         }
+        self.publish_strut(total_w, height);
         self.publish_icon_centres();
         if self.perf_out.is_some() {
             use std::io::Write as _;
@@ -2461,15 +2549,51 @@ impl Dock {
     /// WM_CLASS/instance (the exact key the WM looks up). The
     /// shown-position centre is published even while auto-hidden:
     /// the genie still pours into where the Dock lives.
+    /// EWMH strut when reserve_space is on (owner items
+    /// 26/28): the WM work area excludes this edge's band.
+    /// Overlay default deletes the property.
+    fn publish_strut(&mut self, total_w: i32, height: i32) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let m = &self.theme.metrics;
+        let thick = (height + m.dock_bottom_margin + m.spacing_md).max(0) as u32;
+        let start = match self.pos() {
+            "left" | "right" => ((sh as i32 - total_w) / 2).max(0) as u32,
+            _ => ((sw as i32 - total_w) / 2).max(0) as u32,
+        };
+        let end = start + total_w.max(0) as u32;
+        let mut v = [0u32; 12];
+        if self.cfg.reserve_space {
+            match self.pos() {
+                "left" => { v[0] = thick; v[4] = start; v[5] = end; }
+                "right" => { v[1] = thick; v[6] = start; v[7] = end; }
+                "top" => { v[2] = thick; v[8] = start; v[9] = end; }
+                _ => { v[3] = thick; v[10] = start; v[11] = end; }
+            }
+        }
+        if self.last_strut == Some(v) {
+            return;
+        }
+        self.last_strut = Some(v);
+        if self.cfg.reserve_space {
+            let _ = self.conn.change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE, self.win,
+                self.atoms.net_wm_strut_partial, AtomEnum::CARDINAL, &v);
+        } else {
+            let _ = self.conn.delete_property(self.win, self.atoms.net_wm_strut_partial);
+        }
+        let _ = self.conn.flush();
+    }
+
     fn publish_icon_centres(&mut self) {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         // Signature gate: draw() runs per motion event while
         // magnifying; only recompute (incl. WM_CLASS lookups)
         // when items/geometry actually changed.
         let sig = format!(
-            "{}x{} base={} pad={} gap={} margin={} mg={} items={:?}",
+            "{}x{} pos={} base={} pad={} gap={} margin={} mg={} items={:?}",
             sw,
             sh,
+            self.cfg.position,
             self.base_icon(),
             self.theme.metrics.dock_padding,
             self.theme.metrics.dock_gap,
@@ -2489,18 +2613,34 @@ impl Dock {
         let widths: Vec<i32> = self.items.iter().map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
         let (total, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
         let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
-        let dock_x = (sw as i32 - total) / 2;
         let mg = self.margin();
-        let icon_top = sh as i32 - height - m.dock_bottom_margin
-            + dock_icon_top(height, mg, base, base, m.dock_dot_row_height);
-        let cy = icon_top + base / 2;
+        // Resting icon rect per edge (shown position even
+        // while auto-hidden: genie aims where the dock lives).
+        let along0 = match self.pos() {
+            "left" | "right" => (sh as i32 - total) / 2,
+            _ => (sw as i32 - total) / 2,
+        };
+        let icon_v = dock_icon_top(height, mg, base, base, m.dock_dot_row_height);
+        let rect_of = |slot_u: i32, sz: i32| -> (i32, i32) {
+            match self.pos() {
+                "top" => (along0 + slot_u,
+                          m.dock_bottom_margin + height - icon_v - sz),
+                "left" => (m.dock_bottom_margin + height - icon_v - sz,
+                           along0 + slot_u),
+                "right" => (sw as i32 - m.dock_bottom_margin - height + icon_v,
+                            along0 + slot_u),
+                _ => (along0 + slot_u,
+                      sh as i32 - height - m.dock_bottom_margin + icon_v),
+            }
+        };
         let mut lines: Vec<String> = Vec::new();
         let mut rect_lines: Vec<String> = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
             let (slot_x, sz) = slots[i];
-            let cx = dock_x + slot_x;
+            let (cx, icon_top) = rect_of(slot_x, sz);
             if !item.separator {
                 let centre_x = cx + sz / 2;
+                let cy = icon_top + sz / 2;
                 let mut keys = vec![item.id.clone(), item.label.clone()];
                 if let Some(exec) = item.exec.as_ref().and_then(|e| e.first()) {
                     keys.push(exec.rsplit('/').next().unwrap_or(exec.as_str()).to_string());
@@ -2698,8 +2838,17 @@ impl Dock {
         // the measured width rounded kindly).
         let (w, h) = (tw as i32 + 24, th as i32 + 12);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let label_x = (center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4));
-        let y = sh as i32 - (self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height) - m.dock_bottom_margin - h - 8;
+        let thick = self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height;
+        let (label_x, y) = match self.pos() {
+            "top" => ((center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4)),
+                      thick + m.dock_bottom_margin + 8),
+            "left" => (thick + m.dock_bottom_margin + 8,
+                       (center_x_root - h / 2).clamp(4, (sh as i32 - h - 4).max(4))),
+            "right" => (sw as i32 - thick - m.dock_bottom_margin - w - 8,
+                        (center_x_root - h / 2).clamp(4, (sh as i32 - h - 4).max(4))),
+            _ => ((center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4)),
+                  sh as i32 - thick - m.dock_bottom_margin - h - 8),
+        };
         let win = match self.label_win {
             Some(win) => win,
             None => match markhor_x11::create_argb_window(
@@ -2833,9 +2982,13 @@ impl Dock {
     }
 
     fn item_center_root(&self, idx: usize) -> i32 {
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let (total_w, _, _) = self.layout();
-        let dock_x = (sw as i32 - total_w) / 2;
+        let dock_x = if self.vertical() {
+            (sh as i32 - total_w) / 2
+        } else {
+            (sw as i32 - total_w) / 2
+        };
         for (x, w, i) in &self.hits {
             if *i == idx {
                 return dock_x + x + w / 2;
@@ -2857,26 +3010,44 @@ impl Dock {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = self.theme.metrics.clone();
         let (_, height, _) = self.layout();
-        let card_top = sh as i32 - height - m.dock_bottom_margin;
+        // Centre-facing card edge (anchor) per position.
+        let card_top = match self.pos() {
+            "top" => height + m.dock_bottom_margin,
+            "left" => height + m.dock_bottom_margin,
+            "right" => sw as i32 - height - m.dock_bottom_margin,
+            _ => sh as i32 - height - m.dock_bottom_margin,
+        };
         let mut anchor_top = card_top;
         let icon_cx = match icon {
             Some(idx) => {
                 let mg = self.margin();
                 let sz = self.display_size(idx);
                 let bounce = self.items.get(idx).map(|it| self.bounce_offset(it)).unwrap_or(0);
-                let icon_top = card_top
-                    + dock_icon_top(height, mg, self.base_icon(), sz, m.dock_dot_row_height)
-                    - bounce;
-                anchor_top = anchor_top.min(icon_top);
+                let protrude = (dock_icon_top(height, mg, self.base_icon(), sz, m.dock_dot_row_height)
+                    - bounce).min(0);
+                anchor_top = match self.pos() {
+                    "top" | "left" => card_top - protrude,
+                    _ => card_top + protrude,
+                };
                 self.item_center_root(idx)
             }
             None => click_x,
         };
         let (card_w, card_h) = self.menu.card_size(&self.conn, &items);
-        let (x, y) = dock_menu_origin(
-            icon_cx, anchor_top, card_w, card_h, m.spacing_sm,
-            sw as i32, sh as i32, m.spacing_xs,
-        );
+        let gap = m.spacing_sm.max(0);
+        let edge = m.spacing_xs;
+        let (x, y) = match self.pos() {
+            "top" => ((icon_cx - card_w / 2).clamp(edge, (sw as i32 - card_w - edge).max(edge)),
+                      (anchor_top + gap).clamp(edge, (sh as i32 - card_h - edge).max(edge))),
+            "left" => ((anchor_top + gap).clamp(edge, (sw as i32 - card_w - edge).max(edge)),
+                       (icon_cx - card_h / 2).clamp(edge, (sh as i32 - card_h - edge).max(edge))),
+            "right" => ((anchor_top - gap - card_w).clamp(edge, (sw as i32 - card_w - edge).max(edge)),
+                        (icon_cx - card_h / 2).clamp(edge, (sh as i32 - card_h - edge).max(edge))),
+            _ => dock_menu_origin(
+                icon_cx, anchor_top, card_w, card_h, m.spacing_sm,
+                sw as i32, sh as i32, m.spacing_xs,
+            ),
+        };
         println!(
             "DOCK_MENU_ANCHOR icon_cx={} card_top={} anchor_top={} menu={}x{}+{}+{} gap={}",
             icon_cx, card_top, anchor_top, card_w, card_h, x, y, anchor_top - (y + card_h)
@@ -3025,13 +3196,20 @@ impl Dock {
             }
             "stack-folder" => {
                 let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
-                let _ = std::process::Command::new("markhor-files").arg(&downloads).spawn();
+                if !markhor_core::apps::launch(&[
+                    "markhor-files".to_string(),
+                    downloads.to_string_lossy().to_string(),
+                ]) {
+                    markhor_appkit::notify("Markhor", "Could not open Downloads",
+                        "markhor-files failed to start", "dialog-error");
+                }
                 return;
             }
             _ if action.starts_with("stack-open:") => {
                 let path = &action["stack-open:".len()..];
-                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-                println!("DOCK_STACK_OPEN_FILE {}", path);
+                if markhor_core::apps::launch(&["xdg-open".to_string(), path.to_string()]) {
+                    println!("DOCK_STACK_OPEN_FILE {}", path);
+                }
                 return;
             }
             _ if action.starts_with("win:") => {
@@ -3155,12 +3333,22 @@ impl Dock {
     /// (not activation), ends when the app is running or at
     /// the cap in step_animation.
     fn start_bounce(&mut self, id: &str) {
+        // Instant feedback (2026-12-30 owner (1)): the
+        // launching state is set on the click itself and
+        // drawn THIS frame — bounce when motion is on, an
+        // accent indicator dot always — never after the
+        // app's first window (seconds later on a slow box).
         let m = &self.theme.metrics;
-        if m.dock_bounce && m.animations_on() {
-            self.bounce = Some((id.to_string(), std::time::Instant::now()));
-            self.dirty = true;
-            println!("DOCK_BOUNCE id={} period_ms={}", id, m.scaled_ms(m.dock_bounce_ms));
-        }
+        self.bounce = Some((id.to_string(), std::time::Instant::now()));
+        self.dirty = true;
+        println!("DOCK_LAUNCHING id={} bounce={} period_ms={}",
+                 id, m.dock_bounce && m.animations_on(),
+                 m.scaled_ms(m.dock_bounce_ms));
+        self.draw();
+    }
+
+    fn is_launching(&self, item: &DockItem) -> bool {
+        self.bounce.as_ref().map(|(id, _)| id == &item.id).unwrap_or(false)
     }
 
     /// Every client window belonging to a Dock item (by the
@@ -3350,11 +3538,10 @@ impl Dock {
         let Some(item) = self.items.get(idx).cloned() else { return };
         if let Some(path) = &item.file {
             // Item P5b: pinned files open with the system handler.
-            match std::process::Command::new("xdg-open").arg(path).spawn() {
-                Ok(_) => println!("DOCK_FILE_OPEN {}", path),
-                Err(e) => {
-                    markhor_appkit::notify("Markhor", "Could not open file", &format!("{}: {}", path, e), "dialog-error");
-                }
+            if markhor_core::apps::launch(&["xdg-open".to_string(), path.clone()]) {
+                println!("DOCK_FILE_OPEN {}", path);
+            } else {
+                markhor_appkit::notify("Markhor", "Could not open file", path, "dialog-error");
             }
             return;
         }
@@ -3420,8 +3607,13 @@ impl Dock {
             self.start_bounce(&item.id);
             // Item N3: full entry launch (Terminal=, TryExec=,
             // field codes, failure notification) — never silent.
-            markhor_core::apps::record_recent(entry);
-            let _ = markhor_core::apps::launch_entry(entry, &[], &[], "markhor-dock");
+            // Recents record only a launch that spawned.
+            if markhor_core::apps::launch_entry(entry, &[], &[], "markhor-dock").is_ok() {
+                markhor_core::apps::record_recent(entry);
+            } else {
+                self.bounce = None;
+                self.dirty = true;
+            }
         } else if let Some(exec) = &item.exec {
             self.start_bounce(&item.id);
             // Special pins carry a raw argv: record the launch
@@ -3587,6 +3779,7 @@ fn main() {
         pointer_root_x: -1,
         bar_bx: 0,
         last_configure: (i32::MIN, 0, 0, 0, false),
+        last_strut: None,
         win_depth,
         last_client_list: Vec::new(),
         press: None,
@@ -3806,7 +3999,19 @@ fn main() {
             .ok();
         if now_mtime != cfg_mtime {
             cfg_mtime = now_mtime;
+            let old_pos = dock.cfg.position.clone();
             dock.cfg = load_cfg(dock.theme.metrics.dock_icon_size);
+            if dock.cfg.position != old_pos {
+                println!("DOCK_POSITION {}", dock.cfg.position);
+                markhor_core::log("markhor-dock",
+                    &format!("DOCK_POSITION {}", dock.cfg.position));
+                dock.shape_key = (0, 0, 0, 0, 0, Vec::new());
+                dock.shape_b_key = (0, 0, 0, 0, 0, false, 0, Vec::new());
+                dock.last_configure = (i32::MIN, 0, 0, 0, false);
+                dock.centres_sig.clear();
+                dock.scene.invalidate_present();
+                dock.hide_label();
+            }
             band_cache = None;
             dock.rebuild_items();
             // Settings turning auto-hide OFF must unhide a
@@ -3842,13 +4047,19 @@ fn main() {
             if let Some((px, py)) = pointer {
                 let (sw, sh) = markhor_x11::screen_size(&dock.conn, dock.screen);
                 let (total_w, height, _) = dock.layout();
-                let dock_x = (sw as i32 - total_w) / 2;
-                let in_x = px >= dock_x && px < dock_x + total_w;
                 let reveal = dock.theme.metrics.dock_reveal_zone_px;
-                let in_reveal = in_x && py >= sh as i32 - reveal.max(1);
-                let card_top = sh as i32 - height - dock.theme.metrics.dock_bottom_margin;
+                // Along-axis range + distance from own edge.
+                let (along, along_screen, from_edge) = match dock.pos() {
+                    "top" => (px, sw as i32, py),
+                    "left" => (py, sh as i32, px),
+                    "right" => (py, sh as i32, sw as i32 - 1 - px),
+                    _ => (px, sw as i32, sh as i32 - 1 - py),
+                };
+                let dock_x = (along_screen - total_w) / 2;
+                let in_x = along >= dock_x && along < dock_x + total_w;
+                let in_reveal = in_x && from_edge < reveal.max(1);
                 let on_dock = in_x && !dock.hidden
-                    && py >= card_top - dock.headroom() && py < sh as i32;
+                    && from_edge < height + dock.theme.metrics.dock_bottom_margin + dock.headroom();
                 // Keep magnification/hover state honest too:
                 // if the live pointer is off the Dock, no
                 // stale pointer_x may keep icons magnified.
@@ -3885,7 +4096,8 @@ fn main() {
                     }
                 };
                 match dock_visibility_decision(
-                    dock.cfg.autohide, fs_active, py, sh as i32, reveal,
+                    dock.cfg.autohide, fs_active,
+                    sh as i32 - 1 - from_edge, sh as i32, reveal,
                     in_reveal, on_dock, band_occupied,
                 ) {
                     Some((should_hide, reason)) => {
@@ -4106,15 +4318,22 @@ fn main() {
             }
             Event::MotionNotify(e) => {
                 dock.perf_motion_xtime = e.time;
-                dock.pointer_root_x = e.root_x as i32;
+                dock.pointer_root_x = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
                 let mg = dock.margin();
-                // Bar coords: window origin is margin+headroom
-                // up-left of the card (v0.0.211 headroom).
-                let (x, y) = (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom());
+                // Bar coords (u along, v from centre-facing
+                // edge) for whichever edge the dock is on.
+                let (_, thick, _) = dock.layout();
+                let (x, y) = match dock.pos() {
+                    "top" => (e.event_x as i32 - dock.bar_bx, thick - (e.event_y as i32 - mg)),
+                    "left" => (e.event_y as i32 - dock.bar_bx, thick - (e.event_x as i32 - mg)),
+                    "right" => (e.event_y as i32 - dock.bar_bx, e.event_x as i32 - mg - dock.headroom()),
+                    _ => (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom()),
+                };
                 if let Some((id, start_root_x, dragging)) = dock.press.clone() {
                     // S4-016: past 6 px a press on a reorderable
                     // icon becomes a drag; icons swap live.
-                    if !dragging && (e.root_x as i32 - start_root_x).abs() > 6
+                    let root_along = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
+                    if !dragging && (root_along - start_root_x).abs() > 6
                         && dock.drag_section(&id).is_some()
                     {
                         dock.press = Some((id.clone(), start_root_x, true));
@@ -4126,10 +4345,14 @@ fn main() {
                         dock.drag_to(&id, x);
                     }
                 } else if let Some((start_y, start_size)) = dock.drag_resize {
-                    // Root coords: card top and headroom both
-                    // move as the icon size changes, so a
-                    // bar-relative delta would feed back.
-                    let delta = start_y - e.root_y as i32;
+                    // Root coords; delta = drag toward screen
+                    // centre grows the dock, any edge.
+                    let delta = match dock.pos() {
+                        "top" => e.root_y as i32 - start_y,
+                        "left" => e.root_x as i32 - start_y,
+                        "right" => start_y - e.root_x as i32,
+                        _ => start_y - e.root_y as i32,
+                    };
                     let new_size = (start_size + delta).clamp(
                         dock.theme.metrics.dock_min_icon,
                         dock.theme.metrics.dock_max_icon,
@@ -4156,7 +4379,9 @@ fn main() {
                     }
                     // Resize strip is the card's top edge only;
                     // y < 0 is a protruding magnified icon.
-                    let want = if (0..=4).contains(&y) { "ns-resize" } else { "pointer" };
+                    let want = if (0..=4).contains(&y) {
+                        if dock.vertical() { "ew-resize" } else { "ns-resize" }
+                    } else { "pointer" };
                     let want_key = (want, dock.theme.theme.cursor_size, dock.theme.generation);
                     if LAST_CURSOR.with(|c| c.get()) != want_key {
                         LAST_CURSOR.with(|c| c.set(want_key));
@@ -4200,15 +4425,23 @@ fn main() {
             Event::ButtonPress(e) => {
                 dock.label_pending = None;
                 let mg = dock.margin();
-                let (x, y) = (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom());
+                let (_, thick, _) = dock.layout();
+                let (x, y) = match dock.pos() {
+                    "top" => (e.event_x as i32 - dock.bar_bx, thick - (e.event_y as i32 - mg)),
+                    "left" => (e.event_y as i32 - dock.bar_bx, thick - (e.event_x as i32 - mg)),
+                    "right" => (e.event_y as i32 - dock.bar_bx, e.event_x as i32 - mg - dock.headroom()),
+                    _ => (e.event_x as i32 - dock.bar_bx, e.event_y as i32 - mg - dock.headroom()),
+                };
                 if e.detail == 3 {
                     // Right-click: context menu for the item, or
                     // the Dock's own menu on empty area (item P7).
                     dock.hide_label();
                     if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
-                        dock.open_item_menu(idx, e.root_x as i32, e.root_y as i32);
+                        let along = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
+                        dock.open_item_menu(idx, along, e.root_y as i32);
                     } else {
-                        dock.open_dock_menu(e.root_x as i32, e.root_y as i32);
+                        let along = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
+                        dock.open_dock_menu(along, e.root_y as i32);
                     }
                 } else if e.detail != 1 {
                     // 2026-12-19: wheel (4-7) and back/forward
@@ -4220,12 +4453,15 @@ fn main() {
                 } else if (0..=4).contains(&y) {
                     // y < 0 is a protruding magnified icon:
                     // activate it, never start a resize.
-                    dock.drag_resize = Some((e.root_y as i32, dock.base_icon()));
+                    let cross = if dock.vertical() { e.root_x as i32 } else { e.root_y as i32 };
+                    dock.drag_resize = Some((cross, dock.base_icon()));
                 } else if let Some(&(_, _, idx)) = dock.hits.iter().find(|(hx, hw, _)| x >= *hx && x < hx + hw) {
                     // S4-016: activation on RELEASE (macOS), so
                     // a moving press can reorder instead.
                     if let Some(item) = dock.items.get(idx).filter(|i| !i.separator) {
-                        dock.press = Some((item.id.clone(), e.root_x as i32, false));
+                        let along = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
+                        dock.press = Some((item.id.clone(), along, false));
+                        dock.dirty = true; // press dip this frame
                     }
                 }
             }
@@ -4286,6 +4522,18 @@ mod tests {
     /// in its slot, equal card insets at both ends — for the
     /// default metrics and a spread of icon sizes/paddings,
     /// with and without pinned files right of the separator.
+    #[test]
+    fn dock_position_map_rect_edges() {
+        // bar 400x70, mg 0 head 10 along_off 5
+        assert_eq!(map_rect("bottom", 0, 10, 5, 70, 20, 8, 54, 54), (25, 18, 54, 54));
+        assert_eq!(map_rect("top", 0, 10, 5, 70, 20, 8, 54, 54), (25, 8, 54, 54));
+        assert_eq!(map_rect("left", 0, 10, 5, 70, 20, 8, 54, 54), (8, 25, 54, 54));
+        assert_eq!(map_rect("right", 0, 10, 5, 70, 20, 8, 54, 54), (18, 25, 54, 54));
+        // dot at v=65 (edge side) lands nearest screen edge
+        assert_eq!(map_rect("left", 0, 10, 5, 70, 20, 65, 0, 0).0, 5);
+        assert_eq!(map_rect("right", 0, 10, 5, 70, 20, 65, 0, 0).0, 75);
+    }
+
     #[test]
     fn stack_entries_newest_first_capped() {
         let dir = std::env::temp_dir().join(format!("markhor-stack-{}", std::process::id()));

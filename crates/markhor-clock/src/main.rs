@@ -1635,7 +1635,9 @@ impl Clock {
     fn draw_world(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         let w = self.w;
         let now = markhor_appkit::now_local();
-        // Local hero with analog face.
+        // Local hero with analog face. (No hero card: the
+        // retained hero node repaints its own background
+        // square over a card — proven in screenshot.)
         draw_analog(ctx, 92.0, 148.0, 62.0, now.h, now.mi, now.s, t);
         // v0.0.139: boxed hero lines (were unbounded
         // draw_text at fixed y; the date ink overlapped
@@ -1679,7 +1681,17 @@ impl Clock {
         let city_max = (self.cities.len() as i32 - city_visible_rows(self.h, &self.theme.metrics)).max(0);
         self.city_scroll = self.city_scroll.clamp(0, city_max);
         let mut y = CITY_TOP;
+        if !self.cities.is_empty() {
+            let visible = (self.cities.len() - self.city_scroll as usize).min(city_visible_rows(self.h, m) as usize) as i32;
+            let card_h = visible * city_pitch(m) + 12;
+            markhor_render::fill_rounded(ctx, 16.0, (CITY_TOP - 8) as f64, (w - 32) as f64, card_h as f64, 16.0, t.colors.c(&t.colors.surface));
+        }
         for (i, c) in self.cities.clone().iter().enumerate().skip(self.city_scroll as usize) {
+            if i > self.city_scroll as usize {
+                markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.45));
+                ctx.rectangle(84.0, (y - 4) as f64, (w - 116) as f64, 1.0);
+                let _ = ctx.fill();
+            }
             if self.tracker.state(&self.prev_hits, &format!("cityrow:{}", i)).hovered {
                 markhor_render::fill_rounded(ctx, 16.0, y as f64, (w - 32) as f64, 44.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
             }

@@ -148,6 +148,20 @@ pub struct Metrics {
     pub traffic_diameter: i32,
     pub traffic_gap: i32,
     pub traffic_margin: i32,
+    /// Window-controls customisation (owner item 27),
+    /// metrics.toml keys, live-applied by markhor-wm:
+    /// window_controls_side = "left" | "right"
+    /// window_controls_style = "traffic" | "square"
+    /// window_control_close_color / _min_color /
+    /// _max_color = "#rrggbb" ("" = theme traffic colour).
+    pub window_controls_side: String,
+    pub window_controls_style: String,
+    /// window_controls_order = "close,minimise,maximise" (any permutation;
+    /// empty/invalid = side default). metrics.toml, live.
+    pub window_controls_order: String,
+    pub window_control_close_color: String,
+    pub window_control_min_color: String,
+    pub window_control_max_color: String,
     pub menu_radius: f64,
     pub menu_item_height: i32,
     pub menu_font_size: f64,
@@ -1321,6 +1335,12 @@ impl Default for Metrics {
             traffic_diameter: 12,
             traffic_gap: 8,
             traffic_margin: 20,
+            window_controls_side: "left".into(),
+            window_controls_style: "traffic".into(),
+            window_controls_order: String::new(),
+            window_control_close_color: String::new(),
+            window_control_min_color: String::new(),
+            window_control_max_color: String::new(),
             menu_radius: 8.0,
             menu_item_height: 26,
             menu_font_size: 11.0,
@@ -1942,18 +1962,38 @@ impl Theme {
         let mut apply = |map: &MetricsFile| {
             // One key at a time (S17-001 family): one mistyped
             // token must not silently discard every other
-            // hand-edited metric in the file.
+            // hand-edited metric in the file. Fast path first
+            // (2026-12-30 speed round): serialise the ~200-field
+            // Metrics ONCE and deserialise once with every key
+            // applied — the old shape serialised+deserialised
+            // the whole struct per key, and metrics() runs at
+            // every component start / theme poll / XSETTINGS
+            // publish. Only a file with a bad token pays the
+            // per-key isolation loop.
+            let base = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
+            let mut obj = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null).as_object().cloned().unwrap_or_default();
             for (k, v) in map {
-                let cur = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
-                let mut obj = cur.as_object().cloned().unwrap_or_default();
                 obj.insert(k.clone(), v.clone());
-                match serde_json::from_value::<Metrics>(serde_json::Value::Object(obj)) {
-                    Ok(nm) => m = nm,
-                    Err(e) => {
-                        let line = format!(
-                            "CONFIG_ERROR metrics token {:?} ignored: {}", k, e);
-                        eprintln!("[markhor-theme] {}", line);
-                        markhor_core::log("markhor-theme", &line);
+            }
+            match serde_json::from_value::<Metrics>(serde_json::Value::Object(obj)) {
+                Ok(nm) => m = nm,
+                Err(_) => {
+                    for (k, v) in map {
+                        let mut obj = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null).as_object().cloned().unwrap_or_default();
+                        obj.insert(k.clone(), v.clone());
+                        match serde_json::from_value::<Metrics>(
+                            serde_json::Value::Object(obj)) {
+                            Ok(nm) => {
+                                // Keep earlier good keys: rebase.
+                                m = nm;
+                            }
+                            Err(e) => {
+                                let line = format!(
+                                    "CONFIG_ERROR metrics token {:?} ignored: {}", k, e);
+                                eprintln!("[markhor-theme] {}", line);
+                                markhor_core::log("markhor-theme", &line);
+                            }
+                        }
                     }
                 }
             }

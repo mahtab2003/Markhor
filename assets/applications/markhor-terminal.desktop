@@ -2,10 +2,11 @@
 Type=Application
 Name=Terminal
 Comment=Mac-styled terminal (xfce4-terminal)
-Exec=markhor-terminal
+Exec=markhor-terminal %f
 Icon=markhor-terminal
 Terminal=false
 Categories=System;TerminalEmulator;
+MimeType=inode/directory;
 StartupWMClass=xfce4-terminal
 Actions=SplitHorizontal;SplitVertical;
 

@@ -344,12 +344,16 @@ fn gray_aa(ctx: &cairo::Context) {
 /// from the top edge and 3 px from the bottom (owner: "text
 /// is too down"). The shared appkit button was never wrong;
 /// this call site bypassed it.
-fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, dnd_on: bool) {
+fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, dnd_on: bool, total: usize) {
     gray_aa(ctx);
     markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
-    let (bx, by, bw, bh) = clear_all_rect(ctx, m);
-    markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.8));
-    markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, bh as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Clear All", true);
+    // Clear All only when there is something to clear;
+    // otherwise the header carries the count/hint instead.
+    if total > 0 {
+        let (bx, by, bw, bh) = clear_all_rect(ctx, m);
+        markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.8));
+        markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, bh as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "Clear All", true);
+    }
     if dnd_on {
         markhor_render::draw_text(ctx, 18.0, 44.0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.accent), "Do Not Disturb is on — banners are held");
     }
@@ -1146,7 +1150,7 @@ impl Daemon {
         };
         let header_version = {
             let mut v = VersionBuilder::new();
-            v.u64(self.theme.generation).bool(dnd_on);
+            v.u64(self.theme.generation).bool(dnd_on).u64(total as u64);
             v.finish()
         };
         let mut specs: Vec<NodeSpec> = vec![
@@ -1222,16 +1226,22 @@ impl Daemon {
                     ctx.rectangle(0.0, 0.0, 1.0, h as f64);
                     let _ = ctx.fill();
                 }
-                2 => paint_center_header(ctx, &m, &t, dnd_on),
+                2 => paint_center_header(ctx, &m, &t, dnd_on, total),
                 3 => {
                     // Designed empty state, node-local (origin
                     // y=74): centred glyph + caption.
                     let ccy = (h as f64) / 2.0 - 60.0 - CENTER_TOP as f64;
+                    // Tinted disc behind the white bell glyph
+                    // (white-on-light was invisible).
+                    ctx.arc(w as f64 / 2.0, ccy + 28.0, 36.0, 0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, t.colors.c(&t.colors.accent).with_alpha(0.22));
+                    let _ = ctx.fill();
                     icons.draw_icon(ctx, "notification-empty", "", (w as f64 - 56.0) / 2.0, ccy, 56.0);
                     let mut fo = cairo::FontOptions::new().unwrap();
                     fo.set_antialias(cairo::Antialias::Gray);
                     ctx.set_font_options(&fo);
                     markhor_render::draw_text_box(ctx, 0.0, ccy + 68.0, w as f64, &m.font_family, m.font_size + 1.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "No notifications", true);
+                    markhor_render::draw_text_multiline(ctx, 40.0, ccy + 96.0, (w - 80) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "New notifications will appear here.", 2, true);
                 }
                 4 => {
                     // Scrollbar thumb (v0.0.8 tokens; v0.0.67
@@ -1927,7 +1937,7 @@ mod tests {
                 .with_alpha(m.effective_translucency_alpha()));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
-            paint_center_header(&ctx, &m, &t, true);
+            paint_center_header(&ctx, &m, &t, true, 1);
             button = clear_all_rect(&ctx, &m);
             let mut icons = markhor_render::IconCache::new(&t.icon_theme);
             let mut y = CENTER_TOP;

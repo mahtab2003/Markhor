@@ -55,15 +55,29 @@ while [ $# -gt 0 ]; do
             WORKDIR=$1
             ;;
         -h|--help)
-            echo "Usage: markhor-terminal [--split|--split-vertical] [--plain] [--working-directory=DIR]"
+            echo "Usage: markhor-terminal [--split|--split-vertical] [--plain] [--working-directory=DIR] [FOLDER|FILE]"
             echo "  Default: split-capable window (Ctrl+Alt+D side by side, Ctrl+Alt+E stacked;"
             echo "  Ctrl+Shift+T new tab, also split-capable; no in-window menubar)."
             echo "  --plain: single pane, no tmux (also MARKHOR_TERMINAL_NO_TMUX=1); tabs stay plain."
             exit 0
             ;;
-        *)
+        -*)
             echo "markhor-terminal: unknown option: $1 (try --help)" >&2
             exit 2
+            ;;
+        *)
+            # Positional path (desktop entry %f / "Open Terminal
+            # Here"): a folder opens there; a file opens in its
+            # containing folder. Anything else is an error, not
+            # silently ignored.
+            if [ -d "$1" ]; then
+                WORKDIR=$1
+            elif [ -f "$1" ]; then
+                WORKDIR=$(dirname -- "$1")
+            else
+                echo "markhor-terminal: no such file or folder: $1" >&2
+                exit 2
+            fi
             ;;
     esac
     shift
@@ -89,6 +103,14 @@ fi
 
 CONF=/usr/share/markhor/terminal/markhor.tmux.conf
 [ -f "$CONF" ] || CONF="$(dirname "$0")/markhor.tmux.conf"
+# Absolute paths only below: the shell/tmux command runs in
+# the target working directory, so a relative dev-tree path
+# (assets/terminal/markhor.tmux.conf) would not resolve there
+# — proven 2026-12-30 opening the terminal in another folder:
+# tmux fell back to its stock green status bar.
+case "$CONF" in /*) ;; *) CONF="$PWD/$CONF" ;; esac
+case "${ZDOTDIR:-}" in ""|/*) ;; *) ZDOTDIR="$PWD/$ZDOTDIR"; export ZDOTDIR ;; esac
+case "${RC:-}" in ""|/*) ;; *) RC="$PWD/$RC"; SHELL_CMD="bash --rcfile $RC -i" ;; esac
 
 # --- New-tab shell (xfce4-terminal custom command) ---
 # Runs INSIDE the new tab: no window of its own. Same tmux
@@ -138,8 +160,49 @@ if ! command -v xfce4-terminal >/dev/null 2>&1; then
     exit 1
 fi
 
+# --- Balanced per-window styling (2026-12-30) ---
+# xfce4-terminal has NO --config-dir and >= 1.1 reads the
+# xfconf channel served by the shared xfconfd, so styling via
+# config files would mean writing the user's own
+# ~/.config/xfce4/terminal + xfconf (+ GTK css for padding) —
+# exactly the overwrite the owner rejected. This wrapper
+# therefore writes NO config at all: colours/font/geometry
+# ride per-window CLI flags, which affect only this window.
+# Profile: terminal.toml `profile = "basic"|"pro"` wins, else
+# the desktop theme mode (light -> Basic, otherwise Pro).
+# Palette/cursor/selection live in basic/pro.terminalrc and
+# apply only where core's guarded profile apply is allowed
+# (fresh account / explicit opt-in / Markhor-managed file).
+PROFILE=""
+if [ -f "$TCFG" ]; then
+    PROFILE=$(sed -n 's/^[[:space:]]*profile[[:space:]]*=[[:space:]]*"\(basic\|pro\)".*/\1/p' "$TCFG" | head -n 1)
+fi
+if [ -z "$PROFILE" ]; then
+    THEME_TOML="${XDG_CONFIG_HOME:-$HOME/.config}/markhor/theme.toml"
+    if [ -f "$THEME_TOML" ] && grep -Eq '^[[:space:]]*mode[[:space:]]*=[[:space:]]*"light"' "$THEME_TOML"; then
+        PROFILE=basic
+    else
+        PROFILE=pro
+    fi
+fi
+# Font: JetBrains Mono when a font file is present (cheap glob,
+# no fc-list startup probe), else DejaVu Sans Mono.
+TERM_FONT="DejaVu Sans Mono 12"
+for f in /usr/share/fonts/*/*JetBrains* /usr/share/fonts/*/*/*JetBrains* \
+         "$HOME"/.local/share/fonts/*JetBrains* "$HOME"/.fonts/*JetBrains*; do
+    [ -e "$f" ] && { TERM_FONT="JetBrains Mono 12"; break; }
+done
+if [ "$PROFILE" = basic ]; then
+    TERM_FG=#1d1d1f; TERM_BG=#fbfbfd
+else
+    TERM_FG=#f5f5f7; TERM_BG=#141419
+fi
+echo "MARKHOR_TERMINAL_PROFILE profile=$PROFILE font=\"$TERM_FONT\" fg=$TERM_FG bg=$TERM_BG config_writes=none"
+
 # xfce4-terminal arguments shared by every window path.
-set -- --disable-server "$MENUBAR_FLAG"
+set -- --disable-server "$MENUBAR_FLAG" --hide-toolbar --hide-scrollbar \
+    --geometry=110x32 --font="$TERM_FONT" \
+    --color-text="$TERM_FG" --color-bg="$TERM_BG"
 [ -n "$WORKDIR" ] && set -- "$@" --working-directory="$WORKDIR"
 STARTDIR=${WORKDIR:-$PWD}
 # Single-quote STARTDIR for the tmux command string that

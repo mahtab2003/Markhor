@@ -268,6 +268,82 @@ pub fn search_files_deadline(
     (out, truncated)
 }
 
+/// Minder recursive search (owner verdict 2026-12-30 #16):
+/// like search_files_deadline but FOLDERS match too (the old
+/// walk only ever matched files, so a folder whose name
+/// matched the query never appeared and could not be opened
+/// from results), and hidden entries follow the caller's
+/// show-hidden setting instead of being unconditionally
+/// excluded. Symlinks are not descended (cycle safety);
+/// build/cache dirs are skipped unless hidden files are
+/// shown AND the dir is not a known build dir. Ranked by
+/// match_rank, folders first within a rank. Returns
+/// (hits, truncated-by-deadline-or-cap).
+pub fn search_tree(
+    base: &std::path::Path,
+    query: &str,
+    limit: usize,
+    show_hidden: bool,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<std::path::PathBuf>, bool) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+    let mut visited = 0usize;
+    let mut truncated = false;
+    while let Some(dir) = stack.pop() {
+        if out.len() >= 1000 || visited > 60000 {
+            truncated = true;
+            break;
+        }
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                truncated = true;
+                break;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let hidden = name.starts_with('.') && name.len() > 1;
+            if hidden && !show_hidden {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry.file_type().ok();
+            let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
+            let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
+            if name.to_lowercase().contains(&q) {
+                out.push(path.clone());
+            }
+            if is_dir && !is_symlink
+                && !["target", "node_modules", ".git"].contains(&name.as_str())
+            {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let key = |p: &std::path::PathBuf| {
+            match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
+                .unwrap_or((9, 0, String::new()))
+        };
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| b.is_dir().cmp(&a.is_dir()))
+            .then_with(|| a.cmp(b))
+    });
+    if out.len() > limit {
+        truncated = true;
+    }
+    out.truncate(limit);
+    (out, truncated)
+}
+
 /// Notes search (2026-12-20 audit S6-016): notes are Markdown
 /// under ~/.local/share/markhor/notes (folders = subdirs,
 /// dot-dirs are app state). Match the file/title name OR the
@@ -921,5 +997,33 @@ mod tests {
         // No deadline: not truncated.
         let (_, truncated) = search_files_deadline(&home, "zzz-no-match", 5, None);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn search_tree_matches_folders_and_nested_files() {
+        // Owner #16: recursive Minder search must surface a
+        // matching FOLDER (old search_files never did) and
+        // deeply nested files; hidden follows the toggle.
+        let dir = std::env::temp_dir().join(format!("markhor-tree-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Projects/Deep/Nested")).unwrap();
+        std::fs::create_dir_all(dir.join("zebra-folder")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden-dir")).unwrap();
+        std::fs::write(dir.join("Projects/Deep/Nested/zebra-report.txt"), "x").unwrap();
+        std::fs::write(dir.join("zebra-folder/inside.txt"), "x").unwrap();
+        std::fs::write(dir.join(".zebra-hidden.txt"), "x").unwrap();
+        std::fs::write(dir.join(".hidden-dir/zebra-in-hidden.txt"), "x").unwrap();
+        let (hits, truncated) = search_tree(&dir, "zebra", 50, false, None);
+        assert!(!truncated);
+        assert!(hits.contains(&dir.join("zebra-folder")), "{hits:?}");
+        assert!(hits.contains(&dir.join("Projects/Deep/Nested/zebra-report.txt")), "{hits:?}");
+        assert!(!hits.iter().any(|p| p.to_string_lossy().contains("hidden")), "{hits:?}");
+        let (hits, _) = search_tree(&dir, "zebra", 50, true, None);
+        assert!(hits.contains(&dir.join(".zebra-hidden.txt")), "{hits:?}");
+        assert!(hits.contains(&dir.join(".hidden-dir/zebra-in-hidden.txt")), "{hits:?}");
+        // Case-insensitive, empty query is no search.
+        assert!(!search_tree(&dir, "ZEBRA", 50, false, None).0.is_empty());
+        assert!(search_tree(&dir, "  ", 50, false, None).0.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

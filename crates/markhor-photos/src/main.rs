@@ -2178,6 +2178,20 @@ fn histogram_bins(img: &cairo::ImageSurface) -> [u32; 32] {
     bins
 }
 
+/// Image files named on the command line (desktop entry %F /
+/// Files double-click, 2026-12-30: Music could not be opened
+/// from Files and Photos had no file-arg path at all).
+/// Existing files with a supported extension only; flags and
+/// folders are not photos (a folder arg is handled by caller).
+fn arg_photos(args: &[String]) -> Vec<PathBuf> {
+    args.iter().skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| p.is_file()
+            && p.extension().map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false))
+        .collect()
+}
+
 fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 4 {
         return;
@@ -3648,7 +3662,8 @@ impl Photos {
         markhor_render::draw_text_box(ctx, gx as f64, 14.0, title_max, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &title, false);
         markhor_render::draw_text_box_vcenter(ctx, items_x, 10.0, (search_x as f64 - items_x - m.spacing_md as f64).max(0.0), 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &items, false);
         markhor_appkit::text_field(ctx, &mut self.hits, search_x, 10, search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search name or date", "field:search", m, t);
-        markhor_appkit::button(ctx, &mut self.hits, w - 14 - show_w, 11, show_w, "Slideshow", false, "slideshow", m, t);
+        markhor_appkit::button_state(ctx, &mut self.hits, w - 14 - show_w, 11, show_w, "Slideshow", false, "slideshow",
+            markhor_appkit::ControlState { disabled: self.photos.is_empty(), ..Default::default() }, m, t);
         if self.photos.is_empty() {
             // v0.0.188: pane-bounded empty state
             // (photos_empty_geom; exact at 980).
@@ -3666,7 +3681,14 @@ impl Photos {
             } else {
                 ("No Photos", "Add a folder with pictures to see them here.")
             };
-            markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", empty_title, empty_hint, g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, m, t);
+            markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", empty_title, empty_hint, g.cx as f64, h as f64 / 2.0 - 44.0, g.w as f64, m, t);
+            if !self.trash_view {
+                // 2026-12-30: empty state carries its CTAs
+                // (same wired actions as the sidebar footer).
+                let bw = 148;
+                markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, h / 2 + 52, bw, "Import Photos", true, "import", m, t);
+                markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, h / 2 + 52, bw, "Add Folder", false, "folder:add", m, t);
+            }
             self.sb_max = 0;
             self.sb_geom = None;
             return;
@@ -5287,6 +5309,18 @@ fn main() {
         hits_log: String::new(),
     };
     app.rescan();
+    // File arguments open in the viewer (first file shown,
+    // the rest join the grid so prev/next walks them).
+    let opened = arg_photos(&args);
+    if !opened.is_empty() {
+        println!("PHOTOS_ARG_OPEN inputs={}", opened.len());
+        for p in opened.iter().rev() {
+            if !app.photos.contains(p) {
+                app.photos.insert(0, p.clone());
+            }
+        }
+        app.viewing = app.photos.iter().position(|p| p == &opened[0]);
+    }
     app.draw();
         // Item N5: publish the global-menu tree to the panel.
     let menubar: markhor_appkit::appmenu::Menus = vec![
@@ -5634,6 +5668,21 @@ println!("PHOTOS_READY photos={}", app.photos.len());
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn arg_photos_filters_to_existing_images() {
+        let dir = std::env::temp_dir().join(format!("markhor-photos-arg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("a.JPG");
+        let txt = dir.join("b.txt");
+        std::fs::write(&img, b"x").unwrap();
+        std::fs::write(&txt, b"x").unwrap();
+        let args = vec!["markhor-photos".into(), "--flag".into(),
+            img.to_string_lossy().into(), txt.to_string_lossy().into(),
+            dir.to_string_lossy().into(), "/nonexistent/c.png".into()];
+        assert_eq!(arg_photos(&args), vec![img]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn viewer_toolbar_equal_buttons() {

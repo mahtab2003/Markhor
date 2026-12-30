@@ -2,7 +2,8 @@
 Type=Application
 Name=Photos
 Comment=Browse your picture library
-Exec=markhor-photos
+Exec=markhor-photos %F
 Icon=markhor-photos
 Terminal=false
-Categories=Graphics;Viewer;
+Categories=Graphics;Viewer;Photography;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/x-ms-bmp;image/webp;image/x-canon-cr2;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;

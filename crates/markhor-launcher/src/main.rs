@@ -341,6 +341,25 @@ fn spot_paint_card(
     markhor_render::stroke_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
 }
 
+/// Owner #13: Moonlight header geometry. The card top is
+/// y=6 and the separator y=58+delta, so the header band
+/// centre is 32+delta/2. The old paint ink-centred the text
+/// in box (8, 44+delta) — centre 30+delta/2, already 2 px
+/// high — and ink-centring cap-height placeholder text
+/// ("Moonlight Search", no descenders) sat it higher still
+/// and made the baseline jump when typing started. macOS
+/// centres by font metrics: baseline = band centre +
+/// (ascent-descent)/2, identical for placeholder and query.
+fn spot_header_centre(m: &markhor_theme::Metrics) -> f64 {
+    32.0 + spot_font_delta(m) as f64 / 2.0
+}
+fn spot_header_baseline(m: &markhor_theme::Metrics, ascent: f64, descent: f64) -> f64 {
+    // -1 optical: pure metric centring measured +2.0 px
+    // ink-centre vs band centre in the Xvfb screenshot
+    // (was -2.5 px before); -1 lands it at ~+1.
+    spot_header_centre(m) + (ascent - descent) / 2.0 - 1.0
+}
+
 /// Moonlight query header in card coordinates.
 fn spot_paint_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pw: i32, query: &str) {
     // Grayscale AA: header/row text lives on a transparent
@@ -357,9 +376,29 @@ fn spot_paint_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markh
     } else {
         t.colors.c(&t.colors.text)
     };
-    // Item M1: query ink centred in the header band.
+    // Owner #13: metric-centred baseline in the true band
+    // (see spot_header_baseline), magnifier at the left like
+    // macOS Spotlight, caret after a typed query.
     let delta = spot_font_delta(m) as f64;
-    markhor_render::draw_text_vcenter(ctx, 28.0, 8.0, 44.0 + delta, &m.font_family, m.font_size + 7.0, markhor_render::Weight::Normal, col, &shown);
+    let centre = spot_header_centre(m);
+    let size = m.font_size + 7.0;
+    // Magnifier: ring + handle, centred on the band.
+    let ink = t.colors.c(&t.colors.text_secondary);
+    markhor_render::set(ctx, ink);
+    ctx.set_line_width(2.0);
+    ctx.arc(34.0, centre - 1.0, 7.0, 0.0, std::f64::consts::TAU);
+    let _ = ctx.stroke();
+    ctx.move_to(39.0, centre + 4.0);
+    ctx.line_to(44.0, centre + 9.0);
+    let _ = ctx.stroke();
+    let (_, _, _, _, baseline_rel, ascent, descent) =
+        markhor_render::text_ink(ctx, &m.font_family, size, markhor_render::Weight::Normal, &shown);
+    let baseline = spot_header_baseline(m, ascent, descent);
+    let text_x = 56.0;
+    let tw = markhor_render::draw_text(ctx, text_x, baseline - baseline_rel, &m.font_family, size, markhor_render::Weight::Normal, col, &shown);
+    if !query.is_empty() {
+        markhor_render::fill_rounded(ctx, text_x + tw + 2.0, baseline - ascent, 1.5, ascent + descent, 0.75, t.colors.c(&t.colors.accent));
+    }
     markhor_render::fill_rounded(ctx, 16.0, 58.0 + delta, (pw - 32) as f64, 1.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.7));
 }
 
@@ -1059,8 +1098,14 @@ impl Launcher {
                     } else {
                         t.colors.c(&t.colors.text)
                     };
-                    let (_, th) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &shown);
-                    markhor_render::draw_text_box(ctx, 0.0, (30.0 - th) / 2.0, pill_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown, true);
+                    // Owner #13 class: metric-centred baseline
+                    // in the 30 px pill (was line-height box
+                    // centring, placeholder sat high).
+                    let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &shown);
+                    let (_, _, _, _, baseline_rel, ascent, descent) =
+                        markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &shown);
+                    let baseline = 15.0 + (ascent - descent) / 2.0;
+                    markhor_render::draw_text(ctx, (pill_w as f64 - tw) / 2.0, baseline - baseline_rel, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown);
                 }
                 3 => {
                     // Search with no matches (v0.0.16 R3).
@@ -2815,6 +2860,23 @@ mod tests {
         assert!(!markhor_core::apps::exe_exists("no-such-binary-xyz"));
         // S6-021: toggle contents are part of the cache key.
         assert!(spot_cache_key("zebra").ends_with("zebra"));
+    }
+
+    #[test]
+    fn moonlight_header_metric_centred() {
+        // Owner #13: band is card-top 6 .. separator 58+delta;
+        // centre 32+delta/2 (old ink box centre was 30+delta/2,
+        // 2 px high before ink-vs-metric error). Baseline from
+        // font metrics, same for placeholder and typed text.
+        let m = markhor_theme::Metrics::default();
+        assert_eq!(spot_header_centre(&m), 32.0);
+        // ascent 17, descent 4 (18px font approx): baseline
+        // 32 + 6.5 = 38.5; cap ink (~13) spans 25.5..38.5,
+        // ink centre 32 = band centre exactly.
+        assert_eq!(spot_header_baseline(&m, 17.0, 4.0), 37.5);
+        let mut big = markhor_theme::Metrics::default();
+        big.font_size = 15.0;
+        assert_eq!(spot_header_centre(&big), 34.0);
     }
 
     #[test]

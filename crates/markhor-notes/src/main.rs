@@ -2742,7 +2742,7 @@ impl Notes {
                 } else if !self.query.text.is_empty() {
                     ("No Results", "No note title or body matches your search.")
                 } else {
-                    ("No Notes", "Click New Note to write your first note.")
+                    ("No Notes", "Your notes will appear here.")
                 };
                 markhor_render::draw_text_multiline(
                     &ctx,
@@ -2879,12 +2879,22 @@ impl Notes {
                     &mut self.icons,
                     "accessories-text-editor",
                     "No Notes",
-                    "Click New Note to write your first note.",
+                    "Write your first note \u{2014} it saves as you type.",
                     g.cx as f64,
-                    h as f64 / 2.0 - 20.0,
+                    h as f64 / 2.0 - 44.0,
                     g.w as f64,
                     &m,
                     &t,
+                );
+                // 2026-12-30 substance pass: the empty state
+                // carries its own CTA (same wired "new"
+                // action as the sidebar button), centred on
+                // the 16/20 spacing scale under the hint.
+                let cta_w = markhor_appkit::button_width(&ctx, "+  New Note", &m).max(148);
+                markhor_appkit::button(
+                    &ctx, &mut self.hits,
+                    g.cx - cta_w / 2, h / 2 + 52, cta_w,
+                    "+  New Note", true, "new", &m, &t,
                 );
             } else {
                 // Format toolbar: natural widths, wrapping to a

@@ -1,15 +1,39 @@
-# Markhor macOS Terminal profile "Basic" (v0.0.10) — white
-# background, dark text. Placeholders as in pro.terminalrc
-# (see that file for the xfconf/terminalrc note, v0.0.54).
+# Markhor Terminal profile "Basic" — warm white, dark ink,
+# blue cursor/selection. Balanced (2026-12-30): neither stark
+# white nor grey-washed; a full 16-colour palette tuned for
+# light backgrounds so ls/diff/syntax colours stay readable.
+# Placeholders as in pro.terminalrc (see that file).
 [Configuration]
 ColorForeground=#1d1d1f
-ColorBackground=#ffffff
-ColorCursor=#1d1d1f
+ColorBackground=#fbfbfd
+ColorCursor=#0071e3
+ColorCursorForeground=#ffffff
+ColorCursorUseDefault=FALSE
+ColorBold=#000000
+ColorBoldUseDefault=FALSE
+ColorBoldIsBright=FALSE
+ColorSelection=#1d1d1f
+ColorSelectionBackground=#b9d9f8
+ColorSelectionUseDefault=FALSE
+ColorPalette=#24292f;#c92a2a;#1a7f37;#9a6700;#0550ae;#8250df;#0a7ea4;#d0d7de;#57606a;#e5534b;#2da44e;#bf8700;#0969da;#a371f7;#1b9aaa;#f6f8fa
+ColorUseTheme=FALSE
 Font=%FONT%
+FontAllowBold=TRUE
+CellWidthScale=1.05
+CellHeightScale=1.15
 BackgroundMode=TERMINAL_BACKGROUND_SOLID
 MiscCursorBlinks=%BLINK%
 CursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
+MiscCursorShape=TERMINAL_CURSOR_SHAPE_IBEAM
 ScrollingLines=10000
+ScrollingBar=TERMINAL_SCROLLBAR_NONE
 MiscMenubarDefault=%MENUBAR%
 MiscToolbarDefault=FALSE
 MiscConfirmClose=TRUE
+MiscDefaultGeometry=110x32
+MiscSlimTabs=TRUE
+MiscTabCloseButtons=TRUE
+MiscHighlightUrls=TRUE
+MiscMouseAutohide=TRUE
+MiscCopyOnSelect=FALSE
+TabActivityColor=#0071e3

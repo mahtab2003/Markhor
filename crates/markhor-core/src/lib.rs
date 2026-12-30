@@ -603,9 +603,17 @@ pub fn apply_terminal_profile_in(
     pad_px: i32,
     show_menubar: bool,
 ) -> String {
-    if terminal_profile_decision_in(home, xdg_config, opt_in)
-        == TerminalProfileDecision::PreserveExisting
-    {
+    // 2026-12-30 (owner: Markhor must never overwrite his
+    // Xfce/GTK/Qt/terminal config): ONLY an explicit
+    // opt-in writes these files. Fresh/Managed used to
+    // write too — a profile created on a fresh account
+    // still lands in ~/.config/xfce4 + gtk-3.0 and then
+    // styles his later Xfce session, which is exactly
+    // the cross-session pollution he ordered removed.
+    // Theme application is session-scoped (XSETTINGS +
+    // Markhor's own theme dir); the terminal profile is
+    // the one deliberate exception, behind consent.
+    if !opt_in {
         return String::new();
     }
     let tmpl_path = asset_terminal_dir.join(format!("{}.terminalrc", profile));
@@ -1830,6 +1838,15 @@ pub mod apps {
         /// the user explicitly picks a file for.
         pub only_show_in: Vec<String>,
         pub not_show_in: Vec<String>,
+        /// DBusActivatable=true (2026-12-30 owner verdict:
+        /// opening apps "often doesn't load at all"): the
+        /// spec launch route is org.freedesktop.Application
+        /// .Activate on the session bus, NOT the Exec line —
+        /// GNOME Software/Text Editor/gedit declare it, and
+        /// running their Exec directly can exit 0 having
+        /// only forwarded to a service that never shows a
+        /// window when no session bus activation happened.
+        pub dbus_activatable: bool,
     }
 
     impl AppEntry {
@@ -1852,6 +1869,7 @@ pub mod apps {
                 mime_types: Vec::new(),
                 only_show_in: Vec::new(),
                 not_show_in: Vec::new(),
+                dbus_activatable: false,
             }
         }
 
@@ -2061,6 +2079,114 @@ pub mod apps {
     /// desktop notification through notify-send (markhor-notify
     /// records it in history). Silent failure is the defect
     /// item N3 exists to kill.
+    /// Watch a just-spawned app for an early death
+    /// (2026-12-30 owner verdict (1): double-click "often
+    /// doesn't load at all"). spawn() succeeding only means
+    /// fork+exec worked; the app can still die in its first
+    /// seconds (missing library, bad config, no session
+    /// bus) and stderr went to /dev/null, so the click
+    /// looked dead with no error anywhere. The watcher
+    /// drains stderr (capped tail kept, pipe never fills)
+    /// and, on a non-zero exit within 4 s, surfaces the
+    /// last stderr line via log + notification. Exit 0
+    /// early is NOT a failure: single-instance apps
+    /// (Firefox, GTK GApplication) forward to the running
+    /// instance and exit 0. The thread also reaps the
+    /// child, so launches stop leaving zombies in the
+    /// Dock/launcher for the session's lifetime.
+    fn watch_launch(
+        mut child: std::process::Child,
+        component: String,
+        name: String,
+    ) {
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut tail = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                use std::io::Read;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if tail.len() > 4096 {
+                                let cut = tail.len() - 4096;
+                                tail.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+            let status = child.wait();
+            let early = started.elapsed() < std::time::Duration::from_secs(4);
+            if early {
+                if let Ok(st) = status {
+                    if !st.success() {
+                        let last = tail.lines().rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("exited immediately")
+                            .trim().chars().take(240).collect::<String>();
+                        report_launch_failure(&component, &name,
+                            &format!("{} ({})", last, st));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Spawn argv with stderr piped into watch_launch.
+    /// Returns the pid; spawn errors are the caller's to
+    /// report (they are synchronous and exact).
+    fn spawn_watched(
+        argv: &[String],
+        workdir: Option<&str>,
+        component: &str,
+        name: &str,
+    ) -> Result<u32, String> {
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        if let Some(wd) = workdir {
+            if !wd.is_empty() {
+                cmd.current_dir(wd);
+            }
+        }
+        let child = cmd.spawn()
+            .map_err(|e| format!("{}: {}", argv[0], e))?;
+        let pid = child.id();
+        watch_launch(child, component.to_string(), name.to_string());
+        Ok(pid)
+    }
+
+    /// D-Bus activation argv for a DBusActivatable entry:
+    /// org.freedesktop.Application.Activate (or Open with
+    /// files) on the bus name = desktop id, object path =
+    /// id with dots as slashes. Pure, unit-tested.
+    pub fn dbus_activate_argv(id: &str, files: &[String]) -> Vec<String> {
+        let path = format!("/{}", id.replace('.', "/").replace('-', "_"));
+        if files.is_empty() {
+            vec!["gdbus".into(), "call".into(), "--session".into(),
+                 "--dest".into(), id.to_string(),
+                 "--object-path".into(), path,
+                 "--method".into(),
+                 "org.freedesktop.Application.Activate".into(),
+                 "{}".into()]
+        } else {
+            let uris = files.iter()
+                .map(|f| format!("'{}'", f.replace('\'', "%27")))
+                .collect::<Vec<_>>().join(", ");
+            vec!["gdbus".into(), "call".into(), "--session".into(),
+                 "--dest".into(), id.to_string(),
+                 "--object-path".into(), path,
+                 "--method".into(),
+                 "org.freedesktop.Application.Open".into(),
+                 format!("[{}]", uris), "{}".into()]
+        }
+    }
+
     fn report_launch_failure(component: &str, name: &str, err: &str) {
         crate::log(component, &format!("LAUNCH_FAIL app={} error={}", name, err));
         let _ = std::process::Command::new("notify-send")
@@ -2095,25 +2221,27 @@ pub mod apps {
             if !exe_exists(&argv[0]) {
                 return Err(format!("{}: No such file or directory (os error 2)", argv[0]));
             }
+            // DBusActivatable: activate over the session
+            // bus when gdbus + a bus exist; the watcher
+            // reports a failed activation (gdbus exits
+            // non-zero with the reason on stderr) instead
+            // of the old silent Exec no-op. No bus/gdbus
+            // falls back to the Exec line.
+            if entry.dbus_activatable && !entry.terminal
+                && exe_exists("gdbus")
+                && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+            {
+                let argv = dbus_activate_argv(&entry.id, files);
+                return spawn_watched(&argv, None, component, &entry.name);
+            }
             let argv = if entry.terminal {
                 terminal_wrap(&argv)
                     .ok_or_else(|| "no terminal emulator available for a Terminal=true app".to_string())?
             } else {
                 argv
             };
-            let mut cmd = std::process::Command::new(&argv[0]);
-            cmd.args(&argv[1..])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if let Some(wd) = &entry.workdir {
-                if !wd.is_empty() {
-                    cmd.current_dir(wd);
-                }
-            }
-            cmd.spawn()
-                .map(|c| c.id())
-                .map_err(|e| format!("{}: {}", argv[0], e))
+            spawn_watched(&argv, entry.workdir.as_deref(),
+                          component, &entry.name)
         })();
         match attempt {
             Ok(pid) => {
@@ -2152,6 +2280,7 @@ pub mod apps {
         let mut hidden = false;
         let mut mime_types: Vec<String> = Vec::new();
         let (mut only_show_in, mut not_show_in) = (Vec::new(), Vec::new());
+        let mut dbus_activatable = false;
         let list = |v: &str| -> Vec<String> {
             v.split(';').map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty()).collect()
@@ -2191,6 +2320,7 @@ pub mod apps {
                     startup_wm_class = Some(v.to_string())
                 }
                 "MimeType" => mime_types = list(v),
+                "DBusActivatable" => dbus_activatable = v == "true",
                 "OnlyShowIn" => only_show_in = list(v),
                 "NotShowIn" => not_show_in = list(v),
                 "Hidden" | "NoDisplay" if v == "true" => hidden = true,
@@ -2222,6 +2352,7 @@ pub mod apps {
             mime_types,
             only_show_in,
             not_show_in,
+            dbus_activatable,
         }, hidden))
     }
 
@@ -2611,17 +2742,25 @@ pub mod apps {
     }
 
     /// Spawn an application's Exec line (detached).
+    /// Early non-zero exit is surfaced by watch_launch
+    /// (log + notification) — a raw argv has no display
+    /// name, so the program basename stands in.
     pub fn launch(exec: &[String]) -> bool {
         if exec.is_empty() {
             return false;
         }
-        std::process::Command::new(&exec[0])
-            .args(&exec[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+        let name = exec[0].rsplit('/').next().unwrap_or(&exec[0]).to_string();
+        match spawn_watched(exec, None, "markhor-launch", &name) {
+            Ok(pid) => {
+                crate::log("markhor-launch",
+                    &format!("LAUNCH_OK app={} pid={}", name, pid));
+                true
+            }
+            Err(e) => {
+                report_launch_failure("markhor-launch", &name, &e);
+                false
+            }
+        }
     }
 }
 
@@ -2877,7 +3016,12 @@ mod tests {
         let (rc, xml, css) = terminal_paths(&home, &home.join(".config"));
         assert_eq!(terminal_profile_decision_in(&home, &home.join(".config"), false),
                    TerminalProfileDecision::Fresh);
-        assert_eq!(apply_in(&home, &assets, false), "pro");
+        // 2026-12-30: fresh is NOT consent — no opt-in, no
+        // writes into xfce/gtk config at all.
+        assert_eq!(apply_in(&home, &assets, false), "");
+        assert!(!rc.exists() && !xml.exists() && !css.exists(),
+                "no cross-session config created without opt-in");
+        assert_eq!(apply_in(&home, &assets, true), "pro");
         let rc_text = std::fs::read_to_string(&rc).unwrap();
         assert!(rc_text.contains(TERMINAL_MANAGED_MARKER), "marker written: {rc_text}");
         assert!(rc_text.contains("Font=DejaVu Sans Mono 12"));
@@ -2888,7 +3032,7 @@ mod tests {
         assert_eq!(terminal_profile_decision_in(&home, &home.join(".config"), false),
                    TerminalProfileDecision::Managed);
         assert_eq!(apply_terminal_profile_in(
-            &home, &home.join(".config"), &assets, false, false,
+            &home, &home.join(".config"), &assets, true, false,
             "pro", "DejaVu Sans Mono", 12.0, 0.72, true, 4, false), "pro");
         let css_text = std::fs::read_to_string(&css).unwrap();
         assert_eq!(css_text.matches("markhor-terminal begin").count(), 1);
@@ -2929,6 +3073,18 @@ mod tests {
         assert_eq!(backups(&rc).len(), 1);
         assert_eq!(backups(&xml).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dbus_activate_argv_shapes() {
+        let a = apps::dbus_activate_argv("org.gnome.Software", &[]);
+        assert_eq!(a[4], "org.gnome.Software");
+        assert_eq!(a[6], "/org/gnome/Software");
+        assert!(a[8].ends_with(".Activate"));
+        let o = apps::dbus_activate_argv("org.gnome.TextEditor",
+            &["file:///tmp/a b.txt".to_string()]);
+        assert!(o[8].ends_with(".Open"));
+        assert_eq!(o[9], "['file:///tmp/a b.txt']");
     }
 
     #[test]
@@ -3113,6 +3269,16 @@ mod tests {
     }
 
     #[test]
+    fn custom_keybindings_parse_and_conflicts_safe() {
+        let text = "terminal = \"none\"\n[[binding]]\nkeys = \"Super+e\"\naction = \"command:markhor-files\"\n[[binding]]\nkeys = \"ctrl+alt+m\"\naction = \"mission-control\"\n[[binding]]\nkeys = \"bogus+\"\naction = \"command:x\"\n[[binding]]\nkeys = \"super+x\"\n";
+        let got = keybinds::parse_custom(text);
+        assert_eq!(got, vec![
+            ("command:markhor-files".to_string(), "Super+e".to_string()),
+            ("mission-control".to_string(), "ctrl+alt+m".to_string()),
+        ]);
+    }
+
+    #[test]
     fn prettify_class_names() {
         assert_eq!(apps::prettify_class("xfce4-terminal"), "Xfce4 Terminal");
         assert_eq!(apps::prettify_class("markhor-settings"), "Markhor Settings");
@@ -3283,25 +3449,91 @@ pub mod keybinds {
         ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2)
     }
 
+    /// Parse the free-form custom bindings (2026-12-30,
+    /// owner item 25): any number of
+    ///   [[binding]]
+    ///   keys = "Super+e"
+    ///   action = "command:markhor-files"   (or a named
+    ///   WM action id from ACTIONS, e.g. "mission-control")
+    /// Returns (action, keys) pairs in file order. Malformed
+    /// entries are skipped, never fatal; a chord that another
+    /// binding owns is resolved by the WM (first wins, logged
+    /// + notified), so conflicts cannot crash anything.
+    pub fn parse_custom(text: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut keys: Option<String> = None;
+        let mut action: Option<String> = None;
+        let mut flush = |keys: &mut Option<String>, action: &mut Option<String>, out: &mut Vec<(String, String)>| {
+            if let (Some(k), Some(a)) = (keys.take(), action.take()) {
+                if parse_binding(&k).is_some() && !a.is_empty() {
+                    out.push((a, k));
+                }
+            } else {
+                keys.take(); action.take();
+            }
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line == "[[binding]]" {
+                flush(&mut keys, &mut action, &mut out);
+                continue;
+            }
+            if line.starts_with('[') {
+                flush(&mut keys, &mut action, &mut out);
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                match k.trim() {
+                    "keys" | "key" | "binding" => keys = Some(val),
+                    "action" | "command" => {
+                        action = Some(if k.trim() == "command" && !val.starts_with("command:") {
+                            format!("command:{}", val)
+                        } else { val });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        flush(&mut keys, &mut action, &mut out);
+        out
+    }
+
     /// Effective bindings: defaults overlaid with the user's file.
+    /// Legacy flat form `action = "ctrl+alt+t"` still works;
+    /// `action = "none"` (or "") unbinds a default. Custom
+    /// [[binding]] entries overlay last: a named action
+    /// replaces its chord, `command:...` adds a new one.
     pub fn load() -> std::collections::BTreeMap<String, String> {
         let mut out: std::collections::BTreeMap<String, String> = ACTIONS
             .iter()
             .map(|a| (a.0.to_string(), a.2.to_string()))
             .collect();
         if let Ok(text) = std::fs::read_to_string(crate::config_file("keybindings.toml")) {
+            let mut in_custom = false;
             for line in text.lines() {
                 let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
+                if line.starts_with('[') {
+                    in_custom = line == "[[binding]]";
+                    continue;
+                }
+                if in_custom || line.is_empty() || line.starts_with('#') {
                     continue;
                 }
                 if let Some((k, v)) = line.split_once('=') {
                     let key = k.trim().to_string();
                     let val = v.trim().trim_matches('"').to_string();
-                    if out.contains_key(&key) && parse_binding(&val).is_some() {
-                        out.insert(key, val);
+                    if out.contains_key(&key) {
+                        if val.is_empty() || val.eq_ignore_ascii_case("none") {
+                            out.remove(&key);
+                        } else if parse_binding(&val).is_some() {
+                            out.insert(key, val);
+                        }
                     }
                 }
+            }
+            for (action, keys) in parse_custom(&text) {
+                out.insert(action, keys);
             }
         }
         out
@@ -3339,7 +3571,27 @@ pub mod keybinds {
     fn write_all(all: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
         let mut text = String::from("# Markhor global shortcuts — edited by Settings -> Keyboard -> Shortcuts.\n");
         for (k, v) in all {
+            if k.starts_with("command:") {
+                continue; // written back as [[binding]] below
+            }
             text.push_str(&format!("{} = \"{}\"\n", k, v));
+        }
+        // Preserve the user's custom [[binding]] entries: a
+        // Settings capture must never erase hand-written
+        // command bindings (owner item 25).
+        if let Ok(old) = std::fs::read_to_string(crate::config_file("keybindings.toml")) {
+            let mut keep = false;
+            for line in old.lines() {
+                if line.trim() == "[[binding]]" {
+                    keep = true;
+                } else if line.trim().starts_with('[') {
+                    keep = false;
+                }
+                if keep {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
         }
         std::fs::write(crate::config_file("keybindings.toml"), text)
             .map_err(|e| format!("writing keybindings.toml: {}", e))

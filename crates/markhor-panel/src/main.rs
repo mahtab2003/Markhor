@@ -480,6 +480,136 @@ struct Panel {
     confirm: Option<(Window, markhor_appkit::sheets::AlertSheet, i32, i32)>,
     /// S5-017 type-ahead buffer + last keystroke.
     type_buf: (String, std::time::Instant),
+    /// Owner #14: menu-open must be instant from cache.
+    /// (n_desktops, current_desktop) cached off the open
+    /// path (was: two get_property replies per build/open);
+    /// battery snapshot cached likewise (was: sysfs probe
+    /// on open); app-menu re-read scheduled AFTER the
+    /// dropdown is shown, applied in place if it changed
+    /// (was: window_class + apps scan + property fetch
+    /// blocking the click); .desktop rescan on a worker
+    /// (was: full scan on the UI thread when the stamp
+    /// changed).
+    desktops_cache: (u32, u32),
+    battery_cache: (i64, String),
+    menu_refresh_pending: bool,
+    apps_rx: Option<std::sync::mpsc::Receiver<(u64, Vec<markhor_core::apps::AppEntry>)>>,
+    /// Owner #14: dropdown geometry cache (was: pango
+    /// text_size per item on every show/draw/hover hit-test).
+    menu_geom_cache: std::cell::RefCell<Option<(u64, (i32, i32, i32, i32, i32))>>,
+}
+
+/// Owner 2026-12-30: panel position (Xfce-grade, mac-like
+/// default). Config: `position` in panel.toml
+/// (~/.config/markhor/panel.toml), one of
+/// "top" | "bottom" | "left" | "right"; missing/invalid =
+/// "top". Applied live on config change (mtime poll).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelPos {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl PanelPos {
+    fn parse(s: Option<&str>) -> PanelPos {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("bottom") => PanelPos::Bottom,
+            Some("left") => PanelPos::Left,
+            Some("right") => PanelPos::Right,
+            _ => PanelPos::Top,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            PanelPos::Top => "top",
+            PanelPos::Bottom => "bottom",
+            PanelPos::Left => "left",
+            PanelPos::Right => "right",
+        }
+    }
+    fn vertical(self) -> bool {
+        matches!(self, PanelPos::Left | PanelPos::Right)
+    }
+}
+
+/// Bar thickness: panel_height token horizontally; vertical
+/// bars need room for stacked glyphs/clock, so at least 44.
+fn panel_thickness(m: &markhor_theme::Metrics, pos: PanelPos) -> i32 {
+    if pos.vertical() {
+        m.panel_height.max(44)
+    } else {
+        m.panel_height
+    }
+}
+
+/// Bar window rect (x, y, w, h) for a position.
+fn panel_rect(pos: PanelPos, sw: i32, sh: i32, thick: i32) -> (i32, i32, i32, i32) {
+    match pos {
+        PanelPos::Top => (0, 0, sw, thick),
+        PanelPos::Bottom => (0, sh - thick, sw, thick),
+        PanelPos::Left => (0, 0, thick, sh),
+        PanelPos::Right => (sw - thick, 0, thick, sh),
+    }
+}
+
+/// _NET_WM_STRUT_PARTIAL (12 cardinals: left, right, top,
+/// bottom, left_start_y, left_end_y, right_start_y,
+/// right_end_y, top_start_x, top_end_x, bottom_start_x,
+/// bottom_end_x) reserving the bar's edge in the work area.
+fn panel_strut(pos: PanelPos, sw: i32, sh: i32, thick: i32) -> [u32; 12] {
+    let mut s = [0u32; 12];
+    match pos {
+        PanelPos::Top => {
+            s[2] = thick as u32;
+            s[8] = 0;
+            s[9] = (sw - 1).max(0) as u32;
+        }
+        PanelPos::Bottom => {
+            s[3] = thick as u32;
+            s[10] = 0;
+            s[11] = (sw - 1).max(0) as u32;
+        }
+        PanelPos::Left => {
+            s[0] = thick as u32;
+            s[4] = 0;
+            s[5] = (sh - 1).max(0) as u32;
+        }
+        PanelPos::Right => {
+            s[1] = thick as u32;
+            s[6] = 0;
+            s[7] = (sh - 1).max(0) as u32;
+        }
+    }
+    s
+}
+
+/// Dropdown card top-left for a menu anchored at `along`
+/// (x for top/bottom, y for left/right): below a top bar,
+/// above a bottom bar, right of a left bar, left of a
+/// right bar, clamped on-screen.
+fn dropdown_card_pos(
+    pos: PanelPos,
+    along: i32,
+    card_w: i32,
+    card_h: i32,
+    sw: i32,
+    sh: i32,
+    thick: i32,
+) -> (i32, i32) {
+    match pos {
+        PanelPos::Top => ((along + 2).clamp(2, (sw - card_w - 6).max(2)), thick + 4),
+        PanelPos::Bottom => (
+            (along + 2).clamp(2, (sw - card_w - 6).max(2)),
+            (sh - thick - 4 - card_h).max(2),
+        ),
+        PanelPos::Left => (thick + 4, along.clamp(2, (sh - card_h - 6).max(2))),
+        PanelPos::Right => (
+            (sw - thick - 4 - card_w).max(2),
+            along.clamp(2, (sh - card_h - 6).max(2)),
+        ),
+    }
 }
 
 /// Item P7 (v0.0.14): which items the menu bar shows, from
@@ -495,6 +625,7 @@ struct PanelItems {
     control_center: bool,
     clock_seconds: bool,
     clock_24h: bool,
+    position: PanelPos,
 }
 
 fn load_panel_items() -> PanelItems {
@@ -509,6 +640,7 @@ fn load_panel_items() -> PanelItems {
         control_center: get("show_control_center", true),
         clock_seconds: get("clock_seconds", false),
         clock_24h: get("clock_24h", true),
+        position: PanelPos::parse(v.get("position").and_then(|p| p.as_str())),
     }
 }
 
@@ -516,6 +648,19 @@ fn panel_toml_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(markhor_core::config_file("panel.toml"))
         .ok()
         .and_then(|m| m.modified().ok())
+}
+
+/// "Tue 8 Dec  21:37" -> ("21", "37") for the vertical bar.
+fn clock_hh_mm(clock: &str) -> (String, String) {
+    if let Some(i) = clock.find(':') {
+        let hh: String = clock[..i].chars().rev().take_while(|c| c.is_ascii_digit())
+            .collect::<Vec<_>>().into_iter().rev().collect();
+        let mm: String = clock[i + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !hh.is_empty() && !mm.is_empty() {
+            return (hh, mm);
+        }
+    }
+    (clock.to_string(), String::new())
 }
 
 fn now_clock(items: &PanelItems) -> String {
@@ -603,6 +748,61 @@ impl Panel {
         self.theme.metrics.panel_height
     }
 
+    fn pos(&self) -> PanelPos {
+        self.items_cfg.position
+    }
+
+    fn thickness(&self) -> i32 {
+        panel_thickness(&self.theme.metrics, self.pos())
+    }
+
+    /// Pointer root coords -> along-bar coordinate
+    /// (x horizontal, y vertical). Menu/status rects are
+    /// stored along-axis, so hit tests share one code path.
+    fn along(&self, root_x: i32, root_y: i32) -> i32 {
+        if self.pos().vertical() { root_y } else { root_x }
+    }
+
+    fn in_bar(&self, root_x: i32, root_y: i32) -> bool {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (x, y, w, h) = panel_rect(self.pos(), sw as i32, sh as i32, self.thickness());
+        root_x >= x && root_x < x + w && root_y >= y && root_y < y + h
+    }
+
+    /// Apply position/thickness/screen-size: move+resize the
+    /// bar window, rewrite struts (work area), close any
+    /// dropdown, repaint. Live on panel.toml change.
+    fn apply_position(&mut self) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (sw, sh) = (sw as i32, sh as i32);
+        let thick = self.thickness();
+        let (x, y, w, h) = panel_rect(self.pos(), sw, sh, thick);
+        if self.menu_win.is_some() {
+            self.close_dropdown();
+        }
+        let _ = self.conn.configure_window(
+            self.win,
+            &ConfigureWindowAux::new()
+                .x(x).y(y)
+                .width(w.max(1) as u32)
+                .height(h.max(1) as u32),
+        );
+        let strut = panel_strut(self.pos(), sw, sh, thick);
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE, self.win, self.atoms.net_wm_strut_partial,
+            AtomEnum::CARDINAL, &strut,
+        );
+        self.scene.invalidate_all();
+        self.menu_geom_cache.borrow_mut().take();
+        self.build_menus_cached();
+        self.draw_bar();
+        let _ = self.conn.flush();
+        println!("PANEL_POSITION pos={} rect={},{},{}x{} strut={:?}",
+            self.pos().name(), x, y, w, h, &strut[0..4]);
+        markhor_core::log("markhor-panel",
+            &format!("PANEL_POSITION pos={}", self.pos().name()));
+    }
+
     /// Item N5: re-read the focused app's published menu tree
     /// (_MARKHOR_APP_MENU) and resolve its .desktop id for About.
     fn refresh_app_menus(&mut self) {
@@ -662,26 +862,68 @@ impl Panel {
         }
     }
 
-    /// Cached .desktop scan (Batch B): re-stamp at most
-    /// every 2 s, rescan only when the stamp changed.
+    /// Cached .desktop scan. Owner #14: after the first
+    /// (startup) scan this NEVER scans on the UI thread —
+    /// a stale cache is returned instantly and a worker
+    /// re-stamps + rescans; poll_apps swaps the result in.
+    /// (Was: scan_stamp stat-ing every .desktop, plus a
+    /// full parse of all of them when it changed, on the
+    /// focus-change / menu-open path.)
     fn apps_cached(&mut self) -> Vec<markhor_core::apps::AppEntry> {
         let fresh = self.apps_cache.as_ref()
-            .map(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(2))
+            .map(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(30))
             .unwrap_or(false);
-        if !fresh {
-            let stamp = markhor_core::apps::scan_stamp();
-            let unchanged = self.apps_cache.as_ref()
-                .map(|(s0, _, _)| *s0 == stamp).unwrap_or(false);
-            if unchanged {
-                if let Some((_, at, _)) = &mut self.apps_cache {
-                    *at = std::time::Instant::now();
-                }
-            } else {
+        if !fresh && self.apps_rx.is_none() {
+            if self.apps_cache.is_none() {
+                // First ever: startup, before first paint.
+                let stamp = markhor_core::apps::scan_stamp();
                 self.apps_cache = Some((stamp, std::time::Instant::now(),
                     markhor_core::apps::scan()));
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.apps_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let stamp = markhor_core::apps::scan_stamp();
+                    let apps = markhor_core::apps::scan();
+                    let _ = tx.send((stamp, apps));
+                });
             }
         }
         self.apps_cache.as_ref().map(|(_, _, a)| a.clone()).unwrap_or_default()
+    }
+
+    fn poll_apps(&mut self) {
+        if let Some(rx) = &self.apps_rx {
+            if let Ok((stamp, apps)) = rx.try_recv() {
+                self.apps_cache = Some((stamp, std::time::Instant::now(), apps));
+                self.apps_rx = None;
+                println!("PANEL_APPS_RESCANNED");
+            }
+        }
+    }
+
+    /// Owner #14: refresh the off-open-path caches
+    /// (desktops, battery) and pre-warm the status-menu
+    /// SWR caches so the FIRST Wi-Fi/Bluetooth/Sound open
+    /// already has data instead of a "Scanning…" row while
+    /// nmcli/bluetoothctl/pactl run. Called at startup and
+    /// on the minute tick — never on menu open.
+    fn prewarm_caches(&mut self) {
+        let n = markhor_x11::get_cardinals(&self.conn, self.root,
+            self.atoms.net_number_of_desktops).first().copied().unwrap_or(1);
+        let cur = markhor_x11::get_cardinals(&self.conn, self.root,
+            self.atoms.net_current_desktop).first().copied().unwrap_or(0);
+        self.desktops_cache = (n, cur);
+        self.battery_cache = match markhor_core::probe::battery() {
+            markhor_core::probe::Probe::Available(v) => (
+                v.get("percent").and_then(|p| p.as_i64()).unwrap_or(-1),
+                v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            ),
+            markhor_core::probe::Probe::Unavailable(_) => (-1, String::new()),
+        };
+        self.wifi_cache.refresh_if_stale(fetch_wifi_nets);
+        self.bt_cache.refresh_if_stale(fetch_bt_devs);
+        self.sound_cache.refresh_if_stale(fetch_sound);
     }
 
     fn active_app_name(&mut self) {
@@ -800,10 +1042,9 @@ impl Panel {
     }
 
     fn build_menus_cached(&mut self) {
-        let n_desktops = markhor_x11::get_cardinals(&self.conn, self.root,
-            self.atoms.net_number_of_desktops).first().copied().unwrap_or(1);
-        let cur_desktop = markhor_x11::get_cardinals(&self.conn, self.root,
-            self.atoms.net_current_desktop).first().copied().unwrap_or(0);
+        // Owner #14: cached desktops (prewarm/PropertyNotify),
+        // no get_property replies on the build/open path.
+        let (n_desktops, cur_desktop) = self.desktops_cache;
         let key = format!("{}|{}|{}|{}|{}|{}|{}",
             self.active_win, self.active_name, self.active_desktop,
             self.theme.generation, n_desktops, cur_desktop,
@@ -915,8 +1156,7 @@ impl Panel {
         // a flat item per Space (the dropdown has no submenu
         // support; the count/current come from the WM's own
         // _NET properties, so they are always truthful).
-        let n_desktops = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_number_of_desktops).first().copied().unwrap_or(1);
-        let cur_desktop = markhor_x11::get_cardinals(&self.conn, self.root, self.atoms.net_current_desktop).first().copied().unwrap_or(0);
+        let (n_desktops, cur_desktop) = self.desktops_cache;
         let mut win_items = vec![
             Item { label: "Close".into(), action: "win-close".into(), enabled: self.active_win != 0 },
             Item { label: "Minimise".into(), action: "win-min".into(), enabled: self.active_win != 0 },
@@ -984,7 +1224,205 @@ impl Panel {
     /// the old whole-bar draw. A clock tick repaints and
     /// presents only the clock node; a focus change only the
     /// menus node. Node ids: 1 menus, 2 status, 3 clock.
+    /// Owner 2026-12-30: vertical (left/right) bar. Menus
+    /// stack from the top with rotated titles (Xfce-style),
+    /// status/CC/Moonlight/clock stack at the bottom.
+    /// Menu/status rects are along-axis (y), same fields the
+    /// horizontal bar uses for x.
+    fn draw_bar_vertical(&mut self) {
+        use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let _ = sw;
+        let sh = sh as i32;
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let pos = self.pos();
+        let thick = self.thickness();
+        let comp_off = markhor_x11::comp_off(&self.conn, self.root);
+        let bar_alpha = m.effective_panel_alpha(t.colors.surface_alpha);
+        let bar_col = bar_colour(
+            t.colors.c(&t.colors.surface), bar_alpha, comp_off,
+            if comp_off && bar_alpha < 1.0 {
+                markhor_theme::desktop_wallpaper_path(&t)
+                    .and_then(|p| markhor_render::image_average_rgb(&p))
+                    .or_else(|| {
+                        let c = t.colors.c(&t.colors.wallpaper_fallback);
+                        Some((c.0, c.1, c.2))
+                    })
+            } else { None });
+
+        // Bottom stack layout (along-axis y).
+        let mut ry = sh - m.panel_padding;
+        let clock_h = 48;
+        ry -= clock_h;
+        self.clock_rect = (ry, clock_h);
+        let clock_y = ry;
+        if self.items_cfg.spotlight {
+            ry -= 36;
+        }
+        self.spot_rect = if self.items_cfg.spotlight { (ry, 36) } else { (ry, 0) };
+        let spot_y = ry;
+        if self.items_cfg.control_center {
+            ry -= 40;
+        }
+        self.cc_rect = if self.items_cfg.control_center { (ry, 40) } else { (ry, 0) };
+        let cc_y = ry;
+        self.status_rects.clear();
+        let mut status_draw: Vec<(i32, i32, String, &'static str, bool)> = Vec::new();
+        for item in self.status_items.iter().rev() {
+            let ih = if item.kind == "battery" { 44 } else { 36 };
+            ry -= ih;
+            self.status_rects.push((ry, ih, item.kind.to_string()));
+            status_draw.push((ry, ih, item.label.clone(), item.kind, item.dim));
+        }
+
+        let version = {
+            let mut v = VersionBuilder::new();
+            v.u64(self.theme.generation).bool(comp_off)
+                .i32(thick).i32(sh).str(pos.name())
+                .f64(bar_col.0).f64(bar_col.1).f64(bar_col.2).f64(bar_col.3)
+                .i64(self.open_menu.map(|i| i as i64).unwrap_or(-1))
+                .str(self.dropdown_kind.as_deref().unwrap_or(""))
+                .str(&self.clock)
+                .bool(self.items_cfg.spotlight).bool(self.items_cfg.control_center);
+            for menu in &self.menus {
+                v.str(&menu.title).i32(menu.x).i32(menu.w);
+            }
+            for (y, _h, label, kind, dim) in &status_draw {
+                v.i32(*y).str(label).str(kind).bool(*dim);
+            }
+            v.finish()
+        };
+        let specs = [NodeSpec::new(1, Bounds::new(0, 0, thick, sh), version)];
+        let menus = self.menus.clone();
+        let glyphs = &mut self.glyphs;
+        let open_menu = self.open_menu;
+        let clock = self.clock.clone();
+        let show_cc = self.items_cfg.control_center;
+        let show_spot = self.items_cfg.spotlight;
+        let open_kind = self.dropdown_kind.clone();
+        let conn = &self.conn;
+        let win = self.win;
+        self.scene.frame(conn, win, thick, sh, &specs, &mut |_id, ctx, _nw, _nh| {
+            markhor_render::set(ctx, bar_col);
+            ctx.rectangle(0.0, 0.0, thick as f64, sh as f64);
+            let _ = ctx.fill();
+            markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.5));
+            let border_x = if pos == PanelPos::Left { thick as f64 - 1.0 } else { 0.0 };
+            ctx.rectangle(border_x, 0.0, 1.0, sh as f64);
+            let _ = ctx.fill();
+            let text = t.colors.c(&t.colors.text);
+            // Menus from the top, titles rotated.
+            for (i, menu) in menus.iter().enumerate() {
+                if open_menu == Some(i) {
+                    markhor_render::fill_rounded(
+                        ctx, 3.0, menu.x as f64 - 4.0,
+                        thick as f64 - 6.0, menu.w as f64,
+                        m.selection_radius,
+                        t.colors.c(&t.colors.text).with_alpha(0.12),
+                    );
+                }
+                if i == 0 {
+                    let ls = (thick as f64 - 12.0).clamp(14.0, 28.0);
+                    let lx = (thick as f64 - ls) / 2.0;
+                    let ly = menu.x as f64 + (menu.w as f64 - ls) / 2.0;
+                    if !markhor_render::draw_logo_mono(ctx, lx, ly, ls, text) {
+                        ctx.arc(thick as f64 / 2.0, menu.x as f64 + menu.w as f64 / 2.0,
+                            ls / 2.0, 0.0, std::f64::consts::TAU);
+                        markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                        let _ = ctx.fill();
+                    }
+                } else {
+                    let weight = if i == 1 { markhor_render::Weight::Bold } else { markhor_render::Weight::Normal };
+                    ctx.save().unwrap();
+                    ctx.translate(thick as f64 / 2.0, menu.x as f64 + menu.w as f64 / 2.0);
+                    // Left bar reads bottom-to-top, right bar
+                    // top-to-bottom (Xfce convention).
+                    ctx.rotate(if pos == PanelPos::Left {
+                        -std::f64::consts::FRAC_PI_2
+                    } else {
+                        std::f64::consts::FRAC_PI_2
+                    });
+                    markhor_render::draw_text_box_vcenter(
+                        ctx, -(menu.w as f64) / 2.0, -(thick as f64) / 2.0,
+                        menu.w as f64, thick as f64,
+                        &m.font_family, m.panel_font_size, weight, text,
+                        &menu.title, true,
+                    );
+                    ctx.restore().unwrap();
+                }
+            }
+            // Status items stacked.
+            for (y, ih, label, kind, dim) in &status_draw {
+                if open_kind.as_deref() == Some(*kind) {
+                    markhor_render::fill_rounded(
+                        ctx, 3.0, *y as f64 + 2.0,
+                        thick as f64 - 6.0, (*ih - 4) as f64,
+                        m.selection_radius,
+                        t.colors.c(&t.colors.text).with_alpha(0.12),
+                    );
+                }
+                let glyph = match *kind {
+                    "wifi" => "lucide:wifi",
+                    "bluetooth" => "lucide:bluetooth",
+                    "sound" => "lucide:volume-2",
+                    _ => "lucide:battery-medium",
+                };
+                let col = if *dim { text.with_alpha(0.45) } else { text };
+                let gx = (thick as f64 - 16.0) / 2.0;
+                if *kind == "battery" {
+                    glyphs.draw(ctx, glyph, gx, *y as f64 + 4.0, 16.0, col);
+                    markhor_render::draw_text_box_vcenter(
+                        ctx, 0.0, *y as f64 + 22.0, thick as f64, 18.0,
+                        &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Normal, col, label, true,
+                    );
+                } else {
+                    glyphs.draw(ctx, glyph, gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, 16.0, col);
+                }
+            }
+            if show_cc {
+                let cyy = cc_y as f64 + 20.0;
+                for (i, on) in [true, false].iter().enumerate() {
+                    let bx = thick as f64 / 2.0 - 13.0 + i as f64 * 14.0;
+                    markhor_render::fill_rounded(ctx, bx, cyy - 6.0, 11.0, 12.0, m.radius_sm,
+                        if *on { text } else { text.with_alpha(0.35) });
+                    let knob_y = if *on { cyy - 3.5 } else { cyy + 0.5 };
+                    markhor_render::fill_rounded(ctx, bx + 1.5, knob_y, 8.0, 5.0, m.radius_xs,
+                        t.colors.surface_rgba().with_alpha(1.0));
+                }
+            }
+            if show_spot {
+                let cx = thick as f64 / 2.0;
+                let cyy = spot_y as f64 + 18.0;
+                ctx.arc(cx - 2.0, cyy - 2.0, 5.0, 0.0, std::f64::consts::TAU);
+                markhor_render::set(ctx, text);
+                ctx.set_line_width(1.8);
+                let _ = ctx.stroke();
+                ctx.move_to(cx + 2.0, cyy + 2.0);
+                ctx.line_to(cx + 6.0, cyy + 6.0);
+                let _ = ctx.stroke();
+            }
+            // Clock stacked HH / MM.
+            let (hh, mm) = clock_hh_mm(&clock);
+            markhor_render::draw_text_box_vcenter(
+                ctx, 0.0, clock_y as f64 + 2.0, thick as f64, 22.0,
+                &m.font_family, m.panel_font_size,
+                markhor_render::Weight::Semibold, text, &hh, true,
+            );
+            markhor_render::draw_text_box_vcenter(
+                ctx, 0.0, clock_y as f64 + 24.0, thick as f64, 22.0,
+                &m.font_family, m.panel_font_size,
+                markhor_render::Weight::Semibold, text, &mm, true,
+            );
+        });
+    }
+
     fn draw_bar(&mut self) {
+        if self.pos().vertical() {
+            self.draw_bar_vertical();
+            return;
+        }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let sw = sw as i32;
@@ -1067,7 +1505,7 @@ impl Panel {
             } else { None });
         let common = {
             let mut v = VersionBuilder::new();
-            v.u64(self.theme.generation).bool(comp_off).i32(sw).i32(h)
+            v.u64(self.theme.generation).bool(comp_off).i32(sw).i32(h).str(self.pos().name())
                 .f64(bar_col.0).f64(bar_col.1).f64(bar_col.2).f64(bar_col.3);
             v.str(wallpaper.as_deref().and_then(|p| p.to_str()).unwrap_or(""));
             v.finish()
@@ -1115,6 +1553,7 @@ impl Panel {
             ctx.line_to(cx + 6.0, cyy + 6.0);
             let _ = ctx.stroke();
         };
+        let pos = self.pos();
         let menus = self.menus.clone();
         let glyphs = &mut self.glyphs;
         let open_menu = self.open_menu;
@@ -1135,7 +1574,8 @@ impl Panel {
             ctx.rectangle(0.0, 0.0, node_w as f64, h as f64);
             let _ = ctx.fill();
             markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.5));
-            ctx.rectangle(0.0, h as f64 - 1.0, node_w as f64, 1.0);
+            let border_y = if pos == PanelPos::Bottom { 0.0 } else { h as f64 - 1.0 };
+            ctx.rectangle(0.0, border_y, node_w as f64, 1.0);
             let _ = ctx.fill();
             // Content in bar coordinates.
             ctx.translate(-node_x as f64, 0.0);
@@ -1231,27 +1671,98 @@ impl Panel {
     }
 
     fn open_dropdown(&mut self, idx: usize) {
-        // Item N5: re-read the focused app's published menus at
-        // open time — an app that published after the focus
-        // change is never shown stale (or missing) menus.
-        // Batch B: the re-read is one X property fetch with
-        // cached atoms/apps; build_menus itself is skipped
-        // when its cache key is unchanged (hover switches
-        // along the bar no longer re-measure every title).
-        self.refresh_app_menus();
-        self.build_menus_cached();
+        // Owner #14: open INSTANTLY from the menus built on
+        // the last focus/theme change. The old path blocked
+        // the click on refresh_app_menus (window_class +
+        // apps scan + property fetch replies) and
+        // build_menus_cached (two more property replies)
+        // before anything painted — the "menu options load
+        // after a very long delay" verdict. Freshness is
+        // kept by scheduling the re-read for the next loop
+        // pass and rebuilding the open dropdown in place if
+        // the published menus actually changed
+        // (apply_pending_menu_refresh).
+        let started = std::time::Instant::now();
+        if self.menus.is_empty() {
+            self.build_menus_cached();
+        }
         let Some(menu) = self.menus.get(idx).cloned() else { return };
         self.open_menu = Some(idx);
         self.show_dropdown(menu, None);
+        self.menu_refresh_pending = true;
+        println!("PANEL_MENU_CLICK_MS kind=app ms={}", started.elapsed().as_millis());
+    }
+
+    /// Owner #14: post-open freshness pass (loop tick, menu
+    /// already painted). Re-reads the app's published menus;
+    /// if the open menu's items changed, swaps them in and
+    /// resizes in place — no close/reopen flicker.
+    fn apply_pending_menu_refresh(&mut self) {
+        if !self.menu_refresh_pending {
+            return;
+        }
+        self.menu_refresh_pending = false;
+        let started = std::time::Instant::now();
+        self.refresh_app_menus();
+        self.build_menus_cached();
+        if let (Some(idx), Some(open)) = (self.open_menu, self.dropdown.clone()) {
+            if let Some(fresh) = self.menus.get(idx).cloned() {
+                let changed = fresh.items.len() != open.items.len()
+                    || fresh.items.iter().zip(open.items.iter())
+                        .any(|(a, b)| a.label != b.label || a.action != b.action || a.enabled != b.enabled);
+                if changed && self.menu_win.is_some() {
+                    println!("PANEL_MENU_REFRESH_APPLIED idx={} items={}", idx, fresh.items.len());
+                    self.dropdown = Some(fresh);
+                    self.resize_dropdown();
+                }
+            }
+        }
+        println!("PANEL_MENU_REFRESH_MS ms={}", started.elapsed().as_millis());
+    }
+
+    /// Resize/repaint the open dropdown to its current
+    /// menu snapshot (shared by status refresh + app-menu
+    /// refresh).
+    fn resize_dropdown(&mut self) {
+        let Some(menu) = self.dropdown.clone() else { return };
+        let Some((w, h, _c, _v, max_scroll)) = self.dropdown_geom_for(&menu) else { return };
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        self.dropdown = Some(menu);
+        self.menu_scroll = self.menu_scroll.clamp(0, max_scroll);
+        if let Some(win) = self.menu_win {
+            let mg = self.menu_mg;
+            let along = self.dropdown.as_ref().map(|m| m.x).unwrap_or(0);
+            let (card_x, card_y) = dropdown_card_pos(
+                self.pos(), along, w, h, sw as i32, sh as i32, self.thickness());
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(card_x - mg)
+                    .y(card_y - mg)
+                    .width((w + 2 * mg) as u32)
+                    .height((h + 2 * mg) as u32),
+            );
+            self.menu_rect = (card_x - mg, card_y - mg, w + 2 * mg, h + 2 * mg);
+            self.menu_scene.invalidate_all();
+        }
+        let n = self.dropdown.as_ref().map(|m| m.items.len()).unwrap_or(0);
+        if self.menu_hover >= n as i32 {
+            self.menu_hover = n as i32 - 1;
+        }
+        self.draw_dropdown();
     }
 
     /// v0.0.213: left-click on a status item opens its
     /// working dropdown (Wi-Fi/Bluetooth/Sound/Battery).
     fn open_status_menu(&mut self, kind: &str) {
+        // Owner #14: from prewarmed SWR cache; timing logged
+        // click-to-painted, not just show_dropdown's share.
+        let started = std::time::Instant::now();
         let menu = self.build_status_menu(kind);
         self.open_menu = None;
         panel_log("open-menu", &format!("kind={} items={}", kind, menu.items.len()));
         self.show_dropdown(menu, Some(kind.to_string()));
+        println!("PANEL_MENU_CLICK_MS kind={} ms={}", kind, started.elapsed().as_millis());
     }
 
     /// Build a status dropdown INSTANTLY from cache
@@ -1317,15 +1828,9 @@ impl Panel {
                 sound_menu_items_state(volume, muted, &self.sinks, data)
             }
             _ => {
-                // Battery is sysfs file reads only (no fork):
-                // safe synchronously, always current.
-                let (pct, status) = match markhor_core::probe::battery() {
-                    markhor_core::probe::Probe::Available(v) => (
-                        v.get("percent").and_then(|p| p.as_i64()).unwrap_or(-1),
-                        v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string(),
-                    ),
-                    markhor_core::probe::Probe::Unavailable(_) => (-1, String::new()),
-                };
+                // Owner #14: battery from the prewarmed cache,
+                // no sysfs probe on menu open.
+                let (pct, status) = self.battery_cache.clone();
                 battery_menu_items(pct.max(0), &status)
             }
         };
@@ -1344,22 +1849,23 @@ impl Panel {
         let mut menu = self.build_status_menu(&kind);
         menu.x = old_x;
         let Some((w, h, _content_h, _view_h, max_scroll)) = self.dropdown_geom_for(&menu) else { return };
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        menu.x = menu.x.clamp(2, (sw as i32 - w - 6).max(2));
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         self.dropdown = Some(menu);
         self.menu_scroll = self.menu_scroll.clamp(0, max_scroll);
         if let Some(win) = self.menu_win {
             let mg = self.menu_mg;
-            let card_x = self.dropdown.as_ref().map(|m| m.x + 2).unwrap_or(2);
+            let along = self.dropdown.as_ref().map(|m| m.x).unwrap_or(0);
+            let (card_x, card_y) = dropdown_card_pos(
+                self.pos(), along, w, h, sw as i32, sh as i32, self.thickness());
             let _ = self.conn.configure_window(
                 win,
                 &ConfigureWindowAux::new()
-                    .x((card_x - mg) as i32)
-                    .y((self.bar_h() + 4 - mg) as i32)
+                    .x(card_x - mg)
+                    .y(card_y - mg)
                     .width((w + 2 * mg) as u32)
                     .height((h + 2 * mg) as u32),
             );
-            self.menu_rect = (card_x - mg, self.bar_h() + 4 - mg, w + 2 * mg, h + 2 * mg);
+            self.menu_rect = (card_x - mg, card_y - mg, w + 2 * mg, h + 2 * mg);
             self.menu_scene.invalidate_all();
         }
         let n = self.dropdown.as_ref().map(|m| m.items.len()).unwrap_or(0);
@@ -1380,14 +1886,13 @@ impl Panel {
         self.close_dropdown();
         self.open_menu = keep_open;
         let Some((w, h, content_h, view_h, max_scroll)) = self.dropdown_geom_for(&menu) else { return };
-        // Keep the card on-screen (status menus sit at the
-        // right edge; a long SSID must not push it off).
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        menu.x = menu.x.clamp(2, (sw as i32 - w - 6).max(2));
-        // Item K1: the window is the card + the shared popup
-        // margin on every side, positioned so the CARD lands at
-        // (menu.x + 2, bar_h + 4) — where it always was — while
-        // the shadow now has room to render in full.
+        // Card anchored to the bar edge for the panel
+        // position (below top / above bottom / beside
+        // left/right), clamped on-screen.
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (card_x, card_y) = dropdown_card_pos(
+            self.pos(), menu.x, w, h, sw as i32, sh as i32, self.thickness());
+        // Item K1: window = card + popup margin on every side.
         let mg = markhor_render::popup_margin_live(&self.theme.metrics, markhor_x11::comp_off(&self.conn, self.root));
         self.menu_mg = mg;
         self.popup_epoch = markhor_x11::bump_popup_epoch(&self.conn, self.root, &self.atoms);
@@ -1397,8 +1902,8 @@ impl Panel {
             &self.conn,
             self.screen,
             self.root,
-            (menu.x + 2 - mg) as i16,
-            (self.bar_h() + 4 - mg) as i16,
+            (card_x - mg) as i16,
+            (card_y - mg) as i16,
             (w + 2 * mg) as u16,
             (h + 2 * mg) as u16,
             self.visual,
@@ -1413,10 +1918,10 @@ impl Panel {
         // Item P8: hold the pointer while the menu is open, so a
         // click anywhere reaches us and dismisses (consumed, as
         // on macOS) instead of leaking to the window beneath.
-        self.menu_rect = (menu.x + 2 - mg, self.bar_h() + 4 - mg, w + 2 * mg, h + 2 * mg);
+        self.menu_rect = (card_x - mg, card_y - mg, w + 2 * mg, h + 2 * mg);
         self.grabbed = markhor_x11::grab_popup_pointer(&self.conn, win);
-        markhor_core::log("markhor-panel", &format!("PANEL_MENU_GEOM win={} card_x={} card_y={} card_w={} card_h={} mg={} content_h={} view_h={} max_scroll={}", win, menu.x + 2, self.bar_h() + 4, w, h, mg, content_h, view_h, max_scroll));
-        println!("PANEL_MENU_GEOM card_x={} card_y={} card_w={} card_h={} content_h={} view_h={} max_scroll={}", menu.x + 2, self.bar_h() + 4, w, h, content_h, view_h, max_scroll);
+        markhor_core::log("markhor-panel", &format!("PANEL_MENU_GEOM win={} card_x={} card_y={} card_w={} card_h={} mg={} content_h={} view_h={} max_scroll={}", win, card_x, card_y, w, h, mg, content_h, view_h, max_scroll));
+        println!("PANEL_MENU_GEOM card_x={} card_y={} card_w={} card_h={} content_h={} view_h={} max_scroll={}", card_x, card_y, w, h, content_h, view_h, max_scroll);
         self.dropdown = Some(menu);
         self.dropdown_kind = kind;
         self.menu_win = Some(win);
@@ -1506,6 +2011,27 @@ impl Panel {
     /// instead of running off-screen (Contacts Group/Card
     /// menus at many groups).
     fn dropdown_geom_for(&self, menu: &Menu) -> Option<(i32, i32, i32, i32, i32)> {
+        // Owner #14: cached by items+theme+screen; measuring
+        // every label with pango on each show/draw/hover was
+        // part of the menu-open cost.
+        let (sw0, sh0) = markhor_x11::screen_size(&self.conn, self.screen);
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.theme.generation.hash(&mut h);
+            sw0.hash(&mut h);
+            sh0.hash(&mut h);
+            for item in &menu.items {
+                item.label.hash(&mut h);
+                item.action.hash(&mut h);
+            }
+            h.finish()
+        };
+        if let Some((k, geom)) = *self.menu_geom_cache.borrow() {
+            if k == key {
+                return Some(geom);
+            }
+        }
         let m = &self.theme.metrics;
         let mut w = m.menu_min_width;
         let mut surf = markhor_render::new_surface(4, 4);
@@ -1528,9 +2054,15 @@ impl Panel {
         w = w.min((sw as i32 - 16).max(m.menu_min_width));
         let content_h = menu.items.iter().map(|i| item_h(i, m)).sum::<i32>();
         let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let avail = sh as i32 - (self.bar_h() + m.spacing_xs) - m.spacing_xs;
+        let avail = if self.pos().vertical() {
+            sh as i32 - 2 * m.spacing_xs
+        } else {
+            sh as i32 - (self.thickness() + m.spacing_xs) - m.spacing_xs
+        };
         let view = markhor_appkit::menu_view(content_h, avail, m.menu_padding_y);
-        Some((w, view.card_h, content_h, view.view_h, view.max_scroll))
+        let geom = (w, view.card_h, content_h, view.view_h, view.max_scroll);
+        *self.menu_geom_cache.borrow_mut() = Some((key, geom));
+        Some(geom)
     }
 
     fn dropdown_geom(&self) -> Option<(i32, i32, i32, i32, i32)> {
@@ -2298,16 +2830,19 @@ fn main() {
     let atoms = markhor_x11::Atoms::load(&conn).expect("atoms");
     let (visual, colormap) = markhor_x11::argb_visual(&conn, screen).expect("ARGB visual");
     let theme = LiveTheme::new();
-    let (sw, _) = markhor_x11::screen_size(&conn, screen);
-    let h = theme.metrics.panel_height;
+    let (sw, sh) = markhor_x11::screen_size(&conn, screen);
+    // Owner 2026-12-30: position from panel.toml (default top).
+    let initial_items = load_panel_items();
+    let thick = panel_thickness(&theme.metrics, initial_items.position);
+    let (bx, by, bw, bh) = panel_rect(initial_items.position, sw as i32, sh as i32, thick);
     let win = markhor_x11::create_argb_window(
         &conn,
         screen,
         root,
-        0,
-        0,
-        sw,
-        h as u16,
+        bx as i16,
+        by as i16,
+        bw.max(1) as u16,
+        bh.max(1) as u16,
         visual,
         colormap,
         EventMask::BUTTON_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY,
@@ -2316,11 +2851,9 @@ fn main() {
     .expect("panel window");
     // Dock type + strut so maximised windows and the WM workarea respect it.
     let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_window_type, AtomEnum::ATOM, &[atoms.net_wm_window_type_dock]);
-    let mut strut = [0u32; 12];
-    strut[2] = h as u32; // top
-    strut[8] = 0; // top start x
-    strut[9] = sw as u32 - 1; // top end x
+    let strut = panel_strut(initial_items.position, sw as i32, sh as i32, thick);
     let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_strut_partial, AtomEnum::CARDINAL, &strut);
+    println!("PANEL_POSITION pos={} rect={},{},{}x{}", initial_items.position.name(), bx, by, bw, bh);
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-panel");
     let _ = conn.map_window(win);
     let _ = conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
@@ -2355,7 +2888,7 @@ fn main() {
         active_name: String::new(),
         published: Vec::new(),
         active_desktop: String::new(),
-        clock: now_clock(&load_panel_items()),
+        clock: now_clock(&initial_items),
         status_items: Vec::new(),
         dropdown: None,
         dropdown_kind: None,
@@ -2385,7 +2918,7 @@ fn main() {
         panel_mtime: panel_toml_mtime(),
         status_rects: Vec::new(),
         glyphs: markhor_render::GlyphCache::new(),
-        items_cfg: load_panel_items(),
+        items_cfg: initial_items,
         ctx,
         cc_rect: (0, 0),
         spot_rect: (0, 0),
@@ -2395,7 +2928,16 @@ fn main() {
         menu_prev_alpha: 1.0,
         confirm: None,
         type_buf: (String::new(), std::time::Instant::now()),
+        desktops_cache: (1, 0),
+        battery_cache: (-1, String::new()),
+        menu_refresh_pending: false,
+        apps_rx: None,
+        menu_geom_cache: std::cell::RefCell::new(None),
     };
+    // Owner #14: keymap snapshot at startup, not on first
+    // menu open (measured 76 ms first click vs 4-5 ms after).
+    panel.keymap = markhor_appkit::Keymap::load(&panel.conn);
+    panel.prewarm_caches();
     panel.active_app_name();
     panel.refresh_status();
     panel.build_menus_cached();
@@ -2404,7 +2946,7 @@ fn main() {
     markhor_core::log("markhor-panel", "PANEL_READY");
 
     let mut last_minute = String::new();
-    let mut last_sw = markhor_x11::screen_size(&panel.conn, panel.screen).0;
+    let (mut last_sw, mut last_sh) = markhor_x11::screen_size(&panel.conn, panel.screen);
     loop {
         // v0.0.213: panel.toml config sync by mtime — a
         // Settings toggle applies within one loop pass
@@ -2412,22 +2954,29 @@ fn main() {
         let mtime = panel_toml_mtime();
         if mtime != panel.panel_mtime {
             panel.panel_mtime = mtime;
+            let old_pos = panel.pos();
             panel.items_cfg = load_panel_items();
             panel.clock = now_clock(&panel.items_cfg);
             last_minute = panel.clock.clone();
             panel.refresh_status();
-            panel.draw_bar();
+            if panel.pos() != old_pos {
+                // Owner 2026-12-30: position applies live.
+                panel.apply_position();
+            } else {
+                panel.draw_bar();
+            }
             println!("PANEL_CONFIG_RELOAD");
             markhor_core::log("markhor-panel", "PANEL_CONFIG_RELOAD");
         }
         panel.poll_pending();
         panel.poll_caches();
+        panel.poll_apps();
+        panel.apply_pending_menu_refresh();
         if panel.ctx.is_open() {
             panel.ctx.tick(&panel.conn);
         }
         if panel.theme.poll() {
-            let nh = panel.theme.metrics.panel_height;
-            let _ = panel.conn.configure_window(panel.win, &ConfigureWindowAux::new().height(nh as u32));
+            panel.apply_position();
             panel.build_menus_cached();
             panel.draw_bar();
             if panel.menu_win.is_some() {
@@ -2437,13 +2986,11 @@ fn main() {
         // Live RANDR resize (v0.0.9 item A): the bar spans the full
         // width — resize our window, drop any open menu, redraw.
         {
-            let sw = markhor_x11::screen_size(&panel.conn, panel.screen).0;
-            if sw != last_sw {
+            let (sw, sh) = markhor_x11::screen_size(&panel.conn, panel.screen);
+            if sw != last_sw || sh != last_sh {
                 last_sw = sw;
-                let _ = panel.conn.configure_window(panel.win, &ConfigureWindowAux::new().width(sw as u32));
-                if panel.menu_win.is_some() {
-                    panel.close_dropdown();
-                }
+                last_sh = sh;
+                panel.apply_position();
                 panel.build_menus_cached();
                 panel.draw_bar();
                 println!("PANEL_RESIZED width={}", sw);
@@ -2454,6 +3001,7 @@ fn main() {
         if clock != last_minute {
             last_minute = clock.clone();
             panel.clock = clock;
+            panel.prewarm_caches();
             panel.active_app_name();
             panel.refresh_status();
             panel.build_menus_cached();
@@ -2547,6 +3095,14 @@ fn main() {
                     panel.build_menus_cached();
                     panel.draw_bar();
                 }
+                if e.atom == panel.atoms.net_current_desktop
+                    || e.atom == panel.atoms.net_number_of_desktops
+                {
+                    // Owner #14: keep the desktops cache live
+                    // so menu open never fetches it.
+                    panel.prewarm_caches();
+                    panel.build_menus_cached();
+                }
                 // Item P8: another shell popup opened — close ours.
                 if e.atom == panel.epoch_atom && panel.menu_win.is_some() {
                     if markhor_x11::popup_epoch(&panel.conn, panel.root) != panel.popup_epoch {
@@ -2570,7 +3126,7 @@ fn main() {
                 } else if (e.detail == 4 || e.detail == 5) && e.event == panel.win {
                     // Wheel over the Sound item adjusts the
                     // volume (v0.0.213).
-                    let x = e.event_x as i32;
+                    let x = panel.along(e.event_x as i32, e.event_y as i32);
                     if panel.status_rects.iter().any(|(rx, w, k)| k == "sound" && x >= *rx && x < rx + w) {
                         // Cached volume (Batch B: was a
                         // synchronous pactl fork per notch).
@@ -2584,10 +3140,10 @@ fn main() {
                 } else if e.detail == 3 && e.event == panel.win {
                     // Item P7: right-click opens the per-item
                     // context menu (clock / status items / bar).
-                    panel.open_bar_menu(e.event_x as i32, e.root_x as i32, e.root_y as i32);
+                    panel.open_bar_menu(panel.along(e.event_x as i32, e.event_y as i32), e.root_x as i32, e.root_y as i32);
                     println!("PANEL_RIGHTCLICK menu");
                 } else if e.event == panel.win {
-                    let x = e.event_x as i32;
+                    let x = panel.along(e.event_x as i32, e.event_y as i32);
                     if let Some(kind) = panel
                         .status_rects
                         .iter()
@@ -2631,8 +3187,9 @@ fn main() {
                     let (mx, my, mw, mh) = panel.menu_rect;
                     let inside = rx >= mx && rx < mx + mw && ry >= my && ry < my + mh;
                     if !inside {
-                        if ry < panel.bar_h() {
-                            if let Some(idx) = panel.menus.iter().position(|mn| rx >= mn.x - 4 && rx < mn.x + mn.w) {
+                        if panel.in_bar(rx, ry) {
+                            let along = panel.along(rx, ry);
+                            if let Some(idx) = panel.menus.iter().position(|mn| along >= mn.x - 4 && along < mn.x + mn.w) {
                                 if panel.open_menu == Some(idx) {
                                     panel.close_dropdown();
                                 } else {
@@ -2641,7 +3198,7 @@ fn main() {
                             } else if let Some(kind) = panel
                                 .status_rects
                                 .iter()
-                                .find(|(x0, w, _)| rx >= *x0 && rx < x0 + w)
+                                .find(|(x0, w, _)| along >= *x0 && along < x0 + w)
                                 .map(|(_, _, k)| k.clone())
                             {
                                 // Switch straight to the status
@@ -2651,15 +3208,15 @@ fn main() {
                                 } else {
                                     panel.open_status_menu(&kind);
                                 }
-                            } else if rx >= panel.cc_rect.0 && rx < panel.cc_rect.0 + panel.cc_rect.1 {
+                            } else if along >= panel.cc_rect.0 && along < panel.cc_rect.0 + panel.cc_rect.1 {
                                 panel.close_dropdown();
                                 if markhor_ipc::call("control", &serde_json::json!({"cmd": "toggle"})).is_err() {
                                     markhor_core::apps::launch(&["markhor-control".into(), "gui".into()]);
                                 }
-                            } else if rx >= panel.spot_rect.0 && rx < panel.spot_rect.0 + panel.spot_rect.1 {
+                            } else if along >= panel.spot_rect.0 && along < panel.spot_rect.0 + panel.spot_rect.1 {
                                 panel.close_dropdown();
                                 let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"}));
-                            } else if rx >= panel.clock_rect.0 && rx < panel.clock_rect.0 + panel.clock_rect.1 {
+                            } else if along >= panel.clock_rect.0 && along < panel.clock_rect.0 + panel.clock_rect.1 {
                                 panel.close_dropdown();
                                 let _ = markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"}));
                             } else {
@@ -2727,12 +3284,12 @@ fn main() {
                                 panel.draw_dropdown();
                             }
                         }
-                    } else if (e.root_y as i32) < panel.bar_h() {
+                    } else if panel.in_bar(e.root_x as i32, e.root_y as i32) {
                         // S5-018 hover tracking: with a menu open,
                         // sliding along the bar switches menus
                         // (the grab delivers motion here with root
                         // coords). Same title = no-op, so no flicker.
-                        let rx = e.root_x as i32;
+                        let rx = panel.along(e.root_x as i32, e.root_y as i32);
                         if let Some(idx) = panel.menus.iter().position(|mn| rx >= mn.x - 4 && rx < mn.x + mn.w) {
                             if panel.open_menu != Some(idx) {
                                 panel.switch_to_menu(idx, false, "hover");
@@ -2920,6 +3477,33 @@ mod tests {
         assert_eq!(type_ahead(&items, "z", 0), -1);
         assert_eq!(neighbour_menu(0, 4, -1), 3);
         assert_eq!(neighbour_menu(3, 4, 1), 0);
+    }
+
+    #[test]
+    fn panel_position_geometry() {
+        // Owner 2026-12-30: top default, bottom/left/right.
+        assert_eq!(PanelPos::parse(None), PanelPos::Top);
+        assert_eq!(PanelPos::parse(Some("bottom")), PanelPos::Bottom);
+        assert_eq!(PanelPos::parse(Some(" Left ")), PanelPos::Left);
+        assert_eq!(PanelPos::parse(Some("nonsense")), PanelPos::Top);
+        assert_eq!(panel_rect(PanelPos::Top, 1280, 800, 25), (0, 0, 1280, 25));
+        assert_eq!(panel_rect(PanelPos::Bottom, 1280, 800, 25), (0, 775, 1280, 25));
+        assert_eq!(panel_rect(PanelPos::Left, 1280, 800, 44), (0, 0, 44, 800));
+        assert_eq!(panel_rect(PanelPos::Right, 1280, 800, 44), (1236, 0, 44, 800));
+        // Struts reserve exactly the bar edge.
+        assert_eq!(&panel_strut(PanelPos::Top, 1280, 800, 25)[0..4], &[0, 0, 25, 0]);
+        assert_eq!(&panel_strut(PanelPos::Bottom, 1280, 800, 25)[0..4], &[0, 0, 0, 25]);
+        assert_eq!(&panel_strut(PanelPos::Left, 1280, 800, 44)[0..4], &[44, 0, 0, 0]);
+        assert_eq!(&panel_strut(PanelPos::Right, 1280, 800, 44)[0..4], &[0, 44, 0, 0]);
+        assert_eq!(panel_strut(PanelPos::Left, 1280, 800, 44)[5], 799);
+        // Dropdown anchors: below/above/beside, clamped.
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 100, 220, 160, 1280, 800, 25), (102, 29));
+        assert_eq!(dropdown_card_pos(PanelPos::Bottom, 100, 220, 160, 1280, 800, 25), (102, 611));
+        assert_eq!(dropdown_card_pos(PanelPos::Left, 100, 220, 160, 1280, 800, 44), (48, 100));
+        assert_eq!(dropdown_card_pos(PanelPos::Right, 100, 220, 160, 1280, 800, 44), (1012, 100));
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 1200, 220, 160, 1280, 800, 25).0, 1054);
+        assert_eq!(dropdown_card_pos(PanelPos::Left, 780, 220, 160, 1280, 800, 44).1, 634);
+        assert_eq!(clock_hh_mm("Tue 8 Dec  21:37"), ("21".into(), "37".into()));
     }
 
     #[test]

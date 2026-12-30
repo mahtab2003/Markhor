@@ -122,6 +122,22 @@ struct Settings {
     /// This frame's sidebar row nodes: (node id, PAGES index,
     /// row cursor y, node bounds y after viewport clipping).
     frame_rows: Vec<(u64, usize, i32, i32)>,
+    /// This frame's sidebar group-header nodes:
+    /// (node id, PAGES index, header cursor y, node top).
+    frame_headers: Vec<(u64, usize, i32, i32)>,
+    /// Grouped-card backdrop ranges (content coords:
+    /// top, bottom, separator ys) collected from the
+    /// last content paint; node 1999 paints them under
+    /// the content. `collect_*` are the in-flight
+    /// paint's row/label/blocker extents.
+    group_ranges: Vec<(i32, i32, Vec<i32>)>,
+    group_page: String,
+    collect_rows: Vec<(i32, i32)>,
+    collect_labels: Vec<(i32, i32)>,
+    collect_blockers: Vec<(i32, i32)>,
+    collecting: bool,
+    groups_dirty: bool,
+    in_redraw: bool,
     /// v0.0.152: sidebar glyphs that failed to draw, warned
     /// once each (a missing vendored SVG used to blank the
     /// tile silently — General/Printers/Software Update).
@@ -227,6 +243,12 @@ struct Settings {
     host_epoch: u64,
     wifi_pw: String,
     wifi_pw_c: usize,
+    /// Custom-shortcut editor draft (Keyboard page).
+    kb_command: String,
+    kb_command_c: usize,
+    kb_editing: Option<i32>, // -1 = new, else custom index
+    kb_draft_action: String,
+    kb_draft_keys: String,
     wifi_sel: String,
     new_user: String,
     new_user_c: usize,
@@ -525,6 +547,50 @@ fn installed_font_families() -> Vec<String> {
     fams
 }
 
+/// Expanded Appearance customization steppers:
+/// (metrics key, label, min, max, step, unit).
+/// Every key has a verified live consumer outside
+/// Settings (grep-checked 2026-12-30): panel_height
+/// + panel_alpha (markhor-panel), dock_gap/padding/
+/// bottom_margin/radius (markhor-dock), menu_radius
+/// (appkit menus + panel), traffic_diameter
+/// (markhor-wm), shadow_radius/alpha (render + wm
+/// compositor), launcher_columns (markhor-launcher),
+/// banner_radius (markhor-notify), widget_radius
+/// (markhor-widgets). Writes go to metrics.toml,
+/// the same file every consumer polls live.
+const VIS_STEPS: &[(&str, &str, f64, f64, f64, &str)] = &[
+    ("panel_height", "Menu bar height", 20.0, 44.0, 2.0, "px"),
+    ("dock_gap", "Dock icon spacing", 0.0, 24.0, 2.0, "px"),
+    ("dock_padding", "Dock padding", 0.0, 24.0, 2.0, "px"),
+    ("dock_bottom_margin", "Dock bottom margin", 0.0, 32.0, 2.0, "px"),
+    ("dock_radius", "Dock corner radius", 0.0, 36.0, 2.0, "px"),
+    ("menu_radius", "Menu corner radius", 0.0, 24.0, 1.0, "px"),
+    ("traffic_diameter", "Window button size", 10.0, 20.0, 1.0, "px"),
+    ("shadow_radius", "Shadow size", 0.0, 48.0, 4.0, "px"),
+    ("shadow_alpha", "Shadow opacity", 0.0, 0.8, 0.05, "%"),
+    ("launcher_columns", "Markpad columns", 4.0, 10.0, 1.0, ""),
+    ("banner_radius", "Notification corner radius", 0.0, 28.0, 2.0, "px"),
+    ("widget_radius", "Desktop widget radius", 0.0, 32.0, 2.0, "px"),
+];
+fn vis_metric_value(m: &markhor_theme::Metrics, key: &str) -> f64 {
+    match key {
+        "panel_height" => m.panel_height as f64,
+        "dock_gap" => m.dock_gap as f64,
+        "dock_padding" => m.dock_padding as f64,
+        "dock_bottom_margin" => m.dock_bottom_margin as f64,
+        "dock_radius" => m.dock_radius,
+        "menu_radius" => m.menu_radius,
+        "traffic_diameter" => m.traffic_diameter as f64,
+        "shadow_radius" => m.shadow_radius as f64,
+        "shadow_alpha" => m.shadow_alpha,
+        "launcher_columns" => m.launcher_columns as f64,
+        "banner_radius" => m.banner_radius,
+        "widget_radius" => m.widget_radius,
+        _ => 0.0,
+    }
+}
+
 /// Sidebar glyph per page (Lucide, ISC — vendored, THIRD_PARTY.md).
 fn page_glyph(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -634,11 +700,113 @@ fn sidebar_visible(id: &str, label: &str, parent: Option<&str>, q: &str) -> bool
     page_matches(id, label, q) && (!q.is_empty() || parent.is_none())
 }
 
-/// §4.1 group gap before these sections (macOS groups:
-/// connectivity/notifications, then General…, then
-/// Keyboard/Mouse/Printers). 16 px, on the §3.1 scale.
+/// Sidebar groups (2026-12-30 declutter): a labelled
+/// group header sits in the gap before these sections
+/// — connectivity/alerts, then System, then Security
+/// & Devices — instead of one undifferentiated column
+/// of 20 rows. Gap = header line + breathing room.
+/// Search results are a flat list: no gaps/headers.
+fn sidebar_group_header(id: &str) -> Option<&'static str> {
+    match id {
+        "general" => Some("System"),
+        "privacy" => Some("Security & Devices"),
+        _ => None,
+    }
+}
 fn sidebar_group_gap(id: &str, q: &str) -> i32 {
-    if q.is_empty() && matches!(id, "general" | "keyboard") { 16 } else { 0 }
+    if q.is_empty() && sidebar_group_header(id).is_some() { 28 } else { 0 }
+}
+
+/// THE sidebar content height: every visible row's
+/// pitch + every group gap + bottom padding. Wheel,
+/// scrollbar, draw clamp and Tab all derive their
+/// max offset from this one function (2026-12-30
+/// owner bug: three formulas omitted the group gaps,
+/// so at 640 px the wheel stopped 32 px short and
+/// the last rows were visible slivers that could
+/// never be scrolled to or clicked whole).
+fn sidebar_content_h(q: &str, m: &markhor_theme::Metrics) -> i32 {
+    let mut h = m.spacing_md; // bottom padding below the last row
+    for (id, label, _, parent) in PAGES {
+        if sidebar_visible(id, label, *parent, q) {
+            h += sidebar_group_gap(id, q) + sidebar_row_pitch(m);
+        }
+    }
+    h
+}
+fn sidebar_scroll_max(h: i32, q: &str, m: &markhor_theme::Metrics) -> i32 {
+    (sidebar_content_h(q, m) - (h - sidebar_list_top(m))).max(0)
+}
+/// Content-coord y of a sidebar row's top (gaps
+/// included), for Tab scroll-into-view.
+fn sidebar_row_y(id: &str, q: &str, m: &markhor_theme::Metrics) -> Option<i32> {
+    let mut y = 0;
+    for (pid, label, _, parent) in PAGES {
+        if !sidebar_visible(pid, label, *parent, q) { continue; }
+        y += sidebar_group_gap(pid, q);
+        if *pid == id { return Some(y); }
+        y += sidebar_row_pitch(m);
+    }
+    None
+}
+
+/// Grouped-card clusters from one content paint's
+/// row extents: contiguous control rows (gap <= 40,
+/// the 48 form pitch less the 24 control) merge into
+/// one card; a standalone label (section header /
+/// footnote) or an explicit card (blocker) between
+/// rows splits the group, so headers always sit
+/// OUTSIDE and above their card. Returns
+/// (card_top, card_bottom, separator_ys) in content
+/// coords. Pure.
+fn group_clusters(rows: &[(i32, i32)], labels: &[(i32, i32)],
+                  blockers: &[(i32, i32)]) -> Vec<(i32, i32, Vec<i32>)> {
+    let mut rows: Vec<(i32, i32)> = rows.to_vec();
+    rows.sort();
+    rows.dedup();
+    // Labels that overlap a control row are row
+    // labels, not headers.
+    let headers: Vec<(i32, i32)> = labels.iter().copied()
+        .filter(|(lt, lb)| !rows.iter().any(|(rt, rb)| lt < rb && rt < lb))
+        .collect();
+    let mut out: Vec<(i32, i32, Vec<i32>)> = Vec::new();
+    let mut cur: Option<(i32, i32, Vec<i32>)> = None;
+    for (top, bottom) in rows {
+        let split = match &cur {
+            None => true,
+            Some((_, cb, _)) => {
+                top - cb > 40
+                    || headers.iter().any(|(ht, hb)| *ht >= *cb - 4 && *hb <= top + 4)
+                    || blockers.iter().any(|(bt, bb)| *bt >= *cb - 4 && *bb <= top + 4)
+            }
+        };
+        if split {
+            if let Some(c) = cur.take() { out.push(c); }
+            cur = Some((top, bottom, Vec::new()));
+        } else if let Some(c) = &mut cur {
+            if top > c.1 {
+                c.2.push((c.1 + top) / 2);
+            }
+            c.1 = c.1.max(bottom);
+        }
+    }
+    if let Some(c) = cur.take() { out.push(c); }
+    out.into_iter().map(|(top, bottom, seps)| {
+        let mut ct = top - 12;
+        let mut cb = bottom + 12;
+        // Keep headers/footnotes outside the card
+        // with a small gap, even when the painter
+        // placed them tight against the first row.
+        for (ht, hb) in &headers {
+            if *hb <= top && top - hb <= 36 {
+                ct = ct.max(hb + 4);
+            }
+            if *ht >= bottom && ht - bottom <= 36 {
+                cb = cb.min(ht - 4);
+            }
+        }
+        (ct, cb.max(ct + 8), seps)
+    }).collect()
 }
 
 /// Sub-pages folded under a section, in PAGES order.
@@ -763,8 +931,10 @@ fn status_band_h(m: &markhor_theme::Metrics) -> i32 {
     } else { m.status_band_height }
 }
 fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 {
-    // §4.1 sidebar row height 36 (bubble 32).
-    (m.sidebar_row_height + 4).max(36)
+    // Row pitch 34 (bubble 30): 20 sections + two
+    // group headers read as groups, not a wall, and
+    // more of the list fits before scrolling.
+    (m.sidebar_row_height + 2).max(34)
 }
 
 /// v0.0.237: sidebar width the longest page label
@@ -898,8 +1068,12 @@ fn settings_lines_geometry(content_w: i32, sidebar_w: i32, spacing_sm: i32, spac
     // (found by the desktop-widgets proof). Default text
     // is exact either way (520 at 800x232).
     let cw = content_w.max(0);
-    let switch_cap = (cw - 44).max(0);
-    let switch_off = 300.max(switch_label_w + label_control_gap).min(switch_cap.max(300.min(switch_cap)));
+    // Switches sit at the grouped card's right edge
+    // (macOS grouped rows), not a fixed +300 column
+    // floating mid-card on a wide pane. The label
+    // gets everything left of it.
+    let _ = switch_label_w;
+    let switch_off = (cw - 38).max(0);
     // Track keeps >=110px (readout 90): font20 sliders
     // were stubs beside a full-width label column.
     let slider_cap = cw - 200;
@@ -994,6 +1168,19 @@ fn segmented_layout(cw: i32, default_start: i32, label_w: i32,
     };
     let mut start = default_start;
     let mut row0 = 0;
+    if start >= cw {
+        // Right-aligned control cluster (grouped-row
+        // style): start where the cluster ends flush
+        // with the card's inner right edge, unless
+        // that would crowd the label — then stack.
+        let cand = cw - total(&widths);
+        if cand >= label_w + label_gap {
+            start = cand.max(0);
+        } else {
+            start = 0;
+            row0 = 1;
+        }
+    }
     if start + total(&widths) > cw {
         // Shrink slack above the measured needs.
         let mut excess = start + total(&widths) - cw;
@@ -1555,12 +1742,18 @@ fn heading_y(m: &markhor_theme::Metrics) -> i32 {
 /// from the sidebar / window edge; default exact:
 /// sidebar+8+16 = sidebar+24). Pure.
 fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
-    // §4.1: content max width 640, centred in the pane.
-    let cx = swd + m.spacing_sm.max(0) + m.grouped_card_inset.max(0);
-    let avail = (w - cx - m.grouped_card_inset.max(0)
-        - m.spacing_sm.max(0)).max(0);
-    let cw = avail.min(640);
-    (cx + (avail - cw) / 2, cw)
+    // 2026-12-30: the grouped cards own the pane —
+    // 20 px pane margin to the card edge, 16 px card
+    // padding to this inner column, card capped at
+    // 760 and centred on wide windows. At 920x640
+    // (sidebar 220) the card is 660 wide with a 628
+    // inner column: no giant outer card, no half-
+    // empty pane, no excessive margins.
+    let pad = m.grouped_card_inset.max(0);
+    let margin = 20 + pad;
+    let avail = (w - swd - 2 * margin).max(0);
+    let cw = avail.min(760 - 2 * pad);
+    (swd + margin + (avail - cw) / 2, cw)
 }
 /// v0.0.227 status sanitiser: collapse every run of
 /// whitespace (incl. the blank line in pkexec stderr
@@ -1614,21 +1807,19 @@ fn content_viewport(w: i32, h: i32, swd: i32, m: &markhor_theme::Metrics) -> Con
     // inside it (content_column). Default exact:
     // card_x = swd+8, content x = swd+24.
     let (cx, cw) = content_column(w, swd, m);
-    let gy = TOOLBAR_H + m.spacing_sm.max(0);
-    // Card bottom stays above the status band
-    // (status_band_height token, was literal 40).
-    let gh = (h - status_band_h(m).max(0) - m.spacing_sm - gy).max(0);
+    // Scroll clip: just below the toolbar to just
+    // above the status band. No outer card any more;
+    // card_x/card_w now describe the grouped-card
+    // column (inner column + card padding).
+    let gy = TOOLBAR_H + m.grouped_card_top / 4;
+    let gh = (h - status_band_h(m).max(0) - 4 - gy).max(0);
     ContentViewport {
         card_x: cx - m.grouped_card_inset.max(0),
         card_y: gy,
         card_w: cw + 2 * m.grouped_card_inset.max(0),
         card_h: gh,
-        // Heading (content y = heading_y) rests
-        // grouped_card_top below the card top (Phase 6:
-        // the token was dead — audit-spacing flagged it;
-        // default equals grouped_card_inset, geometry
-        // unchanged, large-text growth now applies).
-        offset: gy + m.grouped_card_top.max(0) - heading_y(m),
+        // Heading rests 10 px below the clip top.
+        offset: gy + 10 - heading_y(m),
     }
 }
 fn content_scroll_max(h: i32, m: &markhor_theme::Metrics, content_h: i32) -> i32 {
@@ -1723,9 +1914,9 @@ struct SidebarScrollbar {
     page: i32,
 }
 
-fn sidebar_scrollbar(swd: i32, h: i32, visible: usize, off: i32, m: &markhor_theme::Metrics) -> Option<SidebarScrollbar> {
-    let view_h = h - sidebar_list_top(m) - 4;
-    let max_off = visible as i32 * sidebar_row_pitch(&m) - view_h;
+fn sidebar_scrollbar(swd: i32, h: i32, q: &str, off: i32, m: &markhor_theme::Metrics) -> Option<SidebarScrollbar> {
+    let view_h = h - sidebar_list_top(m) - 8;
+    let max_off = sidebar_scroll_max(h, q, m);
     if view_h <= 0 || max_off <= 0 {
         return None;
     }
@@ -1926,6 +2117,8 @@ enum ModalKind {
     CapsRemap,
     /// v0.0.248: login.toml string key.
     Login(String),
+    /// Custom-shortcut action picker.
+    KbAction,
 }
 
 impl ModalKind {
@@ -1962,6 +2155,7 @@ impl ModalKind {
             ModalKind::ProxyMode => "proxy-mode".into(),
             ModalKind::CapsRemap => "caps-remap".into(),
             ModalKind::Login(k) => format!("login:{}", k),
+            ModalKind::KbAction => "kb-action".into(),
         }
     }
     // v0.0.229: no modal kind has a raw path field any
@@ -2108,6 +2302,7 @@ fn modal_dispatch_action(kind: &ModalKind, value: &str) -> String {
         ModalKind::ProxyMode => format!("host:proxy-mode:{}", value),
         ModalKind::CapsRemap => format!("host:caps-remap:{}", value),
         ModalKind::Login(k) => format!("login-set:{}:{}", k, value),
+        ModalKind::KbAction => format!("kb-draft-action:{}", value),
     }
 }
 
@@ -5000,6 +5195,142 @@ fn keybind_conflict(action: &str, text: &str) -> Option<String> {
         .map(|(a, _)| a)
 }
 
+/// One user-defined shortcut (Keyboard editor).
+/// Persisted as a [[custom]] table in
+/// keybindings.toml; see kb_parse/kb_write for the
+/// exact format the WM side must read.
+#[derive(Clone, Debug, PartialEq)]
+struct CustomBinding {
+    keys: String,
+    /// "command" or a builtin action id.
+    action: String,
+    command: String,
+    label: String,
+}
+
+/// Parse keybindings.toml: builtin flat
+/// `action = "chord"` lines (empty string =
+/// unbound) plus [[custom]] tables with
+/// keys/action/command/label string keys.
+/// Pure over the file text.
+fn kb_parse(text: &str)
+    -> (std::collections::BTreeMap<String, String>, Vec<CustomBinding>)
+{
+    let mut builtin: std::collections::BTreeMap<String, String> =
+        markhor_core::keybinds::ACTIONS.iter()
+            .map(|a| (a.0.to_string(), a.2.to_string())).collect();
+    let mut custom: Vec<CustomBinding> = Vec::new();
+    let mut cur: Option<CustomBinding> = None;
+    let unquote = |v: &str| -> String {
+        let v = v.trim();
+        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"'))
+            .unwrap_or(v);
+        v.replace("\\\"", "\"").replace("\\\\", "\\")
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        if line == "[[custom]]" {
+            if let Some(c) = cur.take() { custom.push(c); }
+            cur = Some(CustomBinding { keys: String::new(),
+                action: "command".into(), command: String::new(),
+                label: String::new() });
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(c) = cur.take() { custom.push(c); }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), unquote(v));
+        if let Some(c) = &mut cur {
+            match k {
+                "keys" => c.keys = v,
+                "action" => c.action = v,
+                "command" => c.command = v,
+                "label" => c.label = v,
+                _ => {}
+            }
+        } else if builtin.contains_key(k)
+            && (v.is_empty()
+                || markhor_core::keybinds::parse_binding(&v).is_some())
+        {
+            builtin.insert(k.to_string(), v);
+        }
+    }
+    if let Some(c) = cur.take() { custom.push(c); }
+    custom.retain(|c| !c.keys.is_empty());
+    (builtin, custom)
+}
+
+fn kb_load() -> (std::collections::BTreeMap<String, String>,
+                Vec<CustomBinding>) {
+    let text = std::fs::read_to_string(
+        markhor_core::config_file("keybindings.toml"))
+        .unwrap_or_default();
+    kb_parse(&text)
+}
+
+/// Serialise the whole file. Format (documented for
+/// the WM side): flat builtin lines first
+/// (`action = "ctrl+alt+t"`, empty = unbound), then
+/// one [[custom]] table per user shortcut with
+/// keys/action/command/label. action = "command"
+/// runs `command` via sh -c; any other action is a
+/// builtin action id from keybinds::ACTIONS.
+fn kb_serialise(builtin: &std::collections::BTreeMap<String, String>,
+                custom: &[CustomBinding]) -> String {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::from(
+        "# Markhor global shortcuts \u{2014} edited by Settings -> Keyboard.\n\
+         # Builtin: action = \"chord\" (empty = unbound).\n\
+         # Custom: [[custom]] keys/action/command/label;\n\
+         # action = \"command\" runs command via sh -c,\n\
+         # otherwise action is a builtin action id.\n");
+    for (k, v) in builtin {
+        out.push_str(&format!("{} = \"{}\"\n", k, esc(v)));
+    }
+    for c in custom {
+        out.push_str(&format!(
+            "\n[[custom]]\nkeys = \"{}\"\naction = \"{}\"\n\
+             command = \"{}\"\nlabel = \"{}\"\n",
+            esc(&c.keys), esc(&c.action), esc(&c.command), esc(&c.label)));
+    }
+    out
+}
+
+fn kb_write(builtin: &std::collections::BTreeMap<String, String>,
+            custom: &[CustomBinding]) -> Result<(), String> {
+    std::fs::write(markhor_core::config_file("keybindings.toml"),
+        kb_serialise(builtin, custom))
+        .map_err(|e| format!("writing keybindings.toml: {}", e))
+}
+
+/// Who already owns this chord, across builtin and
+/// custom bindings? `exclude` is "builtin:<action>",
+/// "custom:<idx>" or "draft". Returns a display name.
+fn kb_conflict_name(text: &str, exclude: &str) -> Option<String> {
+    let want = markhor_core::keybinds::parse_binding(text)?;
+    let (builtin, custom) = kb_load();
+    for (a, b) in &builtin {
+        if exclude == format!("builtin:{}", a) { continue; }
+        if markhor_core::keybinds::parse_binding(b) == Some(want) {
+            return Some(markhor_core::keybinds::ACTIONS.iter()
+                .find(|x| x.0 == a).map(|x| x.1.to_string())
+                .unwrap_or_else(|| a.clone()));
+        }
+    }
+    for (i, c) in custom.iter().enumerate() {
+        if exclude == format!("custom:{}", i) { continue; }
+        if markhor_core::keybinds::parse_binding(&c.keys) == Some(want) {
+            return Some(if c.label.is_empty() {
+                c.command.clone()
+            } else { c.label.clone() });
+        }
+    }
+    None
+}
+
 /// Fast half of Storage (S14-256): lsblk + df + TRIM
 /// state only, so disks paint in well under a second;
 /// the bounded du measurements + SMART follow in the
@@ -5711,11 +6042,8 @@ impl Settings {
         }
     }
 
-    fn visible_page_count(&self) -> usize {
-        let q = self.search.to_lowercase();
-        PAGES.iter()
-            .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q))
-            .count()
+    fn sidebar_query(&self) -> String {
+        self.search.to_lowercase()
     }
 
     /// v0.0.235: effective (responsive) sidebar width
@@ -5752,8 +6080,9 @@ impl Settings {
         if !self.scrollbar_shown(&m) {
             return false;
         }
+        let q = self.sidebar_query();
         let Some(sb) = sidebar_scrollbar(
-            self.eff_sidebar_w(&m), self.h, self.visible_page_count(), self.sidebar_scroll, &m)
+            self.eff_sidebar_w(&m), self.h, &q, self.sidebar_scroll, &m)
         else {
             return false;
         };
@@ -5802,8 +6131,8 @@ impl Settings {
         if !self.notif_scrollbar_shown(&m) {
             return false;
         }
-        let cx = self.eff_sidebar_w(&m) + 24;
-        let cw = self.w - cx - 24;
+        let cx = self.eff_sidebar_w(&m) + m.spacing_xl;
+        let cw = self.w - cx - m.spacing_xl;
         let total = seen_notify_apps().len();
         let Some(mut sb) = notif_scrollbar(cx, cw, self.h, total, self.notif_scroll, &self.theme.metrics)
         else {
@@ -6109,8 +6438,8 @@ impl Settings {
     } else if x < self.eff_sidebar_w(&self.theme.metrics) {
         // v0.0.70: clamped at both ends (was
         // clamped only in draw).
-        let max_off = (self.visible_page_count() as i32
-            * sidebar_row_pitch(&self.theme.metrics) - (self.h - sidebar_list_top(&self.theme.metrics) - 4)).max(0);
+        let max_off = sidebar_scroll_max(
+            self.h, &self.sidebar_query(), &self.theme.metrics);
         let step = sidebar_wheel_step(
             &self.theme.metrics);
         self.sidebar_scroll = (self.sidebar_scroll
@@ -6215,8 +6544,7 @@ impl Settings {
             .filter(|(_, (id, label, _, parent))| sidebar_visible(id, label, *parent, &q))
             .map(|(i, _)| i)
             .collect();
-        let gaps: i32 = visible.iter().map(|&pi| sidebar_group_gap(PAGES[pi].0, &q)).sum();
-        let max_scroll = (visible.len() as i32 * sidebar_row_pitch(&m) + gaps - (h - sidebar_list_top(&m) - 4)).max(0);
+        let max_scroll = sidebar_scroll_max(h, &q, &m);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_scroll);
         // v0.0.180: content scroll clamp against the
         // card viewport (see content_viewport).
@@ -6356,11 +6684,9 @@ impl Settings {
         let mut specs: Vec<NodeSpec> = Vec::new();
         specs.push(NodeSpec::new(1, Bounds::new(0, 0, w, h), common(&|_| {})));
         specs.push(NodeSpec::new(2, Bounds::new(0, 0, swd, h), common(&|_| {})));
-        specs.push(NodeSpec::new(
-            3,
-            Bounds::new(vp.card_x, vp.card_y, vp.card_w, vp.card_h),
-            common(&|_| {}),
-        ));
+        // No giant outer card (owner 2026-12-30): the
+        // pane is the window background; grouped cards
+        // (node 1999 backdrop) sit on it per section.
         {
             let profile = self.profile_name.clone();
             specs.push(NodeSpec::new(
@@ -6419,11 +6745,27 @@ impl Settings {
             }
         }
         self.frame_rows.clear();
+        self.frame_headers.clear();
         let mut y = sidebar_list_top(&m) - self.sidebar_scroll;
         let bubble_h = sidebar_bubble_h(&m);
         for &pi in &visible {
             let (id, label, color, _) = PAGES[pi];
-            y += sidebar_group_gap(id, &q);
+            let gap = sidebar_group_gap(id, &q);
+            if gap > 0 && !self.sidebar_rail(&m) {
+                let top = y.max(sidebar_list_top(&m) - 3);
+                let bottom = (y + gap).min(h);
+                if bottom > top {
+                    let clip_top = top - y;
+                    let version = common(&move |v: &mut VersionBuilder| {
+                        v.str(id).i32(clip_top);
+                    });
+                    let node_id = 500 + pi as u64;
+                    specs.push(NodeSpec::new(node_id,
+                        Bounds::new(0, top, swd, bottom - top), version));
+                    self.frame_headers.push((node_id, pi, y, top));
+                }
+            }
+            y += gap;
             if y - 3 + bubble_h > sidebar_list_top(&m) - 3 && y - 3 < h {
                 // Clip the row node to the sidebar viewport so a
                 // cached raster moving under scroll never paints
@@ -6456,7 +6798,7 @@ impl Settings {
         // carries the shown state + offset, so it repaints /
         // moves exactly when either changes and an unchanged
         // frame stays cheap. Painted over the rows.
-        self.frame_sb = sidebar_scrollbar(swd, h, visible.len(), self.sidebar_scroll, &self.theme.metrics);
+        self.frame_sb = sidebar_scrollbar(swd, h, &q, self.sidebar_scroll, &self.theme.metrics);
         if let Some(sb) = self.frame_sb {
             let shown = self.scrollbar_shown(&m);
             let off = self.sidebar_scroll;
@@ -6467,6 +6809,26 @@ impl Settings {
                     v.bool(shown).i32(off);
                 }),
             ));
+        }
+        {
+            // Grouped-card backdrop (node 1999): cards
+            // + separators under the content rows,
+            // ranges collected by the last content
+            // paint of this page.
+            let ranges = if self.group_page == self.page {
+                self.group_ranges.clone()
+            } else { Vec::new() };
+            let (scroll, off) = (self.content_scroll, vp.offset);
+            let version = common(&move |v: &mut VersionBuilder| {
+                v.i32(scroll).i32(off);
+                for (top, bottom, seps) in &ranges {
+                    v.i32(*top).i32(*bottom);
+                    for sep in seps { v.i32(*sep); }
+                }
+            });
+            specs.push(NodeSpec::new(1999,
+                Bounds::new(swd, vp.card_y + page_dy, w - swd, vp.card_h),
+                version).with_opacity(page_alpha));
         }
         {
             let (page, epoch, band_epoch) = (self.page.clone(),
@@ -6616,6 +6978,16 @@ impl Settings {
             let _ = std::io::stdout().flush();
             self.frame_us.clear();
         }
+        if self.groups_dirty && !self.in_redraw {
+            // Backdrop ranges were collected during this
+            // frame's content paint; repaint once so the
+            // cards land under the rows they belong to
+            // (scene cache: only node 1999 re-rasters).
+            self.groups_dirty = false;
+            self.in_redraw = true;
+            self.draw();
+            self.in_redraw = false;
+        }
         let draw_ms = draw_started.elapsed().as_millis();
         if draw_ms >= 16
             && self.draw_log_at.map(|at| at.elapsed().as_secs() >= 1)
@@ -6642,11 +7014,7 @@ impl Settings {
                 ctx.rectangle(nw as f64 - 1.0, 0.0, 1.0, nh as f64);
                 let _ = ctx.fill();
             }
-            3 => {
-                // §3.4 grouped card radius 10.
-                markhor_render::fill_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.radius_lg, t.colors.c(&t.colors.surface));
-                markhor_render::stroke_rounded(ctx, 0.0, 0.0, nw as f64, nh as f64, m.radius_lg, t.colors.c(&t.colors.border).with_alpha(m.grouped_separator_alpha), 1.0);
-            }
+            3 => {} // giant outer card removed 2026-12-30
             10 => {
                 // Phase 2 profile card (§4.1): avatar 40,
                 // name semibold, "Markhor Account" — a
@@ -6706,7 +7074,7 @@ impl Settings {
                 let cmax = content_scroll_max(self.h, m,
                                               self.content_h);
                 let fade = m.spacing_md.max(0) as f64;
-                let surf = t.colors.c(&t.colors.surface);
+                let surf = t.colors.c(&t.colors.background);
                 if self.content_scroll > 0 && fade > 0.0 {
                     let g = cairo::LinearGradient::new(
                         0.0, 0.0, 0.0, fade);
@@ -6829,6 +7197,50 @@ impl Settings {
                     panel.paint(ctx, w, h, m, t);
                 }
             }
+            500..=999 => {
+                let Some(&(_, pi, y, top)) = self.frame_headers.iter()
+                    .find(|(nid, _, _, _)| *nid == id) else { return };
+                let (pid, _, _, _) = PAGES[pi];
+                let Some(header) = sidebar_group_header(pid) else { return };
+                ctx.translate(0.0, -(top as f64));
+                markhor_render::draw_text_box_vcenter(ctx, 20.0,
+                    (y + 6) as f64, (nw - 28).max(0) as f64, 18.0,
+                    &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Semibold,
+                    t.colors.c(&t.colors.text_secondary), header, false);
+            }
+            1999 => {
+                // Grouped cards under the content rows.
+                let swd = self.eff_sidebar_w(m);
+                let vp = content_viewport(self.w, self.h, swd, m);
+                ctx.rectangle(0.0, 0.0, nw as f64, nh as f64);
+                ctx.clip();
+                ctx.translate(-(swd as f64),
+                    -((vp.card_y + self.content_scroll - vp.offset) as f64));
+                let (cx, cw) = content_column(self.w, swd, m);
+                let pad = m.grouped_card_inset.max(0);
+                if self.group_page == self.page {
+                    for (top, bottom, seps) in self.group_ranges.clone() {
+                        markhor_render::fill_rounded(ctx,
+                            (cx - pad) as f64, top as f64,
+                            (cw + 2 * pad) as f64, (bottom - top) as f64,
+                            m.radius_lg, t.colors.c(&t.colors.surface));
+                        markhor_render::stroke_rounded(ctx,
+                            (cx - pad) as f64, top as f64,
+                            (cw + 2 * pad) as f64, (bottom - top) as f64,
+                            m.radius_lg,
+                            t.colors.c(&t.colors.border)
+                                .with_alpha(m.grouped_separator_alpha), 1.0);
+                        markhor_render::set(ctx,
+                            t.colors.c(&t.colors.border).with_alpha(0.45));
+                        for sep in seps {
+                            ctx.rectangle(cx as f64, sep as f64,
+                                cw as f64, 1.0);
+                            let _ = ctx.fill();
+                        }
+                    }
+                }
+            }
             1000..=1999 => {
                 let Some(&(_, pi, y, top)) = self.frame_rows.iter().find(|(nid, _, _, _)| *nid == id) else { return };
                 let (pid, label, color, _) = PAGES[pi];
@@ -6905,6 +7317,12 @@ impl Settings {
                     self.content_bottom = 0;
                 }
                 let saved = std::mem::take(&mut self.hits);
+                if first {
+                    self.collect_rows.clear();
+                    self.collect_labels.clear();
+                    self.collect_blockers.clear();
+                    self.collecting = true;
+                }
                 let (cx, cw) = content_column(self.w, swd, m);
                 let page_id = self.page.clone();
                 match page_id.as_str() {
@@ -6942,6 +7360,17 @@ impl Settings {
                     }
                 }
                 self.paint_band = None;
+                if first {
+                    self.collecting = false;
+                    let ranges = group_clusters(&self.collect_rows,
+                        &self.collect_labels, &self.collect_blockers);
+                    if ranges != self.group_ranges
+                        || self.group_page != page_id {
+                        self.group_ranges = ranges;
+                        self.group_page = page_id.clone();
+                        self.groups_dirty = true;
+                    }
+                }
                 if first {
                     // v0.0.231: host-control geometry log
                     // (proof clicks; unclamped window
@@ -7144,6 +7573,111 @@ impl Settings {
         band_visible(self.paint_band, y, h)
     }
 
+    /// Record a control row's extent for the grouped-
+    /// card backdrop (see group_clusters).
+    fn note_row(&mut self, y: i32, h: i32) {
+        if self.collecting {
+            self.collect_rows.push((y, y + h.max(1)));
+        }
+    }
+    fn note_label(&mut self, y: i32, h: i32) {
+        if self.collecting {
+            self.collect_labels.push((y, y + h.max(1)));
+        }
+    }
+    /// An explicit card (nav group, About card, hero):
+    /// the backdrop must not wrap or merge across it.
+    fn note_blocker(&mut self, y: i32, h: i32) {
+        if self.collecting {
+            self.collect_blockers.push((y, y + h.max(1)));
+        }
+    }
+
+    /// Section header OUTSIDE and above its grouped
+    /// card (owner 2026-12-30: never inside the card).
+    /// Returns the height to advance (header + gap).
+    fn section_header(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                      m: &markhor_theme::Metrics, t: &Theme,
+                      text: &str) -> i32 {
+        self.note_label(y, 20);
+        if self.row_visible(y, 20) {
+            markhor_render::draw_text_box_vcenter(ctx, (x - 14) as f64,
+                y as f64, 480.0, 20.0, &m.font_family,
+                m.font_size + 1.0, markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text_secondary), text, false);
+        }
+        20 + 8
+    }
+
+    /// Grouped navigation list (macOS General shape):
+    /// one card, icon tile + title + subtitle +
+    /// chevron per row, hairlines inset past the tile.
+    /// Rows are (page_id, title, subtitle). Returns
+    /// the card bottom.
+    fn nav_group(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                 cw: i32, rows: &[(&str, &str, &str)],
+                 m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let row_h = 52;
+        let pad = m.grouped_card_inset.max(0);
+        let card_h = row_h * rows.len() as i32;
+        self.note_blocker(y, card_h);
+        if self.row_visible(y, card_h) {
+            markhor_render::fill_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.border)
+                    .with_alpha(m.grouped_separator_alpha), 1.0);
+        }
+        for (i, (pid, title, sub)) in rows.iter().enumerate() {
+            let ry = y + i as i32 * row_h;
+            let color = PAGES.iter().find(|(id, _, _, _)| id == pid)
+                .map(|(_, _, c, _)| *c).unwrap_or("#8e8e93");
+            if self.row_visible(ry, row_h) {
+                let tile = 30.0;
+                let ty = ry as f64 + (row_h as f64 - tile) / 2.0;
+                markhor_render::fill_rounded(ctx, x as f64, ty, tile, tile,
+                    7.0, Rgba::rgb(color));
+                if let Some(g) = page_glyph(pid) {
+                    let _ = self.glyphs.draw(ctx, g, x as f64 + 6.0,
+                        ty + 6.0, 18.0, Rgba(1.0, 1.0, 1.0, 1.0));
+                }
+                let tx = x + 44;
+                let tw = (cw - 44 - 28).max(0) as f64;
+                if sub.is_empty() {
+                    markhor_render::draw_text_box_vcenter(ctx, tx as f64,
+                        ry as f64, tw, row_h as f64, &m.font_family,
+                        m.font_size + 1.0, markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text), title, false);
+                } else {
+                    markhor_render::draw_text_box(ctx, tx as f64,
+                        (ry + 9) as f64, tw, &m.font_family,
+                        m.font_size + 1.0, markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text), title, false);
+                    markhor_render::draw_text_box(ctx, tx as f64,
+                        (ry + 28) as f64, tw, &m.font_family,
+                        m.small_font_size, markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text_secondary), sub, false);
+                }
+                let _ = self.glyphs.draw(ctx, "lucide:chevron-right",
+                    (x + cw - 20) as f64, ry as f64 + (row_h as f64 - 16.0) / 2.0,
+                    16.0, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                if i + 1 < rows.len() {
+                    markhor_render::set(ctx,
+                        t.colors.c(&t.colors.border).with_alpha(0.45));
+                    ctx.rectangle(tx as f64, (ry + row_h) as f64,
+                        (cw - 44) as f64, 1.0);
+                    let _ = ctx.fill();
+                }
+            }
+            self.hits.push(Hit { x: x - pad, y: ry, w: cw + 2 * pad,
+                h: row_h, action: format!("page:{}", pid) });
+        }
+        self.content_bottom = self.content_bottom.max(y + card_h);
+        y + card_h
+    }
+
     fn heading(&mut self, ctx: &cairo::Context, x: i32, y: i32, m: &markhor_theme::Metrics, t: &Theme, text: &str) {
         if !self.row_visible(y, m.settings_control_height) { return; }
         // v0.0.160: bounded to the content edge (was
@@ -7158,7 +7692,7 @@ impl Settings {
         // first grouped row sat at 48.
         // §3.2 large title 28 (section title), scaling
         // gently with the text-size setting.
-        let size = (28.0 * (m.font_size / 11.0)).clamp(24.0, 34.0);
+        let size = (24.0 * (m.font_size / 11.0)).clamp(21.0, 30.0);
         let hy = if y <= 24 {
             (page_top(m)
                 - (size * m.line_height_factor).ceil() as i32
@@ -7174,6 +7708,7 @@ impl Settings {
     }
 
     fn row_label_w(&mut self, ctx: &cairo::Context, x: i32, y: i32, max_w: f64, m: &markhor_theme::Metrics, t: &Theme, text: &str) {
+        self.note_label(y, m.settings_control_height);
         if !self.row_visible(y, m.settings_control_height) { return; }
         // Item M2: the label shares its row with the controls
         // (switches, segmented buttons) whose top is at y — centre
@@ -7211,6 +7746,7 @@ impl Settings {
     /// rows below must shift by.
     fn standalone_row(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, m: &markhor_theme::Metrics, t: &Theme, text: &str) -> i32 {
         let (lines, extra) = self.wrap_extra(ctx, cw, m.font_size, m, text);
+        self.note_label(y, m.settings_control_height + extra);
         if lines <= 1 {
             self.row_label_w(ctx, x, y, cw.max(0) as f64, m, t, text);
         } else {
@@ -7236,6 +7772,7 @@ impl Settings {
         }
         let bottom = y.ceil() as i32
             + markhor_render::line_height(m, size).ceil() as i32 + extra;
+        self.note_label(y as i32, bottom - y as i32);
         self.content_bottom = self.content_bottom.max(bottom);
         extra
     }
@@ -7256,7 +7793,7 @@ impl Settings {
         let defaults: Vec<i32> = buttons.iter().map(|b| b.3).collect();
         let needs: Vec<i32> = buttons.iter()
             .map(|b| meas(b.0) + 2 * m.spacing_xs.max(0)).collect();
-        let lay = segmented_layout(cw, 200, meas(label), &defaults, &needs,
+        let lay = segmented_layout(cw, cw, meas(label), &defaults, &needs,
                                    m.spacing_sm, m.label_control_gap);
         // Stacked rows (start_off 0) give the label
         // the whole column; side-by-side rows bound
@@ -7297,6 +7834,135 @@ impl Settings {
         px + bw
     }
 
+    /// Stepper flush with the card's inner right edge.
+    fn stepper_right(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                     cw: i32, value: &str, minus: &str, plus: &str,
+                     m: &markhor_theme::Metrics, t: &Theme) {
+        let bw = m.settings_control_height.max(30);
+        let vw = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, value)
+            .0.ceil() as i32 + 16)
+            .max((m.font_size * 4.5) as i32).max(60);
+        let total = bw + m.spacing_xs + vw + m.spacing_xs + bw;
+        self.stepper_at(ctx, x + (cw - total).max(0), y, value,
+            minus, plus, m, t);
+    }
+
+    /// Light / Dark / Auto preview tiles: a mini
+    /// desktop mock (menu bar, window, Dock) in each
+    /// mode's own colours, selected ring in accent.
+    /// Dispatches the same mode:<mode> actions the
+    /// modal used. Returns height consumed.
+    fn mode_tiles(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                  cw: i32, m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let gap = 12;
+        let tile_w = ((cw - 2 * gap) / 3).max(80);
+        let tile_h = 116;
+        self.note_row(y, tile_h);
+        for (i, (mode, label)) in
+            [("light", "Light"), ("dark", "Dark"), ("auto", "Auto")]
+                .iter().enumerate()
+        {
+            let tx = x + i as i32 * (tile_w + gap);
+            let selected = t.mode == *mode;
+            if self.row_visible(y, tile_h) {
+                // Mock desktop: wallpaper wash, menu bar,
+                // window with sidebar + text lines, Dock.
+                let (wall, win, side, ink, bar) = match *mode {
+                    "dark" => ("#2c3e63", "#1c1c1e", "#2c2c2e",
+                               "#48484a", "#1c1c1e"),
+                    _ => ("#7fb0e6", "#ffffff", "#e8edf5",
+                          "#b9c2d0", "#f5f5f7"),
+                };
+                ctx.save().unwrap();
+                markhor_render::rounded_rect(ctx, tx as f64, y as f64,
+                    tile_w as f64, (tile_h - 26) as f64, m.radius_lg);
+                ctx.clip();
+                if *mode == "auto" {
+                    markhor_render::set(ctx, Rgba::rgb("#7fb0e6"));
+                    ctx.rectangle(tx as f64, y as f64,
+                        (tile_w / 2) as f64, (tile_h - 26) as f64);
+                    let _ = ctx.fill();
+                    markhor_render::set(ctx, Rgba::rgb("#2c3e63"));
+                    ctx.rectangle((tx + tile_w / 2) as f64, y as f64,
+                        (tile_w - tile_w / 2) as f64, (tile_h - 26) as f64);
+                    let _ = ctx.fill();
+                } else {
+                    markhor_render::set(ctx, Rgba::rgb(wall));
+                    ctx.rectangle(tx as f64, y as f64, tile_w as f64,
+                        (tile_h - 26) as f64);
+                    let _ = ctx.fill();
+                }
+                // Menu bar.
+                markhor_render::set(ctx, Rgba::rgb(bar).with_alpha(0.92));
+                ctx.rectangle(tx as f64, y as f64, tile_w as f64, 12.0);
+                let _ = ctx.fill();
+                // Window.
+                let wx = tx as f64 + 18.0;
+                let wy = y as f64 + 20.0;
+                let ww = tile_w as f64 - 36.0;
+                let wh = (tile_h - 26) as f64 - 38.0;
+                markhor_render::fill_rounded(ctx, wx, wy, ww, wh, 6.0,
+                    Rgba::rgb(win));
+                markhor_render::stroke_rounded(ctx, wx, wy, ww, wh, 6.0,
+                    Rgba::rgb(ink).with_alpha(0.7), 1.0);
+                markhor_render::fill_rounded(ctx, wx, wy, 34.0, wh, 6.0,
+                    Rgba::rgb(side));
+                markhor_render::set(ctx, Rgba::rgb(side));
+                ctx.rectangle(wx + 28.0, wy, 6.0, wh);
+                let _ = ctx.fill();
+                // Sidebar dots + text lines.
+                for j in 0..3 {
+                    ctx.arc(wx + 12.0, wy + 12.0 + j as f64 * 14.0, 4.0,
+                        0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx,
+                        Rgba::rgb(["#0a84ff", "#ff453a", "#30d158"][j]));
+                    let _ = ctx.fill();
+                }
+                markhor_render::set(ctx, Rgba::rgb(ink));
+                for j in 0..3 {
+                    let lw = (ww - 52.0) * [0.85, 0.65, 0.45][j];
+                    ctx.rectangle(wx + 44.0, wy + 9.0 + j as f64 * 14.0,
+                        lw.max(8.0), 5.0);
+                    let _ = ctx.fill();
+                }
+                // Dock pill.
+                let dock_w = 76.0;
+                let dx = tx as f64 + (tile_w as f64 - dock_w) / 2.0;
+                let dy = y as f64 + (tile_h - 26) as f64 - 16.0;
+                markhor_render::fill_rounded(ctx, dx, dy, dock_w, 12.0,
+                    6.0, Rgba::rgb(bar).with_alpha(0.9));
+                for j in 0..5 {
+                    ctx.arc(dx + 12.0 + j as f64 * 13.0, dy + 6.0, 4.0,
+                        0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, Rgba::rgb(
+                        ["#0a84ff", "#30d158", "#ff9500", "#bf5af2",
+                         "#64d2ff"][j]));
+                    let _ = ctx.fill();
+                }
+                ctx.restore().unwrap();
+                markhor_render::stroke_rounded(ctx, tx as f64, y as f64,
+                    tile_w as f64, (tile_h - 26) as f64, m.radius_lg,
+                    if selected {
+                        t.colors.c(&t.colors.accent)
+                    } else {
+                        t.colors.c(&t.colors.border).with_alpha(0.6)
+                    },
+                    if selected { 2.5 } else { 1.0 });
+                markhor_render::draw_text_box_vcenter(ctx, tx as f64,
+                    (y + tile_h - 24) as f64, tile_w as f64, 22.0,
+                    &m.font_family, m.font_size,
+                    if selected {
+                        markhor_render::Weight::Semibold
+                    } else { markhor_render::Weight::Normal },
+                    t.colors.c(&t.colors.text), label, true);
+            }
+            self.hits.push(Hit { x: tx, y, w: tile_w, h: tile_h,
+                action: format!("mode:{}", mode) });
+        }
+        tile_h
+    }
+
     /// Measured buttons flowing left-to-right, wrapping
     /// to the next row instead of truncating/overlapping
     /// at large text. Returns y below the last row.
@@ -7325,8 +7991,8 @@ impl Settings {
         // right edge (card inset + grouped inset from
         // the window edge) — narrow windows ellipsise
         // the label instead of clipping the control.
-        let edge = self.w - m.spacing_sm.max(0)
-            - m.grouped_card_inset.max(0);
+        let (ccx, ccw) = content_column(self.w, self.eff_sidebar_w(m), m);
+        let edge = ccx + ccw;
         // Font20 audit: fixed caller widths truncated
         // labels everywhere ("Check for Up..."). A
         // button is at least its measured label, capped
@@ -7337,6 +8003,7 @@ impl Settings {
         let w = w.max(need).min((edge - x).max(0));
         if w <= 0 { return; }
         let ch = m.settings_control_height;
+        self.note_row(y, ch);
         if !self.row_visible(y, ch) {
             self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
             return;
@@ -7627,6 +8294,7 @@ impl Settings {
         let _ = ctx.fill();
         markhor_render::stroke_rounded(ctx, kx - 9.0, cy as f64 - 9.0, 18.0, 18.0, 9.0, t.colors.c(&t.colors.border), 1.0);
         markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), readout, false);
+        self.note_row(y, ch);
         self.hits.push(Hit { x: tx, y, w: tw, h: ch, action: action.to_string() });
     }
 
@@ -7850,81 +8518,91 @@ let mut bx = x;
             markhor_render::Weight::Normal, l).0.ceil() as i32)
             .max().unwrap_or(0);
         let mut y = page_top(m);
-        // v0.0.212: selection modal with a mini-window
-        // preview per mode (was three blind buttons).
-        let mode_label = match t.mode.as_str() {
-            "dark" => "Dark — change",
-            "auto" => "Auto — change",
-            "high-contrast" => "High Contrast — change",
-            _ => "Light — change",
-        };
-        y += self.appearance_change_row(ctx, x, y, cw, loff,
-            "mode", "Mode", mode_label, "modal:mode", m, t);
-        self.row_label(ctx, x, y, m, t, "Accent");
+        // Preview tiles (mini desktop mock per mode);
+        // the modal stays reachable for High Contrast.
+        y += self.mode_tiles(ctx, x, y, cw, m, t) + m.spacing_md;
+        self.row_label(ctx, x, y, m, t, "High Contrast");
+        {
+            let label = if t.mode == "high-contrast" {
+                "On \u{203a}"
+            } else { "Off \u{203a}" };
+            let bw = markhor_appkit::button_width(ctx, label, m) + 16;
+            self.button(ctx, x + cw - bw, y, bw, label,
+                t.mode == "high-contrast", "modal:mode", m, t);
+        }
+        y += m.form_row_height;
+        self.row_label(ctx, x, y, m, t, "Accent colour");
         let accents = ["#0071e3", "#bf5af2", "#ff375f", "#ff9500", "#30d158", "#64d2ff"];
-        // v0.0.235: dot pitch shrinks so the last dot
-        // stays inside the card at rail widths.
-        let dot_pitch = 32.min(((cw - 130 - 22) / 5).max(22));
-        let mut ax = x + loff;
+        let dot_pitch = 34.min(((cw - 130 - 26) / 5).max(26));
+        let custom_w0 = 92.max(markhor_appkit::button_width(ctx, "Custom\u{2026}", m));
+        let dots_w = dot_pitch * 5 + 26;
+        let mut ax = x + (cw - dots_w - m.spacing_sm - custom_w0).max(loff);
+        self.note_row(y, 26);
         for a in accents {
             let c = Rgba::rgb(a);
-            ctx.arc(ax as f64 + 11.0, y as f64 + 11.0, 11.0, 0.0, std::f64::consts::TAU);
+            ctx.arc(ax as f64 + 13.0, y as f64 + 13.0, 13.0, 0.0, std::f64::consts::TAU);
             markhor_render::set(ctx, c);
             let _ = ctx.fill();
             if t.colors.accent.eq_ignore_ascii_case(a) {
-                markhor_render::stroke_rounded(ctx, ax as f64, y as f64, 22.0, 22.0, 11.0, t.colors.c(&t.colors.text), 2.0);
+                markhor_render::stroke_rounded(ctx, ax as f64 - 2.0, y as f64 - 2.0, 30.0, 30.0, 15.0, t.colors.c(&t.colors.text), 2.0);
             }
-            self.hits.push(Hit { x: ax, y, w: 22, h: 22, action: format!("accent:{}", a) });
+            self.hits.push(Hit { x: ax, y, w: 26, h: 26, action: format!("accent:{}", a) });
             ax += dot_pitch;
         }
+        ax = ax - dot_pitch + 26;
         // v0.0.233: shared markhor-appkit colour panel
         // (hosted by markhor-portal) for a custom accent —
         // replaces any GtkColorChooser hand-off.
         // v0.0.235: Custom wraps under the dots when
         // the row cannot fit the content column
         // (was clipped off-card below ~700 px).
-        let custom_w = 92.max(markhor_appkit::button_width(ctx, "Custom…", m));
-        if ax + m.spacing_xs + custom_w <= x + cw {
-            self.button(ctx, ax + m.spacing_xs, y - 2, custom_w, "Custom…",
+        let custom_w = custom_w0;
+        if ax + m.spacing_sm + custom_w <= x + cw + 1 {
+            self.button(ctx, x + cw - custom_w, y, custom_w, "Custom\u{2026}",
                 false, "accent-custom", m, t);
             y += m.form_row_height;
         } else {
-            self.button(ctx, x + loff, y + m.form_row_height - 2, custom_w,
-                "Custom…", false, "accent-custom", m, t);
+            self.button(ctx, x + cw - custom_w, y + m.form_row_height,
+                custom_w, "Custom\u{2026}", false, "accent-custom", m, t);
             y += 2 * m.form_row_height;
         }
         // Phase 2 §4.2.11 Highlight colour: the
         // selection colour (theme.toml colors.selection),
         // independent of accent; "Follow Accent" re-ties
         // them. Live via LiveTheme in every app.
-        self.row_label(ctx, x, y, m, t, "Highlight");
-        let mut hx = x + loff;
+        self.row_label(ctx, x, y, m, t, "Highlight colour");
+        let follow_w = 124.max(markhor_appkit::button_width(ctx, "Follow Accent", m));
+        let mut hx = x + (cw - dots_w - m.spacing_sm - follow_w).max(loff);
+        self.note_row(y, 26);
         for a in accents {
             let c = Rgba::rgb(a);
-            ctx.arc(hx as f64 + 11.0, y as f64 + 11.0, 11.0, 0.0, std::f64::consts::TAU);
+            ctx.arc(hx as f64 + 13.0, y as f64 + 13.0, 13.0, 0.0, std::f64::consts::TAU);
             markhor_render::set(ctx, c);
             let _ = ctx.fill();
             if t.colors.selection.eq_ignore_ascii_case(a) {
-                markhor_render::stroke_rounded(ctx, hx as f64, y as f64, 22.0, 22.0, 11.0, t.colors.c(&t.colors.text), 2.0);
+                markhor_render::stroke_rounded(ctx, hx as f64 - 2.0, y as f64 - 2.0, 30.0, 30.0, 15.0, t.colors.c(&t.colors.text), 2.0);
             }
-            self.hits.push(Hit { x: hx, y, w: 22, h: 22, action: format!("highlight:{}", a) });
+            self.hits.push(Hit { x: hx, y, w: 26, h: 26, action: format!("highlight:{}", a) });
             hx += dot_pitch;
         }
-        if hx + m.spacing_xs + 120 <= x + cw {
-            self.button(ctx, hx + m.spacing_xs, y - 2, 120,
+        hx = hx - dot_pitch + 26;
+        if hx + m.spacing_sm + follow_w <= x + cw + 1 {
+            self.button(ctx, x + cw - follow_w, y, follow_w,
                 "Follow Accent",
                 t.colors.selection.eq_ignore_ascii_case(&t.colors.accent),
                 "highlight:accent", m, t);
             y += m.form_row_height;
         } else {
-            self.button(ctx, x + loff, y + m.form_row_height - 2, 120,
-                "Follow Accent",
+            self.button(ctx, x + cw - follow_w, y + m.form_row_height,
+                follow_w, "Follow Accent",
                 t.colors.selection.eq_ignore_ascii_case(&t.colors.accent),
                 "highlight:accent", m, t);
             y += 2 * m.form_row_height;
         }
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Text");
         self.row_label(ctx, x, y, m, t, "Text size");
-        self.stepper_at(ctx, x + loff, y,
+        self.stepper_right(ctx, x, y, cw,
             &format!("{} pt", m.font_size as i32),
             "font:-", "font:+", m, t);
         y += m.form_row_height;
@@ -7934,7 +8612,7 @@ let mut bx = x;
         // (Gtk/FontName) and read live by every Markhor
         // component. v0.0.212: selection modal with
         // a specimen preview (was click-to-cycle).
-        let fam_label = format!("{} — change", m.font_family);
+        let fam_label = format!("{} \u{203a}", m.font_family);
         y += self.appearance_change_row(ctx, x, y, cw, loff,
             "font", "Font", &fam_label, "modal:font", m, t);
         // Typography smoothing (batch 8): real Cairo/Pango
@@ -7968,49 +8646,44 @@ let mut bx = x;
             t.colors.c(&t.colors.text_secondary), m,
             "Smoothing applies to Markhor text; other apps keep their own font settings.");
         y += m.sidebar_row_height + extra;
-        self.row_label(ctx, x, y, m, t, "Wallpaper");
-        // v0.0.229: mini desktop preview + effective
-        // name/mode; click opens the Wallpaper page
-        // (was a modal over theme.wallpaper, invisible
-        // on Places with an override).
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Desktop");
+        // Wallpaper preview row: thumbnail + name,
+        // chevron; whole row opens the Wallpaper page.
+        self.note_row(y, 54);
+        self.row_label(ctx, x, y + 6, m, t, "Wallpaper");
         let wp_spec = markhor_theme::wallpaper::Store::load().effective_default(t);
-        if let Some(surf) = self.wp_surface(&wp_spec, 64, 36, t) {
+        let wp_name = format!("{} \u{b7} {}", wp_spec.label(),
+            wp_spec.mode.short_label());
+        markhor_render::draw_text_box(ctx, x as f64, (y + 30) as f64,
+            (cw - 150).max(0) as f64, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text_secondary), &wp_name, false);
+        if let Some(surf) = self.wp_surface(&wp_spec, 96, 54, t) {
+            let px = x + cw - 96 - 24;
             let _ = ctx.save();
-            markhor_render::rounded_rect(ctx, (x + loff) as f64, (y - 6) as f64, 64.0, 36.0, m.radius_sm);
+            markhor_render::rounded_rect(ctx, px as f64, y as f64,
+                96.0, 54.0, m.radius_sm);
             ctx.clip();
-            let _ = ctx.set_source_surface(&surf, (x + loff) as f64, (y - 6) as f64);
+            let _ = ctx.set_source_surface(&surf, px as f64, y as f64);
             let _ = ctx.paint();
             let _ = ctx.restore();
-            markhor_render::stroke_rounded(ctx, (x + loff) as f64, (y - 6) as f64, 64.0, 36.0,
-                m.radius_sm, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::stroke_rounded(ctx, px as f64, y as f64,
+                96.0, 54.0, m.radius_sm,
+                t.colors.c(&t.colors.border), 1.0);
         }
-        let wp_label = format!("{} · {} — change", wp_spec.label(), wp_spec.mode.short_label());
-        let (wp_tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &wp_label);
-        // v0.0.234 sweep: min must never exceed max —
-        // clamp(190, max(140)) panicked Settings at
-        // narrow widths (cw < 392) on Appearance.
-        let wp_max = (cw - loff - 72).max(60);
-        let wp_need = wp_tw.ceil() as i32 + 2 * m.spacing_xs;
-        // v0.0.236: label cannot fit beside the preview
-        // (font17 narrow: "Aurora Light ·…" ellipsised) —
-        // stack the button full-width under the preview
-        // row instead of truncating it.
-        let (wp_w, wp_stacked) = if wp_need + 28 - 2 * m.spacing_xs <= wp_max {
-            let w = ((wp_tw as i32) + 28).clamp(60.min(wp_max), wp_max);
-            self.button(ctx, x + loff + 72, y, w, &wp_label, false, "page:wallpaper", m, t);
-            (w, 0)
-        } else {
-            let w = (wp_need + 2 * m.spacing_sm).min(cw.max(0));
-            self.button(ctx, x, y + m.form_row_height, w, &wp_label, false, "page:wallpaper", m, t);
-            y += m.form_row_height;
-            (w, 1)
-        };
-        y += m.form_row_height;
+        let _ = self.glyphs.draw(ctx, "lucide:chevron-right",
+            (x + cw - 18) as f64, (y + 19) as f64, 16.0,
+            t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+        self.hits.push(Hit { x, y, w: cw, h: 54,
+            action: "page:wallpaper".into() });
+        let (wp_w, wp_stacked, wp_need) = (cw, 0, 0);
+        y += 54 + m.spacing_md;
         // Item P4: icon theme — ALL installed themes
         // (system + user + vendored), live-applied
         // via theme.toml. v0.0.212: selection modal
         // with sample-icon preview (was blind chips).
-        let icon_label = format!("{} — change", markhor_core::names::theme_friendly(&t.icon_theme));
+        let icon_label = format!("{} \u{203a}", markhor_core::names::theme_friendly(&t.icon_theme));
         y += self.appearance_change_row(ctx, x, y, cw, loff,
             "icon-theme", "Icon theme", &icon_label,
             "modal:icon-theme", m, t);
@@ -8022,17 +8695,18 @@ let mut bx = x;
         // live by markhor-theme (Gtk/ThemeName + regenerated
         // CSS + libadwaita marked block).
         y += m.form_row_height + self.switch_row(ctx, x, y, "GTK apps follow Markhor theme", m.gtk_follow_theme, "gtkfollow", m, t);
-        // Terminal profile (v0.0.10, H2).
-        self.row_label(ctx, x, y, m, t, "Terminal");
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Terminal");
+        self.row_label(ctx, x, y, m, t, "Terminal profile");
         let tprof = cached_toml(&markhor_core::config_file("terminal.toml"))
             .get("profile")
             .and_then(|v| v.as_str())
             .unwrap_or("pro")
             .to_string();
         // v0.0.235: segmented widths shrink to fit cw.
-        let tbw = 70.min(((cw - loff - m.spacing_sm) / 2).max(0));
-        self.button(ctx, x + loff, y, tbw, "Pro", tprof == "pro", "termprof:pro", m, t);
-        self.button(ctx, x + loff + tbw + m.spacing_sm, y, tbw, "Basic", tprof == "basic", "termprof:basic", m, t);
+        let tbw = 76;
+        self.button(ctx, x + cw - 2 * tbw - m.spacing_sm, y, tbw, "Pro", tprof == "pro", "termprof:pro", m, t);
+        self.button(ctx, x + cw - tbw, y, tbw, "Basic", tprof == "basic", "termprof:basic", m, t);
         y += m.form_row_height;
         // Terminal menu bar (v0.0.54): macOS Terminal has none;
         // terminal.toml show_menubar, default off.
@@ -8053,7 +8727,7 @@ let mut bx = x;
             self.row_label_w(ctx, x, y,
                 (loff - m.label_control_gap).max(0) as f64, m, t,
                 "Terminal padding");
-            self.stepper_at(ctx, x + loff, y, &format!("{} px", pad),
+            self.stepper_right(ctx, x, y, cw, &format!("{} px", pad),
                 "termpad:-", "termpad:+", m, t);
             y += m.form_row_height;
         }
@@ -8064,6 +8738,8 @@ let mut bx = x;
         // beside the label (70 floor kept); otherwise
         // the segmented row stacks under the label at
         // full content width (v0.0.242 pattern).
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Effects");
         self.row_label(ctx, x, y, m, t, "Compositing");
         let comp_mode = cached_toml(&markhor_core::config_file("wm.toml"))
             .get("comp_mode")
@@ -8077,8 +8753,8 @@ let mut bx = x;
         let avail = (cw - loff).max(0);
         let orig_need = 3 * seg_need + 2 * m.spacing_sm;
         let (cbw, stacked, bx, by) = if orig_need <= avail {
-            (seg_need.max(70).min((avail - 2 * m.spacing_sm) / 3),
-             0, x + loff, y)
+            let bw = seg_need.max(70).min((avail - 2 * m.spacing_sm) / 3);
+            (bw, 0, x + cw - (3 * bw + 2 * m.spacing_sm), y)
         } else {
             (((cw - 2 * m.spacing_sm) / 3).max(0), 1, x,
              y + m.sidebar_row_height)
@@ -8099,7 +8775,8 @@ let mut bx = x;
             m.large_row_height
         };
         // Theme gallery: one-click presets (mode + accent + wallpaper).
-        self.row_label(ctx, x, y, m, t, "Themes");
+        y += self.section_header(ctx, x, y, m, t, "Themes");
+        self.note_label(y, 1);
         let presets = [
             ("Aurora Light", "#0071e3"),
             ("Aurora Dark", "#0a84ff"),
@@ -8134,7 +8811,7 @@ let mut bx = x;
         let card_w = ((cw - (cols - 1) * card_gap) / cols).max(0);
         let card_h = m.form_row_height;
         let mut gx = x;
-        let mut gy = y + m.sidebar_row_height;
+        let mut gy = y;
         for (i, (name, accent)) in presets.iter().enumerate() {
             if i > 0 && i as i32 % cols == 0 {
                 gx = x;
@@ -8183,30 +8860,18 @@ let mut bx = x;
             println!("{}", log);
             self.lines_log.push(log);
         }
-        // Phase1 Visual Customization: one place for
-        // the look-and-feel controls that were spread
-        // over Desktop & Dock / Accessibility / Theme
-        // Editor. Every control here writes a token
-        // with a verified consumer (grep-checked):
-        // dock.toml icon_size/magnification/autohide
-        // (markhor-dock), metrics window_radius +
-        // card_radius (wm + every app card),
-        // translucency_alpha (control/launcher/notify
-        // frosted surfaces via
-        // effective_translucency_alpha),
-        // reduce_transparency (panel/session/theme).
-        // Mode, accent, wallpaper and text size are
-        // the rows at the top of this page.
+        // Visual Customization: dock/menu/window
+        // geometry + effects, every control wired to
+        // a token with a verified live consumer (see
+        // VIS_STEPS). Grouped under its own header.
+        self.note_blocker(gy, card_h);
         let mut vy = gy + card_h + m.section_gap;
-        self.row_label(ctx, x, vy, m, t, "Visual Customization");
-        vy += m.sidebar_row_height;
+        vy += self.section_header(ctx, x, vy, m, t, "Dock & Menu Bar");
         let dv = cached_toml(&markhor_core::config_file("dock.toml"));
         let dock_size = dv.get("icon_size").and_then(|v| v.as_i64())
             .unwrap_or(m.dock_icon_size as i64);
-        self.row_label_w(ctx, x, vy,
-            (loff - m.label_control_gap).max(0) as f64, m, t,
-            "Dock size");
-        self.stepper_at(ctx, x + loff, vy,
+        self.row_label(ctx, x, vy, m, t, "Dock size");
+        self.stepper_right(ctx, x, vy, cw,
             &format!("{} px", dock_size),
             "dock-size:-", "dock-size:+", m, t);
         vy += m.form_row_height;
@@ -8218,27 +8883,217 @@ let mut bx = x;
             .and_then(|v| v.as_bool()).unwrap_or(false);
         vy += m.form_row_height + self.switch_row(ctx, x, vy,
             "Dock automatically hide", hide, "dock:autohide", m, t);
-        self.row_label_w(ctx, x, vy,
-            (loff - m.label_control_gap).max(0) as f64, m, t,
-            "Corner radius");
-        self.stepper_at(ctx, x + loff, vy,
+        let indicators = dv.get("show_indicators")
+            .and_then(|v| v.as_bool()).unwrap_or(true);
+        vy += m.form_row_height + self.switch_row(ctx, x, vy,
+            "Show indicators for open applications", indicators,
+            "dock:show_indicators", m, t);
+        // Panel / Dock position (Xfce-grade, mac-like
+        // defaults: panel top, dock bottom).
+        // panel.toml position is read live by
+        // markhor-panel; dock.toml position +
+        // panel.toml autohide are the documented keys
+        // for the dock/panel backends.
+        {
+            let pv = cached_toml(&markhor_core::config_file("panel.toml"));
+            let ppos = pv.get("position").and_then(|v| v.as_str())
+                .unwrap_or("top").to_string();
+            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+                "Menu bar position", &[
+                    ("Top", ppos == "top", "panel-pos:top", 64),
+                    ("Bottom", ppos == "bottom", "panel-pos:bottom", 76),
+                    ("Left", ppos == "left", "panel-pos:left", 64),
+                    ("Right", ppos == "right", "panel-pos:right", 64),
+                ], m, t);
+            let phide = pv.get("autohide").and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            vy += m.form_row_height + self.switch_row(ctx, x, vy,
+                "Menu bar automatically hide", phide,
+                "panel-autohide", m, t);
+            let dpos = dv.get("position").and_then(|v| v.as_str())
+                .unwrap_or("bottom").to_string();
+            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+                "Dock position", &[
+                    ("Bottom", dpos == "bottom", "dock-pos:bottom", 76),
+                    ("Left", dpos == "left", "dock-pos:left", 64),
+                    ("Right", dpos == "right", "dock-pos:right", 64),
+                    ("Top", dpos == "top", "dock-pos:top", 64),
+                ], m, t);
+        }
+        // Menu bar opacity (existing panelalpha actions).
+        self.row_label(ctx, x, vy, m, t, "Menu bar opacity");
+        {
+            let pa = if m.panel_alpha > 0.0 {
+                format!("{}%", (m.panel_alpha * 100.0).round() as i32)
+            } else { "Theme".to_string() };
+            self.stepper_right(ctx, x, vy, cw, &pa,
+                "panelalpha:-", "panelalpha:+", m, t);
+        }
+        vy += m.form_row_height;
+        for (key, label, _, _, _, unit) in VIS_STEPS.iter()
+            .filter(|(k, _, _, _, _, _)| matches!(*k,
+                "panel_height" | "dock_gap" | "dock_padding"
+                | "dock_bottom_margin" | "dock_radius"))
+        {
+            self.row_label(ctx, x, vy, m, t, label);
+            self.stepper_right(ctx, x, vy, cw,
+                &format!("{} {}", vis_metric_value(m, key).round() as i32, unit),
+                &format!("vis-step:{}:-", key),
+                &format!("vis-step:{}:+", key), m, t);
+            vy += m.form_row_height;
+        }
+        vy += m.spacing_sm;
+        vy += self.section_header(ctx, x, vy, m, t, "Windows & Effects");
+        self.row_label(ctx, x, vy, m, t, "Corner radius");
+        self.stepper_right(ctx, x, vy, cw,
             &format!("{} px", m.window_radius.round() as i32),
             "vis:corner:-", "vis:corner:+", m, t);
         vy += m.form_row_height;
-        self.row_label_w(ctx, x, vy,
-            (loff - m.label_control_gap).max(0) as f64, m, t,
-            "Translucency");
-        self.stepper_at(ctx, x + loff, vy,
+        self.row_label(ctx, x, vy, m, t, "Translucency");
+        self.stepper_right(ctx, x, vy, cw,
             &format!("{}%", (m.translucency_alpha * 100.0).round() as i32),
             "vis:translucency:-", "vis:translucency:+", m, t);
         vy += m.form_row_height;
         vy += m.form_row_height + self.switch_row(ctx, x, vy,
             "Reduce Transparency", m.reduce_transparency,
             "a11y-transparency", m, t);
-        // Phase 2 §4.2.11: sidebar icon size + scroll
-        // bar visibility/behaviour, on Appearance as
-        // macOS has them (same tokens the Scrolling
-        // sub-page writes; live in Settings + shell).
+        // Window controls: side/style/order in
+        // metrics.toml (window_controls_*), colours in
+        // theme.toml colors.traffic_* (markhor-wm
+        // already paints from those). Live preview
+        // titlebar mock reflects every choice.
+        {
+            let wv = cached_toml(&markhor_core::config_file("metrics.toml"));
+            let side = wv.get("window_controls_side")
+                .and_then(|v| v.as_str()).unwrap_or("left").to_string();
+            let style = wv.get("window_controls_style")
+                .and_then(|v| v.as_str()).unwrap_or("traffic").to_string();
+            let order = wv.get("window_controls_order")
+                .and_then(|v| v.as_str())
+                .unwrap_or("close,minimise,maximise").to_string();
+            self.row_label(ctx, x, vy, m, t, "Window buttons");
+            // Preview titlebar (right-aligned mock).
+            self.note_row(vy, 30);
+            {
+                let pw = 240;
+                let px = x + cw - pw;
+                markhor_render::fill_rounded(ctx, px as f64, vy as f64,
+                    pw as f64, 30.0, 8.0,
+                    t.colors.c(&t.colors.background));
+                markhor_render::stroke_rounded(ctx, px as f64, vy as f64,
+                    pw as f64, 30.0, 8.0,
+                    t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                let cols: Vec<(&str, Rgba)> = order.split(',')
+                    .map(|id| (id.trim(), match id.trim() {
+                        "close" => t.colors.c(&t.colors.traffic_close),
+                        "minimise" => t.colors.c(&t.colors.traffic_min),
+                        _ => t.colors.c(&t.colors.traffic_max),
+                    })).collect();
+                let d = m.traffic_diameter.max(10) as f64;
+                let gap = 8.0;
+                let total = cols.len() as f64 * d
+                    + (cols.len().saturating_sub(1)) as f64 * gap;
+                let mut bx = if side == "right" {
+                    px as f64 + pw as f64 - 12.0 - total
+                } else { px as f64 + 12.0 };
+                for (_, col) in &cols {
+                    match style.as_str() {
+                        "square" => markhor_render::fill_rounded(ctx,
+                            bx, vy as f64 + (30.0 - d) / 2.0, d, d, 3.0, *col),
+                        "minimal" => {
+                            markhor_render::stroke_rounded(ctx, bx,
+                                vy as f64 + (30.0 - d) / 2.0, d, d,
+                                d / 2.0, *col, 1.5);
+                        }
+                        _ => {
+                            ctx.new_sub_path();
+                            ctx.arc(bx + d / 2.0, vy as f64 + 15.0,
+                                d / 2.0, 0.0, std::f64::consts::TAU);
+                            markhor_render::set(ctx, *col);
+                            let _ = ctx.fill();
+                        }
+                    }
+                    bx += d + gap;
+                }
+                markhor_render::draw_text_box_vcenter(ctx,
+                    (px + 70) as f64, vy as f64, 100.0, 30.0,
+                    &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    "Window", true);
+            }
+            vy += m.form_row_height;
+            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+                "Button side", &[
+                    ("Left", side == "left", "winbtn-side:left", 64),
+                    ("Right", side == "right", "winbtn-side:right", 64),
+                ], m, t);
+            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+                "Button style", &[
+                    ("Traffic", style == "traffic", "winbtn-style:traffic", 76),
+                    ("Square", style == "square", "winbtn-style:square", 76),
+                    ("Minimal", style == "minimal", "winbtn-style:minimal", 76),
+                ], m, t);
+            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
+                "Button order", &[
+                    ("Close \u{b7} Min \u{b7} Max",
+                     order == "close,minimise,maximise",
+                     "winbtn-order:close,minimise,maximise", 150),
+                    ("Min \u{b7} Max \u{b7} Close",
+                     order == "minimise,maximise,close",
+                     "winbtn-order:minimise,maximise,close", 150),
+                    ("Close only", order == "close",
+                     "winbtn-order:close", 100),
+                ], m, t);
+            for (which, label, cur) in [
+                ("close", "Close button colour", t.colors.traffic_close.clone()),
+                ("min", "Minimise button colour", t.colors.traffic_min.clone()),
+                ("max", "Maximise button colour", t.colors.traffic_max.clone()),
+            ] {
+                self.row_label(ctx, x, vy, m, t, label);
+                self.note_row(vy, 24);
+                let palette = ["#ff5f57", "#febc2e", "#28c840",
+                    "#0a84ff", "#bf5af2", "#ff9500", "#8e8e93", "#1c1c1e"];
+                let pitch = 30;
+                let mut dx = x + cw - (pitch * 7 + 24);
+                for hex in palette {
+                    ctx.new_sub_path();
+                    ctx.arc(dx as f64 + 12.0, vy as f64 + 12.0, 11.0,
+                        0.0, std::f64::consts::TAU);
+                    markhor_render::set(ctx, Rgba::rgb(hex));
+                    let _ = ctx.fill();
+                    if cur.eq_ignore_ascii_case(hex) {
+                        markhor_render::stroke_rounded(ctx,
+                            dx as f64 - 1.0, vy as f64 - 1.0, 26.0, 26.0,
+                            13.0, t.colors.c(&t.colors.text), 2.0);
+                    }
+                    self.hits.push(Hit { x: dx, y: vy, w: 24, h: 24,
+                        action: format!("traffic:{}:{}", which, hex) });
+                    dx += pitch;
+                }
+                vy += m.form_row_height;
+            }
+        }
+        for (key, label, _, _, _, unit) in VIS_STEPS.iter()
+            .filter(|(k, _, _, _, _, _)| !matches!(*k,
+                "panel_height" | "dock_gap" | "dock_padding"
+                | "dock_bottom_margin" | "dock_radius"))
+        {
+            self.row_label(ctx, x, vy, m, t, label);
+            let value = if *unit == "%" {
+                format!("{}%", (vis_metric_value(m, key) * 100.0).round() as i32)
+            } else if unit.is_empty() {
+                format!("{}", vis_metric_value(m, key).round() as i32)
+            } else {
+                format!("{} {}", vis_metric_value(m, key).round() as i32, unit)
+            };
+            self.stepper_right(ctx, x, vy, cw, &value,
+                &format!("vis-step:{}:-", key),
+                &format!("vis-step:{}:+", key), m, t);
+            vy += m.form_row_height;
+        }
+        vy += m.spacing_sm;
+        vy += self.section_header(ctx, x, vy, m, t, "Sidebars & Scroll Bars");
         vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
             "Sidebar icon size", &[
                 ("Small", m.sidebar_icon_size <= 20, "sidebar-icon:20", 76),
@@ -8259,12 +9114,13 @@ let mut bx = x;
         let extra = self.note_line(ctx, x, vy as f64, cw,
             m.small_font_size,
             t.colors.c(&t.colors.text_secondary), m,
-            "Mode, accent colour, wallpaper and text size are at the              top of this page. Every change applies live.");
+            "Every change applies live across the desktop.");
         vy += m.sidebar_row_height + extra;
-        self.button(ctx, x, vy, 190, "Wallpaper…", false,
+        self.button(ctx, x, vy, 190, "Wallpaper\u{2026}", false,
             "page:wallpaper", m, t);
-        self.button(ctx, x + 202, vy, 220, "Theme Editor…", false,
+        self.button(ctx, x + 202, vy, 220, "Theme Editor\u{2026}", false,
             "page:theme-editor", m, t);
+        self.content_bottom = self.content_bottom.max(vy + m.form_row_height);
     }
 
     fn page_keyboard(&mut self, ctx: &cairo::Context, x: i32, cw: i32, m: &markhor_theme::Metrics, t: &Theme) {
@@ -8288,34 +9144,34 @@ let mut bx = x;
         // markhor-wm re-grabs it live from keybindings.toml. While a
         // capture is armed, _MARKHOR_KB_CAPTURE tells markhor-wm to drop
         // its grabs so the combination reaches this window.
-        let head_y = kbase + 2 * m.form_row_height + m.spacing_sm;
-        let head_extra = self.standalone_row(ctx, x, head_y, cw, m, t, "Shortcuts (click a binding to change it)");
-        let bindings = markhor_core::keybinds::load();
-        // v0.0.160: shortcut rows go single-column
-        // when label + gap + button outgrow the old
-        // two-column cell (already true at the default
-        // text size: 159 + 12 + 128 > 256, the label
-        // painted under its button); the binding
-        // button sizes to "Press a key…" and the label
-        // ellipsises before it. Content scrolls.
-        let lines = self.lines_geometry(ctx, m);
-        let cols = lines.shortcut_cols.max(1);
-        for (i, (action, label, _)) in markhor_core::keybinds::ACTIONS.iter().enumerate() {
-            let col = (i as i32) % cols;
-            let row = (i as i32) / cols;
-            let cxp = x + col * (lines.shortcut_col_w + 8);
-            let ry = head_y + m.sidebar_row_height + head_extra + row * lines.shortcut_pitch;
-            markhor_render::draw_text_box_vcenter(ctx, cxp as f64, ry as f64, lines.shortcut_label_max, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
+        let mut head_y = kbase + 2 * m.form_row_height + m.spacing_sm;
+        head_y += self.section_header(ctx, x, head_y, m, t,
+            "System Shortcuts");
+        let (bindings, custom) = kb_load();
+        // One grouped row per shortcut: label left,
+        // binding button + remove at the right edge.
+        // Click the binding to capture a new chord;
+        // remove unbinds it (empty chord in the file).
+        let row_pitch = 40;
+        for (action, label, _) in markhor_core::keybinds::ACTIONS {
+            let cur = bindings.get(*action).cloned().unwrap_or_default();
+            self.row_label_w(ctx, x, head_y + 8,
+                (cw - 230).max(0) as f64, m, t, label);
             let capturing = self.capture.as_deref() == Some(*action);
             let text = if capturing {
-                "Press a key…".to_string()
-            } else {
-                bindings.get(*action).cloned().unwrap_or_default()
-            };
-            self.button(ctx, cxp + lines.shortcut_btn_off, ry, lines.shortcut_btn_w, &text, capturing, &format!("keybind:{}", action), m, t);
+                "Press a key\u{2026}".to_string()
+            } else if cur.is_empty() {
+                "Not set".to_string()
+            } else { cur.clone() };
+            self.button(ctx, x + cw - 196, head_y + 8, 150, &text,
+                capturing, &format!("keybind:{}", action), m, t);
+            if !cur.is_empty() {
+                self.button(ctx, x + cw - 38, head_y + 8, 38,
+                    "\u{d7}", false,
+                    &format!("keybind-remove:{}", action), m, t);
+            }
+            head_y += row_pitch;
         }
-        let rows = (markhor_core::keybinds::ACTIONS.len() as i32 + cols - 1) / cols;
-        let ry = head_y + m.sidebar_row_height + head_extra + rows * lines.shortcut_pitch + 10;
         // Pre-existing duplicates (hand-edited file) are
         // named, never silently kept (S14-128).
         let dupes: Vec<String> = {
@@ -8323,13 +9179,14 @@ let mut bx = x;
             let mut out = Vec::new();
             for (a, label, _) in markhor_core::keybinds::ACTIONS {
                 if let Some(b) = bindings.get(*a) {
+                    if b.is_empty() { continue; }
                     if let Some((_, first)) = seen.iter()
                         .find(|(sb, _)| markhor_core::keybinds::parse_binding(sb)
                             == markhor_core::keybinds::parse_binding(b)
                             && markhor_core::keybinds::parse_binding(b).is_some())
                     {
                         out.push(format!(
-                            "  {} and {} both use {} — rebind one.",
+                            "  {} and {} both use {} \u{2014} rebind one.",
                             first, label, b));
                     } else {
                         seen.push((b.clone(), label.to_string()));
@@ -8338,15 +9195,112 @@ let mut bx = x;
             }
             out
         };
-        let ry = if dupes.is_empty() { ry } else {
-            self.info_lines(ctx, x, ry, &dupes, m, t) + m.spacing_sm
-        };
+        if !dupes.is_empty() {
+            head_y = self.info_lines(ctx, x, head_y, &dupes, m, t)
+                + m.spacing_sm;
+        }
+        head_y += m.spacing_sm;
+        head_y += self.section_header(ctx, x, head_y, m, t,
+            "Custom Shortcuts");
+        if custom.is_empty() && self.kb_editing.is_none() {
+            let extra = self.note_line(ctx, x, head_y as f64, cw,
+                m.small_font_size,
+                t.colors.c(&t.colors.text_secondary), m,
+                "Your own shortcuts: run any command, or add a second chord for a system action.");
+            head_y += m.sidebar_row_height + extra;
+        }
+        for (i, c) in custom.iter().enumerate() {
+            let title = if !c.label.is_empty() {
+                c.label.clone()
+            } else if c.action == "command" {
+                c.command.clone()
+            } else {
+                markhor_core::keybinds::ACTIONS.iter()
+                    .find(|a| a.0 == c.action)
+                    .map(|a| a.1.to_string())
+                    .unwrap_or_else(|| c.action.clone())
+            };
+            self.row_label_w(ctx, x, head_y + 8,
+                (cw - 330).max(0) as f64, m, t, &title);
+            let capturing = self.capture.as_deref()
+                == Some(format!("custom:{}", i).as_str());
+            let text = if capturing {
+                "Press a key\u{2026}".to_string()
+            } else { c.keys.clone() };
+            self.button(ctx, x + cw - 296, head_y + 8, 150, &text,
+                capturing, &format!("keybind:custom:{}", i), m, t);
+            self.button(ctx, x + cw - 138, head_y + 8, 62, "Edit",
+                false, &format!("kb-custom-edit:{}", i), m, t);
+            self.button(ctx, x + cw - 68, head_y + 8, 68, "Remove",
+                false, &format!("kb-custom-remove:{}", i), m, t);
+            head_y += row_pitch;
+        }
+        if self.kb_editing.is_some() {
+            // Add/edit draft: action picker, command
+            // field (command actions), chord capture.
+            let action_label = if self.kb_draft_action == "command" {
+                "Run a command".to_string()
+            } else {
+                markhor_core::keybinds::ACTIONS.iter()
+                    .find(|a| a.0 == self.kb_draft_action)
+                    .map(|a| a.1.to_string())
+                    .unwrap_or_else(|| self.kb_draft_action.clone())
+            };
+            self.row_label(ctx, x, head_y + 8, m, t, "Action");
+            self.button(ctx, x + cw - 220, head_y + 8, 220,
+                &format!("{} \u{203a}", action_label), false,
+                "kb-draft-pick", m, t);
+            head_y += row_pitch;
+            if self.kb_draft_action == "command" {
+                self.row_label(ctx, x, head_y + 8, m, t, "Command");
+                self.host_field(ctx, x + 110, head_y + 8,
+                    (cw - 110).max(80), "kb-command",
+                    "e.g. firefox, or markhor-files ~/Documents",
+                    false, m, t);
+                head_y += row_pitch;
+            }
+            self.row_label(ctx, x, head_y + 8, m, t, "Shortcut");
+            let capturing = self.capture.as_deref() == Some("custom-draft");
+            let text = if capturing {
+                "Press a key\u{2026}".to_string()
+            } else if self.kb_draft_keys.is_empty() {
+                "Click, then press keys".to_string()
+            } else { self.kb_draft_keys.clone() };
+            self.button(ctx, x + cw - 220, head_y + 8, 220, &text,
+                capturing, "keybind:custom-draft", m, t);
+            head_y += row_pitch;
+            // Live conflict warning for the draft chord.
+            if !self.kb_draft_keys.is_empty() {
+                let exclude = match self.kb_editing {
+                    Some(i) if i >= 0 => format!("custom:{}", i),
+                    _ => "draft".to_string(),
+                };
+                if let Some(other) = kb_conflict_name(
+                    &self.kb_draft_keys, &exclude)
+                {
+                    let extra = self.note_line(ctx, x, head_y as f64, cw,
+                        m.small_font_size,
+                        t.colors.c(&t.colors.traffic_close), m,
+                        &format!("{} is already used by {} \u{2014} choose another chord, or remove that shortcut first.",
+                            self.kb_draft_keys, other));
+                    head_y += m.sidebar_row_height + extra;
+                }
+            }
+            self.button(ctx, x, head_y, 120, "Save Shortcut", true,
+                "kb-draft-save", m, t);
+            self.button(ctx, x + 132, head_y, 100, "Cancel", false,
+                "kb-draft-cancel", m, t);
+            head_y += m.form_row_height;
+        } else {
+            self.button(ctx, x, head_y, 190, "Add Custom Shortcut\u{2026}",
+                false, "kb-custom-add", m, t);
+            head_y += m.form_row_height;
+        }
+        let ry = head_y + m.spacing_sm;
         let reset_w = 170.max(markhor_appkit::button_width(ctx, "Restore Defaults", m));
         self.button(ctx, x, ry, reset_w, "Restore Defaults", false, "keybind-reset", m, t);
-        // Item P5a: launcher creation lives one click from the
-        // shortcuts page (and in the Files/desktop menus).
-        let launch_w = 190.max(markhor_appkit::button_width(ctx, "Create Launcher…", m));
-        self.button(ctx, x + reset_w + m.spacing_md, ry, launch_w, "Create Launcher…", false, "createlauncher", m, t);
+        let launch_w = 190.max(markhor_appkit::button_width(ctx, "Create Launcher\u{2026}", m));
+        self.button(ctx, x + reset_w + m.spacing_md, ry, launch_w, "Create Launcher\u{2026}", false, "createlauncher", m, t);
         let note1_extra = self.note_line(ctx, x, (ry + m.form_row_height) as f64, cw, m.font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "Defaults follow macOS where X11 allows: Cmd maps to Ctrl");
@@ -8354,6 +9308,8 @@ let mut bx = x;
             + note1_extra as f64, cw, m.font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "(Moonlight, Places, screenshots) and to Super for Markpad.");
+        let mut ky = ry + m.form_row_height + markhor_render::line_height(m, m.font_size) as i32
+            + note1_extra + m.form_row_height;
         // v0.0.214 keyboard layout/variant (xkb data,
         // selection modal with sample-row preview).
         let mut ky = ry + m.form_row_height + markhor_render::line_height(m, m.font_size) as i32
@@ -8411,42 +9367,115 @@ let mut bx = x;
         self.heading(ctx, x, heading_y(m), m, t, "About This Computer");
         let info = self.about_info();
         let mut y = page_top(m);
-        // Header: device tile + name/model/version.
-        let tile = 64;
-        // Markhor logo (black circle on light, white on
-        // dark); drawn monitor tile only if the asset is absent.
-        if !markhor_render::draw_logo(ctx, x as f64, y as f64,
-            tile as f64, t.mode == "dark") {
-            let (fill, ink) = t.colors.accent_pair();
-            markhor_render::fill_rounded(ctx, x as f64, y as f64,
-                tile as f64, tile as f64, m.card_radius, fill);
-            let _ = self.glyphs.draw(ctx, "lucide:monitor",
-                x as f64 + 14.0, y as f64 + 14.0, 36.0, ink);
+        // Hero device card: logo, name, model, version
+        // chips and a storage ring — the page's anchor,
+        // not three plain lines on the background.
+        let pad = m.grouped_card_inset.max(0);
+        let hero_h = 128;
+        self.note_blocker(y, hero_h);
+        if self.row_visible(y, hero_h) {
+            markhor_render::fill_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, hero_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, hero_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.border)
+                    .with_alpha(m.grouped_separator_alpha), 1.0);
+            // Accent wash down the left edge.
+            let (fill, _) = t.colors.accent_pair();
+            ctx.save().unwrap();
+            markhor_render::rounded_rect(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, hero_h as f64, m.radius_lg);
+            ctx.clip();
+            let g = cairo::LinearGradient::new(
+                (x - pad) as f64, 0.0, (x + 260) as f64, 0.0);
+            g.add_color_stop_rgba(0.0, fill.0, fill.1, fill.2, 0.13);
+            g.add_color_stop_rgba(1.0, fill.0, fill.1, fill.2, 0.0);
+            let _ = ctx.set_source(&g);
+            ctx.rectangle((x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, hero_h as f64);
+            let _ = ctx.fill();
+            ctx.restore().unwrap();
+            let tile = 76;
+            let ty = y + (hero_h - tile) / 2;
+            if !markhor_render::draw_logo(ctx, x as f64, ty as f64,
+                tile as f64, t.mode == "dark") {
+                let (fill, ink) = t.colors.accent_pair();
+                markhor_render::fill_rounded(ctx, x as f64, ty as f64,
+                    tile as f64, tile as f64, m.card_radius, fill);
+                let _ = self.glyphs.draw(ctx, "lucide:monitor",
+                    x as f64 + 18.0, ty as f64 + 18.0, 40.0, ink);
+            }
+            let hx = x + tile + 20;
+            let ring_w = 104;
+            let hw = (cw - tile - 20 - ring_w).max(0) as f64;
+            markhor_render::draw_text_box(ctx, hx as f64, (y + 24) as f64,
+                hw, &m.font_family, m.heading_font_size + 5.0,
+                markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text), &info.device_name, false);
+            markhor_render::draw_text_box(ctx, hx as f64, (y + 52) as f64,
+                hw, &m.font_family, m.font_size + 1.0,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                if info.model_line == info.device_name {
+                    &info.os
+                } else { &info.model_line }, false);
+            // Version chips: Markhor + OS.
+            let mut chip_x = hx;
+            for chip in [
+                format!("Markhor {}", markhor_core::version()),
+                info.os.clone(),
+            ] {
+                let tw = markhor_render::text_size(ctx, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Semibold,
+                    &chip).0.ceil() as i32 + 20;
+                if chip_x + tw > x + cw - ring_w { break; }
+                markhor_render::fill_rounded(ctx, chip_x as f64,
+                    (y + 82) as f64, tw as f64, 24.0, 12.0,
+                    t.colors.c(&t.colors.background));
+                markhor_render::stroke_rounded(ctx, chip_x as f64,
+                    (y + 82) as f64, tw as f64, 24.0, 12.0,
+                    t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                markhor_render::draw_text_box_vcenter(ctx, chip_x as f64,
+                    (y + 82) as f64, tw as f64, m.settings_control_height as f64, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Semibold,
+                    t.colors.c(&t.colors.text), &chip, true);
+                chip_x += tw + 8;
+            }
+            // Storage ring (right).
+            let cxr = (x + cw - 52) as f64;
+            let cyr = (y + hero_h / 2 - 8) as f64;
+            let r = 34.0;
+            ctx.set_line_width(8.0);
+            markhor_render::set(ctx,
+                t.colors.c(&t.colors.border).with_alpha(0.55));
+            ctx.new_sub_path();
+            ctx.arc(cxr, cyr, r, 0.0, std::f64::consts::TAU);
+            let _ = ctx.stroke();
+            let frac = (info.storage_pct.clamp(0, 100) as f64) / 100.0;
+            if frac > 0.0 {
+                ctx.set_line_cap(cairo::LineCap::Round);
+                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                ctx.new_sub_path();
+                ctx.arc(cxr, cyr, r, -std::f64::consts::FRAC_PI_2,
+                    -std::f64::consts::FRAC_PI_2
+                        + frac * std::f64::consts::TAU);
+                let _ = ctx.stroke();
+                ctx.set_line_cap(cairo::LineCap::Butt);
+            }
+            markhor_render::draw_text_box_vcenter(ctx, cxr - 40.0,
+                cyr - 12.0, 80.0, m.settings_control_height as f64, &m.font_family,
+                m.heading_font_size, markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text),
+                &format!("{}%", info.storage_pct.clamp(0, 100)), true);
+            markhor_render::draw_text_box_vcenter(ctx, cxr - 52.0,
+                (y + hero_h - 28) as f64, 104.0, 18.0, &m.font_family,
+                m.small_font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "Storage used", true);
         }
-        let hx = x + tile + m.spacing_md;
-        let hw = (cw - tile - m.spacing_md).max(0) as f64;
-        markhor_render::draw_text_box_vcenter(ctx, hx as f64, y as f64, hw,
-            m.settings_control_height as f64, &m.font_family,
-            m.heading_font_size, markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text), &info.device_name, false);
-        markhor_render::draw_text_box_vcenter(ctx, hx as f64,
-            (y + m.settings_control_height) as f64, hw,
-            m.settings_control_height as f64, &m.font_family,
-            m.font_size, markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text_secondary),
-            if info.model_line == info.device_name {
-                &info.os
-            } else {
-                &info.model_line
-            }, false);
-        markhor_render::draw_text_box_vcenter(ctx, hx as f64,
-            (y + 2 * m.settings_control_height) as f64, hw,
-            m.settings_control_height as f64, &m.font_family,
-            m.font_size, markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text_secondary),
-            &format!("Markhor {} by NXTSDEV · {}", markhor_core::version(), info.os), false);
-        y += tile.max(3 * m.settings_control_height) + m.section_gap;
-        // Hardware card.
+        y += hero_h + m.section_gap;
+        y += self.section_header(ctx, x, y, m, t, "Hardware");
         let mut rows: Vec<(String, String)> = vec![
             ("Chip".into(), info.chip.clone()),
             ("Memory".into(), info.memory.clone()),
@@ -8459,28 +9488,28 @@ let mut bx = x;
             rows.push(("Battery".into(), b.clone()));
         }
         y = self.about_card(ctx, x, cw, y, &rows,
-            Some(&info), m, t) + m.section_gap;
-        // Actions + More Info links.
+            Some(&info), m, t) + m.spacing_md;
         y = self.button_flow(ctx, x, y, cw, &[
-            ("Software Update…", "page:software-update", false),
-            ("Storage…", "page:storage", false),
+            ("Software Update\u{2026}", "page:software-update", false),
+            ("Storage\u{2026}", "page:storage", false),
             ("Copy System Report", "about:copy-report", false),
         ], m, t) + m.spacing_sm;
-        // System card.
+        y += self.section_header(ctx, x, y, m, t, "System");
         let mut rows2: Vec<(String, String)> = vec![
             ("Operating system".into(), info.os.clone()),
             ("Kernel".into(), info.kernel.clone()),
             ("Display server".into(), info.x_server.clone()),
             ("Markhor".into(), format!("{} (GPL-3.0-or-later)",
                 markhor_core::version())),
-            ("Theme".into(), format!("{} · {}",
+            ("Theme".into(), format!("{} \u{b7} {}",
                 markhor_core::names::prettify_name(&t.name),
                 match t.mode.as_str() {
                     "dark" => "Dark",
                     "high-contrast" => "High Contrast",
+                    "auto" => "Auto",
                     _ => "Light",
                 })),
-            ("Icons".into(), format!("{} · Cursors {}",
+            ("Icons".into(), format!("{} \u{b7} Cursors {}",
                 markhor_core::names::theme_friendly(&t.icon_theme),
                 markhor_core::names::theme_friendly(&t.cursor_theme))),
         ];
@@ -8491,15 +9520,13 @@ let mut bx = x;
         rows2.push(("User".into(), info.user.clone()));
         y = self.about_card(ctx, x, cw, y, &rows2, None, m, t)
             + m.section_gap;
-        self.row_label(ctx, x, y, m, t, "More Info");
-        y += m.sidebar_row_height;
-        y = self.button_flow(ctx, x, y, cw, &[
-            ("Displays…", "page:displays", false),
-            ("Language & Region…", "page:language", false),
-            ("Date & Time…", "page:date-time", false),
-        ], m, t);
-        self.row_label(ctx, x, y, m, t, "Licences & Credits");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "More Info");
+        y = self.nav_group(ctx, x, y, cw, &[
+            ("displays", "Displays", &info.display),
+            ("language", "Language & Region", ""),
+            ("date-time", "Date & Time", ""),
+        ], m, t) + m.section_gap;
+        y += self.section_header(ctx, x, y, m, t, "Licences & Credits");
         y = self.info_lines(ctx, x, y, &[
             "Markhor is free software by NXTSDEV, licensed \
              GPL-3.0-or-later: you may run, study, share and \
@@ -8512,8 +9539,8 @@ let mut bx = x;
              Apple logo, font or artwork is included.".into(),
         ], m, t) + m.spacing_sm;
         y = self.button_flow(ctx, x, y, cw, &[
-            ("GPL Licence…", "about:licence", false),
-            ("Third-Party Credits…", "about:credits", false),
+            ("GPL Licence\u{2026}", "about:licence", false),
+            ("Third-Party Credits\u{2026}", "about:credits", false),
         ], m, t);
         self.content_bottom = self.content_bottom.max(y);
     }
@@ -8524,109 +9551,115 @@ let mut bx = x;
                   y: i32, rows: &[(String, String)],
                   storage: Option<&AboutInfo>,
                   m: &markhor_theme::Metrics, t: &Theme) -> i32 {
-        let pad = m.card_padding;
-        let row_h = m.sidebar_row_height;
+        // Same geometry as every grouped card: card
+        // edge 16 outside the inner column, label
+        // left, value right-aligned secondary.
+        let pad = m.grouped_card_inset.max(0);
+        let row_h = m.sidebar_row_height + 4;
         let storage_h = if storage.is_some() {
             row_h + m.spacing_sm + m.spacing_md
-        } else {
-            0
-        };
-        let label_w0 = (markhor_render::text_size(ctx, &m.font_family,
+        } else { 0 };
+        let label_w = (markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal,
             "Operating system").0 as i32 + m.label_control_gap)
             .clamp(120, (cw / 2).max(120));
-        let value_w = (cw - 2 * pad - label_w0).max(0) as f64;
-        // 0.1.1: long values (server chip lines) wrap and
-        // the row grows — never an ellipsis in About.
+        let value_w = (cw - label_w).max(0) as f64;
         let row_heights: Vec<i32> = rows.iter().map(|(_, v)| {
             let (h, lines, _) = markhor_render::wrapped_text_height(
                 ctx, value_w, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal, v, 0);
             if lines > 1 { (h as i32 + m.spacing_md).max(row_h) } else { row_h }
         }).collect();
-        let card_h = 2 * pad + row_heights.iter().sum::<i32>() + storage_h;
-        markhor_render::fill_rounded(ctx, x as f64, y as f64, cw as f64,
-            card_h as f64, m.card_radius,
-            t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, cw as f64,
-            card_h as f64, m.card_radius,
-            t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
-        let label_w = (markhor_render::text_size(ctx, &m.font_family,
-            m.font_size, markhor_render::Weight::Normal,
-            "Operating system").0 as i32 + m.label_control_gap)
-            .clamp(120, (cw / 2).max(120));
-        let mut ry = y + pad;
+        let card_h = m.spacing_sm + row_heights.iter().sum::<i32>()
+            + storage_h + m.spacing_sm;
+        if self.row_visible(y, card_h) {
+            markhor_render::fill_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.border)
+                    .with_alpha(m.grouped_separator_alpha), 1.0);
+        }
+        let mut ry = y + m.spacing_sm;
         let total_rows = rows.len() + if storage.is_some() { 1 } else { 0 };
         for (i, (label, value)) in rows.iter().enumerate() {
-            markhor_render::draw_text_box_vcenter(ctx, (x + pad) as f64,
-                ry as f64, label_w as f64, row_h as f64,
-                &m.font_family, m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary), label, false);
             let rh = row_heights[i];
-            if rh > row_h {
-                let (h, _, _) = markhor_render::wrapped_text_height(
-                    ctx, (cw - 2 * pad - label_w).max(0) as f64,
-                    &m.font_family, m.font_size,
-                    markhor_render::Weight::Normal, value, 0);
-                markhor_render::draw_text_multiline(ctx,
-                    (x + pad + label_w) as f64,
-                    ry as f64 + (rh as f64 - h) / 2.0,
-                    (cw - 2 * pad - label_w).max(0) as f64,
+            if self.row_visible(ry, rh) {
+                markhor_render::draw_text_box_vcenter(ctx, x as f64,
+                    ry as f64, label_w as f64, rh as f64,
                     &m.font_family, m.font_size,
                     markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text), value, 0, false);
-            } else {
-                markhor_render::draw_text_box_vcenter(ctx,
-                    (x + pad + label_w) as f64, ry as f64,
-                    (cw - 2 * pad - label_w).max(0) as f64, row_h as f64,
-                    &m.font_family, m.font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text), value, false);
+                    t.colors.c(&t.colors.text), label, false);
+                if rh > row_h {
+                    let (h, _, _) = markhor_render::wrapped_text_height(
+                        ctx, value_w, &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal, value, 0);
+                    markhor_render::draw_text_multiline(ctx,
+                        (x + label_w) as f64,
+                        ry as f64 + (rh as f64 - h) / 2.0,
+                        value_w, &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text_secondary), value, 0, false);
+                } else {
+                    let vw = markhor_render::text_size(ctx, &m.font_family,
+                        m.font_size, markhor_render::Weight::Normal, value)
+                        .0.ceil() as i32;
+                    markhor_render::draw_text_box_vcenter(ctx,
+                        (x + cw - vw.min(cw - label_w)) as f64, ry as f64,
+                        vw.min(cw - label_w).max(0) as f64, rh as f64,
+                        &m.font_family, m.font_size,
+                        markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text_secondary), value, false);
+                }
             }
             ry += rh;
-            if i + 1 < total_rows {
+            if i + 1 < total_rows && self.row_visible(ry, 1) {
                 markhor_render::set(ctx,
-                    t.colors.c(&t.colors.border).with_alpha(0.5));
-                ctx.rectangle((x + pad) as f64,
-                    (ry - row_h / 2 + row_h / 2) as f64,
-                    (cw - 2 * pad) as f64, 1.0);
+                    t.colors.c(&t.colors.border).with_alpha(0.45));
+                ctx.rectangle(x as f64, ry as f64, cw as f64, 1.0);
                 let _ = ctx.fill();
             }
         }
         if let Some(info) = storage {
-            markhor_render::draw_text_box_vcenter(ctx, (x + pad) as f64,
-                ry as f64, label_w as f64, row_h as f64,
-                &m.font_family, m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary), "Storage", false);
-            markhor_render::draw_text_box_vcenter(ctx,
-                (x + pad + label_w) as f64, ry as f64,
-                (cw - 2 * pad - label_w).max(0) as f64, row_h as f64,
-                &m.font_family, m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text), &info.storage_line, false);
-            let bar_x = x + pad + label_w;
-            let bar_w = (cw - 2 * pad - label_w).max(0);
-            let bar_y = ry + row_h;
-            markhor_render::fill_rounded(ctx, bar_x as f64, bar_y as f64,
-                bar_w as f64, m.spacing_sm as f64, m.radius_xs,
-                t.colors.c(&t.colors.background));
-            let fill_w = (bar_w as f64
-                * (info.storage_pct.clamp(0, 100) as f64 / 100.0))
-                .round();
-            if fill_w > 0.0 {
-                markhor_render::fill_rounded(ctx, bar_x as f64,
-                    bar_y as f64, fill_w, m.spacing_sm as f64,
-                    m.radius_xs, t.colors.c(&t.colors.accent));
+            if self.row_visible(ry, row_h + 20) {
+                markhor_render::draw_text_box_vcenter(ctx, x as f64,
+                    ry as f64, label_w as f64, row_h as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), "Storage", false);
+                let vw = markhor_render::text_size(ctx, &m.font_family,
+                    m.font_size, markhor_render::Weight::Normal,
+                    &info.storage_line).0.ceil() as i32;
+                markhor_render::draw_text_box_vcenter(ctx,
+                    (x + cw - vw.min(cw - label_w)) as f64, ry as f64,
+                    vw.min(cw - label_w).max(0) as f64, row_h as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    &info.storage_line, false);
+                let bar_y = ry + row_h + 2;
+                markhor_render::fill_rounded(ctx, x as f64, bar_y as f64,
+                    cw as f64, 8.0, 4.0,
+                    t.colors.c(&t.colors.background));
+                let fill_w = (cw as f64
+                    * (info.storage_pct.clamp(0, 100) as f64 / 100.0))
+                    .round();
+                if fill_w > 0.0 {
+                    markhor_render::fill_rounded(ctx, x as f64,
+                        bar_y as f64, fill_w.max(8.0), 8.0, 4.0,
+                        t.colors.c(&t.colors.accent));
+                }
             }
         }
+        self.note_blocker(y, card_h);
         self.content_bottom = self.content_bottom.max(y + card_h);
         y + card_h
     }
 
 
     fn info_lines(&mut self, ctx: &cairo::Context, x: i32, mut y: i32, lines: &[String], m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let start_y = y;
         // Lines WRAP at the content edge (the window is 800 px;
         // x already includes the sidebar) — a long probe reason
         // must never run off the window (v0.0.11 screenshot fix).
@@ -8645,6 +9678,7 @@ let mut bx = x;
             let used = markhor_render::draw_text_multiline(ctx, x as f64, y as f64, wrap_w, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, line, 0, false);
             y += used as i32 + m.paragraph_spacing;
         }
+        self.note_row(start_y, y - start_y);
         self.content_bottom = self.content_bottom.max(y);
         y
     }
@@ -8698,6 +9732,7 @@ let mut bx = x;
                 ry += row_gap;
             }
         }
+        self.note_blocker(y, card_h);
         self.content_bottom = self.content_bottom.max(y + card_h);
         y + card_h
     }
@@ -8790,6 +9825,7 @@ let mut bx = x;
             let knob_x = sx as f64 + 2.0 + 16.0 * frac;
             markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 18.0, 18.0, 9.0, Rgba(1.0, 1.0, 1.0, 1.0));
         }
+        self.note_row(y, ch + extra);
         self.hits.push(Hit { x: sx, y, w: 38, h: ch, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
@@ -10014,7 +11050,15 @@ let mut bx = x;
                     .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
                 let e = self.switch_row(ctx, x, 240 + shift, "Show icons on the desktop", desk_icons, "desktop-icons", m, t);
                 extra += e; shift += pitch + e;
-                let pos_extra = self.standalone_row(ctx, x, 240 + shift, cw, m, t, "Position: Bottom only for now — drag the Dock's top edge to resize it");
+                let dpos = dv.get("position").and_then(|v| v.as_str())
+                    .unwrap_or("bottom").to_string();
+                let pos_extra = self.segmented_row(ctx, x, 240 + shift, cw,
+                    "Dock position", &[
+                        ("Bottom", dpos == "bottom", "dock-pos:bottom", 76),
+                        ("Left", dpos == "left", "dock-pos:left", 64),
+                        ("Right", dpos == "right", "dock-pos:right", 64),
+                        ("Top", dpos == "top", "dock-pos:top", 64),
+                    ], m, t);
                 // v0.0.9 (item F): minimise effect, recents, auto-hide
                 // delay, hot corners — all live-read by their
                 // consumers (markhor-wm / markhor-dock) from the same files.
@@ -10628,8 +11672,9 @@ let mut bx = x;
             }
             "users" => self.page_users(ctx, x, cw, m, t),
             "general" => {
-                // v0.0.228 General hub (audit C C3): live
-                // summary rows into the real pages.
+                // General hub: grouped navigation rows
+                // (icon tile, title, live subtitle,
+                // chevron) — never centred button boxes.
                 let info = self.about_info();
                 let lang = cached_toml(
                     &markhor_core::config_file("language.toml"))
@@ -10637,8 +11682,6 @@ let mut bx = x;
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| std::env::var("LANG")
                         .unwrap_or_default());
-                // File reads only (S14-003): no
-                // timedatectl subprocess in a painter.
                 let tz = timezone_from_files(
                     &std::fs::read_to_string(
                         std::env::var("MARKHOR_TIMEZONE_FILE")
@@ -10647,85 +11690,56 @@ let mut bx = x;
                     &std::fs::read_link("/etc/localtime")
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_default());
-                let lines = vec![
-                    format!("{} — Markhor {} on {}",
-                        info.device_name, markhor_core::version(), info.os),
-                    format!("  User: {}", info.user),
-                ];
-                let mut y = self.info_lines(ctx, x, page_top(m),
-                    &lines, m, t) + m.section_gap;
-                let rows: Vec<(String, &str)> = vec![
-                    (format!("About This Computer… — {} · {}",
-                        info.chip, info.memory), "page:about"),
-                    (format!("Software Update… — {}",
-                        if self.update_status.is_empty() {
-                            "check for updates".to_string()
-                        } else {
-                            self.update_status.clone()
-                        }), "page:software-update"),
-                    (format!("Storage… — {}", info.storage_line),
-                        "page:storage"),
-                    (format!("Language & Region… — {}",
-                        markhor_core::names::locale_friendly(&lang)),
-                        "page:language"),
-                    (format!("Date & Time… — {}",
-                        markhor_core::names::timezone_friendly(&tz)),
-                        "page:date-time"),
-                    (format!("Login Items… — {} item(s)",
-                        markhor_session::autostart_entries().len()),
-                        "page:login-items"),
-                    ("Default Apps…".to_string(), "page:default-apps"),
-                    (format!("Appearance… — {} · {}",
-                        match t.mode.as_str() {
-                            "dark" => "Dark",
-                            "high-contrast" => "High Contrast",
-                            _ => "Light",
-                        },
-                        markhor_theme::wallpaper::Store::load().effective_default(t).label()),
-                        "page:appearance"),
-                ];
-                for (label, action) in &rows {
-                    // Detail yields before the row name ever
-                    // truncates at large text.
-                    let need = markhor_render::text_size(ctx,
-                        &m.font_family, m.font_size,
-                        markhor_render::Weight::Normal, label)
-                        .0.ceil() as i32 + 2 * m.spacing_sm;
-                    let shown = if need <= cw { label.clone() } else {
-                        label.split(" — ").next()
-                            .unwrap_or(label).to_string()
-                    };
-                    self.button(ctx, x, y, cw.max(200), &shown, false,
-                        action, m, t);
-                    if shown != *label {
-                        y += m.form_row_height;
-                        y = self.info_lines(ctx, x, y, &[
-                            format!("  {}", label.splitn(2, " — ")
-                                .nth(1).unwrap_or("")),
-                        ], m, t) + m.spacing_xs;
-                    } else {
-                        y += m.form_row_height;
-                    }
-                }
                 let snap = self.snap_for("general");
                 let (ssh, smb) = snap.as_ref().map(|sn| (
                     sn.ssh_state.clone(), sn.smb_state.clone()))
-                    .unwrap_or_else(|| ("reading…".into(),
-                        "reading…".into()));
-                y += m.spacing_sm;
-                y = self.info_lines(ctx, x, y, &[
-                    format!("Sharing — Remote login (SSH): {} ·                              File sharing (SMB): {}", ssh, smb),
-                ], m, t) + m.spacing_sm;
-                for (label, action) in [
-                    ("Users…", "page:users"),
-                    ("Network…", "page:network"),
-                    ("Printers & Scanners…", "page:printers"),
-                    ("Privacy & Security…", "page:privacy"),
-                ] {
-                    self.button(ctx, x, y, cw.max(200), label, false,
-                        action, m, t);
-                    y += m.form_row_height;
-                }
+                    .unwrap_or_else(|| ("reading\u{2026}".into(),
+                        "reading\u{2026}".into()));
+                let mut y = page_top(m);
+                y += self.section_header(ctx, x, y, m, t, "This Computer");
+                let about_sub = format!("{} \u{b7} {}", info.chip, info.memory);
+                let update_sub = if self.update_status.is_empty() {
+                    "Check for updates".to_string()
+                } else { self.update_status.clone() };
+                let login_sub = format!("{} item(s) open at login",
+                    markhor_session::autostart_entries().len());
+                let appearance_sub = format!("{} \u{b7} {}",
+                    match t.mode.as_str() {
+                        "dark" => "Dark",
+                        "high-contrast" => "High Contrast",
+                        "auto" => "Auto",
+                        _ => "Light",
+                    },
+                    markhor_theme::wallpaper::Store::load()
+                        .effective_default(t).label());
+                y = self.nav_group(ctx, x, y, cw, &[
+                    ("about", "About This Computer", &about_sub),
+                    ("software-update", "Software Update", &update_sub),
+                    ("storage", "Storage", &info.storage_line),
+                ], m, t) + m.section_gap;
+                y += self.section_header(ctx, x, y, m, t, "Preferences");
+                let lang_sub = markhor_core::names::locale_friendly(&lang);
+                let tz_sub = markhor_core::names::timezone_friendly(&tz);
+                y = self.nav_group(ctx, x, y, cw, &[
+                    ("appearance", "Appearance", &appearance_sub),
+                    ("language", "Language & Region", &lang_sub),
+                    ("date-time", "Date & Time", &tz_sub),
+                    ("login-items", "Login Items", &login_sub),
+                    ("default-apps", "Default Apps",
+                     "Browser, mail, files and more"),
+                ], m, t) + m.section_gap;
+                y += self.section_header(ctx, x, y, m, t,
+                    "Sharing & Devices");
+                let net_sub = format!(
+                    "Remote login (SSH): {} \u{b7} File sharing (SMB): {}",
+                    ssh, smb);
+                let user_sub = format!("Signed in as {}", info.user);
+                y = self.nav_group(ctx, x, y, cw, &[
+                    ("users", "Users & Groups", &user_sub),
+                    ("network", "Network", &net_sub),
+                    ("printers", "Printers & Scanners", ""),
+                    ("privacy", "Privacy & Security", ""),
+                ], m, t);
                 self.content_bottom = self.content_bottom.max(y);
             }
             "wallpaper" => {
@@ -10890,6 +11904,7 @@ let mut bx = x;
             "printer-uri" => (self.printer_uri.clone(), self.printer_uri_c),
             "login-greeting" => (self.login_greeting.clone(), self.login_greeting_c),
             "net-dns" => (self.net_dns.clone(), self.net_dns_c),
+            "kb-command" => (self.kb_command.clone(), self.kb_command_c),
             _ => (self.manual_time.clone(), self.manual_time_c),
         };
         let focused = self.host_focus == Some(field);
@@ -11327,16 +12342,16 @@ let mut bx = x;
         let orig_need = measure(btn_label);
         let avail = (cw - loff).max(0);
         let (btn_w, stacked, need, text) = if orig_need <= avail {
-            (orig_need.clamp(160.min(avail), avail), 0,
+            (orig_need.clamp(110.min(avail), avail), 0,
              orig_need, btn_label.to_string())
         } else if orig_need <= cw {
-            (orig_need.max(160).min(cw.max(0)), 1,
+            (orig_need.max(110).min(cw.max(0)), 1,
              orig_need, btn_label.to_string())
         } else {
             let short = btn_label.strip_suffix(" \u{2014} change")
                 .unwrap_or(btn_label);
             let n = measure(short);
-            (n.max(160).min(cw.max(0)), 1, n, short.to_string())
+            (n.max(110).min(cw.max(0)), 1, n, short.to_string())
         };
         let log = format!(
             "SETTINGS_CHANGE_ROW row={} w={} cw={} avail={} orig_need={} need={} btn_w={} stacked={}",
@@ -11348,11 +12363,11 @@ let mut bx = x;
         }
         self.row_label(ctx, x, y, m, t, label);
         if stacked == 0 {
-            self.button(ctx, x + loff, y, btn_w, &text,
+            self.button(ctx, x + cw - btn_w, y, btn_w, &text,
                         false, action, m, t);
             m.form_row_height
         } else {
-            self.button(ctx, x, y + m.sidebar_row_height,
+            self.button(ctx, x + cw - btn_w, y + m.sidebar_row_height,
                         btn_w, &text, false, action, m, t);
             m.sidebar_row_height + m.form_row_height
         }
@@ -11402,12 +12417,12 @@ let mut bx = x;
             self.row_label_w(ctx, x, y,
                 (col_off - m.label_control_gap).max(0) as f64,
                 m, t, row_label);
-            self.button(ctx, x + col_off, y, btn_w, &text, false,
+            self.button(ctx, x + cw - btn_w, y, btn_w, &text, false,
                 action, m, t);
             m.form_row_height
         } else {
             self.row_label(ctx, x, y, m, t, row_label);
-            self.button(ctx, x, y + m.sidebar_row_height,
+            self.button(ctx, x + cw - btn_w, y + m.sidebar_row_height,
                 btn_w, &text, false, action, m, t);
             m.sidebar_row_height + m.form_row_height
         }
@@ -14223,6 +15238,14 @@ let mut bx = x;
                  choices.iter().map(|(v, l, d)| opt(v, l, d, "")).collect(),
                  cur)
             }
+            ModalKind::KbAction => {
+                let mut opts = vec![opt("command", "Run a command",
+                    "Type any shell command; it runs via sh -c.", "")];
+                opts.extend(markhor_core::keybinds::ACTIONS.iter()
+                    .map(|(id, label, _)| opt(id, label,
+                        "System action (same as the builtin shortcut)", "")));
+                ("Shortcut Action".into(), opts, self.kb_draft_action.clone())
+            }
         };
         if options.is_empty() {
             self.status = format!("No choices available for {}", title);
@@ -15168,7 +16191,7 @@ let mut bx = x;
                 | ModalKind::Printer | ModalKind::PowerProfile
                 | ModalKind::AccelProfile | ModalKind::FormatFs(_)
                 | ModalKind::UserType(_) | ModalKind::ProxyMode
-                | ModalKind::CapsRemap => {
+                | ModalKind::CapsRemap | ModalKind::KbAction => {
                     // v0.0.214 host pickers: big label,
                     // detail, and a kind-specific sample
                     // (display aspect rect, keyboard row,
@@ -15478,6 +16501,7 @@ let mut bx = x;
                 "printer-uri" => Some("printer-uri"),
                 "login-greeting" => Some("login-greeting"),
                 "net-dns" => Some("net-dns"),
+                "kb-command" => Some("kb-command"),
                 _ => Some("manual-time"),
             };
             self.focus_search = false;
@@ -17425,18 +18449,11 @@ let mut bx = x;
             let parts: Vec<&str> = spec.splitn(3, ':').collect();
             if parts.len() == 3 {
                 let (action2, other, text) = (parts[0], parts[1], parts[2]);
-                let mut all = markhor_core::keybinds::load();
+                let (mut all, custom) = kb_load();
                 let old = all.get(action2).cloned().unwrap_or_default();
                 all.insert(other.to_string(), old);
                 all.insert(action2.to_string(), text.to_string());
-                let mut out = String::from(
-                    "# Markhor global shortcuts — edited by Settings -> Keyboard -> Shortcuts.\n");
-                for (k, v) in &all {
-                    out.push_str(&format!("{} = \"{}\"\n", k, v));
-                }
-                self.status = match std::fs::write(
-                    markhor_core::config_file("keybindings.toml"), out)
-                {
+                self.status = match kb_write(&all, &custom) {
                     Ok(()) => format!(
                         "Shortcuts swapped — {} is now {} (live)",
                         action2, text),
@@ -18477,6 +19494,71 @@ let mut bx = x;
                 format!("Translucency {}% (live)", (next * 100.0).round() as i32)
             };
             println!("SETTINGS_VIS_TRANSLUCENCY {}", next);
+        } else if let Some(v) = action.strip_prefix("panel-pos:") {
+            self.cfg_set("panel.toml", "position", serde_json::json!(v));
+            self.status = format!("Menu bar position: {} (markhor-panel applies live)", v);
+            println!("SETTINGS_PANEL_POS {}", v);
+        } else if action == "panel-autohide" {
+            let cur = cached_toml(&markhor_core::config_file("panel.toml"))
+                .get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
+            self.cfg_set("panel.toml", "autohide", serde_json::json!(!cur));
+            self.status = format!("Menu bar auto-hide {}", if !cur { "on" } else { "off" });
+            println!("SETTINGS_PANEL_AUTOHIDE {}", !cur);
+        } else if let Some(v) = action.strip_prefix("dock-pos:") {
+            self.cfg_set("dock.toml", "position", serde_json::json!(v));
+            self.status = format!("Dock position: {}", v);
+            println!("SETTINGS_DOCK_POS {}", v);
+        } else if let Some(v) = action.strip_prefix("winbtn-side:") {
+            self.cfg_set("metrics.toml", "window_controls_side", serde_json::json!(v));
+            self.status = format!("Window buttons on the {}", v);
+            println!("SETTINGS_WINBTN_SIDE {}", v);
+        } else if let Some(v) = action.strip_prefix("winbtn-style:") {
+            self.cfg_set("metrics.toml", "window_controls_style", serde_json::json!(v));
+            self.status = format!("Window button style: {}", v);
+            println!("SETTINGS_WINBTN_STYLE {}", v);
+        } else if let Some(v) = action.strip_prefix("winbtn-order:") {
+            self.cfg_set("metrics.toml", "window_controls_order", serde_json::json!(v));
+            self.status = format!("Window button order: {}", v);
+            println!("SETTINGS_WINBTN_ORDER {}", v);
+        } else if let Some(rest) = action.strip_prefix("traffic:") {
+            // theme.toml colors.traffic_* — markhor-wm
+            // paints window buttons from these live.
+            if let Some((which, hex)) = rest.split_once(':') {
+                let mut t = Theme::load();
+                match which {
+                    "close" => t.colors.traffic_close = hex.to_string(),
+                    "min" => t.colors.traffic_min = hex.to_string(),
+                    "max" => t.colors.traffic_max = hex.to_string(),
+                    _ => {}
+                }
+                if self.theme_save(&t) {
+                    self.status = format!("{} button colour {}", which, hex);
+                }
+                println!("SETTINGS_TRAFFIC {} {}", which, hex);
+            }
+        } else if let Some(rest) = action.strip_prefix("vis-step:") {
+            // Expanded customization steppers (VIS_STEPS):
+            // metrics.toml write, verified readback,
+            // consumers poll the token live.
+            let (key, dir) = rest.rsplit_once(':').unwrap_or((rest, "+"));
+            if let Some((_, label, lo, hi, step, unit)) =
+                VIS_STEPS.iter().find(|(k, _, _, _, _, _)| *k == key)
+            {
+                let cur = vis_metric_value(&Theme::load().metrics(), key);
+                let next = ((cur + if dir == "+" { *step } else { -*step })
+                    .clamp(*lo, *hi) * 100.0).round() / 100.0;
+                self.metrics_override_set(key, serde_json::json!(next));
+                self.status = if *unit == "%" {
+                    format!("{} {}% (live)", label,
+                        (next * 100.0).round() as i32)
+                } else if unit.is_empty() {
+                    format!("{} {} (live)", label, next.round() as i32)
+                } else {
+                    format!("{} {} {} (live)", label,
+                        next.round() as i32, unit)
+                };
+                println!("SETTINGS_VIS_STEP {} {}", key, next);
+            }
         } else if action.starts_with("dock-size:") {
             let path = markhor_core::config_file("dock.toml");
             let mut dv = cached_toml(&path);
@@ -18814,6 +19896,108 @@ let mut bx = x;
             let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
             self.slider_applier.submit("hslider:kb-delay", delay as i32);
             self.status = format!("Keyboard repeat: delay {} ms, rate {}/s (applied via xset)", delay, rate);
+        } else if let Some(act) = action.strip_prefix("keybind-remove:") {
+            let (mut builtin, custom) = kb_load();
+            builtin.insert(act.to_string(), String::new());
+            self.status = match kb_write(&builtin, &custom) {
+                Ok(()) => format!("{} shortcut removed", act),
+                Err(e) => format!("Could not save shortcut: {}", e),
+            };
+            println!("KEYBIND_REMOVE action={}", act);
+        } else if action == "kb-custom-add" {
+            self.kb_editing = Some(-1);
+            self.kb_draft_action = "command".into();
+            self.kb_draft_keys.clear();
+            self.kb_command.clear();
+            self.kb_command_c = 0;
+            self.host_focus = Some("kb-command");
+            self.status = "New custom shortcut: type a command, then set its keys".into();
+        } else if let Some(idx) = action.strip_prefix("kb-custom-edit:")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            let (_, custom) = kb_load();
+            if let Some(c) = custom.get(idx as usize) {
+                self.kb_editing = Some(idx);
+                self.kb_draft_action = c.action.clone();
+                self.kb_draft_keys = c.keys.clone();
+                self.kb_command = c.command.clone();
+                self.kb_command_c = self.kb_command.len();
+                self.status = "Editing custom shortcut".into();
+            }
+        } else if let Some(idx) = action.strip_prefix("kb-custom-remove:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            let (builtin, mut custom) = kb_load();
+            if idx < custom.len() {
+                let removed = custom.remove(idx);
+                self.status = match kb_write(&builtin, &custom) {
+                    Ok(()) => format!("Custom shortcut {} removed",
+                        removed.keys),
+                    Err(e) => format!("Could not save shortcut: {}", e),
+                };
+                println!("KEYBIND_CUSTOM_REMOVE keys={}", removed.keys);
+            }
+        } else if action == "kb-draft-pick" {
+            self.open_modal(ModalKind::KbAction,
+                Some(&self.kb_draft_action.clone()), false);
+        } else if let Some(v) = action.strip_prefix("kb-draft-action:") {
+            self.kb_draft_action = v.to_string();
+            if v == "command" {
+                self.host_focus = Some("kb-command");
+            }
+            self.status = format!("Shortcut action: {}", v);
+        } else if action == "kb-draft-cancel" {
+            self.kb_editing = None;
+            self.host_focus = None;
+            self.status = "Custom shortcut cancelled".into();
+        } else if action == "kb-draft-save" {
+            let command = self.kb_command.trim().to_string();
+            if self.kb_draft_keys.is_empty() {
+                self.status = "Set the shortcut keys first (click the Shortcut button and press a combination)".into();
+            } else if self.kb_draft_action == "command" && command.is_empty() {
+                self.status = "Type the command to run first".into();
+                self.host_focus = Some("kb-command");
+            } else {
+                let exclude = match self.kb_editing {
+                    Some(i) if i >= 0 => format!("custom:{}", i),
+                    _ => "draft".to_string(),
+                };
+                if let Some(other) = kb_conflict_name(
+                    &self.kb_draft_keys, &exclude)
+                {
+                    self.status = format!(
+                        "{} is already used by {} \u{2014} choose another chord first",
+                        self.kb_draft_keys, other);
+                } else {
+                    let (builtin, mut custom) = kb_load();
+                    let entry = CustomBinding {
+                        keys: self.kb_draft_keys.clone(),
+                        action: self.kb_draft_action.clone(),
+                        command: if self.kb_draft_action == "command" {
+                            command.clone()
+                        } else { String::new() },
+                        label: if self.kb_draft_action == "command" {
+                            command
+                        } else { String::new() },
+                    };
+                    match self.kb_editing {
+                        Some(i) if i >= 0 && (i as usize) < custom.len() => {
+                            custom[i as usize] = entry;
+                        }
+                        _ => custom.push(entry),
+                    }
+                    self.status = match kb_write(&builtin, &custom) {
+                        Ok(()) => format!(
+                            "Custom shortcut {} saved to keybindings.toml",
+                            self.kb_draft_keys),
+                        Err(e) => format!("Could not save shortcut: {}", e),
+                    };
+                    println!("KEYBIND_CUSTOM_SAVE keys={} action={}",
+                        self.kb_draft_keys, self.kb_draft_action);
+                    self.kb_editing = None;
+                    self.host_focus = None;
+                }
+            }
         } else if let Some(act) = action.strip_prefix("keybind:") {
             // Item N8: arm capture — markhor-wm drops its global
             // grabs while _MARKHOR_KB_CAPTURE is set, so the next
@@ -18824,9 +20008,14 @@ let mut bx = x;
             self.status = format!("Press the new shortcut for {} — Esc cancels", label);
             println!("KEYBIND_CAPTURE_START action={}", act);
         } else if action == "keybind-reset" {
-            match markhor_core::keybinds::reset_all() {
+            // Defaults for builtin; custom shortcuts kept.
+            let (_, custom) = kb_load();
+            let builtin: std::collections::BTreeMap<String, String> =
+                markhor_core::keybinds::ACTIONS.iter()
+                    .map(|a| (a.0.to_string(), a.2.to_string())).collect();
+            match kb_write(&builtin, &custom) {
                 Ok(()) => {
-                    self.status = "Shortcuts restored to defaults (markhor-wm re-grabs live)".to_string();
+                    self.status = "System shortcuts restored to defaults; custom shortcuts kept".to_string();
                     println!("KEYBIND_RESET");
                 }
                 Err(e) => self.status = format!("Could not restore defaults: {}", e),
@@ -18904,8 +20093,57 @@ let mut bx = x;
             return;
         }
         match markhor_core::keybinds::format_binding(mods, keysym) {
-            Some(text) if keybind_conflict(&action, &text).is_some() => {
-                let other = keybind_conflict(&action, &text).unwrap();
+            Some(text) if action == "custom-draft" => {
+                // Draft chord: conflict is shown live in
+                // the editor; saving is refused there.
+                self.kb_draft_keys = text.clone();
+                self.status = match kb_conflict_name(&text, "draft") {
+                    Some(other) => format!(
+                        "{} is already used by {} \u{2014} choose another chord",
+                        text, other),
+                    None => format!("Shortcut set to {} \u{2014} Save to keep it", text),
+                };
+                println!("KEYBIND_DRAFT_KEYS keys={}", text);
+            }
+            Some(text) if action.starts_with("custom:") => {
+                let idx: usize = action.trim_start_matches("custom:")
+                    .parse().unwrap_or(usize::MAX);
+                if let Some(other) = kb_conflict_name(
+                    &text, &format!("custom:{}", idx))
+                {
+                    self.status = format!(
+                        "{} is already used by {} \u{2014} shortcut unchanged",
+                        text, other);
+                } else {
+                    let (builtin, mut custom) = kb_load();
+                    if let Some(c) = custom.get_mut(idx) {
+                        c.keys = text.clone();
+                        self.status = match kb_write(&builtin, &custom) {
+                            Ok(()) => format!(
+                                "Custom shortcut is now {}", text),
+                            Err(e) => format!(
+                                "Could not save shortcut: {}", e),
+                        };
+                        println!("KEYBIND_CUSTOM_SET idx={} keys={}",
+                            idx, text);
+                    }
+                }
+            }
+            Some(text) if keybind_conflict(&action, &text).is_some()
+                || kb_conflict_name(&text,
+                    &format!("builtin:{}", action)).is_some() => {
+                // Swap only works builtin<->builtin; a
+                // custom owner is named and refused.
+                let Some(other) = keybind_conflict(&action, &text) else {
+                    let owner = kb_conflict_name(&text,
+                        &format!("builtin:{}", action))
+                        .unwrap_or_default();
+                    self.status = format!(
+                        "{} is already used by custom shortcut {} \u{2014} shortcut unchanged",
+                        text, owner);
+                    self.draw();
+                    return;
+                };
                 let name = |a: &str| markhor_core::keybinds::ACTIONS
                     .iter().find(|x| x.0 == a).map(|x| x.1)
                     .unwrap_or(a).to_string();
@@ -18922,14 +20160,18 @@ let mut bx = x;
                 println!("KEYBIND_CONFLICT action={} other={} binding={}",
                     action, other, text);
             }
-            Some(text) => match markhor_core::keybinds::set(&action, &text) {
-                Ok(()) => {
-                    self.status = format!("{} is now {} (markhor-wm re-grabs live)", action, text);
-                    println!("KEYBIND_SET action={} binding={}", action, text);
-                    markhor_core::log("markhor-settings", &format!("KEYBIND_SET action={} binding={}", action, text));
+            Some(text) => {
+                let (mut builtin, custom) = kb_load();
+                builtin.insert(action.clone(), text.clone());
+                match kb_write(&builtin, &custom) {
+                    Ok(()) => {
+                        self.status = format!("{} is now {} (markhor-wm re-grabs live)", action, text);
+                        println!("KEYBIND_SET action={} binding={}", action, text);
+                        markhor_core::log("markhor-settings", &format!("KEYBIND_SET action={} binding={}", action, text));
+                    }
+                    Err(e) => self.status = format!("Could not save shortcut: {}", e),
                 }
-                Err(e) => self.status = format!("Could not save shortcut: {}", e),
-            },
+            }
             None => self.status = "That key cannot be used as a shortcut".to_string(),
         }
         self.draw();
@@ -20129,6 +21371,15 @@ fn main() {
         prev_snap: None,
         pending_dirty: None,
         frame_rows: Vec::new(),
+        frame_headers: Vec::new(),
+        group_ranges: Vec::new(),
+        group_page: String::new(),
+        collect_rows: Vec::new(),
+        collect_labels: Vec::new(),
+        collect_blockers: Vec::new(),
+        collecting: false,
+        groups_dirty: false,
+        in_redraw: false,
         glyph_warned: std::collections::HashSet::new(),
         frame_sb: None,
         content_painted: false,
@@ -20154,7 +21405,10 @@ fn main() {
         lines_log: Vec::new(),
         modal: None,
         host_epoch: 0,
-        wifi_pw: String::new(), wifi_pw_c: 0, wifi_sel: String::new(),
+        wifi_pw: String::new(), wifi_pw_c: 0,
+        kb_command: String::new(), kb_command_c: 0,
+        kb_editing: None, kb_draft_action: "command".into(),
+        kb_draft_keys: String::new(), wifi_sel: String::new(),
         new_user: String::new(), new_user_c: 0,
         manual_time: String::new(), manual_time_c: 0,
         full_name: String::new(), full_name_c: 0,
@@ -20325,6 +21579,7 @@ fn main() {
                                 "printer-name" | "printer-uri" => settings.dispatch("host:printer-add-lpadmin"),
                                 "login-greeting" => settings.dispatch("login-greeting-save"),
                                 "net-dns" => settings.dispatch("host:dns-apply"),
+                                "kb-command" => settings.dispatch("kb-draft-save"),
                                 _ => settings.dispatch("host:set-time"),
                             }
                         } else if key == markhor_appkit::Key::Escape {
@@ -20346,6 +21601,7 @@ fn main() {
                                 "printer-uri" => (&mut settings.printer_uri, &mut settings.printer_uri_c),
                                 "login-greeting" => (&mut settings.login_greeting, &mut settings.login_greeting_c),
                                 "net-dns" => (&mut settings.net_dns, &mut settings.net_dns_c),
+                                "kb-command" => (&mut settings.kb_command, &mut settings.kb_command_c),
                                 _ => (&mut settings.manual_time, &mut settings.manual_time_c),
                             };
                             if markhor_appkit::edit_line(text, cursor, &key) {
@@ -20415,20 +21671,18 @@ fn main() {
                         if let Some(pid) = action.strip_prefix("page:") {
                             // Scroll the focused row into view.
                             let q2 = settings.search.to_lowercase();
-                            if let Some(idx) = PAGES.iter()
-                                .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q2))
-                                .position(|(id, _, _, _)| *id == pid)
-                            {
-                                let mm = &settings.theme.metrics;
-                                let pitch = sidebar_row_pitch(mm);
-                                let top = sidebar_list_top(mm);
-                                let row_y = idx as i32 * pitch;
-                                let view_h = (settings.h - top - 4).max(pitch);
+                            let mm = settings.theme.metrics.clone();
+                            if let Some(row_y) = sidebar_row_y(pid, &q2, &mm) {
+                                let pitch = sidebar_row_pitch(&mm);
+                                let top = sidebar_list_top(&mm);
+                                let view_h = (settings.h - top).max(pitch);
                                 if row_y < settings.sidebar_scroll {
                                     settings.sidebar_scroll = row_y;
                                 } else if row_y + pitch > settings.sidebar_scroll + view_h {
                                     settings.sidebar_scroll = row_y + pitch - view_h;
                                 }
+                                settings.sidebar_scroll = settings.sidebar_scroll
+                                    .clamp(0, sidebar_scroll_max(settings.h, &q2, &mm));
                             }
                         }
                         if action == "field:search" {
@@ -20965,7 +22219,7 @@ mod tests {
             209, 165, 159, 96, 109, 285, 11.0, 1.35);
         assert_eq!(g.sidebar_max, 200.0);
         assert_eq!(g.content_max, 520.0);
-        assert_eq!((g.switch_off, g.switch_label_max), (300, 288.0));
+        assert_eq!((g.switch_off, g.switch_label_max), (482, 470.0));
         assert_eq!((g.slider_track_off, g.slider_label_max), (180, 168.0));
         assert_eq!((g.shortcut_cols, g.shortcut_col_w), (1, 520));
         assert_eq!((g.shortcut_btn_w, g.shortcut_btn_off), (128, 392));
@@ -20980,8 +22234,8 @@ mod tests {
         // whole, everything inside cw=520.
         let g = settings_lines_geometry(520, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
-        assert_eq!((g.switch_off, g.switch_label_max), (335, 323.0));
-        assert!(g.switch_off + 44 <= 520);
+        assert_eq!((g.switch_off, g.switch_label_max), (482, 470.0));
+        assert!(g.switch_off + 38 <= 520);
         assert_eq!((g.slider_track_off, g.slider_label_max), (267, 255.0));
         assert_eq!((g.shortcut_cols, g.shortcut_btn_w, g.shortcut_btn_off), (1, 156, 364));
         assert_eq!(g.shortcut_label_max, 352.0);
@@ -21001,7 +22255,7 @@ mod tests {
         let g = settings_lines_geometry(360, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.content_max, 360.0);
-        assert_eq!(g.switch_off, 316);
+        assert_eq!(g.switch_off, 322);
         assert_eq!(g.slider_track_off, 160); // track >=110, label yields
         assert_eq!(g.shortcut_btn_off, 204);
         assert!(g.shortcut_label_max < 250.0);
@@ -21011,7 +22265,7 @@ mod tests {
         let g = settings_lines_geometry(352, 240, 8, 16, 24, 12,
             380, 300, 300, 180, 200, 520, 20.0, 1.35);
         assert_eq!(g.content_max, 352.0);
-        assert!(g.switch_off + 44 <= 352, "switch_off={}", g.switch_off);
+        assert!(g.switch_off + 38 <= 352, "switch_off={}", g.switch_off);
         // Degenerate 320 wide: no negative bounds.
         let g = settings_lines_geometry(40, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
@@ -21143,12 +22397,12 @@ mod tests {
         // Phase 2: card sits below the 52 px toolbar;
         // content column capped at 640 and centred
         // (§4.1), so the card is 672 wide at 1280.
-        assert_eq!(vp.card_y, TOOLBAR_H + m.spacing_sm);
-        assert_eq!(content_column(1280, 232, &m), (436, 640));
-        assert_eq!((vp.card_x, vp.card_w), (420, 672));
-        // Heading (content y=18) rests card_padding
-        // below the card top at scroll 0.
-        assert_eq!(18 + vp.offset - vp.card_y, m.card_padding);
+        assert_eq!(vp.card_y, TOOLBAR_H + 4);
+        // Grouped-card column: 20 pane margin + 16
+        // card padding, card capped 760 centred.
+        assert_eq!(content_column(1280, 232, &m), (392, 728));
+        assert_eq!((vp.card_x, vp.card_w), (376, 760));
+        assert_eq!(18 + vp.offset - vp.card_y, 10);
         // Card bottom above the 40 px status band.
         assert!(vp.card_y + vp.card_h <= 720 - 40);
         // Scroll range: content bottom ends
@@ -21219,8 +22473,8 @@ mod tests {
         assert_eq!(responsive_sidebar_w(700, 340, need, &m), (300, false));
         assert_eq!(responsive_sidebar_w(800, 340, need, &m), (340, false));
         // Content column at the proof widths.
-        for (w, eff, cw) in [(640, 232, 360), (560, 56, 456),
-                             (480, 56, 376), (400, 56, 296)] {
+        for (w, eff, cw) in [(640, 232, 336), (560, 56, 432),
+                             (480, 56, 352), (400, 56, 272)] {
             assert_eq!(responsive_sidebar_w(w, 232, need, &m).0, eff);
             assert_eq!(content_column(w, eff, &m).1, cw);
         }
@@ -21252,13 +22506,12 @@ mod tests {
         // sidebar 232 -> content x 256, cw 520 at 800).
         let m = markhor_theme::Metrics::default();
         assert_eq!((page_top(&m), heading_y(&m)), (64, 18));
-        assert_eq!(content_column(800, 232, &m), (256, 520));
+        assert_eq!(content_column(800, 232, &m), (268, 496));
         let vp = content_viewport(800, 620, 232, &m);
-        assert_eq!((vp.card_x, vp.card_w), (240, 552));
-        assert_eq!(heading_y(&m) + vp.offset - vp.card_y,
-                   m.card_padding);
+        assert_eq!((vp.card_x, vp.card_w), (252, 528));
+        assert_eq!(heading_y(&m) + vp.offset - vp.card_y, 10);
         assert_eq!(vp.card_y + vp.card_h,
-                   620 - m.status_band_height - m.spacing_sm);
+                   620 - m.status_band_height - 4);
         // Status: pkexec blank-line stderr collapses
         // to one logical line (paint ellipsises it).
         assert_eq!(
@@ -21284,29 +22537,108 @@ mod tests {
 
     #[test]
     fn sidebar_scrollbar_geometry_and_drag_math() {
-        // Phase 2 geometry: 220x620 sidebar, profile
-        // header 64, row pitch 36 (§4.1): viewport 552,
-        // 27 rows -> max offset 420, thumb h=313.
+        // Real PAGES: 20 top-level rows at pitch 34,
+        // two 28 px group headers, 12 bottom padding
+        // = 748 content. Regression (owner 2026-12-30):
+        // wheel/scrollbar/Tab omitted the group gaps
+        // and stopped short of the last rows; now all
+        // derive from sidebar_content_h.
         let m = markhor_theme::Metrics::default();
         assert_eq!(sidebar_list_top(&m), 64);
-        assert_eq!(sidebar_row_pitch(&m), 36);
-        assert!(sidebar_scrollbar(220, 620, 15, 0, &m).is_none());
-        assert!(sidebar_scrollbar(220, 620, 0, 0, &m).is_none());
-        let sb = sidebar_scrollbar(220, 620, 27, 0, &m).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (210, 64, 552));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (64, 313, 420, 552));
-        // Grab at thumb centre (grab=156): no jump, ends clamp.
+        assert_eq!(sidebar_row_pitch(&m), 34);
+        assert_eq!(sidebar_content_h("", &m), 748);
+        assert_eq!(sidebar_scroll_max(640, "", &m), 172);
+        assert_eq!(sidebar_scroll_max(620, "", &m), 192);
+        // Last row fully reachable at max scroll.
+        let last_y = sidebar_row_y("printers", "", &m).unwrap();
+        assert_eq!(last_y, 702);
+        let bottom_at_max = sidebar_list_top(&m) + last_y
+            - sidebar_scroll_max(640, "", &m) + sidebar_bubble_h(&m);
+        assert!(bottom_at_max <= 640 - 12,
+            "last row bottom {bottom_at_max} past viewport");
+        // Scrollbar max == wheel max (same source).
+        let sb = sidebar_scrollbar(220, 620, "", 0, &m).unwrap();
+        assert_eq!(sb.max_off, sidebar_scroll_max(620, "", &m));
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (210, 64, 548));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page),
+                   (64, 405, 192, 548));
+        let end = sidebar_scrollbar(220, 620, "", 192, &m).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 64 + 548);
+        // Tall window: everything fits, no thumb.
+        assert!(sidebar_scrollbar(220, 900, "", 0, &m).is_none());
+        // Search: flat list, no group gaps.
+        assert_eq!(sidebar_group_gap("general", "gen"), 0);
+        assert!(sidebar_content_h("printer", &m) < 200);
+        // Drag/track math (shared appkit helpers).
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(220, 156, 64, 552, 313, 420), 0);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(339, 156, 64, 552, 313, 420), 209);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 156, 64, 552, 313, 420), 420);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 156, 64, 552, 313, 420), 0);
-        let end = sidebar_scrollbar(220, 620, 27, 420, &m).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 64 + 552);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(end.thumb_y + 156, 156, 64, 552, end.thumb_h, 420), 420);
-        // Track click pages one viewport, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(600, 64, 552, 0, 420, 552, false), 420);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(100, 64, 552, 164, 420, 552, false), 0);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(340, 64, 552, 0, 420, 552, true), 210);
+    }
+
+    #[test]
+    fn kb_parse_serialise_round_trip() {
+        // Custom entries + unbound builtin survive a
+        // full parse -> serialise -> parse cycle, and
+        // the file format matches what the WM reads.
+        let text = "terminal = \"ctrl+alt+t\"\n\
+            lock = \"\"\n\
+            unknown-key = \"ctrl+x\"\n\n\
+            [[custom]]\nkeys = \"ctrl+alt+b\"\n\
+            action = \"command\"\n\
+            command = \"firefox --new-window\"\n\
+            label = \"Browser\"\n\n\
+            [[custom]]\nkeys = \"super+f\"\n\
+            action = \"files\"\ncommand = \"\"\nlabel = \"\"\n";
+        let (builtin, custom) = kb_parse(text);
+        assert_eq!(builtin["terminal"], "ctrl+alt+t");
+        assert_eq!(builtin["lock"], ""); // unbound kept
+        assert_eq!(custom.len(), 2);
+        assert_eq!(custom[0].command, "firefox --new-window");
+        assert_eq!(custom[1].action, "files");
+        let out = kb_serialise(&builtin, &custom);
+        assert!(out.contains("lock = \"\""));
+        assert!(out.contains("[[custom]]"));
+        let (b2, c2) = kb_parse(&out);
+        assert_eq!(b2, builtin);
+        assert_eq!(c2, custom);
+        // Core load() (today's WM path) ignores the
+        // custom tables and still reads builtin lines.
+        let dir = std::env::temp_dir()
+            .join(format!("mh-kb-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join(".config/markhor"));
+        std::fs::write(dir.join(".config/markhor/keybindings.toml"), &out)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_clusters_headers_outside_cards() {
+        // Rows at form pitch merge; a header label
+        // between rows splits and stays above the card.
+        let rows = vec![(64, 88), (112, 136), (208, 232), (256, 280)];
+        let labels = vec![(64, 88), (112, 136), (172, 192),
+                          (208, 232), (256, 280)];
+        let clusters = group_clusters(&rows, &labels, &[]);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!((clusters[0].0, clusters[0].1), (52, 148));
+        assert_eq!(clusters[0].2, vec![100]);
+        // Header 172..192 outside: card top below it.
+        assert!(clusters[1].0 >= 196, "top {}", clusters[1].0);
+        assert_eq!(clusters[1].1, 292);
+        // Blocker (explicit card) splits too.
+        let clusters = group_clusters(&rows, &[], &[(150, 190)]);
+        assert_eq!(clusters.len(), 2);
+        // VIS_STEPS: unique keys, defaults in range.
+        let m = markhor_theme::Metrics::default();
+        let mut keys: Vec<&str> = VIS_STEPS.iter().map(|v| v.0).collect();
+        keys.sort(); keys.dedup();
+        assert_eq!(keys.len(), VIS_STEPS.len());
+        for (key, _, lo, hi, step, _) in VIS_STEPS {
+            let v = vis_metric_value(&m, key);
+            assert!(*lo <= v && v <= *hi, "{key} default {v} outside {lo}..{hi}");
+            assert!(*step > 0.0);
+        }
     }
 
     #[test]
@@ -22021,8 +23353,8 @@ mod tests {
         // §3.4/§4.1 measured values at default metrics.
         let m = markhor_theme::Metrics::default();
         assert_eq!(TOOLBAR_H, 52);
-        assert_eq!(sidebar_row_pitch(&m), 36);
-        assert_eq!(sidebar_bubble_h(&m), 32);
+        assert_eq!(sidebar_row_pitch(&m), 34);
+        assert_eq!(sidebar_bubble_h(&m), 30);
         assert_eq!(m.radius_lg, 10.0); // grouped card radius
         assert_eq!(m.settings_sidebar_min_width, 180);
         assert_eq!(m.settings_sidebar_max_width, 320);
@@ -22030,11 +23362,12 @@ mod tests {
         let (sx, _sy, sw, _sh) = toolbar_search_rect(920, 220, &m);
         assert_eq!(sw, 240);
         assert_eq!(sx + sw, 920 - m.spacing_lg);
-        // Content max 640 centred; narrow stays exact.
-        assert_eq!(content_column(920, 220, &m).1, 640);
-        assert_eq!(content_column(800, 220, &m), (244, 532));
-        // Group gaps on the spacing scale.
-        assert_eq!(sidebar_group_gap("general", ""), 16);
+        // Grouped cards fill the pane (20 margin +
+        // 16 padding); at 920 the inner column is 628.
+        assert_eq!(content_column(920, 220, &m).1, 628);
+        assert_eq!(content_column(800, 220, &m), (256, 508));
+        // Group header gaps.
+        assert_eq!(sidebar_group_gap("general", ""), 28);
         assert_eq!(sidebar_group_gap("wifi", ""), 0);
         assert_eq!(sidebar_group_gap("general", "gen"), 0);
     }

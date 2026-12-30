@@ -1458,7 +1458,17 @@ impl Calc {
             let shown_expr = if self.programmer {
                 format!("{}  {}", base_name(self.prog_base), if self.expr.is_empty() { "0".into() } else { self.expr.clone() })
             } else if self.expr.is_empty() { "0".to_string() } else { self.expr.clone() };
-            markhor_render::draw_text_box(&ctx, 28.0, 26.0, (pad_w - 24) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &shown_expr, false);
+            // 2026-12-30: display is right-aligned (macOS
+            // Calculator) and the expression line only
+            // shows when it says more than the result —
+            // no duplicated "0" over "0" at rest.
+            let show_expr_line = self.programmer
+                || shown_expr.chars().any(|c| "+-\u{2212}\u{00d7}\u{00f7}*/^%()".contains(c));
+            if show_expr_line {
+                let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, &shown_expr);
+                let ex = (16 + pad_w - 20) as f64 - tw.min((pad_w - 24) as f64);
+                markhor_render::draw_text_box(&ctx, ex.max(28.0), 26.0, (pad_w - 24) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &shown_expr, false);
+            }
             let result = if self.programmer {
                 match eval_prog(&self.expr, self.prog_base) {
                     Some(v) => fmt_base(v, self.prog_base),
@@ -1474,7 +1484,9 @@ impl Calc {
                     }
                 }
             } };
-            markhor_render::draw_text_box(&ctx, 28.0, 52.0, (pad_w - 24) as f64, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &result, false);
+            let (rtw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, &result);
+            let rx = (16 + pad_w - 20) as f64 - rtw.min((pad_w - 24) as f64);
+            markhor_render::draw_text_box(&ctx, rx.max(28.0), 52.0, (pad_w - 24) as f64, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &result, false);
             // Memory + Convert + scientific toggle row.
             // v0.0.85: measured widths (selection_padding_x
             // inset) placed by mem_row_layout — the old
