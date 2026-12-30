@@ -901,6 +901,22 @@ fn page_keywords(id: &str) -> &'static str {
         "appearance" => "customize customisation visual accent colour color dark light auto theme wallpaper dock size magnification autohide corner radius translucency transparency font text size icon",
         "theme-editor" => "customize customisation visual colour color radius spacing opacity theme preset",
         "screen-saver" => "saver idle sleep lock",
+        // R13: pages that had no keywords relied on their
+        // label alone; control-name searches missed them.
+        "notifications" => "notification banner alert do not disturb dnd badge sound history",
+        "focus" => "focus do not disturb schedule silence notifications",
+        "general" => "about update storage language date time login items default apps",
+        "about" => "about this computer model serial memory processor chip report licence credits",
+        "software-update" => "update upgrade software store version check",
+        "login-items" => "login items startup autostart open at login",
+        "default-apps" => "default apps browser mail files terminal editor",
+        "accessibility" => "accessibility contrast transparency motion text size differentiate",
+        "scrolling" => "scrolling pagination scrollbar natural direction speed click",
+        "panel-items" => "menu bar panel clock status icons position autohide",
+        "control-center" => "control hub center toggles tiles",
+        "spotlight" => "moonlight spotlight search clipboard history",
+        "wallpaper" => "wallpaper background picture image desktop",
+        "privacy" => "privacy security permissions clipboard history lock",
         _ => "",
     }
 }
@@ -11177,7 +11193,13 @@ let mut bx = x;
             }
             "desktop-dock" => {
                 let dv = cached_toml(&markhor_core::config_file("dock.toml"));
-                let size = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(m.dock_icon_size as i64);
+                // R13: show the size the Dock will actually use
+                // (clamped to the min/max tokens), not a raw
+                // out-of-range dock.toml value.
+                let size = dv.get("icon_size").and_then(|v| v.as_i64())
+                    .unwrap_or(m.dock_icon_size as i64)
+                    .clamp(m.dock_min_icon.min(m.dock_max_icon) as i64,
+                           m.dock_min_icon.max(m.dock_max_icon) as i64);
                 let magn = dv.get("magnification").and_then(|v| v.as_bool()).unwrap_or(false);
                 let showr = dv.get("show_running").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_running"));
                 let hide = dv.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -11217,8 +11239,11 @@ let mut bx = x;
                     self.te_slider(ctx, x, sy, cw, "Dock opacity", alpha * 100.0,
                         35.0, 100.0, &format!("{:.0}%", alpha * 100.0), "hslider:dock-opacity", m, t);
                     sy += pitch;
+                    // R13: slider tops out at +60%, the Dock's
+                    // 1.6x magnification cap — 60..100% was a
+                    // dead range that changed nothing on screen.
                     self.te_slider_enabled(ctx, x, sy, cw, "Magnification size", m.dock_magnification * 100.0,
-                        10.0, 100.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", magn, m, t);
+                        10.0, 60.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", magn, m, t);
                     sy += pitch;
                     let ds = 120.0 / m.dock_animation_ms.max(1) as f64;
                     self.te_slider(ctx, x, sy, cw, "Dock motion speed", ds,
@@ -18724,7 +18749,7 @@ let mut bx = x;
                  format!("Dock opacity {:.0}% (live; without a compositor the card blends toward the wallpaper colour)", v * 100.0))
             }
             "hslider:dock-mag" => {
-                let v = round2(lerp(0.10, 1.0));
+                let v = round2(lerp(0.10, 0.60)); // R13: Dock cap 1.6x
                 ("dock_magnification", serde_json::json!(v),
                  format!("Magnification size +{:.0}% (live)", v * 100.0))
             }
@@ -18970,8 +18995,22 @@ let mut bx = x;
     /// sub-page rows and toolbar back/forward, so history
     /// and HostSnap collection can never diverge.
     fn goto_page(&mut self, page: &str, record: bool) {
+        // R13: an unknown page id (stale caller, typo'd
+        // --page, old panel action) painted a blank heading
+        // with no controls and no sidebar selection. Refuse
+        // and say so, staying on the current page.
+        if !PAGES.iter().any(|(id, _, _, _)| *id == page) {
+            self.status = format!("Unknown settings page: {}", page);
+            println!("SETTINGS_PAGE_UNKNOWN {}", page);
+            self.draw();
+            return;
+        }
         if record && self.page != page {
             self.nav_back.push(self.page.clone());
+            // R13: history is a convenience, not a leak.
+            if self.nav_back.len() > 50 {
+                self.nav_back.remove(0);
+            }
             self.nav_fwd.clear();
         }
         self.page = page.to_string();
@@ -19708,6 +19747,7 @@ let mut bx = x;
                 "reserve_space" => "Reserve space for Dock (off = floating overlay)",
                 "show_recents" => "Show recent apps in Dock",
                 "show_indicators" => "Show indicators for open applications",
+                "show_stack" => "Downloads stack in Dock",
                 _ => "Dock setting",
             }, if !cur { "on" } else { "off" });
         } else if action.starts_with("vis:corner:") {
@@ -19800,8 +19840,17 @@ let mut bx = x;
         } else if action.starts_with("dock-size:") {
             let path = markhor_core::config_file("dock.toml");
             let mut dv = cached_toml(&path);
-            let cur = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(48);
-            let next = (cur + if action.ends_with('+') { 4 } else { -4 }).clamp(24, 96);
+            // R13: default and range from the same tokens the
+            // painter/Dock use. The old hardcoded 48 / 24..96
+            // meant a customised dock_icon_size jumped on first
+            // click, and icon_size=120 in dock.toml SHRANK to 96
+            // when the user pressed +.
+            let mm = Theme::load().metrics();
+            let cur = dv.get("icon_size").and_then(|v| v.as_i64())
+                .unwrap_or(mm.dock_icon_size as i64);
+            let lo = mm.dock_min_icon.min(mm.dock_max_icon) as i64;
+            let hi = mm.dock_min_icon.max(mm.dock_max_icon) as i64;
+            let next = (cur + if action.ends_with('+') { 4 } else { -4 }).clamp(lo, hi);
             if let Some(obj) = dv.as_object_mut() {
                 obj.insert("icon_size".to_string(), serde_json::json!(next));
             }
@@ -21488,7 +21537,14 @@ fn main() {
     let mut page = "appearance".to_string();
     if let Some(i) = args.iter().position(|a| a == "--page") {
         if let Some(p) = args.get(i + 1) {
-            page = p.clone();
+            // R13: unknown --page falls back instead of a
+            // blank page (see goto_page guard).
+            if PAGES.iter().any(|(id, _, _, _)| id == p) {
+                page = p.clone();
+            } else {
+                markhor_core::log("markhor-settings",
+                    &format!("unknown --page {}, using appearance", p));
+            }
         }
     }
     let (conn, screen) = match markhor_x11::connect() {
@@ -23439,6 +23495,12 @@ mod tests {
         assert!(page_matches("wifi", "Wi-Fi", "wireless"));
         assert!(!page_matches("network", "Network", "wifi"));
         assert!(page_matches("desktop-dock", "Desktop & Dock", "genie"));
+        // R13 keyword coverage for previously keyword-less pages.
+        assert!(page_matches("notifications", "Notifications", "banner"));
+        assert!(page_matches("login-items", "Login Items", "autostart"));
+        assert!(page_matches("panel-items", "Menu Bar", "menu bar"));
+        assert!(page_matches("spotlight", "Moonlight", "clipboard"));
+        assert!(page_matches("privacy", "Privacy & Security", "permissions"));
         assert!(page_matches("sound", "Sound", "volume"));
         assert!(page_matches("date-time", "Date & Time", "timezone"));
         assert!(page_matches("storage", "Storage", "format"));
