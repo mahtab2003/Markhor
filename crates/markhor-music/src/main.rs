@@ -809,6 +809,61 @@ struct Tags {
     playable: bool,
 }
 
+/// R48: tag cache on disk. The in-memory cache died with
+/// the process, so EVERY Music launch re-ffprobed every
+/// track (300 tracks = 300 execs before the library
+/// settled, measured 1 ffprobe for a 1-track library).
+/// Entries key on (path, size, mtime): a retagged or
+/// replaced file reprobes, an untouched library launches
+/// with zero ffprobe execs.
+fn tags_cache_path() -> PathBuf {
+    markhor_core::data_dir().join("music-tags.json")
+}
+
+fn file_stamp(path: &PathBuf) -> Option<(u64, i64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((md.len(), mtime))
+}
+
+fn load_tags_cache() -> std::collections::HashMap<PathBuf, Tags> {
+    let v = markhor_appkit::load_json(&tags_cache_path());
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = v.as_object() {
+        for (path, e) in obj {
+            let p = PathBuf::from(path);
+            let (size, mtime) = match file_stamp(&p) {
+                Some(s) => s,
+                None => continue,
+            };
+            if e.get("size").and_then(|x| x.as_u64()) != Some(size)
+                || e.get("mtime").and_then(|x| x.as_i64()) != Some(mtime) {
+                continue;
+            }
+            let get = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            out.insert(p, Tags {
+                title: get("title"), artist: get("artist"), album: get("album"),
+                playable: e.get("playable").and_then(|x| x.as_bool()).unwrap_or(false),
+            });
+        }
+    }
+    out
+}
+
+fn save_tags_cache(tags: &std::collections::HashMap<PathBuf, Tags>) {
+    let mut obj = serde_json::Map::new();
+    for (p, t) in tags.iter().take(5000) {
+        if let Some((size, mtime)) = file_stamp(p) {
+            obj.insert(p.to_string_lossy().to_string(), serde_json::json!({
+                "size": size, "mtime": mtime, "title": t.title,
+                "artist": t.artist, "album": t.album, "playable": t.playable,
+            }));
+        }
+    }
+    markhor_appkit::save_json(&tags_cache_path(), &serde_json::Value::Object(obj));
+}
+
 fn probe_tags(path: &PathBuf) -> Tags {
     if !path.exists() {
         return Tags::default();
@@ -1714,6 +1769,11 @@ impl Music {
             }
         }
         if landed {
+            // Persist once the probe queue drains, not per
+            // track (300 tracks must not mean 300 rewrites).
+            if self.tags_pending.is_empty() {
+                save_tags_cache(&self.tags);
+            }
             self.draw();
         }
     }
@@ -4046,7 +4106,7 @@ fn main() {
         status: String::new(),
         last_draw_s: 0,
         last_pos_s: -1,
-        tags: std::collections::HashMap::new(),
+        tags: load_tags_cache(),
         tags_pending: std::collections::HashSet::new(),
         tags_req: None,
         tags_rx: None,
