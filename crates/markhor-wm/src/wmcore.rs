@@ -192,6 +192,31 @@ impl Governor {
     }
 }
 
+/// R11: Alt-Tab switcher grid that always fits the screen.
+/// The old layout capped columns by width only, so 60 windows
+/// on 1024x600 made an 876 px card centred at y=-138 — most
+/// tiles off-screen while keyboard selection walked them.
+/// Cells shrink (floor 64x60, icon/label scale with them)
+/// until the card fits inside a 24 px screen margin.
+pub fn switcher_grid(n: usize, screen_w: i32, screen_h: i32) -> (i32, i32, i32) {
+    let n = n.max(1) as i32;
+    let (mut cell_w, mut cell_h) = (112i32, 104i32);
+    loop {
+        let max_cols = ((screen_w - 48 - 24) / cell_w).max(1);
+        let cols = n.min(max_cols);
+        let rows = (n + cols - 1) / cols;
+        let card_w = cols * cell_w + 24;
+        let card_h = rows * cell_h + 44;
+        if (card_w <= screen_w - 48 && card_h <= screen_h - 48)
+            || (cell_w <= 64 && cell_h <= 60)
+        {
+            return (cols, cell_w, cell_h);
+        }
+        cell_w = (cell_w - 8).max(64);
+        cell_h = (cell_h - 8).max(60);
+    }
+}
+
 /// Switcher selection step with wraparound.
 pub fn switch_step(sel: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
@@ -334,6 +359,7 @@ pub fn dock_rect_for_identity(
 /// the app: a rect centred in the Dock bar itself (bottom
 /// centre of the screen, icon-sized) — never a screen
 /// corner and never the bare bottom edge.
+#[cfg_attr(not(test), allow(dead_code))] // bottom-edge wrapper, exercised by unit tests
 pub fn fallback_dock_rect(
     screen_w: i32,
     screen_h: i32,
@@ -342,11 +368,57 @@ pub fn fallback_dock_rect(
     dot_row: i32,
     bottom_margin: i32,
 ) -> IconRect {
+    fallback_dock_rect_edge("bottom", screen_w, screen_h, icon, padding, dot_row, bottom_margin)
+}
+
+/// R11: the fallback origin must sit in the Dock bar on the
+/// edge the user actually put it (dock.toml position =
+/// bottom|left|right|top, Xfce-grade customisation). The old
+/// bottom-centre-only fallback sent minimise/open animations
+/// to the bottom edge for left/right/top Docks — the same
+/// "animation from the wrong place" defect class as the
+/// corner origin, one customisation step later.
+pub fn fallback_dock_rect_edge(
+    edge: &str,
+    screen_w: i32,
+    screen_h: i32,
+    icon: i32,
+    padding: i32,
+    dot_row: i32,
+    margin: i32,
+) -> IconRect {
     let icon = icon.max(1);
-    let height = icon + 2 * padding.max(0) + dot_row.max(0);
-    let x = (screen_w - icon) / 2;
-    let y = screen_h - bottom_margin.max(0) - height + padding.max(0);
-    (x, y, icon, icon)
+    let pad = padding.max(0);
+    let thickness = icon + 2 * pad + dot_row.max(0);
+    let margin = margin.max(0);
+    match edge {
+        "left" => (margin + pad, (screen_h - icon) / 2, icon, icon),
+        "right" => (screen_w - margin - thickness + pad, (screen_h - icon) / 2, icon, icon),
+        "top" => ((screen_w - icon) / 2, margin + pad, icon, icon),
+        _ => ((screen_w - icon) / 2,
+              screen_h - margin - thickness + pad, icon, icon),
+    }
+}
+
+/// R11: resolve a modal-transient chain iteratively with a
+/// visited set. `child_of(w)` returns w's topmost modal
+/// dialog, if any. The old recursive focus() redirect looped
+/// forever (stack overflow = WM death) on a modal cycle —
+/// two windows each WM_TRANSIENT_FOR the other, both modal,
+/// which a buggy/hostile client can declare freely since
+/// transient_for is client-supplied. A cycle resolves to the
+/// first repeated window instead of recursing.
+pub fn modal_chain_target<F: Fn(u32) -> Option<u32>>(start: u32, child_of: F) -> u32 {
+    let mut seen: Vec<u32> = vec![start];
+    let mut cur = start;
+    while let Some(next) = child_of(cur) {
+        if next == cur || seen.contains(&next) {
+            return cur;
+        }
+        seen.push(next);
+        cur = next;
+    }
+    cur
 }
 
 /// One interpolation step between frame rects at eased
@@ -804,6 +876,51 @@ mod stage_tests {
         assert!(close_refused_recently(Some(20_000)));
         assert!(!close_refused_recently(Some(20_001)));
         assert!(!close_refused_recently(None));
+    }
+
+    #[test]
+    fn fallback_origin_follows_dock_edge() {
+        // 1920x1080, icon 54, padding 8, dot row 10, margin 6.
+        let b = fallback_dock_rect_edge("bottom", 1920, 1080, 54, 8, 10, 6);
+        assert_eq!(b, fallback_dock_rect(1920, 1080, 54, 8, 10, 6));
+        let l = fallback_dock_rect_edge("left", 1920, 1080, 54, 8, 10, 6);
+        assert_eq!(l.0, 14);
+        assert_eq!(l.1 + l.3 / 2, 540, "centred vertically in the left bar");
+        let r = fallback_dock_rect_edge("right", 1920, 1080, 54, 8, 10, 6);
+        assert_eq!(r.0 + r.2, 1920 - 6 - 10 - 8, "inside the right bar");
+        assert_eq!(r.1 + r.3 / 2, 540);
+        let t = fallback_dock_rect_edge("top", 1920, 1080, 54, 8, 10, 6);
+        assert_eq!(t.1, 14);
+        assert_eq!(t.0 + t.2 / 2, 960);
+        // Unknown edge = bottom (dock.toml default), never a corner.
+        assert_eq!(fallback_dock_rect_edge("diagonal", 1920, 1080, 54, 8, 10, 6), b);
+    }
+
+    #[test]
+    fn switcher_grid_always_fits_screen() {
+        for (n, sw, sh) in [(1, 1920, 1080), (8, 1024, 600), (30, 1024, 600),
+                            (60, 1024, 600), (60, 1920, 1080), (16, 800, 480)] {
+            let (cols, cw, ch) = switcher_grid(n, sw, sh);
+            let rows = (n as i32 + cols - 1) / cols;
+            assert!(cols * cw + 24 <= sw - 48, "n={n} {sw}x{sh} card_w={}", cols * cw + 24);
+            assert!(rows * ch + 44 <= sh - 48, "n={n} {sw}x{sh} card_h={}", rows * ch + 44);
+            assert!(cw >= 64 && ch >= 60);
+        }
+        // Ordinary counts keep the full-size cell.
+        assert_eq!(switcher_grid(6, 1920, 1080), (6, 112, 104));
+    }
+
+    #[test]
+    fn modal_chain_cycle_terminates() {
+        // A -> B -> C: lands on C.
+        let child = |w: u32| match w { 1 => Some(2), 2 => Some(3), _ => None };
+        assert_eq!(modal_chain_target(1, child), 3);
+        // Cycle A <-> B: terminates on B, no recursion.
+        let cyc = |w: u32| match w { 1 => Some(2), 2 => Some(1), _ => None };
+        assert_eq!(modal_chain_target(1, cyc), 2);
+        // Self-transient and no dialog: stays.
+        assert_eq!(modal_chain_target(7, |w| Some(w)), 7);
+        assert_eq!(modal_chain_target(7, |_| None), 7);
     }
 
     #[test]

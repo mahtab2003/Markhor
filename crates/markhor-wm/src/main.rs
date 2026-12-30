@@ -539,6 +539,8 @@ struct Switcher {
     /// releasing it commits.
     modifier: u16,
     rect: (i32, i32, i32, i32),
+    /// R11: (cell_w, cell_h), shrunk to fit at high counts.
+    cell: (i32, i32),
 }
 
 /// v0.1.4 stage 2 Places slide: incoming/outgoing frames
@@ -2559,21 +2561,35 @@ impl Wm {
         // on the non-composited path until it was first dragged.
         // Apply them at manage time too.
         self.apply_corner_shapes(&client);
-        if !on_current {
-            self.ignore_unmap.insert(win);
-            let _ = self.conn.unmap_window(frame);
-        }
         self.stacking.retain(|w| *w != win);
         self.stacking.push(win);
-        let _ = self.conn.map_window(frame);
-        let _ = self.conn.map_window(win);
-        if background {
-            // Map without stealing focus/active; the user
-            // can still click it (click-to-focus is separate).
-            println!("BACKGROUND_WINDOW win={:#x} class={} (no focus steal, no task tile)", win, client.class);
+        if !on_current {
+            // R11: a window preset to another Place (its own
+            // _NET_WM_DESKTOP, or a transient whose parent is
+            // there) must stay there, unmapped, until the user
+            // goes to it. The old code unmapped the frame and
+            // then unconditionally mapped frame+client and
+            // focus()ed it — and focus() switches Place — so
+            // any app opening a window on another Place yanked
+            // the user across, and a background palette preset
+            // off-Place appeared on the current one.
+            // switch_desktop maps frame+client on arrival.
+            self.ignore_unmap.insert(win);
+            let _ = self.conn.unmap_window(frame);
+            println!("OFF_PLACE_WINDOW win={:#x} class={} place={} current={} (stays, no yank)",
+                     win, client.class, preset_desktop, self.current_desktop);
             self.publish_clients();
         } else {
-            self.focus(win);
+            let _ = self.conn.map_window(frame);
+            let _ = self.conn.map_window(win);
+            if background {
+                // Map without stealing focus/active; the user
+                // can still click it (click-to-focus is separate).
+                println!("BACKGROUND_WINDOW win={:#x} class={} (no focus steal, no task tile)", win, client.class);
+                self.publish_clients();
+            } else {
+                self.focus(win);
+            }
         }
         self.sync_grips(win);
         self.draw_frame(win);
@@ -2584,6 +2600,13 @@ impl Wm {
         self.raise_above_windows();
         if init_fs { self.set_fullscreen(win, true); }
         else if init_max { self.set_maximised(win, true); }
+        if !on_current {
+            // Fullscreen/maximise geometry applied above; the
+            // frame must still not show on this Place.
+            if self.anim.as_ref().map(|a| a.win) == Some(win) { self.anim = None; }
+            self.ignore_unmap.insert(win);
+            let _ = self.conn.unmap_window(frame);
+        }
         self.grab_ctrl_q(win, &client.class);
         // Window open (2026-12-28 real-HW defect: animations
         // came from a corner, not the Dock icon): grow out of
@@ -2774,14 +2797,15 @@ impl Wm {
     fn focus(&mut self, win: Window) {
         // R7 modal redirect: the parent of a modal dialog
         // cannot take focus (click, Dock, alt-tab, EWMH
-        // activation all land here).
-        if let Some(dialog) = self.modal_child(win) {
-            if dialog != win {
-                println!("FOCUS_MODAL_REDIRECT parent={:#x} dialog={:#x}", win, dialog);
-                self.focus(dialog);
-                return;
-            }
+        // activation all land here). R11: iterative with a
+        // visited set — WM_TRANSIENT_FOR is client-supplied,
+        // so a modal cycle (A transient-for B, B for A) made
+        // the old recursion overflow the stack and kill the WM.
+        let redirected = wmcore::modal_chain_target(win, |w| self.modal_child(w));
+        if redirected != win {
+            println!("FOCUS_MODAL_REDIRECT parent={:#x} dialog={:#x}", win, redirected);
         }
+        let win = redirected;
         let Some(c) = self.clients.get(&win).cloned() else { return };
         // R7: activating a window on another Place switches
         // to it (foreign single-instance activation, Dock,
@@ -3629,8 +3653,12 @@ impl Wm {
         }
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = &self.theme.metrics;
-        let r = wmcore::fallback_dock_rect(
-            sw as i32, sh as i32, m.dock_icon_size, m.dock_padding,
+        // R11: fallback sits in the Dock bar on its configured
+        // edge (dock.toml position), not always bottom-centre.
+        let edge = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+            .get("position").and_then(|v| v.as_str()).unwrap_or("bottom").to_string();
+        let r = wmcore::fallback_dock_rect_edge(
+            &edge, sw as i32, sh as i32, m.dock_icon_size, m.dock_padding,
             m.dock_dot_row_height, m.dock_bottom_margin);
         let (instance, class) = markhor_x11::window_class(&self.conn, win);
         (r, if !class.is_empty() { class } else { instance }, "fallback")
@@ -3678,7 +3706,17 @@ impl Wm {
         // rect centred in the Dock bar (never a corner).
         let (icon, class, source) = self.dock_anim_rect(win);
         let dock_rect = if effect == "slide" {
-            (c.x, icon.1 + icon.3 - 6, c.w, 6u32)
+            // R11: slide sinks toward the Dock's edge, not
+            // always down: a left/right Dock gets a vertical
+            // slit at the icon's x, top sinks up.
+            let edge = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+                .get("position").and_then(|v| v.as_str()).unwrap_or("bottom").to_string();
+            match edge.as_str() {
+                "left" => (icon.0, c.y - tb, 6u32, c.h + tb as u32),
+                "right" => (icon.0 + icon.2 - 6, c.y - tb, 6u32, c.h + tb as u32),
+                "top" => (c.x, icon.1, c.w, 6u32),
+                _ => (c.x, icon.1 + icon.3 - 6, c.w, 6u32),
+            }
         } else if effect == "genie" {
             // Pour into the icon: full icon width, squashed
             // to a slit at the icon's bottom edge.
@@ -4173,26 +4211,25 @@ impl Wm {
         self.ignore_unmap.insert(win);
         if on {
             let _ = self.conn.unmap_window(c.frame);
-        } else {
+        } else if c.desktop == self.current_desktop {
             let _ = self.conn.map_window(c.frame);
             let _ = self.conn.map_window(c.win);
         }
+        // R11: restoring a window that lives on another Place
+        // (Stage/show-desktop set, Dock) changes its state
+        // only — mapping it here showed it on the wrong Place.
+        // switch_desktop maps it on arrival; focus() switches
+        // first, so the normal restore path is unaffected.
         self.set_wm_state(&c);
         self.clients.insert(win, c);
         if on && self.active == Some(win) {
-            self.active = self
-                .stacking
-                .iter()
-                .rev()
-                .find(|w| **w != win && !self.clients.get(w)
-                    .map(|c| c.minimised || c.background).unwrap_or(true))
-                .copied();
-            match self.active {
-                Some(a) => {
-                    let _ = self.conn.set_input_focus(InputFocus::PARENT, a, Time::CURRENT_TIME);
-                }
-                None => self.focus_desktop("last-client-minimised"),
-            }
+            // R11: the old fallback had no Place check and set
+            // input focus directly — minimising the active
+            // window could focus an unmapped window on another
+            // Place (keys nowhere, stale active/frame paint).
+            // focus_fallback is Place-scoped and publishes.
+            self.active = None;
+            self.focus_fallback("active-minimised");
         }
         self.publish_clients();
         self.sync_grips(win);
@@ -4977,14 +5014,28 @@ impl Wm {
         if !self.show_desktop_set.is_empty() {
             let set = std::mem::take(&mut self.show_desktop_set);
             for w in set {
-                self.set_minimised(w, false);
+                // R11: restore only windows still minimised on
+                // this Place. A window the user restored and
+                // re-minimised by hand, moved to another Place,
+                // or closed since must not be resurrected here.
+                let restore = self.clients.get(&w)
+                    .map(|c| c.minimised && c.desktop == self.current_desktop)
+                    .unwrap_or(false);
+                if restore {
+                    self.set_minimised(w, false);
+                }
             }
             return;
         }
         let wins: Vec<Window> = self
             .clients
             .iter()
-            .filter(|(_, c)| !c.minimised && c.desktop == self.current_desktop)
+            // R11: background palettes, always-on-top overlays
+            // and fullscreen windows are not "the desktop's
+            // windows" — minimising them stranded palettes and
+            // fought the overlay/fullscreen stacking rules.
+            .filter(|(_, c)| !c.minimised && c.desktop == self.current_desktop
+                    && !c.background && !c.above && !c.fullscreen)
             .map(|(w, _)| *w)
             .collect();
         for w in &wins {
@@ -5597,10 +5648,11 @@ impl Wm {
             if forward { 1 } else { wins.len() - 1 }
         } else { 0 };
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let cell = 112i32;
-        let cols = (wins.len() as i32).min(((sw as i32 - 48) / cell).max(1));
+        // R11: grid fits the screen at any window count
+        // (cells shrink; the card never centres off-screen).
+        let (cols, cell, cell_h) = wmcore::switcher_grid(wins.len(), sw as i32, sh as i32);
         let rows = (wins.len() as i32 + cols - 1) / cols;
-        let (w, h) = (cols * cell + 24, rows * 104 + 44);
+        let (w, h) = (cols * cell + 24, rows * cell_h + 44);
         let (x, y) = ((sw as i32 - w) / 2, (sh as i32 - h) / 2);
         let Ok(win) = markhor_x11::create_argb_window_bg(
             &self.conn, self.screen, self.root, x as i16, y as i16, w as u16, h as u16,
@@ -5624,7 +5676,7 @@ impl Wm {
         // Grab the keyboard so Tab/Esc and the modifier RELEASE
         // reach the WM wherever focus was.
         let _ = self.conn.grab_keyboard(false, win, Time::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
-        self.switcher = Some(Switcher { win, wins, sel, modifier, rect: (x, y, w, h) });
+        self.switcher = Some(Switcher { win, wins, sel, modifier, rect: (x, y, w, h), cell: (cell, cell_h) });
         println!("SWITCHER_OPEN windows={} sel={}", self.switcher.as_ref().unwrap().wins.len(), sel);
         self.draw_switcher();
         if let Some(c) = &mut self.comp { c.note_window(win); c.dirty = true; }
@@ -5682,6 +5734,7 @@ impl Wm {
     fn draw_switcher(&mut self) {
         let Some(sw) = &self.switcher else { return };
         let (win, wins, sel, (_, _, w, h)) = (sw.win, sw.wins.clone(), sw.sel, sw.rect);
+        let (cell_w, cell_h) = sw.cell;
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let mut surf = markhor_render::new_surface(w, h);
@@ -5692,8 +5745,11 @@ impl Wm {
                 m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base.with_alpha(1.0) });
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
                 m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
-            let cell = 112i32;
+            let cell = cell_w;
             let cols = ((w - 24) / cell).max(1);
+            // Icon/label metrics scale with the shrunk cell.
+            let icon = (cell as f64 * 0.5).clamp(28.0, 56.0);
+            let label_y = cell_h as f64 - 38.0;
             // Round-2 audit: cells were labelled by window
             // TITLE (folder/document names), so the switcher
             // named documents, not apps, and identical titles
@@ -5708,15 +5764,15 @@ impl Wm {
             let labels = markhor_core::names::switcher_labels(&label_src);
             for (i, target) in wins.iter().enumerate() {
                 let Some(c) = self.clients.get(target).cloned() else { continue };
-                let (cx, cy) = (12 + (i as i32 % cols) * cell, 12 + (i as i32 / cols) * 104);
+                let (cx, cy) = (12 + (i as i32 % cols) * cell, 12 + (i as i32 / cols) * cell_h);
                 if i == sel {
-                    markhor_render::fill_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, 100.0,
+                    markhor_render::fill_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, (cell_h - 4) as f64,
                         m.window_radius, t.colors.c(&t.colors.accent).with_alpha(0.22));
-                    markhor_render::stroke_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, 100.0,
+                    markhor_render::stroke_rounded(&ctx, cx as f64 + 2.0, cy as f64, (cell - 4) as f64, (cell_h - 4) as f64,
                         m.window_radius, t.colors.c(&t.colors.accent), 2.0);
                 }
                 self.icons.draw_icon_app(&ctx, &c.class, &c.title, "",
-                    cx as f64 + (cell as f64 - 56.0) / 2.0, cy as f64 + 8.0, 56.0);
+                    cx as f64 + (cell as f64 - icon) / 2.0, cy as f64 + 6.0, icon);
                 // Two lines when disambiguated ("Minder" /
                 // "Downloads"): one line truncated both
                 // Minder cells to the same "Minder — Do…".
@@ -5724,17 +5780,17 @@ impl Wm {
                     .unwrap_or(&c.title);
                 match label.split_once(" \u{2014} ") {
                     Some((app, doc)) => {
-                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 66.0,
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + label_y,
                             (cell - 8) as f64, 16.0, &m.font_family, m.small_font_size,
                             markhor_render::Weight::Semibold, t.colors.c(&t.colors.text),
                             app, true);
-                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 82.0,
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + label_y + 16.0,
                             (cell - 8) as f64, 16.0, &m.font_family, m.small_font_size,
                             markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary),
                             doc, true);
                     }
                     None => {
-                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 68.0,
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + label_y + 2.0,
                             (cell - 8) as f64, 28.0, &m.font_family, m.small_font_size,
                             markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
                             label, true);
