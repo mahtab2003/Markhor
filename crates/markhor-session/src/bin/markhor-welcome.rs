@@ -115,8 +115,12 @@ impl Ui {
             t.colors.c(&t.colors.text_secondary),
             "Defaults: screen saver after 5 minutes, password required to wake and after sleep. Notifications, Focus and per-app switches live in Settings.",
             3, false);
-        // Get Started
-        let gy = H - pad - 44;
+        // Get Started. R35 (fresh-profile E2E screenshot):
+        // pinned to the window bottom, it left a ~160px
+        // dead gap under the defaults text at 1280x800.
+        // Sit one spacing step under the content instead,
+        // never below the bottom padding.
+        let gy = (y + 54 + m.spacing_lg.max(16)).min(H - pad - 44);
         let gw = 220;
         let gx = (W - gw) / 2;
         self.button(&ctx, m, t, gx, gy, gw, 44, "Get Started", true);
@@ -160,7 +164,7 @@ fn main() {
     let root = markhor_x11::root(&conn, screen);
     let (sw, sh) = markhor_x11::screen_size(&conn, screen);
     let w = 640.min((sw as i32 - 32).max(320));
-    let h = 520.min((sh as i32 - 130).max(360));
+    let h = 420.min((sh as i32 - 130).max(360));
     let x = ((sw as i32 - w) / 2).max(0);
     let y = ((sh as i32 - h) / 2).max(0);
     let win = markhor_x11::create_window(&conn, root, x as i16, y as i16,

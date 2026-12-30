@@ -1777,12 +1777,20 @@ fn main() {
                                 "name": name,
                                 "pid": r.child.as_ref().map(|c| c.id()).unwrap_or(0),
                                 "restarts": r.restarts,
+                                // R35: an optional component that
+                                // exited cleanly (stickies with no
+                                // notes) reported "backoff" with 0
+                                // failures — indistinguishable from
+                                // a crash loop. No restart scheduled
+                                // and not gave-up = stopped/on-demand.
                                 "state": if r.gave_up {
                                     "gave-up"
                                 } else if r.child.is_some() {
                                     "running"
-                                } else {
+                                } else if r.restart_at.is_some() {
                                     "backoff"
+                                } else {
+                                    "stopped"
                                 },
                                 "consecutive_failures": r.policy.failures(),
                             })
