@@ -522,14 +522,24 @@ fn pango_weight(w: Weight) -> pango::Weight {
 /// chain appended (Nastaleeq first for Urdu — core::i18n).
 /// Locale is read once per process; LTR locales return the
 /// family untouched, so the common path allocates nothing.
-fn resolved_family(family: &str) -> std::borrow::Cow<'_, str> {
+fn resolved_family<'a>(family: &'a str, text: &str) -> std::borrow::Cow<'a, str> {
     use std::sync::OnceLock;
     static LOCALE: OnceLock<Option<markhor_core::i18n::Locale>> = OnceLock::new();
     let locale = LOCALE.get_or_init(markhor_core::i18n::current_locale);
     match locale {
         Some(l) if l.is_rtl() => std::borrow::Cow::Owned(
             markhor_core::i18n::font_fallback_chain(Some(l), family)),
-        _ => std::borrow::Cow::Borrowed(family),
+        // R29: script chain by content too — Urdu text
+        // under an English locale still gets Nastaleeq.
+        _ if text.is_ascii() => std::borrow::Cow::Borrowed(family),
+        _ => {
+            let chain = markhor_core::i18n::font_chain_for_text(text, family);
+            if chain == family {
+                std::borrow::Cow::Borrowed(family)
+            } else {
+                std::borrow::Cow::Owned(chain)
+            }
+        }
     }
 }
 
@@ -537,13 +547,31 @@ pub fn make_layout(ctx: &Context, family: &str, size: f64, weight: Weight, text:
     apply_current_text_smoothing(ctx);
     let layout = pangocairo::functions::create_layout(ctx);
     let mut desc = pango::FontDescription::new();
-    desc.set_family(&resolved_family(family));
+    desc.set_family(&resolved_family(family, text));
     desc.set_size((size * pango::SCALE as f64) as i32);
     desc.set_weight(pango_weight(weight));
     layout.set_font_description(Some(&desc));
     layout.set_text(text);
+    // R29: paragraph direction from the first strong
+    // character (UAX#9 P2/P3). Without it an Urdu sentence
+    // was laid out as an LTR paragraph: trailing
+    // punctuation/numbers landed on the wrong side and
+    // ellipsize cut the visual head instead of the tail.
+    layout.set_auto_dir(true);
     layout.set_ellipsize(pango::EllipsizeMode::End);
     layout
+}
+
+/// R29: visual caret x for a byte index in `text`, from
+/// Pango's bidi-aware cursor position. The old
+/// prefix-width measure puts the caret at the wrong end
+/// of RTL text (typing Urdu appends at the visual left,
+/// caret painted at the visual right).
+pub fn caret_x(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str, byte_index: usize) -> f64 {
+    let layout = make_layout(ctx, family, size, weight, text);
+    let idx = byte_index.min(text.len()) as i32;
+    let (strong, _weak) = layout.cursor_pos(idx);
+    strong.x() as f64 / pango::SCALE as f64
 }
 
 pub fn text_size(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> (f64, f64) {
@@ -4919,6 +4947,40 @@ mod tests {
         let surf = load_png_surface(&path).expect("16-bit RGBA PNG must load");
         assert_eq!((surf.width(), surf.height()), (4, 2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r29_caret_x_is_bidi_aware() {
+        let surf = new_surface(400, 60);
+        let ctx = Context::new(&surf).unwrap();
+        // Latin: caret moves right as the index grows.
+        let l0 = caret_x(&ctx, "Sans", 13.0, Weight::Normal, "hello", 0);
+        let l5 = caret_x(&ctx, "Sans", 13.0, Weight::Normal, "hello", 5);
+        assert!(l5 > l0 + 10.0, "latin {l0} {l5}");
+        // Urdu (logical order): index 0 is the visual RIGHT
+        // end, the append point is the visual LEFT end —
+        // the reverse of prefix-width measurement.
+        let urdu = "\u{627}\u{631}\u{62F}\u{648} \u{645}\u{6CC}\u{6BA}";
+        let u0 = caret_x(&ctx, "Sans", 13.0, Weight::Normal, urdu, 0);
+        let uend = caret_x(&ctx, "Sans", 13.0, Weight::Normal, urdu, urdu.len());
+        assert!(u0 > uend + 10.0, "urdu start {u0} end {uend}");
+        assert!(uend.abs() < 2.0, "append caret at visual left: {uend}");
+    }
+
+    #[test]
+    fn r29_nastaleeq_two_line_label_height() {
+        // Measured: 12pt Nastaleeq 2-line label = 82px
+        // (line-2 ink at 68..83 below origin) vs 46px
+        // Latin. A Latin-sized 37px label cell clips the
+        // whole second Urdu line (Minder grid, R29 shot).
+        let surf = new_surface(200, 200);
+        let ctx = Context::new(&surf).unwrap();
+        let urdu = "\u{645}\u{6CC}\u{631}\u{6CC} \u{62F}\u{633}\u{62A}\u{627}\u{648}\u{6CC}\u{632}\u{627}\u{62A} 2026.pdf";
+        let (h, lines, _) = wrapped_text_height(&ctx, 92.0, "Sans", 12.0, Weight::Normal, urdu, 2);
+        assert_eq!(lines, 2);
+        assert!(h > 70.0, "nastaleeq 2-line height {h}");
+        let (lh, _, _) = wrapped_text_height(&ctx, 92.0, "Sans", 12.0, Weight::Normal, "report-final.txt", 2);
+        assert!(lh < h - 20.0, "latin {lh} vs urdu {h}");
     }
 
     #[test]

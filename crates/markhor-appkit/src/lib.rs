@@ -665,6 +665,21 @@ pub fn keysym_key(keysym: u32) -> Option<Key> {
         0x0100_0100..=0x0110_ffff =>
             Key::Char(char::from_u32(keysym - 0x0100_0000)?),
         0x20ac => Key::Char('\u{20ac}'),
+        // R29: legacy script keysyms (verified against
+        // keysymdef.h: every defined keysym in each range
+        // shares the offset). Arabic/Hebrew/Greek/Thai
+        // layouts that emit legacy keysyms instead of
+        // Unicode keysyms typed NOTHING before — Urdu/
+        // Arabic input only worked on phonetic layouts
+        // that happen to use 0x01000000+codepoint.
+        0x05a0..=0x05ff => Key::Char(char::from_u32(keysym + 0x60)?), // Arabic
+        0x0da0..=0x0dff => Key::Char(char::from_u32(keysym + 0x60)?), // Thai
+        0x0ce0..=0x0cfa => Key::Char(char::from_u32(keysym - 0x710)?), // Hebrew
+        0x07c1..=0x07f9 => Key::Char(char::from_u32(keysym - 0x430)?), // Greek
+        0x06a4..=0x06ac => Key::Char(char::from_u32(keysym - 0x250)?), // Cyrillic ext
+        0x06b4..=0x06bc => Key::Char(char::from_u32(keysym - 0x2b0)?),
+        0x06c1..=0x06d0 => Key::Char(char::from_u32(keysym - 0x291)?),
+        0x06e1..=0x06f0 => Key::Char(char::from_u32(keysym - 0x2d1)?),
         _ => return None,
     })
 }
@@ -1883,8 +1898,9 @@ pub fn text_field_state(
     } else {
         let mut cur = cursor.min(text.len());
         while cur > 0 && !text.is_char_boundary(cur) { cur -= 1; }
-        let before = &text[..cur];
-        let (bw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, before);
+        // R29: bidi-aware caret (prefix width put the caret
+        // at the wrong end of Urdu text).
+        let bw = markhor_render::caret_x(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, text, cur);
         let avail = w as f64 - 2.0 * pad - 4.0;
         // v0.0.58: an UNFOCUSED field whose text overflows
         // middle-ellipsises (macOS path-field behaviour)
@@ -2558,6 +2574,15 @@ mod tests {
         assert_eq!(keysym_key(0xffe1), None); // Shift_L
         // S12-013 accents: Latin-1, Unicode keysym, dead keys.
         assert_eq!(keysym_key(0xe9), Some(Key::Char('é')));
+        // R29 legacy script keysyms (keysymdef.h offsets):
+        // Arabic alef, Hebrew aleph, Greek alpha, Cyrillic a.
+        assert_eq!(keysym_key(0x05c7), Some(Key::Char('\u{627}')));
+        assert_eq!(keysym_key(0x05c8), Some(Key::Char('\u{628}')));
+        assert_eq!(keysym_key(0x0ce0), Some(Key::Char('\u{5d0}')));
+        assert_eq!(keysym_key(0x07e1), Some(Key::Char('\u{3b1}')));
+        assert_eq!(keysym_key(0x06c1), Some(Key::Char('\u{430}')));
+        // Urdu-specific letters arrive as Unicode keysyms.
+        assert_eq!(keysym_key(0x0100_06af), Some(Key::Char('\u{6af}')));
         assert_eq!(keysym_key(0x0100_010d), Some(Key::Char('č')));
         assert_eq!(compose_dead('\u{0301}', 'e'), Some('é'));
         assert_eq!(compose_dead('\u{0308}', 'u'), Some('ü'));

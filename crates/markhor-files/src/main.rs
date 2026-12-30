@@ -251,10 +251,19 @@ fn file_row_geom(m: &markhor_theme::Metrics) -> FileRowGeom {
 /// icon itself draws at the FULL chosen size (the old
 /// 0.82 optical shrink made a "64 px" slider paint 52 px).
 fn grid_cell(icon_size: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
+    grid_cell_script(icon_size, m, false)
+}
+
+/// R29: Nastaleeq two-line labels measure 82px at 12pt
+/// (6.9x size) vs 46px Latin; the Latin 3.1x cell clipped
+/// the entire second Urdu line. Folders containing
+/// Arabic-script names reserve the real height; Latin
+/// folders are unchanged.
+fn grid_cell_script(icon_size: i32, m: &markhor_theme::Metrics, arabic: bool) -> (i32, i32) {
     let icon = icon_size.clamp(32, 96);
     // R10: two wrapped label lines + descender room;
     // 2.6x clipped line 2 at the cell/node bounds.
-    let label_h = (m.file_grid_label_size * 3.1).ceil() as i32;
+    let label_h = (m.file_grid_label_size * if arabic { 7.0 } else { 3.1 }).ceil() as i32;
     // Cell width grows with the label size too (round-6
     // font_size 20: "Documents"/"Downloads"/"Pictures"
     // ellipsised to "Doc..."/"Dow..."/"Pictu..." in the
@@ -5915,7 +5924,8 @@ impl Files {
     /// exactly as the old full repaint did.
     fn build_icon_layout(&mut self, m: &markhor_theme::Metrics, w: i32, h: i32, sw: i32, gy0: i32) {
         let gx0 = sw + m.spacing_lg;
-        let (cell_w, cell_h) = grid_cell(self.icon_size, m);
+        let arabic = self.entries.iter().any(|e| markhor_core::i18n::has_arabic_script(&e.name));
+        let (cell_w, cell_h) = grid_cell_script(self.icon_size, m, arabic);
         let cols = ((w - gx0 - 8) / cell_w).max(1);
         let rows_total = (self.entries.len() as i32 + cols - 1) / cols;
         let content_h = rows_total * cell_h;

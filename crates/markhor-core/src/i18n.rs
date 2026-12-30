@@ -244,6 +244,52 @@ pub fn font_fallback_chain(locale: Option<&Locale>, ui_family: &str) -> String {
     chain
 }
 
+/// R29: script fallback chain chosen by the TEXT, not the
+/// locale. An Urdu filename under an English locale used
+/// only the UI family, so Pango/fontconfig picked whatever
+/// Arabic face it liked (Naskh, not Nastaleeq) — the chain
+/// existed but only engaged for RTL locales. Returns the
+/// family unchanged for plain Latin text (common path).
+/// True when the text contains Arabic-script characters
+/// (Urdu/Arabic/Persian…). Nastaleeq line boxes are ~3.4x
+/// the font size vs ~1.9x Latin, so fixed-height label
+/// cells clip the second line — layout code uses this to
+/// reserve real height (R29).
+pub fn has_arabic_script(text: &str) -> bool {
+    text.chars().any(|ch| matches!(ch as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF
+        | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+pub fn font_chain_for_text(text: &str, ui_family: &str) -> String {
+    let mut arabic = false;
+    let mut hebrew = false;
+    for ch in text.chars() {
+        match ch as u32 {
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => arabic = true,
+            0x0590..=0x05FF | 0xFB1D..=0xFB4F => hebrew = true,
+            _ => {}
+        }
+        if arabic && hebrew {
+            break;
+        }
+    }
+    if !arabic && !hebrew {
+        return ui_family.to_string();
+    }
+    // Urdu chain (Nastaleeq first) for Arabic script: the
+    // owner's script; Naskh behind it covers Arabic proper.
+    let mut chain = String::from(ui_family);
+    if arabic {
+        chain.push_str(", Noto Nastaliq Urdu, Noto Naskh Arabic, Noto Sans Arabic");
+    }
+    if hebrew {
+        chain.push_str(", Noto Sans Hebrew");
+    }
+    chain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +371,20 @@ mod tests {
         assert_eq!(text_direction("123 \u{627}"), Some(Direction::Rtl));
         assert_eq!(text_direction("123 ..."), None);
         assert_eq!(text_direction(""), None);
+    }
+
+    #[test]
+    fn chain_by_text_content() {
+        // Urdu text under any locale gets Nastaleeq chain.
+        let c = font_chain_for_text("\u{627}\u{631}\u{62F}\u{648}", "Inter");
+        assert!(c.starts_with("Inter, Noto Nastaliq Urdu"), "{c}");
+        // Mixed Latin + Urdu filename too.
+        assert!(font_chain_for_text("notes-\u{627}.txt", "Inter")
+            .contains("Nastaliq"));
+        assert!(font_chain_for_text("\u{5E9}\u{5DC}\u{5D5}\u{5DD}", "Inter")
+            .contains("Hebrew"));
+        assert_eq!(font_chain_for_text("plain.txt", "Inter"), "Inter");
+        assert_eq!(font_chain_for_text("", "Inter"), "Inter");
     }
 
     #[test]
