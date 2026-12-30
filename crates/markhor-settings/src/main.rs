@@ -4207,7 +4207,13 @@ fn about_snapshot(root: (i32, i32)) -> AboutInfo {
                     format!(" · {}% health", f * 100 / d),
                 _ => String::new(),
             };
-            Some(format!("{}% charge{}", pct, health))
+            // R38: percent -1 = capacity unreadable;
+            // never render "-1% charge".
+            Some(if pct < 0 {
+                format!("Battery present{}", health)
+            } else {
+                format!("{}% charge{}", pct.min(100), health)
+            })
         }
         _ => None,
     };
@@ -5068,7 +5074,13 @@ fn collect_battery(s: &mut HostSnap) {
                 base.join("capacity"))
                 .ok().and_then(|x| x.trim().parse().ok())
                 .unwrap_or(-1);
-            lines.push(format!("Charge: {}%", pct));
+            // R38: unreadable capacity is unknown, not
+            // "-1%"; sysfs can also read over 100 briefly.
+            if pct < 0 {
+                lines.push("Charge: unknown".to_string());
+            } else {
+                lines.push(format!("Charge: {}%", pct.min(100)));
+            }
             let status_owned = std::fs::read_to_string(
                 base.join("status")).unwrap_or_default();
             let status_raw = status_owned.trim();
@@ -5102,7 +5114,7 @@ fn collect_battery(s: &mut HostSnap) {
                 }
             }
             if let Some(c) = read_i("cycle_count") {
-                if c > 0 {
+                if c >= 0 {
                     lines.push(format!("  Cycle count: {}", c));
                 }
             }
@@ -5112,8 +5124,10 @@ fn collect_battery(s: &mut HostSnap) {
                         uv as f64 / 1_000_000.0));
                 }
             }
+            // R38: temp is 0.1 C and can be <= 0 in the
+            // cold; presence of the file is the signal.
             if let Some(t) = read_i("temp") {
-                if t > 0 {
+                if t > -1000 {
                     lines.push(format!("  Temperature: {:.1} °C",
                         t as f64 / 10.0));
                 }

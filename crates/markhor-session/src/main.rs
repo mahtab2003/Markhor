@@ -1873,6 +1873,12 @@ fn main() {
     let mut saver_child: Option<Child> = None;
     let mut low_power_latched = false;
     let mut lock_child: Option<Child> = None;
+    // R38: idle spawn-failure backoff. A missing/broken
+    // markhor-lock retried every 2 s poll forever (log
+    // spam, and the saver was killed on every retry).
+    // One attempt per minute until it spawns.
+    let mut lock_retry_after: Option<Instant> = None;
+    let mut saver_retry_after: Option<Instant> = None;
     let mut tick: u32 = 0;
     // Display-loss watchdog (item Q2): if the X server dies
     // under a live session the session is over. The old
@@ -2017,7 +2023,11 @@ fn main() {
                         let idle_s = idle as f64 / 1000.0;
                         let lock_running = lock_child.is_some() || proc_running("markhor-lock");
                         let saver_running = saver_child.is_some() || proc_running("markhor-saver");
-                        if lock_min > 0.0 && idle_s >= lock_min * 60.0 && !lock_running {
+                        let lock_backoff = lock_retry_after
+                            .map(|t| Instant::now() < t).unwrap_or(false);
+                        let saver_backoff = saver_retry_after
+                            .map(|t| Instant::now() < t).unwrap_or(false);
+                        if lock_min > 0.0 && idle_s >= lock_min * 60.0 && !lock_running && !lock_backoff {
                             if let Some(mut c) = saver_child.take() {
                                 kill_and_reap(&mut c);
                             }
@@ -2025,12 +2035,20 @@ fn main() {
                                 let _ = run_cmd("pkill", &["-x", "markhor-saver"]);
                             }
                             lock_child = spawn_idle("markhor-lock");
+                            if lock_child.is_none() {
+                                lock_retry_after = Some(Instant::now()
+                                    + Duration::from_secs(60));
+                            }
                             if lock_child.is_some() {
                                 println!("IDLE_LOCK_STARTED idle_s={:.0} threshold_min={}", idle_s, lock_min);
                                 markhor_core::log("markhor-session", "idle lock started");
                             }
-                        } else if saver_min > 0.0 && idle_s >= saver_min * 60.0 && !lock_running && !saver_running {
+                        } else if saver_min > 0.0 && idle_s >= saver_min * 60.0 && !lock_running && !saver_running && !saver_backoff {
                             saver_child = spawn_idle("markhor-saver");
+                            if saver_child.is_none() {
+                                saver_retry_after = Some(Instant::now()
+                                    + Duration::from_secs(60));
+                            }
                             if saver_child.is_some() {
                                 println!("IDLE_SAVER_STARTED idle_s={:.0} threshold_min={}", idle_s, saver_min);
                                 markhor_core::log("markhor-session", "idle screen saver started");

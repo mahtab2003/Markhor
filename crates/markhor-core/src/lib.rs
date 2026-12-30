@@ -1130,21 +1130,67 @@ pub mod probe {
     }
 
     pub fn battery_at(dir: &Path) -> Probe {
+        // R38: aggregate ALL batteries (dual-battery
+        // laptops reported only whichever readdir yielded
+        // first — panel %, low-power automation and About
+        // all read this). Percent is energy-weighted when
+        // every battery reports energy_now/full, else
+        // charge-weighted, else the mean capacity; clamped
+        // 0..=100 (sysfs capacity can read 101+ briefly).
+        // No readable capacity anywhere = percent -1
+        // (unknown, never invented). Status precedence:
+        // Discharging > Charging > Not charging > Full.
+        let mut batts: Vec<std::path::PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if read_trim(&p.join("type")) == "Battery" {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    return Probe::Available(json!({
-                        "percent": read_trim(&p.join("capacity")).parse::<i64>().unwrap_or(-1),
-                        "status": read_trim(&p.join("status")),
-                        "device": name,
-                        "source": format!("/sys/class/power_supply/{}", name),
-                    }));
+                    batts.push(p);
                 }
             }
         }
-        Probe::Unavailable("no battery device in /sys/class/power_supply".into())
+        if batts.is_empty() {
+            return Probe::Unavailable(
+                "no battery device in /sys/class/power_supply".into());
+        }
+        batts.sort();
+        let read_i = |p: &Path, n: &str| -> Option<i64> {
+            read_trim(&p.join(n)).parse::<i64>().ok()
+        };
+        let weighted = |now: &str, full: &str| -> Option<i64> {
+            let (mut n_sum, mut f_sum) = (0i64, 0i64);
+            for p in &batts {
+                n_sum += read_i(p, now)?;
+                f_sum += read_i(p, full)?;
+            }
+            if f_sum > 0 { Some(n_sum * 100 / f_sum) } else { None }
+        };
+        let capacities: Vec<i64> = batts.iter()
+            .filter_map(|p| read_i(p, "capacity")).collect();
+        let percent = weighted("energy_now", "energy_full")
+            .or_else(|| weighted("charge_now", "charge_full"))
+            .or_else(|| if capacities.is_empty() { None } else {
+                Some(capacities.iter().sum::<i64>()
+                    / capacities.len() as i64)
+            })
+            .map(|p| p.clamp(0, 100))
+            .unwrap_or(-1);
+        let statuses: Vec<String> = batts.iter()
+            .map(|p| read_trim(&p.join("status"))).collect();
+        let status = ["Discharging", "Charging", "Not charging", "Full"]
+            .iter()
+            .find(|want| statuses.iter().any(|s| s == *want))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| statuses.first().cloned().unwrap_or_default());
+        let name = batts[0].file_name().unwrap_or_default()
+            .to_string_lossy().to_string();
+        Probe::Available(json!({
+            "percent": percent,
+            "status": status,
+            "device": name,
+            "devices": batts.len(),
+            "source": format!("/sys/class/power_supply/{}", name),
+        }))
     }
 
     // ---- Backlight ----------------------------------------------------------
@@ -1481,6 +1527,47 @@ pub mod probe {
                     assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("Discharging"));
                     assert_eq!(v.get("device").and_then(|x| x.as_str()), Some("BAT0"));
                 }
+                other => panic!("expected Available, got {:?}", other),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn battery_fixture_aggregates_dual_battery() {
+            // R38: BAT0 30/100 Wh + BAT1 90/100 Wh = 60%
+            // energy-weighted (mean capacity would be 60
+            // here too, so make capacities disagree: the
+            // weighted value must win). One discharging +
+            // one full = Discharging.
+            let root = fixture_dir("battery-dual");
+            for (name, cap, now, full, status) in [
+                ("BAT0", "10", "30000000", "100000000", "Discharging"),
+                ("BAT1", "90", "90000000", "100000000", "Full"),
+            ] {
+                let bat = root.join(name);
+                std::fs::create_dir_all(&bat).unwrap();
+                std::fs::write(bat.join("type"), "Battery\n").unwrap();
+                std::fs::write(bat.join("capacity"), cap).unwrap();
+                std::fs::write(bat.join("energy_now"), now).unwrap();
+                std::fs::write(bat.join("energy_full"), full).unwrap();
+                std::fs::write(bat.join("status"), status).unwrap();
+            }
+            match battery_at(&root) {
+                Probe::Available(v) => {
+                    assert_eq!(v.get("percent").and_then(|x| x.as_i64()), Some(60));
+                    assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("Discharging"));
+                    assert_eq!(v.get("devices").and_then(|x| x.as_u64()), Some(2));
+                }
+                other => panic!("expected Available, got {:?}", other),
+            }
+            // Capacity over 100 clamps; unreadable = -1.
+            std::fs::write(root.join("BAT0/capacity"), "104").unwrap();
+            std::fs::remove_file(root.join("BAT0/energy_now")).unwrap();
+            std::fs::remove_file(root.join("BAT1/energy_now")).unwrap();
+            std::fs::write(root.join("BAT1/capacity"), "100").unwrap();
+            match battery_at(&root) {
+                Probe::Available(v) => assert_eq!(
+                    v.get("percent").and_then(|x| x.as_i64()), Some(100)),
                 other => panic!("expected Available, got {:?}", other),
             }
             let _ = std::fs::remove_dir_all(&root);
