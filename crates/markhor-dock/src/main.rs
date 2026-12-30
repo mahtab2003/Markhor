@@ -452,7 +452,10 @@ fn fitted_icon_size(configured: i32, icons: usize, separators: usize, padding: i
         return configured;
     }
     let fit = (budget - fixed) / icons as i32;
-    fit.clamp(16, configured)
+    // R12: configured can be below the 16 px floor (dock_min_icon
+    // token sanitises to 8..=256); clamp(16, 8) panicked and
+    // killed the Dock for a small-icon user with many pins.
+    fit.clamp(16.min(configured), configured)
 }
 
 /// S4-016 drag reorder: move the element at `from` so it lands
@@ -914,7 +917,7 @@ fn stack_entries(dir: &std::path::Path, limit: usize) -> Vec<std::path::PathBuf>
 }
 
 fn trash_counts() -> (usize, usize) {
-    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/Trash");
+    let base = markhor_core::trash_dir();
     let count = |d: &std::path::Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
     (count(&base.join("files")), count(&base.join("info")))
 }
@@ -922,13 +925,17 @@ fn trash_counts() -> (usize, usize) {
 /// Empty the Trash (same store markhor-files uses); returns the
 /// number of entries removed.
 fn empty_trash() -> usize {
-    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/Trash");
+    let base = markhor_core::trash_dir();
     let mut n = 0;
     for sub in ["files", "info"] {
         if let Ok(entries) = std::fs::read_dir(base.join(sub)) {
             for e in entries.flatten() {
                 let p = e.path();
-                let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                // R12: symlink_metadata, not is_dir() — a
+                // trashed symlink to a directory must lose the
+                // link only, never recurse toward its target.
+                let is_real_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let ok = if is_real_dir { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
                 if ok {
                     n += 1;
                 }
@@ -3179,7 +3186,7 @@ impl Dock {
     /// (max 8), then Open Folder. A list popup, honestly not
     /// the macOS fan/grid animation.
     fn open_stack(&mut self, idx: usize) {
-        let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+        let downloads = markhor_core::home_dir().join("Downloads");
         let entries = stack_entries(&downloads, 8);
         let mut items: Vec<markhor_appkit::MenuItem> = entries.iter()
             .map(|p| markhor_appkit::MenuItem::new(
@@ -3230,7 +3237,7 @@ impl Dock {
                 return;
             }
             "stack-folder" => {
-                let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+                let downloads = markhor_core::home_dir().join("Downloads");
                 if !markhor_core::apps::launch(&[
                     "markhor-files".to_string(),
                     downloads.to_string_lossy().to_string(),
@@ -4824,6 +4831,10 @@ mod tests {
         assert!(dock_geometry(8, 4, &widths).0 <= 1280 - 16);
         // A bar that already fits keeps the configured size.
         assert_eq!(fitted_icon_size(48, 6, 1, 8, 4, 1264, 0.15), 48);
+        // R12: configured below the 16px floor (dock_min_icon
+        // token allows 8) must not panic in clamp(16, 8).
+        assert_eq!(fitted_icon_size(8, 60, 1, 8, 4, 800, 0.0), 8);
+        assert_eq!(fitted_icon_size(12, 60, 1, 8, 4, 800, 0.0), 12);
         // Small screen, many apps (S4-026).
         let small = fitted_icon_size(64, 21, 1, 8, 4, 1024 - 16, 0.0);
         let w2: Vec<i32> = std::iter::repeat_n(small, 21).chain([SEP_SLOT_W]).collect();

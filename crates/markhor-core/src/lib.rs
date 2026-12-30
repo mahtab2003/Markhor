@@ -102,6 +102,20 @@ pub fn runtime_dir() -> PathBuf {
     d
 }
 
+/// Freedesktop Trash directory: $XDG_DATA_HOME/Trash when
+/// XDG_DATA_HOME is absolute (what gio/other desktops use),
+/// else ~/.local/share/Trash. R12: the Dock hardcoded
+/// $HOME/.local/share/Trash from a raw HOME read — a relative
+/// or empty HOME made Empty Trash operate on a cwd-relative
+/// path, and an XDG_DATA_HOME user got a second, invisible
+/// Trash no other app shared. One helper for every caller.
+pub fn trash_dir() -> PathBuf {
+    match std::env::var("XDG_DATA_HOME") {
+        Ok(d) if PathBuf::from(&d).is_absolute() => PathBuf::from(d).join("Trash"),
+        _ => home_dir().join(".local/share/Trash"),
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     let home = home_dir();
     let old = home.join(".local/share").join(LEGACY_NAME);
@@ -3039,8 +3053,15 @@ mod tests {
                 .permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
             // Root ignores mode bits; only assert the
-            // error where it can actually happen.
-            if std::env::var("USER").as_deref() != Ok("root") {
+            // error where it can actually happen. R12: check
+            // the real euid, not $USER — this VM runs tests
+            // as uid 0 with USER set to a normal name, so the
+            // old guard asserted an error root never gets.
+            let euid_root = std::fs::read_to_string("/proc/self/status")
+                .map(|t| t.lines().any(|l| l.starts_with("Uid:")
+                    && l.split_whitespace().nth(1) == Some("0")))
+                .unwrap_or(false);
+            if !euid_root {
                 let parent = nested.parent().unwrap();
                 std::fs::set_permissions(parent,
                     std::fs::Permissions::from_mode(0o500)).unwrap();

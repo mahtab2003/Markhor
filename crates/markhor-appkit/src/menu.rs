@@ -439,7 +439,14 @@ impl ContextMenu {
         self.theme.poll();
         let m = self.theme.metrics.clone();
         let (w, content_h) = self.cached_menu_size(items, &m);
-        let (_, sh) = markhor_x11::screen_size(conn, self.screen);
+        let (sw, sh) = markhor_x11::screen_size(conn, self.screen);
+        // R12: width capped to the screen like height already
+        // was — a long window title / file name / menu_min_width
+        // token (sanitises to 2048) made a card wider than the
+        // screen, clamped to x=spacing_xs with its right side
+        // (chevrons, checkmarks) off-screen. Labels truncate
+        // in their text box at the capped width.
+        let w = w.min((sw as i32 - 2 * m.spacing_xs).max(1));
         let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
         (w, view.card_h)
     }
@@ -464,6 +471,7 @@ impl ContextMenu {
         let m = self.theme.metrics.clone();
         let (w, content_h) = self.cached_menu_size(&items, &m);
         let (sw, sh) = markhor_x11::screen_size(conn, self.screen);
+        let w = w.min((sw as i32 - 2 * m.spacing_xs).max(1)); // R12 width cap, see card_size
         // v0.0.173: cap the card to the screen (spacing_xs
         // margin, the old literal 4) and scroll the overflow.
         let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
@@ -586,6 +594,7 @@ impl ContextMenu {
         let iy = py + m.menu_padding_y + item_top(parent, &m, item_idx) - parent.scroll;
         let (w, content_h) = self.cached_menu_size(&sub_items, &m);
         let (sw, sh) = markhor_x11::screen_size(conn, self.screen);
+        let w = w.min((sw as i32 - 2 * m.spacing_xs).max(1)); // R12 width cap
         let view = menu_view(content_h, sh as i32 - 2 * m.spacing_xs, m.menu_padding_y);
         let mut cx = px + pw - m.spacing_xs;
         if cx + w > sw as i32 - m.spacing_xs {

@@ -333,7 +333,9 @@ fn battery_menu_items(pct: i64, status: &str) -> Vec<Item> {
         _ => "Unknown",
     };
     vec![
-        Item { label: format!("Battery {}% \u{b7} {}", pct, state), action: "".into(), enabled: false },
+        // R12: sysfs capacity can read >100 / negative on
+        // some hardware; the menu must not print "Battery 101%".
+        Item { label: format!("Battery {}% \u{b7} {}", pct.clamp(0, 100), state), action: "".into(), enabled: false },
         sep(),
         Item { label: "Battery Settings\u{2026}".into(), action: "page:battery".into(), enabled: true },
     ]
@@ -472,6 +474,13 @@ struct Panel {
     cc_rect: (i32, i32),
     spot_rect: (i32, i32),
     clock_rect: (i32, i32),
+    /// R12: along-axis end of the menus partition (where the
+    /// status/clock stack begins), recorded by draw_bar. Menu
+    /// titles past it are clipped in paint; their hit rects
+    /// must not steal clicks/hover from the status items they
+    /// overflow onto (narrow bar / many published app menus).
+    /// Keyboard walk still reaches every menu.
+    menus_limit: i32,
     /// Retained-mode bar scene (v0.0.36).
     scene: markhor_render::scene::Scene,
     /// v0.0.39: retained dropdown scene (backdrop/shadow +
@@ -1313,6 +1322,7 @@ impl Panel {
             self.status_rects.push((ry, ih, item.kind.to_string()));
             status_draw.push((ry, ih, item.label.clone(), item.kind, item.dim));
         }
+        self.menus_limit = ry.max(0);
 
         let version = {
             let mut v = VersionBuilder::new();
@@ -1518,6 +1528,7 @@ impl Panel {
         // [right_start, clock_x), clock [clock_x, sw).
         let clock_x = clock_x.clamp(0, sw);
         let right_start = rx.clamp(0, clock_x);
+        self.menus_limit = right_start;
 
         // Versions: every input the pixels depend on. Theme
         // generation covers theme+metrics reloads; comp-off and
@@ -2099,7 +2110,11 @@ impl Panel {
             }
         }
         let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        w = w.min((sw as i32 - 16).max(m.menu_min_width));
+        // R12: cap at the screen even when menu_min_width (token
+        // sanitises to 2048) exceeds it — the old .max(min_width)
+        // kept a wider-than-screen card with its right side
+        // (slider end, checkmarks) off-screen.
+        w = w.min((sw as i32 - 16).max(80));
         let content_h = menu.items.iter().map(|i| item_h(i, m)).sum::<i32>();
         let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let avail = if self.pos().vertical() {
@@ -3028,6 +3043,7 @@ fn main() {
         cc_rect: (0, 0),
         spot_rect: (0, 0),
         clock_rect: (0, 0),
+        menus_limit: i32::MAX,
         scene: markhor_render::scene::Scene::new(),
         menu_scene: markhor_render::scene::Scene::new(),
         menu_prev_alpha: 1.0,
@@ -3347,7 +3363,7 @@ fn main() {
                         }
                     } else if panel.menu_win.is_some() {
                         panel.close_dropdown();
-                    } else if let Some(idx) = panel.menus.iter().position(|mn| x >= mn.x - 4 && x < mn.x + mn.w) {
+                    } else if let Some(idx) = panel.menus.iter().position(|mn| x >= mn.x - 4 && x < mn.x + mn.w && x < panel.menus_limit) {
                         panel.open_dropdown(idx);
                     } else if x >= panel.cc_rect.0 && x < panel.cc_rect.0 + panel.cc_rect.1 {
                         // Toggle the running Control Hub; only
@@ -3377,7 +3393,7 @@ fn main() {
                     if !inside {
                         if panel.in_bar(rx, ry) {
                             let along = panel.along(rx, ry);
-                            if let Some(idx) = panel.menus.iter().position(|mn| along >= mn.x - 4 && along < mn.x + mn.w) {
+                            if let Some(idx) = panel.menus.iter().position(|mn| along >= mn.x - 4 && along < mn.x + mn.w && along < panel.menus_limit) {
                                 if panel.open_menu == Some(idx) {
                                     panel.close_dropdown();
                                 } else {
@@ -3478,7 +3494,7 @@ fn main() {
                         // (the grab delivers motion here with root
                         // coords). Same title = no-op, so no flicker.
                         let rx = panel.along(e.root_x as i32, e.root_y as i32);
-                        if let Some(idx) = panel.menus.iter().position(|mn| rx >= mn.x - 4 && rx < mn.x + mn.w) {
+                        if let Some(idx) = panel.menus.iter().position(|mn| rx >= mn.x - 4 && rx < mn.x + mn.w && rx < panel.menus_limit) {
                             if panel.open_menu != Some(idx) {
                                 panel.switch_to_menu(idx, false, "hover");
                             }
@@ -3765,6 +3781,9 @@ mod tests {
 
         let batt = summary(&battery_menu_items(82, "Charging"));
         assert!(batt[0].0.contains("82%") && batt[0].0.contains("Charging"));
+        // R12: out-of-range sysfs capacity clamps for display.
+        assert!(summary(&battery_menu_items(101, "Full"))[0].0.contains("100%"));
+        assert!(summary(&battery_menu_items(-3, "Discharging"))[0].0.contains("0%"));
         assert!(!batt[0].2);
         assert_eq!(batt.last().unwrap().1, "page:battery");
     }
