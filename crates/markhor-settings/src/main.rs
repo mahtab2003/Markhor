@@ -83,6 +83,9 @@ struct Settings {
     wp_space: usize,
     wp_root: (i32, i32),
     wp_pending: Option<std::path::PathBuf>,
+    /// R42: dynamic-wallpaper toggle is pending until Set
+    /// (it used to save immediately, so Cancel lied).
+    wp_dynamic_pending: Option<bool>,
     wp_log: String,
     /// v0.0.229 open panel (wallpaper own image /
     /// Theme Editor export / import). Cancel writes
@@ -539,6 +542,20 @@ fn installed_cursor_themes() -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// R42: a picker must always list the current value, even
+/// when the scan no longer finds it (font removed, cursor
+/// pack uninstalled, bundled name fontconfig does not
+/// report). Icon themes already did this; font/cursor did
+/// not, so the modal opened with nothing marked current
+/// and Apply silently switched to the first entry.
+fn ensure_current(mut list: Vec<String>, current: &str) -> Vec<String> {
+    if !current.is_empty() && !list.iter().any(|n| n == current) {
+        list.push(current.to_string());
+        list.sort();
+    }
+    list
 }
 
 /// Item P4: font families from fontconfig (deduped, sorted).
@@ -10495,7 +10512,9 @@ let mut bx = x;
             ("This Place", !self.wp_scope_all, "wp:scope:this", 110),
         ], m, t);
         y += m.form_row_height + extra;
-        let dirty = resolved.key() != live.key()
+        let dirty = self.wp_dynamic_pending
+                .map(|d| d != store.dynamic.enabled).unwrap_or(false)
+            || resolved.key() != live.key()
             || (self.wp_scope_all && store.has_override(self.wp_space))
             || (!self.wp_scope_all && !store.has_override(self.wp_space));
         let flow_y = y;
@@ -10537,7 +10556,7 @@ let mut bx = x;
         // Batch 7 dynamic wallpaper toggle (day/night pair
         // by local time; per-Place overrides still win).
         {
-            let dyn_on = store.dynamic.enabled;
+            let dyn_on = self.wp_dynamic_pending.unwrap_or(store.dynamic.enabled);
             y += m.form_row_height + self.switch_row(ctx, x, y,
                 "Dynamic wallpaper (day/night)", dyn_on, "wp:dynamic", m, t);
             if dyn_on {
@@ -10724,13 +10743,14 @@ let mut bx = x;
             }
             self.wp_sel = Some(sel);
         } else if action == "wp:dynamic" {
-            let mut store = markhor_theme::wallpaper::Store::load();
-            store.dynamic.enabled = !store.dynamic.enabled;
-            let on = store.dynamic.enabled;
-            match store.save() {
-                Ok(()) => self.status = format!("Dynamic wallpaper {}", if on { "on — day/night by local time" } else { "off" }),
-                Err(e) => self.status = format!("Could not save wallpaper: {}", e),
-            }
+            // R42: pending until Set Wallpaper, like every
+            // other control on this page — Cancel must
+            // really write nothing.
+            let cur = self.wp_dynamic_pending.unwrap_or_else(||
+                markhor_theme::wallpaper::Store::load().dynamic.enabled);
+            self.wp_dynamic_pending = Some(!cur);
+            self.status = format!("Dynamic wallpaper {} — press Set Wallpaper",
+                if !cur { "on (day/night by local time)" } else { "off" });
             self.wp_sel = Some(sel);
         } else if action == "wp:dark-clear" {
             sel.dark_file = None;
@@ -10762,6 +10782,7 @@ let mut bx = x;
             // own image and scope reset to live.
             self.wp_sel = None;
             self.wp_pending = None;
+            self.wp_dynamic_pending = None;
             self.wp_scope_all = true;
             self.status = "Wallpaper unchanged".into();
             println!("SETTINGS_WALLPAPER_CANCEL");
@@ -10785,6 +10806,15 @@ let mut bx = x;
             let scope = if self.wp_scope_all { Scope::AllSpaces } else { Scope::ThisSpace };
             match markhor_theme::wallpaper::Store::load().apply(sel.clone(), scope, self.wp_space) {
                 Ok(()) => {
+                    if let Some(on) = self.wp_dynamic_pending.take() {
+                        let mut store = markhor_theme::wallpaper::Store::load();
+                        store.dynamic.enabled = on;
+                        if let Err(e) = store.save() {
+                            self.status = format!("Wallpaper set, but dynamic toggle failed: {}", e);
+                            self.draw();
+                            return;
+                        }
+                    }
                     self.wp_pending = None;
                     self.wp_sel = Some(sel.clone());
                     let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "reload-wallpaper"}));
@@ -15036,7 +15066,7 @@ let mut bx = x;
             };
         let options: Vec<ModalOption> = match &modal.kind {
             ModalKind::FontFamily => match self.font_cache.get() {
-                Some(fams) => fams.iter()
+                Some(fams) => ensure_current(fams.clone(), &modal.current).iter()
                     .map(|f| opt(f, f, "")).collect(),
                 None => return,
             },
@@ -15050,7 +15080,7 @@ let mut bx = x;
                 }
             }
             ModalKind::CursorTheme => match self.cursor_cache.get() {
-                Some(list) => list.iter().map(|n| opt(n,
+                Some(list) => ensure_current(list.clone(), &modal.current).iter().map(|n| opt(n,
                     &markhor_core::names::theme_friendly(n), n))
                     .collect(),
                 None => return,
@@ -15104,7 +15134,7 @@ let mut bx = x;
             ModalKind::FontFamily => (
                 "Font Family".into(),
                 match self.font_list() {
-                    Some(fams) => fams.iter()
+                    Some(fams) => ensure_current(fams, &m.font_family).iter()
                         .map(|f| opt(f, f, "", "")).collect(),
                     None => vec![opt(&m.font_family,
                         "Loading fonts…", "loading-list", "")],
@@ -15129,7 +15159,7 @@ let mut bx = x;
             ModalKind::CursorTheme => (
                 "Cursor Theme".into(),
                 match self.cursor_list() {
-                    Some(list) => list.iter()
+                    Some(list) => ensure_current(list, &t.cursor_theme).iter()
                         .map(|n| opt(n,
                             &markhor_core::names::theme_friendly(n),
                             n, "")).collect(),
@@ -21720,6 +21750,7 @@ fn main() {
         wp_space: 0,
         wp_root: (root_size.0 as i32, root_size.1 as i32),
         wp_pending: None,
+        wp_dynamic_pending: None,
         wp_log: String::new(),
         panel: None,
         panel_purpose: 0,
@@ -23215,6 +23246,16 @@ mod tests {
         // Search field only for long lists.
         assert!(!modal_has_search(10));
         assert!(modal_has_search(11));
+    }
+
+    #[test]
+    fn r42_ensure_current_keeps_missing_current_listed() {
+        assert_eq!(ensure_current(vec!["Inter".into()], "Poppins"),
+                   vec!["Inter".to_string(), "Poppins".to_string()]);
+        assert_eq!(ensure_current(vec!["Inter".into()], "Inter"),
+                   vec!["Inter".to_string()]);
+        assert_eq!(ensure_current(vec!["Inter".into()], ""),
+                   vec!["Inter".to_string()]);
     }
 
     #[test]
