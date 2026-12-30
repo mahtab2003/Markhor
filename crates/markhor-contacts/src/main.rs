@@ -815,15 +815,51 @@ fn save_store(store: &Store) {
 
 fn vesc(s: &str) -> String {
     s.replace('\\', "\\\\")
+        .replace("\r\n", "\\n")
         .replace('\n', "\\n")
+        .replace('\r', "\\n")
         .replace(',', "\\,")
         .replace(';', "\\;")
 }
 fn vunesc(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    // Sequential: chained replaces turned a literal
+    // backslash-n (escaped as \\n) into backslash+newline.
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split a structured vCard value (N, ADR) on UNESCAPED
+/// semicolons only, unescaping each component.
+fn split_vcard_structured(val: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = val.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            ';' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    parts.push(cur);
+    parts.iter().map(|s| vunesc(s)).collect()
 }
 
 fn to_vcard(contacts: &[Contact], groups: &[Group]) -> String {
@@ -845,7 +881,7 @@ fn to_vcard(contacts: &[Contact], groups: &[Group]) -> String {
             out.push_str(&format!("ADR:;;{};;;;\r\n", vesc(&c.address)));
         }
         if !c.birthday.is_empty() {
-            out.push_str(&format!("BDAY:{}\r\n", c.birthday));
+            out.push_str(&format!("BDAY:{}\r\n", vesc(&c.birthday)));
         }
         if !c.notes.is_empty() {
             out.push_str(&format!("NOTE:{}\r\n", vesc(&c.notes)));
@@ -966,7 +1002,13 @@ fn from_vcard(text: &str, groups: &mut Vec<Group>) -> Vec<Contact> {
             let (key, params, val) = match line.split_once(':') {
                 Some((k, v)) => {
                     let mut parts = k.split(';');
-                    let key = parts.next().unwrap_or(k).to_uppercase();
+                    // Apple/Google group prefixes: item1.EMAIL
+                    let raw_key = parts.next().unwrap_or(k);
+                    let key = raw_key
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(raw_key)
+                        .to_uppercase();
                     let params: Vec<String> =
                         parts.map(|p| p.to_uppercase()).collect();
                     (key, params, v)
@@ -987,24 +1029,29 @@ fn from_vcard(text: &str, groups: &mut Vec<Group>) -> Vec<Contact> {
                     }
                 }
                 "N" => {
-                    let parts: Vec<&str> = val.split(';').collect();
-                    if let Some(l) = parts.first() {
-                        c.last = vunesc(l);
-                    }
-                    if let Some(f) = parts.get(1) {
-                        c.first = vunesc(f);
+                    let parts = split_vcard_structured(val);
+                    // An empty N (N:;;;;) must not wipe a
+                    // name already read from FN.
+                    if parts.iter().any(|s| !s.trim().is_empty()) {
+                        c.last = parts.first().cloned().unwrap_or_default();
+                        c.first = parts.get(1).cloned().unwrap_or_default();
                     }
                 }
-                "TEL" => c.phones.push(vunesc(val)),
+                "TEL" => c.phones.push(
+                    vunesc(val.trim())
+                        .strip_prefix("tel:")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| vunesc(val.trim())),
+                ),
                 "EMAIL" => c.emails.push(vunesc(val)),
                 "ORG" => c.org = vunesc(val),
                 "ADR" => {
-                    let parts: Vec<&str> = val.split(';').collect();
-                    let street = parts.get(2).map(|s| vunesc(s)).unwrap_or_default();
+                    let parts = split_vcard_structured(val);
+                    let street = parts.get(2).cloned().unwrap_or_default();
                     let rest: Vec<String> = parts
                         .iter()
                         .skip(3)
-                        .map(|s| vunesc(s))
+                        .cloned()
                         .filter(|s| !s.is_empty())
                         .collect();
                     c.address = if rest.is_empty() {
@@ -4334,6 +4381,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcard_escapes_grouped_props_and_empty_n() {
+        // Literal backslash-n must survive a round trip.
+        assert_eq!(vunesc(&vesc("a\\nb;c,d")), "a\\nb;c,d");
+        assert_eq!(vunesc(&vesc("x\r\nFN:Injected")), "x\nFN:Injected");
+        let text = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alex Demo\r\nN:;;;;\r\nitem1.EMAIL;TYPE=HOME:alex@example.com\r\nitem2.TEL;VALUE=uri:tel:+92-300-0000000\r\nN2:x\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:Sam\r\nN:Demo\\;Jr;Sam;;;\r\nADR:;;1 Main\\; Apt 2;City;;;;\r\nEND:VCARD\r\n";
+        let mut groups = Vec::new();
+        let back = from_vcard(text, &mut groups);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].full_name(), "Alex Demo");
+        assert_eq!(back[0].emails, ["alex@example.com"]);
+        assert_eq!(back[0].phones, ["+92-300-0000000"]);
+        assert_eq!(back[1].last, "Demo;Jr");
+        assert!(back[1].address.contains("1 Main; Apt 2"), "{}", back[1].address);
+    }
 
     #[test]
     fn vcard_roundtrip_full_fields_and_groups() {

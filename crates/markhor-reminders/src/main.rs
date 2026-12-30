@@ -120,7 +120,7 @@ fn repeat_label(repeat: Option<Repeat>) -> String {
 /// not anchored, so a clamped date stays clamped on later
 /// steps (Feb 28 -> Mar 28).
 fn advance_once(due: DateTime, repeat: Repeat) -> DateTime {
-    let every = repeat.every.max(1) as i64;
+    let every = repeat.every.clamp(1, 999) as i64;
     let date = match repeat.unit {
         RepeatUnit::Day | RepeatUnit::Week => {
             let days = if repeat.unit == RepeatUnit::Week {
@@ -315,6 +315,11 @@ fn parse_natural_time(w: &str) -> Option<(u32, u32)> {
         }
     };
     if mi > 59 { return None; }
+    // 13pm / 0pm are not times; accepting them silently
+    // scheduled 13:00 / 12:00 for a typo.
+    if pm.is_some() && !(1..=12).contains(&h) {
+        return None;
+    }
     let h = match pm {
         Some(true) if h < 12 => h + 12,
         Some(false) if h == 12 => 0,
@@ -414,7 +419,9 @@ fn reminder_from_json(e: &serde_json::Value) -> Reminder {
         let unit = RepeatUnit::parse(v.get("unit").and_then(|u| u.as_str())?)?;
         let every = v.get("every").and_then(|n| n.as_u64()).unwrap_or(1);
         Some(Repeat {
-            every: (every.max(1)).min(u32::MAX as u64) as u32,
+            // A corrupt every=u32::MAX overflowed the year
+            // step (panic in debug, wrap in release).
+            every: every.clamp(1, 999) as u32,
             unit,
         })
     });
@@ -4524,6 +4531,16 @@ mod tests {
         // No prior due date: 09:00 default. None clears.
         assert_eq!(quick_due("tomorrow", now, None), Some(dt(2027, 1, 1, 9, 0)));
         assert_eq!(quick_due("none", now, existing), None);
+    }
+
+    #[test]
+    fn natural_time_rejects_bad_ampm_and_repeat_every_clamped() {
+        assert_eq!(parse_natural_time("13pm"), None);
+        assert_eq!(parse_natural_time("0pm"), None);
+        assert_eq!(parse_natural_time("12pm"), Some((12, 0)));
+        assert_eq!(parse_natural_time("12am"), Some((0, 0)));
+        let v = serde_json::json!({"title":"x","repeat":{"every":4294967295u64,"unit":"year"}});
+        assert_eq!(reminder_from_json(&v).repeat.unwrap().every, 999);
     }
 
     #[test]

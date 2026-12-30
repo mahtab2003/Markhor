@@ -665,6 +665,30 @@ fn sort_folders_tree(folders: &mut [String]) {
     folders.sort_by(|a, b| a.split('/').cmp(b.split('/')));
 }
 
+/// True when anything occupies `path`, including a dangling
+/// symlink (`exists()` follows the link and reports false, so
+/// a "free" candidate could be written through to its target
+/// outside the notes tree).
+fn path_taken(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Any regular file / symlink left under `dir` (empty
+/// subdirectories do not count)?
+fn dir_has_files(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    for e in rd.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if dir_has_files(&e.path()) { return true; }
+            }
+            Ok(_) => return true,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 fn notes_dir() -> PathBuf {
     let d = markhor_core::data_dir().join("notes");
     let _ = std::fs::create_dir_all(&d);
@@ -960,6 +984,9 @@ fn export_note(rel: &str, dest: &PathBuf) -> Result<String, String> {
     };
     if let Some(p) = dest.parent() {
         let _ = std::fs::create_dir_all(p);
+    }
+    if std::fs::symlink_metadata(dest).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err("export destination is a symlink; refusing to write through it".into());
     }
     std::fs::write(dest, body).map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().to_string())
@@ -1596,13 +1623,19 @@ impl Notes {
     }
 
     fn select(&mut self, rel: Option<String>) {
-        self.save_now();
+        // A failed save keeps the dirty text in the editor:
+        // switching away would discard it silently.
+        if !self.save_now() {
+            return;
+        }
         self.selected = rel;
         self.load_selected();
     }
 
     fn new_note(&mut self) {
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let folder = match &self.filter {
             Filter::Folder(f) => Some(f.clone()),
             _ => None,
@@ -1616,7 +1649,7 @@ impl Notes {
         let (path, rel) = loop {
             let name = format!("untitled-{}.md", n);
             let candidate = dir.join(&name);
-            if !candidate.exists() {
+            if !path_taken(&candidate) {
                 let rel = match &folder {
                     Some(f) => format!("{}/{}", f, name),
                     None => name,
@@ -1667,13 +1700,15 @@ impl Notes {
     /// name, fresh created time; pin state not copied —
     /// macOS duplicates unpinned). Selects the copy.
     fn duplicate_note(&mut self, rel: &str) {
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let src = notes_dir().join(rel);
         let Ok(text) = std::fs::read_to_string(&src) else {
             self.status = "Could not read that note".into();
             return;
         };
-        let dest_rel = duplicate_rel(rel, |c| notes_dir().join(c).exists());
+        let dest_rel = duplicate_rel(rel, |c| path_taken(&notes_dir().join(c)));
         if std::fs::write(notes_dir().join(&dest_rel), &text).is_err() {
             self.status = "Could not duplicate that note".into();
             return;
@@ -1691,42 +1726,61 @@ impl Notes {
         println!("NOTES_DUPLICATE rel={} dest={}", rel, dest_rel);
     }
 
-    fn delete_note(&mut self, rel: &str) {
-        self.save_now();
+    fn delete_note(&mut self, rel: &str) -> bool {
+        if !self.save_now() {
+            return false;
+        }
         let trash_dir = notes_dir().join(TRASH);
         let _ = std::fs::create_dir_all(&trash_dir);
         let base = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let mut dest = trash_dir.join(&base);
         let mut n = 1;
-        while dest.exists() {
+        while path_taken(&dest) {
             dest = trash_dir.join(format!("{}-{}.md", base.trim_end_matches(".md"), n));
             n += 1;
         }
-        if std::fs::rename(notes_dir().join(rel), &dest).is_ok() {
-            self.meta.pinned.retain(|p| p != rel);
-            let dest_rel = format!("{}/{}", TRASH, dest.file_name().unwrap().to_string_lossy());
-            save_meta(&self.meta);
-            self.status = "Moved to Recently Deleted".into();
-            println!("NOTES_TRASH rel={} dest={}", rel, dest_rel);
-        }
+        let moved = match std::fs::rename(notes_dir().join(rel), &dest) {
+            Ok(()) => {
+                self.meta.pinned.retain(|p| p != rel);
+                let dest_rel = format!("{}/{}", TRASH, dest.file_name().unwrap().to_string_lossy());
+                save_meta(&self.meta);
+                self.status = "Moved to Recently Deleted".into();
+                println!("NOTES_TRASH rel={} dest={}", rel, dest_rel);
+                true
+            }
+            Err(e) => {
+                self.status = format!("Could not move note to Recently Deleted: {}", e);
+                println!("NOTES_TRASH_ERROR rel={} err={}", rel, e);
+                false
+            }
+        };
         self.refresh();
-        if self.selected.as_deref() == Some(rel) {
+        if moved && self.selected.as_deref() == Some(rel) {
             self.selected = self.visible().first().map(|n| n.rel.clone());
             self.load_selected();
         }
+        moved
     }
 
     fn restore_note(&mut self, rel: &str) {
         let base = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let mut dest = notes_dir().join(&base);
         let mut n = 1;
-        while dest.exists() {
+        while path_taken(&dest) {
             dest = notes_dir().join(format!("{}-{}.md", base.trim_end_matches(".md"), n));
             n += 1;
         }
-        if std::fs::rename(notes_dir().join(rel), &dest).is_ok() {
-            self.status = "Note restored".into();
-            println!("NOTES_RESTORE rel={}", rel);
+        match std::fs::rename(notes_dir().join(rel), &dest) {
+            Ok(()) => {
+                self.status = "Note restored".into();
+                println!("NOTES_RESTORE rel={}", rel);
+            }
+            Err(e) => {
+                self.status = format!("Could not restore note: {}", e);
+                println!("NOTES_RESTORE_ERROR rel={} err={}", rel, e);
+                self.refresh();
+                return;
+            }
         }
         self.refresh();
         self.selected = self.visible().first().map(|n| n.rel.clone());
@@ -1734,15 +1788,24 @@ impl Notes {
     }
 
     fn delete_forever(&mut self, rel: &str) {
-        let _ = std::fs::remove_file(notes_dir().join(rel));
-        self.status = "Note deleted permanently".into();
+        match std::fs::remove_file(notes_dir().join(rel)) {
+            Ok(()) => self.status = "Note deleted permanently".into(),
+            Err(e) => {
+                self.status = format!("Could not delete note: {}", e);
+                println!("NOTES_DELETE_ERROR rel={} err={}", rel, e);
+                self.refresh();
+                return;
+            }
+        }
         self.refresh();
         self.selected = self.visible().first().map(|n| n.rel.clone());
         self.load_selected();
     }
 
     fn move_note(&mut self, rel: &str, folder: Option<&str>) {
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let base = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let dir = match folder {
             Some(f) => notes_dir().join(f),
@@ -1751,7 +1814,7 @@ impl Notes {
         let _ = std::fs::create_dir_all(&dir);
         let mut dest = dir.join(&base);
         let mut n = 1;
-        while dest.exists() && dest != notes_dir().join(rel) {
+        while path_taken(&dest) && dest != notes_dir().join(rel) {
             dest = dir.join(format!("{}-{}.md", base.trim_end_matches(".md"), n));
             n += 1;
         }
@@ -1792,7 +1855,7 @@ impl Notes {
             self.status = "Folder needs a name (no '/' or leading '.')".into();
             return;
         };
-        if notes_dir().join(&path).exists() {
+        if path_taken(&notes_dir().join(&path)) {
             self.status = format!("Folder {} already exists", path);
             return;
         }
@@ -1814,12 +1877,14 @@ impl Notes {
     /// `new_name`, keeping its parent: renaming "Work/Projects"
     /// to "Archive" gives "Work/Archive", subtree and all.
     fn rename_folder(&mut self, old: &str, new_name: &str) {
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let Some(new) = rename_target(old, new_name) else {
             self.status = "Cannot rename to that name".into();
             return;
         };
-        if notes_dir().join(&new).exists() {
+        if path_taken(&notes_dir().join(&new)) {
             self.status = format!("Folder {} already exists", new);
             return;
         }
@@ -1877,17 +1942,36 @@ impl Notes {
             .filter(|n| in_folder_tree(&n.rel, name))
             .map(|n| n.rel.clone())
             .collect();
+        let mut all_moved = true;
         for rel in &notes {
-            self.delete_note(rel);
+            if !self.delete_note(rel) {
+                all_moved = false;
+            }
             self.selected = keep.clone();
         }
-        let _ = std::fs::remove_dir_all(notes_dir().join(name));
+        // Only an emptied subtree is removed. A note that
+        // failed to move, or any non-note file (an image, an
+        // attachment), keeps the folder: remove_dir_all here
+        // permanently deleted both while claiming the notes
+        // were safely in Recently Deleted.
+        let folder_path = notes_dir().join(name);
+        let kept_files = !all_moved || dir_has_files(&folder_path);
+        if !kept_files {
+            let _ = std::fs::remove_dir_all(&folder_path);
+        }
         if let Filter::Folder(f) = &self.filter {
             if in_folder_tree(f, name) {
                 self.filter = Filter::All;
             }
         }
-        self.status = format!("Folder {} deleted (notes in Recently Deleted)", name);
+        self.status = if kept_files {
+            format!(
+                "Folder {} kept: notes moved to Recently Deleted, other files remain",
+                name
+            )
+        } else {
+            format!("Folder {} deleted (notes in Recently Deleted)", name)
+        };
         println!("NOTES_FOLDER_DELETE name={}", name);
         self.refresh();
         // Keep the selection when it survived outside the subtree.
@@ -1910,7 +1994,9 @@ impl Notes {
     }
 
     fn export_selected(&mut self, ext: &str) {
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let Some(rel) = self.selected.clone() else {
             self.status = "No note selected".into();
             return;
@@ -5083,6 +5169,25 @@ mod tests {
                 "Work/work.md"
             ]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dangling_symlink_counts_as_taken_and_files_block_folder_removal() {
+        let root = std::env::temp_dir()
+            .join(format!("markhor-notes-taken-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("F/sub")).unwrap();
+        assert!(!dir_has_files(&root));
+        std::fs::write(root.join("F/sub/pic.png"), b"x").unwrap();
+        assert!(dir_has_files(&root));
+        #[cfg(unix)]
+        {
+            let link = root.join("untitled-1.md");
+            std::os::unix::fs::symlink(root.join("nowhere.md"), &link).unwrap();
+            assert!(!link.exists(), "dangling link: exists() lies");
+            assert!(path_taken(&link));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

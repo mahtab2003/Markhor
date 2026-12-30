@@ -52,6 +52,9 @@ struct CalEvent {
     calendar: String,
     recur: String,
     recur_until: Option<Date>,
+    /// RRULE INTERVAL (every N days/weeks/months/years);
+    /// 1 for editor-made events, preserved across edits.
+    recur_interval: u32,
     reminder_min: i64,
     notified_for: String,
     /// All-day event: start/end times are ignored for display
@@ -151,16 +154,24 @@ fn load_store() -> (Vec<CalList>, Vec<CalEvent>) {
                 } else {
                     g("calendar")
                 },
-                recur: if g("recur").is_empty() {
-                    "none".into()
-                } else {
-                    g("recur")
+                recur: match g("recur").as_str() {
+                    r @ ("daily" | "weekly" | "monthly" | "yearly") => r.to_string(),
+                    _ => "none".into(),
                 },
+                recur_interval: e
+                    .get("recur_interval")
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n.clamp(1, 999) as u32)
+                    .unwrap_or(1),
                 recur_until: e
                     .get("recur_until")
                     .and_then(|d| d.as_str())
                     .and_then(parse_date),
-                reminder_min: e.get("reminder_min").and_then(|x| x.as_i64()).unwrap_or(-1),
+                reminder_min: e
+                    .get("reminder_min")
+                    .and_then(|x| x.as_i64())
+                    .map(|n| if n < 0 { -1 } else { n.min(31 * 1440) })
+                    .unwrap_or(-1),
                 notified_for: g("notified_for"),
                 all_day: e.get("all_day").and_then(|x| x.as_bool()).unwrap_or(false),
                 end_date: e
@@ -197,6 +208,7 @@ fn save_store(calendars: &[CalList], events: &[CalEvent]) {
                 "notes": e.notes, "location": e.location, "calendar": e.calendar,
                 "recur": e.recur,
                 "recur_until": e.recur_until.map(|d| fmt_date(&d)),
+                "recur_interval": e.recur_interval,
                 "reminder_min": e.reminder_min, "notified_for": e.notified_for,
                 "all_day": e.all_day,
                 "end_date": e.end_date.map(|d| fmt_date(&d)),
@@ -241,16 +253,22 @@ fn occurs_start_on(e: &CalEvent, date: Date) -> bool {
             return false;
         }
     }
+    let interval = e.recur_interval.max(1) as i64;
+    let diff = markhor_appkit::days_from_civil(date.y, date.m, date.d)
+        - markhor_appkit::days_from_civil(e.date.y, e.date.m, e.date.d);
     match e.recur.as_str() {
-        "daily" => true,
-        "weekly" => {
-            let diff = markhor_appkit::days_from_civil(date.y, date.m, date.d)
-                - markhor_appkit::days_from_civil(e.date.y, e.date.m, e.date.d);
-            diff % 7 == 0
+        "daily" => diff % interval == 0,
+        "weekly" => diff % (7 * interval) == 0,
+        "monthly" => {
+            let months = (date.y as i64 - e.date.y as i64) * 12
+                + (date.m as i64 - e.date.m as i64);
+            months % interval == 0
+                && date.d == e.date.d.min(markhor_appkit::days_in_month(date.y, date.m))
         }
-        "monthly" => date.d == e.date.d.min(markhor_appkit::days_in_month(date.y, date.m)),
         "yearly" => {
-            date.m == e.date.m && date.d == e.date.d.min(markhor_appkit::days_in_month(date.y, date.m))
+            (date.y as i64 - e.date.y as i64) % interval == 0
+                && date.m == e.date.m
+                && date.d == e.date.d.min(markhor_appkit::days_in_month(date.y, date.m))
         }
         _ => date == e.date,
     }
@@ -274,7 +292,7 @@ fn next_occurrence(e: &CalEvent, from: Date) -> Option<Date> {
         if occurs_start_on(e, d) {
             return Some(d);
         }
-        if e.recur == "none" {
+        if !matches!(e.recur.as_str(), "daily" | "weekly" | "monthly" | "yearly") {
             return None;
         }
     }
@@ -293,10 +311,15 @@ fn fire_reminders(calendars: &[CalList], events: &mut Vec<CalEvent>) -> usize {
             continue;
         }
         // Occurrences that could be in the reminder window:
-        // today and the next two days (reminder up to 1 day).
-        for off in 0..3 {
+        // as far ahead as the reminder itself reaches (an
+        // imported 1-week alarm fired 2 days early before,
+        // because the window stopped at +2 days). Only the
+        // occurrence START day counts: a multi-day all-day
+        // event re-fired on every day of its span.
+        let window = (e.reminder_min / 1440 + 2).clamp(3, 33);
+        for off in 0..window {
             let d = add_days(now.date, off);
-            if !occurs_on(e, d) {
+            if !occurs_start_on(e, d) {
                 continue;
             }
             let occ_min = markhor_appkit::days_from_civil(d.y, d.m, d.d) * 1440
@@ -341,10 +364,14 @@ fn fire_reminders(calendars: &[CalList], events: &mut Vec<CalEvent>) -> usize {
 // --- iCalendar subset --------------------------------------------------------
 
 fn ics_escape(s: &str) -> String {
+    // CR first-class too: a stored title containing \r\n
+    // otherwise injects whole extra properties into the file.
     s.replace('\\', "\\\\")
         .replace(';', "\\;")
         .replace(',', "\\,")
+        .replace("\r\n", "\\n")
         .replace('\n', "\\n")
+        .replace('\r', "\\n")
 }
 
 fn ics_unescape(s: &str) -> String {
@@ -369,7 +396,7 @@ fn export_ics(calendars: &[CalList], events: &[CalEvent]) -> String {
         String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Markhor//markhor-calendar//EN\r\n");
     for e in events {
         s.push_str("BEGIN:VEVENT\r\n");
-        s.push_str(&format!("UID:{}@markhor\r\n", e.id));
+        s.push_str(&format!("UID:{}@markhor\r\n", ics_escape(&e.id)));
         if e.all_day {
             // RFC 5545: DATE values, DTEND exclusive (day after
             // the inclusive end_date).
@@ -401,23 +428,33 @@ fn export_ics(calendars: &[CalList], events: &[CalEvent]) -> String {
         }
         for inv in &e.invitees {
             if inv.contains('@') {
-                s.push_str(&format!("ATTENDEE:mailto:{}\r\n", inv.trim()));
+                let addr: String = inv
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != ';' && *c != ',')
+                    .collect();
+                s.push_str(&format!("ATTENDEE:mailto:{}\r\n", addr));
             } else {
                 s.push_str(&format!("ATTENDEE;CN={}:mailto:unknown\r\n", ics_escape(inv)));
             }
         }
         if e.recur != "none" {
             let freq = e.recur.to_uppercase();
+            let interval = if e.recur_interval > 1 {
+                format!(";INTERVAL={}", e.recur_interval)
+            } else {
+                String::new()
+            };
             match e.recur_until {
                 Some(u) if e.all_day => s.push_str(&format!(
-                    "RRULE:FREQ={};UNTIL={:04}{:02}{:02}\r\n",
-                    freq, u.y, u.m, u.d
+                    "RRULE:FREQ={}{};UNTIL={:04}{:02}{:02}\r\n",
+                    freq, interval, u.y, u.m, u.d
                 )),
                 Some(u) => s.push_str(&format!(
-                    "RRULE:FREQ={};UNTIL={:04}{:02}{:02}T235959\r\n",
-                    freq, u.y, u.m, u.d
+                    "RRULE:FREQ={}{};UNTIL={:04}{:02}{:02}T235959\r\n",
+                    freq, interval, u.y, u.m, u.d
                 )),
-                None => s.push_str(&format!("RRULE:FREQ={}\r\n", freq)),
+                None => s.push_str(&format!("RRULE:FREQ={}{}\r\n", freq, interval)),
             }
         }
         if let Some(cal) = calendars.iter().find(|c| c.id == e.calendar) {
@@ -448,37 +485,87 @@ fn parse_ics_dt(v: &str) -> Option<(Date, (u32, u32))> {
         let y: i32 = v.get(0..4)?.parse().ok()?;
         let mo: u32 = v.get(4..6)?.parse().ok()?;
         let d: u32 = v.get(6..8)?.parse().ok()?;
-        let (h, mi) = if v.len() >= 13 && v.as_bytes().get(8) == Some(&b'T') {
+        let (h, mi): (u32, u32) = if v.len() >= 13 && v.as_bytes().get(8) == Some(&b'T') {
             (v.get(9..11)?.parse().ok()?, v.get(11..13)?.parse().ok()?)
         } else {
             (9, 0)
         };
+        // Reject impossible fields (20261340T2560 from a
+        // corrupt/hostile file became a real stored event).
+        if !(1..=12).contains(&mo)
+            || d < 1
+            || d > markhor_appkit::days_in_month(y, mo)
+            || h > 23
+            || mi > 59
+        {
+            return None;
+        }
         return Some((Date { y, m: mo, d }, (h, mi)));
     }
     None
 }
 
 fn parse_trigger(v: &str) -> Option<i64> {
-    // -PT15M, -PT1H, -P1D, PT0M (subset)
+    // RFC 5545 duration: [+-]P[nW][nD][T[nH][nM][nS]] —
+    // composite forms (-P1DT2H, -PT1H30M) included; every
+    // multiply/add checked so a hostile -P99999999999999999D cannot
+    // overflow. Negative (before start) -> positive minutes,
+    // positive (after) -> negative, zero -> 0.
     let v = v.trim();
-    let neg = v.starts_with('-');
-    let body = v.trim_start_matches(['-', '+']);
+    let (neg, body) = match v.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
+    };
     let body = body.strip_prefix('P')?;
-    let (num, unit) = if let Some(b) = body.strip_prefix('T') {
-        let (n, u) = b.split_at(b.len().saturating_sub(1));
-        (n.parse::<i64>().ok()?, u.chars().next()?)
+    let (date_part, time_part) = match body.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (body, None),
+    };
+    let mut total_min: i64 = 0;
+    let mut any = false;
+    let mut scan = |part: &str, units: &[(char, i64)]| -> Option<()> {
+        let mut num = String::new();
+        for c in part.chars() {
+            if c.is_ascii_digit() {
+                num.push(c);
+            } else {
+                let mult = units.iter().find(|(u, _)| *u == c)?.1;
+                let n: i64 = num.parse().ok()?;
+                total_min = total_min.checked_add(n.checked_mul(mult)?)?;
+                num.clear();
+                any = true;
+            }
+        }
+        if num.is_empty() { Some(()) } else { None }
+    };
+    scan(date_part, &[('W', 10080), ('D', 1440)])?;
+    if let Some(t) = time_part {
+        // Seconds round up to a minute (a -PT30S alarm is
+        // still "before", not at-time).
+        let (t, secs) = match t.strip_suffix('S') {
+            Some(head) => {
+                let cut = head.rfind(|c: char| !c.is_ascii_digit());
+                match cut {
+                    Some(i) => (&head[..=i], head[i + 1..].parse::<i64>().ok()?),
+                    None => ("", head.parse::<i64>().ok()?),
+                }
+            }
+            None => (t, 0),
+        };
+        scan(t, &[('H', 60), ('M', 1)])?;
+        if secs > 0 {
+            total_min = total_min.checked_add((secs + 59) / 60)?;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(if neg || total_min == 0 {
+        total_min
     } else {
-        let (n, u) = body.split_at(body.len().saturating_sub(1));
-        (n.parse::<i64>().ok()?, u.chars().next()?)
-    };
-    let mins = match unit {
-        'M' => num,
-        'H' => num * 60,
-        'D' => num * 1440,
-        'W' => num * 10080,
-        _ => return None,
-    };
-    Some(if neg || mins == 0 { mins } else { -mins })
+        -total_min
+    })
 }
 
 /// An ICS DTSTART/DTEND is an all-day DATE when it carries
@@ -508,6 +595,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
     // Exclusive all-day DTEND, applied at END:VEVENT so property
     // order in the file does not matter.
     let mut pending_end_excl: Option<Date> = None;
+    let mut pending_count: Option<u32> = None;
     let mut n = 0;
     for line in unfolded.lines() {
         let (name, params, value) = match line.split_once(':') {
@@ -517,10 +605,12 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
             }
             None => continue,
         };
-        match name {
-            "BEGIN" if value == "VEVENT" => {
+        let name_up = name.to_ascii_uppercase();
+        match name_up.as_str() {
+            "BEGIN" if value.eq_ignore_ascii_case("VEVENT") => {
                 n += 1;
                 pending_end_excl = None;
+                pending_count = None;
                 cur = Some(CalEvent {
                     id: format!("ics-{}-{}", markhor_appkit::now_unix(), n),
                     title: "Untitled event".into(),
@@ -535,6 +625,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                         .unwrap_or_else(|| "home".into()),
                     recur: "none".into(),
                     recur_until: None,
+                    recur_interval: 1,
                     reminder_min: -1,
                     notified_for: String::new(),
                     all_day: false,
@@ -613,10 +704,40 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
             "RRULE" => {
                 if let Some(c) = &mut cur {
                     for part in value.split(';') {
-                        if let Some(freq) = part.strip_prefix("FREQ=") {
-                            c.recur = freq.to_lowercase();
-                        }
-                        if let Some(until) = part.strip_prefix("UNTIL=") {
+                        let part = part.trim();
+                        if let Some(freq) = part
+                            .get(..5)
+                            .filter(|k| k.eq_ignore_ascii_case("FREQ="))
+                            .map(|_| &part[5..])
+                        {
+                            // Unsupported frequencies (HOURLY,
+                            // MINUTELY...) must not import as a
+                            // stored recur that never occurs.
+                            c.recur = match freq.to_ascii_lowercase().as_str() {
+                                r @ ("daily" | "weekly" | "monthly" | "yearly") => {
+                                    r.to_string()
+                                }
+                                _ => "none".into(),
+                            };
+                        } else if let Some(iv) = part
+                            .get(..9)
+                            .filter(|k| k.eq_ignore_ascii_case("INTERVAL="))
+                            .map(|_| &part[9..])
+                        {
+                            if let Ok(n) = iv.trim().parse::<u32>() {
+                                c.recur_interval = n.clamp(1, 999);
+                            }
+                        } else if let Some(cnt) = part
+                            .get(..6)
+                            .filter(|k| k.eq_ignore_ascii_case("COUNT="))
+                            .map(|_| &part[6..])
+                        {
+                            pending_count = cnt.trim().parse::<u32>().ok();
+                        } else if let Some(until) = part
+                            .get(..6)
+                            .filter(|k| k.eq_ignore_ascii_case("UNTIL="))
+                            .map(|_| &part[6..])
+                        {
                             c.recur_until = parse_ics_dt(until).map(|(d, _)| d);
                         }
                     }
@@ -625,7 +746,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
             "TRIGGER" => {
                 if let Some(c) = &mut cur {
                     if let Some(mins) = parse_trigger(value) {
-                        c.reminder_min = mins;
+                        c.reminder_min = if mins < 0 { -1 } else { mins.min(31 * 1440) };
                     }
                 }
             }
@@ -645,8 +766,29 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                     c.calendar = id;
                 }
             }
-            "END" if value == "VEVENT" => {
+            "END" if value.eq_ignore_ascii_case("VEVENT") => {
                 if let Some(mut c) = cur.take() {
+                    // COUNT=n becomes an UNTIL at the nth
+                    // occurrence (the model has no count);
+                    // ignoring it made the event repeat
+                    // forever.
+                    if let Some(count) = pending_count.take() {
+                        if c.recur != "none" && c.recur_until.is_none() && count >= 1 {
+                            let mut d = c.date;
+                            let mut seen = 0u32;
+                            for i in 0..(366 * 30) {
+                                let cand = add_days(c.date, i);
+                                if occurs_start_on(&c, cand) {
+                                    seen += 1;
+                                    d = cand;
+                                    if seen >= count {
+                                        break;
+                                    }
+                                }
+                            }
+                            c.recur_until = Some(d);
+                        }
+                    }
                     if c.all_day {
                         // DTEND is exclusive: inclusive end is the
                         // day before; absent/invalid = single day.
@@ -705,6 +847,7 @@ struct Editor {
     until: Field,
     calendar: String,
     recur: String,
+    recur_interval: u32,
     reminder_min: i64,
     all_day: bool,
     end_date: Field,
@@ -1891,6 +2034,7 @@ impl Cal {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| "home".into()),
             recur: "none".into(),
+            recur_interval: 1,
             reminder_min: 15,
             all_day: false,
             end_date: Field::new(&fmt_date(&date)),
@@ -1914,6 +2058,7 @@ impl Cal {
                 until: Field::new(&e.recur_until.map(|d| fmt_date(&d)).unwrap_or_default()),
                 calendar: e.calendar.clone(),
                 recur: e.recur.clone(),
+                recur_interval: e.recur_interval,
                 reminder_min: e.reminder_min,
                 all_day: e.all_day,
                 end_date: Field::new(
@@ -2006,6 +2151,7 @@ impl Cal {
             calendar: ed.calendar.clone(),
             recur: ed.recur.clone(),
             recur_until: if ed.recur == "none" { None } else { until },
+            recur_interval: if ed.recur == "none" { 1 } else { ed.recur_interval },
             reminder_min: ed.reminder_min,
             notified_for: String::new(),
             all_day: ed.all_day,
@@ -5378,6 +5524,7 @@ mod tests {
             calendar: "work".into(),
             recur: recur.into(),
             recur_until: None,
+            recur_interval: 1,
             reminder_min: 15,
             notified_for: String::new(),
             all_day: false,
@@ -5483,6 +5630,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ics_interval_count_trigger_and_invalid_dates() {
+        let mut cals = default_calendars();
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x1\r\nDTSTART:20261207T093000\r\nDTEND:20261207T100000\r\nSUMMARY:Biweekly\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=3\r\nBEGIN:VALARM\r\nTRIGGER:-P1DT2H30M\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20261340T256000\r\nSUMMARY:Bad date keeps default, no invalid fields\r\nRRULE:FREQ=HOURLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let back = import_ics(text, &mut cals);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].recur_interval, 2);
+        // COUNT=3 biweekly from Dec 7: Dec 7, 21, Jan 4.
+        assert_eq!(back[0].recur_until, Some(Date { y: 2027, m: 1, d: 4 }));
+        assert!(occurs_on(&back[0], Date { y: 2026, m: 12, d: 21 }));
+        assert!(!occurs_on(&back[0], Date { y: 2026, m: 12, d: 14 }));
+        assert_eq!(back[0].reminder_min, 1440 + 150);
+        assert_eq!(back[1].recur, "none");
+        assert!(back[1].date.m >= 1 && back[1].date.m <= 12 && back[1].start.0 <= 23);
+        assert_eq!(parse_trigger("-PT1H30M"), Some(90));
+        assert_eq!(parse_trigger("-P99999999999999999D"), None);
+        assert_eq!(parse_trigger("PT0M"), Some(0));
+        assert_eq!(parse_ics_dt("20260229T090000"), None);
+        assert!(parse_ics_dt("20240229T090000").is_some());
+        // Export keeps INTERVAL.
+        let out = export_ics(&cals, &back[..1]);
+        assert!(out.contains("RRULE:FREQ=WEEKLY;INTERVAL=2;UNTIL=20270104T235959"), "{}", out);
     }
 
     #[test]
