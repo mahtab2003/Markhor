@@ -1573,6 +1573,27 @@ fn main() {
     if std::env::var("QT_QPA_PLATFORMTHEME").is_err() {
         std::env::set_var("QT_QPA_PLATFORMTHEME", "gtk3");
     }
+    // R33 (proved live): GtkSettings reads a distro
+    // /etc/gtk-3.0/settings.ini AFTER XSETTINGS, so on
+    // Ubuntu gtk-theme-name=Yaru + no prefer-dark beat
+    // the published Markhor theme — GTK apps stayed
+    // light Yaru in Markhor Dark (chooser body white,
+    // theme-name read back as Yaru). Writing the user's
+    // gtk settings.ini is exactly the overwrite the
+    // owner rejected; GTK_THEME is the session-scoped
+    // override GTK itself provides (env beats
+    // settings.ini, dies with the session, inherited by
+    // children). The generated gtk.css always carries
+    // the current mode's palette, so no :dark suffix.
+    // A user's own GTK_THEME, the gtk_follow_theme
+    // escape hatch, and high-contrast all win.
+    if std::env::var("GTK_THEME").is_err() {
+        let theme = markhor_theme::Theme::load();
+        let m = theme.metrics();
+        if m.gtk_follow_theme && theme.mode != "high-contrast" {
+            std::env::set_var("GTK_THEME", "Markhor");
+        }
+    }
     markhor_core::log("markhor-session",
         "SESSION_ENV XDG_CURRENT_DESKTOP=Markhor GTK_USE_PORTAL=1");
     // v0.0.216: saved language first (env, inherited by every

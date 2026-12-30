@@ -2650,6 +2650,12 @@ pub fn wallpaper_path(name: &str) -> Option<std::path::PathBuf> {
 /// defaults). Pure: same theme
 /// + serial, same bytes.
 pub fn xsettings_blob(theme: &Theme, serial: u32) -> Vec<u8> {
+    xsettings_blob_with(theme, &theme.metrics(), serial)
+}
+
+/// Split out so tests (and only tests) can inject metrics
+/// without touching the real metrics.toml.
+pub fn xsettings_blob_with(theme: &Theme, m: &Metrics, serial: u32) -> Vec<u8> {
     fn pad4(b: &mut Vec<u8>) {
         while b.len() % 4 != 0 {
             b.push(0);
@@ -2675,7 +2681,6 @@ pub fn xsettings_blob(theme: &Theme, serial: u32) -> Vec<u8> {
         out.extend_from_slice(&serial.to_le_bytes());
         out.extend_from_slice(&value.to_le_bytes());
     }
-    let m = theme.metrics();
     let mut settings = Vec::new();
     let mut count = 0u32;
     setting_string(&mut settings, "Gtk/ThemeName", serial,
@@ -2685,7 +2690,11 @@ pub fn xsettings_blob(theme: &Theme, serial: u32) -> Vec<u8> {
         &mut settings,
         "Gtk/FontName",
         serial,
-        &format!("{} {}", m.font_family, m.font_size as i32),
+        // R33: fractional sizes (11.5pt) truncated to 11.
+        &format!("{} {}", m.font_family,
+            if (m.font_size.fract()).abs() < 0.01 {
+                format!("{}", m.font_size as i32)
+            } else { format!("{:.1}", m.font_size) }),
     );
     count += 1;
     setting_string(&mut settings, "Net/IconThemeName", serial, &theme.icon_theme);
@@ -2754,26 +2763,74 @@ pub fn xsettings_blob(theme: &Theme, serial: u32) -> Vec<u8> {
         &mut settings,
         "Gtk/ApplicationPreferDarkTheme",
         serial,
-        if theme.mode == "light" { 0 } else { 1 },
+        // R33: mode=auto published prefer-dark=1 all day;
+        // resolved_mode applies the 07:00-19:00 schedule.
+        if theme.resolved_mode() == "light" { 0 } else { 1 },
     );
     count += 1;
-    // v0.0.233 (audit E2.3): left traffic lights in GTK
-    // CSD headerbars, no event sounds (mac-like), and
-    // font rendering hints so GTK text matches the shell.
-    setting_string(&mut settings, "Gtk/DecorationLayout", serial,
-        "close,minimize,maximize:");
+    // v0.0.233 (audit E2.3): traffic lights in GTK CSD
+    // headerbars, no event sounds (mac-like), and font
+    // rendering hints so GTK text matches the shell.
+    // R33: the layout was hardcoded left close,min,max —
+    // a user who moved window buttons right / reordered /
+    // chose close-only (R31) got the old layout back in
+    // every GTK CSD app. Derive it from the same tokens
+    // the WM paints with (GTK names: minimize/maximize).
+    let order: Vec<&str> = {
+        let mut v: Vec<&str> = Vec::new();
+        for name in m.window_controls_order.split(',') {
+            let n = match name.trim() {
+                "close" => "close",
+                "minimise" | "minimize" => "minimize",
+                "maximise" | "maximize" => "maximize",
+                _ => continue,
+            };
+            if !v.contains(&n) { v.push(n); }
+        }
+        if v.is_empty() {
+            if m.window_controls_side == "right" {
+                vec!["minimize", "maximize", "close"]
+            } else { vec!["close", "minimize", "maximize"] }
+        } else { v }
+    };
+    let layout = if m.window_controls_side == "right" {
+        format!(":{}", order.join(","))
+    } else {
+        format!("{}:", order.join(","))
+    };
+    setting_string(&mut settings, "Gtk/DecorationLayout", serial, &layout);
     count += 1;
     setting_int(&mut settings, "Gtk/EnableEventSounds", serial, 0);
     count += 1;
     setting_int(&mut settings, "Gtk/EnableInputFeedbackSounds", serial, 0);
     count += 1;
-    setting_int(&mut settings, "Xft/Antialias", serial, 1);
+    // R33: Xft values were hardcoded, ignoring the
+    // text-smoothing tokens Settings exposes — GTK text
+    // rendered differently from shell text for anyone who
+    // changed them. Map the tokens (system = the old
+    // defaults: antialias on, slight hinting, rgb).
+    setting_int(&mut settings, "Xft/Antialias", serial,
+        if m.text_antialias == "none" { 0 } else { 1 });
     count += 1;
-    setting_int(&mut settings, "Xft/Hinting", serial, 1);
+    setting_int(&mut settings, "Xft/Hinting", serial,
+        if m.text_hinting == "none" { 0 } else { 1 });
     count += 1;
-    setting_string(&mut settings, "Xft/HintStyle", serial, "hintslight");
+    setting_string(&mut settings, "Xft/HintStyle", serial,
+        match m.text_hinting.as_str() {
+            "none" => "hintnone",
+            "medium" => "hintmedium",
+            "full" => "hintfull",
+            _ => "hintslight",
+        });
     count += 1;
-    setting_string(&mut settings, "Xft/RGBA", serial, "rgb");
+    setting_string(&mut settings, "Xft/RGBA", serial,
+        match m.text_antialias.as_str() {
+            "gray" | "none" => "none",
+            _ => match m.text_subpixel_order.as_str() {
+                "bgr" => "bgr", "vrgb" => "vrgb",
+                "vbgr" => "vbgr", _ => "rgb",
+            },
+        });
     count += 1;
     setting_int(&mut settings, "Xft/DPI", serial, 96 * 1024);
     count += 1;
@@ -3454,6 +3511,20 @@ mod tests {
             Some("close,minimize,maximize:"));
         assert_eq!(get("Net/IconThemeName"), Some("WhiteSur"));
         assert_eq!(settings.len(), 18);
+        // R33: CSD layout + Xft follow the user's tokens.
+        let mut t2 = Theme::builtin("light");
+        let mut m2 = t2.metrics();
+        m2.window_controls_side = "right".into();
+        m2.window_controls_order = "close".into();
+        m2.text_hinting = "full".into();
+        m2.text_subpixel_order = "bgr".into();
+        m2.font_size = 11.5;
+        let s2 = parse_xsettings(&xsettings_blob_with(&t2, &m2, 8));
+        let get2 = |k: &str| s2.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get2("Gtk/DecorationLayout"), Some(":close"));
+        assert_eq!(get2("Xft/HintStyle"), Some("hintfull"));
+        assert_eq!(get2("Xft/RGBA"), Some("bgr"));
+        assert!(get2("Gtk/FontName").unwrap().ends_with("11.5"));
     }
 
     #[test]
@@ -3531,6 +3602,20 @@ mod tests {
                 "click {click}"
             );
             assert_eq!(settings.len(), 18);
+        // R33: CSD layout + Xft follow the user's tokens.
+        let mut t2 = Theme::builtin("light");
+        let mut m2 = t2.metrics();
+        m2.window_controls_side = "right".into();
+        m2.window_controls_order = "close".into();
+        m2.text_hinting = "full".into();
+        m2.text_subpixel_order = "bgr".into();
+        m2.font_size = 11.5;
+        let s2 = parse_xsettings(&xsettings_blob_with(&t2, &m2, 8));
+        let get2 = |k: &str| s2.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get2("Gtk/DecorationLayout"), Some(":close"));
+        assert_eq!(get2("Xft/HintStyle"), Some("hintfull"));
+        assert_eq!(get2("Xft/RGBA"), Some("bgr"));
+        assert!(get2("Gtk/FontName").unwrap().ends_with("11.5"));
         }
     }
 }

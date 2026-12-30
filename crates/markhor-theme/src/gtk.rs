@@ -107,7 +107,9 @@ fn palette(t: &Theme) -> Palette {
         close: hex(&c.traffic_close, "#ff5f57"),
         min: hex(&c.traffic_min, "#febc2e"),
         max: hex(&c.traffic_max, "#28c840"),
-        dark: t.mode != "light",
+        // R33: auto at noon is light; mode != "light"
+        // called it dark.
+        dark: t.resolved_mode() != "light",
         accent_fill,
         on_accent: on_accent.into(),
         selection_fill,
@@ -608,9 +610,10 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
     // config dir (Qt scheme). The session applies it via
     // XSETTINGS (Gtk/ThemeName, DecorationLayout, font,
     // cursor — markhor-theme daemon), which dies with the
-    // session. Known cost, named: a distro
-    // /etc/gtk-3.0/settings.ini gtk-theme-name can outrank
-    // XSETTINGS on some installs, and libadwaita apps that
+    // session (plus GTK_THEME=Markhor in the session env,
+    // R33: a distro /etc/gtk-3.0/settings.ini otherwise
+    // outranks XSETTINGS — proved with Yaru). Known cost,
+    // named: libadwaita apps that
     // ignore the theme name no longer get the user-css
     // defines — both are preferable to rewriting the
     // user's config. Legacy marked blocks/settings.ini
@@ -642,16 +645,18 @@ pub fn install_gtk_theme(home: &std::path::Path, theme: &Theme, m: &Metrics)
         validate_css(css, &theme.colors.accent)
             .map_err(|e| format!("{}: {}", path.display(), e))?;
     }
-    let index = "[Desktop Entry]\nType=X-GNOME-Metatheme\nName=Markhor\n\
+    // R33: icon/cursor were hardcoded WhiteSur even when
+    // the user chose another pack.
+    let index = format!("[Desktop Entry]\nType=X-GNOME-Metatheme\nName=Markhor\n\
         Comment=macOS-style theme generated from Markhor tokens\n\
         Encoding=UTF-8\n\n[X-GNOME-Metatheme]\nGtkTheme=Markhor\n\
-        IconTheme=WhiteSur\nCursorTheme=WhiteSur\n";
+        IconTheme={}\nCursorTheme={}\n", theme.icon_theme, theme.cursor_theme);
     let index_path = home.join(".local/share/themes/Markhor/index.theme");
     if let Some(d) = index_path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    if std::fs::read_to_string(&index_path).ok().as_deref() != Some(index) {
-        std::fs::write(&index_path, index).map_err(|e| e.to_string())?;
+    if std::fs::read_to_string(&index_path).ok().as_deref() != Some(index.as_str()) {
+        std::fs::write(&index_path, &index).map_err(|e| e.to_string())?;
     }
     for (path, css) in &files {
         if let Some(d) = path.parent() {
