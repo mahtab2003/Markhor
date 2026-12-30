@@ -507,7 +507,9 @@ struct Launcher {
     root: Window,
     win: Window,
     atoms: markhor_x11::Atoms,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     visual: Visualid,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     colormap: Colormap,
     theme: LiveTheme,
     icons: markhor_render::IconCache,
@@ -1857,12 +1859,18 @@ impl Launcher {
                     // result's "markhor-contacts") actually launches
                     // it — before, Enter on a contact hid
                     // Moonlight and opened nothing.
-                    let _ = std::process::Command::new(&r.action).spawn();
+                    if let Err(e) = std::process::Command::new(&r.action).spawn() {
+                        markhor_core::apps::report_launch_failure(
+                            "markhor-launcher", &r.title, &e.to_string());
+                    }
                 }
             }
             "file" => {
                 self.spot_hide();
-                let _ = std::process::Command::new("xdg-open").arg(&r.action).spawn();
+                if let Err(e) = std::process::Command::new("xdg-open").arg(&r.action).spawn() {
+                    markhor_core::apps::report_launch_failure(
+                        "markhor-launcher", &r.title, &e.to_string());
+                }
             }
             // Mac-resemblance batch 1: Enter on a calc/convert/
             // dictionary result copies it (Spotlight behaviour);
@@ -1935,7 +1943,7 @@ fn run_moonlight_action(id: &str) {
                 if let Ok(entries) = std::fs::read_dir(base.join(sub)) {
                     for e in entries.flatten() {
                         let p = e.path();
-                        let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                        let ok = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
                         if ok { n += 1; }
                     }
                 }

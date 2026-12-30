@@ -108,6 +108,7 @@ impl Governor {
         self.paint_ema_ms > 14.0
     }
     /// A real frame does not even fit 30 fps.
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
     pub fn very_slow(&self) -> bool {
         self.paint_ema_ms > 30.0
     }
@@ -123,6 +124,7 @@ impl Governor {
     /// Animation duration under load: shorter, so the user
     /// waits less for a machine that is struggling — but
     /// never instant unless motion is off (0 stays 0).
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
     pub fn duration_ms(&self, base: u64) -> u64 {
         if base == 0 {
             return 0;
@@ -327,6 +329,7 @@ pub fn lerp_rect(
 /// frame is precious. A longer, frame-paced run presents
 /// MORE steps there, not fewer. 0 stays 0: Reduce Motion /
 /// animations-off is instant, always.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn mac_anim_duration_ms(base: u64) -> u64 {
     if base == 0 {
         0
@@ -338,6 +341,7 @@ pub fn mac_anim_duration_ms(base: u64) -> u64 {
 /// Ease-out cubic for geometry animations: fast departure,
 /// gentle settle into the Dock icon / maximised rect (the
 /// macOS feel). Endpoints exact, monotonic on [0,1].
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn anim_ease(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -353,6 +357,7 @@ pub fn anim_ease(t: f64) -> f64 {
 /// and `to` at t=1 EXACTLY (no final snap), and every
 /// component moves monotonically toward its target, on whole
 /// pixels (fractional geometry pixelates borders).
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn anim_rect(
     from: (i32, i32, u32, u32),
     to: (i32, i32, u32, u32),
@@ -666,6 +671,7 @@ pub struct StageWindow {
 
 /// Group window ids by app class (first-seen order), the
 /// Stage Manager group model: one group per app.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn stage_groups(windows: &[StageWindow]) -> Vec<(String, Vec<u32>)> {
     let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
     for w in windows {
@@ -875,6 +881,7 @@ pub fn anim_rect_eased(
 /// close/minimise/full-screen, vertically centred in the
 /// titlebar. Inactive windows paint all three grey — that
 /// is a colour choice at the call site, geometry identical.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn traffic_centres(diameter: i32, gap: i32, inset: i32, titlebar_h: i32) -> [(f64, f64); 3] {
     let d = diameter.max(1) as f64;
     let cy = titlebar_h.max(1) as f64 / 2.0;
@@ -887,6 +894,7 @@ pub fn traffic_centres(diameter: i32, gap: i32, inset: i32, titlebar_h: i32) -> 
 /// a titlebar point hits, with the §3.4 hit area grown to
 /// the full gap pitch so adjacent lights never leave dead
 /// pixels between them. None outside the cluster band.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn traffic_hit(
     x: i32,
     y: i32,
@@ -917,6 +925,7 @@ pub fn traffic_hit(
 /// scale). Pure over window sizes so the deck paint and its
 /// hit-testing share one layout. Returns one rect per input
 /// window, in input order, rows centred as a block.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 pub fn mission_deck_layout(
     sizes: &[(u32, u32)],
     screen_w: i32,

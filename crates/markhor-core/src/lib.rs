@@ -793,12 +793,78 @@ pub fn fmt_clock_as(h: u32, mi: u32, sec: Option<u32>, h24: bool) -> String {
 
 pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
     match std::fs::read_to_string(path) {
-        Ok(text) => text
-            .parse::<toml::Table>()
-            .map(|t| serde_json::to_value(t).unwrap_or(serde_json::Value::Null))
-            .unwrap_or_else(|_| serde_json::json!({})),
+        Ok(text) => match text.parse::<toml::Table>() {
+            Ok(t) => serde_json::to_value(t)
+                .unwrap_or_else(|_| serde_json::json!({})),
+            Err(_) => {
+                // Corruption tolerance (round-3 audit): a
+                // hand-edited or torn config used to read as
+                // {} and the next read-modify-write toggle
+                // silently wiped every other key. Preserve
+                // the original beside it (once per content)
+                // so the user's settings are recoverable,
+                // then fall back to defaults.
+                preserve_corrupt(path, &text);
+                serde_json::json!({})
+            }
+        },
         Err(_) => serde_json::json!({}),
     }
+}
+
+/// Copy a corrupt config to `<name>.corrupt` (or
+/// `.corrupt-1`, `-2`, ... when a different corrupt copy
+/// already sits there). Best effort; never overwrites a
+/// previous preserved copy.
+fn preserve_corrupt(path: &std::path::Path, text: &str) {
+    if text.trim().is_empty() { return; }
+    for n in 0..16 {
+        let suffix = if n == 0 { "corrupt".to_string() }
+            else { format!("corrupt-{}", n) };
+        let mut name = path.file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "config".into());
+        name.push('.');
+        name.push_str(&suffix);
+        let dest = path.with_file_name(name);
+        match std::fs::read_to_string(&dest) {
+            Ok(existing) if existing == text => return,
+            Ok(_) => continue,
+            Err(_) => {
+                let _ = std::fs::write(&dest, text);
+                return;
+            }
+        }
+    }
+}
+
+/// Atomic file replace: unique temp in the same
+/// directory, write + fsync, rename over the target.
+/// A crash or a second writer can never leave a torn
+/// file, and concurrent writers never share a temp name.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}", std::process::id(), seq));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Write a JSON value as TOML (best effort; used for component config files
@@ -814,12 +880,16 @@ pub fn write_toml_json(path: &std::path::Path, value: &serde_json::Value) -> std
     if let Some(obj) = value.as_object_mut() {
         obj.retain(|_, v| !v.is_null());
     }
-    let table: toml::Table = serde_json::from_value(value).unwrap_or_default();
-    let text = toml::to_string_pretty(&table).unwrap_or_default();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(path, text)
+    // A value TOML cannot represent (nested null, mixed
+    // array) is an error, never an empty file: writing
+    // "" here wiped the whole config (round-3 audit).
+    let table: toml::Table = serde_json::from_value(value)
+        .map_err(|e| std::io::Error::new(
+            std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let text = toml::to_string_pretty(&table)
+        .map_err(|e| std::io::Error::new(
+            std::io::ErrorKind::InvalidData, e.to_string()))?;
+    write_atomic(path, &text)
 }
 
 /// Hardware probes: honest Available / Unavailable answers, never faked.
@@ -2187,7 +2257,7 @@ pub mod apps {
         }
     }
 
-    fn report_launch_failure(component: &str, name: &str, err: &str) {
+    pub fn report_launch_failure(component: &str, name: &str, err: &str) {
         crate::log(component, &format!("LAUNCH_FAIL app={} error={}", name, err));
         let _ = std::process::Command::new("notify-send")
             .args(["-a", "Markhor", &format!("Could not open {}", name), err])
@@ -2781,6 +2851,40 @@ mod tests {
         assert_eq!(v["a"], 1);
         assert_eq!(v["b"], "x");
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn corrupt_config_preserved_and_write_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-corrupt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dock.toml");
+        std::fs::write(&path, "icon_size = [unclosed\n").unwrap();
+        assert_eq!(read_toml_json(&path), serde_json::json!({}));
+        let saved = std::fs::read_to_string(dir.join("dock.toml.corrupt"))
+            .unwrap();
+        assert!(saved.contains("unclosed"), "original preserved");
+        // A later different corruption does not clobber it.
+        std::fs::write(&path, "other = = bad\n").unwrap();
+        let _ = read_toml_json(&path);
+        assert!(std::fs::read_to_string(dir.join("dock.toml.corrupt"))
+            .unwrap().contains("unclosed"));
+        assert!(dir.join("dock.toml.corrupt-1").exists());
+        // Unrepresentable value errors and leaves file intact.
+        std::fs::write(&path, "keep = 1\n").unwrap();
+        assert!(write_toml_json(&path,
+            &serde_json::json!({"a": {"b": null}})).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep = 1\n");
+        // No temp debris after a good write.
+        write_toml_json(&path, &serde_json::json!({"a": 2})).unwrap();
+        assert_eq!(read_toml_json(&path)["a"], 2);
+        let debris: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(debris.is_empty(), "temp files left: {:?}", debris);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

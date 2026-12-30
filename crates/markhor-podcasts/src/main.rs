@@ -34,6 +34,7 @@ use markhor_theme::LiveTheme;
 #[derive(Clone, Default)]
 struct Episode {
     title: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     url: String,
     date: String,
     duration: f64, // seconds, 0 when the feed doesn't say
@@ -41,7 +42,9 @@ struct Episode {
 
 #[derive(Clone)]
 struct Feed {
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     title: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     url: String,
     episodes: Vec<Episode>,
 }
@@ -160,6 +163,7 @@ fn fetch_feed(url: &str) -> Result<(String, Vec<Episode>), String> {
 #[derive(Clone)]
 struct Sub {
     title: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     url: String,
 }
 

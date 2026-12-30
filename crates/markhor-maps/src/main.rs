@@ -68,7 +68,6 @@ fn enforce_cap(dir: &std::path::Path, cap: u64) -> (u64, u64) {
     (before, total)
 }
 
-fn tile_path(z: i32, x: i32, y: i32) -> std::path::PathBuf { tile_path_t("standard", z, x, y) }
 fn tile_path_t(kind: &str, z: i32, x: i32, y: i32) -> std::path::PathBuf {
     let base = if kind == "satellite" { tiles_dir().join("sat") } else { tiles_dir() };
     base.join(z.to_string()).join(x.to_string()).join(format!("{}.png", y))

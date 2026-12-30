@@ -25,6 +25,9 @@
 //!
 //! Headless hooks: `--new`, `--list`, `--export <all|id> <path>`.
 
+// Shared per-app scaffolding (copied common.rs): this
+// app does not use every helper the other apps do.
+#[allow(dead_code)]
 mod common;
 
 use std::collections::HashMap;

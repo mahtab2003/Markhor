@@ -25,6 +25,7 @@ struct City {
 #[derive(Clone)]
 struct ExtraTimer {
     label: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     total: std::time::Duration,
     deadline: std::time::Instant,
 }
@@ -462,6 +463,7 @@ fn alarm_scrollbar(w: i32, h: i32, total: usize, off: i32, m: &Metrics) -> Optio
 /// vertically centred and left-aligned, so it never
 /// crosses the pill at any label length and a short
 /// label paints exactly as before.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn alarm_label_max_w(w: i32, margin: i32) -> f64 {
     alarm_row_geometry(w, margin, 8, 0.0).1
 }

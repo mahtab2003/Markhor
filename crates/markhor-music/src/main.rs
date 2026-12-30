@@ -196,6 +196,7 @@ fn sidebar_visible_rows(h: i32, extra: i32, m: &markhor_theme::Metrics) -> usize
     ((h - 164 - extra.max(0) - SIDEBAR_PL_TOP).max(0) / sidebar_row_pitch(&m)) as usize
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn sidebar_scrollbar(sw: i32, h: i32, extra: i32, total: usize, off: usize, m: &markhor_theme::Metrics) -> Option<ListScrollbar> {
     let visible = sidebar_visible_rows(h, extra, &m);
     if visible == 0 || total <= visible {

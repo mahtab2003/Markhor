@@ -252,6 +252,7 @@ struct MediaInfo {
     title: String,
     artist: String,
     album: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     duration: f64,
     artwork: Option<std::path::PathBuf>,
     /// Probed video size/codecs (0/empty until the probe
@@ -837,7 +838,7 @@ fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics,
     let bh = m.button_height.max(20);
     let chrome = !fullscreen && !pip;
     let stage_x = if chrome { 24.min(w) } else { 0 };
-    let stage_y = if chrome { 112 + player_d(m) * 2 } else { 0 };
+    let stage_y = if chrome { 84 + player_d(m) * 2 } else { 0 };
     let stage_w = (w - if chrome { 48 } else { 0 }).max(0);
     let status_h = if chrome { 34 } else { 20 };
     let lists_h = if chrome && show_lists { 168 } else { 0 };
@@ -1294,11 +1295,13 @@ struct ExportJob {
     progress: Arc<Mutex<f64>>,
     pid: Arc<Mutex<Option<u32>>>,
     rx: std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     out: std::path::PathBuf,
 }
 
 enum OutputMsg {
     Sinks(Vec<String>, String),
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     Status(String),
 }
 
@@ -2587,13 +2590,14 @@ impl Player {
                     .unwrap_or_else(|| "Default".to_string()),
             };
             if l.chrome {
-                markhor_appkit::heading_box(&ctx, 24, 12, hg.heading_max, &m, &t, "Player");
-                // Backend is in the status line already;
-                // the header copy was technical clutter.
+                // No in-window "Player" heading (round-3):
+                // the title bar already says it, and the
+                // name line below carries the media title.
+                // The reclaimed 28 px goes to the stage.
                 let _ = hg.backend_x;
-                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 44, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 45, pg.open_w, "Open URL", false, "open", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 45, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
+                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 16, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 17, pg.open_w, "Open URL", false, "open", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 17, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
                 // Name line: title/file left; Up Next / Trim /
                 // Output actions right (all wired).
                 let name = if !self.media.title.is_empty() {
@@ -4511,7 +4515,7 @@ mod tests {
         // Default window: slim header, stage with the
         // floating bar over its bottom strip, lists below.
         let l = player_layout(940, 740, &m, false, false, true, false);
-        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 112, 892, 426));
+        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 84, 892, 454));
         assert_eq!((l.bar_x, l.bar_w), (40, 860));
         assert!(l.bar_y + l.bar_h <= l.stage_y + l.stage_h - 12 + 1, "{l:?}");
         assert!(l.seek_y > l.bar_y && l.transport_y > l.seek_y);
@@ -4731,7 +4735,7 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         // Empty state centred in the stage at default size.
         let eg = player_empty_geom(940, 740, &m);
-        assert_eq!((eg.cx, eg.cy, eg.w), (470, 325, 600));
+        assert_eq!((eg.cx, eg.cy, eg.w), (470, 311, 600));
         let mut big = m.clone();
         big.font_size = 17.0;
         big.heading_font_size = 19.0;

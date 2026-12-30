@@ -858,9 +858,17 @@ fn main() {
                     lock.draw();
                 }
                 match e.detail {
-                    36 => {
-                        // Return: verify.
+                    // Return and keypad Enter both verify.
+                    36 | 104 => {
                         // Never log the entry, debug flag or not.
+                        // Empty entry: no PAM round (it only
+                        // adds a failure delay / count).
+                        if lock.entry.is_empty() {
+                            lock.message = "Enter your password".into();
+                            lock.draw();
+                            let _ = lock.conn.flush();
+                            continue;
+                        }
                         let pw = std::mem::take(&mut lock.entry);
                         if verify(&lock.user, &pw) {
                             // Fade content out before the window

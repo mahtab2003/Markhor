@@ -99,6 +99,7 @@ struct OpenMenu {
     max_scroll: i32,
     scroll: i32,
     hover: i32,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     parent_item: i32, // -1 for the root menu
     /// Effective popup margin for THIS level: the token margin
     /// normally, 0 when the compositor is off (item I5) — an

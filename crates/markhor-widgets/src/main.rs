@@ -1324,6 +1324,25 @@ fn kind_width(kind: Kind, m: &markhor_theme::Metrics) -> i32 {
     }
 }
 
+/// Small-screen card scale (round-3 audit): the fixed
+/// 248 px card is 31% of an 800 px-wide screen and
+/// crowds the desktop. Cards scale down so the widest
+/// card is at most 27% of the screen width (216 px at
+/// 800, unchanged at >=920); painters keep drawing at
+/// logical size under a ctx scale in present_card.
+fn widget_scale(screen_w: i32, widest_card: i32) -> f64 {
+    let budget = (screen_w.max(0) * 27) / 100;
+    if widest_card <= budget || widest_card <= 0 {
+        1.0
+    } else {
+        (budget as f64 / widest_card as f64).clamp(0.6, 1.0)
+    }
+}
+
+fn scaled(v: i32, scale: f64) -> i32 {
+    ((v as f64 * scale).round() as i32).max(1)
+}
+
 fn kind_height(kind: Kind, m: &markhor_theme::Metrics) -> u16 {
     match kind {
         Kind::Clock => {
@@ -1478,7 +1497,10 @@ impl Widgets {
         // Right-aligned stack: card right edge sw-16,
         // a wider Calendar card extends left (S0-010).
         let right = sw as i32 - 16;
-        let widths: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let logical: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let scale = widget_scale(sw as i32,
+            logical.iter().max().copied().unwrap_or(CARD_W));
+        let widths: Vec<i32> = logical.iter().map(|&w| scaled(w, scale)).collect();
         let pitch = widths.iter().max().copied().unwrap_or(CARD_W) + 16;
         // Item K1: each widget window is its card + the popup
         // margin; (x, y) track the CARD position, the window sits
@@ -1486,7 +1508,7 @@ impl Widgets {
         let mg = self.mg();
         // v0.0.31: keep the stack out of the Dock's band.
         let dock_top = self.dock_top();
-        let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
+        let heights: Vec<i32> = self.kinds.iter().map(|&k| scaled(kind_height(k, &self.theme.metrics) as i32, scale)).collect();
         // S9-008: columns that fit the screen width,
         // never a silent drop at 720p.
         let max_cols = ((sw as i32 - 16) / pitch).clamp(1, 3) as usize;
@@ -1504,7 +1526,7 @@ impl Widgets {
         }
         for &(i, col, y) in &layout {
             let kind = self.kinds[i];
-            let h = kind_height(kind, &self.theme.metrics);
+            let h = scaled(kind_height(kind, &self.theme.metrics) as i32, scale) as u16;
             let card_w = widths[i];
             let cx = right - card_w - col as i32 * pitch;
             let win = make_widget_window(&self.conn, self.screen, self.root, cx - mg, y - mg, self.win_w(mg, card_w) as u16, (h as i32 + 2 * mg) as u16, &format!("markhor-widget-{}", kind.name()));
@@ -1538,11 +1560,14 @@ impl Widgets {
         // permanent mismatch and rebuild every minute.
         let dock_top = self.dock_top();
         let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-        let widths: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let logical: Vec<i32> = self.kinds.iter().map(|&k| kind_width(k, &self.theme.metrics)).collect();
+        let scale = widget_scale(sw as i32,
+            logical.iter().max().copied().unwrap_or(CARD_W));
+        let widths: Vec<i32> = logical.iter().map(|&w| scaled(w, scale)).collect();
         let pitch = widths.iter().max().copied().unwrap_or(CARD_W) + 16;
         let max_cols = ((sw as i32 - 16) / pitch).clamp(1, 3) as usize;
-        let heights: Vec<i32> = self.kinds.iter().map(|&k| kind_height(k, &self.theme.metrics) as i32).collect();
-        stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], kind_height(self.kinds[i], &self.theme.metrics), widths[i])).collect()
+        let heights: Vec<i32> = self.kinds.iter().map(|&k| scaled(kind_height(k, &self.theme.metrics) as i32, scale)).collect();
+        stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], heights[i] as u16, widths[i])).collect()
     }
 
     fn card(ctx: &cairo::Context, card_w: i32, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32) {
@@ -1576,8 +1601,16 @@ impl Widgets {
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let mg = self.mg();
-        let win_w = self.win_w(mg, card_w);
-        let win_h = card_h as i32 + 2 * mg;
+        // Logical card size in, scaled window out (see
+        // widget_scale). Scale derives from the widest
+        // selected card so the stack scales uniformly,
+        // matching rebuild/layout_signature exactly.
+        let (sw0, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let widest = self.kinds.iter()
+            .map(|&k| kind_width(k, &m)).max().unwrap_or(CARD_W);
+        let scale = widget_scale(sw0 as i32, widest);
+        let win_w = self.win_w(mg, scaled(card_w, scale));
+        let win_h = scaled(card_h as i32, scale) + 2 * mg;
         let comp_off = markhor_x11::comp_off(&self.conn, self.root);
         // v0.0.53: shaped opaque card comp-off, no backdrop.
         if mg == 0 {
@@ -1592,6 +1625,7 @@ impl Widgets {
                 .i32(mg)
                 .i32(win_w)
                 .i32(win_h)
+                .i64((scale * 1000.0) as i64)
                 .i32(geo_xy.0)
                 .i32(geo_xy.1)
                 .str(&t.icon_theme)
@@ -1608,14 +1642,14 @@ impl Widgets {
                 markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, geo_xy.0, geo_xy.1, win_w, win_h);
             }
             ctx.translate(mg as f64, mg as f64);
+            if scale < 1.0 {
+                ctx.scale(scale, scale);
+            }
             Self::card(ctx, card_w, card_h, &m, &t, mg);
             content(icons, ctx, &m, &t);
         });
     }
 
-    fn backdrop_wallpaper(t: &markhor_theme::Theme) -> Option<std::path::PathBuf> {
-        markhor_theme::desktop_wallpaper_path(t)
-    }
 
     fn invalidate_present_all(&mut self) {
         for scene in self.scenes.values_mut() {
@@ -1948,11 +1982,14 @@ impl Widgets {
             return;
         }
         let wins = self.wins.clone();
-        for (kind, win, h, _) in wins {
+        for (kind, win, _h, _) in wins {
             match kind {
                 Kind::Clock => self.draw_clock(win),
                 Kind::Calendar => self.draw_calendar(win),
-                Kind::Weather => self.draw_weather(win, h),
+                // Logical height: wins stores the scaled
+                // height, present_card scales again.
+                Kind::Weather => self.draw_weather(win,
+                    kind_height(Kind::Weather, &self.theme.metrics.clone())),
                 Kind::Reminders => self.draw_reminders(win),
                 Kind::UpNext => self.draw_upnext(win),
             }
@@ -2621,6 +2658,14 @@ mod tests {
         // 303, the spacing_lg+spacing_xs right margin.
         assert_eq!(calendar_card_width(16, 4, 217, 37, 30), 323);
         assert_eq!(calendar_card_width(16, 4, 120, 21, 17), 248);
+        // Small screens: card <= 27% of width.
+        assert_eq!(widget_scale(1280, 248), 1.0);
+        assert_eq!(widget_scale(920, 248), 1.0);
+        let s800 = widget_scale(800, 248);
+        assert!(scaled(248, s800) <= 216, "800px card {}",
+            scaled(248, s800));
+        assert!(widget_scale(640, 248) >= 0.6);
+        assert_eq!(scaled(248, 1.0), 248);
         assert_eq!(
             calendar_widget_geometry(323, 16, 8, 4, 12, 5, 42, 37, 30, 6, 24, 5, 24, 30, 0, 30, 6, 24),
             (287, 20, 37, 41, 48, 79, 28, 185, 150, 13, 231)

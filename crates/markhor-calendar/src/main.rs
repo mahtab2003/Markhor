@@ -25,6 +25,9 @@
 //! `--occurrences <title-substr> <from YYYY-MM-DD> <count>`
 //! prints the next occurrence dates of the matching event.
 
+// Shared per-app scaffolding (copied common.rs): this
+// app does not use every helper the other apps do.
+#[allow(dead_code)]
 mod common;
 
 use x11rb::connection::Connection as _;

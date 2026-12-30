@@ -434,6 +434,7 @@ struct Daemon {
     /// works comp-off, rasters untouched.
     center_anim: Option<(Entrance, bool, i32, i32, i32)>,
     epoch_atom: Atom,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     tx: Sender<Msg>,
 }
 
@@ -604,6 +605,31 @@ impl Daemon {
     }
 
     fn show_banner(&mut self, n: &Notif, expire_ms: i32) {
+        // replaces_id updates the existing banner in
+        // place (freedesktop spec). Round-3 audit: the
+        // old banner stayed and a second one with the
+        // same id stacked under it; dismiss(id) then
+        // removed only the stale first copy. History was
+        // already deduped; banners were not.
+        if self.banners.iter().any(|b| b.id == n.id) {
+            self.dismiss_silent(n.id);
+        }
+        // Flood guard: a chatty app could stack banners
+        // past the bottom of the screen. Cap visible
+        // banners; oldest non-critical goes first (it
+        // remains in history / Notice Center).
+        while self.banners.len() >= 5 {
+            let victim = self.banners.iter()
+                .position(|b| {
+                    self.history.iter()
+                        .find(|h| h.id == b.id)
+                        .map(|h| h.urgency < 2)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(0);
+            let id = self.banners[victim].id;
+            self.dismiss_silent(id);
+        }
         if let Some(why) = self.banner_block() {
             if why == "lock" || n.urgency < 2 {
                 println!("BANNER_HELD id={} reason={} urgency={}", n.id, why, n.urgency);
@@ -874,6 +900,30 @@ impl Daemon {
             scene.frame_present_changed(conn, win, w + 2 * mg, h + 2 * mg, &specs, painter, m.repaint_block_px);
         } else {
             scene.frame(conn, win, w + 2 * mg, h + 2 * mg, &specs, painter);
+        }
+    }
+
+    /// Remove a banner without emitting
+    /// NotificationClosed (replacement / flood cap:
+    /// the notification itself is not closed).
+    fn dismiss_silent(&mut self, id: u32) {
+        if let Some(pos) = self.banners.iter().position(|b| b.id == id) {
+            let win = self.banners.remove(pos).win;
+            let _ = self.conn.destroy_window(win);
+            let rest: Vec<Banner> = self.banners.drain(..).collect();
+            let mg = self.mg();
+            for (i, banner) in rest.into_iter().enumerate() {
+                let w = banner.win;
+                self.banners.push(banner);
+                let (x, y, _, _) = self.banner_geom(i);
+                let _ = self.conn.configure_window(w,
+                    &ConfigureWindowAux::new().x(x - mg).y(y - mg));
+            }
+            let ids: Vec<u32> = self.banners.iter().map(|b| b.id).collect();
+            for bid in ids {
+                self.draw_banner(bid);
+            }
+            let _ = self.conn.flush();
         }
     }
 

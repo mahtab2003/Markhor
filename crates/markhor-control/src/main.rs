@@ -466,7 +466,12 @@ fn night_mode_on() -> bool {
     night_mode_from(control, theme)
 }
 
-fn set_night_mode(on: bool) {
+/// Returns true only when the gamma change actually
+/// ran on a connected output. Round-3 audit: the tile
+/// verified the config flag it had just written, so a
+/// missing/failing xrandr still reported "verified on".
+fn set_night_mode(on: bool) -> bool {
+    let mut applied = false;
     // Real effect: warm the display gamma via xrandr (first output).
     if let Ok(text) = markhor_appkit::hw_async::run_timed(
         "xrandr", &[], std::time::Duration::from_secs(3))
@@ -480,11 +485,11 @@ fn set_night_mode(on: bool) {
                 } else {
                     (markhor_core::NEUTRAL_GAMMA, markhor_core::NEUTRAL_BRIGHTNESS)
                 };
-                let _ = markhor_appkit::hw_async::run_timed(
+                applied = markhor_appkit::hw_async::run_timed(
                     "xrandr",
                     &["--output", output, "--gamma", gamma,
                       "--brightness", bright],
-                    std::time::Duration::from_secs(3));
+                    std::time::Duration::from_secs(3)).is_ok();
             }
         }
     }
@@ -498,6 +503,7 @@ fn set_night_mode(on: bool) {
         obj.insert("night_mode".into(), serde_json::json!(on));
     }
     let _ = markhor_core::write_toml_json(&path, &v);
+    applied
 }
 
 fn build_tiles() -> Vec<Tile> {
@@ -2140,7 +2146,10 @@ impl Control {
                 self.run_async("night-mode", &format!("on={}", on),
                     "Night Mode\u{2026}",
                     move || {
-                        set_night_mode(on);
+                        let applied = set_night_mode(on);
+                        if !applied {
+                            return Err("Night Mode could not change                                 the display gamma (xrandr unavailable                                 or no connected output).".into());
+                        }
                         verify_readback("Night Mode", on, Some(night_mode_on()))
                     });
                 return;

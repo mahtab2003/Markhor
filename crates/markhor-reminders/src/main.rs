@@ -20,6 +20,9 @@
 //! due time (`notified` persists). Headless hooks: `--check`
 //! runs one due-check, `--list` prints lists + items.
 
+// Shared per-app scaffolding (copied common.rs): this
+// app does not use every helper the other apps do.
+#[allow(dead_code)]
 mod common;
 
 use x11rb::connection::Connection as _;
@@ -670,10 +673,12 @@ struct Rem {
 const LIST_TOP: i32 = 58;
 fn list_top(m: &markhor_theme::Metrics) -> i32 { LIST_TOP + (m.font_size-11.0).max(0.0) as i32 * 2 }
 fn list_row_pitch(m: &markhor_theme::Metrics) -> i32 { m.large_row_height }
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 const LIST_FORM_H: i32 = 268;
 /// Add/Update row offset inside the editor form at the
 /// base height; the painted button and the
 /// REMINDERS_LINES log share the layout below.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 const FORM_ADD_Y: i32 = 228;
 
 /// v0.0.165: measured label ink widths (ceil px) for

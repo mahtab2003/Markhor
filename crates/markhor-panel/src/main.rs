@@ -190,6 +190,7 @@ fn loading_row(kind: &str, data: MenuData) -> Item {
     Item { label: label.into(), action: "".into(), enabled: false }
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn wifi_menu_items(on: bool, nets: &[markhor_core::WifiNetwork]) -> Vec<Item> {
     wifi_menu_items_state(on, nets, MenuData::Ready)
 }
@@ -231,6 +232,7 @@ fn wifi_menu_items_state(on: bool, nets: &[markhor_core::WifiNetwork], data: Men
 /// Bluetooth dropdown items (pure): power toggle, devices
 /// (check = connected; click disconnects / connects /
 /// pairs), Settings.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn bt_menu_items(on: bool, devs: &[markhor_core::BtDevice]) -> Vec<Item> {
     bt_menu_items_state(on, devs, MenuData::Ready)
 }
@@ -273,6 +275,7 @@ fn bt_menu_items_state(on: bool, devs: &[markhor_core::BtDevice], data: MenuData
 
 /// Sound dropdown items (pure): volume slider row, mute
 /// toggle, output devices (check = default), Settings.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn sound_menu_items(volume: Option<i32>, muted: bool, sinks: &[(String, String, bool)]) -> Vec<Item> {
     sound_menu_items_state(volume, muted, sinks, MenuData::Ready)
 }

@@ -94,17 +94,36 @@ impl History {
         // Write-then-rename so a crash cannot leave a torn
         // history file; permissions are owner-only because
         // clipboard text is sensitive by default.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &tmp,
-                std::fs::Permissions::from_mode(0o600),
-            );
+        // Unique temp per writer (round-3 audit): the
+        // watcher and a Settings clear could share
+        // history.json.tmp and rename each other's torn
+        // file. Created 0600 from the first byte — the
+        // old write-then-chmod left a world-readable
+        // window for clipboard text.
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}", std::process::id(), seq));
+        let result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, path)
+        result
     }
 
     pub fn save(&self) -> std::io::Result<()> {

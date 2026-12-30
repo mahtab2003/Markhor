@@ -447,6 +447,7 @@ struct Update {
 struct InstalledApp {
     name: String,
     icon: String,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     exec: Vec<String>,
     /// Full entry for launches (item N3: launch_entry honours
     /// Terminal=/TryExec=/field codes and reports failures).
@@ -540,6 +541,50 @@ fn load_installed_apps() -> Vec<InstalledApp> {
     out
 }
 
+/// Forward a blocking zbus signal iterator onto a
+/// channel so every wait can carry a real deadline.
+/// Round-3 audit: the old loops checked elapsed time
+/// only when a signal arrived, so a silent PackageKit
+/// (hung backend, no Finished) hung the worker — and
+/// the Store's busy state — forever, despite the
+/// documented 600 s deadline.
+fn pk_signal_channel(
+    signals: impl Iterator<Item = zbus::Message> + Send + 'static,
+) -> Receiver<zbus::Message> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for msg in signals {
+            if tx.send(msg).is_err() { break; }
+        }
+    });
+    rx
+}
+
+/// Next signal before `deadline`, or an honest timeout
+/// error naming the operation.
+fn pk_next(
+    rx: &Receiver<zbus::Message>,
+    deadline: std::time::Instant,
+    what: &str,
+) -> Result<Option<zbus::Message>, String> {
+    let left = deadline.saturating_duration_since(
+        std::time::Instant::now());
+    if left.is_zero() {
+        return Err(format!("PackageKit {} timed out", what));
+    }
+    match rx.recv_timeout(left) {
+        Ok(msg) => Ok(Some(msg)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) =>
+            Err(format!("PackageKit {} timed out", what)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =>
+            Ok(None),
+    }
+}
+
+fn pk_deadline(secs: u64) -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(secs)
+}
+
 /// PackageKit updates worker (item I4): RefreshCache, then
 /// GetUpdates collecting Package signals; falls back to
 /// `apt list --upgradable` when PackageKit is unreachable,
@@ -557,9 +602,14 @@ fn pk_updates_thread(tx: Sender<PkMsg>) {
             let tid = new_tid(&conn)?;
             let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
                 .map_err(|e| e.to_string())?;
-            let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+            let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+            let rx = pk_signal_channel(signals);
             proxy.call::<_, _, ()>("RefreshCache", &(false)).map_err(|e| format!("PackageKit RefreshCache: {}", e))?;
-            for msg in signals.by_ref() {
+            let deadline = pk_deadline(180);
+            loop {
+                let Some(msg) = pk_next(&rx, deadline, "refresh")? else {
+                    return Err("PackageKit signal stream closed during refresh".into());
+                };
                 let member = msg.header().member().map(|m| m.as_str().to_string());
                 match member.as_deref() {
                     Some("Finished") => break,
@@ -577,11 +627,16 @@ fn pk_updates_thread(tx: Sender<PkMsg>) {
         let tid = new_tid(&conn)?;
         let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
             .map_err(|e| e.to_string())?;
-        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let rx = pk_signal_channel(signals);
         proxy.call::<_, _, ()>("GetUpdates", &(0u64)).map_err(|e| format!("PackageKit GetUpdates: {}", e))?;
         let versions = dpkg_versions();
         let mut out = Vec::new();
-        for msg in signals.by_ref() {
+        let deadline = pk_deadline(180);
+        loop {
+            let Some(msg) = pk_next(&rx, deadline, "GetUpdates")? else {
+                return Err("PackageKit signal stream closed during GetUpdates".into());
+            };
             let member = msg.header().member().map(|m| m.as_str().to_string());
             match member.as_deref() {
                 Some("Package") => {
@@ -656,16 +711,17 @@ fn pk_update_thread(names: Vec<String>, ids: Vec<String>, tx: Sender<PkMsg>) {
             .map_err(|e| e.to_string())?;
         let _: Result<(), zbus::Error> = proxy.call("SetHints", &(vec!["interactive=true"]));
         *pk_cancel_slot().lock().unwrap() = Some(tid.to_string());
-        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let rx = pk_signal_channel(signals);
         proxy
             .call::<_, _, ()>("UpdatePackages", &(0u64, use_ids))
             .map_err(|e| format!("PackageKit UpdatePackages: {}", e))?;
         let _ = progress_tx.send(PkMsg::Progress(format!("Updating {} package(s)…", names.len())));
-        let started = std::time::Instant::now();
-        for msg in signals.by_ref() {
-            if started.elapsed() > std::time::Duration::from_secs(600) {
-                return Err("PackageKit transaction timed out".into());
-            }
+        let deadline = pk_deadline(600);
+        loop {
+            let Some(msg) = pk_next(&rx, deadline, "update")? else {
+                return Err("PackageKit signal stream closed before Finished".into());
+            };
             let member = msg.header().member().map(|m| m.as_str().to_string());
             match member.as_deref() {
                 Some("Finished") => {
@@ -691,7 +747,6 @@ fn pk_update_thread(names: Vec<String>, ids: Vec<String>, tx: Sender<PkMsg>) {
                 _ => {}
             }
         }
-        Err("PackageKit signal stream closed before Finished".into())
     };
     match run() {
         Ok(msg) => {
@@ -713,10 +768,15 @@ fn pk_resolve(conn: &zbus::blocking::Connection, name: &str) -> Result<String, S
     };
     let tx = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
         .map_err(|e| e.to_string())?;
-    let mut signals = tx.receive_signal("Package").map_err(|e| e.to_string())?;
+    let signals = tx.receive_signal("Package").map_err(|e| e.to_string())?;
+    let rx = pk_signal_channel(signals);
     tx.call::<_, _, ()>("Resolve", &(1u64, vec![name])).map_err(|e| format!("PackageKit Resolve: {}", e))?;
     // The Package signal carries (info u32, package_id String, summary String).
-    let msg = signals.next().ok_or("PackageKit Resolve returned no package")?;
+    // Bounded: an unknown package may yield only
+    // Finished, which this Package-only stream never
+    // sees — unbounded, that hung the transaction.
+    let msg = pk_next(&rx, pk_deadline(30), "Resolve")?
+        .ok_or("PackageKit Resolve returned no package")?;
     let body = msg.body();
     let (_, pkg_id, _): (u32, String, String) = body.deserialize().map_err(|e| e.to_string())?;
     Ok(pkg_id)
@@ -758,7 +818,8 @@ fn pk_transact(action: &str, name: String, tx: Sender<PkMsg>) {
         // ONE stream for ALL of the transaction's signals: two
         // per-member streams race on the shared connection and
         // swallow each other's messages (see the wait loop note).
-        let mut signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+        let rx = pk_signal_channel(signals);
         let ids = vec![pkg_id];
         match action {
             "install" => proxy
@@ -779,10 +840,11 @@ fn pk_transact(action: &str, name: String, tx: Sender<PkMsg>) {
         // the install. Liveness deadline: 600 s without completion
         // (progress signals keep arriving during healthy runs).
         let started = std::time::Instant::now();
-        for msg in signals.by_ref() {
-            if started.elapsed() > std::time::Duration::from_secs(600) {
-                return Err("PackageKit transaction timed out".into());
-            }
+        let deadline = pk_deadline(600);
+        loop {
+            let Some(msg) = pk_next(&rx, deadline, "transaction")? else {
+                return Err("PackageKit signal stream closed before Finished".into());
+            };
             let member = msg.header().member().map(|m| m.as_str().to_string());
             match member.as_deref() {
                 Some("Finished") => {
@@ -819,7 +881,6 @@ fn pk_transact(action: &str, name: String, tx: Sender<PkMsg>) {
                 _ => {}
             }
         }
-        Err("PackageKit signal stream closed before Finished".into())
     };
     match run() {
         Ok(msg) => {
@@ -3146,6 +3207,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pk_wait_times_out_on_silence() {
+        // A silent PackageKit must error at the deadline,
+        // not hang the busy state forever.
+        let (_tx, rx) = std::sync::mpsc::channel::<zbus::Message>();
+        let err = pk_next(&rx, pk_deadline(0), "Resolve")
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{}", err);
+        drop(_tx);
+        assert!(pk_next(&rx, pk_deadline(5), "Resolve")
+            .unwrap().is_none(), "closed stream is None");
+    }
 
     #[test]
     fn catalogue_parse_and_stamp_cache_roundtrip() {

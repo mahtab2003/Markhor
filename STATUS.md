@@ -23126,3 +23126,56 @@ column empty states, widget size at 800x500, Settings Tab order
 through ~20 sidebar pages before content are round-3 candidates.
 Nothing installed on the owner's laptop or .67; announcement
 hold unchanged; X11 only.
+
+## Refinement round 3 of 3 (2026-12-30, dev only, no bump/release)
+
+Round-2 gaps closed: Settings Tab is now search -> ONE sidebar
+stop -> page controls (was ~20 sidebar rows first); Up/Down move
+inside the sidebar, Enter opens. The current sub-page expands
+indented under its parent and carries the selection (About
+highlights About, not General). Minder empty state (hint + New
+Folder CTA) now in list/gallery/column as well as icons. Widgets
+scale so the widest card is <=27% of screen width (248 -> 216 px
+at 800x500, unchanged >=920 px). Player duplicate in-window
+"Player" heading removed; stage gains 28 px. Compiler warnings
+100 -> 0 (dead code deleted; test-only helpers and carried-data
+fields annotated with reasons; shared common.rs scaffolding
+allowed per-app).
+
+Deeper audit fixes: corrupt TOML config is preserved as
+<name>.corrupt[-n] instead of reading as {} and being wiped by
+the next toggle; config writes are atomic (unique temp + fsync +
+rename) and an unrepresentable value errors instead of writing
+an empty file. Clipboard history temp is unique per writer and
+0600 from creation. Minder copy/stats never follow symlinks (a
+parent link recursed forever; links copy as links), partial
+transfers clean up their debris, a cut whose source cannot be
+removed no longer reports success, dangling symlinks paste.
+Notifications: replaces_id updates the banner in place (was a
+second same-id banner; dismiss removed the stale one), visible
+banners capped at 5. Store: every PackageKit signal wait has a
+real deadline (Resolve 30 s, refresh/GetUpdates 180 s,
+install/update 600 s) — a silent backend previously hung the
+busy state forever despite the documented deadline. Control Hub
+Night Mode verifies the gamma actually ran, not the config flag
+it just wrote. Moonlight bare-command/file launch failures
+notify instead of vanishing. Lock screen: empty Enter no longer
+runs PAM; keypad Enter verifies.
+
+Verified: 817 tests passed / 0 failed (813 + 4 new); explicit
+cargo build --workspace; cargo check --workspace --all-targets
+0 warnings. Audits green: privacy/hardcoded/settings-wiring/
+text-scale/spacing/card-padding/broken-spaces (11 shots).
+Real Xvfb session (demo Alex): About expanded row, Tab order
+search -> page:about -> Down/Down accessibility/appearance ->
+Tab to content (FOCUS log), Minder empty list/gallery/column
+CTAs, Player empty, dark + compositor-off, desktop 800x500
+(widget cards 216 px = 27%). Warm map times (debug, Xvfb):
+Settings 49-57 ms, Minder 29-64 ms, Player 47-68 ms,
+Calculator 46-123 ms. Screenshots:
+screenshots/refine-r3-20261230/ (11, demo Alex only).
+Gaps: no real-hardware proof; Chrome window-switch input,
+GNOME Software and mpv not in this VM (ffplay only); Store
+PackageKit deadlines unit-tested, not live against a hung
+backend. Nothing installed on the owner's laptop or .67;
+announcement hold unchanged; X11 only.

@@ -255,10 +255,6 @@ fn pdf_problem(path: &PathBuf) -> &'static str {
     "corrupt"
 }
 
-/// PDF text per page via pdftotext (form-feed separated).
-fn pdf_text_pages(path: &PathBuf) -> Vec<String> {
-    pdf_text_pages_pw(path, None)
-}
 
 fn pdf_text_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<String> {
     let mut cmd = std::process::Command::new("pdftotext");
@@ -503,6 +499,7 @@ fn field(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, 
 /// origin, so a line that fits paints exactly as
 /// before; the status line already carries the
 /// full list boxed at the window foot.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn search_hits_max_w(hits_x: i32, tools_x: i32, gap: i32) -> f64 {
     (tools_x - gap - hits_x).max(0) as f64
 }
@@ -624,7 +621,6 @@ struct Row1Geom {
     ws: Vec<i32>,
 }
 
-const ROW1_NATURAL: [i32; 7] = [52, 62, 40, 40, 84, 44, 44];
 const ROW1_GAPS: [i32; 6] = [6, 6, 6, 12, 8, 6];
 
 fn row1_geom(w: i32, m: &Metrics) -> Row1Geom {
@@ -822,6 +818,7 @@ struct Preview {
     focus: u8, // 0 none, 1 page, 2 search
     edit_anchor: Option<usize>,
     search_hits: Vec<usize>,
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     search_hits_log: Vec<String>,
     // 2026-12-20 audit S13-177/S13-185: a visible search
     // bar + on-page highlights, and an honest PDF state

@@ -1295,7 +1295,20 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::InvalidInput,
             "cannot copy a folder into itself"));
     }
-    if src.is_dir() {
+    // Symlinks are copied as links, never followed
+    // (round-3 audit): following them recursed forever
+    // on a link back to a parent folder, and silently
+    // turned a link into a full content copy.
+    let md = std::fs::symlink_metadata(src)?;
+    if md.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dst)?;
+        #[cfg(not(unix))]
+        std::fs::copy(src, dst).map(|_| ())?;
+        return Ok(());
+    }
+    if md.is_dir() {
         std::fs::create_dir_all(dst)?;
         for e in std::fs::read_dir(src)?.flatten() {
             copy_recursive(&e.path(), &dst.join(e.file_name()))?;
@@ -1314,7 +1327,10 @@ fn dir_stats(path: &Path) -> (u64, u64) {
         for e in rd.flatten() {
             count += 1;
             let p = e.path();
-            if p.is_dir() {
+            // Never follow symlinks: a link to a parent
+            // folder made Get Info / transfer sizing
+            // recurse until the stack overflowed.
+            if p.is_dir() && !p.is_symlink() {
                 let (b, c) = dir_stats(&p);
                 bytes += b;
                 count += c;
@@ -1759,6 +1775,12 @@ fn copy_progress(
     use std::io::{Read, Write};
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+    }
+    if src.is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dst)?;
+        return Ok(());
     }
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
@@ -5963,6 +5985,57 @@ impl Files {
         ctx.restore().unwrap();
     }
 
+    /// Empty-state next step shared by every view
+    /// (round-3: only icon view had it; list/gallery/
+    /// column were a bare caption). Plain empty folder
+    /// gets hint + New Folder; an empty search gets the
+    /// clear-search hint. (cx, label_y) = centre x and
+    /// the empty-label y; button clamped above status.
+    fn paint_empty_cta(&mut self, ctx: &cairo::Context,
+                       m: &markhor_theme::Metrics,
+                       t: &markhor_theme::Theme,
+                       cx: i32, label_y: i32, area_x: i32,
+                       area_w: i32, bottom: i32) {
+        let plain_empty = !self.in_trash
+            && self.smart_active.is_none()
+            && self.tag_filter.is_none()
+            && self.search_text.is_empty();
+        if plain_empty {
+            markhor_render::draw_text_box(ctx, area_x as f64,
+                (label_y + 26) as f64, area_w as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                if area_w < 300 {
+                    "Drop files here to get started."
+                } else {
+                    "Drop files here, or create a folder to get started."
+                }, true);
+            let bw = 140.min((area_w - 16).max(0));
+            if bw < 60 { return; }
+            let bx = (cx - bw / 2).clamp(area_x + 8,
+                (area_x + area_w - bw - 8).max(area_x + 8));
+            let by = (label_y + 54).min(bottom - 36);
+            if by < label_y + 40 { return; }
+            let (fill, ink) = t.colors.accent_pair();
+            markhor_render::fill_rounded(ctx, bx as f64, by as f64,
+                bw as f64, 28.0, m.control_radius, fill);
+            markhor_render::draw_text_box_vcenter(ctx, bx as f64,
+                by as f64, bw as f64, 28.0, &m.font_family,
+                m.font_size, markhor_render::Weight::Semibold,
+                ink, "New Folder", true);
+            self.hits.push(Hit { x: bx, y: by, w: bw, h: 28,
+                action: "new-folder".into() });
+        } else if !self.search_text.is_empty() && !self.search_running {
+            markhor_render::draw_text_box(ctx, area_x as f64,
+                (label_y + 26) as f64, area_w as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                "Try a different search, or clear it to see everything.", true);
+        }
+    }
+
     fn paint_content(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         let (w, h) = (self.w, self.h);
         let sw = self.sidebar_w;
@@ -5981,25 +6054,8 @@ impl Files {
                 // The empty state carries its next step
                 // (round-2 audit: a bare caption, next action
                 // only in the toolbar/right-click menu).
-                let plain_empty = !self.in_trash
-                    && self.smart_active.is_none()
-                    && self.tag_filter.is_none()
-                    && self.search_text.is_empty();
-                if plain_empty {
-                    markhor_render::draw_text_box(ctx, sw as f64, (ccy + 102) as f64, (w - sw) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Drop files here, or create a folder to get started.", true);
-                    let bw = 140;
-                    let bx = ccx - bw / 2;
-                    // Clamp inside the content area: at
-                    // 800x500 the unclamped button fell under
-                    // the status bar (round-2 shot).
-                    let by = (ccy + 130).min(h - 84).max(gy0 + 8);
-                    let (fill, ink) = t.colors.accent_pair();
-                    markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, 28.0, m.control_radius, fill);
-                    markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, "New Folder", true);
-                    self.hits.push(Hit { x: bx, y: by, w: bw, h: 28, action: "new-folder".into() });
-                } else if !self.search_text.is_empty() && !self.search_running {
-                    markhor_render::draw_text_box(ctx, sw as f64, (ccy + 102) as f64, (w - sw) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Try a different search, or clear it to see everything.", true);
-                }
+                self.paint_empty_cta(ctx, m, t, ccx, ccy + 76,
+                    sw, w - sw, h - 48);
             }
         } else if list_mode {
             // Background only; header + rows are their own nodes.
@@ -6195,6 +6251,8 @@ impl Files {
         let selected_row = selected_in_column.as_ref().and_then(|path| entries.iter().position(|e| &e.path == path));
         if entries.is_empty() && is_final {
             markhor_render::draw_text_box(ctx, x as f64, (top + 18) as f64, col_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &self.empty_label(), true);
+            self.paint_empty_cta(ctx, m, t, x + col_w / 2,
+                top + 18, x, col_w, bottom);
             return;
         }
         let rg = file_row_geom(m);
@@ -6996,6 +7054,8 @@ impl Files {
             let ccy = (top + h) / 2 - 40;
             self.icons.draw_icon(ctx, folder_icon_for_path(&self.dir.clone()), "", (ccx - 32) as f64, ccy as f64, 64.0);
             markhor_render::draw_text_box(ctx, self.sidebar_w as f64, (ccy + 76) as f64, (w - self.sidebar_w) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &self.empty_label(), true);
+            self.paint_empty_cta(ctx, m, t, ccx, ccy + 76,
+                self.sidebar_w, w - self.sidebar_w, h - 48);
         }
     }
 
@@ -7872,7 +7932,15 @@ impl Files {
         self.transfer_into(cut, paths, dest_dir);
     }
     fn transfer_into(&mut self, cut: bool, paths: Vec<PathBuf>, dest_dir: PathBuf) {
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        // symlink_metadata, not exists(): a dangling
+        // symlink is still a real item to paste.
+        let paths: Vec<PathBuf> = paths.into_iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+        if !dest_dir.is_dir() {
+            self.set_status("That destination folder no longer exists");
+            self.draw();
+            return;
+        }
         if paths.is_empty() {
             self.set_status("Nothing to paste");
             self.draw();
@@ -7915,14 +7983,24 @@ impl Files {
                         true
                     } else if copy_progress(src, &target, &d2, &c2).is_ok() {
                         if cut {
-                            if src.is_dir() {
-                                let _ = std::fs::remove_dir_all(src);
+                            // A move whose source could not be
+                            // removed is a copy, not a move:
+                            // report it as not transferred
+                            // instead of claiming success.
+                            if src.is_dir() && !src.is_symlink() {
+                                std::fs::remove_dir_all(src).is_ok()
                             } else {
-                                let _ = std::fs::remove_file(src);
+                                std::fs::remove_file(src).is_ok()
                             }
+                        } else {
+                            true
                         }
-                        true
                     } else {
+                        if target.is_dir() && !target.is_symlink() {
+                            let _ = std::fs::remove_dir_all(&target);
+                        } else {
+                            let _ = std::fs::remove_file(&target);
+                        }
                         false
                     };
                     if ok {
@@ -7961,10 +8039,20 @@ impl Files {
             let ok = if cut {
                 std::fs::rename(src, &target).is_ok()
                     || (copy_recursive(src, &target).is_ok()
-                        && if src.is_dir() { std::fs::remove_dir_all(src).is_ok() } else { std::fs::remove_file(src).is_ok() })
+                        && if src.is_dir() && !src.is_symlink() { std::fs::remove_dir_all(src).is_ok() } else { std::fs::remove_file(src).is_ok() })
             } else {
                 copy_recursive(src, &target).is_ok()
             };
+            if !ok {
+                // No partial debris: a failed copy used to
+                // leave a half-written target behind that
+                // looked like a successful paste.
+                if target.is_dir() && !target.is_symlink() {
+                    let _ = std::fs::remove_dir_all(&target);
+                } else {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
             if ok {
                 pairs.push((src.clone(), target));
             }
@@ -8220,7 +8308,10 @@ impl Files {
     /// path is deliberately not used here). Returns
     /// (success, action performed, items transferred).
     fn xdnd_drop_transfer(&mut self, paths: Vec<PathBuf>, dest: &Path, action: XAction) -> (bool, XAction, usize) {
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        // symlink_metadata, not exists(): a dangling
+        // symlink is still a real item to paste.
+        let paths: Vec<PathBuf> = paths.into_iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
         if paths.is_empty() {
             self.set_status("Drop contained no local files");
             return (false, XAction::Copy, 0);
@@ -10046,6 +10137,8 @@ impl Files {
             let ccy = (top + h) / 2 - 40;
             self.icons.draw_icon(ctx, folder_icon_for_path(&self.dir.clone()), "", (ccx - 32) as f64, ccy as f64, 64.0);
             markhor_render::draw_text_box(ctx, self.sidebar_w as f64, (ccy + 76) as f64, (w - self.sidebar_w) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &self.empty_label(), true);
+            self.paint_empty_cta(ctx, m, t, ccx, ccy + 76,
+                self.sidebar_w, w - self.sidebar_w, h - 48);
             return;
         }
         // v0.0.29: same content clip as the icon grid (a
@@ -12941,6 +13034,33 @@ mod tests {
         assert_eq!(
             tb.view_x0 + tb.view_ws.iter().sum::<i32>(), 980);
         assert_eq!(tb.row2_end, 190 + 446);
+    }
+
+    #[test]
+    fn copy_and_stats_never_follow_symlink_cycles() {
+        let base = std::env::temp_dir().join(format!(
+            "markhor-files-link-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/file.txt"), "hello").unwrap();
+        // Link back to the parent: following it recurses
+        // forever in copy and in dir_stats.
+        std::os::unix::fs::symlink(&src, src.join("sub/loop")).unwrap();
+        std::os::unix::fs::symlink("sub/file.txt",
+            src.join("file-link")).unwrap();
+        let dst = base.join("dst");
+        copy_recursive(&src, &dst).unwrap();
+        assert!(dst.join("sub/loop").is_symlink(),
+            "link copied as a link");
+        assert_eq!(std::fs::read_link(dst.join("sub/loop")).unwrap(), src);
+        assert!(dst.join("file-link").is_symlink());
+        assert_eq!(std::fs::read_to_string(
+            dst.join("sub/file.txt")).unwrap(), "hello");
+        let (bytes, count) = dir_stats(&src);
+        assert!(bytes < 1024 && count < 10,
+            "stats bounded: {} bytes {} items", bytes, count);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

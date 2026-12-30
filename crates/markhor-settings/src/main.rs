@@ -682,6 +682,7 @@ const PAGES: &[(&str, &str, &str, Option<&str>)] = &[
 /// Parent sidebar section of a page (itself when
 /// top-level). Sidebar selection highlights the parent
 /// while a sub-page is open (§4.1).
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn page_parent(id: &str) -> &str {
     PAGES.iter().find(|(p, _, _, _)| *p == id)
         .and_then(|(_, _, _, parent)| *parent)
@@ -694,10 +695,15 @@ fn page_label(id: &str) -> &str {
 }
 
 /// Sidebar row visibility: top-level sections always;
-/// sub-pages only while searching (they are reached
-/// from their parent section otherwise, §4.1/§4.2).
-fn sidebar_visible(id: &str, label: &str, parent: Option<&str>, q: &str) -> bool {
-    page_matches(id, label, q) && (!q.is_empty() || parent.is_none())
+/// sub-pages while searching, and the CURRENT sub-page
+/// expanded under its parent (round-3 audit: About
+/// highlighted "General", so the sidebar never showed
+/// where you actually were). The expanded row carries
+/// the selection; the parent stays unhighlighted.
+fn sidebar_visible(id: &str, label: &str, parent: Option<&str>,
+                   q: &str, current: &str) -> bool {
+    page_matches(id, label, q)
+        && (!q.is_empty() || parent.is_none() || id == current)
 }
 
 /// Sidebar groups (2026-12-30 declutter): a labelled
@@ -725,29 +731,64 @@ fn sidebar_group_gap(id: &str, q: &str) -> i32 {
 /// so at 640 px the wheel stopped 32 px short and
 /// the last rows were visible slivers that could
 /// never be scrolled to or clicked whole).
-fn sidebar_content_h(q: &str, m: &markhor_theme::Metrics) -> i32 {
+fn sidebar_content_h(q: &str, m: &markhor_theme::Metrics, current: &str) -> i32 {
     let mut h = m.spacing_md; // bottom padding below the last row
     for (id, label, _, parent) in PAGES {
-        if sidebar_visible(id, label, *parent, q) {
+        if sidebar_visible(id, label, *parent, q, current) {
             h += sidebar_group_gap(id, q) + sidebar_row_pitch(m);
         }
     }
     h
 }
-fn sidebar_scroll_max(h: i32, q: &str, m: &markhor_theme::Metrics) -> i32 {
-    (sidebar_content_h(q, m) - (h - sidebar_list_top(m))).max(0)
+fn sidebar_scroll_max(h: i32, q: &str, m: &markhor_theme::Metrics, current: &str) -> i32 {
+    (sidebar_content_h(q, m, current) - (h - sidebar_list_top(m))).max(0)
 }
 /// Content-coord y of a sidebar row's top (gaps
 /// included), for Tab scroll-into-view.
-fn sidebar_row_y(id: &str, q: &str, m: &markhor_theme::Metrics) -> Option<i32> {
+fn sidebar_row_y(id: &str, q: &str, m: &markhor_theme::Metrics, current: &str) -> Option<i32> {
     let mut y = 0;
     for (pid, label, _, parent) in PAGES {
-        if !sidebar_visible(pid, label, *parent, q) { continue; }
+        if !sidebar_visible(pid, label, *parent, q, current) { continue; }
         y += sidebar_group_gap(pid, q);
         if *pid == id { return Some(y); }
         y += sidebar_row_pitch(m);
     }
     None
+}
+
+/// Tab order (round-3 audit): the sidebar is ONE Tab
+/// stop — the current (or arrow-focused) page row —
+/// then the page controls. The old order walked all
+/// ~20 sidebar pages before reaching any control.
+/// Up/Down move within the sidebar while it holds
+/// focus (sidebar_arrow_target), Enter opens the page.
+fn settings_tab_order(current: &str, focused: Option<&str>,
+                      hit_actions: &[String]) -> Vec<String> {
+    let sidebar_stop = match focused {
+        Some(f) if f.starts_with("page:") => f.to_string(),
+        _ => format!("page:{}", current),
+    };
+    let mut order = vec!["field:search".to_string(), sidebar_stop];
+    for a in hit_actions {
+        if a.starts_with("page:") || a == "field:search" {
+            continue;
+        }
+        if !order.contains(a) {
+            order.push(a.clone());
+        }
+    }
+    order
+}
+
+/// Arrow-key target inside the sidebar: next/previous
+/// visible page, clamped at the ends (no wrap past
+/// Printers back to Wi-Fi by accident).
+fn sidebar_arrow_target(visible: &[&str], current: &str,
+                        delta: i32) -> Option<String> {
+    let pos = visible.iter().position(|id| *id == current)?;
+    let next = (pos as i32 + delta)
+        .clamp(0, visible.len().saturating_sub(1) as i32);
+    visible.get(next as usize).map(|id| id.to_string())
 }
 
 /// Grouped-card clusters from one content paint's
@@ -1914,9 +1955,9 @@ struct SidebarScrollbar {
     page: i32,
 }
 
-fn sidebar_scrollbar(swd: i32, h: i32, q: &str, off: i32, m: &markhor_theme::Metrics) -> Option<SidebarScrollbar> {
+fn sidebar_scrollbar(swd: i32, h: i32, q: &str, off: i32, m: &markhor_theme::Metrics, current: &str) -> Option<SidebarScrollbar> {
     let view_h = h - sidebar_list_top(m) - 8;
-    let max_off = sidebar_scroll_max(h, q, m);
+    let max_off = sidebar_scroll_max(h, q, m, current);
     if view_h <= 0 || max_off <= 0 {
         return None;
     }
@@ -2317,6 +2358,7 @@ struct ModalGeom {
     search: Option<(i32, i32, i32, i32)>,
     list: (i32, i32, i32, i32),
     preview: (i32, i32, i32, i32),
+    #[allow(dead_code)] // carried data, read by tests/debug paths
     path: Option<(i32, i32, i32, i32)>,
     hint: (i32, i32, i32, i32),
     hint_stacked: bool,
@@ -2597,48 +2639,7 @@ fn cursor_file(theme: &str, name: &str) -> Option<std::path::PathBuf> {
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
 }
 
-/// Downscale a decoded surface to at most `px` on
-/// the long side (identity when already small).
-fn scale_surface(src: &cairo::ImageSurface, px: i32) -> cairo::ImageSurface {
-    let (iw, ih) = (src.width(), src.height());
-    let longest = iw.max(ih);
-    if longest <= px.max(1) || longest <= 0 {
-        return src.clone();
-    }
-    let s = px.max(1) as f64 / longest as f64;
-    let (ow, oh) = (((iw as f64 * s).round() as i32).max(1),
-                    ((ih as f64 * s).round() as i32).max(1));
-    let Ok(out) = cairo::ImageSurface::create(cairo::Format::ARgb32, ow, oh) else {
-        return src.clone();
-    };
-    if let Ok(ctx) = cairo::Context::new(&out) {
-        ctx.scale(s, s);
-        let _ = ctx.set_source_surface(src, 0.0, 0.0);
-        let _ = ctx.paint();
-    }
-    out
-}
 
-/// Cover-fit an image into a rounded rect (the
-/// wallpaper thumbnail/preview paint).
-fn draw_image_cover(ctx: &cairo::Context, surf: &cairo::ImageSurface,
-                    x: f64, y: f64, w: f64, h: f64, radius: f64) {
-    let (iw, ih) = (surf.width() as f64, surf.height() as f64);
-    if iw < 1.0 || ih < 1.0 || w < 1.0 || h < 1.0 {
-        return;
-    }
-    let s = (w / iw).max(h / ih);
-    let dx = x + (w - iw * s) / 2.0;
-    let dy = y + (h - ih * s) / 2.0;
-    let _ = ctx.save();
-    markhor_render::rounded_rect(ctx, x, y, w, h, radius);
-    ctx.clip();
-    ctx.translate(dx, dy);
-    ctx.scale(s, s);
-    let _ = ctx.set_source_surface(surf, 0.0, 0.0);
-    let _ = ctx.paint();
-    let _ = ctx.restore();
-}
 
 // ---- v0.0.214 host-system helpers ----
 // Real backends only. Every failure surfaces the
@@ -4239,16 +4240,6 @@ fn system_report(info: &AboutInfo, t: &Theme) -> String {
 }
 
 
-/// Measured "X — change" button width (v0.0.228:
-/// len*8 underestimated long friendly names and
-/// truncated "Built-in Audio Analog Stereo ·
-/// Speakers — change" to "… — ch…").
-fn change_button_width(ctx: &cairo::Context, label: &str,
-                       m: &markhor_theme::Metrics, max_w: i32) -> i32 {
-    let tw = markhor_render::text_size(ctx, &m.font_family, m.font_size,
-        markhor_render::Weight::Normal, label).0 as i32;
-    (tw + 28).clamp(150, max_w.max(150))
-}
 
 
 // ---- v0.0.231 HostSnap + async dispatch (audit C
@@ -6113,7 +6104,8 @@ impl Settings {
         }
         let q = self.sidebar_query();
         let Some(sb) = sidebar_scrollbar(
-            self.eff_sidebar_w(&m), self.h, &q, self.sidebar_scroll, &m)
+            self.eff_sidebar_w(&m), self.h, &q, self.sidebar_scroll, &m,
+            &self.page.clone())
         else {
             return false;
         };
@@ -6470,7 +6462,8 @@ impl Settings {
         // v0.0.70: clamped at both ends (was
         // clamped only in draw).
         let max_off = sidebar_scroll_max(
-            self.h, &self.sidebar_query(), &self.theme.metrics);
+            self.h, &self.sidebar_query(), &self.theme.metrics,
+            &self.page.clone());
         let step = sidebar_wheel_step(
             &self.theme.metrics);
         self.sidebar_scroll = (self.sidebar_scroll
@@ -6572,10 +6565,10 @@ impl Settings {
         let visible: Vec<usize> = PAGES
             .iter()
             .enumerate()
-            .filter(|(_, (id, label, _, parent))| sidebar_visible(id, label, *parent, &q))
+            .filter(|(_, (id, label, _, parent))| sidebar_visible(id, label, *parent, &q, &self.page))
             .map(|(i, _)| i)
             .collect();
-        let max_scroll = sidebar_scroll_max(h, &q, &m);
+        let max_scroll = sidebar_scroll_max(h, &q, &m, &self.page.clone());
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_scroll);
         // v0.0.180: content scroll clamp against the
         // card viewport (see content_viewport).
@@ -6812,9 +6805,9 @@ impl Settings {
                 let bottom = (y - 3 + bubble_h).min(h);
                 if bottom > top {
                     let clip_top = top - (y - 3);
-                    let selected = page_parent(&self.page) == id;
+                    let selected = self.page == id;
                     let version = common(&move |v: &mut VersionBuilder| {
-                        v.str(id).str(label).str(color).bool(selected).i32(clip_top);
+                        v.str(id).str(label).str(color).bool(selected).i32(clip_top).bool(PAGES[pi].3.is_some());
                     });
                     let node_id = 1000 + pi as u64;
                     specs.push(NodeSpec::new(node_id, Bounds::new(0, top, swd, bottom - top), version));
@@ -6851,7 +6844,7 @@ impl Settings {
         // carries the shown state + offset, so it repaints /
         // moves exactly when either changes and an unchanged
         // frame stays cheap. Painted over the rows.
-        self.frame_sb = sidebar_scrollbar(swd, h, &q, self.sidebar_scroll, &self.theme.metrics);
+        self.frame_sb = sidebar_scrollbar(swd, h, &q, self.sidebar_scroll, &self.theme.metrics, &self.page.clone());
         if let Some(sb) = self.frame_sb {
             let shown = self.scrollbar_shown(&m);
             let off = self.sidebar_scroll;
@@ -7159,7 +7152,7 @@ impl Settings {
             }
             16 => {
                 let max_off = sidebar_scroll_max(self.h,
-                    &self.search.to_lowercase(), m);
+                    &self.search.to_lowercase(), m, &self.page.clone());
                 let fade = (m.spacing_lg.max(0) + 8) as f64;
                 // Sidebar surface is surface@0.65 over background.
                 let bgc = t.colors.c(&t.colors.background);
@@ -7348,7 +7341,7 @@ impl Settings {
             }
             1000..=1999 => {
                 let Some(&(_, pi, y, top)) = self.frame_rows.iter().find(|(nid, _, _, _)| *nid == id) else { return };
-                let (pid, label, color, _) = PAGES[pi];
+                let (pid, label, color, parent) = PAGES[pi];
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
@@ -7364,7 +7357,7 @@ impl Settings {
                 // (white on raw #0a84ff alone is 3.65:1, and
                 // the alpha lightened it further in light mode).
                 let (sel_fill, sel_ink) = t.colors.accent_pair();
-                if page_parent(&self.page) == pid {
+                if self.page == pid {
                     // §4.1 selected row radius 6.
                     markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.radius_sm, sel_fill);
                 }
@@ -7376,6 +7369,8 @@ impl Settings {
                 let tile = m.sidebar_icon_size.clamp(16, 28) as f64;
                 let icon_x = if rail {
                     (nw as f64 - tile) / 2.0
+                } else if parent.is_some() {
+                    row.icon_x + 16.0
                 } else { row.icon_x };
                 let icon_y = row.bubble_y + (row.bubble_h - tile) / 2.0;
                 markhor_render::fill_rounded(ctx, icon_x, icon_y, tile, tile, m.radius_sm, Rgba::rgb(color));
@@ -7388,8 +7383,11 @@ impl Settings {
                     }
                 }
                 if !rail {
-                    let col = if page_parent(&self.page) == pid { sel_ink } else { t.colors.c(&t.colors.text) };
-                    markhor_render::draw_text_box_vcenter(ctx, row.text_x, row.bubble_y, row.text_max_w.max(40.0), row.bubble_h, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, label, false);
+                    let col = if self.page == pid { sel_ink } else { t.colors.c(&t.colors.text) };
+                    // Expanded sub-page row indents under
+                    // its parent section.
+                    let indent = if parent.is_some() { 16.0 } else { 0.0 };
+                    markhor_render::draw_text_box_vcenter(ctx, row.text_x + indent, row.bubble_y, (row.text_max_w - indent).max(40.0), row.bubble_h, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, label, false);
                 }
             }
             2000.. => {
@@ -15595,21 +15593,6 @@ let mut bx = x;
         }
     }
 
-    /// Cached decoded thumbnail, downscaled to at
-    /// most `px` on the long side before caching
-    /// (a full-size wallpaper surface must not stay
-    /// resident). PNG decodes in-process, JPEG etc.
-    /// via the shared ImageMagick thumb cache.
-    fn thumb(&mut self, path: &std::path::Path, px: i32) -> Option<cairo::ImageSurface> {
-        let key = format!("{}@{}", path.display(), px);
-        if let Some(hit) = self.thumb_cache.get(&key) {
-            return hit.clone();
-        }
-        let loaded = markhor_appkit::load_image_cached(path, px)
-            .map(|surf| scale_surface(&surf, px));
-        self.thumb_cache.insert(key, loaded.clone());
-        loaded
-    }
 
     /// Cursor glyph surface for a theme, first
     /// loadable name wins; None -> specimen preview.
@@ -21072,14 +21055,6 @@ fn set_theme_color(t: &mut Theme, key: &str, hex: &str) -> bool {
     true
 }
 
-fn expand_home(s: &str) -> std::path::PathBuf {
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return std::path::PathBuf::from(home).join(rest);
-        }
-    }
-    std::path::PathBuf::from(s)
-}
 
 fn preset_slug(name: &str) -> String {
     let mut out = String::new();
@@ -21729,23 +21704,17 @@ fn main() {
                 } else if settings.capture.is_some() {
                     settings.handle_capture_key(e.detail, u16::from(e.state));
                 } else if is_tab_key && u16::from(e.state) & (4 | 64) == 0 {
-                    // v0.0.20 Tab / Shift+Tab over sidebar + page controls.
-                    // Every filtered page, not only the rows
-                    // currently painted (18 pages were
-                    // unreachable by Tab), then page controls.
-                    let q = settings.search.to_lowercase();
-                    let mut order: Vec<String> = vec!["field:search".into()];
-                    for (id, label, _, _) in PAGES.iter()
-                        .filter(|(id, label, _, parent)| sidebar_visible(id, label, *parent, &q))
-                    {
-                        let _ = label;
-                        order.push(format!("page:{}", id));
-                    }
-                    for hh in &settings.hits {
-                        if hh.action.starts_with("page:")
-                            || hh.action == "field:search" { continue; }
-                        if !order.contains(&hh.action) { order.push(hh.action.clone()); }
-                    }
+                    // Tab / Shift+Tab: search, ONE sidebar
+                    // stop, then page controls (round-3:
+                    // ~20 sidebar rows before any control
+                    // made keyboard use impractical).
+                    // Up/Down move inside the sidebar.
+                    let hit_actions: Vec<String> = settings.hits
+                        .iter().map(|hh| hh.action.clone()).collect();
+                    let order = settings_tab_order(
+                        &settings.page.clone(),
+                        settings.focused.as_deref(),
+                        &hit_actions);
                     if !order.is_empty() {
                         let cur = settings.focused.as_ref().and_then(|f| order.iter().position(|a| a == f));
                         let backwards = u16::from(e.state) & 1 != 0;
@@ -21760,7 +21729,7 @@ fn main() {
                             // Scroll the focused row into view.
                             let q2 = settings.search.to_lowercase();
                             let mm = settings.theme.metrics.clone();
-                            if let Some(row_y) = sidebar_row_y(pid, &q2, &mm) {
+                            if let Some(row_y) = sidebar_row_y(pid, &q2, &mm, &settings.page.clone()) {
                                 let pitch = sidebar_row_pitch(&mm);
                                 let top = sidebar_list_top(&mm);
                                 let view_h = (settings.h - top).max(pitch);
@@ -21770,7 +21739,7 @@ fn main() {
                                     settings.sidebar_scroll = row_y + pitch - view_h;
                                 }
                                 settings.sidebar_scroll = settings.sidebar_scroll
-                                    .clamp(0, sidebar_scroll_max(settings.h, &q2, &mm));
+                                    .clamp(0, sidebar_scroll_max(settings.h, &q2, &mm, &settings.page.clone()));
                             }
                         }
                         if action == "field:search" {
@@ -21779,6 +21748,59 @@ fn main() {
                             settings.focus_search = false;
                             settings.draw();
                         }
+                    }
+                } else if u16::from(e.state) & (4 | 64) == 0
+                    && settings.focused.as_deref()
+                        .map(|a| a.starts_with("page:"))
+                        .unwrap_or(false)
+                    && matches!(settings.key_decode(e.detail, 0),
+                        Some(markhor_appkit::Key::Up
+                            | markhor_appkit::Key::Down))
+                {
+                    // Arrow navigation inside the sidebar
+                    // (its single Tab stop): move focus,
+                    // scroll into view, Enter opens.
+                    let delta = if settings.key_decode(e.detail, 0)
+                        == Some(markhor_appkit::Key::Down) { 1 } else { -1 };
+                    let q = settings.search.to_lowercase();
+                    let cur_page = settings.page.clone();
+                    let visible: Vec<&str> = PAGES.iter()
+                        .filter(|(id, label, _, parent)|
+                            sidebar_visible(id, label, *parent, &q, &cur_page))
+                        .map(|(id, _, _, _)| *id)
+                        .collect();
+                    let focused_page = settings.focused.clone()
+                        .and_then(|f| f.strip_prefix("page:")
+                            .map(|p| p.to_string()))
+                        .unwrap_or_else(|| cur_page.clone());
+                    if let Some(target) = sidebar_arrow_target(
+                        &visible, &focused_page, delta)
+                    {
+                        let action = format!("page:{}", target);
+                        println!("FOCUS app=settings action={}", action);
+                        settings.focused = Some(action);
+                        let mm = settings.theme.metrics.clone();
+                        if let Some(row_y) = sidebar_row_y(
+                            &target, &q, &mm, &cur_page)
+                        {
+                            let pitch = sidebar_row_pitch(&mm);
+                            let top = sidebar_list_top(&mm);
+                            let view_h = (settings.h - top).max(pitch);
+                            if row_y < settings.sidebar_scroll {
+                                settings.sidebar_scroll = row_y;
+                            } else if row_y + pitch
+                                > settings.sidebar_scroll + view_h
+                            {
+                                settings.sidebar_scroll =
+                                    row_y + pitch - view_h;
+                            }
+                            settings.sidebar_scroll = settings
+                                .sidebar_scroll.clamp(0,
+                                    sidebar_scroll_max(
+                                        settings.h, &q, &mm, &cur_page));
+                        }
+                        settings.focus_search = false;
+                        settings.draw();
                     }
                 } else if is_enter_key
                     && u16::from(e.state) & (4 | 64) == 0
@@ -22643,34 +22665,56 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         assert_eq!(sidebar_list_top(&m), 64);
         assert_eq!(sidebar_row_pitch(&m), 34);
-        assert_eq!(sidebar_content_h("", &m), 748);
-        assert_eq!(sidebar_scroll_max(640, "", &m), 172);
-        assert_eq!(sidebar_scroll_max(620, "", &m), 192);
+        assert_eq!(sidebar_content_h("", &m, "wifi"), 748);
+        assert_eq!(sidebar_scroll_max(640, "", &m, "wifi"), 172);
+        assert_eq!(sidebar_scroll_max(620, "", &m, "wifi"), 192);
         // Last row fully reachable at max scroll.
-        let last_y = sidebar_row_y("printers", "", &m).unwrap();
+        let last_y = sidebar_row_y("printers", "", &m, "wifi").unwrap();
         assert_eq!(last_y, 702);
         let bottom_at_max = sidebar_list_top(&m) + last_y
-            - sidebar_scroll_max(640, "", &m) + sidebar_bubble_h(&m);
+            - sidebar_scroll_max(640, "", &m, "wifi") + sidebar_bubble_h(&m);
         assert!(bottom_at_max <= 640 - 12,
             "last row bottom {bottom_at_max} past viewport");
         // Scrollbar max == wheel max (same source).
-        let sb = sidebar_scrollbar(220, 620, "", 0, &m).unwrap();
-        assert_eq!(sb.max_off, sidebar_scroll_max(620, "", &m));
+        let sb = sidebar_scrollbar(220, 620, "", 0, &m, "wifi").unwrap();
+        assert_eq!(sb.max_off, sidebar_scroll_max(620, "", &m, "wifi"));
         assert_eq!((sb.track_x, sb.track_y, sb.track_h), (210, 64, 548));
         assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page),
                    (64, 405, 192, 548));
-        let end = sidebar_scrollbar(220, 620, "", 192, &m).unwrap();
+        let end = sidebar_scrollbar(220, 620, "", 192, &m, "wifi").unwrap();
         assert_eq!(end.thumb_y + end.thumb_h, 64 + 548);
         // Tall window: everything fits, no thumb.
-        assert!(sidebar_scrollbar(220, 900, "", 0, &m).is_none());
+        assert!(sidebar_scrollbar(220, 900, "", 0, &m, "wifi").is_none());
         // Search: flat list, no group gaps.
         assert_eq!(sidebar_group_gap("general", "gen"), 0);
-        assert!(sidebar_content_h("printer", &m) < 200);
+        assert!(sidebar_content_h("printer", &m, "wifi") < 200);
         // Drag/track math (shared appkit helpers).
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(220, 156, 64, 552, 313, 420), 0);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 156, 64, 552, 313, 420), 420);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(600, 64, 552, 0, 420, 552, false), 420);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(340, 64, 552, 0, 420, 552, true), 210);
+    }
+
+    #[test]
+    fn tab_order_one_sidebar_stop_and_arrows() {
+        let hits: Vec<String> = ["page:wifi", "field:search",
+            "toggle:dark", "slider:size", "toggle:dark"]
+            .iter().map(|s| s.to_string()).collect();
+        let order = settings_tab_order("about", None, &hits);
+        assert_eq!(order, vec!["field:search", "page:about",
+            "toggle:dark", "slider:size"]);
+        // Arrow-focused page stays the sidebar stop.
+        let order = settings_tab_order("about",
+            Some("page:general"), &hits);
+        assert_eq!(order[1], "page:general");
+        let visible = ["wifi", "bluetooth", "network"];
+        assert_eq!(sidebar_arrow_target(&visible, "wifi", 1)
+            .as_deref(), Some("bluetooth"));
+        assert_eq!(sidebar_arrow_target(&visible, "wifi", -1)
+            .as_deref(), Some("wifi"), "clamped at top");
+        assert_eq!(sidebar_arrow_target(&visible, "network", 1)
+            .as_deref(), Some("network"), "clamped at bottom");
+        assert_eq!(sidebar_arrow_target(&visible, "about", 1), None);
     }
 
     #[test]
@@ -23456,10 +23500,16 @@ mod tests {
         }
         // Sidebar: sub-pages hidden until searching.
         assert!(!sidebar_visible("theme-editor", "Theme Editor",
-            Some("appearance"), ""));
+            Some("appearance"), "", "wifi"));
         assert!(sidebar_visible("theme-editor", "Theme Editor",
-            Some("appearance"), "theme"));
-        assert!(sidebar_visible("wifi", "Wi-Fi", None, ""));
+            Some("appearance"), "theme", "wifi"));
+        assert!(sidebar_visible("wifi", "Wi-Fi", None, "", "wifi"));
+        // Current sub-page expands under its parent so
+        // About highlights About, not General.
+        assert!(sidebar_visible("about", "About",
+            Some("general"), "", "about"));
+        assert!(!sidebar_visible("about", "About",
+            Some("general"), "", "general"));
     }
 
     #[test]

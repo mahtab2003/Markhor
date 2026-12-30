@@ -325,6 +325,7 @@ fn normalize_deg(deg: i32) -> i32 {
 
 /// Centre-crop rectangle of `aspect` inside the displayed image
 /// rect (x, y, w, h) — the Edit panel's crop overlay geometry.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn centre_crop_rect(rect: (f64, f64, f64, f64), aspect: (u32, u32)) -> (f64, f64, f64, f64) {
     let (x, y, w, h) = rect;
     let target = aspect.0 as f64 / aspect.1 as f64;
@@ -445,6 +446,7 @@ fn crop_rect_from_anchor(anchor: (f64, f64), cur: (f64, f64), min_w: f64, min_h:
 
 /// The crop rect currently shown in the overlay, as fractions:
 /// the free rect if set, else the preset's centre rect.
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn effective_crop_rect(preset: Option<(u32, u32)>, free: Option<CropRect>, img: (f64, f64, f64, f64)) -> Option<CropRect> {
     if let Some(r) = free {
         return Some(r);
@@ -1646,6 +1648,7 @@ fn load_history_db(file: &Path) -> (HistoryDb, bool) {
 }
 
 /// Entries-only view (tests / corrupt checks).
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn load_history_store(file: &Path) -> (HistoryStore, bool) {
     let (db, corrupt) = load_history_db(file);
     (db.photos, corrupt)

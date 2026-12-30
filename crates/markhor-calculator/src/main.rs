@@ -74,6 +74,7 @@ impl P {
         }
     }
 }
+#[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
 fn eval(expr:&str,deg:bool)->Option<f64>{ eval_ans(expr,deg,None) }
 
 // --- Programmer mode (Phase 4, §6.2): integer arithmetic in

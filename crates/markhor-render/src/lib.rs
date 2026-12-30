@@ -3977,6 +3977,7 @@ impl IconCache {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
     fn candidate_paths(&self, name: &str) -> Vec<std::path::PathBuf> {
         self.candidate_paths_tagged(name)
             .into_iter()

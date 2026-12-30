@@ -982,16 +982,7 @@ impl Compositor {
         (fresh, area)
     }
 
-    /// Picture of a window's current pixmap (Mission Deck thumbnails).
-    pub fn window_picture(&mut self, conn: &Conn, win: Window) -> Option<(render::Picture, u16, u16)> {
-        let geo = markhor_x11::geometry(conn, win)?;
-        let (pic, _) = self.picture_for(conn, win, geo.width, geo.height, geo.depth)?;
-        Some((pic, geo.width, geo.height))
-    }
 
-    pub fn overlay_picture(&self) -> render::Picture {
-        self.overlay_picture
-    }
 }
 
 fn collect_tree(
