@@ -5,9 +5,31 @@
 //!   markhorctl wm space <n>|space-next|space-prev
 //!   markhorctl notify center|clear
 //!   markhorctl launcher launchpad|spotlight|hide
-//!   markhorctl theme get|set-mode <light|dark|high-contrast>|set-accent <#hex>
+//!   markhorctl theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>
 //!   markhorctl session status|logout
 //!   markhorctl probes
+
+fn usage() -> ! {
+    eprintln!("usage: markhorctl <wm|notify|launcher|theme|session|probes|version> ...");
+    eprintln!("  wm tile left|right|top|bottom|minimise|zoom|fullscreen|close|mission-control|stage-manager|space <n>|space-next|space-prev");
+    eprintln!("  theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>");
+    std::process::exit(2);
+}
+
+/// R32: arguments were passed through unvalidated —
+/// `theme set-mode darkk` (and the documented but
+/// nonexistent `high-contrast`) silently switched to
+/// Light while printing ok, `wm space banana` jumped to
+/// Place 1, `set-accent red` saved a non-colour. A CLI
+/// must refuse what it cannot do, by name.
+fn valid_mode(m: &str) -> bool { matches!(m, "light" | "dark" | "auto") }
+fn valid_accent(h: &str) -> bool {
+    h.len() == 7 && h.starts_with('#')
+        && h[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+fn valid_tile(s: &str) -> bool {
+    matches!(s, "left" | "right" | "top" | "bottom")
+}
 
 fn print(resp: Result<serde_json::Value, std::io::Error>) {
     match resp {
@@ -28,10 +50,28 @@ fn main() {
     match (get(0), get(1)) {
         (Some("wm"), Some(cmd)) => {
             let req = match cmd {
-                "tile" => serde_json::json!({"cmd": "tile", "side": get(2).unwrap_or("left")}),
-                "mission-control" => serde_json::json!({"cmd": "mission-control"}),
-                "space" => serde_json::json!({"cmd": "space", "index": get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)}),
-                other => serde_json::json!({"cmd": other}),
+                "tile" => {
+                    let side = get(2).unwrap_or_else(|| usage());
+                    if !valid_tile(side) {
+                        eprintln!("markhorctl: tile side must be left|right|top|bottom, got {:?}", side);
+                        std::process::exit(2);
+                    }
+                    serde_json::json!({"cmd": "tile", "side": side})
+                }
+                "space" => {
+                    let idx: u32 = get(2).and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage());
+                    serde_json::json!({"cmd": "space", "index": idx})
+                }
+                "minimise" | "zoom" | "fullscreen" | "close"
+                | "mission-control" | "stage-manager"
+                | "space-next" | "space-prev" | "show-desktop" => {
+                    serde_json::json!({"cmd": cmd})
+                }
+                other => {
+                    eprintln!("markhorctl: unknown wm command {:?}", other);
+                    usage();
+                }
             };
             print(markhor_ipc::call("wm", &req));
         }
@@ -41,7 +81,7 @@ fn main() {
         (Some("notify"), Some("clear")) => {
             print(markhor_ipc::call("notify", &serde_json::json!({"cmd": "clear-history"})));
         }
-        (Some("launcher"), Some(cmd)) => {
+        (Some("launcher"), Some(cmd @ ("launchpad" | "spotlight" | "hide"))) => {
             print(markhor_ipc::call("launcher", &serde_json::json!({"cmd": cmd})));
         }
         (Some("theme"), Some("get")) => {
@@ -57,9 +97,13 @@ fn main() {
             );
         }
         (Some("theme"), Some("set-mode")) => {
-            let mode = get(2).unwrap_or("light");
+            let mode = get(2).unwrap_or_else(|| usage());
+            if !valid_mode(mode) {
+                eprintln!("markhorctl: mode must be light|dark|auto, got {:?}", mode);
+                std::process::exit(2);
+            }
             match markhor_theme::Theme::set_mode(mode) {
-                Ok(()) => println!("{{\"ok\": true, \"mode\": \"{}\"}}", mode),
+                Ok(()) => println!("{}", serde_json::json!({"ok": true, "mode": mode})),
                 Err(e) => {
                     eprintln!("markhorctl: {}", e);
                     std::process::exit(1);
@@ -67,19 +111,23 @@ fn main() {
             }
         }
         (Some("theme"), Some("set-accent")) => {
-            let hex = get(2).unwrap_or("#0071e3");
+            let hex = get(2).unwrap_or_else(|| usage());
+            if !valid_accent(hex) {
+                eprintln!("markhorctl: accent must be #rrggbb, got {:?}", hex);
+                std::process::exit(2);
+            }
             let mut t = markhor_theme::Theme::load();
             t.colors.accent = hex.to_string();
             t.colors.selection = hex.to_string();
             match t.save() {
-                Ok(()) => println!("{{\"ok\": true, \"accent\": \"{}\"}}", hex),
+                Ok(()) => println!("{}", serde_json::json!({"ok": true, "accent": hex})),
                 Err(e) => {
                     eprintln!("markhorctl: {}", e);
                     std::process::exit(1);
                 }
             }
         }
-        (Some("session"), Some(cmd)) => {
+        (Some("session"), Some(cmd @ ("status" | "logout"))) => {
             let confirmed = args.iter().any(|a| a == "--yes" || a == "yes");
             print(markhor_ipc::call("session", &serde_json::json!({"cmd": cmd, "confirmed": confirmed})));
         }
@@ -128,15 +176,32 @@ fn main() {
                 serde_json::to_string_pretty(&markhor_core::probe::all()).unwrap_or_default()
             );
         }
-        (Some("version"), _) | (None, _) => {
+        (Some("version" | "--version" | "-V"), _) => {
             println!("markhorctl {} (Markhor)", markhor_core::version());
-            if args.is_empty() {
-                println!("usage: markhorctl <wm|notify|launcher|theme|session|probes> ...");
-            }
+        }
+        (Some("--help" | "-h" | "help"), _) | (None, _) => {
+            println!("markhorctl {} (Markhor)", markhor_core::version());
+            println!("usage: markhorctl <wm|notify|launcher|theme|session|probes|version> ...");
+            println!("  wm tile left|right|top|bottom|minimise|zoom|fullscreen|close|mission-control|stage-manager|space <n>|space-next|space-prev");
+            println!("  theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>");
         }
         _ => {
-            eprintln!("markhorctl: unknown command; try: wm, notify, launcher, theme, session, probes");
-            std::process::exit(2);
+            eprintln!("markhorctl: unknown command");
+            usage();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn argument_validation() {
+        assert!(valid_mode("dark") && valid_mode("auto"));
+        assert!(!valid_mode("darkk") && !valid_mode("high-contrast"));
+        assert!(valid_accent("#0071e3") && valid_accent("#ABCDEF"));
+        assert!(!valid_accent("red") && !valid_accent("#fff")
+            && !valid_accent("#0071e3;rm") && !valid_accent("0071e3"));
+        assert!(valid_tile("left") && !valid_tile("banana"));
     }
 }

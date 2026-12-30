@@ -42,8 +42,25 @@ SPLIT=""
 PLAIN=""
 WORKDIR=""
 TAB_SHELL=""
+SEEN_PATH=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --)
+            # R32: everything after -- is a path, even one
+            # starting with a dash.
+            shift
+            while [ $# -gt 0 ]; do
+                if [ -n "$SEEN_PATH" ]; then
+                    echo "markhor-terminal: only one folder/file may be given" >&2; exit 2
+                fi
+                SEEN_PATH=1
+                if [ -d "$1" ]; then WORKDIR=$1
+                elif [ -f "$1" ]; then WORKDIR=$(dirname -- "$1")
+                else echo "markhor-terminal: no such file or folder: $1" >&2; exit 2; fi
+                shift
+            done
+            break
+            ;;
         --split|--split-horizontal) SPLIT="-h" ;;
         --split-vertical) SPLIT="-v" ;;
         --plain|--no-tmux) PLAIN=1 ;;
@@ -66,6 +83,10 @@ while [ $# -gt 0 ]; do
             exit 2
             ;;
         *)
+            if [ -n "$SEEN_PATH" ]; then
+                echo "markhor-terminal: only one folder/file may be given" >&2; exit 2
+            fi
+            SEEN_PATH=1
             # Positional path (desktop entry %f / "Open Terminal
             # Here"): a folder opens there; a file opens in its
             # containing folder. Anything else is an error, not
@@ -82,6 +103,13 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# R32: --working-directory was never validated (the
+# positional path was): a typo opened xfce4-terminal in
+# $HOME with a cryptic warning, or not at all.
+if [ -n "$WORKDIR" ] && [ ! -d "$WORKDIR" ]; then
+    echo "markhor-terminal: no such folder: $WORKDIR" >&2
+    exit 2
+fi
 [ -n "${MARKHOR_TERMINAL_NO_TMUX:-}" ] && PLAIN=1
 # A split request and --plain contradict; the explicit split wins.
 if [ -n "$SPLIT" ]; then PLAIN=""; unset MARKHOR_TERMINAL_NO_TMUX; fi
@@ -89,7 +117,22 @@ if [ -n "$SPLIT" ]; then PLAIN=""; unset MARKHOR_TERMINAL_NO_TMUX; fi
 # --tab-shell in this window's environment) stay plain.
 [ -n "$PLAIN" ] && export MARKHOR_TERMINAL_NO_TMUX=1
 
-if command -v zsh >/dev/null 2>&1; then
+# R32: terminal.toml `shell = "/usr/bin/fish"` — the
+# user's chosen shell wins over the styled zsh/bash
+# default (Xfce-grade customisation). Only an explicit
+# key; $SHELL alone does not override the styled shell.
+TCFG_EARLY="${XDG_CONFIG_HOME:-$HOME/.config}/markhor/terminal.toml"
+USER_SHELL=""
+if [ -f "$TCFG_EARLY" ]; then
+    USER_SHELL=$(sed -n 's/^[[:space:]]*shell[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TCFG_EARLY" | head -n 1)
+fi
+RC=""
+if [ -n "$USER_SHELL" ] && [ -x "$USER_SHELL" ]; then
+    case "$(basename "$USER_SHELL")" in
+        bash|zsh|fish) SHELL_CMD="$USER_SHELL -i" ;;
+        *) SHELL_CMD="$USER_SHELL" ;;
+    esac
+elif command -v zsh >/dev/null 2>&1; then
     ZDOTDIR=/usr/share/markhor/shell
     # Development fallback (uninstalled tree).
     [ -f "$ZDOTDIR/.zshrc" ] || ZDOTDIR="$(dirname "$0")/../../assets/shell"
@@ -110,7 +153,18 @@ CONF=/usr/share/markhor/terminal/markhor.tmux.conf
 # tmux fell back to its stock green status bar.
 case "$CONF" in /*) ;; *) CONF="$PWD/$CONF" ;; esac
 case "${ZDOTDIR:-}" in ""|/*) ;; *) ZDOTDIR="$PWD/$ZDOTDIR"; export ZDOTDIR ;; esac
-case "${RC:-}" in ""|/*) ;; *) RC="$PWD/$RC"; SHELL_CMD="bash --rcfile $RC -i" ;; esac
+case "${RC:-}" in ""|/*) ;; *) RC="$PWD/$RC" ;; esac
+# R32: quote every path embedded in a command string.
+# CONF and the bash rcfile were interpolated unquoted
+# into the tmux command xfce4-terminal parses, so an
+# install/dev tree under a path with spaces broke
+# splits and styling silently.
+sq() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+if [ -n "$RC" ]; then
+    SHELL_CMD="bash --rcfile '$(sq "$RC")' -i"
+fi
+QCONF=$(sq "$CONF")
+QSHELL=$(sq "$SHELL_CMD")
 
 # --- New-tab shell (xfce4-terminal custom command) ---
 # Runs INSIDE the new tab: no window of its own. Same tmux
@@ -130,12 +184,11 @@ if [ -n "$TAB_SHELL" ]; then
         fi
         unset TMUX TMUX_PANE
         # shellcheck disable=SC2086
-        exec tmux -L markhor -f "$CONF" new-session -s "markhor-term-$$" -c "$STARTDIR" $SHELL_CMD \; set-option -g default-command "$SHELL_CMD"
+        exec tmux -L markhor -f "$CONF" new-session -s "markhor-term-$$" -c "$STARTDIR" "$SHELL_CMD" \; set-option -g default-command "$SHELL_CMD"
     fi
     # --plain window, or tmux absent (the window already said so
     # on stderr at launch): a plain styled shell in the tab.
-    # shellcheck disable=SC2086
-    exec $SHELL_CMD
+    exec sh -c "exec $SHELL_CMD"
 fi
 
 # Menubar token (terminal.toml show_menubar, default hidden).
@@ -151,9 +204,13 @@ if ! command -v xfce4-terminal >/dev/null 2>&1; then
     for t in x-terminal-emulator gnome-terminal konsole alacritty kitty foot xterm; do
         if command -v "$t" >/dev/null 2>&1; then
             echo "markhor-terminal: xfce4-terminal not installed — opening $t" >&2
-            [ -n "$WORKDIR" ] && cd "$WORKDIR" 2>/dev/null
-            # shellcheck disable=SC2086
-            exec "$t" -e $SHELL_CMD
+            if [ -n "$WORKDIR" ]; then
+                cd "$WORKDIR" || { echo "markhor-terminal: cannot enter $WORKDIR" >&2; exit 1; }
+            fi
+            case "$t" in
+                foot|kitty) exec "$t" sh -c "exec $SHELL_CMD" ;;
+                *) exec "$t" -e sh -c "exec $SHELL_CMD" ;;
+            esac
         fi
     done
     echo "markhor-terminal: no terminal emulator installed (install xfce4-terminal)" >&2
@@ -179,7 +236,14 @@ if [ -f "$TCFG" ]; then
 fi
 if [ -z "$PROFILE" ]; then
     THEME_TOML="${XDG_CONFIG_HOME:-$HOME/.config}/markhor/theme.toml"
-    if [ -f "$THEME_TOML" ] && grep -Eq '^[[:space:]]*mode[[:space:]]*=[[:space:]]*"light"' "$THEME_TOML"; then
+    # R32: mode=auto resolves by the same 07:00-19:00
+    # schedule as the theme (auto_mode_at); before, auto
+    # always got the dark Pro terminal, even at noon on
+    # a light desktop.
+    MODE=""
+    [ -f "$THEME_TOML" ] && MODE=$(sed -n 's/^[[:space:]]*mode[[:space:]]*=[[:space:]]*"\([a-z]*\)".*/\1/p' "$THEME_TOML" | head -n 1)
+    HOUR=$(date +%H); HOUR=${HOUR#0}; [ -n "$HOUR" ] || HOUR=0
+    if [ "$MODE" = light ] || { [ "$MODE" = auto ] && [ "$HOUR" -ge 7 ] && [ "$HOUR" -lt 19 ]; }; then
         PROFILE=basic
     else
         PROFILE=pro
@@ -215,7 +279,7 @@ if [ -z "$PLAIN" ]; then
         SPLIT_PART=""
         if [ -n "$SPLIT" ]; then
             echo "MARKHOR_TERMINAL_SPLIT session=$SESSION dir=$SPLIT"
-            SPLIT_PART=" \\; split-window $SPLIT -c '$QDIR' '$SHELL_CMD' \\; select-pane -t 0"
+            SPLIT_PART=" \\; split-window $SPLIT -c '$QDIR' '$QSHELL' \\; select-pane -t 0"
         else
             echo "MARKHOR_TERMINAL session=$SESSION mode=live-split keys=ctrl+alt+d,ctrl+alt+e"
         fi
@@ -224,7 +288,7 @@ if [ -z "$PLAIN" ]; then
         unset TMUX TMUX_PANE
         # default-command makes live splits (keybindings) open
         # the same styled shell as the first pane.
-        exec xfce4-terminal "$@" --command="tmux -L markhor -f $CONF new-session -s $SESSION -c '$QDIR' '$SHELL_CMD' \\; set-option -g default-command '$SHELL_CMD'$SPLIT_PART"
+        exec xfce4-terminal "$@" --command="tmux -L markhor -f '$QCONF' new-session -s $SESSION -c '$QDIR' '$QSHELL' \\; set-option -g default-command '$QSHELL'$SPLIT_PART"
     fi
     if [ -n "$SPLIT" ]; then
         echo "markhor-terminal: split panes need tmux (not installed) — opening a single pane" >&2
