@@ -1297,8 +1297,11 @@ fn folder_geom(sw: i32, h: i32, folders: usize, off: i32, m: &markhor_theme::Met
         content_h,
         max_off,
         // Thumb painted 6 px wide at the sidebar's
-        // right edge, like the notes-list thumb.
-        track_x: sw - 10,
+        // right edge, like the notes-list thumb: 6 px
+        // thumb + spacing_xs inset (R36: was the literal
+        // sw - 10, which also failed audit-spacing.py —
+        // folder_geom referenced no token directly).
+        track_x: sw - 6 - m.spacing_xs.max(0),
         thumb_y,
         thumb_h,
         page: view_h,
@@ -1372,7 +1375,7 @@ fn list_scrollbar(sw: i32, h: i32, folders: usize, total: usize, off: i32, m: &m
     // Thumb painted 6 px wide at the sidebar's right edge,
     // ending clear of the 1 px sidebar border.
     Some(ListScrollbar {
-        track_x: sw - 10, track_y, track_h, thumb_y, thumb_h,
+        track_x: sw - 6 - m.spacing_xs.max(0), track_y, track_h, thumb_y, thumb_h,
         max_off, page: visible,
     })
 }
@@ -3434,7 +3437,7 @@ impl Notes {
                     let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(
                         ey, track_h, view_units, self.editor_max_scroll, self.scroll);
                     markhor_render::fill_rounded(&ctx, (w - 14) as f64, thumb_y as f64, 6.0,
-                        thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                        thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
             }
             let (words, chars) = self.word_count();

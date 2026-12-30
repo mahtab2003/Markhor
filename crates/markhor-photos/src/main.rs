@@ -3589,7 +3589,7 @@ impl Photos {
         ctx.restore().unwrap();
         if self.albums_scrollbar_shown(m) {
             if let Some(sb) = albums_scrollbar(sw, list_y, view_h, self.albums.len(), off, &self.theme.metrics) {
-                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
         y = list_y + view_h + 6;
@@ -3806,7 +3806,7 @@ impl Photos {
         if show_sb {
             let (thumb_y, thumb_h) = markhor_appkit::scrollbar_thumb(gy, view_h, view_h, max_scroll, scroll);
             self.sb_geom = Some((w - 12, gy, view_h, thumb_y, thumb_h));
-            markhor_render::fill_rounded(ctx, (w - 12) as f64, thumb_y as f64, 8.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.75));
+            markhor_render::fill_rounded(ctx, (w - 12) as f64, thumb_y as f64, 8.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
         }
     }
 
@@ -4361,7 +4361,7 @@ impl Photos {
             }
             if self.hist_scrollbar_shown(m) {
                 if let Some(sb) = hist_scrollbar(px, pw, self.hist_list_y, visible, total, self.hist_scroll, &self.theme.metrics) {
-                    markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                    markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
             }
         }

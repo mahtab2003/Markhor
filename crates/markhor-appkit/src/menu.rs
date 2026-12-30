@@ -749,7 +749,7 @@ impl ContextMenu {
                     }
                 }
                 3 => {
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.45));
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(crate::SCROLLBAR_THUMB_ALPHA));
                 }
                 2 => {
                     let card_alpha = if mg == 0 { 1.0 } else { 0.92 };

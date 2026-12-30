@@ -4349,7 +4349,7 @@ impl Files {
             }
             if self.info_sel_scrollbar_shown(&m) {
                 if let Some(sb) = info_sel_scrollbar(self.info_sel_list_y, paths.len(), self.info_sel_scroll, &self.theme.metrics) {
-                    markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                    markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
             }
             y = self.info_sel_list_y as f64
@@ -4520,7 +4520,7 @@ impl Files {
                 }
                 if self.info_ow_scrollbar_shown(&m) {
                     if let Some(sb) = info_ow_scrollbar(self.info_ow_list_y, apps.len(), self.info_ow_scroll, &self.theme.metrics) {
-                        markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                        markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
                 // The note keeps its old place under the
@@ -6613,7 +6613,7 @@ impl Files {
         ctx.rectangle(cx as f64, cy as f64, cw as f64, ch as f64);
         ctx.clip();
         markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, 8.0, track_h as f64, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.35));
-        markhor_render::fill_rounded(ctx, track_x as f64, thumb_y as f64, 8.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.75));
+        markhor_render::fill_rounded(ctx, track_x as f64, thumb_y as f64, 8.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
         ctx.restore().unwrap();
     }
 
@@ -10385,7 +10385,7 @@ impl Files {
                         }
                         if self.ql_scrollbar_shown(m) {
                             if let Some(sb) = ql_scrollbar(w, h, lines.len(), self.ql_scroll) {
-                                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                             }
                         }
                     }

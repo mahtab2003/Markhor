@@ -1313,7 +1313,7 @@ impl Control {
                             list_scrollbar(&m, w, l, rows.len(), list_scroll) {
                             markhor_render::fill_rounded(ctx, tx as f64, thumb_y as f64,
                                 6.0, thumb_h as f64, m.radius_xs,
-                                secondary.with_alpha(0.7));
+                                secondary.with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                         }
                     }
                     // Password prompt.

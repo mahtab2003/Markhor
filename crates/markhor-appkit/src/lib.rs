@@ -1702,6 +1702,15 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
     hits.push_kind(x, y, w, m.button_height, "volume", HitKind::DividerV);
 }
 
+/// R36: the one scrollbar-thumb alpha. Sites had drifted
+/// to 0.45 (menus/panel), 0.5, 0.7 (most apps) and 0.75
+/// (gutter family): text_secondary blended at 0.7 over the
+/// light surface measures 2.77:1 and at 0.45 only 1.85:1,
+/// under the 3:1 non-text UI floor; 0.8 measures 3.35:1
+/// light / 4.05:1 dark (asserted in tests below). Paint
+/// every thumb `text_secondary.with_alpha(this)`.
+pub const SCROLLBAR_THUMB_ALPHA: f64 = 0.8;
+
 /// v0.0.65 scrollbar thumb geometry: (thumb_y, thumb_h) for a
 /// track at `track_y`/`track_h`, a `view_h` viewport and
 /// `max_scroll` of hidden content at offset `scroll`. The
@@ -2294,6 +2303,27 @@ mod tests {
         // Degenerate screens never produce a 0/negative size.
         let (_, _, w, h) = fit_default_geometry((200, 150), (90, 60, 940, 620), 56, 92, 12);
         assert!(w >= 1 && h >= 1 && w <= 200 && h <= 150);
+    }
+
+    #[test]
+    fn scrollbar_thumb_alpha_meets_non_text_contrast() {
+        // R36: blended text_secondary at SCROLLBAR_THUMB_ALPHA
+        // must clear 3:1 against surface/menu in both builtin
+        // modes (0.7 was 2.77:1 light, menu 0.45 was 1.85:1).
+        for mode in ["light", "dark"] {
+            let c = markhor_theme::Theme::builtin(mode).colors;
+            let fg = c.c(&c.text_secondary);
+            for bg_hex in [&c.surface, &c.menu_background, &c.background] {
+                let bg = c.c(bg_hex);
+                let a = SCROLLBAR_THUMB_ALPHA;
+                let blended = format!("#{:02x}{:02x}{:02x}",
+                    ((fg.0 * a + bg.0 * (1.0 - a)) * 255.0).round() as u8,
+                    ((fg.1 * a + bg.1 * (1.0 - a)) * 255.0).round() as u8,
+                    ((fg.2 * a + bg.2 * (1.0 - a)) * 255.0).round() as u8);
+                let r = markhor_theme::contrast_ratio(&blended, bg_hex);
+                assert!(r >= 3.0, "{mode} thumb {blended} on {bg_hex} = {r:.2}");
+            }
+        }
     }
 
     #[test]

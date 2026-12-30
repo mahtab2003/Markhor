@@ -2356,7 +2356,7 @@ impl Panel {
                     }
                 }
                 3 => {
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.45));
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
                 2 => {
                     // 0.97, not 0.88: at 0.88 the selected sidebar

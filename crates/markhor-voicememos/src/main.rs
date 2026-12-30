@@ -1190,7 +1190,7 @@ impl Memos {
                     if let Some(sb) = list_scrollbar(w, h, list_y, visible.len(), self.scroll, &self.theme.metrics) {
                         markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64,
                             6.0, sb.thumb_h as f64, m.radius_xs,
-                            t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                            t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
                 // Waveform of the selected memo.

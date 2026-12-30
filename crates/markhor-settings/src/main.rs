@@ -7307,7 +7307,7 @@ impl Settings {
                 // geometry with the press hit-test).
                 if self.scrollbar_shown(m) {
                     if let Some(sb) = self.frame_sb {
-                        markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                        markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
             }
@@ -11466,7 +11466,7 @@ let mut bx = x;
                     end_y = y;
                     if self.notif_scrollbar_shown(m) {
                         if let Some(sb) = notif_scrollbar(x, cw, self.h, seen.len(), self.notif_scroll, &self.theme.metrics) {
-                            markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                            markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                         }
                     }
                 }
@@ -15941,7 +15941,7 @@ let mut bx = x;
             if let Some(sb) = modal_scrollbar(&geom, filtered.len(), modal.scroll) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 5.0,
                     sb.thumb_h as f64, m.radius_xs,
-                    t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                    t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
         // Preview pane.
@@ -20976,7 +20976,7 @@ fn run_about_app(id: &str) {
                 if lay.comment_scroll_max > 0 {
                     markhor_render::fill_rounded(&ctx, (w - m.spacing_lg - 2) as f64,
                         thumb_y as f64, 6.0, thumb_h as f64, m.radius_xs,
-                        t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                        t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
             }
             markhor_render::draw_text_box(&ctx, 116.0, lay.version_y as f64, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &version, false);
