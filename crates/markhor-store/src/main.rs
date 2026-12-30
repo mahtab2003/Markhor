@@ -1387,6 +1387,25 @@ fn heading_sub_y(m: &markhor_theme::Metrics) -> i32 {
 
 fn list_row_h(m: &markhor_theme::Metrics) -> i32 { m.large_row_height }
 
+/// R20 keyboard list navigation: next selected index for a
+/// delta (arrows ±1, Page ±view_rows, Home/End extremes via
+/// huge deltas), clamped. None = empty list.
+fn nav_index(cur: Option<usize>, len: usize, delta: i64) -> Option<usize> {
+    if len == 0 { return None; }
+    let base = cur.filter(|&i| i < len).map(|i| i as i64)
+        .unwrap_or(if delta < 0 { len as i64 } else { -1 });
+    Some((base + delta).clamp(0, len as i64 - 1) as usize)
+}
+
+/// Scroll offset revealing row `idx` (minimum move).
+fn reveal_scroll(scroll: i32, idx: usize, view_rows: i32, row_h: i32) -> i32 {
+    let top = idx as i32 * row_h;
+    if top < scroll { top }
+    else if top + row_h > scroll + view_rows.max(1) * row_h {
+        top + row_h - view_rows.max(1) * row_h
+    } else { scroll }
+}
+
 /// (list_y, visible whole rows) per tab — the exact
 /// numbers the three painters use.
 fn list_geometry(tab: Tab, h: i32, m: &markhor_theme::Metrics, detail_reserved: bool) -> (i32, i32) {
@@ -2177,6 +2196,11 @@ impl Store {
                 } else if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).hovered {
                     markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
                 }
+                // R20: keyboard focus ring on the row itself
+                // (Tab/nav landed here invisibly before).
+                if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).focused {
+                    markhor_render::stroke_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                }
                 if vi > skip {
                     markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.45));
                     ctx.rectangle((px + 46) as f64, ry as f64, (pw - 46) as f64, 1.0);
@@ -2362,6 +2386,9 @@ impl Store {
             if ry + row_h < list_y || ry > h - 30 {
                 continue;
             }
+            if self.tracker.state(&self.prev_hits, &format!("app:{}", a.entry.id)).focused {
+                markhor_render::stroke_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+            }
             if self.tracker.state(&self.prev_hits, &format!("app:{}", a.entry.id)).hovered {
                 markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
             }
@@ -2437,6 +2464,9 @@ impl Store {
             let ry = list_y + (vi - skip) as i32 * row_h - (self.scroll % row_h);
             if ry + row_h < list_y || ry > h - 30 {
                 continue;
+            }
+            if self.tracker.state(&self.prev_hits, &format!("pkg:{}", u.name)).focused {
+                markhor_render::stroke_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
             }
             if self.tracker.state(&self.prev_hits, &format!("pkg:{}", u.name)).hovered {
                 markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
@@ -2923,6 +2953,47 @@ impl Store {
                     self.act(&action);
                     return;
                 }
+            }
+        }
+        // R20: arrow/Page/Home/End list navigation. Tab only
+        // ever reached the visible rows' hits, so a keyboard
+        // user could not scroll the 90k catalogue at all.
+        // Down/Up also work from the search field (macOS);
+        // Home/End stay text-cursor keys while typing.
+        if self.confirm.is_none() && self.preview.is_none() && self.detail.is_none() {
+            let m = self.theme.metrics.clone();
+            let (_, view_rows) = list_geometry(self.tab, self.h, &m, self.detail_reserved());
+            let delta = match key {
+                Key::Down => Some(1i64),
+                Key::Up => Some(-1),
+                Key::PageDown => Some(view_rows.max(1) as i64),
+                Key::PageUp => Some(-(view_rows.max(1) as i64)),
+                Key::Home if !self.focus_search => Some(i64::MIN / 2),
+                Key::End if !self.focus_search => Some(i64::MAX / 2),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                let names: Vec<String> = match self.tab {
+                    Tab::Browse => self.visible().iter()
+                        .map(|&i| self.catalogue[i].name.clone()).collect(),
+                    Tab::Installed => self.installed_apps.iter()
+                        .map(|a| a.entry.id.clone()).collect(),
+                    Tab::Updates => self.updates.iter()
+                        .map(|u| u.name.clone()).collect(),
+                };
+                let cur = self.selected.as_ref()
+                    .and_then(|s| names.iter().position(|n| n == s));
+                if let Some(idx) = nav_index(cur, names.len(), delta) {
+                    let name = names[idx].clone();
+                    self.scroll = reveal_scroll(self.scroll, idx, view_rows, list_row_h(&m));
+                    self.tracker.focused = Some(if self.tab == Tab::Installed {
+                        format!("app:{}", name)
+                    } else { format!("pkg:{}", name) });
+                    if self.tab != Tab::Installed { self.selected = Some(name); }
+                    println!("STORE_NAV idx={} total={}", idx, names.len());
+                }
+                self.draw();
+                return;
             }
         }
         if key == Key::Escape {
@@ -3413,6 +3484,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_nav_index_and_reveal() {
+        assert_eq!(nav_index(None, 0, 1), None);
+        assert_eq!(nav_index(None, 10, 1), Some(0));
+        assert_eq!(nav_index(None, 10, -1), Some(9));
+        assert_eq!(nav_index(Some(9), 10, 1), Some(9));
+        assert_eq!(nav_index(Some(3), 10, 5), Some(8));
+        assert_eq!(nav_index(Some(3), 10, i64::MAX / 2), Some(9));
+        assert_eq!(nav_index(Some(99), 10, 1), Some(0));
+        // Reveal: row 20 (h 52) in a 10-row view from top.
+        assert_eq!(reveal_scroll(0, 20, 10, 52), 11 * 52);
+        assert_eq!(reveal_scroll(11 * 52, 20, 10, 52), 11 * 52);
+        assert_eq!(reveal_scroll(11 * 52, 2, 10, 52), 2 * 52);
+    }
 
     #[test]
     fn package_name_and_protected_cascade() {

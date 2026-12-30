@@ -1226,6 +1226,23 @@ fn folder_pitch(m: &markhor_theme::Metrics) -> i32 { m.list_row_height + m.spaci
 /// Search field + Folders header baseline (existing
 /// geometry); the tree starts spacing_xl below it.
 const FOLDER_HEADER_Y: i32 = 54;
+/// R20 large text: the search field grows with font_size
+/// (field_height 28 -> 37 at font 20) but the header sat at
+/// a fixed 54, so the New Folder button (y-6) painted over
+/// the field and the Folders heading (font-20 screenshot).
+/// Header baseline clears field bottom + spacing_xs + the
+/// button's 6px lift; 54 exactly at defaults.
+fn folder_header_y(m: &markhor_theme::Metrics) -> i32 {
+    FOLDER_HEADER_Y.max(14 + m.field_height + m.spacing_xs.max(0) + 6)
+}
+/// Tree top: below the header, and below the New Folder
+/// button's bottom (button_height grows with text too —
+/// at font 20 it overlapped the All Notes row). Both
+/// terms are 78 at defaults.
+fn folder_tree_top(m: &markhor_theme::Metrics) -> i32 {
+    let y = folder_header_y(m);
+    (y + m.spacing_xl).max(y - 6 + m.button_height + m.spacing_xs.max(0))
+}
 /// Divider lead + gap + sort label between the tree
 /// viewport and the first note row (6 + 10 + 22,
 /// existing geometry).
@@ -1258,7 +1275,7 @@ fn notes_header_h(m: &markhor_theme::Metrics) -> i32 {
 fn folder_geom(sw: i32, h: i32, folders: usize, off: i32, m: &markhor_theme::Metrics) -> FolderGeom {
     // All Notes + smart folders + folders + Recently Deleted.
     let rows = folders + 2 + SMART_FOLDERS.len();
-    let top = FOLDER_HEADER_Y + m.spacing_xl;
+    let top = folder_tree_top(m);
     let content_h = rows as i32 * folder_pitch(m);
     // Half the space above the notes-list foot, after
     // the divider/sort header, caps the tree; the
@@ -2567,7 +2584,7 @@ impl Notes {
                 &t,
             );
             // Folders.
-            let mut y = FOLDER_HEADER_Y;
+            let mut y = folder_header_y(&m);
             // v0.0.187: New Folder grows to its
             // measured label (110 floor, right edge
             // sw-14 exact at default); the heading
@@ -2599,7 +2616,7 @@ impl Notes {
                 &m,
                 &t,
             );
-            y += m.spacing_xl;
+            y = folder_tree_top(&m);
             // v0.0.169: the tree scrolls in px inside its
             // capped viewport (folder_geom), clipped;
             // rows outside are skipped, partial rows at
