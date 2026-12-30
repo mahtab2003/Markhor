@@ -76,6 +76,18 @@ fn ensure_dir_once(dir: &std::path::Path, legacy: Option<(&std::path::Path, bool
         }
     }
     let _ = std::fs::create_dir_all(dir);
+    // R34: Markhor's own config/data dirs hold clipboard
+    // history, notification bodies and session state;
+    // the default umask left them 0755 (world-readable
+    // listings + 0644 files). Owner-only, like the
+    // secrets store already was. Best-effort: a dir owned
+    // by someone else just fails the chmod.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dir, std::fs::Permissions::from_mode(0o700));
+    }
     if let Some((old, rewrite)) = legacy {
         migrate_legacy_dir(old, dir, rewrite);
     }
@@ -962,6 +974,15 @@ pub fn preserve_corrupt_bytes(path: &std::path::Path, bytes: &[u8]) {
 /// A crash or a second writer can never leave a torn
 /// file, and concurrent writers never share a temp name.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_atomic_mode(path, text, None)
+}
+
+/// write_atomic with an explicit mode for sensitive
+/// contents (notification history: message bodies/OTPs
+/// were 0644). `None` keeps the replaced file's mode.
+pub fn write_atomic_mode(
+    path: &std::path::Path, text: &str, mode: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -970,16 +991,44 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     }
     static SEQ: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}", std::process::id(), seq));
+    // R34: the temp name is predictable (pid+seq) and
+    // File::create follows symlinks — a pre-planted
+    // symlink at the temp path wrote through to its
+    // target. create_new refuses anything pre-existing;
+    // retry with the next seq on collision.
+    let mut tmp = path.to_path_buf();
+    let mut f = None;
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0);
+        tmp = path.with_extension(format!(
+            "tmp-{}-{}-{}", std::process::id(), seq, nanos));
+        match std::fs::OpenOptions::new()
+            .write(true).create_new(true).open(&tmp)
+        {
+            Ok(file) => { f = Some(file); break; }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut f = f.ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists, "atomic temp name collision"))?;
     let result = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
         // Round-6 audit: the rename replaced the file with
         // the temp's default 0644, silently dropping a
         // user's chmod 600 on a config. Carry the replaced
-        // file's permissions over.
+        // file's permissions over (explicit mode wins).
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(m));
+        } else if let Ok(md) = std::fs::metadata(path) {
+            let _ = f.set_permissions(md.permissions());
+        }
+        #[cfg(not(unix))]
         if let Ok(md) = std::fs::metadata(path) {
             let _ = f.set_permissions(md.permissions());
         }
@@ -1514,13 +1563,34 @@ pub mod hw {
             std::time::Duration::from_secs(10),
         ) {
             Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-            Ok(o) => Err(format!("{} {} failed: {}", cmd, args.join(" "),
+            // R34: args.join put the Wi-Fi password (the
+            // arg after "password") into the error string
+            // shown in the UI and logs. Redact it.
+            Ok(o) => Err(format!("{} {} failed: {}", cmd,
+                redact_args(args),
                 String::from_utf8_lossy(&o.stderr).trim().chars().take(160).collect::<String>())),
             Err(e) => Err(format!("{} not available: {}", cmd, e)),
         }
     }
     fn exists(cmd: &str) -> bool {
         crate::which(cmd)
+    }
+
+    /// Args for an error message, with the value after a
+    /// "password" keyword masked. Pure.
+    pub fn redact_args(args: &[&str]) -> String {
+        let mut out: Vec<&str> = Vec::with_capacity(args.len());
+        let mut mask_next = false;
+        for a in args {
+            if mask_next {
+                out.push("***");
+                mask_next = false;
+            } else {
+                out.push(a);
+                mask_next = *a == "password";
+            }
+        }
+        out.join(" ")
     }
 
     pub fn wifi_list() -> Vec<WifiNetwork> {
@@ -3005,6 +3075,39 @@ pub mod apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r34_redaction_and_atomic_tmp_symlink() {
+        assert_eq!(
+            hw::redact_args(&["device", "wifi", "connect", "Home",
+                             "password", "hunter2"]),
+            "device wifi connect Home password ***");
+        // Pre-planted symlink at a predictable temp name
+        // must not be written through.
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-r34-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        let path = dir.join("cfg.toml");
+        // A symlink AT the destination is replaced by the
+        // rename, never written through; the temp name is
+        // unpredictable (pid+seq+nanos) and create_new.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_atomic_mode(&path, "secret", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap()
+                .permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn config_dir_ends_with_markhor() {

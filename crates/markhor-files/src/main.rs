@@ -1294,6 +1294,26 @@ fn clip_write(cut: bool, paths: &[PathBuf]) {
 
 /// A name that does not collide in `dir`: "x", "x copy",
 /// "x copy 2", ... (Minder's duplicate naming).
+/// R34: a connect-to-server URL may carry credentials
+/// (smb://user:pass@host/share); logs and the status
+/// line must never show the password. Pure.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    let user = userinfo.split(':').next().unwrap_or("");
+    let tail = &rest[authority.len()..];
+    if userinfo.contains(':') {
+        format!("{}://{}:***@{}{}", scheme, user, host, tail)
+    } else {
+        url.to_string()
+    }
+}
+
 fn unique_name(dir: &Path, name: &str) -> String {
     // R14: symlink_metadata, not exists() — a dangling
     // symlink still owns its name; copying onto it would
@@ -1593,7 +1613,7 @@ fn mime_of(path: &Path) -> String {
         return m.into();
     }
     let mut fc = std::process::Command::new("file");
-    fc.args(["--mime-type", "-b"]).arg(path);
+    fc.args(["--mime-type", "-b", "--"]).arg(path);
     if let Some(out) = run_timed(fc, 2) {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3747,11 +3767,17 @@ impl Files {
         std::thread::spawn(move || {
             let mut cmd = if has_zip {
                 let mut c = std::process::Command::new("zip");
-                c.args(["-r", "-q"]).arg(&out).args(&names);
+                // R34: member names are bare filenames; one
+                // named like an option (-d, --checkpoint-
+                // action=exec=... for tar) was parsed as a
+                // flag. ./ prefix makes every name a path.
+                c.args(["-r", "-q"]).arg(&out)
+                    .args(names.iter().map(|n| format!("./{}", n)));
                 c
             } else {
                 let mut c = std::process::Command::new("tar");
-                c.arg("czf").arg(&out).args(&names);
+                c.arg("czf").arg(&out)
+                    .args(names.iter().map(|n| format!("./{}", n)));
                 c
             };
             cmd.current_dir(&parent);
@@ -8467,10 +8493,10 @@ impl Files {
                 JobDone::Connect { url, edit, result } => match result {
                     Ok(_) => {
                         self.set_status(format!("Connected to {} — see Locations", url));
-                        println!("FILES_CONNECT_OK url={}", url);
+                        println!("FILES_CONNECT_OK url={}", redact_url(&url));
                     }
                     Err(error) => {
-                        println!("FILES_CONNECT_ERROR url={}", url);
+                        println!("FILES_CONNECT_ERROR url={}", redact_url(&url));
                         self.dialog = Some(Dialog::Prompt { kind: PromptKind::Connect, edit, error });
                     }
                 },
@@ -9965,12 +9991,12 @@ impl Files {
                         // deadline — a dead server used to hang
                         // the whole window. The prompt reopens
                         // with the error on failure (poll_jobs).
-                        println!("FILES_CONNECT url={}", url);
-                        self.set_status(format!("Connecting to {}…", url));
+                        println!("FILES_CONNECT url={}", redact_url(&url));
+                        self.set_status(format!("Connecting to {}…", redact_url(&url)));
                         let tx = self.jobs_tx.clone();
                         std::thread::spawn(move || {
                             let mut c = std::process::Command::new("gio");
-                            c.args(["mount", &url]);
+                            c.args(["mount", "--", &url]);
                             let result = match run_timed(c, 30) {
                                 Some(o) if o.status.success() => Ok(()),
                                 Some(o) => {
@@ -13568,6 +13594,15 @@ mod tests {
         assert!(row_top >= off && row_top + m.list_row_height <= off + g.view_h);
     }
 
+    #[test]
+    #[test]
+    fn r34_redact_url_hides_password() {
+        assert_eq!(redact_url("smb://alex:hunter2@nas/share"),
+                   "smb://alex:***@nas/share");
+        assert_eq!(redact_url("smb://nas/share"), "smb://nas/share");
+        assert_eq!(redact_url("ftp://alex@host/x"),
+                   "ftp://alex@host/x");
+    }
     #[test]
     fn unique_name_keeps_both() {
         let dir = std::env::temp_dir().join(format!("markhor-files-test-{}", std::process::id()));

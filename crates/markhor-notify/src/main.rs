@@ -531,7 +531,9 @@ fn load_history() -> Vec<Notif> {
 
 fn save_history(h: &[Notif]) {
     if let Ok(text) = serde_json::to_string_pretty(h) {
-        let _ = markhor_core::write_atomic(&history_path(), &text);
+        // R34: bodies can hold OTPs/message text — 0600.
+        let _ = markhor_core::write_atomic_mode(
+            &history_path(), &text, Some(0o600));
     }
 }
 
