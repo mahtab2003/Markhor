@@ -2997,6 +2997,7 @@ impl Wm {
                     // (close outermost); left: macOS order.
                     let order = window_controls_order(&m);
                     let square_btn = m.window_controls_style == "square";
+                    let minimal_btn = m.window_controls_style == "minimal";
                     // v0.0.19: hovering ANY traffic light shows
                     // the glyphs on ALL three (drawn vectorially
                     // — no Apple assets); inactive windows keep
@@ -3013,6 +3014,10 @@ impl Wm {
                         markhor_render::set(ctx, col);
                         if square_btn {
                             markhor_render::fill_rounded(ctx, cx - d / 2.0, cy - d / 2.0, d, d, 3.0, col);
+                        } else if minimal_btn {
+                            ctx.set_line_width(1.5);
+                            ctx.arc(cx, cy, d / 2.0 - 0.75, 0.0, std::f64::consts::TAU);
+                            let _ = ctx.stroke();
                         } else {
                             ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
                             let _ = ctx.fill();

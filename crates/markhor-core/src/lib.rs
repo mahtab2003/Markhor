@@ -3276,6 +3276,13 @@ mod tests {
             ("command:markhor-files".to_string(), "Super+e".to_string()),
             ("mission-control".to_string(), "ctrl+alt+m".to_string()),
         ]);
+        // Settings editor format [[custom]] must parse too
+        // (integration 2026-12-30: formats differed).
+        let text2 = "[[custom]]\nkeys = \"ctrl+alt+b\"\naction = \"command\"\ncommand = \"firefox --new-window\"\nlabel = \"Browser\"\n[[custom]]\nkeys = \"super+f\"\naction = \"files\"\nlabel = \"Files\"\n";
+        assert_eq!(keybinds::parse_custom(text2), vec![
+            ("command:firefox --new-window".to_string(), "ctrl+alt+b".to_string()),
+            ("files".to_string(), "super+f".to_string()),
+        ]);
     }
 
     #[test]
@@ -3463,39 +3470,55 @@ pub mod keybinds {
         let mut out = Vec::new();
         let mut keys: Option<String> = None;
         let mut action: Option<String> = None;
-        let mut flush = |keys: &mut Option<String>, action: &mut Option<String>, out: &mut Vec<(String, String)>| {
-            if let (Some(k), Some(a)) = (keys.take(), action.take()) {
+        let mut command: Option<String> = None;
+        // Settings writes [[custom]] keys/action/command/label
+        // (action="command" + separate command=, or a builtin
+        // action id); hand-written [[binding]] uses
+        // action="command:<cmd>". Accept BOTH (2026-12-30
+        // integration: the two agents' formats differed and
+        // Settings-added shortcuts silently never fired).
+        let mut flush = |keys: &mut Option<String>, action: &mut Option<String>,
+                         command: &mut Option<String>, out: &mut Vec<(String, String)>| {
+            let (k, a, c) = (keys.take(), action.take(), command.take());
+            if let (Some(k), Some(a)) = (k, a) {
+                let a = if a == "command" {
+                    match c { Some(cmd) if !cmd.is_empty() => format!("command:{}", cmd),
+                              _ => return }
+                } else { a };
                 if parse_binding(&k).is_some() && !a.is_empty() {
                     out.push((a, k));
                 }
-            } else {
-                keys.take(); action.take();
             }
         };
         for line in text.lines() {
             let line = line.trim();
-            if line == "[[binding]]" {
-                flush(&mut keys, &mut action, &mut out);
+            if line == "[[binding]]" || line == "[[custom]]" {
+                flush(&mut keys, &mut action, &mut command, &mut out);
                 continue;
             }
             if line.starts_with('[') {
-                flush(&mut keys, &mut action, &mut out);
+                flush(&mut keys, &mut action, &mut command, &mut out);
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
                 match k.trim() {
                     "keys" | "key" | "binding" => keys = Some(val),
-                    "action" | "command" => {
-                        action = Some(if k.trim() == "command" && !val.starts_with("command:") {
-                            format!("command:{}", val)
-                        } else { val });
+                    "action" => action = Some(val),
+                    "command" => {
+                        // [[binding]] command = "x" is the whole
+                        // action; [[custom]] command = "x" pairs
+                        // with action = "command" (flush joins).
+                        if action.as_deref() == Some("command") || action.is_none() && command.is_none() {
+                            command = Some(val);
+                            if action.is_none() { action = Some("command".into()); }
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        flush(&mut keys, &mut action, &mut out);
+        flush(&mut keys, &mut action, &mut command, &mut out);
         out
     }
 
@@ -3514,7 +3537,7 @@ pub mod keybinds {
             for line in text.lines() {
                 let line = line.trim();
                 if line.starts_with('[') {
-                    in_custom = line == "[[binding]]";
+                    in_custom = line == "[[binding]]" || line == "[[custom]]";
                     continue;
                 }
                 if in_custom || line.is_empty() || line.starts_with('#') {
@@ -3582,7 +3605,7 @@ pub mod keybinds {
         if let Ok(old) = std::fs::read_to_string(crate::config_file("keybindings.toml")) {
             let mut keep = false;
             for line in old.lines() {
-                if line.trim() == "[[binding]]" {
+                if line.trim() == "[[binding]]" || line.trim() == "[[custom]]" {
                     keep = true;
                 } else if line.trim().starts_with('[') {
                     keep = false;

@@ -497,6 +497,8 @@ struct Panel {
     /// Owner #14: dropdown geometry cache (was: pango
     /// text_size per item on every show/draw/hover hit-test).
     menu_geom_cache: std::cell::RefCell<Option<(u64, (i32, i32, i32, i32, i32))>>,
+    /// Autohide state: true = slid off-edge (2px strip).
+    hidden: bool,
 }
 
 /// Owner 2026-12-30: panel position (Xfce-grade, mac-like
@@ -626,6 +628,9 @@ struct PanelItems {
     clock_seconds: bool,
     clock_24h: bool,
     position: PanelPos,
+    /// panel.toml autohide: bar slides off its edge,
+    /// 2px reveal strip remains (owner item 26).
+    autohide: bool,
 }
 
 fn load_panel_items() -> PanelItems {
@@ -641,6 +646,7 @@ fn load_panel_items() -> PanelItems {
         clock_seconds: get("clock_seconds", false),
         clock_24h: get("clock_24h", true),
         position: PanelPos::parse(v.get("position").and_then(|p| p.as_str())),
+        autohide: get("autohide", false),
     }
 }
 
@@ -776,7 +782,16 @@ impl Panel {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let (sw, sh) = (sw as i32, sh as i32);
         let thick = self.thickness();
-        let (x, y, w, h) = panel_rect(self.pos(), sw, sh, thick);
+        let (mut x, mut y, w, h) = panel_rect(self.pos(), sw, sh, thick);
+        if self.items_cfg.autohide && self.hidden {
+            // Slide off-edge leaving a 2px reveal strip.
+            match self.pos() {
+                PanelPos::Top => y = -(thick - 2),
+                PanelPos::Bottom => y = sh - 2,
+                PanelPos::Left => x = -(thick - 2),
+                PanelPos::Right => x = sw - 2,
+            }
+        }
         if self.menu_win.is_some() {
             self.close_dropdown();
         }
@@ -787,7 +802,12 @@ impl Panel {
                 .width(w.max(1) as u32)
                 .height(h.max(1) as u32),
         );
-        let strut = panel_strut(self.pos(), sw, sh, thick);
+        // Autohide reserves no work area (overlay bar).
+        let strut = if self.items_cfg.autohide {
+            [0u32; 12]
+        } else {
+            panel_strut(self.pos(), sw, sh, thick)
+        };
         let _ = self.conn.change_property32(
             PropMode::REPLACE, self.win, self.atoms.net_wm_strut_partial,
             AtomEnum::CARDINAL, &strut,
@@ -2933,6 +2953,7 @@ fn main() {
         menu_refresh_pending: false,
         apps_rx: None,
         menu_geom_cache: std::cell::RefCell::new(None),
+        hidden: false,
     };
     // Owner #14: keymap snapshot at startup, not on first
     // menu open (measured 76 ms first click vs 4-5 ms after).
@@ -2959,8 +2980,8 @@ fn main() {
             panel.clock = now_clock(&panel.items_cfg);
             last_minute = panel.clock.clone();
             panel.refresh_status();
-            if panel.pos() != old_pos {
-                // Owner 2026-12-30: position applies live.
+            if panel.pos() != old_pos || panel.items_cfg.autohide {
+                // Owner 2026-12-30: position/autohide live.
                 panel.apply_position();
             } else {
                 panel.draw_bar();
@@ -2971,6 +2992,34 @@ fn main() {
         panel.poll_pending();
         panel.poll_caches();
         panel.poll_apps();
+        // Panel autohide tick: show when pointer is in the
+        // bar / at its edge / a menu is open; hide otherwise.
+        if panel.items_cfg.autohide {
+            let show = panel.menu_win.is_some() || panel.confirm.is_some() || {
+                match panel.conn.query_pointer(panel.root).ok()
+                    .and_then(|c| c.reply().ok()) {
+                    Some(r) => {
+                        let (px, py) = (r.root_x as i32, r.root_y as i32);
+                        let (sw, sh) = markhor_x11::screen_size(&panel.conn, panel.screen);
+                        panel.in_bar(px, py) || match panel.pos() {
+                            PanelPos::Top => py <= 2,
+                            PanelPos::Bottom => py >= sh as i32 - 3,
+                            PanelPos::Left => px <= 2,
+                            PanelPos::Right => px >= sw as i32 - 3,
+                        }
+                    }
+                    None => true,
+                }
+            };
+            if show == panel.hidden {
+                panel.hidden = !show;
+                panel.apply_position();
+                println!("PANEL_AUTOHIDE hidden={}", panel.hidden);
+            }
+        } else if panel.hidden {
+            panel.hidden = false;
+            panel.apply_position();
+        }
         panel.apply_pending_menu_refresh();
         if panel.ctx.is_open() {
             panel.ctx.tick(&panel.conn);
