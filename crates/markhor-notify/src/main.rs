@@ -121,6 +121,27 @@ struct Notif {
 /// rich spans), but clients send <b>/<i>/<a> anyway and it
 /// must never show literally. Tags drop, <br> breaks,
 /// entities decode.
+/// R25: bound a notification's fields. A D-Bus sender
+/// could hand over MBs of summary/body/actions, which
+/// landed in banner layout and the history file verbatim.
+fn cap_notif(n: &mut Notif) {
+    let cap = |s: &mut String, max: usize| {
+        if s.chars().count() > max {
+            *s = s.chars().take(max).collect();
+        }
+    };
+    cap(&mut n.app, 128);
+    cap(&mut n.summary, 512);
+    cap(&mut n.body, 4096);
+    cap(&mut n.icon, 512);
+    n.urgency = n.urgency.min(2);
+    n.actions.truncate(8);
+    for (k, v) in &mut n.actions {
+        cap(k, 128);
+        cap(v, 128);
+    }
+}
+
 fn strip_markup(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -487,8 +508,15 @@ fn load_history() -> Vec<Notif> {
     // defaulting then saving over it destroyed the
     // only copy, same as the appkit stores in R4.
     match std::fs::read(history_path()) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(h) => h,
+        Ok(bytes) => match serde_json::from_slice::<Vec<Notif>>(&bytes) {
+            Ok(mut h) => {
+                // R25: corrupt/oversized history loaded
+                // unbounded into the Center. Newest 50,
+                // fields capped, urgency clamped.
+                if h.len() > 50 { h.drain(..h.len() - 50); }
+                for n in &mut h { cap_notif(n); }
+                h
+            }
             Err(_) => {
                 markhor_core::preserve_corrupt_bytes(
                     &history_path(), &bytes);
@@ -512,7 +540,12 @@ fn dnd() -> bool {
     // notify.toml; the window math is markhor-core's, shared
     // with Settings' "active now" line).
     let v = markhor_core::read_toml_json(&markhor_core::config_file("notify.toml"));
-    if v.get("dnd").and_then(|x| x.as_bool()).unwrap_or(false) {
+    // R25: focus_mode="dnd" is DND even if the legacy bool
+    // desynced (Control Hub/Settings already read it so;
+    // banners showed while the DND tile said on).
+    if v.get("dnd").and_then(|x| x.as_bool()).unwrap_or(false)
+        || v.get("focus_mode").and_then(|x| x.as_str()) == Some("dnd")
+    {
         return true;
     }
     let enabled = v.get("focus_schedule_enabled")
@@ -1447,7 +1480,7 @@ impl NotifyService {
             *n
         };
         record_seen_app(app_name);
-        let notif = Notif {
+        let mut notif = Notif {
             id,
             app: if app_name.is_empty() { "App".into() } else { app_name.into() },
             summary: strip_markup(summary),
@@ -1477,6 +1510,7 @@ impl NotifyService {
             suppress_sound: matches!(hints.get("suppress-sound"),
                 Some(zbus::zvariant::Value::Bool(true))),
         };
+        cap_notif(&mut notif);
         let _ = self.tx.send(Msg::New(notif, expire_timeout));
         if let Some(w) = self.wake { w.wake(); }
         id

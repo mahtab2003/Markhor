@@ -76,15 +76,8 @@ fn save_places(places: &[Place], fahrenheit: bool) {
 }
 
 fn place_slug(place: &Place) -> String {
-    // Name alone collided: "Lahore, Pakistan" vs "Lahore
-    // Pakistan", and two same-named places at different
-    // coordinates shared one forecast/alerts cache.
-    let slug: String = place
-        .name
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect();
-    format!("{}-{:.3}-{:.3}", slug, place.lat, place.lon)
+    // Shared with the Weather widget reader (R25).
+    markhor_core::weather_cache_slug(&place.name, place.lat, place.lon)
 }
 
 fn cache_path(place: &Place) -> PathBuf {

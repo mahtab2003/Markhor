@@ -117,6 +117,11 @@ fn date_cmd(fmt: &str) -> String {
 }
 
 fn load_json(path: &std::path::Path) -> serde_json::Value {
+    // R25: a multi-MB corrupt store was read+parsed on
+    // every minute flip. These files are a few KB.
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 4 * 1024 * 1024 {
+        return serde_json::Value::Null;
+    }
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -241,8 +246,9 @@ fn next_event() -> Option<(String, String)> {
 
 /// (location, temp, label, icon, fetched_at) from markhor-weather's
 /// last-good cache for one configured location name.
-fn weather_for(name: &str) -> Option<(String, f64, String, String, i64)> {
-    let slug: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+fn weather_for(name: &str, lat: f64, lon: f64) -> Option<(String, f64, String, String, i64)> {
+    // R25: same slug the Weather app writes (name+lat+lon).
+    let slug = markhor_core::weather_cache_slug(name, lat, lon);
     let cache = markhor_core::home_dir().join(format!(".cache/markhor/weather-{}.json", slug));
     let v = load_json(&cache);
     let fetched_at = v.get("fetched_at").and_then(|f| f.as_i64()).unwrap_or(0);
@@ -258,12 +264,16 @@ fn weather_for(name: &str) -> Option<(String, f64, String, String, i64)> {
 /// Empty when nothing is configured.
 fn weather_all() -> Vec<(String, f64, String, String, i64)> {
     let cfg = markhor_core::read_toml_json(&markhor_core::config_file("weather.toml"));
-    let names: Vec<String> = cfg
+    let names: Vec<(String, f64, f64)> = cfg
         .get("locations")
         .and_then(|l| l.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .filter_map(|p| Some((
+                    p.get("name").and_then(|n| n.as_str())?.to_string(),
+                    p.get("lat").and_then(|n| n.as_f64())?,
+                    p.get("lon").and_then(|n| n.as_f64())?,
+                )))
                 .collect()
         })
         .unwrap_or_default();
@@ -273,7 +283,7 @@ fn weather_all() -> Vec<(String, f64, String, String, i64)> {
     let fahrenheit = cfg.get("fahrenheit")
         .and_then(|v| v.as_bool()).unwrap_or(false);
     // No hard-coded city: unconfigured shows the widget empty state.
-    names.iter().filter_map(|n| weather_for(n))
+    names.iter().filter_map(|(n, lat, lon)| weather_for(n, *lat, *lon))
         .map(|(name, temp, label, icon, at)| {
             (name, convert_temp(temp, fahrenheit), label, icon, at)
         }).collect()

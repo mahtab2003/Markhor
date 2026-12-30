@@ -4203,6 +4203,18 @@ pub fn focus_mode_label(id: &str) -> Option<&'static str> {
 /// Should a banner be held under this Focus mode? Critical
 /// urgency always breaks through; allowed apps (case-
 /// insensitive) break through; no/unknown mode holds nothing.
+/// Weather forecast cache slug, shared by markhor-weather
+/// (writer) and markhor-widgets (reader). R18 added lat/lon
+/// to the writer only, so the Weather widget silently read
+/// a cache file that no longer existed and showed its empty
+/// state forever (R25).
+pub fn weather_cache_slug(name: &str, lat: f64, lon: f64) -> String {
+    let slug: String = name.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{}-{:.3}-{:.3}", slug, lat, lon)
+}
+
 pub fn focus_holds(mode: &str, app: &str, urgency: u8, allow: &[String]) -> bool {
     if urgency >= 2 || focus_mode_label(mode).is_none() {
         return false;
