@@ -2292,6 +2292,16 @@ struct Files {
     xdnd_await: Option<XAwait>,
     /// Override-redirect drag ghost window, while dragging.
     ghost: Option<GhostWin>,
+    /// R7: the in-flight transfer is a clipboard paste (not
+    /// an intra-window drag), so a completed cut consumes
+    /// the clipboard. Set by paste_into, cleared by
+    /// finish_transfer.
+    paste_consumes_clip: bool,
+    /// R7 paste-probe cache: (owner window, available,
+    /// probed-at). publish_menus runs on selection change;
+    /// a hung clipboard owner must not stall it 400 ms
+    /// per click.
+    paste_probe: std::cell::Cell<(u32, bool, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4449,7 +4459,7 @@ impl Files {
         }
         if e.is_dir {
             items.push(MenuItem::new("Open Terminal Here", "ctx:terminal"));
-            if clip_read().is_some() {
+            if self.paste_available() {
                 items.push(MenuItem::new("Paste into Folder", "ctx:paste-into"));
             }
         }
@@ -4466,7 +4476,7 @@ impl Files {
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Cut", "ctx:cut"));
         items.push(MenuItem::new("Copy", "ctx:copy"));
-        items.push(if clip_read().is_some() { MenuItem::new("Paste", "ctx:paste") } else { MenuItem::disabled("Paste", "ctx:paste") });
+        items.push(if self.paste_available() { MenuItem::new("Paste", "ctx:paste") } else { MenuItem::disabled("Paste", "ctx:paste") });
         items.push(MenuItem::new("Copy Path", "ctx:copy-path"));
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Duplicate", "ctx:duplicate"));
@@ -4585,7 +4595,7 @@ impl Files {
             MenuItem::submenu("New File", new_file_subs),
             MenuItem::new("Create Launcher\u{2026}", "ctx:create-launcher"),
             MenuItem::separator(),
-            if clip_read().is_some() { MenuItem::new("Paste", "ctx:paste") } else { MenuItem::disabled("Paste", "ctx:paste") },
+            if self.paste_available() { MenuItem::new("Paste", "ctx:paste") } else { MenuItem::disabled("Paste", "ctx:paste") },
             MenuItem::new("Select All", "ctx:select-all"),
             MenuItem::new("Open Terminal Here", "ctx:terminal"),
             MenuItem::new("Go to Folder…", "ctx:goto"),
@@ -7970,11 +7980,29 @@ impl Files {
     }
 
     // ---- paste with progress / keep-both ----
+    /// R7: Paste is offered for a foreign file/image copy
+    /// too, not only Minder's own JSON clipboard (Ctrl+V
+    /// worked, the menu greyed it out).
+    fn paste_available(&self) -> bool {
+        if clip_read().is_some() { return true; }
+        let owner = self.clip.owner(&self.conn);
+        if owner == 0 { return false; }
+        let now = markhor_appkit::monotonic_ms();
+        let (cached_owner, cached, at) = self.paste_probe.get();
+        if cached_owner == owner && now.saturating_sub(at) < 2000 {
+            return cached;
+        }
+        let available = self.clip.has_files_or_image(&self.conn);
+        self.paste_probe.set((owner, available, now));
+        available
+    }
+
     fn paste_into(&mut self, dest_dir: PathBuf) {
         // S12-003: the X selection first (a copy in Thunar/
         // Nautilus/GTK, or another Minder window, which also
         // sets it); the JSON clipboard is the fallback for
         // when the copying window has since closed.
+        self.paste_consumes_clip = true;
         if let Some((cut, paths)) = self.clip.get_files(&self.conn) {
             self.transfer_into(cut, paths, dest_dir);
             return;
@@ -7995,10 +8023,24 @@ impl Files {
                 }
                 Err(e) => self.set_status(format!("Could not paste image: {}", e)),
             }
+            self.paste_consumes_clip = false;
+            self.draw();
+            return;
+        }
+        // R7 stale-paste guard: if a live owner holds the
+        // clipboard but it is not files/image (the user
+        // copied TEXT in another app after copying files
+        // here), the JSON fallback must not resurrect the
+        // old file copy. JSON is only for ownerless
+        // clipboard (copying window closed).
+        if self.clip.owner(&self.conn) != 0 {
+            self.paste_consumes_clip = false;
+            self.set_status("Nothing to paste \u{2014} the clipboard holds no files");
             self.draw();
             return;
         }
         let Some((cut, paths)) = clip_read() else {
+            self.paste_consumes_clip = false;
             self.set_status("Nothing to paste — the clipboard is empty");
             self.draw();
             return;
@@ -8008,14 +8050,16 @@ impl Files {
     fn transfer_into(&mut self, cut: bool, paths: Vec<PathBuf>, dest_dir: PathBuf) {
         // symlink_metadata, not exists(): a dangling
         // symlink is still a real item to paste.
-        let paths: Vec<PathBuf> = paths.into_iter()
-            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+        let paths: Vec<PathBuf> = xdnd::dedupe_paths(paths.into_iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect());
         if !dest_dir.is_dir() {
+            self.paste_consumes_clip = false;
             self.set_status("That destination folder no longer exists");
             self.draw();
             return;
         }
         if paths.is_empty() {
+            self.paste_consumes_clip = false;
             self.set_status("Nothing to paste");
             self.draw();
             return;
@@ -8023,8 +8067,9 @@ impl Files {
         // Refuse dropping a folder into itself/descendant
         // (including dest == src: copy-into-itself).
         for src in &paths {
-            if src.is_dir() && dest_dir.starts_with(src) {
-                self.set_status("Cannot move a folder into itself");
+            if src.is_dir() && !src.is_symlink() && xdnd::is_within(src, &dest_dir) {
+                self.paste_consumes_clip = false;
+            self.set_status("Cannot move a folder into itself");
                 self.draw();
                 return;
             }
@@ -8135,8 +8180,17 @@ impl Files {
     }
     fn finish_transfer(&mut self, cut: bool, pairs: Vec<(PathBuf, PathBuf)>, dest_dir: &Path, kept_both: usize, cancelled: bool) {
         let done = pairs.len();
-        if cut && !cancelled {
+        let consumes = std::mem::take(&mut self.paste_consumes_clip);
+        if cut && !cancelled && done > 0 {
             let _ = std::fs::remove_file(clip_path());
+            // R7: a completed cut-paste consumes the X
+            // clipboard too, or the next paste (here or in a
+            // foreign app) retries the moved-away paths.
+            // Only for clipboard pastes: an intra-window
+            // drag-move must not eat a pending cut copy.
+            if consumes {
+                self.clip.consume(&self.conn);
+            }
         }
         if cut {
             let real: Vec<_> = pairs.iter().filter(|(a, b)| a != b).cloned().collect();
@@ -8386,8 +8440,8 @@ impl Files {
     fn xdnd_drop_transfer(&mut self, paths: Vec<PathBuf>, dest: &Path, action: XAction) -> (bool, XAction, usize) {
         // symlink_metadata, not exists(): a dangling
         // symlink is still a real item to paste.
-        let paths: Vec<PathBuf> = paths.into_iter()
-            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+        let paths: Vec<PathBuf> = xdnd::dedupe_paths(paths.into_iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect());
         if paths.is_empty() {
             self.set_status("Drop contained no local files");
             return (false, XAction::Copy, 0);
@@ -8399,40 +8453,56 @@ impl Files {
         // Refuse dropping a folder into itself/descendant, or
         // an item onto itself as the destination folder.
         for src in &paths {
-            if dest == src || (src.is_dir() && dest.starts_with(src)) {
+            if dest == src || (src.is_dir() && !src.is_symlink() && xdnd::is_within(src, dest)) {
                 self.set_status("Cannot drop a folder into itself");
                 return (false, XAction::Copy, 0);
             }
         }
         let already: Vec<bool> = paths.iter().map(|p| p.parent() == Some(dest)).collect();
-        if already.iter().all(|a| *a) {
-            // No-op: report COPY so a move source does not
-            // delete the items that are already here.
+        if action == XAction::Move && already.iter().all(|a| *a) {
+            // No-op move: report COPY so a move source does
+            // not delete the items that are already here.
+            // (R7: a COPY drop of already-here items instead
+            // duplicates them keep-both, like Alt-drag
+            // within the window; it used to no-op.)
             self.set_status(format!("Already in {} — nothing to {}", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dest.to_string_lossy().to_string()), action.name()));
             return (true, XAction::Copy, paths.len());
         }
         let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut failed = false;
         for (src, is_already) in paths.iter().zip(already.iter()) {
-            if *is_already {
+            if *is_already && action == XAction::Move {
                 continue;
             }
             let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if name.is_empty() {
+                failed = true;
                 continue;
             }
             let target = dest.join(unique_name(dest, &name));
             if copy_recursive(src, &target).is_ok() {
                 pairs.push((src.clone(), target));
+            } else {
+                // No partial debris that looks like success.
+                if target.is_dir() && !target.is_symlink() {
+                    let _ = std::fs::remove_dir_all(&target);
+                } else {
+                    let _ = std::fs::remove_file(&target);
+                }
+                failed = true;
             }
         }
         if pairs.is_empty() {
             self.set_status("Drop failed — nothing could be copied");
             return (false, XAction::Copy, 0);
         }
-        // If some items were already here, the performed
-        // action is a copy for the rest: reporting move would
-        // make the source delete the already-here originals.
-        let performed = if already.iter().any(|a| *a) { XAction::Copy } else { action };
+        // If some items were already here (move) or any item
+        // FAILED, the performed action is copy: reporting
+        // move would make the source delete originals whose
+        // copy never landed (R7 data-loss fix).
+        let performed = if failed
+            || (action == XAction::Move && already.iter().any(|a| *a))
+        { XAction::Copy } else { action };
         if performed == XAction::Copy {
             // Undoable: the originals still exist. A performed
             // MOVE gets no undo entry here — the source is
@@ -8449,7 +8519,7 @@ impl Files {
             dest.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| dest.to_string_lossy().to_string())
         ));
         self.refresh();
-        (true, performed, n)
+        (!failed, performed, n)
     }
 
     fn xdnd_release_selection(&mut self) {
@@ -9882,7 +9952,7 @@ impl Files {
             "restore" => sel && self.in_trash,
             "empty-trash" => !self.in_trash || !self.entries.is_empty(),
             "undo" => !self.undo_stack.is_empty(),
-            "ctx:paste" => !self.in_trash && clip_read().is_some(),
+            "ctx:paste" => !self.in_trash && self.paste_available(),
             "select-all" => !self.entries.is_empty(),
             "back" => !self.back_stack.is_empty(),
             "forward" => !self.fwd_stack.is_empty(),
@@ -10644,6 +10714,8 @@ fn main() {
         group: active_tab.group,
         drag: None,
         progress: None,
+        paste_consumes_clip: false,
+        paste_probe: std::cell::Cell::new((0, false, 0)),
         progress_last_draw: std::time::Instant::now(),
         jobs_tx: jobs_tx.clone(),
         jobs_rx,

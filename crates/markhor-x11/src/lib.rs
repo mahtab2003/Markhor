@@ -201,6 +201,7 @@ atoms! {
     net_wm_state_fullscreen => b"_NET_WM_STATE_FULLSCREEN",
     net_wm_state_above => b"_NET_WM_STATE_ABOVE",
     net_wm_state_skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
+    net_wm_state_modal => b"_NET_WM_STATE_MODAL",
     net_active_window => b"_NET_ACTIVE_WINDOW",
     net_client_list => b"_NET_CLIENT_LIST",
     net_client_list_stacking => b"_NET_CLIENT_LIST_STACKING",

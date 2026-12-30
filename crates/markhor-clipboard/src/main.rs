@@ -162,6 +162,7 @@ fn main() {
     markhor_core::log("markhor-clipboard", "CLIPBOARD_WATCHER_READY");
 
     let mut last_seen: Option<String> = None;
+    let mut last_sensitive = false;
     loop {
         // Drain our own selection events so requests aimed
         // at the helper window never pile up.
@@ -169,16 +170,49 @@ fn main() {
             clip.handle_event(&conn, &ev);
         }
         let cfg = markhor_core::clipboard::Config::load();
+        // R7 preservation: X11 clipboard dies with its
+        // owner. Copy text, close the app, paste failed
+        // even though this watcher held the text. When the
+        // owner vanishes and the last copy was ordinary
+        // text (never a password manager's, never while
+        // history is paused/disabled), take ownership so
+        // paste keeps working. Files/images are not
+        // preserved (Minder's JSON covers files).
+        if clip.owner(&conn) == 0 {
+            if cfg.recording() && !last_sensitive {
+                if let Some(text) = last_seen.clone().filter(|t| !t.is_empty()) {
+                    clip.set_text(&conn, &text);
+                    println!("CLIPBOARD_PRESERVED bytes={}", text.len());
+                    markhor_core::log("markhor-clipboard",
+                        &format!("CLIPBOARD_PRESERVED bytes={}", text.len()));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            continue;
+        }
+        // R7: a file/image copy also offers a text target
+        // (the path list); recording that polluted history
+        // with paths and preserved them as "text".
+        let file_or_image = clip.has_files_or_image(&conn);
         // §6.1 sensitive-owner exclusion: text copied from a
         // password manager is never recorded (and last_seen
         // tracks it so it is not recorded later either).
         let sensitive = clipboard_owner_class(&conn)
             .map(|(instance, class)| is_sensitive_owner(&class, &instance))
             .unwrap_or(false);
-        if sensitive {
+        if file_or_image {
+            last_seen = None;
+            last_sensitive = false;
+        } else if sensitive {
+            last_sensitive = true;
             last_seen = clip.get_text(&conn);
         } else if cfg.recording() {
-            if let Some(text) = clip.get_text(&conn) {
+            last_sensitive = false;
+            match clip.get_text(&conn) {
+                // Owner holds no text (consumed cut, empty
+                // copy): forget, never resurrect stale text.
+                None => last_seen = None,
+                Some(text) => {
                 if last_seen.as_deref() != Some(text.as_str()) {
                     last_seen = Some(text.clone());
                     let mut history =
@@ -194,11 +228,13 @@ fn main() {
                         }
                     }
                 }
+                }
             }
         } else {
             // Paused/disabled: forget the current selection
             // so resuming does not record stale text that
             // was copied while paused.
+            last_sensitive = false;
             last_seen = clip.get_text(&conn);
         }
         std::thread::sleep(std::time::Duration::from_millis(750));

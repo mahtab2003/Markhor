@@ -2491,6 +2491,8 @@ struct Photos {
     /// folder path is typed anywhere in Photos.
     panel: Option<markhor_appkit::OpenPanel>,
     panel_purpose: u8, // 0 import, 1 add folder
+    /// R7 XDND drop target (drag photos/folders onto Photos).
+    drop_target: markhor_appkit::xdnd::DropTarget,
     panel_log: String,
     hits_log: String,
 }
@@ -4637,6 +4639,49 @@ impl Photos {
         self.draw();
     }
 
+    /// R7: dropped image files add their folder to the
+    /// library and open the first photo; dropped folders
+    /// are added as library folders. Nothing is copied or
+    /// moved (Copy negotiation), matching Music.
+    fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        let mut first: Option<PathBuf> = None;
+        let mut added = 0usize;
+        for p in &paths {
+            let folder = if p.is_dir() { Some(p.clone()) }
+                else if markhor_theme::wallpaper::is_image_name(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()) {
+                    if first.is_none() { first = Some(p.clone()); }
+                    p.parent().map(|d| d.to_path_buf())
+                } else { None };
+            if let Some(f) = folder {
+                if !self.folders.contains(&f) {
+                    self.folders.push(f);
+                    added += 1;
+                }
+            }
+        }
+        println!("PHOTOS_XDND_DROPPED paths={} folders_added={} first={}",
+            paths.len(), added,
+            first.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default());
+        if added == 0 && first.is_none() {
+            self.status = "That drop had no photos".into();
+            self.draw();
+            return;
+        }
+        if added > 0 { save_folders(&self.folders); }
+        self.album_view = None;
+        self.fav_view = false;
+        self.trash_view = false;
+        self.filter = None;
+        self.f_search.clear();
+        self.f_search_c = 0;
+        self.rescan();
+        if let Some(f) = &first {
+            self.viewing = self.photos.iter().position(|p| p == f);
+        }
+        self.status = if added > 0 { "Folder added from drop".into() } else { String::new() };
+        self.draw();
+    }
+
     fn act(&mut self, action: &str) {
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-photos".into()]);
@@ -5215,6 +5260,7 @@ fn main() {
     let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-photos", "Photos", "MARKHOR_PHOTOS_GEOMETRY", (110, 70, 940, 620), window_size());
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let drop_target = markhor_appkit::xdnd::DropTarget::new(&conn, win);
     let (albums, favourites) = load_store();
     let (thumb_tx, thumb_rx) = spawn_thumb_worker();
     let mut app = Photos {
@@ -5308,6 +5354,7 @@ fn main() {
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
         panel: None,
+        drop_target,
         panel_purpose: 0,
         panel_log: String::new(),
         hits_log: String::new(),
@@ -5436,8 +5483,31 @@ println!("PHOTOS_READY photos={}", app.photos.len());
         {
             app.draw(); // History bar fades out
         }
+        // R7: bounded drop conversion wait.
+        if app.drop_target.expire(&app.conn, app.win).is_some() {
+            app.status = "Drop timed out \u{2014} the source sent no data".into();
+            app.draw();
+        }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
         app.clip.handle_event(&app.conn, &event);
+        if let Some(drop) = app.drop_target.handle(&app.conn, app.win, &event) {
+            use markhor_appkit::xdnd::DropEvent;
+            match drop {
+                DropEvent::Hover(on) => {
+                    app.status = if on { "Drop photos or folders to add them".into() } else { String::new() };
+                    println!("PHOTOS_XDND_HOVER on={}", on);
+                    app.draw();
+                }
+                DropEvent::Dropped(paths) => app.drop_paths(paths),
+                DropEvent::Failed => {
+                    app.status = "That drop had no photos".into();
+                    println!("PHOTOS_XDND_FINISHED success=false");
+                    app.draw();
+                }
+            }
+            let _ = app.conn.flush();
+            continue;
+        }
         if app.menu.is_open() {
             match app.menu.handle_event(&app.conn, &event) {
                 markhor_appkit::menu::Outcome::Action(a) => {

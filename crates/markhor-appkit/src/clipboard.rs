@@ -5,8 +5,12 @@
 //! ownership and answers SelectionRequest events (hosts route
 //! events through `handle_event`); `get_text` performs a
 //! conversion request and pumps events briefly until the
-//! SelectionNotify arrives. Text-only (UTF8_STRING/STRING),
-//! which is all the DE's own fields need.
+//! SelectionNotify arrives. Serves UTF8_STRING,
+//! text/plain;charset=utf-8, text/plain and STRING (Latin-1,
+//! lossy), file lists and image/png; payloads over the XDND
+//! INCR threshold are served incrementally (R7: a large
+//! copied note or PNG previously went out as one giant
+//! property, which foreign apps refuse/truncate).
 //!
 //! Also here: `TextEdit`, the selection model the context
 //! menus (and future shift-selection) operate on — text +
@@ -38,6 +42,24 @@ pub struct Clipboard {
     /// only its path; get_image_png reads a foreign one.
     image_png: std::cell::RefCell<Option<Vec<u8>>>,
     png: Atom,
+    text_plain_utf8: Atom,
+    text_plain: Atom,
+    incr: Atom,
+    /// R7 INCR sends in flight: (requestor, property, target,
+    /// sender). Driven by PropertyNotify(Delete) on the
+    /// requestor's property, exactly like the Files XDND
+    /// source. Bounded: a requestor that never deletes just
+    /// leaves one entry until the next set_* clears them.
+    incr_sends: std::cell::RefCell<Vec<(Window, Atom, Atom, crate::xdnd::IncrSender)>>,
+}
+
+/// STRING is Latin-1 by definition: serving UTF-8 bytes under
+/// it gave foreign legacy apps mojibake. Lossy-map to Latin-1.
+pub fn latin1_encode(text: &str) -> Vec<u8> {
+    text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect()
+}
+pub fn latin1_decode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| *b as char).collect()
 }
 
 fn intern(conn: &Conn, name: &[u8]) -> Atom {
@@ -59,6 +81,10 @@ impl Clipboard {
             gnome_files: intern(conn, b"x-special/gnome-copied-files"),
             image_png: std::cell::RefCell::new(None),
             png: intern(conn, b"image/png"),
+            text_plain_utf8: intern(conn, b"text/plain;charset=utf-8"),
+            text_plain: intern(conn, b"text/plain"),
+            incr: intern(conn, b"INCR"),
+            incr_sends: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -66,7 +92,56 @@ impl Clipboard {
         self.win
     }
 
+    /// Current CLIPBOARD owner window (0 = nobody). Cheap
+    /// round-trip; lets callers tell "foreign app holds
+    /// something" from "clipboard is empty" (R7 stale-paste
+    /// guard in Minder).
+    pub fn owner(&self, conn: &Conn) -> Window {
+        conn.get_selection_owner(self.clipboard).ok()
+            .and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0)
+    }
+
+    /// TARGETS the current owner offers, if it answers.
+    pub fn targets(&self, conn: &Conn) -> Option<Vec<Atom>> {
+        let bytes = self.get_target_bytes(conn, self.targets)?;
+        Some(bytes.chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .filter(|a| *a != 0).collect())
+    }
+
+    /// Does the clipboard offer files or an image (what
+    /// Minder can paste)? One TARGETS conversion.
+    pub fn has_files_or_image(&self, conn: &Conn) -> bool {
+        if self.owner(conn) == 0 { return false; }
+        match self.targets(conn) {
+            Some(t) => t.contains(&self.uri_list)
+                || t.contains(&self.gnome_files)
+                || t.contains(&self.png),
+            // Owner won't list targets: assume pasteable so
+            // the menu does not grey out a real foreign copy.
+            None => true,
+        }
+    }
+
+    /// Consume the clipboard (a completed cut-paste): if we
+    /// own it, relinquish; if a foreign app owns the cut,
+    /// take ownership empty so no app can paste the moved
+    /// files a second time from stale paths.
+    pub fn consume(&self, conn: &Conn) {
+        self.text.borrow_mut().clear();
+        *self.files.borrow_mut() = None;
+        *self.image_png.borrow_mut() = None;
+        self.incr_sends.borrow_mut().clear();
+        if self.owner(conn) == self.win {
+            let _ = conn.set_selection_owner(0u32, self.clipboard, Time::CURRENT_TIME);
+        } else {
+            let _ = conn.set_selection_owner(self.win, self.clipboard, Time::CURRENT_TIME);
+        }
+        let _ = conn.flush();
+    }
+
     pub fn set_text(&self, conn: &Conn, text: &str) {
+        self.incr_sends.borrow_mut().clear();
         *self.files.borrow_mut() = None;
         *self.image_png.borrow_mut() = None;
         *self.text.borrow_mut() = text.to_string();
@@ -83,6 +158,7 @@ impl Clipboard {
     /// `get_files` on paste — see fixes-C coordinate note.
     pub fn set_files(&self, conn: &Conn, cut: bool,
                      paths: &[std::path::PathBuf]) {
+        self.incr_sends.borrow_mut().clear();
         *self.text.borrow_mut() = crate::xdnd::format_plain(paths);
         *self.files.borrow_mut() = Some((cut, paths.to_vec()));
         // One copied PNG also serves image/png (capped: a
@@ -166,11 +242,23 @@ impl Clipboard {
     pub fn get_files(&self, conn: &Conn)
         -> Option<(bool, Vec<std::path::PathBuf>)>
     {
-        if let Some(t) = self.get_target(conn, self.gnome_files) {
-            if let Some((cut, paths)) = crate::xdnd::parse_gnome(&t) {
-                if !paths.is_empty() { return Some((cut, paths)); }
+        if self.owner(conn) == 0 { return None; }
+        // One TARGETS probe picks the format instead of up
+        // to two refused conversions (each a 400 ms wait on
+        // a hung owner).
+        let targets = self.targets(conn);
+        let want_gnome = targets.as_ref()
+            .map(|t| t.contains(&self.gnome_files)).unwrap_or(true);
+        let want_uri = targets.as_ref()
+            .map(|t| t.contains(&self.uri_list)).unwrap_or(true);
+        if want_gnome {
+            if let Some(t) = self.get_target(conn, self.gnome_files) {
+                if let Some((cut, paths)) = crate::xdnd::parse_gnome(&t) {
+                    if !paths.is_empty() { return Some((cut, paths)); }
+                }
             }
         }
+        if !want_uri { return None; }
         let t = self.get_target(conn, self.uri_list)?;
         let paths = crate::xdnd::parse_uri_list(&t);
         if paths.is_empty() { None } else { Some((false, paths)) }
@@ -178,6 +266,7 @@ impl Clipboard {
 
     /// Own CLIPBOARD as a PNG image (image/png only).
     pub fn set_image_png(&self, conn: &Conn, bytes: Vec<u8>) {
+        self.incr_sends.borrow_mut().clear();
         *self.text.borrow_mut() = String::new();
         *self.files.borrow_mut() = None;
         *self.image_png.borrow_mut() = Some(bytes);
@@ -193,15 +282,42 @@ impl Clipboard {
     }
 
     /// Answer SelectionRequest events for our helper window.
-    /// Returns true when the event was ours.
+    /// Returns true when the event was ours. Also drives
+    /// INCR sends (PropertyNotify Delete on a requestor).
     pub fn handle_event(&self, conn: &Conn, event: &Event) -> bool {
+        if let Event::PropertyNotify(e) = event {
+            if e.state == Property::DELETE {
+                let mut sends = self.incr_sends.borrow_mut();
+                if let Some(i) = sends.iter().position(|(w, p, _, _)| *w == e.window && *p == e.atom) {
+                    let chunk = sends[i].3.next_chunk();
+                    let (req, prop, target) = (sends[i].0, sends[i].1, sends[i].2);
+                    match chunk {
+                        Some(bytes) => {
+                            let done = bytes.is_empty();
+                            let _ = conn.change_property(PropMode::REPLACE, req, prop, target, 8, bytes.len() as u32, &bytes);
+                            let _ = conn.flush();
+                            if done { sends.remove(i); }
+                        }
+                        None => { sends.remove(i); }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
         if let Event::SelectionRequest(e) = event {
             if e.owner != self.win {
                 return false;
             }
-            let mut prop = e.property;
-            if e.target == self.targets {
-                let mut list = vec![self.targets, self.utf8, u32::from(AtomEnum::STRING)];
+            // Build payload first (no borrow held across X calls).
+            enum Serve { Targets(Vec<Atom>), Bytes(Vec<u8>), Refuse }
+            let has_text = !self.text.borrow().is_empty();
+            let serve = if e.target == self.targets {
+                let mut list = vec![self.targets];
+                if has_text {
+                    list.extend([self.utf8, self.text_plain_utf8, self.text_plain,
+                                 u32::from(AtomEnum::STRING)]);
+                }
                 if self.files.borrow().is_some() {
                     list.push(self.uri_list);
                     list.push(self.gnome_files);
@@ -209,34 +325,54 @@ impl Clipboard {
                 if self.image_png.borrow().is_some() {
                     list.push(self.png);
                 }
-                let atoms: Vec<u8> = list.iter()
-                    .flat_map(|a| a.to_ne_bytes())
-                    .collect();
-                let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, 32, list.len() as u32, &atoms);
+                Serve::Targets(list)
             } else if e.target == self.png {
                 match &*self.image_png.borrow() {
-                    Some(bytes) => {
-                        let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, bytes.len() as u32, bytes);
-                    }
-                    None => prop = 0,
+                    Some(bytes) => Serve::Bytes(bytes.clone()),
+                    None => Serve::Refuse,
                 }
             } else if e.target == self.uri_list || e.target == self.gnome_files {
                 match &*self.files.borrow() {
-                    Some((cut, paths)) => {
-                        let payload = if e.target == self.gnome_files {
-                            crate::xdnd::format_gnome(*cut, paths)
-                        } else {
-                            crate::xdnd::format_uri_list(paths)
-                        };
-                        let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, payload.len() as u32, payload.as_bytes());
-                    }
-                    None => prop = 0,
+                    Some((cut, paths)) => Serve::Bytes(if e.target == self.gnome_files {
+                        crate::xdnd::format_gnome(*cut, paths)
+                    } else {
+                        crate::xdnd::format_uri_list(paths)
+                    }.into_bytes()),
+                    None => Serve::Refuse,
                 }
-            } else if e.target == self.utf8 || e.target == u32::from(AtomEnum::STRING) {
-                let text = self.text.borrow();
-                let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, text.len() as u32, text.as_bytes());
+            } else if e.target == self.utf8 || e.target == self.text_plain_utf8
+                || e.target == self.text_plain {
+                if has_text { Serve::Bytes(self.text.borrow().clone().into_bytes()) }
+                else { Serve::Refuse }
+            } else if e.target == u32::from(AtomEnum::STRING) {
+                if has_text { Serve::Bytes(latin1_encode(&self.text.borrow())) }
+                else { Serve::Refuse }
             } else {
-                prop = 0; // refuse unsupported targets
+                Serve::Refuse
+            };
+            let mut prop = e.property;
+            match serve {
+                Serve::Targets(list) => {
+                    let atoms: Vec<u8> = list.iter().flat_map(|a| a.to_ne_bytes()).collect();
+                    let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, AtomEnum::ATOM, 32, list.len() as u32, &atoms);
+                }
+                Serve::Bytes(bytes) if crate::xdnd::needs_incr(bytes.len()) => {
+                    // R7 INCR: header first; chunks follow each
+                    // PropertyNotify(Delete) from the requestor.
+                    let _ = conn.change_window_attributes(e.requestor,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
+                    let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property,
+                        self.incr, 32, 1, &(bytes.len() as u32).to_ne_bytes());
+                    let mut sends = self.incr_sends.borrow_mut();
+                    sends.retain(|(w, p, _, _)| !(*w == e.requestor && *p == e.property));
+                    if sends.len() >= 8 { sends.remove(0); }
+                    sends.push((e.requestor, e.property, e.target,
+                                crate::xdnd::IncrSender::new(bytes)));
+                }
+                Serve::Bytes(bytes) => {
+                    let _ = conn.change_property(PropMode::REPLACE, e.requestor, e.property, e.target, 8, bytes.len() as u32, &bytes);
+                }
+                Serve::Refuse => prop = 0,
             }
             let notify = SelectionNotifyEvent {
                 response_type: SELECTION_NOTIFY_EVENT,
@@ -252,12 +388,13 @@ impl Clipboard {
             return true;
         }
         if let Event::SelectionClear(e) = event {
-            if e.selection == self.clipboard {
+            if e.selection == self.clipboard && e.owner == self.win {
                 self.text.borrow_mut().clear();
                 *self.files.borrow_mut() = None;
                 *self.image_png.borrow_mut() = None;
+                self.incr_sends.borrow_mut().clear();
             }
-            return true;
+            return e.selection == self.clipboard;
         }
         false
     }
@@ -266,7 +403,28 @@ impl Clipboard {
     /// including ourselves). Pumps events for up to ~400 ms;
     /// SelectionRequests aimed at us are answered on the way.
     pub fn get_text(&self, conn: &Conn) -> Option<String> {
-        self.get_target(conn, self.utf8)
+        if self.owner(conn) == 0 { return None; }
+        // Pick the best offered text target from TARGETS:
+        // UTF8_STRING, then text/plain;charset=utf-8 /
+        // text/plain (some Qt/Electron owners offer only
+        // those), then STRING decoded as Latin-1 (legacy
+        // owners). Without TARGETS, UTF8_STRING only, so a
+        // hung owner costs one wait, not three.
+        let targets = self.targets(conn);
+        let has = |a: Atom| targets.as_ref().map(|t| t.contains(&a));
+        for target in [self.utf8, self.text_plain_utf8, self.text_plain] {
+            if has(target) == Some(false) { continue; }
+            if let Some(t) = self.get_target(conn, target) {
+                return Some(t);
+            }
+            if targets.is_none() { return None; }
+        }
+        if has(u32::from(AtomEnum::STRING)) == Some(true) {
+            if let Some(b) = self.get_target_bytes(conn, u32::from(AtomEnum::STRING)) {
+                return Some(latin1_decode(&b));
+            }
+        }
+        None
     }
 }
 
@@ -535,6 +693,12 @@ impl TextEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latin1_string_target() {
+        assert_eq!(latin1_encode("café — x"), b"caf\xe9 ? x".to_vec());
+        assert_eq!(latin1_decode(b"caf\xe9"), "café");
+        assert_eq!(latin1_decode(&latin1_encode("plain")), "plain");
+    }
     #[test]
     fn undo_redo_and_word_ops() {
         let mut e = TextEdit::new("hello brave world");

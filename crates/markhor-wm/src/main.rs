@@ -90,6 +90,12 @@ struct Client {
     /// Audit 2026-12-20: honoured client state/grouping.
     above: bool,
     transient_for: Option<Window>,
+    /// R7: _NET_WM_STATE_MODAL. A modal transient keeps
+    /// focus: focusing/clicking its parent redirects here,
+    /// and closing it returns focus to the parent. Was not
+    /// tracked at all, so a GTK modal file chooser could be
+    /// buried under its parent with keys going to the parent.
+    modal: bool,
     tiled: Option<String>,
     /// Splash/utility/toolbar/skip-taskbar (2026-12-29
     /// background windows): no focus steal on map, excluded
@@ -432,6 +438,9 @@ struct Wm {
     desktop_icon_sel: Option<std::path::PathBuf>,
     desktop_icons_stamp: String,
     desktop_drag: Option<(std::path::PathBuf, i32, i32, bool)>,
+    /// R7: live desktop-icon drag position; persisted once
+    /// on release instead of a file write per motion event.
+    desktop_drag_pos: Option<(i32, i32)>,
     confirm_logout: Option<Window>,
     /// Close sent WM_DELETE at this instant; if the client
     /// is still mapped 700 ms later it refused (save
@@ -1801,7 +1810,13 @@ impl Wm {
         for (i, path) in items.iter().enumerate() {
             let col = i as i32 / rows; let row = i as i32 % rows;
             let def = (sw as i32 - (col + 1) * (cw + 8), top + row * ch);
-            let (x, y) = path.file_name().and_then(|n| pos.get(&n.to_string_lossy().to_string()).copied()).unwrap_or(def);
+            let (x, y) = if self.desktop_drag.as_ref().map(|d| &d.0) == Some(path) {
+                self.desktop_drag_pos
+                    .or_else(|| path.file_name().and_then(|n| pos.get(&n.to_string_lossy().to_string()).copied()))
+                    .unwrap_or(def)
+            } else {
+                path.file_name().and_then(|n| pos.get(&n.to_string_lossy().to_string()).copied()).unwrap_or(def)
+            };
             let x = x.clamp(0, (sw as i32 - cw).max(0)); let y = y.clamp(top.min(sh as i32 - ch), (sh as i32 - ch).max(0));
             self.desktop_icons.push((x, y, cw, ch, path.clone()));
             let mut surf = markhor_render::new_surface(cw, ch);
@@ -2128,6 +2143,7 @@ impl Wm {
         }
         if c.above { states.push(self.atoms.net_wm_state_above); }
         if c.background { states.push(self.atoms.net_wm_state_skip_taskbar); }
+        if c.modal { states.push(self.atoms.net_wm_state_modal); }
         let _ = self.conn.change_property(
             PropMode::REPLACE,
             c.win,
@@ -2499,6 +2515,13 @@ impl Wm {
             || init_states.contains(&self.atoms.net_wm_state_maximized_vert));
         let transient_for = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_transient_for)
             .first().copied().filter(|w| *w != 0 && *w != win && *w != self.root);
+        let modal = init_states.contains(&self.atoms.net_wm_state_modal);
+        // R7: a transient dialog belongs to its parent's
+        // Place, not whichever Place is current when it maps.
+        let preset_desktop = transient_for
+            .and_then(|parent| self.clients.get(&parent).map(|c| c.desktop))
+            .unwrap_or(preset_desktop);
+        markhor_x11::set_cardinal(&self.conn, win, self.atoms.net_wm_desktop, &[preset_desktop]);
         // S1-010: X save-set. Without it a WM crash DESTROYS
         // framed clients with their frames; with it the server
         // reparents them to root for the next WM to re-adopt.
@@ -2523,7 +2546,7 @@ impl Wm {
             grips,
             class,
             instance,
-            csd, gtk_extents, above: init_above, transient_for, tiled: None,
+            csd, gtk_extents, above: init_above, transient_for, modal, tiled: None,
             background,
         };
         self.set_wm_state(&client);
@@ -2684,7 +2707,17 @@ impl Wm {
             let _ = self.conn.destroy_window(c.frame);
             if self.active == Some(win) {
                 self.active = None;
-                self.focus_fallback("last-client-closed");
+                // R7: closing a dialog returns focus to its
+                // parent when the parent is still here.
+                let parent = c.transient_for.filter(|parent| {
+                    self.clients.get(parent)
+                        .map(|pc| pc.desktop == self.current_desktop && !pc.minimised)
+                        .unwrap_or(false)
+                });
+                match parent {
+                    Some(parent) => self.focus(parent),
+                    None => self.focus_fallback("last-client-closed"),
+                }
             }
             self.publish_clients();
         }
@@ -2730,7 +2763,37 @@ impl Wm {
         }
     }
 
+    /// Topmost modal transient of `win`, if any (R7).
+    fn modal_child(&self, win: Window) -> Option<Window> {
+        self.stacking.iter().rev().copied().find(|w| {
+            self.clients.get(w).map(|c| c.modal
+                && c.transient_for == Some(win) && !c.minimised).unwrap_or(false)
+        })
+    }
+
     fn focus(&mut self, win: Window) {
+        // R7 modal redirect: the parent of a modal dialog
+        // cannot take focus (click, Dock, alt-tab, EWMH
+        // activation all land here).
+        if let Some(dialog) = self.modal_child(win) {
+            if dialog != win {
+                println!("FOCUS_MODAL_REDIRECT parent={:#x} dialog={:#x}", win, dialog);
+                self.focus(dialog);
+                return;
+            }
+        }
+        let Some(c) = self.clients.get(&win).cloned() else { return };
+        // R7: activating a window on another Place switches
+        // to it (foreign single-instance activation, Dock,
+        // _NET_ACTIVE_WINDOW). Previously input focus was
+        // set on the unmapped frame and keys went nowhere.
+        if c.desktop != self.current_desktop {
+            self.switch_desktop(c.desktop);
+            // switch_desktop focused that Place's top window;
+            // fall through to focus the requested one.
+            let Some(c) = self.clients.get(&win).cloned() else { return };
+            if c.desktop != self.current_desktop { return; }
+        }
         let Some(c) = self.clients.get(&win).cloned() else { return };
         if c.minimised {
             self.set_minimised(win, false);
@@ -4721,7 +4784,7 @@ impl Wm {
             .find(|w| {
                 self.clients
                     .get(w)
-                    .map(|c| c.desktop == n && !c.minimised)
+                    .map(|c| c.desktop == n && !c.minimised && !c.background)
                     .unwrap_or(false)
             })
             .copied();
@@ -4819,8 +4882,21 @@ impl Wm {
         if n != self.current_desktop {
             self.ignore_unmap.insert(win);
             let _ = self.conn.unmap_window(c.frame);
+            // R7: moving the active window away must not
+            // leave focus/active on the unmapped frame.
+            if self.active == Some(win) {
+                self.active = None;
+                self.focus_fallback("moved-to-other-place");
+            }
+        } else if !c.minimised {
+            // R7: moving a window TO the current Place shows
+            // it (it stayed unmapped before).
+            let _ = self.conn.map_window(c.frame);
+            let _ = self.conn.map_window(c.win);
+            self.focus(win);
         }
         self.sync_grips(win);
+        self.publish_clients();
     }
 
     /// Hot-corner actions from corners.toml (Settings → Desktop &
@@ -5509,7 +5585,11 @@ impl Wm {
         // the top, so reversed stacking is most-recent-first.
         let wins: Vec<Window> = self.stacking.iter().rev().copied()
             .filter(|w| self.clients.get(w)
-                .map(|c| !c.background).unwrap_or(false)).collect();
+                .map(|c| !c.background
+                    // R7: a modal dialog is represented by its
+                    // parent entry (focus redirects to it).
+                    && !(c.modal && c.transient_for.is_some()))
+                .unwrap_or(false)).collect();
         if wins.is_empty() {
             return;
         }
@@ -5552,6 +5632,24 @@ impl Wm {
     }
 
     fn step_switcher(&mut self, forward: bool) {
+        // R7: windows closed while the switcher is open are
+        // pruned, so selection never lands on a dead tile.
+        let alive: Vec<Window> = self.switcher.as_ref()
+            .map(|sw| sw.wins.iter().copied()
+                .filter(|w| self.clients.contains_key(w)).collect())
+            .unwrap_or_default();
+        if let Some(sw) = &mut self.switcher {
+            if alive.is_empty() {
+                // handled below by close path
+            } else if alive.len() != sw.wins.len() {
+                sw.sel = sw.sel.min(alive.len() - 1);
+                sw.wins = alive;
+            }
+        }
+        if self.switcher.as_ref().map(|sw| sw.wins.is_empty()).unwrap_or(false) {
+            self.close_switcher(false);
+            return;
+        }
         if let Some(sw) = &mut self.switcher {
             sw.sel = wmcore::switch_step(sw.sel, sw.wins.len(), forward);
             println!("SWITCHER_STEP sel={}", sw.sel);
@@ -6272,6 +6370,9 @@ fn main() {
         atoms.net_wm_state_maximized_vert,
         atoms.net_wm_state_fullscreen,
         atoms.net_wm_state_hidden,
+        atoms.net_wm_state_modal,
+        atoms.net_wm_state_above,
+        atoms.net_wm_state_skip_taskbar,
         atoms.net_wm_moveresize,
         atoms.net_close_window,
         // Round-4: _NET_WM_PING hung-client detection is
@@ -6381,7 +6482,7 @@ fn main() {
         last_workarea: (0, 0, 0, 0),
         corner_cache: std::cell::RefCell::new(None),
         desktop_icons: Vec::new(), desktop_icon_sel: None,
-        desktop_icons_stamp: String::new(), desktop_drag: None, confirm_logout: None,
+        desktop_icons_stamp: String::new(), desktop_drag: None, desktop_drag_pos: None, confirm_logout: None,
         pending_close: None,
         close_refused: std::collections::HashMap::new(),
         force_quit_dialog: None, paint_count: 0,
@@ -7225,6 +7326,11 @@ fn main() {
                         let cur = wm.clients.get(&e.window).map(|c| c.minimised).unwrap_or(false);
                         wm.set_minimised(e.window, ewmh_state_on(action, cur));
                     }
+                    if atoms.contains(&wm.atoms.net_wm_state_modal) {
+                        let cur = wm.clients.get(&e.window).map(|c| c.modal).unwrap_or(false);
+                        if let Some(c) = wm.clients.get_mut(&e.window) { c.modal = ewmh_state_on(action, cur); }
+                        if let Some(c) = wm.clients.get(&e.window).cloned() { wm.set_wm_state(&c); }
+                    }
                     if atoms.contains(&wm.atoms.net_wm_state_above) {
                         let cur = wm.clients.get(&e.window).map(|c| c.above).unwrap_or(false);
                         if let Some(c) = wm.clients.get_mut(&e.window) { c.above = ewmh_state_on(action, cur); }
@@ -7553,12 +7659,7 @@ fn main() {
                     let (x, y) = (e.root_x as i32, e.root_y as i32);
                     if let Some((path, dx, dy, _)) = wm.desktop_drag.clone() {
                         wm.desktop_drag = Some((path.clone(), dx, dy, true));
-                        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) {
-                            let mut pos = Wm::desktop_icon_positions();
-                            pos.insert(name, (x - dx, y - dy));
-                            let _ = std::fs::write(markhor_core::config_file("desktop-icons.json"),
-                                serde_json::to_string(&pos).unwrap_or_default());
-                        }
+                        wm.desktop_drag_pos = Some((x - dx, y - dy));
                         wm.draw_desktop_icons(true);
                     }
                 } else if wm.mc.as_ref().map(|m| m.win) == Some(e.event) {
@@ -7696,7 +7797,23 @@ fn main() {
                 }
             }
             Event::ButtonRelease(e) => {
-                if e.event == wm.desktop_win { wm.desktop_drag = None; }
+                if e.event == wm.desktop_win {
+                    // R7: persist the icon position once, here.
+                    if let (Some((path, _, _, true)), Some(pos_xy)) =
+                        (wm.desktop_drag.take(), wm.desktop_drag_pos.take())
+                    {
+                        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) {
+                            let mut pos = Wm::desktop_icon_positions();
+                            pos.insert(name, pos_xy);
+                            let _ = std::fs::write(markhor_core::config_file("desktop-icons.json"),
+                                serde_json::to_string(&pos).unwrap_or_default());
+                            println!("DESKTOP_ICON_MOVED path={} pos={:?}", path.to_string_lossy(), pos_xy);
+                        }
+                    } else {
+                        wm.desktop_drag = None;
+                        wm.desktop_drag_pos = None;
+                    }
+                }
                 if wm.mc.as_ref().map(|m| m.win) == Some(e.event) {
                     // Item N6 release routing: a drag ending over
                     // a Space pill moves the window there (MC

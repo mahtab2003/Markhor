@@ -23374,3 +23374,94 @@ backends still deferred as Settings states; Music hint
 ellipsises its second line at 20pt in the 600px empty-state
 width. Nothing installed on the owner's laptop or .67; no
 bump/release/announcement; X11 only.
+
+## Refinement R7 — multi-window + drag/drop + clipboard (2026-12-30, dev, no bump)
+
+Drag/drop targets: Player, Photos and Preview had NO XDND
+target, so dragging a video/photo/document onto them was
+refused outright. New shared appkit `xdnd::DropTarget`
+(Enter/Position/Leave/Drop, INCR receive, bounded 15/30 s
+waits, always negotiates Copy so originals are never
+deleted) wired into all three: Player queues dropped media
+(folders contribute shallow media) and plays the first,
+Photos adds the dropped image's folder / dropped folder
+and opens the photo, Preview opens the dropped file.
+Hover status line in each; non-media/non-photo drops say
+so instead of vanishing.
+
+Minder transfer safety: an XDND drop where SOME items
+failed still reported the negotiated MOVE, so the source
+deleted originals whose copy never landed — now any
+failure (or already-here item under move) reports Copy
+and success=false, partial debris removed. A COPY drop of
+items already in the destination no-oped; it now
+duplicates keep-both like Alt-drag in-window. Paste/drop
+lists are deduped (repeats + children of a listed folder)
+and the folder-into-itself guard canonicalises, so a
+symlinked destination into the source no longer makes
+copy_recursive chase its own output (desktop transfer
+same fix).
+
+Clipboard cross-app: payloads over 64 KiB are now served
+via ICCCM INCR (a large copied note/PNG went out as one
+giant property foreign apps refuse); text/plain;charset=
+utf-8 and text/plain targets served, STRING served as
+real Latin-1 (was UTF-8 bytes = mojibake), image-only
+clipboard no longer advertises empty text. Reading picks
+the best target from one TARGETS probe (UTF8_STRING ->
+text/plain -> STRING/Latin-1; gnome vs uri-list likewise)
+instead of refused conversions. Minder: Paste menu items
+now enable for a foreign file/image copy (Ctrl+V worked,
+menu greyed); copying TEXT in another app after copying
+files no longer resurrects the stale JSON file copy on
+paste (JSON fallback is ownerless-only); a completed
+cut-paste consumes the X clipboard so moved paths cannot
+be pasted twice (intra-window drag-move does not consume
+a pending cut). Clipboard watcher preserves ordinary text
+after the owner exits (copy, close app, paste works),
+never for password-manager owners or while history is
+paused/disabled, and no longer records file-path lists
+from file copies or resurrects consumed/empty copies.
+
+Multi-window/WM: _NET_WM_STATE_MODAL tracked (initial +
+client message, published, advertised) — focusing/
+clicking/alt-tabbing a modal dialog's parent redirects
+to the dialog, dialog inherits parent's Place, closing
+it returns focus to the parent, switcher shows the parent
+entry only. Activating a window on another Place
+(_NET_ACTIVE_WINDOW / Dock / switcher) switches Places
+instead of setting input focus on an unmapped frame.
+Moving the active window to another Place hands focus to
+the top remaining window; moving a window TO the current
+Place maps and focuses it (stayed invisible). Place
+switch no longer focuses background/splash windows.
+Alt-Tab switcher prunes windows closed while open.
+Desktop-icon drag persists position once on release
+(was a file write per motion event).
+
+Verified: 830 tests passed / 1 failed — the failure is
+R6's read-only-dir write test, untestable as root in this
+VM (uid 0 ignores the read-only bit; untouched crate),
+0 warnings, explicit workspace build. Audits privacy/
+hardcoded/settings-wiring/text-scale OK. Xvfb proofs
+(demo Alex): 1024x600 light comp-off — Minder+Preview
+stacked, clipboard preserved after owner death
+(CLIPBOARD_PRESERVED, paste read back exact), 200,000-byte
+clipboard read back whole via INCR by xclip, XDND drops
+onto Player (clip.mp4 playing, playlist queued), Photos
+(harbour.png open 1 of 2) and Preview all
+Finished success=true; modal redirect + Place-switch
+activation measured via _NET_ACTIVE_WINDOW/
+_NET_CURRENT_DESKTOP. 1600x900 dark comp-on — three
+windows stacked, Alt-Tab switcher held open (Player/
+Photos/Minder, Photos selected), release switched.
+Screenshots: screenshots/refine-r7-20261230/ (7).
+Gaps: no real-hardware proof; PRIMARY selection /
+middle-click paste and text drag between apps still
+absent; desktop icons cannot yet be dragged into apps/
+Trash (reposition only); Notes/Settings are not drop
+targets; clipboard preservation is text-only and only
+while history recording is on; events queued during a
+hung owner's 400 ms conversion wait are still dropped by
+the pump. Nothing installed on the owner's laptop or
+.67; no bump/release/announcement; X11 only.

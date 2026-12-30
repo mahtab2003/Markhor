@@ -868,6 +868,8 @@ struct Preview {
     // line and exited — "some applications not working".
     // It now opens on a real empty state with this panel.
     panel: Option<markhor_appkit::OpenPanel>,
+    /// R7 XDND drop target (drag a document onto Preview).
+    drop_target: markhor_appkit::xdnd::DropTarget,
 }
 
 impl Preview {
@@ -2668,6 +2670,7 @@ fn main() {
             | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW));
     let theme = LiveTheme::new();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let drop_target = markhor_appkit::xdnd::DropTarget::new(&conn, win);
     let pdf_state0 = String::new();
     let mut app = Preview {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
@@ -2723,6 +2726,7 @@ fn main() {
         empty_log: String::new(),
         print_sheet: None,
         panel: None,
+        drop_target,
         kind: doc_kind(&path),
         quick_peek,
         peek_files: Vec::new(),
@@ -2820,8 +2824,38 @@ fn main() {
             app.last_caret_draw = std::time::Instant::now();
             app.draw();
         }
+        // R7: bounded drop conversion wait.
+        if app.drop_target.expire(&app.conn, app.win).is_some() {
+            app.status = "Drop timed out \u{2014} the source sent no data".into();
+            app.draw();
+        }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else { continue };
         app.clip.handle_event(&app.conn, &event);
+        if let Some(drop) = app.drop_target.handle(&app.conn, app.win, &event) {
+            use markhor_appkit::xdnd::DropEvent;
+            match drop {
+                DropEvent::Hover(on) => {
+                    app.status = if on { "Drop a file to open it".into() } else { String::new() };
+                    println!("PREVIEW_XDND_HOVER on={}", on);
+                    app.draw();
+                }
+                DropEvent::Dropped(paths) => {
+                    if let Some(first) = paths.into_iter().next() {
+                        println!("PREVIEW_XDND_DROPPED path={}", first.to_string_lossy());
+                        app.panel = None;
+                        app.load_document(first);
+                    }
+                    app.draw();
+                }
+                DropEvent::Failed => {
+                    app.status = "That drop had no local files".into();
+                    println!("PREVIEW_XDND_FINISHED success=false");
+                    app.draw();
+                }
+            }
+            let _ = app.conn.flush();
+            continue;
+        }
         if app.menu.is_open() {
             match app.menu.handle_event(&app.conn, &event) {
                 markhor_appkit::menu::Outcome::Action(a) => {

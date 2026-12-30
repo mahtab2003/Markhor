@@ -634,15 +634,15 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// that did land counted; the performed action is then Copy
 /// so no original is deleted on a partial transfer.
 pub fn transfer_to_dir(paths: Vec<PathBuf>, dest: &Path, action: Action) -> (bool, Action, usize) {
-    let paths: Vec<PathBuf> = paths
+    let paths: Vec<PathBuf> = dedupe_paths(paths
         .into_iter()
         .filter(|p| p.exists() || p.is_symlink())
-        .collect();
+        .collect());
     if paths.is_empty() || !dest.is_dir() {
         return (false, Action::Copy, 0);
     }
     for src in &paths {
-        if dest == src || (src.is_dir() && !src.is_symlink() && dest.starts_with(src)) {
+        if dest == src || (src.is_dir() && !src.is_symlink() && is_within(src, dest)) {
             return (false, Action::Copy, 0);
         }
     }
@@ -1057,5 +1057,247 @@ mod tests {
         assert_eq!(negotiate(Some(Action::Link)), Action::Copy);
         assert_eq!(negotiate(Some(Action::Ask)), Action::Copy);
         assert_eq!(negotiate(None), Action::Copy);
+    }
+}
+
+// --- Generic drop target (R7) --------------------------------------
+//
+// Music/Dock/Files/WM each hand-rolled the target state
+// machine; Player, Photos and Preview had none, so dragging
+// a video/photo/document onto them did nothing (the source
+// showed "cannot drop"). This is the shared machine for
+// reference-style targets: it always negotiates Copy (the
+// app references/opens the files, never moves them, so the
+// source must not delete originals) and yields the dropped
+// paths once the payload (INCR included) has arrived.
+
+#[derive(Debug, PartialEq)]
+pub enum DropEvent {
+    /// Pointer entered/left with a supported type.
+    Hover(bool),
+    /// Drop payload arrived: local paths (may be empty when
+    /// the drop carried no local files).
+    Dropped(Vec<PathBuf>),
+    /// Drop refused/failed (unsupported, refused, timeout is
+    /// the host's tick via `expire`).
+    Failed,
+}
+
+pub struct DropTarget {
+    pub atoms: Atoms,
+    hover: Option<(Window, u32, Vec<Atom>)>,
+    pending: Option<(Window, u32, Atom, std::time::Instant)>,
+    incr: Option<IncrReceiver>,
+}
+
+impl DropTarget {
+    pub fn new(conn: &Conn, win: Window) -> DropTarget {
+        let atoms = Atoms::load(conn);
+        set_aware(conn, win, &atoms);
+        DropTarget { atoms, hover: None, pending: None, incr: None }
+    }
+
+    pub fn hovering(&self) -> bool { self.hover.is_some() }
+
+    /// Bounded wait: a source that never answers the
+    /// conversion must not wedge the target. Hosts call
+    /// this from their tick; returns Failed once.
+    pub fn expire(&mut self, conn: &Conn, win: Window) -> Option<DropEvent> {
+        let (_, _, _, deadline) = self.pending?;
+        if std::time::Instant::now() < deadline { return None; }
+        let (source, version, _, _) = self.pending.take().unwrap();
+        self.incr = None;
+        send_finished(conn, &self.atoms, win, source, version, false, Action::Copy);
+        Some(DropEvent::Failed)
+    }
+
+    /// Route one X event. None = not ours.
+    pub fn handle(&mut self, conn: &Conn, win: Window,
+                  event: &x11rb::protocol::Event) -> Option<DropEvent> {
+        use x11rb::protocol::Event;
+        let atoms = self.atoms;
+        match event {
+            Event::ClientMessage(e) if e.type_ == atoms.enter => {
+                let data = e.data.as_data32();
+                let version = match data[1] >> 24 { 0 => 1, v => v.min(XDND_VERSION) };
+                let types = enter_types(conn, &atoms, data[0], &data);
+                let ok = atoms.choose_type(&types).is_some();
+                self.hover = if ok { Some((data[0], version, types)) } else { None };
+                Some(DropEvent::Hover(ok))
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.position => {
+                let data = e.data.as_data32();
+                let accept = self.hover.as_ref()
+                    .map(|h| h.0 == data[0]).unwrap_or(false);
+                send_status(conn, &atoms, win, data[0], accept, Action::Copy);
+                None
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.leave => {
+                if self.hover.as_ref().map(|h| h.0 == e.data.as_data32()[0]).unwrap_or(false) {
+                    self.hover = None;
+                    return Some(DropEvent::Hover(false));
+                }
+                None
+            }
+            Event::ClientMessage(e) if e.type_ == atoms.drop => {
+                let data = e.data.as_data32();
+                let hover = if self.hover.as_ref().map(|h| h.0 == data[0]).unwrap_or(false) {
+                    self.hover.take()
+                } else { None };
+                match hover {
+                    Some((source, version, types)) => {
+                        let chosen = atoms.choose_type(&types).unwrap();
+                        self.pending = Some((source, version, chosen,
+                            std::time::Instant::now() + std::time::Duration::from_secs(15)));
+                        let _ = conn.convert_selection(win, atoms.selection, chosen, atoms.selection, data[2]);
+                        let _ = conn.flush();
+                        None
+                    }
+                    None => {
+                        send_finished(conn, &atoms, win, data[0], XDND_VERSION, false, Action::Copy);
+                        Some(DropEvent::Failed)
+                    }
+                }
+            }
+            Event::SelectionNotify(e) if e.selection == atoms.selection && e.requestor == win => {
+                let (source, version, chosen, _) = self.pending?;
+                if e.property == 0 {
+                    self.pending = None;
+                    send_finished(conn, &atoms, win, source, version, false, Action::Copy);
+                    return Some(DropEvent::Failed);
+                }
+                let reply = conn.get_property(false, win, e.property, AtomEnum::ANY, 0, 4_000_000)
+                    .ok().and_then(|c| c.reply().ok());
+                let Some(reply) = reply else {
+                    self.pending = None;
+                    send_finished(conn, &atoms, win, source, version, false, Action::Copy);
+                    return Some(DropEvent::Failed);
+                };
+                if reply.type_ == atoms.incr {
+                    self.incr = Some(IncrReceiver::new());
+                    if let Some(p) = &mut self.pending {
+                        p.3 = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    }
+                    let _ = conn.delete_property(win, e.property);
+                    let _ = conn.flush();
+                    return None;
+                }
+                let _ = conn.delete_property(win, e.property);
+                let _ = conn.flush();
+                self.pending = None;
+                Some(self.finish(conn, win, source, version, chosen, &reply.value))
+            }
+            Event::PropertyNotify(e) if e.window == win
+                && e.state == Property::NEW_VALUE
+                && e.atom == atoms.selection
+                && self.incr.is_some() => {
+                let reply = conn.get_property(true, win, e.atom, AtomEnum::ANY, 0, 4_000_000)
+                    .ok().and_then(|c| c.reply().ok());
+                let _ = conn.flush();
+                let chunk = reply.map(|r| r.value).unwrap_or_default();
+                match self.incr.as_mut().map(|r| r.push(&chunk)) {
+                    Some(Ok(Some(bytes))) => {
+                        self.incr = None;
+                        let (source, version, chosen, _) = self.pending.take()?;
+                        Some(self.finish(conn, win, source, version, chosen, &bytes))
+                    }
+                    Some(Ok(None)) => {
+                        if let Some(p) = &mut self.pending {
+                            p.3 = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        }
+                        None
+                    }
+                    _ => {
+                        self.incr = None;
+                        if let Some((source, version, _, _)) = self.pending.take() {
+                            send_finished(conn, &atoms, win, source, version, false, Action::Copy);
+                        }
+                        Some(DropEvent::Failed)
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(&self, conn: &Conn, win: Window, source: Window,
+              version: u32, chosen: Atom, bytes: &[u8]) -> DropEvent {
+        let text = String::from_utf8_lossy(bytes);
+        let paths = if chosen == self.atoms.gnome_copied_files {
+            parse_gnome(&text).map(|(_, p)| p).unwrap_or_default()
+        } else {
+            parse_uri_list(&text)
+        };
+        let paths: Vec<PathBuf> = paths.into_iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+        send_finished(conn, &self.atoms, win, source, version,
+                      !paths.is_empty(), Action::Copy);
+        if paths.is_empty() { DropEvent::Failed } else { DropEvent::Dropped(paths) }
+    }
+}
+
+/// R7: canonical descendant guard shared by paste/drop
+/// transfers. Textual starts_with is bypassed when the
+/// destination is a symlink into the source folder, which
+/// made copy_recursive chase its own output. Canonicalise
+/// both sides when possible.
+pub fn is_within(src: &Path, dest: &Path) -> bool {
+    if dest == src || dest.starts_with(src) { return true; }
+    if let (Ok(s), Ok(d)) = (src.canonicalize(), dest.canonicalize()) {
+        return d == s || d.starts_with(&s);
+    }
+    false
+}
+
+/// R7: dedupe a transfer list, dropping exact repeats and
+/// children of a listed folder (copying/moving the parent
+/// already carries them; the child entry then fails or
+/// duplicates). Order preserved.
+pub fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if out.contains(&p) { continue; }
+        if out.iter().any(|q| p != *q && p.starts_with(q)
+            && q.is_dir() && !q.is_symlink()) { continue; }
+        out.retain(|q| !(q.starts_with(&p) && p.is_dir() && !p.is_symlink()));
+        out.push(p);
+    }
+    out
+}
+
+#[cfg(test)]
+mod r7_tests {
+    use super::*;
+    #[test]
+    fn dedupe_and_within() {
+        let base = transfer_tempdir_pub("dedupe");
+        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        std::fs::write(base.join("a/f.txt"), "x").unwrap();
+        std::fs::write(base.join("g.txt"), "y").unwrap();
+        let out = dedupe_paths(vec![
+            base.join("a/f.txt"), base.join("a"), base.join("a"),
+            base.join("g.txt"), base.join("g.txt")]);
+        assert_eq!(out, vec![base.join("a"), base.join("g.txt")]);
+        assert!(is_within(&base.join("a"), &base.join("a/b")));
+        assert!(is_within(&base.join("a"), &base.join("a")));
+        assert!(!is_within(&base.join("a"), &base.join("g.txt")));
+        // Symlinked destination into the source is within.
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(base.join("a/b"), &link).unwrap();
+            assert!(is_within(&base.join("a"), &link));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    fn transfer_tempdir_pub(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(1000);
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-xdnd-r7-{}-{}-{}", std::process::id(), tag,
+            N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

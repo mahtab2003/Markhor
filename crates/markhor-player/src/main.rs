@@ -1413,6 +1413,8 @@ struct Player {
     empty_log: String,
     /// Shared appkit Open File panel (2026-12-30).
     panel: Option<markhor_appkit::OpenPanel>,
+    /// R7 XDND drop target (drag media files onto Player).
+    drop_target: markhor_appkit::xdnd::DropTarget,
 }
 
 impl Player {
@@ -3109,6 +3111,46 @@ impl Player {
         }
     }
 
+    /// R7: files dropped on Player join the playlist and
+    /// the first plays (folders contribute their media
+    /// files, shallow). Non-media drops are refused in
+    /// status, never silently swallowed.
+    fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        const EXTS: &[&str] = &["mp4","mkv","webm","mov","avi","mpeg","mpg",
+            "ogv","m4v","mp3","flac","ogg","wav","m4a"];
+        let is_media = |p: &std::path::Path| p.extension()
+            .map(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))).unwrap_or(false);
+        let mut media: Vec<String> = Vec::new();
+        for p in &paths {
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    let mut inner: Vec<_> = rd.flatten().map(|e| e.path())
+                        .filter(|q| q.is_file() && is_media(q)).collect();
+                    inner.sort();
+                    media.extend(inner.iter().map(|q| q.to_string_lossy().to_string()));
+                }
+            } else if is_media(p) {
+                media.push(p.to_string_lossy().to_string());
+            }
+        }
+        println!("PLAYER_XDND_DROPPED paths={} media={}", paths.len(), media.len());
+        if media.is_empty() {
+            self.status = "That drop had no media files".into();
+            self.draw();
+            return;
+        }
+        for src in &media {
+            if !self.playlist.contains(src) { self.playlist.push(src.clone()); }
+        }
+        let first = media[0].clone();
+        self.current = self.playlist.iter().position(|x| x == &first);
+        self.path_text = first.clone();
+        self.path_c = self.path_text.len();
+        self.save();
+        self.open_source(&first, true);
+        self.draw();
+    }
+
     /// Speed / subtitle / audio-track menus anchored at
     /// the transport button (click_x is window-local).
     fn open_track_menu(&mut self, kind: &str, click_x: i32) {
@@ -3771,6 +3813,7 @@ fn main() {
     let backend = backend_name();
     let store = load_store();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
+    let drop_target = markhor_appkit::xdnd::DropTarget::new(&conn, win);
     // Integrated stage: video child window + input-only
     // overlay above it, both unmapped until playback.
     let stage0 = player_layout(w, h, &theme.metrics, false, false, store.show_lists, false);
@@ -3869,6 +3912,7 @@ fn main() {
         last_draw_s: 0,
         empty_log: String::new(),
         panel: None,
+        drop_target,
     };
     app.path_c = app.path_text.len();
     app.fetch_outputs();
@@ -4009,6 +4053,11 @@ fn main() {
                 app.bar_was_visible = bar_now;
             }
         }
+        // R7: bounded drop conversion wait.
+        if app.drop_target.expire(&app.conn, app.win).is_some() {
+            app.status = "Drop timed out \u{2014} the source sent no data".into();
+            app.draw();
+        }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else {
             if markhor_appkit::take_close_request().is_some() {
                 app.remember_position();
@@ -4019,6 +4068,24 @@ fn main() {
             continue;
         };
         app.clip.handle_event(&app.conn, &event);
+        if let Some(drop) = app.drop_target.handle(&app.conn, app.win, &event) {
+            use markhor_appkit::xdnd::DropEvent;
+            match drop {
+                DropEvent::Hover(on) => {
+                    app.status = if on { "Drop media files to play them".into() } else { String::new() };
+                    println!("PLAYER_XDND_HOVER on={}", on);
+                    app.draw();
+                }
+                DropEvent::Dropped(paths) => app.drop_paths(paths),
+                DropEvent::Failed => {
+                    app.status = "That drop had no media files".into();
+                    println!("PLAYER_XDND_FINISHED success=false");
+                    app.draw();
+                }
+            }
+            let _ = app.conn.flush();
+            continue;
+        }
         if app.panel.is_some() {
             match &event {
                 Event::ButtonPress(e) => {
