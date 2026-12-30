@@ -11826,7 +11826,12 @@ fn main() {
                     if !files.in_trash && files.view == FilesView::Gallery {
                         if !files.entries.is_empty() {
                             let current = files.selected.filter(|i| *i < files.entries.len()).unwrap_or(0) as i32;
-                            let step = if e.detail == 5 { 1 } else { -1 };
+                            // R44: honour scroll direction like
+                            // every other surface (Markpad paging
+                            // flips; gallery used to go the
+                            // opposite way under Natural).
+                            let raw_step = if e.detail == 5 { 1 } else { -1 };
+                            let step = if files.theme.metrics.scroll_factor() >= 0.0 { raw_step } else { -raw_step };
                             let next = (current + step).clamp(0, files.entries.len() as i32 - 1);
                             // R41: keep selection in step, or
                             // copy/trash acted on the item the

@@ -11701,7 +11701,7 @@ let mut bx = x;
                 self.stepper_at(ctx, x + 200, sy,
                     &format!("{:.2}×", m.scroll_speed),
                     "scrollspeed:-", "scrollspeed:+", m, t);
-                self.standalone_row(ctx, x, sy + m.settings_control_height + m.section_gap, cw, m, t, "Markpad pages follow the wheel, the page dots and drags. Settings scrolls in steps; smooth scrolling applies in apps that animate their own scrolling.");
+                self.standalone_row(ctx, x, sy + m.settings_control_height + m.section_gap, cw, m, t, "Markpad pages follow the wheel, the page dots and drags. Settings scrolls in steps; smooth scrolling applies in apps that animate their own scrolling. This direction is Markhor-apps-only; the libinput device setting is on the Mouse page — both on inverts twice in Markhor apps.");
             }
             "lockscreen" => {
                 // Lock Screen (v0.0.9): the idle tokens live in
@@ -12923,7 +12923,10 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
             y = self.info_lines(ctx, x, y, &[
                 "  Scrolling, tapping and acceleration apply now and are \
-                 saved for login.".into(),
+                 saved for login. Natural scrolling here is the \
+                 libinput device setting (all apps); Markhor apps \
+                 also follow Settings > Scrolling direction — \
+                 turning both on inverts twice there.".into(),
             ], m, t) + m.spacing_sm;
         } else {
             y = self.info_lines(ctx, x, y, &[

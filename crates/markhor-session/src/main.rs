@@ -1731,19 +1731,29 @@ fn main() {
     // Layout/variant from the same file are applied earlier,
     // before components start (apply_keyboard_layout, v0.0.216).
     {
+        // R44: only re-apply what the user actually set.
+        // Defaults used to run unconditionally, so a fresh
+        // Markhor login silently replaced the system/Xfce
+        // key-repeat and pointer settings with 500/30 and
+        // xset m 20/20 even if Settings was never opened.
         let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));
-        let delay = kv.get("repeat_delay").and_then(|v| v.as_i64())
-            .unwrap_or(500).clamp(100, 2000);
-        let rate = kv.get("repeat_rate").and_then(|v| v.as_i64())
-            .unwrap_or(30).clamp(2, 100);
-        let _ = run_cmd("xset",
-            &["r", "rate", &delay.to_string(), &rate.to_string()]);
+        if kv.get("repeat_delay").is_some() || kv.get("repeat_rate").is_some() {
+            let delay = kv.get("repeat_delay").and_then(|v| v.as_i64())
+                .unwrap_or(500).clamp(100, 2000);
+            let rate = kv.get("repeat_rate").and_then(|v| v.as_i64())
+                .unwrap_or(30).clamp(2, 100);
+            let _ = run_cmd("xset",
+                &["r", "rate", &delay.to_string(), &rate.to_string()]);
+            markhor_core::log("markhor-session", &format!("applied xset r rate {} {}", delay, rate));
+        }
         let mv = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
-        let speed = mv.get("pointer_speed").and_then(|v| v.as_f64())
-            .filter(|n| n.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
-        let num = (speed * 20.0).round() as i32;
-        let _ = run_cmd("xset", &["m", &format!("{}/20", num), "4"]);
-        markhor_core::log("markhor-session", &format!("applied xset r rate {} {} and xset m {}/20 (pointer_speed {})", delay, rate, num, speed));
+        if let Some(speed) = mv.get("pointer_speed").and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite()).map(|n| n.clamp(0.5, 2.0))
+        {
+            let num = (speed * 20.0).round() as i32;
+            let _ = run_cmd("xset", &["m", &format!("{}/20", num), "4"]);
+            markhor_core::log("markhor-session", &format!("applied xset m {}/20 (pointer_speed {})", num, speed));
+        }
     }
 
     // IPC: status / logout / plugin registry.
