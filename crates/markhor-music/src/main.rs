@@ -1730,8 +1730,8 @@ impl Music {
                 self.scan_job = None;
                 if cancelled {
                     self.status = format!(
-                        "Scan cancelled — {} songs found so far kept out; library unchanged",
-                        tracks.len());
+                        "Scan cancelled — {} found so far kept out; library unchanged",
+                        markhor_core::count_noun(tracks.len(), "song", "songs"));
                     println!("MUSIC_SCAN_CANCELLED found={}", tracks.len());
                 } else {
                     self.library = merge_library(tracks, &self.added);
@@ -3329,7 +3329,7 @@ impl Music {
                 markhor_render::draw_text_box(&ctx, 12.0, sy as f64,
                     pane_text_w(sw, 24) as f64, &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
-                    &format!("Scanning… {} songs, {} folders", found, folders), false);
+                    &format!("Scanning… {}, {}", markhor_core::count_noun(found, "song", "songs"), markhor_core::count_noun(folders, "folder", "folders")), false);
                 markhor_appkit::button(&ctx, &mut self.hits, 12, sy + 22,
                     pane_text_w(sw, 24), "Cancel Scan", false, "scan:cancel", &m, &t);
             }

@@ -4187,11 +4187,11 @@ impl Files {
     /// icon-size slider (item I2).
     fn status_bar(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
         let base = if self.in_trash {
-            format!("{} items in Trash", self.entries.len())
+            format!("{} in Trash", markhor_core::count_noun(self.entries.len(), "item", "items"))
         } else if let Some(name) = &self.smart_active {
             format!(
-                "{} items in \u{201c}{}\u{201d} (smart folder{})",
-                self.entries.len(),
+                "{} in \u{201c}{}\u{201d} (smart folder{})",
+                markhor_core::count_noun(self.entries.len(), "item", "items"),
                 name,
                 if self.search_text.is_empty() {
                     String::new()
@@ -4219,7 +4219,7 @@ impl Files {
                 )
             }
         } else {
-            format!("{} items — {}", self.entries.len(), self.dir.to_string_lossy())
+            format!("{} — {}", markhor_core::count_noun(self.entries.len(), "item", "items"), self.dir.to_string_lossy())
         };
         let base = if !self.selection.is_empty() {
             format!("{} of {} selected", self.selection.len(), self.entries.len())
@@ -4474,7 +4474,7 @@ impl Files {
             };
             let rows: Vec<(String, String)> = vec![
                 ("Kind".into(), kind.clone()),
-                ("Size".into(), if is_dir { format!("{} ({} items)", fmt_bytes(size), count) } else { fmt_bytes(size) }),
+                ("Size".into(), if is_dir { format!("{} ({})", fmt_bytes(size), markhor_core::count_noun(count, "item", "items")) } else { fmt_bytes(size) }),
                 ("Created".into(), fmt_unix_time(created)),
                 ("Modified".into(), fmt_unix_time(modified)),
                 ("Permissions".into(), format!("{} ({})", perms, octal)),
@@ -10381,7 +10381,7 @@ impl Files {
                 let body_h = bh - 110;
                 if e.is_dir {
                     let (size, count) = dir_stats(&e.path);
-                    markhor_render::draw_text_box(ctx, (bx + 24) as f64, (body_y + 30) as f64, (bw - 48) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Folder — {} items, {}", count, fmt_bytes(size)), true);
+                    markhor_render::draw_text_box(ctx, (bx + 24) as f64, (body_y + 30) as f64, (bw - 48) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Folder — {}, {}", markhor_core::count_noun(count, "item", "items"), fmt_bytes(size)), true);
                 } else if ["png", "jpg", "jpeg", "gif", "bmp", "webp"].contains(&ext.as_str()) {
                     let thumb = self.thumbnail_sized(&e.path, 1024);
                     if let Some(img) = thumb {

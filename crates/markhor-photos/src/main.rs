@@ -2542,7 +2542,7 @@ impl Photos {
                 self.status = if cancelled {
                     format!("Import cancelled \u{2014} {} of {} copied", n, total)
                 } else {
-                    format!("Imported {} photos to ~/Pictures", n)
+                    format!("Imported {} to ~/Pictures", markhor_core::count_noun(n, "photo", "photos"))
                 };
                 println!("PHOTOS_IMPORTED count={} total={} cancelled={}", n, total, cancelled);
                 self.album_view = None;
@@ -3670,7 +3670,7 @@ impl Photos {
         // long album name painted through the label).
         let raw_n = self.photos.iter().filter(|p| is_raw(p)).count();
         let items = if raw_n > 0 {
-            format!("{} items ({} RAW)", self.photos.len(), raw_n)
+            format!("{} ({} RAW)", markhor_core::count_noun(self.photos.len(), "item", "items"), raw_n)
         } else {
             markhor_core::count_noun(self.photos.len(), "item", "items")
         };

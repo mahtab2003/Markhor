@@ -2963,8 +2963,8 @@ impl Contacts {
                 markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
                 &format!(
-                    "{} contacts · sorted by {} name · {}",
-                    self.store.contacts.len(),
+                    "{} · sorted by {} name · {}",
+                    markhor_core::count_noun(self.store.contacts.len(), "contact", "contacts"),
                     if self.store.sort_last {
                         "last"
                     } else {
@@ -3487,7 +3487,7 @@ impl Contacts {
                         self.resort();
                         self.save();
                         self.status =
-                            format!("Imported {} contacts from ~/Documents/contacts.vcf", n);
+                            format!("Imported {} from ~/Documents/contacts.vcf", markhor_core::count_noun(n, "contact", "contacts"));
                         println!("CONTACTS_IMPORT added={}", n);
                         self.publish_menus();
                     }
@@ -3503,8 +3503,8 @@ impl Contacts {
                 match std::fs::write(&path, to_vcard(&self.store.contacts, &self.store.groups)) {
                     Ok(_) => {
                         self.status = format!(
-                            "Exported {} contacts to ~/Documents/contacts.vcf",
-                            self.store.contacts.len()
+                            "Exported {} to ~/Documents/contacts.vcf",
+                            markhor_core::count_noun(self.store.contacts.len(), "contact", "contacts")
                         );
                         println!("CONTACTS_EXPORT_ALL count={}", self.store.contacts.len());
                     }

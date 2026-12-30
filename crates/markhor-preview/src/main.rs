@@ -97,8 +97,8 @@ fn folder_summary(path: &PathBuf) -> Vec<String> {
     }
     names.sort();
     let mut out = vec![
-        format!("{} files, {} folders, {:.1} MB in this folder",
-            files, dirs, bytes as f64 / 1_048_576.0),
+        format!("{}, {}, {:.1} MB in this folder",
+            markhor_core::count_noun(files, "file", "files"), markhor_core::count_noun(dirs, "folder", "folders"), bytes as f64 / 1_048_576.0),
         String::new(),
     ];
     out.extend(names.into_iter().take(300));

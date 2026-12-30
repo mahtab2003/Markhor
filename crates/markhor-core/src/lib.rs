@@ -132,7 +132,8 @@ pub fn trash_dir() -> PathBuf {
 /// read "Library: 1 songs"; the same bare-plural format sat
 /// in Minder, Photos and Player). One helper so counts
 /// never disagree with their noun again.
-pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
+pub fn count_noun(n: impl TryInto<u64>, singular: &str, plural: &str) -> String {
+    let n = n.try_into().unwrap_or(u64::MAX);
     format!("{} {}", n, if n == 1 { singular } else { plural })
 }
 

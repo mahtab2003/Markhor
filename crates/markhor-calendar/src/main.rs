@@ -4556,8 +4556,8 @@ impl Cal {
                 match std::fs::write(&path, export_ics(&self.calendars, &self.events)) {
                     Ok(_) => {
                         self.status = format!(
-                            "Exported {} events to {}",
-                            self.events.len(),
+                            "Exported {} to {}",
+                            markhor_core::count_noun(self.events.len(), "event", "events"),
                             path.display()
                         );
                         println!(
@@ -4583,7 +4583,7 @@ impl Cal {
                         }
                         self.events.sort_by_key(|e| (e.date, e.start));
                         self.save();
-                        self.status = format!("Imported {} events from {}", added, path.display());
+                        self.status = format!("Imported {} from {}", markhor_core::count_noun(added, "event", "events"), path.display());
                         println!(
                             "CALENDAR_IMPORT added={} all_day={}",
                             added,
