@@ -107,15 +107,34 @@ fn play_sound(name: &str) {
     }
 }
 fn zone_list() -> Vec<String> {
-    let mut out = Vec::new();
-    for cont in ["Africa","America","Asia","Atlantic","Australia","Europe","Indian","Pacific"] {
-        if let Ok(rd) = std::fs::read_dir(format!("/usr/share/zoneinfo/{}", cont)) {
+    // Recursive: America/Argentina/Buenos_Aires,
+    // America/Indiana/Indianapolis etc. were missing from
+    // the city picker entirely (one level only).
+    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
-                if e.path().is_file() { out.push(format!("{}/{}", cont, e.file_name().to_string_lossy())); }
+                let name = e.file_name().to_string_lossy().to_string();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        walk(&e.path(), &format!("{}/{}", prefix, name), out)
+                    }
+                    Ok(t) if t.is_file() => out.push(format!("{}/{}", prefix, name)),
+                    _ => {}
+                }
             }
         }
     }
-    out.sort(); out
+    let mut out = Vec::new();
+    for cont in ["Africa","America","Asia","Atlantic","Australia","Europe","Indian","Pacific"] {
+        walk(
+            &std::path::Path::new("/usr/share/zoneinfo").join(cont),
+            cont,
+            &mut out,
+        );
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn config_path() -> std::path::PathBuf {
@@ -128,7 +147,14 @@ fn load_state() -> (Vec<City>, Vec<Alarm>, u64) {
     if let Some(arr) = v.get("cities").and_then(|c| c.as_array()) {
         for c in arr {
             if let (Some(n), Some(z)) = (c.get("name").and_then(|x| x.as_str()), c.get("tz").and_then(|x| x.as_str())) {
-                cities.push(City { name: n.to_string(), tz: z.to_string() });
+                // A bogus stored zone silently rendered as
+                // UTC in `date`; only zone-shaped names load.
+                if !z.is_empty()
+                    && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))
+                    && !z.contains("..")
+                {
+                    cities.push(City { name: n.to_string(), tz: z.to_string() });
+                }
             }
         }
     }
@@ -150,7 +176,25 @@ fn load_state() -> (Vec<City>, Vec<Alarm>, u64) {
                 label: a.get("label").and_then(|x| x.as_str()).unwrap_or("Alarm").to_string(),
                 enabled: a.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
                 fired_date: a.get("fired_date").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                repeat: a.get("repeat").and_then(|x| x.as_array()).map(|r| r.iter().filter_map(|d| d.as_u64().map(|d| d as u32)).collect()).unwrap_or_default(),
+                repeat: {
+                    // Sanitize: values >6 (or wrapping through
+                    // `as u32`) displayed as a weekday via %7
+                    // but never fired.
+                    let mut days: Vec<u32> = a
+                        .get("repeat")
+                        .and_then(|x| x.as_array())
+                        .map(|r| {
+                            r.iter()
+                                .filter_map(|d| d.as_u64())
+                                .filter(|d| *d <= 6)
+                                .map(|d| d as u32)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    days.sort();
+                    days.dedup();
+                    days
+                },
                 sound: a.get("sound").and_then(|x| x.as_str()).unwrap_or("Default").to_string(),
                 snooze_until: a.get("snooze_until").and_then(|x| x.as_i64()).unwrap_or(0),
             });
@@ -237,7 +281,10 @@ fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
     let mut fired = 0;
     let wd = markhor_appkit::weekday(now.date.y, now.date.m, now.date.d) as u32;
     for a in alarms.iter_mut() {
-        let snoozed_due = a.snooze_until > 0 && markhor_appkit::now_unix() >= a.snooze_until;
+        // A snooze must not resurrect a disabled alarm.
+        let snoozed_due = a.enabled
+            && a.snooze_until > 0
+            && markhor_appkit::now_unix() >= a.snooze_until;
         let due = a.enabled && a.time == (now.h, now.mi) && a.fired_date != today
             && (a.repeat.is_empty() || a.repeat.contains(&wd));
         if due || snoozed_due {

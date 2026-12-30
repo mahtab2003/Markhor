@@ -33,7 +33,7 @@ fn cache_cap_bytes() -> u64 {
         .get("cache_mb")
         .and_then(|v| v.as_i64())
         .unwrap_or(64);
-    (mb.max(1) as u64) * 1024 * 1024
+    (mb.clamp(1, 8192) as u64) * 1024 * 1024
 }
 
 /// Evict oldest-mtime tile files until the directory is at or
@@ -46,11 +46,16 @@ fn enforce_cap(dir: &std::path::Path, cap: u64) -> (u64, u64) {
         if let Ok(rd) = std::fs::read_dir(&d) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.is_dir() {
+                // Never follow symlinked dirs: eviction
+                // would delete files outside the tile cache.
+                let is_real_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_real_dir {
                     stack.push(p);
-                } else if let Ok(md) = e.metadata() {
-                    total += md.len();
-                    files.push((p, md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    if let Ok(md) = e.metadata() {
+                        total += md.len();
+                        files.push((p, md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                    }
                 }
             }
         }
@@ -74,20 +79,24 @@ fn tile_path_t(kind: &str, z: i32, x: i32, y: i32) -> std::path::PathBuf {
 }
 
 fn lon_to_world_x(lon: f64, z: i32) -> f64 {
-    (lon + 180.0) / 360.0 * (1 << z) as f64 * TILE
+    let lon = if lon.is_finite() { lon.clamp(-180.0, 180.0) } else { 0.0 };
+    (lon + 180.0) / 360.0 * (1i64 << z.clamp(0, 22)) as f64 * TILE
 }
 
 fn lat_to_world_y(lat: f64, z: i32) -> f64 {
+    // Mercator diverges at the poles: lat=90 gave inf/NaN
+    // tile coordinates.
+    let lat = if lat.is_finite() { lat.clamp(-85.05, 85.05) } else { 0.0 };
     let r = lat.to_radians();
-    (1.0 - (r.tan() + 1.0 / r.cos()).ln() / std::f64::consts::PI) / 2.0 * (1 << z) as f64 * TILE
+    (1.0 - (r.tan() + 1.0 / r.cos()).ln() / std::f64::consts::PI) / 2.0 * (1i64 << z.clamp(0, 22)) as f64 * TILE
 }
 
 fn world_x_to_lon(x: f64, z: i32) -> f64 {
-    x / TILE / (1 << z) as f64 * 360.0 - 180.0
+    x / TILE / (1i64 << z.clamp(0, 22)) as f64 * 360.0 - 180.0
 }
 
 fn world_y_to_lat(y: f64, z: i32) -> f64 {
-    let n = std::f64::consts::PI * (1.0 - 2.0 * y / TILE / (1 << z) as f64);
+    let n = std::f64::consts::PI * (1.0 - 2.0 * y / TILE / (1i64 << z.clamp(0, 22)) as f64);
     n.sinh().atan().to_degrees()
 }
 
@@ -124,7 +133,7 @@ struct TransitRoute {
 
 /// Decode an encoded polyline (Google/MOTIS format).
 fn decode_polyline(encoded: &str, precision: i32) -> Vec<(f64, f64)> {
-    let factor = 10f64.powi(precision);
+    let factor = 10f64.powi(precision.clamp(0, 9));
     let bytes = encoded.as_bytes();
     let (mut idx, mut lat, mut lon) = (0usize, 0i64, 0i64);
     let mut out = Vec::new();
@@ -133,6 +142,9 @@ fn decode_polyline(encoded: &str, precision: i32) -> Vec<(f64, f64)> {
         loop {
             let b = *bytes.get(*idx)? as i64;
             *idx += 1;
+            if b < 63 {
+                return None;
+            }
             result |= (b - 63 & 0x1f) << shift;
             shift += 5;
             if b - 63 < 0x20 {
@@ -155,11 +167,13 @@ fn decode_polyline(encoded: &str, precision: i32) -> Vec<(f64, f64)> {
 }
 
 fn iso_hhmm(iso: &str) -> String {
-    // "2026-12-11T17:21:00Z" -> "17:21Z"
-    if iso.len() >= 16 {
-        format!("{}Z", &iso[11..16])
-    } else {
-        iso.to_string()
+    // "2026-12-11T17:21:00Z" -> "17:21Z". get() not slicing:
+    // a non-ASCII server string panicked on the byte index.
+    match iso.get(11..16) {
+        Some(hhmm) if hhmm.chars().all(|c| c.is_ascii_digit() || c == ':') => {
+            format!("{}Z", hhmm)
+        }
+        _ => iso.to_string(),
     }
 }
 
@@ -222,7 +236,7 @@ fn fetch_transit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Result<(TransitR
         lat1, lon1, lat2, lon2);
     let out = std::process::Command::new("curl")
         .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (Transitous transit directions)"])
-        .arg(&url)
+        .arg("--").arg(&url)
         .output();
     let live = (|| -> Result<TransitRoute, String> {
         let o = out.map_err(|e| format!("curl: {}", e))?;
@@ -870,6 +884,7 @@ impl Maps {
             // size-only check would cache an error page >100 B).
             let ok = std::process::Command::new("curl")
                 .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (OpenStreetMap tile client)"])
+                .arg("--")
                 .arg(if kind == "satellite" {
                     format!("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}", z, y, x)
                 } else {
@@ -1388,7 +1403,7 @@ impl Maps {
         std::thread::spawn(move || {
             let url = format!("https://router.project-osrm.org/route/v1/driving/{},{};{},{}?overview=full&geometries=geojson&steps=true",
                 lon, lat, dest.lon, dest.lat);
-            let out = std::process::Command::new("curl").args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (OSRM directions)"]).arg(&url).output();
+            let out = std::process::Command::new("curl").args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (OSRM directions)", "--"]).arg(&url).output();
             let res = (|| -> Result<(Vec<(f64, f64)>, f64, f64, Vec<String>), String> {
                 let o = out.map_err(|e| format!("curl: {}", e))?;
                 if !o.status.success() { return Err(format!("OSRM HTTP/curl status {}", o.status)); }
@@ -1439,7 +1454,7 @@ impl Maps {
         std::thread::spawn(move || {
             let url = format!("https://nominatim.openstreetmap.org/search?format=json&limit=1&q={}", url_encode(&q));
             let out = std::process::Command::new("curl")
-                .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (Nominatim search)"])
+                .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (Nominatim search)", "--"])
                 .arg(&url)
                 .output();
             let res = (|| -> Result<(f64, f64, String), String> {
@@ -2061,6 +2076,16 @@ println!("MAPS_READY");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mercator_poles_and_iso_unicode_safe() {
+        assert!(lat_to_world_y(90.0, 10).is_finite());
+        assert!(lat_to_world_y(f64::NAN, 10).is_finite());
+        assert!(lon_to_world_x(9999.0, 10).is_finite());
+        assert_eq!(iso_hhmm("2026-12-11T17:21:00Z"), "17:21Z");
+        assert_eq!(iso_hhmm("éééééééééééé"), "éééééééééééé");
+        assert!(decode_polyline("\u{1}\u{2}", 7).is_empty());
+    }
 
     #[test]
     fn polyline_decode_known() {

@@ -128,6 +128,12 @@ fn set_font_enabled_in(
         }
         if let Some(name) = path.file_name() {
             let dest = to.join(name);
+            // Never overwrite a different font already in
+            // the target dir (rename replaces silently).
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                println!("FONTS_SKIP_EXISTS path={}", dest.display());
+                continue;
+            }
             if std::fs::rename(path, &dest)
                 .or_else(|_| std::fs::copy(path, &dest).and_then(|_| std::fs::remove_file(path)))
                 .is_ok()
@@ -215,7 +221,13 @@ fn load_fonts() -> Vec<Family> {
                 entry.files.push(file);
             }
             entry.user = true;
-            entry.disabled = true;
+            // Only "disabled" when no enabled copy exists:
+            // a family with a system copy + a disabled user
+            // copy is still usable everywhere.
+            let has_enabled = entry.files.iter().any(|f| {
+                !std::path::Path::new(f).starts_with(&disabled_dir)
+            });
+            entry.disabled = !has_enabled;
         }
     }
     map.into_values().collect()
@@ -275,7 +287,7 @@ fn validate_font(path: &std::path::Path) -> Result<FontInfo, String> {
         )
     })?;
     let out = std::process::Command::new("fc-query")
-        .args(["--format", "%{family}|%{style}|%{fontformat}\n"])
+        .args(["--format", "%{family}|%{style}|%{fontformat}\n", "--"])
         .arg(path)
         .output()
         .map_err(|e| format!("cannot validate: fc-query unavailable ({})", e))?;
@@ -308,13 +320,33 @@ fn validate_font(path: &std::path::Path) -> Result<FontInfo, String> {
 /// matches the paths fontconfig reports). This is the guard that
 /// keeps removal away from system fonts.
 fn is_user_font_path(path: &std::path::Path, user_dir: &std::path::Path) -> bool {
-    if path.starts_with(user_dir) {
-        return true;
+    // Canonical only: the lexical check accepted
+    // ~/.local/share/fonts/../../Documents/x, and the CLI
+    // remover then deleted an arbitrary user file. A
+    // symlink inside the fonts dir pointing out also
+    // resolves outside and is refused for removal (the
+    // link itself can be removed in Minder).
+    if let (Ok(p), Ok(d)) = (std::fs::canonicalize(path), std::fs::canonicalize(user_dir)) {
+        return p != d && p.starts_with(&d);
     }
-    match (std::fs::canonicalize(path), std::fs::canonicalize(user_dir)) {
-        (Ok(p), Ok(d)) => p.starts_with(&d),
-        _ => false,
+    // Nonexistent path (classification only; removal will
+    // fail on its own): compare lexically NORMALISED paths,
+    // so fonts/../secret resolves outside and is refused.
+    fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
     }
+    let (p, d) = (normalize(path), normalize(user_dir));
+    p != d && p.starts_with(&d)
 }
 
 /// The subset of a family's files that are user-installed.
@@ -1858,6 +1890,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_font_path_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!("markhor-fonts-trav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fonts = base.join("fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("a.ttf"), b"x").unwrap();
+        std::fs::write(base.join("secret.txt"), b"x").unwrap();
+        assert!(is_user_font_path(&fonts.join("a.ttf"), &fonts));
+        assert!(!is_user_font_path(&fonts.join("../secret.txt"), &fonts));
+        assert!(!is_user_font_path(&base.join("secret.txt"), &fonts));
+        assert!(!is_user_font_path(&fonts, &fonts));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn magic_recognises_real_containers() {

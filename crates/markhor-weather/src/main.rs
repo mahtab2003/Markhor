@@ -47,7 +47,14 @@ fn load_places() -> (Vec<Place>, bool) {
                 l.get("lat").and_then(|x| x.as_f64()),
                 l.get("lon").and_then(|x| x.as_f64()),
             ) {
-                out.push(Place { name: n.to_string(), lat, lon });
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                    && !out.iter().any(|p: &Place| p.name == n && p.lat == lat && p.lon == lon)
+                {
+                    out.push(Place { name: n.to_string(), lat, lon });
+                }
             }
         }
     }
@@ -68,16 +75,40 @@ fn save_places(places: &[Place], fahrenheit: bool) {
     let _ = markhor_core::write_toml_json(&config_path(), &v);
 }
 
+fn place_slug(place: &Place) -> String {
+    // Name alone collided: "Lahore, Pakistan" vs "Lahore
+    // Pakistan", and two same-named places at different
+    // coordinates shared one forecast/alerts cache.
+    let slug: String = place
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{}-{:.3}-{:.3}", slug, place.lat, place.lon)
+}
+
 fn cache_path(place: &Place) -> PathBuf {
     let dir = markhor_core::home_dir().join(".cache/markhor");
     let _ = std::fs::create_dir_all(&dir);
-    let slug: String = place.name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    dir.join(format!("weather-{}.json", slug))
+    dir.join(format!("weather-{}.json", place_slug(place)))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 fn http_get(url: &str) -> Option<String> {
     let out = std::process::Command::new("curl")
-        .args(["-fsS", "--max-time", "10", url])
+        .args(["-fsS", "--max-time", "10", "--", url])
         .output()
         .ok()?;
     if out.status.success() {
@@ -111,8 +142,9 @@ fn place_index(action: &str) -> Option<usize> {
 }
 
 fn geocode_multi(query: &str) -> Vec<Place> {
-    let q: String = query.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
-    let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=5", q.trim().replace(' ', "%20"));
+    // Percent-encode properly: unicode city names (Lahore
+    // in Urdu script, São Paulo) went out raw / mangled.
+    let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=5", url_encode(query.trim()));
     let Some(text) = http_get(&url) else { return Vec::new() };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
     v.get("results").and_then(|r| r.as_array()).map(|arr| arr.iter().filter_map(|r| Some(Place {
@@ -122,10 +154,9 @@ fn geocode_multi(query: &str) -> Vec<Place> {
 }
 #[allow(dead_code)]
 fn geocode(query: &str) -> Option<Place> {
-    let q: String = query.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1",
-        q.trim().replace(' ', "%20")
+        url_encode(query.trim())
     );
     let text = http_get(&url)?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -251,12 +282,24 @@ fn tile_xy(lat: f64, lon: f64, z: i32) -> (f64, f64) {
 /// as (unix time, path) oldest first).
 fn parse_rainviewer(v: &serde_json::Value) -> Option<(String, Vec<(i64, String)>)> {
     let host = v.get("host")?.as_str()?.to_string();
+    // Host/frame come from a network response (and a cache
+    // file): only an https host + absolute frame paths may
+    // reach curl, never an option-shaped string.
+    if !host.starts_with("https://") || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
     let frames: Vec<(i64, String)> = v
         .get("radar")?
         .get("past")?
         .as_array()?
         .iter()
-        .filter_map(|f| Some((f.get("time")?.as_i64()?, f.get("path")?.as_str()?.to_string())))
+        .filter_map(|f| {
+            let path = f.get("path")?.as_str()?;
+            if !path.starts_with('/') || path.contains("..") {
+                return None;
+            }
+            Some((f.get("time")?.as_i64()?, path.to_string()))
+        })
         .collect();
     if frames.is_empty() {
         None
@@ -366,8 +409,7 @@ enum AlertsState {
 }
 
 fn alerts_cache_path(place: &Place) -> PathBuf {
-    let slug: String = place.name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    radar_cache_dir().join(format!("alerts-{}.json", slug))
+    radar_cache_dir().join(format!("alerts-{}.json", place_slug(place)))
 }
 
 /// Fetch NWS alerts for a place (US only). Returns None on
@@ -376,7 +418,7 @@ fn alerts_cache_path(place: &Place) -> PathBuf {
 fn fetch_alerts(place: &Place) -> Option<Vec<Alert>> {
     let url = format!("https://api.weather.gov/alerts/active?point={:.4},{:.4}", place.lat, place.lon);
     let out = std::process::Command::new("curl")
-        .args(["-fsS", "--max-time", "10", "-A", "Markhor markhor-weather", &url])
+        .args(["-fsS", "--max-time", "10", "-A", "Markhor markhor-weather", "--", &url])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1739,6 +1781,7 @@ impl Weather {
                 let status = std::process::Command::new("curl")
                     .args(["-fsS", "--max-time", "10", "-A", "Markhor markhor-weather (OpenStreetMap/RainViewer tile client)", "-o"])
                     .arg(&tmp)
+                    .arg("--")
                     .arg(&url)
                     .status();
                 let magic_ok = std::fs::read(&tmp).map(|b| b.starts_with(b"\x89PNG")).unwrap_or(false);
@@ -3236,6 +3279,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_slug_and_geocode_encoding() {
+        let a = Place { name: "Lahore, Pakistan".into(), lat: 31.55, lon: 74.34 };
+        let b = Place { name: "Lahore Pakistan".into(), lat: 31.55, lon: 74.34 };
+        let c = Place { name: "Lahore, Pakistan".into(), lat: 0.0, lon: 0.0 };
+        assert_ne!(place_slug(&a), place_slug(&c));
+        assert_eq!(url_encode("São Paulo"), "S%C3%A3o%20Paulo");
+        let _ = b;
+        let bad = serde_json::json!({"host": "-o/tmp/x", "radar": {"past": [{"time": 1, "path": "/v2/radar/1"}]}});
+        assert!(parse_rainviewer(&bad).is_none());
+    }
 
     #[test]
     fn place_add_is_not_a_place_index() {
