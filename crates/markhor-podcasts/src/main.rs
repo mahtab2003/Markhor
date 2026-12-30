@@ -534,7 +534,9 @@ fn fetch_artwork(results: &[DirResult]) {
     if todo.is_empty() {
         return;
     }
-    if let Some(parent) = artwork_path(&todo[0].artwork_url).parent() {
+    let art_dir = artwork_path(&todo[0].artwork_url)
+        .parent().map(|p| p.to_path_buf());
+    if let Some(parent) = &art_dir {
         let _ = std::fs::create_dir_all(parent);
     }
     std::thread::scope(|scope| {
@@ -560,6 +562,10 @@ fn fetch_artwork(results: &[DirResult]) {
             });
         }
     });
+    // R40: artwork cache bounded (32 MiB).
+    if let Some(parent) = &art_dir {
+        markhor_core::prune_cache_dir(parent, 32 * 1024 * 1024);
+    }
 }
 
 /// Live directory search. On success the result is written to

@@ -94,7 +94,15 @@ fn spawn_thumb_worker() -> (std::sync::mpsc::Sender<PathBuf>,
                         let tmp = cache.with_extension(format!("tmp{}", std::process::id()));
                         let wrote = std::fs::File::create(&tmp)
                             .map(|mut f| surf.write_to_png(&mut f).is_ok()).unwrap_or(false);
-                        wrote && std::fs::rename(&tmp, &cache).is_ok()
+                        let renamed = wrote && std::fs::rename(&tmp, &cache).is_ok();
+                        if renamed {
+                            // R40: photo-thumbs bounded (128 MiB).
+                            if let Some(dir) = cache.parent() {
+                                markhor_core::prune_cache_dir_throttled(
+                                    dir, 128 * 1024 * 1024, 32);
+                            }
+                        }
+                        renamed
                     }
                     None => false,
                 }

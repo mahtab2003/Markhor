@@ -194,6 +194,11 @@ fn pdf_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<PathBuf> {
             cmd.arg("-upw").arg(pw);
         }
         let _ = cmd.arg("--").arg(path).arg(&prefix).status();
+        // R40: PDF render cache bounded (128 MiB). Prune
+        // after rendering; the just-rendered pages are
+        // newest, so eviction takes older documents.
+        markhor_core::prune_cache_dir_throttled(
+            &dir, 128 * 1024 * 1024, 8);
     }
     let mut out = Vec::new();
     for n in 1..=200 {

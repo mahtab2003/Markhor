@@ -1141,6 +1141,9 @@ pub fn load_image_cached(path: &std::path::Path, px: i32) -> Option<cairo::Image
             &[&path.to_string_lossy(), "-auto-orient", "-thumbnail",
               &geo, &cache.to_string_lossy()],
             std::time::Duration::from_secs(10));
+        // R40: thumbs cache is bounded (64 MiB).
+        markhor_core::prune_cache_dir_throttled(
+            &dir, 64 * 1024 * 1024, 32);
     }
     if let Ok(mut f) = std::fs::File::open(&cache) {
         if let Ok(s) = cairo::ImageSurface::create_from_png(&mut f) {

@@ -38,39 +38,9 @@ fn cache_cap_bytes() -> u64 {
 
 /// Evict oldest-mtime tile files until the directory is at or
 /// under `cap` bytes. Returns (before, after) byte totals.
+/// (R40: shared core implementation.)
 fn enforce_cap(dir: &std::path::Path, cap: u64) -> (u64, u64) {
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                // Never follow symlinked dirs: eviction
-                // would delete files outside the tile cache.
-                let is_real_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if is_real_dir {
-                    stack.push(p);
-                } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    if let Ok(md) = e.metadata() {
-                        total += md.len();
-                        files.push((p, md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH)));
-                    }
-                }
-            }
-        }
-    }
-    let before = total;
-    files.sort_by_key(|f| f.2);
-    for (p, len, _) in files {
-        if total <= cap {
-            break;
-        }
-        if std::fs::remove_file(&p).is_ok() {
-            total -= len;
-        }
-    }
-    (before, total)
+    markhor_core::prune_cache_dir(dir, cap)
 }
 
 fn tile_path_t(kind: &str, z: i32, x: i32, y: i32) -> std::path::PathBuf {

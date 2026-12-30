@@ -1050,6 +1050,64 @@ pub fn write_atomic_mode(
     result
 }
 
+/// R40: bound a disk cache directory. Evict oldest-mtime
+/// regular files (recursively, never following symlinked
+/// dirs — eviction must not delete outside the cache)
+/// until total size is at or under `cap_bytes`. Returns
+/// (before, after) byte totals. Maps tiles already had
+/// this logic privately; thumbs/photo-thumbs/podcast
+/// art/PDF renders grew without bound (one file per
+/// source path+mtime+size, forever).
+pub fn prune_cache_dir(dir: &std::path::Path, cap_bytes: u64) -> (u64, u64) {
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> =
+        Vec::new();
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let is_real_dir =
+                    e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_real_dir {
+                    stack.push(e.path());
+                } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    if let Ok(md) = e.metadata() {
+                        total += md.len();
+                        files.push((e.path(), md.len(),
+                            md.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                    }
+                }
+            }
+        }
+    }
+    let before = total;
+    files.sort_by_key(|f| f.2);
+    for (path, len, _) in files {
+        if total <= cap_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+    (before, total)
+}
+
+/// Throttled prune for cache-write paths: scanning the
+/// directory on every write is O(n) per thumbnail
+/// (O(n^2) over a library import). Prune on 1 of every
+/// `every` calls per process; the cap is a bound, not
+/// an exact quota, so overshoot by <every> files.
+pub fn prune_cache_dir_throttled(dir: &std::path::Path, cap_bytes: u64,
+                                 every: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    if every <= 1 || n % every == 0 {
+        prune_cache_dir(dir, cap_bytes);
+    }
+}
+
 /// Write a JSON value as TOML (best effort; used for component config files
 /// whose schema is flat tables of scalars / string arrays).
 pub fn write_toml_json(path: &std::path::Path, value: &serde_json::Value) -> std::io::Result<()> {
@@ -3379,6 +3437,39 @@ mod tests {
             Some(50));
         assert_eq!(hw::parse_percent("Mono: Playback 75 [75%] [on]"), Some(75));
         assert_eq!(hw::parse_percent("no percent here"), None);
+    }
+
+    #[test]
+    fn prune_cache_dir_evicts_oldest_and_skips_symlinks() {
+        // R40: bounded caches. Oldest mtime evicted first;
+        // a symlinked dir inside the cache is never
+        // followed (its target survives).
+        let root = std::env::temp_dir().join(format!(
+            "markhor-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.bin"), vec![7u8; 500]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        for (name, age_secs) in [("old.bin", 300), ("mid.bin", 200), ("new.bin", 100)] {
+            let f = cache.join(name);
+            std::fs::write(&f, vec![1u8; 100]).unwrap();
+            let t = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(age_secs);
+            let file = std::fs::File::options().write(true).open(&f).unwrap();
+            file.set_modified(t).unwrap();
+        }
+        let (before, after) = prune_cache_dir(&cache, 150);
+        assert_eq!((before, after), (300, 100));
+        assert!(!cache.join("old.bin").exists());
+        assert!(!cache.join("mid.bin").exists());
+        assert!(cache.join("new.bin").exists());
+        assert!(outside.join("keep.bin").exists(),
+            "symlink target must survive eviction");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
