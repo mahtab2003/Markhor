@@ -11236,6 +11236,21 @@ fn main() {
                 }
             }
             Event::MotionNotify(e) => {
+                // Round-1: motion with button 1 up means
+                // the release landed elsewhere; cancel
+                // any armed drag/lasso instead of
+                // painting a stuck drag ghost that
+                // follows the pointer (screenshot 61).
+                if u16::from(e.state) & 256 == 0
+                    && (files.drag.is_some() || files.lasso.is_some()
+                        || files.dragging_divider || files.dragging_iconsize)
+                {
+                    files.drag = None;
+                    files.lasso = None;
+                    files.dragging_divider = false;
+                    files.dragging_iconsize = false;
+                    files.draw();
+                }
                 // v0.0.20 cursors (cursor_* tokens): busy while a
                 // transfer progress runs, move while dragging
                 // files, ew-resize over/while dragging the divider

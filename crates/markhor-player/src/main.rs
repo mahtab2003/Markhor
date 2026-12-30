@@ -2573,7 +2573,9 @@ impl Player {
             };
             if l.chrome {
                 markhor_appkit::heading_box(&ctx, 24, 12, hg.heading_max, &m, &t, "Player");
-                markhor_render::draw_text_box(&ctx, hg.backend_x as f64, 20.0, hg.backend_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("Backend: {}", self.backend), false);
+                // Backend is in the status line already;
+                // the header copy was technical clutter.
+                let _ = hg.backend_x;
                 markhor_appkit::text_field(&ctx, &mut self.hits, 24, 44, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 45, pg.open_w, "Open URL", false, "open", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 45, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
@@ -2583,7 +2585,9 @@ impl Player {
                     self.media.title.clone()
                 } else {
                     self.source.as_deref().map(|src| src.rsplit('/').next().unwrap_or(src).to_string())
-                        .unwrap_or_else(|| "No Video Open".to_string())
+                        // Empty state already says it in the
+                        // stage; don't duplicate the heading.
+                        .unwrap_or_default()
                 };
                 let hag = header_actions_geom(w, &m);
                 markhor_render::draw_text_box(&ctx, 24.0, (l.stage_y - 26) as f64,

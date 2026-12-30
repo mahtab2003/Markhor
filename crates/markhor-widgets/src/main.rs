@@ -1185,8 +1185,10 @@ fn calendar_widget_geometry(
     let last_y = days_y + (rows - 1).max(0) * row_step;
     let last_ink_bottom = last_y + day_ink_bottom;
     let last_circle_bottom = last_y + (circle_cy_x10 + 9) / 10 + circle_r;
-    let card_h = 240
-        .max(last_ink_bottom + spacing_md)
+    // Round-1: the 240 floor left ~26px of empty
+    // card under a 5-row month (screenshot 01);
+    // height now follows the last row + margin.
+    let card_h = (last_ink_bottom + spacing_md)
         .max(last_circle_bottom + spacing_md)
         .max(1) as u16;
     (
@@ -2566,7 +2568,7 @@ mod tests {
         // the today circle centred on the day ink.
         assert_eq!(
             calendar_widget_geometry(248, 16, 8, 4, 12, 5, 30, 21, 17, 3, 13, 2, 13, 14, 0, 13, 3, 13),
-            (212, 20, 30, 29, 44, 70, 28, 145, 80, 12, 240)
+            (212, 20, 30, 29, 44, 70, 28, 145, 80, 12, 214)
         );
         // font_size 17 (header ink bottom 38,
         // widest weekday "We" 31 and day 25, ink
@@ -2580,7 +2582,7 @@ mod tests {
         // 3.5 px high, and the 5-row card stays 232.
         assert_eq!(
             calendar_widget_geometry(248, 16, 8, 4, 12, 5, 38, 31, 25, 5, 20, 5, 20, 21, 0, 20, 5, 20),
-            (212, 20, 31, 29, 45, 72, 28, 150, 125, 12, 240)
+            (212, 20, 31, 29, 45, 72, 28, 150, 125, 12, 221)
         );
         // A 6-row month at font_size 17 grows the
         // card so the last row's circle keeps its
@@ -2621,7 +2623,7 @@ mod tests {
         assert_eq!(calendar_card_width(16, 4, 120, 21, 17), 248);
         assert_eq!(
             calendar_widget_geometry(323, 16, 8, 4, 12, 5, 42, 37, 30, 6, 24, 5, 24, 30, 0, 30, 6, 24),
-            (287, 20, 37, 41, 48, 79, 28, 185, 150, 13, 240)
+            (287, 20, 37, 41, 48, 79, 28, 185, 150, 13, 231)
         );
         let g = calendar_widget_geometry(323, 16, 8, 4, 12, 6, 42, 37, 30, 6, 24, 5, 24, 30, 0, 30, 6, 24);
         assert!(g.3 >= g.2 + 4 && g.1 + 6 * g.3 + g.2 <= 323 - 20, "{g:?}");

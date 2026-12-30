@@ -22992,3 +22992,65 @@ spacing/card-padding audits green, Xvfb screenshots light+dark
 (demo Alex) per surface. Real-hardware retest remains the gate;
 nothing installed on the owner's laptop or .67; announcement hold
 unchanged. Test build: markhor_0.1.4.1+dev20261230_amd64.deb.
+
+## Dev, unversioned — refinement round 1 of 3 (2026-12-30, no bump, no release)
+
+Critical Xvfb re-audit (demo Alex, light+dark, compositor on/off,
+1280x800) against the 29-item verdict. Confirmed working: sidebar
+scroll-to-bottom (Printers & Scanners reachable), panel menus from
+cache (PANEL_MENU_CLICK_MS 5-7ms), Moonlight placeholder centred,
+Minder Ctrl+L path edit + recursive search, Store/Player/Weather
+WM_DELETE close. Launch-to-map (debug, warm): Settings 45-70ms,
+Calculator 28-33ms, Minder 5-59ms; session start 629ms cold.
+
+Defects fixed at root cause:
+- Keybindings: a second chord for a system action replaced the
+  first (BTreeMap collapse) and duplicate command chords collapsed
+  to the last; core now load_all() preserves duplicates in file
+  order (builtins, then custom), WM grabs all, Super+Tab duplicate
+  check compares parsed chords. Unbound builtins were resurrected
+  by write_all (now written explicitly empty). TOML values with
+  quotes/comments were mangled by trim_matches (proper toml_string
+  parser). Settings editor erased hand-written [[binding]] entries
+  on any shortcut edit, ignored action="none", and kept empty
+  commands that can never fire — all fixed, tested.
+- Window buttons: "Close only" order was ignored by the WM (all
+  three required) while the Settings preview showed one button;
+  subsets/permutations now honoured, cluster width dynamic, order
+  included in the traffic-light scene version.
+- Panel autohide: any panel.toml edit (or theme change) closed an
+  open dropdown; reveal zone was the full bar height over app
+  titlebars instead of the edge strip. Both fixed.
+- Settings large text (16pt): page heading overlapped the first
+  card and profile name/subtitle collided; both now derive from
+  line height.
+- Stuck drags: Dock press and Minder drag/lasso stayed armed when
+  the release landed elsewhere, so the next plain pointer move
+  became a reorder drag / stuck drag ghost; motion with button 1
+  up now cancels.
+- Calendar widget card had ~26px empty bottom (240 floor) on
+  5-row months; height follows last row + margin.
+- Player empty state duplicated "No Video Open" (heading + stage)
+  and showed a technical "Backend:" header; both removed (backend
+  remains in the status line).
+- scripts/audit-hardcoded.sh expected pre-redesign token defaults
+  and failed; updated to current defaults, audit green again.
+
+Verified: 812 tests passed / 0 failed (810 + 2 new); explicit
+cargo build --workspace, binary timestamps checked (cargo test
+does not rebuild bins); privacy/hardcoded/settings-wiring/
+text-scale/spacing/card-padding audits green. Fresh Xvfb proof:
+both files chords fire (ctrl+alt+e and super+e), both duplicate
+command chords fire, close-only buttons draw, panel menu survives
+config edit, large-text heading/profile clear, dark + comp-off
+screenshots. Screenshots: screenshots/refine-r1-20261230/ (19,
+demo Alex only).
+Gaps: no real-hardware proof; Chrome window-switch input, GNOME
+Software and mpv are not in this VM (Player verified with ffplay
+only); paint latency not measured (map only); release-build
+timings not measured. Round-2 candidates: duplicate Dock controls
+in Appearance vs Desktop & Dock, switcher app-name labels,
+dependent-slider dimming, About display probe on virtual
+displays, Music/Weather empty-state substance, 140 compiler
+warnings/dead-code sweep. Nothing installed on the owner's laptop
+or .67; announcement hold unchanged; X11 only.

@@ -4317,6 +4317,18 @@ fn main() {
                 dock.dirty = true; // icons ease back down
             }
             Event::MotionNotify(e) => {
+                // Round-1: a press whose release was
+                // delivered elsewhere (focus change,
+                // synthetic input) stayed armed, so the
+                // next plain pointer move became a
+                // reorder drag. Motion with button 1 up
+                // cancels the press/resize.
+                if u16::from(e.state) & 256 == 0 {
+                    if dock.press.take().is_some() {
+                        dock.dirty = true;
+                    }
+                    dock.drag_resize = None;
+                }
                 dock.perf_motion_xtime = e.time;
                 dock.pointer_root_x = if dock.vertical() { e.root_y as i32 } else { e.root_x as i32 };
                 let mg = dock.margin();

@@ -779,6 +779,15 @@ impl Panel {
     /// bar window, rewrite struts (work area), close any
     /// dropdown, repaint. Live on panel.toml change.
     fn apply_position(&mut self) {
+        self.apply_position_inner(true);
+    }
+
+    /// As apply_position, but optionally keep an open
+    /// dropdown (round-1 refinement): autohide show/hide,
+    /// a theme change and a panel.toml edit that did not
+    /// move the bar all used to close the user's open
+    /// menu as a side effect.
+    fn apply_position_inner(&mut self, close_menu: bool) {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let (sw, sh) = (sw as i32, sh as i32);
         let thick = self.thickness();
@@ -792,7 +801,7 @@ impl Panel {
                 PanelPos::Right => x = sw - 2,
             }
         }
-        if self.menu_win.is_some() {
+        if close_menu && self.menu_win.is_some() {
             self.close_dropdown();
         }
         let _ = self.conn.configure_window(
@@ -2976,13 +2985,17 @@ fn main() {
         if mtime != panel.panel_mtime {
             panel.panel_mtime = mtime;
             let old_pos = panel.pos();
+            let old_autohide = panel.items_cfg.autohide;
             panel.items_cfg = load_panel_items();
             panel.clock = now_clock(&panel.items_cfg);
             last_minute = panel.clock.clone();
             panel.refresh_status();
-            if panel.pos() != old_pos || panel.items_cfg.autohide {
-                // Owner 2026-12-30: position/autohide live.
+            if panel.pos() != old_pos {
                 panel.apply_position();
+            } else if panel.items_cfg.autohide != old_autohide {
+                // Owner 2026-12-30: autohide applies live,
+                // without closing an open menu.
+                panel.apply_position_inner(false);
             } else {
                 panel.draw_bar();
             }
@@ -3001,7 +3014,13 @@ fn main() {
                     Some(r) => {
                         let (px, py) = (r.root_x as i32, r.root_y as i32);
                         let (sw, sh) = markhor_x11::screen_size(&panel.conn, panel.screen);
-                        panel.in_bar(px, py) || match panel.pos() {
+                        // While hidden only the 2px edge
+                        // strip reveals (in_bar is the full
+                        // bar rect, so hovering an app's
+                        // titlebar revealed the bar too);
+                        // while shown, staying in the bar
+                        // keeps it shown.
+                        (!panel.hidden && panel.in_bar(px, py)) || match panel.pos() {
                             PanelPos::Top => py <= 2,
                             PanelPos::Bottom => py >= sh as i32 - 3,
                             PanelPos::Left => px <= 2,
@@ -3013,19 +3032,19 @@ fn main() {
             };
             if show == panel.hidden {
                 panel.hidden = !show;
-                panel.apply_position();
+                panel.apply_position_inner(false);
                 println!("PANEL_AUTOHIDE hidden={}", panel.hidden);
             }
         } else if panel.hidden {
             panel.hidden = false;
-            panel.apply_position();
+            panel.apply_position_inner(false);
         }
         panel.apply_pending_menu_refresh();
         if panel.ctx.is_open() {
             panel.ctx.tick(&panel.conn);
         }
         if panel.theme.poll() {
-            panel.apply_position();
+            panel.apply_position_inner(false);
             panel.build_menus_cached();
             panel.draw_bar();
             if panel.menu_win.is_some() {

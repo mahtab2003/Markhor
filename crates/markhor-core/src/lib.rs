@@ -3283,6 +3283,17 @@ mod tests {
             ("command:firefox --new-window".to_string(), "ctrl+alt+b".to_string()),
             ("files".to_string(), "super+f".to_string()),
         ]);
+        // Round-1: quoted commands, trailing comments and
+        // literal strings survive parsing intact; duplicate
+        // commands / second chords are both kept, in order.
+        let text3 = "[[custom]]\nkeys = \"ctrl+alt+b\" # browser\naction = \"command\"\ncommand = \"echo \\\"hi there\\\"\"\n[[custom]]\nkeys = 'ctrl+alt+n'\naction = \"command\"\ncommand = \"echo \\\"hi there\\\"\"\n[[custom]]\nkeys = \"ctrl+alt+e\"\naction = \"files\"\ncommand = \"\"\n";
+        assert_eq!(keybinds::parse_custom(text3), vec![
+            ("command:echo \"hi there\"".to_string(), "ctrl+alt+b".to_string()),
+            ("command:echo \"hi there\"".to_string(), "ctrl+alt+n".to_string()),
+            ("files".to_string(), "ctrl+alt+e".to_string()),
+        ]);
+        assert_eq!(keybinds::toml_string("\"a\\\\b\" # c").as_deref(), Some("a\\b"));
+        assert_eq!(keybinds::toml_string("not-a-string"), None);
     }
 
     #[test]
@@ -3456,6 +3467,44 @@ pub mod keybinds {
         ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2)
     }
 
+    /// Parse one TOML string value (basic "..." with
+    /// escapes, or literal '...'), ignoring a trailing
+    /// comment. Round-1 refinement: the old
+    /// trim_matches('"') mangled commands containing
+    /// quotes (`echo "hi"` kept its backslashes, a
+    /// trailing `# comment` became part of the chord)
+    /// and stripped leading/trailing quote characters
+    /// that belonged to the command itself.
+    pub fn toml_string(v: &str) -> Option<String> {
+        let v = v.trim();
+        let mut chars = v.chars();
+        match chars.next()? {
+            '"' => {
+                let mut out = String::new();
+                let mut it = chars;
+                loop {
+                    match it.next()? {
+                        '"' => return Some(out),
+                        '\\' => match it.next()? {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            other => { out.push('\\'); out.push(other); }
+                        },
+                        c => out.push(c),
+                    }
+                }
+            }
+            '\'' => {
+                let end = v[1..].find('\'')?;
+                Some(v[1..1 + end].to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// Parse the free-form custom bindings (2026-12-30,
     /// owner item 25): any number of
     ///   [[binding]]
@@ -3501,7 +3550,7 @@ pub mod keybinds {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
-                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                let Some(val) = toml_string(v) else { continue };
                 match k.trim() {
                     "keys" | "key" | "binding" => keys = Some(val),
                     "action" => action = Some(val),
@@ -3522,16 +3571,24 @@ pub mod keybinds {
         out
     }
 
-    /// Effective bindings: defaults overlaid with the user's file.
-    /// Legacy flat form `action = "ctrl+alt+t"` still works;
-    /// `action = "none"` (or "") unbinds a default. Custom
-    /// [[binding]] entries overlay last: a named action
-    /// replaces its chord, `command:...` adds a new one.
-    pub fn load() -> std::collections::BTreeMap<String, String> {
-        let mut out: std::collections::BTreeMap<String, String> = ACTIONS
+    /// Effective bindings as an ordered list, duplicates
+    /// preserved (round-1 refinement, proved live in
+    /// Xvfb): a custom second chord for a system action
+    /// must ADD to its default chord, not replace it,
+    /// and two chords for the same command must both
+    /// fire. The old BTreeMap load() collapsed both
+    /// cases to the last entry, so Settings' "add a
+    /// second chord" silently killed the first.
+    /// Order: builtin defaults (file overrides applied,
+    /// `action = "none"`/"" unbinds), then custom
+    /// entries in file order. The WM resolves chord
+    /// conflicts first-wins in this order, logged.
+    pub fn load_all() -> Vec<(String, String)> {
+        let mut builtin: std::collections::BTreeMap<String, String> = ACTIONS
             .iter()
             .map(|a| (a.0.to_string(), a.2.to_string()))
             .collect();
+        let mut custom: Vec<(String, String)> = Vec::new();
         if let Ok(text) = std::fs::read_to_string(crate::config_file("keybindings.toml")) {
             let mut in_custom = false;
             for line in text.lines() {
@@ -3545,21 +3602,33 @@ pub mod keybinds {
                 }
                 if let Some((k, v)) = line.split_once('=') {
                     let key = k.trim().to_string();
-                    let val = v.trim().trim_matches('"').to_string();
-                    if out.contains_key(&key) {
+                    let Some(val) = toml_string(v) else { continue };
+                    if builtin.contains_key(&key) {
                         if val.is_empty() || val.eq_ignore_ascii_case("none") {
-                            out.remove(&key);
+                            builtin.remove(&key);
                         } else if parse_binding(&val).is_some() {
-                            out.insert(key, val);
+                            builtin.insert(key, val);
                         }
                     }
                 }
             }
-            for (action, keys) in parse_custom(&text) {
-                out.insert(action, keys);
-            }
+            custom = parse_custom(&text);
         }
+        // Builtins in ACTIONS order (deterministic
+        // conflict resolution), customs in file order.
+        let mut out: Vec<(String, String)> = ACTIONS
+            .iter()
+            .filter_map(|a| builtin.get(a.0).map(|k| (a.0.to_string(), k.clone())))
+            .collect();
+        out.extend(custom);
         out
+    }
+
+    /// Effective bindings as a map (last chord per
+    /// action). Prefer load_all() wherever duplicates
+    /// matter (the WM grab table, conflict checks).
+    pub fn load() -> std::collections::BTreeMap<String, String> {
+        load_all().into_iter().collect()
     }
 
     /// Action already owning this chord, if any (S15-021).
@@ -3593,11 +3662,14 @@ pub mod keybinds {
 
     fn write_all(all: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
         let mut text = String::from("# Markhor global shortcuts — edited by Settings -> Keyboard -> Shortcuts.\n");
-        for (k, v) in all {
-            if k.starts_with("command:") {
-                continue; // written back as [[binding]] below
-            }
-            text.push_str(&format!("{} = \"{}\"\n", k, v));
+        // Every builtin is written explicitly: a missing
+        // line means "default" on the next load, so an
+        // unbound action written as absent resurrected
+        // its default chord after any later edit
+        // (round-1 refinement). Empty = unbound.
+        for (action, _, _) in ACTIONS {
+            let v = all.get(*action).map(|s| s.as_str()).unwrap_or("");
+            text.push_str(&format!("{} = \"{}\"\n", action, v));
         }
         // Preserve the user's custom [[binding]] entries: a
         // Settings capture must never erase hand-written

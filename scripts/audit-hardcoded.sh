@@ -21,12 +21,12 @@ FAIL=0
 # 1. Tokens exist with the macOS-measured defaults.
 T=crates/markhor-theme/src/lib.rs
 for spec in \
-    "panel_height: 28" "panel_font_size: 11.0" "dock_icon_size: 48" \
+    "panel_height: 25" "panel_font_size: 11.0" "dock_icon_size: 48" \
     "dock_radius: 18.0" "window_radius: 12.0" "titlebar_height: 28" \
-    "traffic_diameter: 12" "traffic_gap: 8" "traffic_margin: 12" \
-    "launcher_columns: 7" "spotlight_width: 680" \
-    "control_panel_width: 384" "widget_radius: 20.0" \
-    "banner_width: 360" "sidebar_width: 232" "font_size: 11.0" \
+    "traffic_diameter: 12" "traffic_gap: 8" "traffic_margin: 20" \
+    "launcher_columns: 7" "spotlight_width: 640" \
+    "control_panel_width: 320" "widget_radius: 20.0" \
+    "banner_width: 360" "sidebar_width: 220" "font_size: 11.0" \
     "small_font_size: 10.0" "veil_alpha: 0.55" \
     "translucency_alpha: 0.72" "blur_divisor: 16" \
     "mc_dim_alpha: 0.30" \
@@ -39,13 +39,13 @@ for spec in \
     "popover_entrance_offset: 12" "popover_entrance_scale: 0.98" "window_animation_ms: 240" \
     "workspace_animation_ms: 320" "page_animation_ms: 200" \
     "radius_xs: 4.0" "radius_sm: 6.0" "radius_md: 8.0" \
-    "radius_lg: 10.0" "radius_xl: 14.0" "selection_radius: 7.0" \
-    "control_radius: 7.0" "card_radius: 12.0" \
+    "radius_lg: 10.0" "radius_xl: 14.0" "selection_radius: 6.0" \
+    "control_radius: 6.0" "card_radius: 10.0" \
     "title_font_size: 18.0" "heading_font_size: 13.0" \
     "caption_font_size: 10.0" \
     "spacing_xs: 4" "spacing_sm: 8" "spacing_md: 12" \
     "spacing_lg: 16" "spacing_xl: 24" \
-    "files_sidebar_width: 190" "files_toolbar_crumb_min_width: 64" "store_sidebar_width: 200" "store_empty_max_width: 600" "store_detail_card_max_width: 300" "preview_sidebar_width: 150" "preview_empty_max_width: 600" \
+    "files_sidebar_width: 200" "files_toolbar_crumb_min_width: 64" "store_sidebar_width: 200" "store_empty_max_width: 600" "store_detail_card_max_width: 300" "preview_sidebar_width: 150" "preview_empty_max_width: 600" \
     "notes_sidebar_width: 300" "notes_sidebar_min_width: 120" "notes_editor_min_width: 304" "calculator_pad_width: 320" "calculator_scientific_width: 186" "notes_empty_max_width: 600" "contacts_avatar_size: 32" \
     "contacts_avatar_detail_size: 56" \
     "contacts_label_column_min_width: 110" \
@@ -64,9 +64,9 @@ for spec in \
     "reminders_sidebar_width: 252" "contacts_sidebar_width: 292" "contacts_sidebar_min_width: 120" "contacts_editor_min_width: 304" "contacts_empty_max_width: 600" "voicememos_empty_max_width: 600" "player_empty_max_width: 600" "maps_actions_max_width: 792" \
     "photos_sidebar_width: 216" "photos_empty_max_width: 600" "photos_header_search_min_width: 120" "photos_viewer_text_min_width: 80" "music_sidebar_width: 224" "music_empty_max_width: 600" "music_header_heading_min_width: 80" "music_player_title_min_width: 80" \
     "weather_sidebar_width: 238" "weather_sidebar_min_width: 120" "weather_main_min_width: 308" "weather_empty_max_width: 600" "podcasts_sidebar_width: 250" "podcasts_empty_max_width: 600" "podcasts_player_title_min_width: 80" \
-    "fonts_sidebar_width: 250" "fonts_sidebar_min_width: 120" "fonts_preview_min_width: 308" "fonts_install_field_min_width: 96" "fonts_empty_max_width: 600" "fonts_collections_top: 42" "sidebar_min_width: 140" \
-    "sidebar_max_width: 420" "settings_sidebar_min_width: 160" \
-    "settings_sidebar_max_width: 340" "focus_ring_inset: 2" \
+    "fonts_sidebar_width: 250" "fonts_sidebar_min_width: 120" "fonts_preview_min_width: 308" "fonts_install_field_min_width: 96" "fonts_empty_max_width: 600" "fonts_collections_top: 42" "sidebar_min_width: 180" \
+    "sidebar_max_width: 320" "settings_sidebar_min_width: 180" \
+    "settings_sidebar_max_width: 320" "focus_ring_inset: 2" \
     "divider_grab_half_width: 4" "grouped_card_inset: 16" \
     "grouped_card_top: 16" "grouped_separator_alpha: 0.5" \
     "dock_reveal_zone_px: 16" "settings_control_height: 24" "dock_label_delay_ms: 500" "caret_blink_ms: 530" \
@@ -97,7 +97,7 @@ fi
 if grep -n "(336, 380)" crates/markhor-control/src/main.rs >/dev/null; then
     echo "AUDIT_FAIL: Control Hub width hard-coded in markhor-control"; FAIL=1
 fi
-if grep -rn "panel_height: 28\|traffic_diameter: 12\|dock_icon_size: 48" \
+if grep -rn "panel_height: 25\|traffic_diameter: 12\|dock_icon_size: 48" \
         crates --include='*.rs' | grep -v "markhor-theme/src/lib.rs" >/dev/null; then
     echo "AUDIT_FAIL: token default duplicated outside markhor-theme"; FAIL=1
 fi

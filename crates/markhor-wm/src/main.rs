@@ -2879,9 +2879,7 @@ impl Wm {
         // symmetric traffic-light cluster insets (v0.0.131:
         // was clamped only to the frame width, so a long
         // title's ink ran under the traffic lights).
-        let cluster_w = (m.traffic_margin + 3 * m.traffic_diameter + 2 * m.traffic_gap
-            + m.spacing_md)
-            .clamp(1, w);
+        let cluster_w = traffic_cluster_w(&m).clamp(1, w);
         let text_w = {
             let surf = markhor_render::new_surface(4, 4);
             let ctx = cairo::Context::new(&surf).unwrap();
@@ -2921,6 +2919,7 @@ impl Wm {
                     v.bool(active).bool(glyphs)
                         .str(&m.window_controls_side)
                         .str(&m.window_controls_style)
+                        .str(&m.window_controls_order)
                         .str(&m.window_control_close_color)
                         .str(&m.window_control_min_color)
                         .str(&m.window_control_max_color);
@@ -3002,8 +3001,7 @@ impl Wm {
                     // the glyphs on ALL three (drawn vectorially
                     // — no Apple assets); inactive windows keep
                     // grey dots.
-                    for slot in 0..3 {
-                        let i = order[slot];
+                    for (slot, &i) in order.iter().enumerate() {
                         let cx = m.traffic_margin as f64 + d / 2.0
                             + slot as f64 * (d + m.traffic_gap as f64);
                         let col = if active {
@@ -4285,14 +4283,14 @@ impl Wm {
         }
         let d = m.traffic_diameter;
         let order = window_controls_order(m);
-        let cluster_w = m.traffic_margin + 3 * d + 2 * m.traffic_gap + m.spacing_md;
+        let cluster_w = traffic_cluster_w(m);
         let origin = if m.window_controls_side == "right" {
             (c.w as i32 - cluster_w).max(0)
         } else { 0 };
-        for slot in 0..3 {
+        for (slot, &btn) in order.iter().enumerate() {
             let cx = origin + m.traffic_margin + d / 2 + slot as i32 * (d + m.traffic_gap);
             if (fx - cx).abs() <= d / 2 + 2 && (fy - self.titlebar() / 2).abs() <= d / 2 + 2 {
-                return Some(order[slot]);
+                return Some(btn);
             }
         }
         None
@@ -5533,11 +5531,17 @@ impl Wm {
             self.load_keymap();
         }
         self.load_modifiers();
-        let mut bindings: Vec<(String, String)> = markhor_core::keybinds::load().into_iter().collect();
+        // load_all preserves duplicate actions (second
+        // chords, same command on two chords) in file
+        // order; the old map load collapsed them.
+        let mut bindings: Vec<(String, String)> = markhor_core::keybinds::load_all();
         // Super+Tab always switches too (macOS Cmd+Tab muscle
         // memory), unless the user bound that chord elsewhere.
+        // Compare parsed chords, not text: "Super+Tab" in
+        // the file is the same chord.
         for (a, b) in [("switch-window", "super+tab"), ("switch-window-back", "super+shift+tab")] {
-            if !bindings.iter().any(|(_, t)| t == b) {
+            let want = markhor_core::keybinds::parse_binding(b);
+            if !bindings.iter().any(|(_, t)| markhor_core::keybinds::parse_binding(t) == want) {
                 bindings.push((a.to_string(), b.to_string()));
             }
         }
@@ -5548,7 +5552,8 @@ impl Wm {
             self.mod_masks.2 | u16::from(ModMask::LOCK),
         ];
         // S15-021: conflicts are reported, never silent. First
-        // action (sorted, deterministic) keeps the chord.
+        // binding in load_all order (builtins, then custom
+        // file order) keeps the chord.
         {
             let mut seen: std::collections::HashMap<(u16, u32), String> = std::collections::HashMap::new();
             bindings.retain(|(action, text)| {
@@ -5954,22 +5959,33 @@ impl Wm {
 
 
 /// Window-button order from metrics.toml
-/// window_controls_order ("close,minimise,maximise"
-/// any permutation); empty/invalid = side default
-/// (left: close,min,max; right: min,max,close).
-fn window_controls_order(m: &markhor_theme::Metrics) -> [usize; 3] {
-    let mut out = [usize::MAX; 3];
-    for (slot, name) in m.window_controls_order.split(',').enumerate() {
-        if slot >= 3 { break; }
-        out[slot] = match name.trim() {
+/// window_controls_order ("close,minimise,maximise",
+/// any permutation OR subset — Settings offers
+/// "Close only", which the old all-three-or-default
+/// rule silently ignored while its preview showed
+/// one button; round-1 refinement). Unknown/duplicate
+/// names are dropped; empty = side default (left:
+/// close,min,max; right: min,max,close).
+fn window_controls_order(m: &markhor_theme::Metrics) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for name in m.window_controls_order.split(',') {
+        let i = match name.trim() {
             "close" => 0, "minimise" | "minimize" => 1,
-            "maximise" | "maximize" => 2, _ => usize::MAX,
+            "maximise" | "maximize" => 2, _ => continue,
         };
+        if !out.contains(&i) { out.push(i); }
     }
-    let mut seen = [false; 3];
-    for &i in &out { if i < 3 { seen[i] = true; } }
-    if seen.iter().all(|&v| v) { out }
-    else if m.window_controls_side == "right" { [1, 2, 0] } else { [0, 1, 2] }
+    if out.is_empty() {
+        if m.window_controls_side == "right" { vec![1, 2, 0] } else { vec![0, 1, 2] }
+    } else { out }
+}
+
+/// Traffic cluster width for the configured button
+/// subset (draw, title geometry and hit-test agree).
+fn traffic_cluster_w(m: &markhor_theme::Metrics) -> i32 {
+    let n = window_controls_order(m).len() as i32;
+    m.traffic_margin + n * m.traffic_diameter
+        + (n - 1).max(0) * m.traffic_gap + m.spacing_md
 }
 
 fn main() {
@@ -7678,6 +7694,22 @@ mod frame_title_tests {
         // Degenerate narrow frame clamps to a 1px node,
         // still centred.
         assert_eq!(frame_title_geometry(100, 600, 76, 12), (49, 1));
+    }
+
+    #[test]
+    fn window_button_order_subsets() {
+        let mut m = markhor_theme::Metrics::default();
+        m.window_controls_order = "close".into();
+        assert_eq!(super::window_controls_order(&m), vec![0]);
+        // Cluster shrinks with the subset (margin +
+        // 1 diameter + 0 gaps + spacing_md = 44 with
+        // default metrics, vs 3 buttons + 2 gaps).
+        assert_eq!(super::traffic_cluster_w(&m), 44);
+        m.window_controls_order = "maximise,close,maximise,bogus".into();
+        assert_eq!(super::window_controls_order(&m), vec![2, 0]);
+        m.window_controls_order = "".into();
+        m.window_controls_side = "right".into();
+        assert_eq!(super::window_controls_order(&m), vec![1, 2, 0]);
     }
 
     #[test]

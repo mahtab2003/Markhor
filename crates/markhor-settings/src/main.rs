@@ -5189,7 +5189,7 @@ fn check_updates() -> Result<Vec<String>, String> {
 /// so modifier order cannot hide a duplicate).
 fn keybind_conflict(action: &str, text: &str) -> Option<String> {
     let want = markhor_core::keybinds::parse_binding(text)?;
-    markhor_core::keybinds::load().into_iter()
+    markhor_core::keybinds::load_all().into_iter()
         .find(|(a, b)| a != action
             && markhor_core::keybinds::parse_binding(b) == Some(want))
         .map(|(a, _)| a)
@@ -5221,16 +5221,20 @@ fn kb_parse(text: &str)
             .map(|a| (a.0.to_string(), a.2.to_string())).collect();
     let mut custom: Vec<CustomBinding> = Vec::new();
     let mut cur: Option<CustomBinding> = None;
+    // Core TOML string parser (escapes + trailing
+    // comments); the old replace-chain unescaped in
+    // the wrong order for \\" sequences.
     let unquote = |v: &str| -> String {
-        let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"'))
-            .unwrap_or(v);
-        v.replace("\\\"", "\"").replace("\\\\", "\\")
+        markhor_core::keybinds::toml_string(v).unwrap_or_default()
     };
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
-        if line == "[[custom]]" {
+        // [[binding]] is the hand-written form core
+        // accepts; it must show in the editor too, or
+        // kb_write (whole-file rewrite) erased it on
+        // any Settings shortcut edit (round-1).
+        if line == "[[custom]]" || line == "[[binding]]" {
             if let Some(c) = cur.take() { custom.push(c); }
             cur = Some(CustomBinding { keys: String::new(),
                 action: "command".into(), command: String::new(),
@@ -5252,14 +5256,32 @@ fn kb_parse(text: &str)
                 _ => {}
             }
         } else if builtin.contains_key(k)
-            && (v.is_empty()
+            && (v.is_empty() || v.eq_ignore_ascii_case("none")
                 || markhor_core::keybinds::parse_binding(&v).is_some())
         {
-            builtin.insert(k.to_string(), v);
+            // "none" is core's unbind spelling; show
+            // it as unbound, not as the default chord.
+            builtin.insert(k.to_string(),
+                if v.eq_ignore_ascii_case("none") { String::new() } else { v });
         }
     }
     if let Some(c) = cur.take() { custom.push(c); }
-    custom.retain(|c| !c.keys.is_empty());
+    for c in &mut custom {
+        // [[binding]] action = "command:<cmd>" becomes
+        // the editor's command form; a bare command=
+        // with no action does the same.
+        if let Some(cmd) = c.action.strip_prefix("command:") {
+            c.command = cmd.to_string();
+            c.action = "command".into();
+        } else if c.action.is_empty() && !c.command.is_empty() {
+            c.action = "command".into();
+        }
+    }
+    // Entries that can never fire (no keys, or a
+    // command action with no command) are dropped
+    // rather than shown as working shortcuts.
+    custom.retain(|c| !c.keys.is_empty()
+        && !(c.action == "command" && c.command.trim().is_empty()));
     (builtin, custom)
 }
 
@@ -7039,11 +7061,15 @@ impl Settings {
                         ink, &initial, true);
                     let tx = 64.0;
                     let tw = (nw as f64 - tx - 12.0).max(0.0);
-                    markhor_render::draw_text_box(ctx, tx, 16.0, tw,
+                    // Round-1: fixed 16/36 line tops collided
+                    // at 16pt text (screenshot 67); the
+                    // subtitle sits one name line below.
+                    let name_lh = markhor_render::line_height(m, m.font_size + 2.0);
+                    markhor_render::draw_text_box(ctx, tx, 14.0, tw,
                         &m.font_family, m.font_size + 2.0,
                         markhor_render::Weight::Semibold,
                         t.colors.c(&t.colors.text), &self.profile_name, false);
-                    markhor_render::draw_text_box(ctx, tx, 36.0, tw,
+                    markhor_render::draw_text_box(ctx, tx, 14.0 + name_lh, tw,
                         &m.font_family, m.small_font_size,
                         markhor_render::Weight::Normal,
                         t.colors.c(&t.colors.text_secondary),
@@ -7693,10 +7719,16 @@ impl Settings {
         // §3.2 large title 28 (section title), scaling
         // gently with the text-size setting.
         let size = (24.0 * (m.font_size / 11.0)).clamp(21.0, 30.0);
+        // Round-1: at 16pt the clamped hy left the
+        // heading ink overlapping the first card
+        // (screenshot 67). The -12 is the ink inset
+        // inside the line box at the default size
+        // (hy stays 18 there); larger text moves the
+        // heading up instead of into the card.
         let hy = if y <= 24 {
             (page_top(m)
                 - (size * m.line_height_factor).ceil() as i32
-                - m.spacing_xs).clamp(8, y)
+                - m.spacing_xs - 12).clamp(4, y)
         } else { y };
         markhor_render::draw_text_box(ctx, x as f64, hy as f64, max_w, &m.font_family, size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), text, false);
     }
@@ -22610,6 +22642,23 @@ mod tests {
         std::fs::write(dir.join(".config/markhor/keybindings.toml"), &out)
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kb_parse_binding_form_and_none() {
+        // Round-1: hand-written [[binding]] entries
+        // show in the editor (kb_write must not erase
+        // them), "none" reads as unbound, and a
+        // command entry with no command is dropped.
+        let text = "terminal = \"none\"\n[[binding]]\nkeys = \"Super+e\"\naction = \"command:markhor-files\"\n[[custom]]\nkeys = \"ctrl+alt+x\"\naction = \"command\"\ncommand = \"\"\n";
+        let (builtin, custom) = kb_parse(text);
+        assert_eq!(builtin["terminal"], "");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].action, "command");
+        assert_eq!(custom[0].command, "markhor-files");
+        let out = kb_serialise(&builtin, &custom);
+        let (_, c2) = kb_parse(&out);
+        assert_eq!(c2, custom);
     }
 
     #[test]
