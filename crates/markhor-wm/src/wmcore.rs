@@ -143,26 +143,28 @@ impl Governor {
             return;
         }
         self.paints += 1;
-        self.paint_ema_ms = if self.paint_ema_ms == 0.0 {
-            ms
-        } else {
-            self.paint_ema_ms * 0.7 + ms * 0.3
-        };
+        // R23: the first sample used to BECOME the EMA, so
+        // one full-screen wallpaper paint at login marked
+        // the machine slow (reduced profile, 33 ms interval,
+        // shadows off) until enough paints decayed it.
+        // Blend from zero and require a warm-up below.
+        self.paint_ema_ms = self.paint_ema_ms * 0.7 + ms * 0.3;
     }
     /// A real frame does not fit the 60 fps budget.
     pub fn slow(&self) -> bool {
-        self.paint_ema_ms > 14.0
+        // Warm-up: fewer than 4 real paints is not evidence.
+        self.paints >= 4 && self.paint_ema_ms > 14.0
     }
     /// A real frame does not even fit 30 fps.
     #[cfg_attr(not(test), allow(dead_code))] // exercised by unit tests
     pub fn very_slow(&self) -> bool {
-        self.paint_ema_ms > 30.0
+        self.paints >= 4 && self.paint_ema_ms > 30.0
     }
     /// Frame interval: never ask for frames faster than they
     /// can be painted (that only queues stale work), never
     /// slower than 20 fps while motion runs.
     pub fn interval_ms(&self, base: u64) -> u64 {
-        if self.paint_ema_ms == 0.0 {
+        if self.paints < 4 || self.paint_ema_ms == 0.0 {
             return base;
         }
         base.max(self.paint_ema_ms.ceil() as u64).min(33).max(1)
@@ -734,6 +736,13 @@ mod tests {
 
     #[test]
     fn governor_degrades_by_measured_paint() {
+        // R23 warm-up: one huge first paint must not mark
+        // the machine slow.
+        let mut warm = Governor::default();
+        warm.note_paint(90.0);
+        assert!(!warm.slow() && !warm.very_slow());
+        assert_eq!(warm.interval_ms(16), 16);
+        assert!(warm.shadows_during_motion());
         let mut g = Governor::default();
         assert_eq!(g.interval_ms(16), 16);
         assert_eq!(g.duration_ms(240), 240);
