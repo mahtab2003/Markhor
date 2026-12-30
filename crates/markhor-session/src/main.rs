@@ -1706,6 +1706,17 @@ fn main() {
     // R8: sleep/lock listener + first-run welcome.
     start_sleep_lock_listener();
     if first_run_welcome_needed() {
+        // R47: a fresh profile may have no standard user
+        // folders at all (Minder favourites were dead
+        // clicks). Create them once, here, honouring
+        // user-dirs.dirs; never on later logins.
+        let home = markhor_core::home_dir();
+        let ud = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).ok();
+        let made = markhor_core::ensure_user_dirs(&home, ud.as_deref());
+        if !made.is_empty() {
+            markhor_core::log("markhor-session",
+                &format!("first run: created {} user folder(s)", made.len()));
+        }
         markhor_core::log("markhor-session", "first run: welcome");
         println!("FIRST_RUN_WELCOME");
         let sibling = std::env::current_exe().ok()

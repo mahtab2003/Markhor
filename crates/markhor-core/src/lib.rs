@@ -136,6 +136,56 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
     format!("{} {}", n, if n == 1 { singular } else { plural })
 }
 
+/// Standard user folders a fresh profile expects (R47:
+/// on a profile with no Documents/Downloads/… — a new
+/// Markhor OS user, or Markhor beside a minimal install
+/// where xdg-user-dirs never ran — Minder's sidebar
+/// favourites were dead clicks with no feedback, Music
+/// had no library folder, screenshots had nowhere to
+/// land). The session creates these once, on first run
+/// only, so folders a user later deletes stay deleted.
+/// `user_dirs_text` is ~/.config/user-dirs.dirs when it
+/// exists: XDG_*_DIR entries (\"$HOME/…\" or absolute)
+/// win over the English defaults, matching what
+/// xdg-user-dirs-update would have created. Returns the
+/// directories actually created.
+pub fn ensure_user_dirs(home: &std::path::Path, user_dirs_text: Option<&str>) -> Vec<PathBuf> {
+    let keys = [
+        ("XDG_DESKTOP_DIR", "Desktop"),
+        ("XDG_DOCUMENTS_DIR", "Documents"),
+        ("XDG_DOWNLOAD_DIR", "Downloads"),
+        ("XDG_PICTURES_DIR", "Pictures"),
+        ("XDG_MUSIC_DIR", "Music"),
+        ("XDG_VIDEOS_DIR", "Videos"),
+    ];
+    let mut created = Vec::new();
+    for (key, default) in keys {
+        let mut dir = home.join(default);
+        if let Some(text) = user_dirs_text {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+                    let v = rest.trim().trim_matches('"');
+                    if let Some(rel) = v.strip_prefix("$HOME/") {
+                        if !rel.is_empty() && !rel.contains("..") {
+                            dir = home.join(rel);
+                        }
+                    } else if std::path::Path::new(v).is_absolute() {
+                        dir = PathBuf::from(v);
+                    }
+                }
+            }
+        }
+        // Never create home itself or anything outside it
+        // from a relative trick; absolute user-dirs entries
+        // are the user's own declaration and are honoured.
+        if dir != home && !dir.exists() && std::fs::create_dir_all(&dir).is_ok() {
+            created.push(dir);
+        }
+    }
+    created
+}
+
 /// Decode a freedesktop .trashinfo `Path=` value
 /// (percent-encoded; gio writes %20 for spaces). Shared so
 /// every app restores to the same original path — Photos
@@ -4047,6 +4097,30 @@ mod tests {
         assert_eq!(crate::count_noun(0, "song", "songs"), "0 songs");
         assert_eq!(crate::count_noun(1, "song", "songs"), "1 song");
         assert_eq!(crate::count_noun(2, "item", "items"), "2 items");
+    }
+
+    #[test]
+    fn ensure_user_dirs_creates_defaults_and_honours_user_dirs() {
+        let base = std::env::temp_dir().join(format!("markhor-userdirs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let made = crate::ensure_user_dirs(&base, None);
+        assert_eq!(made.len(), 6);
+        for d in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
+            assert!(base.join(d).is_dir(), "{d}");
+        }
+        // Second call creates nothing (deleted folders are
+        // the session's first-run-only concern, and existing
+        // ones are never recreated/touched).
+        assert!(crate::ensure_user_dirs(&base, None).is_empty());
+        // user-dirs.dirs wins, including a localised name.
+        let base2 = base.join("home2");
+        std::fs::create_dir_all(&base2).unwrap();
+        let text = "XDG_DOCUMENTS_DIR=\"$HOME/Documentos\"\nXDG_DOWNLOAD_DIR=\"$HOME\"\n";
+        crate::ensure_user_dirs(&base2, Some(text));
+        assert!(base2.join("Documentos").is_dir());
+        assert!(!base2.join("Documents").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
