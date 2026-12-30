@@ -1692,7 +1692,8 @@ fn save_history_db(file: &Path, db: &HistoryDb) -> Result<(), String> {
         &serde_json::json!({"version": 2, "photos": photos, "aliases": aliases}),
     )
     .map_err(|e| e.to_string())?;
-    std::fs::write(file, text).map_err(|e| e.to_string())
+    // R43: atomic — torn write lost the whole edit history.
+    markhor_core::write_atomic(file, &text).map_err(|e| e.to_string())
 }
 
 /// Candidate keys for `path`, most specific first: identity,

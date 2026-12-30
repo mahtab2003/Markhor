@@ -191,16 +191,35 @@ pub fn migrate_legacy_dir(old: &std::path::Path, new: &std::path::Path, rewrite_
             n
         }
     }
-    fn walk(old: &std::path::Path, new: &std::path::Path, rewrite: bool, renamed: &dyn Fn(&str) -> String) {
-        let Ok(entries) = std::fs::read_dir(old) else { return };
-        for e in entries.flatten() {
+    // R43: returns false on any failure so the marker is
+    // only written for a complete copy — a partial
+    // migration used to be marked done and never retried.
+    // Symlinks are never followed (a linked dir would copy
+    // from outside the legacy tree) and a pre-existing
+    // destination symlink is never written through
+    // (dst.exists() is false for a dangling link).
+    fn walk(old: &std::path::Path, new: &std::path::Path, rewrite: bool, renamed: &dyn Fn(&str) -> String) -> bool {
+        let Ok(entries) = std::fs::read_dir(old) else { return false };
+        let mut ok = true;
+        for e in entries {
+            let Ok(e) = e else { ok = false; continue };
             let src = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             let dst = new.join(renamed(&name));
-            if src.is_dir() {
-                let _ = std::fs::create_dir_all(&dst);
-                walk(&src, &dst, rewrite, renamed);
-            } else if src.is_file() && !dst.exists() {
+            let Ok(ft) = e.file_type() else { ok = false; continue };
+            if ft.is_symlink() {
+                continue;
+            } else if ft.is_dir() {
+                if std::fs::symlink_metadata(&dst)
+                    .map(|m| m.file_type().is_symlink()).unwrap_or(false)
+                {
+                    continue;
+                }
+                if std::fs::create_dir_all(&dst).is_err() { ok = false; continue; }
+                ok &= walk(&src, &dst, rewrite, renamed);
+            } else if ft.is_file()
+                && std::fs::symlink_metadata(&dst).is_err()
+            {
                 let is_config = name.ends_with(".toml") || name.ends_with(".json") || name.ends_with(".conf");
                 if rewrite && is_config {
                     if let Ok(text) = std::fs::read_to_string(&src) {
@@ -214,16 +233,18 @@ pub fn migrate_legacy_dir(old: &std::path::Path, new: &std::path::Path, rewrite_
                             .replace(" nx-", " markhor-")
                             .replace("=nx-", "=markhor-")
                             .replace("[nx-", "[markhor-");
-                        let _ = std::fs::write(&dst, text);
+                        ok &= write_atomic(&dst, &text).is_ok();
                         continue;
                     }
                 }
-                let _ = std::fs::copy(&src, &dst);
+                ok &= std::fs::copy(&src, &dst).is_ok();
             }
         }
+        ok
     }
-    walk(old, new, rewrite_config, &renamed);
-    let _ = std::fs::write(&marker, "copied from the pre-rename directory; the old copy was left untouched\n");
+    if walk(old, new, rewrite_config, &renamed) {
+        let _ = std::fs::write(&marker, "copied from the pre-rename directory; the old copy was left untouched\n");
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -983,6 +1004,20 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 pub fn write_atomic_mode(
     path: &std::path::Path, text: &str, mode: Option<u32>,
 ) -> std::io::Result<()> {
+    write_atomic_bytes_mode(path, text.as_bytes(), mode)
+}
+
+/// Byte twin of [`write_atomic`] (config backup/restore
+/// copies binary files too, e.g. wallpaper images).
+pub fn write_atomic_bytes(
+    path: &std::path::Path, bytes: &[u8],
+) -> std::io::Result<()> {
+    write_atomic_bytes_mode(path, bytes, None)
+}
+
+pub fn write_atomic_bytes_mode(
+    path: &std::path::Path, bytes: &[u8], mode: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1016,7 +1051,7 @@ pub fn write_atomic_mode(
     let mut f = f.ok_or_else(|| std::io::Error::new(
         std::io::ErrorKind::AlreadyExists, "atomic temp name collision"))?;
     let result = (|| -> std::io::Result<()> {
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         // Round-6 audit: the rename replaced the file with
         // the temp's default 0644, silently dropping a
         // user's chmod 600 on a config. Carry the replaced
@@ -5015,6 +5050,33 @@ mod keybind_tests {
         assert!(new.join("sub/.markhor-meta.json").exists());
         assert!(old.join("dock.toml").exists(), "old copy left untouched");
         assert!(new.join(".migrated-from-legacy").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r43_migration_never_follows_symlinks() {
+        let root = std::env::temp_dir().join(format!("markhor-migrate-r43-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("nxdesk");
+        let new = root.join("markhor");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.toml"), "x = 1\n").unwrap();
+        std::fs::write(old.join("real.toml"), "y = 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, old.join("linked")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.toml"), old.join("link.toml")).unwrap();
+            // Dangling destination symlink must not be
+            // written through.
+            std::os::unix::fs::symlink(root.join("victim.toml"), new.join("real.toml")).unwrap();
+        }
+        crate::migrate_legacy_dir(&old, &new, true);
+        assert!(!new.join("linked").exists(), "linked dir not copied");
+        assert!(!new.join("link.toml").exists(), "linked file not copied");
+        assert!(!root.join("victim.toml").exists(), "dangling dst symlink not written through");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

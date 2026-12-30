@@ -10,7 +10,7 @@
 //!   markhorctl probes
 
 fn usage() -> ! {
-    eprintln!("usage: markhorctl <wm|notify|launcher|theme|session|probes|version> ...");
+    eprintln!("usage: markhorctl <wm|notify|launcher|theme|session|config|probes|version> ...");
     eprintln!("  wm tile left|right|top|bottom|minimise|zoom|fullscreen|close|mission-control|stage-manager|space <n>|space-next|space-prev");
     eprintln!("  theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>");
     std::process::exit(2);
@@ -42,6 +42,88 @@ fn print(resp: Result<serde_json::Value, std::io::Error>) {
             std::process::exit(1);
         }
     }
+}
+
+/// R43: backup/restore of Markhor's OWN config dir.
+/// Backup copies regular files recursively (symlinks
+/// never followed) plus a manifest; restore only writes
+/// manifest-listed relative paths, atomically per file,
+/// never deletes anything, and refuses traversal or a
+/// symlinked destination. Other desktops' config
+/// (Xfce/GTK/Qt/terminal) is never touched.
+const CONFIG_MANIFEST: &str = ".markhor-config-backup";
+
+fn config_files(root: &std::path::Path, dir: &std::path::Path,
+                out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let ft = e.file_type()?;
+        if ft.is_symlink() { continue; }
+        if ft.is_dir() {
+            config_files(root, &e.path(), out)?;
+        } else if ft.is_file() {
+            out.push(e.path().strip_prefix(root).unwrap().to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn config_backup(src: &std::path::Path, dst: &std::path::Path)
+    -> Result<usize, String>
+{
+    let mut files = Vec::new();
+    config_files(src, src, &mut files).map_err(|e| e.to_string())?;
+    files.sort();
+    let mut manifest = String::new();
+    for rel in &files {
+        let bytes = std::fs::read(src.join(rel)).map_err(|e| e.to_string())?;
+        markhor_core::write_atomic_bytes(&dst.join(rel), &bytes)
+            .map_err(|e| e.to_string())?;
+        manifest.push_str(&rel.to_string_lossy());
+        manifest.push('\n');
+    }
+    markhor_core::write_atomic(&dst.join(CONFIG_MANIFEST), &manifest)
+        .map_err(|e| e.to_string())?;
+    Ok(files.len())
+}
+
+fn config_restore(backup: &std::path::Path, dst: &std::path::Path)
+    -> Result<usize, String>
+{
+    let manifest = std::fs::read_to_string(backup.join(CONFIG_MANIFEST))
+        .map_err(|_| "not a Markhor config backup (no manifest)".to_string())?;
+    let mut n = 0;
+    for line in manifest.lines() {
+        let rel = std::path::Path::new(line);
+        // Traversal / absolute / empty names refuse the
+        // whole restore before anything is written for
+        // that entry; earlier entries stay (atomic each).
+        if line.is_empty() || rel.is_absolute()
+            || rel.components().any(|c| matches!(c,
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)))
+        {
+            return Err(format!("refusing unsafe path in manifest: {:?}", line));
+        }
+        let from = backup.join(rel);
+        let md = std::fs::symlink_metadata(&from)
+            .map_err(|e| format!("{}: {}", line, e))?;
+        if !md.file_type().is_file() {
+            return Err(format!("refusing non-file backup entry: {:?}", line));
+        }
+        let to = dst.join(rel);
+        if std::fs::symlink_metadata(&to)
+            .map(|m| m.file_type().is_symlink()).unwrap_or(false)
+        {
+            return Err(format!("refusing to write through symlink: {:?}", line));
+        }
+        let bytes = std::fs::read(&from).map_err(|e| e.to_string())?;
+        markhor_core::write_atomic_bytes(&to, &bytes)
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 fn main() {
@@ -170,6 +252,23 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        (Some("config"), Some(cmd @ ("backup" | "restore"))) => {
+            let dir = get(2).unwrap_or_else(|| usage());
+            let cfg = markhor_core::config_dir();
+            let result = if cmd == "backup" {
+                config_backup(&cfg, std::path::Path::new(dir))
+            } else {
+                config_restore(std::path::Path::new(dir), &cfg)
+            };
+            match result {
+                Ok(n) => println!("{}", serde_json::json!(
+                    {"ok": true, "config": cmd, "files": n, "dir": dir})),
+                Err(e) => {
+                    eprintln!("markhorctl: config {} failed: {}", cmd, e);
+                    std::process::exit(1);
+                }
+            }
+        }
         (Some("probes"), _) => {
             println!(
                 "{}",
@@ -181,9 +280,10 @@ fn main() {
         }
         (Some("--help" | "-h" | "help"), _) | (None, _) => {
             println!("markhorctl {} (Markhor)", markhor_core::version());
-            println!("usage: markhorctl <wm|notify|launcher|theme|session|probes|version> ...");
+            println!("usage: markhorctl <wm|notify|launcher|theme|session|config|probes|version> ...");
             println!("  wm tile left|right|top|bottom|minimise|zoom|fullscreen|close|mission-control|stage-manager|space <n>|space-next|space-prev");
             println!("  theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>");
+            println!("  config backup <dir>|restore <dir>  (Markhor's own config dir only)");
         }
         _ => {
             eprintln!("markhorctl: unknown command");
@@ -203,5 +303,32 @@ mod tests {
         assert!(!valid_accent("red") && !valid_accent("#fff")
             && !valid_accent("#0071e3;rm") && !valid_accent("0071e3"));
         assert!(valid_tile("left") && !valid_tile("banana"));
+    }
+
+    #[test]
+    fn r43_config_backup_restore_round_trip_and_refusals() {
+        let root = std::env::temp_dir()
+            .join(format!("markhorctl-r43-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("config");
+        let bak = root.join("backup");
+        std::fs::create_dir_all(cfg.join("wallpapers")).unwrap();
+        std::fs::write(cfg.join("theme.toml"), "mode = \"dark\"\n").unwrap();
+        std::fs::write(cfg.join("wallpapers/a.png"), [0x89u8, 0x50]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", cfg.join("evil.toml")).unwrap();
+        assert_eq!(config_backup(&cfg, &bak).unwrap(), 2);
+        assert!(!bak.join("evil.toml").exists(), "symlink not backed up");
+        // Mutate + restore.
+        std::fs::write(cfg.join("theme.toml"), "mode = \"light\"\n").unwrap();
+        assert_eq!(config_restore(&bak, &cfg).unwrap(), 2);
+        assert!(std::fs::read_to_string(cfg.join("theme.toml"))
+            .unwrap().contains("dark"));
+        // Traversal manifest refused; missing manifest refused.
+        std::fs::write(bak.join(CONFIG_MANIFEST), "../escape.toml\n").unwrap();
+        assert!(config_restore(&bak, &cfg).is_err());
+        assert!(!root.join("escape.toml").exists());
+        assert!(config_restore(&root, &cfg).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

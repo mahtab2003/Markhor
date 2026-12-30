@@ -1165,7 +1165,13 @@ fn load_meta() -> (Vec<PathBuf>, std::collections::BTreeMap<String, Vec<String>>
     let mut favourites: Vec<PathBuf> = Vec::new(); // ordered: pin order / user reorder
     let mut tags = std::collections::BTreeMap::new();
     if let Ok(text) = std::fs::read_to_string(meta_path()) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        // R43: corrupt meta preserved, not silently
+        // dropped then wiped by the next save.
+        let parsed = serde_json::from_str::<serde_json::Value>(&text);
+        if parsed.is_err() {
+            markhor_core::preserve_corrupt(&meta_path(), &text);
+        }
+        if let Ok(value) = parsed {
             if let Some(items) = value.get("favourites").and_then(|v| v.as_array()) {
                 for item in items {
                     if let Some(path) = item.as_str() {
@@ -5316,7 +5322,9 @@ impl Files {
             "tags": self.tags,
         });
         if let Ok(text) = serde_json::to_string_pretty(&value) {
-            let _ = std::fs::write(meta_path(), text);
+            // R43: atomic — a crash mid-write tore the
+            // whole favourites/tags store.
+            let _ = markhor_core::write_atomic(&meta_path(), &text);
         }
     }
 
