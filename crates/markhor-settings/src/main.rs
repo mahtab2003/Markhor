@@ -4592,20 +4592,8 @@ struct PrintJob {
 
 /// nmcli -t fields escape ':' and '\' with backslash. Pure.
 fn split_nmcli_terse(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                if let Some(n) = chars.next() { cur.push(n); }
-            }
-            ':' => { out.push(std::mem::take(&mut cur)); }
-            _ => cur.push(c),
-        }
-    }
-    out.push(cur);
-    out
+    // R39: one parser in core (panel + Settings agree).
+    markhor_core::hw::split_nmcli_terse(line)
 }
 
 /// `nmcli -t -f NAME,UUID,TYPE,DEVICE connection show`

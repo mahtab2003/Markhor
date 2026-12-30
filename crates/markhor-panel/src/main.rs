@@ -225,7 +225,7 @@ fn wifi_menu_items_state(on: bool, nets: &[markhor_core::WifiNetwork], data: Men
         }
     }
     items.push(sep());
-    items.push(Item { label: "Wi-Fi Settings\u{2026}".into(), action: "page:network".into(), enabled: true });
+    items.push(Item { label: "Wi-Fi Settings\u{2026}".into(), action: "page:wifi".into(), enabled: true });
     items
 }
 
@@ -2019,7 +2019,7 @@ impl Panel {
             vec![markhor_appkit::MenuItem::new("Clock Settings…", "page:panel-items")]
         } else if let Some((_, _, kind)) = self.status_rects.iter().find(|(rx, w, _)| x >= *rx && x < rx + w) {
             match kind.as_str() {
-                "wifi" => vec![markhor_appkit::MenuItem::new("Wi-Fi Settings\u{2026}", "page:network")],
+                "wifi" => vec![markhor_appkit::MenuItem::new("Wi-Fi Settings\u{2026}", "page:wifi")],
                 "bluetooth" => vec![markhor_appkit::MenuItem::new("Bluetooth Settings\u{2026}", "page:bluetooth")],
                 "sound" => vec![markhor_appkit::MenuItem::new("Sound Settings\u{2026}", "page:sound")],
                 _ => vec![markhor_appkit::MenuItem::new("Battery Settings…", "page:battery")],
@@ -3762,13 +3762,13 @@ mod tests {
         assert!(items[2].0.contains("Home") && items[2].0.contains("80%"));
         assert_eq!(items[2].1, "wifi-net:0");
         assert!(items[3].0.contains("Cafe") && !items[3].0.contains("--"));
-        assert_eq!(items.last().unwrap().1, "page:network");
+        assert_eq!(items.last().unwrap().1, "page:wifi");
         // Radio off, no networks: toggle offers On, honest
         // disabled empty row, Settings still reachable.
         let off = summary(&wifi_menu_items(false, &[]));
         assert!(off[0].0.contains("On"));
         assert!(!off[2].2);
-        assert_eq!(off.last().unwrap().1, "page:network");
+        assert_eq!(off.last().unwrap().1, "page:wifi");
     }
 
     #[test]

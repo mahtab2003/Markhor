@@ -1680,17 +1680,49 @@ pub mod hw {
         out.join(" ")
     }
 
+    /// Split one `nmcli -t` line: fields are colon
+    /// separated and literal `:` / `\` inside a field
+    /// (an SSID like "Cafe:5G") are backslash-escaped.
+    /// R39: core used a naive splitn, so the panel menu
+    /// showed a truncated SSID, signal 0 and shifted
+    /// security for such networks while Settings (which
+    /// had this parser) showed them correctly. One
+    /// parser in core now; Settings delegates. Pure.
+    pub fn split_nmcli_terse(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() { cur.push(n); }
+                }
+                ':' => { out.push(std::mem::take(&mut cur)); }
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+        out
+    }
+
+    /// Parse `nmcli -t -f ACTIVE,SSID,SIGNAL,SECURITY
+    /// device wifi list`. Pure.
+    pub fn parse_wifi_list(text: &str) -> Vec<WifiNetwork> {
+        let mut v: Vec<WifiNetwork> = text.lines().filter_map(|l| {
+            let f = split_nmcli_terse(l);
+            if f.len() < 4 || f[1].is_empty() { return None; }
+            Some(WifiNetwork { active: f[0] == "yes", ssid: f[1].clone(),
+                signal: f[2].parse().unwrap_or(0), security: f[3].clone() })
+        }).collect();
+        v.sort_by(|a, b| b.signal.cmp(&a.signal));
+        v.dedup_by(|a, b| a.ssid == b.ssid);
+        v
+    }
+
     pub fn wifi_list() -> Vec<WifiNetwork> {
         if exists("nmcli") {
             if let Ok(out) = run("nmcli", &["-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "device", "wifi", "list"]) {
-                let mut v: Vec<WifiNetwork> = out.lines().filter_map(|l| {
-                    let f: Vec<&str> = l.splitn(4, ':').collect();
-                    if f.len() < 4 || f[1].is_empty() { return None; }
-                    Some(WifiNetwork { active: f[0] == "yes", ssid: f[1].to_string(),
-                        signal: f[2].parse().unwrap_or(0), security: f[3].to_string() })
-                }).collect();
-                v.sort_by(|a, b| b.signal.cmp(&a.signal));
-                v.dedup_by(|a, b| a.ssid == b.ssid);
+                let v = parse_wifi_list(&out);
                 if !v.is_empty() { return v; }
             }
         }
@@ -1746,9 +1778,9 @@ pub mod hw {
         if exists("nmcli") {
             let devs = run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])?;
             for l in devs.lines() {
-                let f: Vec<&str> = l.split(':').collect();
+                let f = split_nmcli_terse(l);
                 if f.len() >= 3 && f[1] == "wifi" && f[2].starts_with("connected") {
-                    return run("nmcli", &["device", "disconnect", f[0]]);
+                    return run("nmcli", &["device", "disconnect", &f[0]]);
                 }
             }
             return Err("no connected Wi-Fi device".into());
@@ -1857,13 +1889,24 @@ pub mod hw {
         }
         None
     }
+    /// Loudest channel percent in pactl/amixer volume
+    /// text. R39: this returned the FIRST channel, so
+    /// with balance applied the panel/Settings volume
+    /// showed the quieter (left) channel and
+    /// sound_set_balance used it as the base volume —
+    /// every balance adjustment ratcheted the actual
+    /// volume down. balance_volumes keeps the louder
+    /// channel at the volume, so max is the volume.
     pub fn parse_percent(text: &str) -> Option<i32> {
+        let mut best: Option<i32> = None;
         for tok in text.split(|c: char| !c.is_ascii_digit() && c != '%') {
             if let Some(v) = tok.strip_suffix('%') {
-                if let Ok(n) = v.parse::<i32>() { return Some(n.clamp(0, 150)); }
+                if let Ok(n) = v.parse::<i32>() {
+                    best = Some(best.map_or(n, |b: i32| b.max(n)));
+                }
             }
         }
-        None
+        best.map(|n| n.clamp(0, 150))
     }
     pub fn sound_set_volume(pct: i32) -> Result<String, String> {
         let pct = pct.clamp(0, 100);
@@ -3313,6 +3356,29 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("metrics.toml.corrupt")).unwrap(),
                    vec![0xff, 0xfe, 0x00, 0x01]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r39_nmcli_escaped_ssid_and_balanced_volume() {
+        // SSID with escaped colon/backslash (nmcli -t
+        // shape): naive split truncated it and shifted
+        // signal/security.
+        let nets = hw::parse_wifi_list(
+            "yes:Cafe\\:5G:72:WPA2\nno:Home\\\\Net:40:WPA2\nno::90:WPA2\n");
+        assert_eq!(nets.len(), 2);
+        assert_eq!(nets[0].ssid, "Cafe:5G");
+        assert_eq!(nets[0].signal, 72);
+        assert_eq!(nets[0].security, "WPA2");
+        assert!(nets[0].active);
+        assert_eq!(nets[1].ssid, "Home\\Net");
+        // Balanced volume: loudest channel is the volume
+        // (was first/left channel — balance ratcheted
+        // volume down on every adjustment).
+        assert_eq!(hw::parse_percent(
+            "Volume: front-left: 16384 /  25% / -36.12 dB,   front-right: 32768 /  50% / -18.06 dB"),
+            Some(50));
+        assert_eq!(hw::parse_percent("Mono: Playback 75 [75%] [on]"), Some(75));
+        assert_eq!(hw::parse_percent("no percent here"), None);
     }
 
     #[test]
