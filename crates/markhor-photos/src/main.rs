@@ -181,7 +181,7 @@ fn photo_info(path: &PathBuf) -> (i32, i32, u64, String) {
         })
         .unwrap_or_default();
     let (mut w, mut h) = (0, 0);
-    if let Ok(out) = std::process::Command::new("identify").args(["-format", "%w %h"]).arg(path).output() {
+    if let Ok(out) = std::process::Command::new("identify").args(["-format", "%w %h", "--"]).arg(path).output() {
         let parts: Vec<i32> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|x| x.parse().ok()).collect();
         if parts.len() == 2 {
             w = parts[0];
@@ -1969,7 +1969,7 @@ fn apply_free_crop_edit(path: &Path, crop_px: Option<(u32, u32, u32, u32)>, rota
         Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
         _ => PathBuf::from(tmp_name),
     };
-    let output = std::process::Command::new("convert").arg(path).args(&args).arg(&tmp).output();
+    let output = std::process::Command::new("convert").arg("--").arg(path).args(&args).arg(&tmp).output();
     let output = match output {
         Ok(o) => o,
         Err(e) => {
@@ -1996,6 +1996,31 @@ fn apply_free_crop_edit(path: &Path, crop_px: Option<(u32, u32, u32, u32)>, rota
     Ok(())
 }
 
+/// First free `dir/name`, uniquified BEFORE the extension
+/// ("photo 2.jpg"). The old shape appended after it
+/// ("photo.jpg 2") — the import/restore landed with no
+/// image extension and was invisible in Photos itself.
+/// Dangling symlinks count as taken (never written through).
+fn unique_photo_target(dir: &Path, name: &str) -> PathBuf {
+    let taken = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok();
+    let first = dir.join(name);
+    if !taken(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut i = 2;
+    loop {
+        let cand = dir.join(format!("{} {}{}", stem, i, ext));
+        if !taken(&cand) {
+            return cand;
+        }
+        i += 1;
+    }
+}
+
 /// Copy every image in `src` (non-recursive) into ~/Pictures.
 fn import_folder(src: &PathBuf) -> usize {
     let dest = markhor_core::home_dir().join("Pictures");
@@ -2006,12 +2031,11 @@ fn import_folder(src: &PathBuf) -> usize {
             let p = e.path();
             if p.is_file() && p.extension().map(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) {
                 if let Some(name) = p.file_name() {
-                    let mut target = dest.join(name);
-                    let mut i = 2;
-                    while target.exists() && target != p {
-                        target = dest.join(format!("{} {}", name.to_string_lossy(), i));
-                        i += 1;
-                    }
+                    let target = if dest.join(name) == p {
+                        p.clone()
+                    } else {
+                        unique_photo_target(&dest, &name.to_string_lossy())
+                    };
                     if target != p && std::fs::copy(&p, &target).is_ok() {
                         n += 1;
                     }
@@ -2050,12 +2074,11 @@ fn import_folder_progress(src: &PathBuf,
             return (n, total, true);
         }
         if let Some(name) = p.file_name() {
-            let mut target = dest.join(name);
-            let mut i = 2;
-            while target.exists() && target != *p {
-                target = dest.join(format!("{} {}", name.to_string_lossy(), i));
-                i += 1;
-            }
+            let target = if dest.join(name) == *p {
+                p.clone()
+            } else {
+                unique_photo_target(&dest, &name.to_string_lossy())
+            };
             if target != *p && std::fs::copy(p, &target).is_ok() {
                 n += 1;
             }
@@ -2066,10 +2089,10 @@ fn import_folder_progress(src: &PathBuf,
 }
 
 fn trash_files_dir() -> PathBuf {
-    markhor_core::home_dir().join(".local/share/Trash/files")
+    markhor_core::trash_dir().join("files")
 }
 fn trash_info_dir() -> PathBuf {
-    markhor_core::home_dir().join(".local/share/Trash/info")
+    markhor_core::trash_dir().join("info")
 }
 
 /// Images currently in Recently Deleted (system Trash).
@@ -2095,7 +2118,7 @@ fn trash_original(trashed: &PathBuf) -> Option<PathBuf> {
     let text = std::fs::read_to_string(
         trash_info_dir().join(format!("{}.trashinfo", name))).ok()?;
     text.lines().find_map(|l| l.strip_prefix("Path="))
-        .map(|p| PathBuf::from(p.trim()))
+        .map(|p| markhor_core::trash_path_decode(p.trim()))
 }
 
 /// Restore a trashed photo to its original folder
@@ -2108,12 +2131,7 @@ fn restore_trashed(trashed: &PathBuf) -> Result<PathBuf, String> {
     let _ = std::fs::create_dir_all(&dir);
     let name = original.file_name().map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "photo".into());
-    let mut target = dir.join(&name);
-    let mut i = 2;
-    while target.exists() {
-        target = dir.join(format!("{} {}", name, i));
-        i += 1;
-    }
+    let target = unique_photo_target(&dir, &name);
     std::fs::rename(trashed, &target)
         .or_else(|_| std::fs::copy(trashed, &target)
             .map(|_| ()).and_then(|_| std::fs::remove_file(trashed)))
@@ -2129,7 +2147,7 @@ fn restore_trashed(trashed: &PathBuf) -> Result<PathBuf, String> {
 fn exif_lines(path: &PathBuf) -> Vec<String> {
     let fmt = "%[EXIF:Make]|%[EXIF:Model]|%[EXIF:DateTimeOriginal]|%[EXIF:ISOSpeedRatings]|%[EXIF:FNumber]|%[EXIF:ExposureTime]|%[EXIF:FocalLength]|%[EXIF:GPSLatitude]|%[EXIF:GPSLongitude]";
     let out = std::process::Command::new("identify")
-        .args(["-format", fmt]).arg(path).output();
+        .args(["-format", fmt, "--"]).arg(path).output();
     let Ok(out) = out else { return Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let parts: Vec<&str> = text.split('|').collect();
@@ -2203,7 +2221,13 @@ fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            if p.is_dir() {
+            // Never follow symlinked folders: a link to a
+            // parent duplicated the library per level, a
+            // link to / scanned the disk (R15 Music class).
+            let is_real_dir = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false);
+            if is_real_dir {
                 scan_folder(&p, out, depth + 1);
             } else if p.extension().map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) {
                 out.push(p);
@@ -5742,6 +5766,25 @@ println!("PHOTOS_READY photos={}", app.photos.len());
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unique_photo_target_keeps_extension() {
+        let dir = std::env::temp_dir().join(format!("markhor-photos-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_photo_target(&dir, "photo.jpg"), dir.join("photo.jpg"));
+        std::fs::write(dir.join("photo.jpg"), b"x").unwrap();
+        assert_eq!(unique_photo_target(&dir, "photo.jpg"), dir.join("photo 2.jpg"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("nowhere.jpg"), dir.join("photo 2.jpg")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(unique_photo_target(&dir, "photo.jpg"), dir.join("photo 3.jpg"));
+        assert_eq!(
+            markhor_core::trash_path_decode("/home/alex/My%20Photos/a%20b.jpg"),
+            PathBuf::from("/home/alex/My Photos/a b.jpg")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn arg_photos_filters_to_existing_images() {

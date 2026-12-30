@@ -193,7 +193,7 @@ fn pdf_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<PathBuf> {
         if let Some(pw) = password {
             cmd.arg("-upw").arg(pw);
         }
-        let _ = cmd.arg(path).arg(&prefix).status();
+        let _ = cmd.arg("--").arg(path).arg(&prefix).status();
     }
     let mut out = Vec::new();
     for n in 1..=200 {
@@ -215,7 +215,9 @@ fn page_render_path(dir: &std::path::Path, h: u64, n: usize) -> Option<PathBuf> 
         format!("{:x}-{:03}.png", h, n),
     ] {
         let p = dir.join(cand);
-        if p.exists() {
+        // A zero-byte render (killed mid-render) must not
+        // pin the cache to a blank page forever.
+        if p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
             return Some(p);
         }
     }
@@ -235,7 +237,7 @@ fn pdf_problem(path: &PathBuf) -> &'static str {
         .stderr(std::process::Stdio::null()).status().is_err() {
         return "missing-tool";
     }
-    let out = std::process::Command::new("pdfinfo").arg(path).output();
+    let out = std::process::Command::new("pdfinfo").arg("--").arg(path).output();
     if let Ok(o) = out {
         let text = format!("{}{}", String::from_utf8_lossy(&o.stdout),
             String::from_utf8_lossy(&o.stderr)).to_lowercase();
@@ -260,7 +262,7 @@ fn pdf_text_pages_pw(path: &PathBuf, password: Option<&str>) -> Vec<String> {
     let mut cmd = std::process::Command::new("pdftotext");
     cmd.arg("-layout");
     if let Some(pw) = password { cmd.arg("-upw").arg(pw); }
-    let out = cmd.arg(path).arg("-").output();
+    let out = cmd.arg("--").arg(path).arg("-").output();
     match out {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -304,7 +306,7 @@ fn pdf_search_boxes(path: &PathBuf, query: &str, password: Option<&str>)
     let mut cmd = std::process::Command::new("pdftotext");
     cmd.arg("-bbox");
     if let Some(pw) = password { cmd.arg("-upw").arg(pw); }
-    let Ok(out) = cmd.arg(path).arg("-").output() else { return Vec::new() };
+    let Ok(out) = cmd.arg("--").arg(path).arg("-").output() else { return Vec::new() };
     let xml = String::from_utf8_lossy(&out.stdout);
     parse_bbox_boxes(&xml, &tokens)
 }
@@ -357,7 +359,14 @@ fn save_annotated(surface: &cairo::ImageSurface, ops: &[DrawOp], source: &PathBu
     out.flush();
     let stem = source.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "document".into());
     let dir = source.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| markhor_core::home_dir());
-    let path = dir.join(format!("{}-annotated.png", stem));
+    // Never silently overwrite an earlier annotated copy
+    // (or write through a dangling symlink).
+    let mut path = dir.join(format!("{}-annotated.png", stem));
+    let mut n = 2;
+    while std::fs::symlink_metadata(&path).is_ok() {
+        path = dir.join(format!("{}-annotated {}.png", stem, n));
+        n += 1;
+    }
     let mut f = std::fs::File::create(&path).ok()?;
     out.write_to_png(&mut f).ok()?;
     println!("PREVIEW_ANNOTATED_SAVED path={}", path.to_string_lossy());
@@ -426,7 +435,7 @@ fn export_pdf(source: &PathBuf) -> Option<PathBuf> {
     let ok = if is_pdf(source) {
         std::fs::copy(source, &out).map(|n| n == src_len && n > 0).unwrap_or(false)
     } else {
-        std::process::Command::new("convert").arg(source).arg(&out).status().map(|s| s.success()).unwrap_or(false)
+        std::process::Command::new("convert").arg("--").arg(source).arg(&out).status().map(|s| s.success()).unwrap_or(false)
             && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false)
     };
     if ok {
@@ -1058,7 +1067,7 @@ impl Preview {
         let path = self.source.clone();
         *self.audio_state.lock().unwrap() = (0.0, 0.0);
         let spawned = std::process::Command::new("ffplay")
-            .args(["-nodisp", "-autoexit", "-loglevel", "info"])
+            .args(["-nodisp", "-autoexit", "-loglevel", "info", "--"])
             .arg(&path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

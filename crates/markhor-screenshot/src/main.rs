@@ -191,7 +191,9 @@ fn save_cfg(c: &ShotCfg) {
 }
 
 fn expand_home(p: &str) -> PathBuf {
-    if let Some(rest) = p.strip_prefix("~/") {
+    if p == "~" {
+        markhor_core::home_dir()
+    } else if let Some(rest) = p.strip_prefix("~/") {
         markhor_core::home_dir().join(rest)
     } else {
         PathBuf::from(p)
@@ -279,7 +281,11 @@ fn save_surface(surf: &cairo::ImageSurface, cfg: &ShotCfg) -> Option<PathBuf> {
     let dir = expand_home(&cfg.save_folder);
     std::fs::create_dir_all(&dir).ok()?;
     let (path, mut f) = unique_shot_path(&dir, &timestamp_name())?;
-    surf.write_to_png(&mut f).ok()?;
+    if surf.write_to_png(&mut f).is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
     Some(path)
 }
 
@@ -357,6 +363,11 @@ fn record_args(
         a.push(secs.to_string());
     }
     a.extend([
+        // Owner cap: never render video above 720p; also
+        // force even dimensions (libx264/yuv420p rejects an
+        // odd-sized screen like 1366x769 outright).
+        "-vf".into(),
+        "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
         "-c:v".into(), "libx264".into(),
         "-pix_fmt".into(), "yuv420p".into(),
         "-preset".into(), "veryfast".into(),
@@ -381,7 +392,7 @@ fn start_recording(
         .replace(".png", ".mp4");
     let mut path = dir.join(&name);
     let mut n = 2;
-    while path.exists() {
+    while std::fs::symlink_metadata(&path).is_ok() {
         path = dir.join(name.replace(".mp4", &format!(" {}.mp4", n)));
         n += 1;
     }
@@ -2597,6 +2608,16 @@ mod annotate_tests {
 
     fn m() -> markhor_theme::Metrics {
         markhor_theme::Metrics::default()
+    }
+
+    #[test]
+    fn record_args_cap_720p_even_dims() {
+        let a = record_args(":0", 1920, 1080, None, false, std::path::Path::new("/tmp/x.mp4"));
+        let joined = a.join(" ");
+        assert!(joined.contains("min(1280,iw)"), "{}", joined);
+        assert!(joined.contains("min(720,ih)"), "{}", joined);
+        assert!(joined.contains("trunc(iw/2)*2"), "{}", joined);
+        assert_eq!(expand_home("~"), markhor_core::home_dir());
     }
 
     #[test]

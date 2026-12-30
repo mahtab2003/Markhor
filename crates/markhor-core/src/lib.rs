@@ -116,6 +116,29 @@ pub fn trash_dir() -> PathBuf {
     }
 }
 
+/// Decode a freedesktop .trashinfo `Path=` value
+/// (percent-encoded; gio writes %20 for spaces). Shared so
+/// every app restores to the same original path — Photos
+/// read it raw and restored into a literal "%20" folder.
+pub fn trash_path_decode(s: &str) -> PathBuf {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
 pub fn data_dir() -> PathBuf {
     let home = home_dir();
     let old = home.join(".local/share").join(LEGACY_NAME);

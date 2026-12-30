@@ -255,6 +255,16 @@ fn load_notes() -> Vec<Note> {
             out.push(note_from_json(n));
         }
     }
+    // Duplicate/empty ids (same-ms creation in old builds,
+    // hand-edited store) made windows collide in the id map
+    // and delete/duplicate hit the wrong note.
+    let mut seen = std::collections::HashSet::new();
+    for note in out.iter_mut() {
+        if note.id.is_empty() || !seen.insert(note.id.clone()) {
+            note.id = new_id();
+            seen.insert(note.id.clone());
+        }
+    }
     out
 }
 
@@ -264,12 +274,40 @@ fn save_notes(notes: &[Note]) {
 }
 
 fn new_id() -> String {
+    // Millis alone collided for two notes created in the
+    // same millisecond (duplicate/delete then hit both).
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     format!(
-        "s{}",
+        "s{}-{}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A stored id is untrusted input for a filename:
+/// "../../x" exported outside ~/Documents. Keep only
+/// [A-Za-z0-9_-], everything else becomes '-'.
+fn export_file_stem(id: &str) -> String {
+    let s: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if s.trim_matches('-').is_empty() { "note".into() } else { s }
+}
+
+/// Keep at least a grabbable band of the note on screen
+/// (a note saved on a big monitor was unreachable —
+/// fully off-screen — on a smaller one).
+fn clamp_on_screen(x: i32, y: i32, w: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let keep = 64.min(w.max(1));
+    (
+        x.clamp(keep - w.max(1), (sw - keep).max(0)),
+        y.clamp(0, (sh - BAND_H).max(0)),
     )
 }
 
@@ -715,6 +753,12 @@ impl StickyNotes {
     }
 
     fn sync_windows(&mut self) {
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        for note in self.notes.iter_mut() {
+            let (x, y) = clamp_on_screen(note.x, note.y, note.w, sw as i32, sh as i32);
+            note.x = x;
+            note.y = y;
+        }
         let ids: Vec<String> = self.notes.iter().map(|n| n.id.clone()).collect();
         for note in self.notes.clone() {
             if !self.wins.contains_key(&note.id) {
@@ -812,9 +856,9 @@ impl StickyNotes {
         let dir = markhor_core::home_dir().join("Documents");
         let _ = std::fs::create_dir_all(&dir);
         let name = if print {
-            format!("sticky-print-{}.txt", id)
+            format!("sticky-print-{}.txt", export_file_stem(id))
         } else {
-            format!("sticky-{}.txt", id)
+            format!("sticky-{}.txt", export_file_stem(id))
         };
         let path = dir.join(name);
         match std::fs::write(&path, export_text(&self.notes, id)) {
@@ -1717,6 +1761,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_stem_sanitised_and_clamp_on_screen() {
+        assert_eq!(export_file_stem("../../etc/passwd"), "------etc-passwd");
+        assert_eq!(export_file_stem("s123-4"), "s123-4");
+        assert_eq!(export_file_stem(".."), "note");
+        assert_ne!(new_id(), new_id());
+        // Fully off right/bottom on 1280x800 -> band visible.
+        assert_eq!(clamp_on_screen(5000, 5000, 230, 1280, 800), (1216, 772));
+        assert_eq!(clamp_on_screen(-5000, -10, 230, 1280, 800), (-166, 0));
+        assert_eq!(clamp_on_screen(100, 100, 230, 1280, 800), (100, 100));
+    }
 
     #[test]
     fn export_all_joins_notes() {
