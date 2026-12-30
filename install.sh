@@ -57,6 +57,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# R30: the version goes into a URL and a filename — reject
+# anything that is not a plain version string up front
+# (path traversal / whitespace / shell surprises), before
+# the dry-run plan even prints it.
+VERSION=${VERSION#v}
+case "$VERSION" in
+    ''|*[!0-9A-Za-z.+~-]*)
+        [ -z "$VERSION" ] || die "invalid version: $VERSION" ;;
+esac
+
 # --- architecture ---------------------------------------------------
 if [ -z "$ARCH" ]; then
     if command -v dpkg >/dev/null 2>&1; then
@@ -161,7 +171,7 @@ else
     fetch "$BASE/SHA256SUMS-$VERSION" "$WORK/SHA256SUMS-$VERSION" \
         || die "download failed: SHA256SUMS-$VERSION"
     say "Verifying SHA-256"
-    grep " $DEB_NAME\$" "$WORK/SHA256SUMS-$VERSION" > "$WORK/checksums" \
+    grep -F " $DEB_NAME" "$WORK/SHA256SUMS-$VERSION" > "$WORK/checksums" \
         || die "$DEB_NAME not listed in SHA256SUMS-$VERSION; refusing to install"
     (cd "$WORK" && sha256sum -c checksums) \
         || die "checksum mismatch for $DEB_NAME; refusing to install"

@@ -44,7 +44,12 @@ case "$ARCH" in
 esac
 OUT="${MARKHOR_OUT_DIR:-.}/markhor_${VERSION}_${ARCH}.deb"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/markhor-pkg.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+# R30: guard the cleanup like install.sh — only ever remove
+# our own verified mktemp dir (never a home/root/empty path).
+case "$STAGE" in
+    */markhor-pkg.*) trap 'rm -rf "$STAGE"' EXIT ;;
+    *) echo "package.sh: unexpected temp dir: $STAGE" >&2; exit 1 ;;
+esac
 TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
 USE_SYSROOT=1
@@ -257,6 +262,23 @@ Description: Markhor — macOS-inspired desktop environment for Linux (X11)
  icons and cursors are the open-source WhiteSur sets (GPL-3.0) and
  the user-interface font is Inter (OFL, via fonts-inter).
 EOF
+
+# R30: /etc files are conffiles — without this, an upgrade
+# silently overwrites admin edits to the PAM service and
+# the polkit autostart entry, and remove deletes them
+# instead of leaving them for purge (Debian policy 10.7).
+# There are deliberately NO maintainer scripts: install
+# must not touch the existing desktop (Xfce) at all.
+cat > "$STAGE/DEBIAN/conffiles" <<'EOF3'
+/etc/pam.d/markhor
+/etc/xdg/autostart/markhor-polkit-agent.desktop
+EOF3
+for script in preinst postinst prerm postrm; do
+    [ ! -e "$STAGE/DEBIAN/$script" ] || {
+        echo "package.sh: maintainer script $script staged — refusing" >&2
+        exit 1
+    }
+done
 
 # Normalise permissions: the build VM's umask (0007) would otherwise
 # ship 770 directories that non-root users cannot read.
