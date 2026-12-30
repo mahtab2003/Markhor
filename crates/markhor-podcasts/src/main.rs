@@ -102,12 +102,15 @@ fn tag_text(block: &str, tag: &str) -> String {
 
 fn parse_duration(s: &str) -> f64 {
     let parts: Vec<f64> = s.split(':').filter_map(|p| p.trim().parse().ok()).collect();
-    match parts.len() {
+    let v = match parts.len() {
         1 => parts[0],
         2 => parts[0] * 60.0 + parts[1],
         3 => parts[0] * 3600.0 + parts[1] * 60.0 + parts[2],
         _ => 0.0,
-    }
+    };
+    // R15: a feed claiming "inf"/negative duration poisoned
+    // every progress fraction downstream.
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 /// Parse an RSS/Atom-ish feed document into (title, episodes).
@@ -124,11 +127,17 @@ fn parse_feed(xml: &str) -> (String, Vec<Episode>) {
             duration: parse_duration(&tag_text(block, "itunes:duration")),
             ..Default::default()
         };
-        // Enclosure: <enclosure url="..." .../>
+        // Enclosure: <enclosure url="..." .../> (single
+        // quotes tolerated). R15: the URL is XML-unescaped —
+        // signed CDN URLs carry &amp; in the feed, and curl
+        // was handed the literal "&amp;" query, which 403s.
         if let Some(pos) = block.find("enclosure") {
             let seg = &block[pos..];
-            if let Some(u) = seg.split("url=\"").nth(1) {
-                ep.url = u.split('"').next().unwrap_or("").to_string();
+            for q in ['"', '\''] {
+                if let Some(u) = seg.split(&format!("url={}", q)).nth(1) {
+                    ep.url = xml_unescape(u.split(q).next().unwrap_or(""));
+                    break;
+                }
             }
         }
         if ep.url.is_empty() {
@@ -143,7 +152,7 @@ fn parse_feed(xml: &str) -> (String, Vec<Episode>) {
 
 fn fetch_feed(url: &str) -> Result<(String, Vec<Episode>), String> {
     let out = Command::new("curl")
-        .args(["-sL", "--max-time", "15", "-A", "Markhor markhor-podcasts"])
+        .args(["-sL", "--max-time", "15", "-A", "Markhor markhor-podcasts", "--"])
         .arg(url)
         .output()
         .map_err(|e| format!("curl failed to start: {}", e))?;
@@ -234,7 +243,23 @@ fn downloads_dir() -> std::path::PathBuf {
 fn download_target(ep: &Episode) -> std::path::PathBuf {
     let safe: String = ep.title.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
     let ext = ep.url.rsplit('.').next().filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_alphanumeric())).unwrap_or("mp3");
-    downloads_dir().join(format!("{}.{}", safe.trim(), ext))
+    // R15: cap the stem (a 300-char title made an
+    // uncreatable filename), fall back when the title
+    // sanitises to nothing (was ".mp3", a hidden file),
+    // and suffix a short URL hash — two episodes sharing
+    // a title ("Episode 1" across shows) overwrote each
+    // other's download.
+    let mut stem: String = safe.trim().chars().take(80).collect();
+    stem = stem.trim().to_string();
+    if stem.is_empty() {
+        stem = "episode".into();
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in ep.url.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    downloads_dir().join(format!("{}-{:08x}.{}", stem, hash as u32, ext))
 }
 
 /// Parse a curl --progress-bar stderr chunk: last "NN.N%" wins.
@@ -269,6 +294,7 @@ fn download_episode_progress(
     let mut child = Command::new("curl")
         .args(["-L", "--progress-bar", "--max-time", "600", "-o"])
         .arg(&part)
+        .arg("--")
         .arg(&ep.url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -519,6 +545,7 @@ fn fetch_artwork(results: &[DirResult]) {
                 let ok = Command::new("curl")
                     .args(["-sL", "--max-time", "6", "-A", "Markhor markhor-podcasts", "-o"])
                     .arg(&tmp)
+                    .arg("--")
                     .arg(&d.artwork_url)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -547,7 +574,7 @@ fn search_directory(term: &str, limit: i32) -> Result<DirSearch, String> {
         limit.clamp(1, 200)
     );
     let out = Command::new("curl")
-        .args(["-sL", "--max-time", "15", "-A", "Markhor markhor-podcasts"])
+        .args(["-sL", "--max-time", "15", "-A", "Markhor markhor-podcasts", "--"])
         .arg(&url)
         .output()
         .map_err(|e| format!("curl failed to start: {}", e))?;
@@ -641,7 +668,9 @@ impl Player {
         if seek > 0.5 {
             cmd.arg("-ss").arg(format!("{:.1}", seek));
         }
-        cmd.arg(url);
+        // R15: "--" — an enclosure URL from an untrusted
+        // feed must not parse as an ffplay option.
+        cmd.arg("--").arg(url);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         if let Ok(mut child) = cmd.spawn() {
             if let Some(mut err) = child.stderr.take() {
@@ -3340,6 +3369,25 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r15_feed_amp_url_and_download_names() {
+        let xml = "<rss><channel><title>Show</title><item><title>Ep 1</title>            <enclosure url=\"https://cdn.example.com/a.mp3?x=1&amp;y=2\" type=\"audio/mpeg\"/>            <itunes:duration>inf</itunes:duration></item>            <item><title>Ep 2</title><enclosure url='https://cdn.example.com/b.mp3'/></item>            </channel></rss>";
+        let (_, eps) = parse_feed(xml);
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].url, "https://cdn.example.com/a.mp3?x=1&y=2");
+        assert_eq!(eps[0].duration, 0.0);
+        assert_eq!(eps[1].url, "https://cdn.example.com/b.mp3");
+        // Same title, different shows: distinct targets;
+        // empty title: not a hidden ".mp3".
+        let a = Episode { title: "Episode 1".into(), url: "https://a.example.com/1.mp3".into(), ..Default::default() };
+        let b = Episode { title: "Episode 1".into(), url: "https://b.example.com/1.mp3".into(), ..Default::default() };
+        assert_ne!(download_target(&a), download_target(&b));
+        let c = Episode { title: "!!!".into(), url: "https://a.example.com/2.mp3".into(), ..Default::default() };
+        assert!(download_target(&c).file_name().unwrap().to_string_lossy().starts_with("___-"));
+        let d = Episode { title: String::new(), url: "https://a.example.com/3.mp3".into(), ..Default::default() };
+        assert!(download_target(&d).file_name().unwrap().to_string_lossy().starts_with("episode-"));
+    }
 
     // Fixture shaped like the real iTunes Search API response
     // (verified live 2026-12-12), incl. an entry with no

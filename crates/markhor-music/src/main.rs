@@ -378,7 +378,12 @@ fn load_store() -> Store {
     st.hidden = paths_of(&v, "hidden");
     st.queue = paths_of(&v, "queue");
     st.shuffle = v.get("shuffle").and_then(|b| b.as_bool()).unwrap_or(false);
-    st.repeat = v.get("repeat").and_then(|b| b.as_u64()).unwrap_or(0) as u8;
+    // R15: corrupt repeat (e.g. 7, or 256 wrapping to 0)
+    // falls back to off instead of an unlabelled state.
+    st.repeat = match v.get("repeat").and_then(|b| b.as_u64()) {
+        Some(r @ 0..=2) => r as u8,
+        _ => 0,
+    };
     if let Some(vol) = v.get("volume").and_then(|b| b.as_i64()) {
         st.volume = vol.clamp(0, 100) as i32;
     }
@@ -468,7 +473,10 @@ fn scan_library_progress(
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                if p.is_dir() {
+                // R15: never follow symlinked folders — a link
+                // back to a parent duplicated the whole library
+                // per depth level, a link to / scanned the disk.
+                if p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
                     walk(&p, out, depth + 1, progress, cancel);
                 } else if p.extension().map(|e| EXTS.contains(
                     &e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) {
@@ -496,7 +504,7 @@ fn scan_library_progress(
 fn probe_lyrics(path: &PathBuf) -> Option<String> {
     let out = Command::new("ffprobe")
         .args(["-v", "quiet", "-show_entries", "format_tags=lyrics,LYRICS",
-               "-of", "default=noprint_wrappers=1:nokey=1"])
+               "-of", "default=noprint_wrappers=1:nokey=1", "--"])
         .arg(path)
         .output()
         .ok()?;
@@ -541,7 +549,7 @@ fn scan_folder(dir: &PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            if p.is_dir() {
+            if p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
                 scan_folder(&p, out, depth + 1);
             } else if p.extension().map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) {
                 out.push(p);
@@ -685,7 +693,9 @@ impl Player {
         if let Some(af) = &self.eq_filter {
             cmd.arg("-af").arg(af);
         }
-        cmd.arg(path);
+        // R15: "--" so a track named like an ffplay option
+        // (-volume, -af...) is a file, not a flag.
+        cmd.arg("--").arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let spawned = cmd.spawn();
         if let Err(e) = &spawned {
@@ -805,7 +815,7 @@ fn probe_tags(path: &PathBuf) -> Tags {
     }
     let out = std::process::Command::new("ffprobe")
         .args(["-v", "quiet", "-print_format", "json", "-show_format",
-               "-show_streams", "-select_streams", "a"])
+               "-show_streams", "-select_streams", "a", "--"])
         .arg(path)
         .output();
     let Ok(out) = out else {
@@ -4451,6 +4461,22 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r15_scan_does_not_follow_symlinked_folders() {
+        let dir = std::env::temp_dir().join(format!("markhor-r15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/song.mp3"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("real/loop")).unwrap();
+        let mut out = Vec::new();
+        scan_folder(&dir, &mut out, 0);
+        assert_eq!(out.len(), 1, "symlinked folders duplicated the library: {:?}", out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn eq_flat_has_no_filter() {

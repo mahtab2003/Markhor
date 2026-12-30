@@ -185,7 +185,7 @@ fn parse_subtitle_tracks(v: &serde_json::Value) -> Vec<SubtitleTrack> {
 /// file has none, ffprobe is missing, or it cannot be probed).
 fn subtitle_tracks(src: &str) -> Vec<SubtitleTrack> {
     let out = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s"])
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s", "--"])
         .arg(src)
         .output();
     match out {
@@ -345,7 +345,7 @@ struct ProbeResult {
 /// files only for artwork; URLs probe metadata only.
 fn probe_all(src: &str) -> ProbeResult {
     let out = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"])
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", "--"])
         .arg(src).output();
     let (subs, audio, mut media) = match out {
         Ok(o) => parse_probe(&serde_json::from_slice::<serde_json::Value>(&o.stdout)
@@ -404,7 +404,9 @@ fn trim_export_target(dir: &std::path::Path, src: &str) -> std::path::PathBuf {
         .filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".into());
     let mut cand = dir.join(format!("{}-trim.{}", stem, ext));
     let mut n = 2;
-    while cand.exists() {
+    // R15: symlink_metadata — a dangling symlink at the
+    // target name was overwritten through the link.
+    while std::fs::symlink_metadata(&cand).is_ok() {
         cand = dir.join(format!("{}-trim-{}.{}", stem, n, ext));
         n += 1;
     }
@@ -480,6 +482,10 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
     if let Some(t) = audio {
         a.push(format!("--aid={}", t.mpv_aid));
     }
+    // R15: "--" — a source named like an mpv option
+    // (--script=..., --input-ipc-server=...) must stay a
+    // source, never become a flag.
+    a.push("--".to_string());
     a.push(src.to_string());
     a
 }
@@ -529,6 +535,7 @@ fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, s
         a.push("-ast".to_string());
         a.push(t.stream_index.to_string());
     }
+    a.push("--".to_string());
     a.push(src.to_string());
     a
 }
@@ -772,7 +779,7 @@ fn parse_chapters(v: &serde_json::Value) -> Vec<Chapter> {
 /// none, ffprobe is missing, or the source cannot be probed).
 fn probe_chapters(src: &str) -> Vec<Chapter> {
     let out = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_chapters"])
+        .args(["-v", "quiet", "-print_format", "json", "-show_chapters", "--"])
         .arg(src)
         .output();
     match out {
@@ -4344,6 +4351,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r15_backend_args_dashdash_before_source() {
+        let m = mpv_args(1.0, 80, 42, 0.0, None, None, "/tmp/s.sock", "--script=/tmp/evil.lua");
+        assert_eq!(m[m.len() - 2], "--");
+        assert_eq!(m[m.len() - 1], "--script=/tmp/evil.lua");
+        let f = ffplay_args(1.0, 80, 0.0, 640, 360, None, None, "-volume");
+        assert_eq!(f[f.len() - 2], "--");
+        assert_eq!(f[f.len() - 1], "-volume");
+    }
 
     fn ch(start: f64, title: &str) -> Chapter {
         Chapter { start, end: start + 10.0, title: title.into() }
