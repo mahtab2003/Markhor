@@ -73,7 +73,10 @@ fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
                         pkgs.push(p);
                     }
                 }
-                cur = Some(Pkg { name: v.to_string(), version: String::new(), section: String::new(), size: 0, desc: String::new() });
+                cur = Some(Pkg {
+                    name: if valid_package_name(v) { v.to_string() } else { String::new() },
+                    version: String::new(), section: String::new(), size: 0, desc: String::new(),
+                });
             }
             "Version" => if let Some(p) = &mut cur {
                 if p.version.is_empty() { p.version = v.to_string(); }
@@ -120,7 +123,7 @@ fn package_info(stanza: &str) -> Vec<(String, String)> {
     }
     if let Some(v) = get("Installed-Size") {
         if let Ok(kb) = v.parse::<u64>() {
-            out.push(("Installed size".into(), fmt_download(kb * 1024)));
+            out.push(("Installed size".into(), fmt_download(kb.saturating_mul(1024))));
         }
     }
     if let Some(v) = get("Depends") {
@@ -137,8 +140,11 @@ fn package_info(stanza: &str) -> Vec<(String, String)> {
 /// One package's long description + Information rows, on
 /// demand. apt-cache is bounded at 5 s (§5.3).
 fn long_description(name: &str) -> (String, Vec<(String, String)>) {
+    if !valid_package_name(name) {
+        return (String::new(), Vec::new());
+    }
     let mut child = match std::process::Command::new("apt-cache")
-        .args(["show", name])
+        .args(["show", "--", name])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -249,7 +255,7 @@ fn catalogue_from_tsv(text: &str, stamp: &str) -> Option<Vec<Pkg>> {
             size: f.next()?.parse().unwrap_or(0),
             desc: f.next().unwrap_or_default().to_string(),
         })
-    }).filter(|p| !p.name.is_empty()).collect();
+    }).filter(|p| valid_package_name(&p.name)).collect();
     (!pkgs.is_empty()).then_some(pkgs)
 }
 
@@ -328,6 +334,38 @@ fn protected_package(name: &str) -> bool {
         || name.starts_with("linux-image-")
 }
 
+/// Debian package name shape (policy: lowercase letters,
+/// digits, + - . , starting alphanumeric). Everything that
+/// reaches apt/PackageKit must match — a name from the CLI,
+/// a poisoned catalogue cache, or an apt-list parse must
+/// never become an apt option (`-oDPkg::Pre-Invoke=...`).
+fn valid_package_name(name: &str) -> bool {
+    let base = name.split(':').next().unwrap_or(name);
+    !base.is_empty()
+        && base.len() <= 128
+        && base.chars().next().map(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).unwrap_or(false)
+        && base.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c))
+        && name.split(':').count() <= 2
+        && name
+            .split(':')
+            .nth(1)
+            .map(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            .unwrap_or(true)
+}
+
+/// Protected packages a simulation would REMOVE (the named
+/// package check alone missed cascades: removing a library
+/// could take markhor/systemd with it, confirmed in a
+/// 7-line-truncated sheet).
+fn protected_removals(sim: &str) -> Vec<String> {
+    sim.lines()
+        .filter_map(|l| l.strip_prefix("Remv "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|n| protected_package(n))
+        .map(|n| n.to_string())
+        .collect()
+}
+
 fn fmt_download(bytes: u64) -> String {
     if bytes == 0 { "size not in catalogue".into() }
     else if bytes < 1_000 { format!("{} bytes download", bytes) }
@@ -374,7 +412,7 @@ fn row_lines(m: &markhor_theme::Metrics, row_h: i32) -> (f64, f64, f64, f64) {
 }
 
 #[derive(Clone)]
-enum PendingAction { Remove(String), UpdateAll(Vec<String>) }
+enum PendingAction { Remove(String), Install(String), UpdateAll(Vec<String>) }
 #[derive(Clone)]
 struct ConfirmSheet {
     title: String,
@@ -385,14 +423,39 @@ struct ConfirmSheet {
 }
 
 fn simulate(action: &str, pkg: &str) -> Result<String, String> {
-    let out = std::process::Command::new("apt-get")
-        .args(["-s", action, pkg])
-        .output();
+    if !valid_package_name(pkg) {
+        return Err(format!("not a valid package name: {}", pkg));
+    }
+    if action != "install" && action != "remove" {
+        return Err(format!("unknown simulation action: {}", action));
+    }
+    // Bounded: this runs on the UI thread (preview/remove
+    // confirm); a wedged apt froze the Store window.
+    let mut child = std::process::Command::new("apt-get")
+        .args(["-s", action, "--", pkg])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("apt-get simulation failed: {}", e))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("apt simulation timed out after 15 s".into());
+            }
+        }
+    };
     match out {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).to_string()),
+        Some(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).to_string()),
         // Nonexistent/broken package: apt's own error, never
         // "0 changes" success (audit S13-063).
-        Ok(o) => {
+        Some(o) => {
             let err = String::from_utf8_lossy(&o.stderr).to_string();
             let lines: Vec<&str> = err.lines()
                 .filter(|l| l.starts_with("E:") || l.contains("Unable") || l.contains("not found"))
@@ -401,7 +464,7 @@ fn simulate(action: &str, pkg: &str) -> Result<String, String> {
                 format!("apt simulation failed ({})", o.status)
             } else { lines.join(" ") })
         }
-        Err(e) => Err(format!("apt-get simulation failed: {}", e)),
+        None => Err("apt simulation produced no output".into()),
     }
 }
 
@@ -675,6 +738,9 @@ fn pk_updates_thread(tx: Sender<PkMsg>) {
                     let mut parts = line.split_whitespace();
                     if let (Some(name_repo), Some(newv)) = (parts.next(), parts.next()) {
                         let name = name_repo.split('/').next().unwrap_or(name_repo).to_string();
+                        if !valid_package_name(&name) {
+                            continue;
+                        }
                         let old = line
                             .split("[upgradable from: ")
                             .nth(1)
@@ -695,6 +761,9 @@ fn pk_updates_thread(tx: Sender<PkMsg>) {
 fn pk_update_thread(names: Vec<String>, ids: Vec<String>, tx: Sender<PkMsg>) {
     let progress_tx = tx.clone();
     let run = move || -> Result<String, String> {
+        if names.iter().any(|n| !valid_package_name(n)) {
+            return Err("update list contains an invalid package name".into());
+        }
         let conn = zbus::blocking::Connection::system().map_err(|e| format!("no system bus: {}", e))?;
         let mut use_ids = ids.into_iter().filter(|i| !i.is_empty()).collect::<Vec<_>>();
         if use_ids.is_empty() {
@@ -761,6 +830,9 @@ fn pk_update_thread(names: Vec<String>, ids: Vec<String>, tx: Sender<PkMsg>) {
 /// Resolve a package name to its PackageKit package-id via the
 /// Resolve method (collecting the Package signal).
 fn pk_resolve(conn: &zbus::blocking::Connection, name: &str) -> Result<String, String> {
+    if !valid_package_name(name) {
+        return Err(format!("not a valid package name: {}", name));
+    }
     let tid: zbus::zvariant::OwnedObjectPath = {
         let pk = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", "/org/freedesktop/PackageKit", "org.freedesktop.PackageKit")
             .map_err(|e| e.to_string())?;
@@ -768,18 +840,49 @@ fn pk_resolve(conn: &zbus::blocking::Connection, name: &str) -> Result<String, S
     };
     let tx = zbus::blocking::Proxy::new(conn, "org.freedesktop.PackageKit", tid.as_str(), "org.freedesktop.PackageKit.Transaction")
         .map_err(|e| e.to_string())?;
-    let signals = tx.receive_signal("Package").map_err(|e| e.to_string())?;
+    let signals = tx.receive_all_signals().map_err(|e| e.to_string())?;
     let rx = pk_signal_channel(signals);
     tx.call::<_, _, ()>("Resolve", &(1u64, vec![name])).map_err(|e| format!("PackageKit Resolve: {}", e))?;
-    // The Package signal carries (info u32, package_id String, summary String).
-    // Bounded: an unknown package may yield only
-    // Finished, which this Package-only stream never
-    // sees — unbounded, that hung the transaction.
-    let msg = pk_next(&rx, pk_deadline(30), "Resolve")?
-        .ok_or("PackageKit Resolve returned no package")?;
-    let body = msg.body();
-    let (_, pkg_id, _): (u32, String, String) = body.deserialize().map_err(|e| e.to_string())?;
-    Ok(pkg_id)
+    // Collect every Package signal until Finished and prefer
+    // an exact name match (multi-arch/virtual provides can
+    // emit other packages first; taking the first signal
+    // could install/remove the wrong one). Bounded.
+    let deadline = pk_deadline(30);
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    loop {
+        let Some(msg) = pk_next(&rx, deadline, "Resolve")? else {
+            break;
+        };
+        let member = msg.header().member().map(|m| m.as_str().to_string());
+        match member.as_deref() {
+            Some("Package") => {
+                let body = msg.body();
+                if let Ok((info, pkg_id, _)) = body.deserialize::<(u32, String, String)>() {
+                    candidates.push((info, pkg_id));
+                }
+            }
+            Some("Finished") => break,
+            Some("ErrorCode") => {
+                let body = msg.body();
+                if let Ok((code, details)) = body.deserialize::<(u32, String)>() {
+                    return Err(format!("PackageKit Resolve error {}: {}", code, details));
+                }
+            }
+            _ => {}
+        }
+    }
+    let exact = candidates
+        .iter()
+        .find(|(_, id)| id.split(';').next() == Some(name));
+    // PkInfoEnum: 1 = installed, 2 = available. Prefer
+    // installed (remove/update), else available, else first.
+    let chosen = exact
+        .or_else(|| candidates.iter().find(|(info, _)| *info == 1))
+        .or_else(|| candidates.iter().find(|(info, _)| *info == 2))
+        .or_else(|| candidates.first());
+    chosen
+        .map(|(_, id)| id.clone())
+        .ok_or_else(|| "PackageKit Resolve returned no package".to_string())
 }
 
 /// Live transaction path for Cancel (set by worker threads).
@@ -803,6 +906,12 @@ fn pk_cancel_current() {
 fn pk_transact(action: &str, name: String, tx: Sender<PkMsg>) {
     let progress_tx = tx.clone();
     let run = move || -> Result<String, String> {
+        if !valid_package_name(&name) {
+            return Err(format!("not a valid package name: {}", name));
+        }
+        if action == "remove" && protected_package(&name) {
+            return Err(format!("{} is a protected system package", name));
+        }
         let conn = zbus::blocking::Connection::system().map_err(|e| format!("no system bus: {}", e))?;
         let pkg_id = pk_resolve(&conn, &name)?;
         let tid: zbus::zvariant::OwnedObjectPath = {
@@ -2354,7 +2463,21 @@ impl Store {
         }
         match simulate("remove", name) {
             Ok(sim) => {
-                let changes = preview_changes(&sim);
+                let protected = protected_removals(&sim);
+                if !protected.is_empty() {
+                    self.status = format!(
+                        "Removing {} would also remove system package(s): {} — refused",
+                        name,
+                        protected.join(", ")
+                    );
+                    println!("STORE_REMOVE_REFUSED pkg={} protected_cascade={}", name, protected.join(","));
+                    self.draw();
+                    return;
+                }
+                let mut changes = preview_changes(&sim);
+                // Removals first: the sheet shows 7 lines, and
+                // what disappears matters more than installs.
+                changes.sort_by_key(|l| !l.starts_with("Remv "));
                 let apps: Vec<String> = self.installed_apps.iter()
                     .filter(|a| a.pkg == name).map(|a| a.name.clone()).collect();
                 let mut lines = vec![format!("apt would make {} change(s):", changes.len())];
@@ -2490,7 +2613,70 @@ impl Store {
         self.draw();
     }
 
+    /// Install gate: simulate first. An install that would
+    /// REMOVE other packages (conflicts) or cannot be
+    /// simulated must not go straight to PackageKit — the
+    /// user confirms the removals, and a protected cascade
+    /// is refused outright (same rule as remove).
     fn start_pk(&mut self, action: &str, name: &str) {
+        if action == "install" && !self.busy {
+            if !valid_package_name(name) {
+                self.status = format!("Not a valid package name: {}", name);
+                self.draw();
+                return;
+            }
+            match simulate("install", name) {
+                Ok(sim) => {
+                    let protected = protected_removals(&sim);
+                    if !protected.is_empty() {
+                        self.status = format!(
+                            "Installing {} would remove system package(s): {} — refused",
+                            name,
+                            protected.join(", ")
+                        );
+                        println!("STORE_INSTALL_REFUSED pkg={} protected_cascade={}", name, protected.join(","));
+                        self.draw();
+                        return;
+                    }
+                    let mut changes = preview_changes(&sim);
+                    let removals = changes.iter().filter(|l| l.starts_with("Remv ")).count();
+                    if removals > 0 {
+                        changes.sort_by_key(|l| !l.starts_with("Remv "));
+                        let mut lines = vec![format!(
+                            "Installing {} would REMOVE {} package(s) ({} change(s) total):",
+                            name,
+                            removals,
+                            changes.len()
+                        )];
+                        lines.extend(changes.iter().take(7).cloned());
+                        if changes.len() > 7 {
+                            lines.push(format!("…and {} more (Preview changes shows every one)", changes.len() - 7));
+                        }
+                        lines.push("You will be asked for your password.".into());
+                        self.confirm = Some(ConfirmSheet {
+                            title: format!("Install {}?", name),
+                            lines,
+                            confirm_label: "Install".into(),
+                            destructive: true,
+                            pending: PendingAction::Install(name.to_string()),
+                        });
+                        println!("STORE_INSTALL_CONFIRM pkg={} removals={}", name, removals);
+                        self.draw();
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("Cannot install {}: {}", name, e);
+                    println!("STORE_INSTALL_REFUSED pkg={} error={}", name, e);
+                    self.draw();
+                    return;
+                }
+            }
+        }
+        self.start_pk_confirmed(action, name);
+    }
+
+    fn start_pk_confirmed(&mut self, action: &str, name: &str) {
         if action == "remove" && protected_package(name) {
             self.status = format!("{} is part of the system and will not be removed by the Store", name);
             println!("STORE_REMOVE_REFUSED pkg={} protected=1", name);
@@ -2523,6 +2709,7 @@ impl Store {
             if let Some(c) = self.confirm.take() {
                 match c.pending {
                     PendingAction::Remove(n) => { self.start_pk("remove", &n); return; }
+                    PendingAction::Install(n) => { self.start_pk_confirmed("install", &n); return; }
                     PendingAction::UpdateAll(names) => { self.start_update(names); return; }
                 }
             }
@@ -2609,7 +2796,26 @@ impl Store {
             }
             return;
         } else if let Some(n) = action.strip_prefix("upd:one:") {
-            self.start_update(vec![n.to_string()]);
+            // Same confirmation as Update All (it went
+            // straight to PackageKit before).
+            let n = n.to_string();
+            let line = self
+                .updates
+                .iter()
+                .find(|u| u.name == n)
+                .map(|u| format!("{}  {} → {}", u.name, u.old, u.new))
+                .unwrap_or_else(|| n.clone());
+            self.confirm = Some(ConfirmSheet {
+                title: format!("Update {}?", n),
+                lines: vec![
+                    line,
+                    "You will be asked for your password. Save your work first.".into(),
+                ],
+                confirm_label: "Update".into(),
+                destructive: false,
+                pending: PendingAction::UpdateAll(vec![n]),
+            });
+            self.draw();
             return;
         } else if let Some(pkg) = action.strip_prefix("openapp:") {
             // App id, never package (every Markhor app shares
@@ -3207,6 +3413,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_name_and_protected_cascade() {
+        assert!(valid_package_name("hello"));
+        assert!(valid_package_name("libstdc++6:amd64"));
+        assert!(valid_package_name("g++-12"));
+        assert!(!valid_package_name("-oDPkg::Pre-Invoke=evil"));
+        assert!(!valid_package_name("--force-yes"));
+        assert!(!valid_package_name("Hello"));
+        assert!(!valid_package_name("a b"));
+        assert!(!valid_package_name(""));
+        assert!(simulate("install", "-oProxy::x").is_err());
+        let sim = "Inst foo (1.0 Debian:12 [amd64])\nRemv markhor [0.1.4]\nRemv hello [2.10]\nRemv systemd [252]\n";
+        assert_eq!(protected_removals(sim), ["markhor", "systemd"]);
+        assert!(protected_removals("Inst hello (2.10)\n").is_empty());
+    }
 
     #[test]
     fn pk_wait_times_out_on_silence() {

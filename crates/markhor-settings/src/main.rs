@@ -5223,11 +5223,9 @@ fn check_updates() -> Result<Vec<String>, String> {
     // Unprivileged refresh into our own cache: a check
     // never needs a password, and stale system lists
     // are never presented as a fresh check.
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
-        return Err("no home folder for the package-list cache".into());
-    }
-    let base = std::path::Path::new(&home).join(".cache/markhor/apt");
+    // Guarded home (raw $HOME empty/relative put the apt
+    // cache under the cwd).
+    let base = markhor_core::home_dir().join(".cache/markhor/apt");
     let lists = base.join("lists");
     let _ = std::fs::create_dir_all(lists.join("partial"));
     let _ = std::fs::create_dir_all(base.join("cache/archives/partial"));
