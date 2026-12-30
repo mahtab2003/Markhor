@@ -925,9 +925,41 @@ fn page_matches(id: &str, label: &str, q: &str) -> bool {
     // §4.5: search reads the control registry as well as
     // page labels/keywords, so "genie" or "wireless"
     // finds the section that owns the control.
-    q.is_empty() || label.to_lowercase().contains(q) || id.contains(q)
-        || page_keywords(id).contains(q)
+    // R37: multi-term queries match per term over the
+    // page haystack (label + id + keywords), like the
+    // registry does — the old whole-phrase contains()
+    // meant "dock position" found only Appearance (the
+    // registry row's section) and missed Desktop & Dock,
+    // and "menu bar position" missed Menu Bar.
+    if q.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {} {}", label.to_lowercase(), id, page_keywords(id));
+    q.split_whitespace().all(|term| hay.contains(term))
         || registry::sections_matching(q).contains(&id)
+}
+
+/// R37: scroll offset that reveals `page`'s sidebar row
+/// (minimum movement from `scroll`, clamped). Deep links
+/// (--page privacy), search-result clicks and back/
+/// forward landed on pages whose selected row was a
+/// sliver below the sidebar fold — keyboard focus
+/// revealed its row, navigation never did. Pure.
+fn sidebar_reveal_scroll(page: &str, q: &str, m: &markhor_theme::Metrics,
+                         h: i32, scroll: i32) -> i32 {
+    let Some(row_y) = sidebar_row_y(page, q, m, page) else {
+        return scroll.clamp(0, sidebar_scroll_max(h, q, m, page));
+    };
+    let pitch = sidebar_row_pitch(m);
+    let view_h = (h - sidebar_list_top(m)).max(pitch);
+    let next = if row_y < scroll {
+        row_y
+    } else if row_y + pitch > scroll + view_h {
+        row_y + pitch - view_h
+    } else {
+        scroll
+    };
+    next.clamp(0, sidebar_scroll_max(h, q, m, page))
 }
 
 /// v0.0.70 sidebar scrollbar. Audit: the sidebar offset
@@ -19035,6 +19067,10 @@ let mut bx = x;
             self.sidebar_scroll = 0;
         }
         self.focus_search = false;
+        // R37: keep the selected row visible (deep link,
+        // search result, back/forward).
+        self.sidebar_scroll = sidebar_reveal_scroll(
+            page, "", &self.theme.metrics.clone(), self.h, self.sidebar_scroll);
         if page == "wallpaper" {
             self.wp_refresh_context();
         }
@@ -21631,6 +21667,8 @@ fn main() {
     let (job_tx, job_rx) = std::sync::mpsc::channel::<HostJobResult>();
     let (accent_tx, accent_rx) =
         std::sync::mpsc::channel::<Option<String>>();
+    let initial_sidebar_scroll = sidebar_reveal_scroll(
+        &page, "", &theme.metrics, win_h, 0);
     let root_size = markhor_x11::screen_size(&conn, screen);
     let menu = markhor_appkit::context_menu(&conn, screen);
     let clip = markhor_appkit::Clipboard::new(&conn, screen, root).expect("clipboard");
@@ -21669,7 +21707,7 @@ fn main() {
         search_c: 0,
         search_all: false,
         focus_search: false,
-        sidebar_scroll: 0,
+        sidebar_scroll: initial_sidebar_scroll,
         sb_drag: None,
         last_scroll: std::time::Instant::now(),
         notif_scroll: 0,
@@ -23525,6 +23563,33 @@ mod tests {
                   "weather", "reminders", "up next", "disable"] {
             assert!(page_matches("desktop-dock", "Desktop & Dock", q), "{q}");
         }
+        // R37 multi-term: per-term over the page haystack,
+        // not whole-phrase — these used to miss the owning
+        // page and surface only the registry row's section.
+        assert!(page_matches("desktop-dock", "Desktop & Dock", "dock position"));
+        assert!(page_matches("panel-items", "Menu Bar", "menu bar position"));
+        assert!(page_matches("lockscreen", "Lock Screen", "lock idle"));
+        assert!(!page_matches("sound", "Sound", "wifi volume"));
+        assert!(!page_matches("desktop-dock", "Desktop & Dock", "dock zzznope"));
+    }
+
+    #[test]
+    fn sidebar_reveal_scroll_keeps_selected_row_visible() {
+        // R37: --page privacy at 680 px window height left
+        // the selected row a sliver below the fold.
+        let m = markhor_theme::Metrics::default();
+        let h = 640;
+        let scroll = sidebar_reveal_scroll("privacy", "", &m, h, 0);
+        let row_y = sidebar_row_y("privacy", "", &m, "privacy").unwrap();
+        let view_h = h - sidebar_list_top(&m);
+        assert!(scroll > 0, "privacy is below the fold at h=640");
+        assert!(row_y >= scroll && row_y + sidebar_row_pitch(&m) <= scroll + view_h,
+            "row {row_y}..{} in view {scroll}..{}", row_y + sidebar_row_pitch(&m), scroll + view_h);
+        // Already-visible rows do not move the list.
+        assert_eq!(sidebar_reveal_scroll("wifi", "", &m, h, 0), 0);
+        assert_eq!(sidebar_reveal_scroll("privacy", "", &m, h, scroll), scroll);
+        // Scrolling back up to a top page reveals it too.
+        assert_eq!(sidebar_reveal_scroll("wifi", "", &m, h, scroll), 0);
     }
 
     #[test]

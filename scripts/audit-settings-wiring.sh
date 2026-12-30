@@ -172,7 +172,7 @@ check "login-greeting" '"login-greeting-save"'        crates/markhor-lock/src/ma
 check "login-reset"   '"login-reset"'                 crates/markhor-core/src/login.rs 'login.toml'
 check "login-preset:" 'strip_prefix("login-preset:")' crates/markhor-core/src/login.rs 'apply_preset'
 check "login-density" '"density"'                     crates/markhor-core/src/login.rs 'login_spacing'
-check "login-clock2"  '"clock_seconds"'               crates/markhor-lock/src/main.rs 'clock_strftime'
+check "login-clock2"  '"clock_seconds"'               crates/markhor-lock/src/main.rs 'format_clock'
 check "login-field"   '"input_style"'                 crates/markhor-lock/src/main.rs 'paint_login_field'
 check "login-chips"   '"show_keyboard"'               crates/markhor-lock/src/main.rs 'keyboard_label'
 check "login-ground"  '"background"'                  crates/markhor-lock/src/main.rs 'paint_login_ground'
