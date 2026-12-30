@@ -1286,7 +1286,10 @@ fn clip_write(cut: bool, paths: &[PathBuf]) {
 /// A name that does not collide in `dir`: "x", "x copy",
 /// "x copy 2", ... (Minder's duplicate naming).
 fn unique_name(dir: &Path, name: &str) -> String {
-    if !dir.join(name).exists() {
+    // R14: symlink_metadata, not exists() — a dangling
+    // symlink still owns its name; copying onto it would
+    // follow the link and write through to its target.
+    if std::fs::symlink_metadata(dir.join(name)).is_err() {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
@@ -1300,7 +1303,7 @@ fn unique_name(dir: &Path, name: &str) -> String {
         } else {
             format!("{} copy {}{}", stem, n, ext)
         };
-        if !dir.join(&cand).exists() {
+        if std::fs::symlink_metadata(dir.join(&cand)).is_err() {
             return cand;
         }
         n += 1;
@@ -3001,7 +3004,10 @@ fn fill_rect(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64, c: Rgba) {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+    // R14: guarded home (absolute $HOME only) — the raw read
+    // made Places point at "/" when HOME was unset and at a
+    // cwd-relative path when it was relative.
+    markhor_core::home_dir()
 }
 
 /// Terminal candidates for Files' open-terminal-here, in order:
@@ -3017,18 +3023,83 @@ fn terminal_here_candidates(dir: &std::path::Path) -> Vec<(String, Vec<String>)>
 }
 
 fn trash_dirs() -> (PathBuf, PathBuf) {
-    let base = home().join(".local/share/Trash");
+    // R14: shared freedesktop location (XDG_DATA_HOME honoured),
+    // same one the Dock empties — Minder and Dock used to keep
+    // separate Trash folders for XDG_DATA_HOME users.
+    let base = markhor_core::trash_dir();
     (base.join("files"), base.join("info"))
 }
 
 fn now_stamp() -> String {
-    // ISO-like local stamp for .trashinfo (date command keeps this
-    // dependency-free).
-    std::process::Command::new("date")
-        .arg("+%Y-%m-%dT%H:%M:%S")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|_| "1970-01-01T00:00:00".into())
+    // ISO-like local stamp for .trashinfo, in-process
+    // (R14: was a `date` fork per trashed file).
+    match markhor_core::local_time_parts() {
+        Some(p) => format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                           p.y, p.m, p.d, p.h, p.mi, p.s),
+        None => "1970-01-01T00:00:00".into(),
+    }
+}
+
+/// Freedesktop .trashinfo Path= encoding: percent-encode
+/// everything except unreserved bytes and '/'. R14: only %
+/// and newline were encoded, so a file with a space trashed
+/// by another desktop (gio writes %20) restored to a literal
+/// "%20" path here, and vice versa.
+fn trash_path_encode(path: &Path) -> String {
+    let mut out = String::new();
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn trash_path_decode(s: &str) -> PathBuf {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Move src to dst, falling back to copy+delete across
+/// filesystems (R14: rename-only trash/restore failed with
+/// EXDEV for anything on a USB stick / second disk — the
+/// file simply could not be trashed or put back). The
+/// source is removed only after a complete copy; a failed
+/// copy leaves no partial destination.
+fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_recursive(src, dst).map_err(|e| {
+        if dst.is_dir() && !dst.is_symlink() {
+            let _ = std::fs::remove_dir_all(dst);
+        } else {
+            let _ = std::fs::remove_file(dst);
+        }
+        e.to_string()
+    })?;
+    let removed = if src.is_dir() && !src.is_symlink() {
+        std::fs::remove_dir_all(src)
+    } else {
+        std::fs::remove_file(src)
+    };
+    removed.map_err(|e| e.to_string())
 }
 
 fn trash_file(path: &Path) -> Result<String, String> {
@@ -3036,21 +3107,36 @@ fn trash_file(path: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
     let name = path.file_name().ok_or("bad name")?.to_string_lossy().to_string();
-    // Unique name inside Trash.
+    // Unique name inside Trash: free in BOTH files/ and
+    // info/ (R14: an orphan .trashinfo from an earlier
+    // failure was silently overwritten, and a dangling
+    // symlink in files/ counted as free).
     let mut candidate = name.clone();
     let mut n = 1;
-    while files.join(&candidate).exists() {
+    while std::fs::symlink_metadata(files.join(&candidate)).is_ok()
+        || std::fs::symlink_metadata(info.join(format!("{}.trashinfo", candidate))).is_ok()
+    {
         n += 1;
         candidate = format!("{}.{}", name, n);
     }
-    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let info_path = info.join(format!("{}.trashinfo", candidate));
     let info_text = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        abs.to_string_lossy().replace('%', "%25").replace('\n', "%0A"),
+        trash_path_encode(&abs),
         now_stamp()
     );
-    std::fs::write(info.join(format!("{}.trashinfo", candidate)), info_text).map_err(|e| e.to_string())?;
-    std::fs::rename(path, files.join(&candidate)).map_err(|e| e.to_string())?;
+    std::fs::write(&info_path, info_text).map_err(|e| e.to_string())?;
+    // R14: a failed move must not leave an orphan
+    // .trashinfo claiming a file that is not in Trash.
+    if let Err(e) = move_path(path, &files.join(&candidate)) {
+        let _ = std::fs::remove_file(&info_path);
+        return Err(e);
+    }
     Ok(candidate)
 }
 
@@ -3059,7 +3145,7 @@ fn trash_original(trash_name: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(info.join(format!("{}.trashinfo", trash_name))).ok()?;
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("Path=") {
-            return Some(PathBuf::from(p.replace("%0A", "\n").replace("%25", "%")));
+            return Some(trash_path_decode(p));
         }
     }
     None
@@ -3068,13 +3154,15 @@ fn trash_original(trash_name: &str) -> Option<PathBuf> {
 fn restore_file(trash_name: &str) -> Result<PathBuf, String> {
     let (files, info) = trash_dirs();
     let original = trash_original(trash_name).ok_or("no trashinfo")?;
-    if original.exists() {
+    // R14: symlink_metadata — restoring onto a dangling
+    // symlink at the original path silently replaced it.
+    if std::fs::symlink_metadata(&original).is_ok() {
         return Err("original location already exists".into());
     }
     if let Some(parent) = original.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(files.join(trash_name), &original).map_err(|e| e.to_string())?;
+    move_path(&files.join(trash_name), &original)?;
     let _ = std::fs::remove_file(info.join(format!("{}.trashinfo", trash_name)));
     Ok(original)
 }
@@ -7721,24 +7809,55 @@ impl Files {
             }
         } else if action == "empty-trash-confirmed" {
             let (files, info) = trash_dirs();
-            let _ = std::fs::remove_dir_all(&files);
-            let _ = std::fs::remove_dir_all(&info);
-            let _ = std::fs::create_dir_all(&files);
-            let _ = std::fs::create_dir_all(&info);
-            println!("FILES_TRASH_EMPTIED");
-            self.set_status("Trash emptied");
+            // R14: report what actually happened — a read-only
+            // item used to survive while the status claimed
+            // "Trash emptied".
+            let mut failed = 0usize;
+            for dir in [&files, &info] {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let ok = if p.is_dir() && !p.is_symlink() {
+                            std::fs::remove_dir_all(&p).is_ok()
+                        } else {
+                            std::fs::remove_file(&p).is_ok()
+                        };
+                        if !ok { failed += 1; }
+                    }
+                }
+            }
+            println!("FILES_TRASH_EMPTIED failed={}", failed);
+            self.set_status(if failed == 0 {
+                "Trash emptied".to_string()
+            } else {
+                format!("Trash emptied except {} item{} that could not be deleted",
+                        failed, if failed == 1 { "" } else { "s" })
+            });
             self.clear_selection();
             self.refresh();
             self.draw();
         } else if action == "delete-now-confirmed" && self.in_trash {
             let (_, info_dir) = trash_dirs();
+            let mut failed = 0usize;
+            let mut done = 0usize;
             for path in self.selected_paths() {
                 let ok = if path.is_dir() && !path.is_symlink() { std::fs::remove_dir_all(&path).is_ok() } else { std::fs::remove_file(&path).is_ok() };
-                if let Some(name) = path.file_name() {
-                    let _ = std::fs::remove_file(info_dir.join(format!("{}.trashinfo", name.to_string_lossy())));
+                if ok {
+                    done += 1;
+                    if let Some(name) = path.file_name() {
+                        let _ = std::fs::remove_file(info_dir.join(format!("{}.trashinfo", name.to_string_lossy())));
+                    }
+                } else {
+                    failed += 1;
                 }
                 println!("FILES_DELETE_NOW ok={} path={}", ok, path.to_string_lossy());
             }
+            // R14: permanent delete said nothing either way.
+            self.set_status(if failed == 0 {
+                format!("Permanently deleted {} item{}", done, if done == 1 { "" } else { "s" })
+            } else {
+                format!("Could not delete {} item{}", failed, if failed == 1 { "" } else { "s" })
+            });
             self.clear_selection();
             self.refresh();
             self.draw();
@@ -12558,6 +12677,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r14_trash_codec_unique_and_move() {
+        // Percent codec round-trips spaces/%/newline and
+        // decodes other desktops' %20 form.
+        let p = PathBuf::from("/home/alex/My Docs/100% sure\n.txt");
+        let enc = trash_path_encode(&p);
+        assert_eq!(enc, "/home/alex/My%20Docs/100%25%20sure%0A.txt");
+        assert_eq!(trash_path_decode(&enc), p);
+        assert_eq!(trash_path_decode("/home/alex/a%20b.txt"),
+                   PathBuf::from("/home/alex/a b.txt"));
+        // A dangling symlink owns its name for unique_name.
+        let dir = std::env::temp_dir().join(format!("markhor-r14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/nonexistent-target", dir.join("x.txt")).unwrap();
+        assert_eq!(unique_name(&dir, "x.txt"), "x copy.txt");
+        assert_eq!(unique_name(&dir, "y.txt"), "y.txt");
+        // move_path: plain move, and copy-fallback shape
+        // (dst parent on another fs is exercised live; here
+        // the rename path + source removal).
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        move_path(&dir.join("a.txt"), &dir.join("b.txt")).unwrap();
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn info_header_never_exceeds_window() {
