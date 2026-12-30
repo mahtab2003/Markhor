@@ -3346,7 +3346,7 @@ impl Player {
                     }
                     self.save();
                     println!("PLAYER_PLAYLIST_ADD src={} playlist={}", src, self.playlist.len());
-                    self.status = format!("Playlist: {} items", self.playlist.len());
+                    self.status = format!("Playlist: {}", markhor_core::count_noun(self.playlist.len(), "item", "items"));
                 }
             }
             "playlist:clear" => {

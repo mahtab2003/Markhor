@@ -128,6 +128,14 @@ pub fn trash_dir() -> PathBuf {
     }
 }
 
+/// "1 song" / "2 songs" / "0 songs" (R46: Music's status
+/// read "Library: 1 songs"; the same bare-plural format sat
+/// in Minder, Photos and Player). One helper so counts
+/// never disagree with their noun again.
+pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
+    format!("{} {}", n, if n == 1 { singular } else { plural })
+}
+
 /// Decode a freedesktop .trashinfo `Path=` value
 /// (percent-encoded; gio writes %20 for spaces). Shared so
 /// every app restores to the same original path — Photos
@@ -3012,16 +3020,56 @@ pub mod apps {
     }
 
     /// Directories `scan` reads, user dir first.
+    /// The one application-directory list (R46): Markpad,
+    /// Minder Open With and Store all read this, so an app
+    /// visible in one is visible in every surface.
+    pub fn application_dirs() -> Vec<std::path::PathBuf> {
+        scan_dirs()
+    }
+
     fn scan_dirs() -> Vec<std::path::PathBuf> {
-        let mut dirs = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(std::path::PathBuf::from(format!(
-                "{}/.local/share/applications",
-                home
-            )));
+        scan_dirs_from(
+            &crate::home_dir(),
+            std::env::var("XDG_DATA_HOME").ok().as_deref(),
+            std::env::var("XDG_DATA_DIRS").ok().as_deref(),
+        )
+    }
+
+    /// R46: app discovery ignored XDG_DATA_HOME /
+    /// XDG_DATA_DIRS entirely and read a raw $HOME, so apps
+    /// installed under a custom prefix, Flatpak exports
+    /// (which arrive via XDG_DATA_DIRS), Nix or /opt never
+    /// appeared in Markpad/Moonlight, and a relative HOME
+    /// scanned a cwd-relative dir. Spec order now: user
+    /// data home, then each XDG_DATA_DIRS entry (default
+    /// /usr/local/share:/usr/share — note /usr/local wins
+    /// over /usr, the old order had it backwards).
+    /// Relative entries are invalid per spec and skipped;
+    /// duplicates collapse keeping first (highest) place.
+    pub(crate) fn scan_dirs_from(
+        home: &std::path::Path,
+        data_home: Option<&str>,
+        data_dirs: Option<&str>,
+    ) -> Vec<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let push = |d: std::path::PathBuf, dirs: &mut Vec<std::path::PathBuf>| {
+            if d.is_absolute() && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        };
+        match data_home {
+            Some(d) if !d.is_empty() => {
+                push(std::path::PathBuf::from(d).join("applications"), &mut dirs)
+            }
+            _ => push(home.join(".local/share/applications"), &mut dirs),
         }
-        dirs.push(std::path::PathBuf::from("/usr/share/applications"));
-        dirs.push(std::path::PathBuf::from("/usr/local/share/applications"));
+        let list = data_dirs.filter(|d| !d.is_empty())
+            .unwrap_or("/usr/local/share:/usr/share");
+        for entry in list.split(':') {
+            if !entry.is_empty() {
+                push(std::path::PathBuf::from(entry).join("applications"), &mut dirs);
+            }
+        }
         dirs
     }
 
@@ -3971,6 +4019,34 @@ mod tests {
         assert!(!got.iter().any(|i| i == "visible"), "{got:?}");
         assert!(!got.iter().any(|i| i == "unhidden"), "{got:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_dirs_honour_xdg_and_count_noun_pluralises() {
+        let home = std::path::Path::new("/home/alex");
+        // Defaults: user first, /usr/local before /usr.
+        assert_eq!(apps::scan_dirs_from(home, None, None), vec![
+            std::path::PathBuf::from("/home/alex/.local/share/applications"),
+            std::path::PathBuf::from("/usr/local/share/applications"),
+            std::path::PathBuf::from("/usr/share/applications"),
+        ]);
+        // Custom prefix + Flatpak-style export dir appear;
+        // relative and duplicate entries drop.
+        assert_eq!(apps::scan_dirs_from(
+            home, Some("/data/home"),
+            Some("/opt/apps/share:relative:/opt/apps/share:/var/lib/flatpak/exports/share"),
+        ), vec![
+            std::path::PathBuf::from("/data/home/applications"),
+            std::path::PathBuf::from("/opt/apps/share/applications"),
+            std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        ]);
+        // Relative XDG_DATA_HOME is invalid: no cwd-relative
+        // scan dir may result.
+        assert!(apps::scan_dirs_from(home, Some("rel"), None)
+            .iter().all(|d| d.is_absolute()));
+        assert_eq!(crate::count_noun(0, "song", "songs"), "0 songs");
+        assert_eq!(crate::count_noun(1, "song", "songs"), "1 song");
+        assert_eq!(crate::count_noun(2, "item", "items"), "2 items");
     }
 
     #[test]

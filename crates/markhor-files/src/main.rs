@@ -1593,10 +1593,7 @@ fn fmt_unix_time(secs: i64) -> String {
 /// Apps that declare a mime type in their .desktop (Open With).
 fn open_with_apps(mime: &str) -> Vec<(String, markhor_core::apps::AppEntry)> {
     let mut out = Vec::new();
-    let mut dirs = vec![PathBuf::from("/usr/share/applications"), PathBuf::from("/usr/local/share/applications")];
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.insert(0, PathBuf::from(format!("{}/.local/share/applications", home)));
-    }
+    let dirs = markhor_core::apps::application_dirs();
     // The dev tree mirrors an install (proof sessions seed the
     // per-user dir from assets/applications).
     for dir in dirs {
@@ -1767,10 +1764,7 @@ fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
 /// Find a .desktop entry by id (stem) in the standard dirs.
 fn app_by_id(id: &str) -> Option<markhor_core::apps::AppEntry> {
     let stem = id.strip_suffix(".desktop").unwrap_or(id);
-    let mut dirs = vec![PathBuf::from("/usr/share/applications"), PathBuf::from("/usr/local/share/applications")];
-    if let Ok(h) = std::env::var("HOME") {
-        dirs.insert(0, PathBuf::from(format!("{}/.local/share/applications", h)));
-    }
+    let dirs = markhor_core::apps::application_dirs();
     for dir in dirs {
         let p = dir.join(format!("{}.desktop", stem));
         if p.exists() {
@@ -1785,10 +1779,7 @@ fn app_by_id(id: &str) -> Option<markhor_core::apps::AppEntry> {
 /// All installed apps (for Open With > Other… in Get Info).
 fn all_apps() -> Vec<markhor_core::apps::AppEntry> {
     let mut out = Vec::new();
-    let mut dirs = vec![PathBuf::from("/usr/share/applications"), PathBuf::from("/usr/local/share/applications")];
-    if let Ok(h) = std::env::var("HOME") {
-        dirs.insert(0, PathBuf::from(format!("{}/.local/share/applications", h)));
-    }
+    let dirs = markhor_core::apps::application_dirs();
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -4331,7 +4322,7 @@ impl Files {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.icons.draw_icon(&ctx, icon, &name, 20.0 + i as f64 * 16.0, 18.0 + i as f64 * 4.0, 44.0);
             }
-            markhor_render::draw_text_box(&ctx, 100.0, 24.0, 320.0, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &format!("{} items", agg.count), false);
+            markhor_render::draw_text_box(&ctx, 100.0, 24.0, 320.0, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &markhor_core::count_noun(agg.count, "item", "items"), false);
             // v0.0.110: boxed header line (was unbounded
             // draw_text; many kinds ran past the edge).
             let header = format!("{} \u{00b7} {}", fmt_bytes(agg.total_size), agg.kinds);
@@ -9683,7 +9674,7 @@ impl Files {
         let paths = self.drag.as_ref().map(|d| &d.paths).or_else(|| self.xdnd_offer.as_ref().map(|o| &o.paths));
         match paths {
             Some(paths) if paths.len() == 1 => paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            Some(paths) => format!("{} items", paths.len()),
+            Some(paths) => markhor_core::count_noun(paths.len(), "item", "items"),
             None => String::new(),
         }
     }
@@ -10354,7 +10345,7 @@ impl Files {
                     let label = if d.paths.len() == 1 {
                         d.paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
                     } else {
-                        format!("{} items", d.paths.len())
+                        markhor_core::count_noun(d.paths.len(), "item", "items")
                     };
                     markhor_render::fill_rounded(ctx, (d.cur.0 + 14) as f64, (d.cur.1 + 14) as f64, 150.0, 30.0, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.92));
                     markhor_render::stroke_rounded(ctx, (d.cur.0 + 14) as f64, (d.cur.1 + 14) as f64, 150.0, 30.0, m.radius_md, t.colors.c(&t.colors.accent), 1.0);

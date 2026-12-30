@@ -542,11 +542,11 @@ fn dpkg_versions() -> std::collections::HashMap<String, (String, u64)> {
 fn load_installed_apps() -> Vec<InstalledApp> {
     let apps = markhor_core::apps::scan();
     let versions = dpkg_versions();
-    let dirs = ["/usr/share/applications", "/usr/local/share/applications"];
+    let dirs = markhor_core::apps::application_dirs();
     let mut paths: Vec<String> = Vec::new();
     for a in &apps {
-        for d in dirs {
-            let p = format!("{}/{}.desktop", d, a.id);
+        for d in &dirs {
+            let p = d.join(format!("{}.desktop", a.id)).to_string_lossy().to_string();
             if std::path::Path::new(&p).exists() {
                 paths.push(p);
                 break;
@@ -566,8 +566,8 @@ fn load_installed_apps() -> Vec<InstalledApp> {
     let mut out = Vec::new();
     for a in apps {
         let mut found: Option<InstalledApp> = None;
-        for d in dirs {
-            let p = format!("{}/{}.desktop", d, a.id);
+        for d in &dirs {
+            let p = d.join(format!("{}.desktop", a.id)).to_string_lossy().to_string();
             if let Some(pkg) = owner.get(&p) {
                 let (version, size_kb) = versions.get(pkg).cloned().unwrap_or_default();
                 found = Some(InstalledApp {

@@ -3672,7 +3672,7 @@ impl Photos {
         let items = if raw_n > 0 {
             format!("{} items ({} RAW)", self.photos.len(), raw_n)
         } else {
-            format!("{} items", self.photos.len())
+            markhor_core::count_noun(self.photos.len(), "item", "items")
         };
         let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, &title);
         let (items_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &items);

@@ -1680,7 +1680,7 @@ impl Music {
                     println!("MUSIC_SCAN_CANCELLED found={}", tracks.len());
                 } else {
                     self.library = merge_library(tracks, &self.added);
-                    self.status = format!("Library: {} songs", self.library.len());
+                    self.status = format!("Library: {}", markhor_core::count_noun(self.library.len(), "song", "songs"));
                     println!("MUSIC_RESCAN tracks={}", self.library.len());
                 }
                 self.draw();
@@ -3035,7 +3035,7 @@ impl Music {
                     // (was 24px in 34px), text inset 12 after it.
                     self.icons.draw_icon(&ctx, "gnome-music", "", (px + 2) as f64, gy as f64, 40.0);
                     markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (gy - 6) as f64, pane_text_w(pw, 150) as f64, 52.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), name, false);
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 96) as f64, (gy - 6) as f64, 80.0, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} songs", count), true);
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 96) as f64, (gy - 6) as f64, 80.0, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &markhor_core::count_noun(*count, "song", "songs"), true);
                     self.hits.push(px - 8, gy - 6, (pw + 16).max(0), 52, &format!("group:{}", name));
                     gy += list_row_pitch(&m);
                     if gy > h - self.layout.bar_h - 54 {
