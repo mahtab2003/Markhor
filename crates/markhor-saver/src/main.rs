@@ -140,15 +140,12 @@ impl Saver {
         };
         let zoom = (zoom_raw * 200.0).round() / 200.0;
         let cx = w as f64 / 2.0;
-        let date_line = std::process::Command::new("date")
-            .arg("+%A, %B %-d")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let clock = std::process::Command::new("date")
-            .arg(markhor_core::clock_date_fmt()) // S14-243
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        // R26: in-process (was two `date` forks per draw,
+        // and the Ken Burns drift redraws continuously).
+        let parts = markhor_core::local_time_parts();
+        let date_line = parts.map(|p| markhor_core::login::LoginCfg::default()
+            .format_date(p.wday, p.y, p.m, p.d)).unwrap_or_default();
+        let clock = parts.map(|p| markhor_core::fmt_clock(p.h, p.mi, None))
             .unwrap_or_default();
         let date_size = m.font_size + 6.0;
         let clock_size = m.font_size * 4.5;

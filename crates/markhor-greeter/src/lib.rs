@@ -153,6 +153,8 @@ impl GreeterState {
 
     pub fn select_user(&mut self, idx: usize) {
         if idx < self.users.len() && self.phase == Phase::Entry {
+            self.message.clear();
+            self.message_is_error = false;
             self.selected_user = idx;
             self.use_manual = false;
             self.guest_selected = false;
@@ -178,8 +180,24 @@ impl GreeterState {
         }
     }
 
+    /// R26: guest toggle clears any typed password (it
+    /// used to survive a guest attempt and sit in the field
+    /// for the next user) and manual mode.
+    pub fn set_guest(&mut self, on: bool) {
+        if self.phase == Phase::Entry {
+            self.guest_selected = on && self.hints.has_guest_account;
+            if self.guest_selected {
+                self.use_manual = false;
+                self.clear_entry();
+                self.message.clear();
+            }
+        }
+    }
+
     pub fn cycle_session(&mut self, forward: bool) {
-        if self.sessions.is_empty() {
+        // R26: not mid-authentication — StartSession would
+        // silently use a session picked after PAM started.
+        if self.sessions.is_empty() || self.phase != Phase::Entry {
             return;
         }
         let n = self.sessions.len();
@@ -205,6 +223,14 @@ impl GreeterState {
                     return Some(Action::AuthenticateGuest);
                 }
                 let user = self.username()?;
+                // R26: empty submit burned a PAM failure
+                // (faillock count + delay) on an accidental
+                // Enter; the lock screen already refuses it.
+                if self.entry.is_empty() {
+                    self.message = "Enter your password".into();
+                    self.message_is_error = false;
+                    return None;
+                }
                 self.pending_response = Some(std::mem::take(&mut self.entry));
                 self.phase = Phase::Authenticating;
                 self.message.clear();
@@ -248,7 +274,8 @@ impl GreeterState {
         }
         self.clear_entry();
         self.phase = Phase::Prompt {
-            text: text.trim_end_matches(':').trim().to_string(),
+            text: text.trim_end_matches(':').trim()
+                .chars().take(256).collect(),
             secret,
         };
         None
@@ -256,7 +283,8 @@ impl GreeterState {
 
     /// LightDM show-message signal.
     pub fn on_show_message(&mut self, text: &str, is_error: bool) {
-        self.message = text.to_string();
+        // R26: bound daemon-supplied text (layout + paint).
+        self.message = text.chars().take(512).collect();
         self.message_is_error = is_error;
     }
 
@@ -295,6 +323,17 @@ impl GreeterState {
         self.phase = Phase::Entry;
         self.clear_entry();
         self.message.clear();
+        self.message_is_error = false;
+        // R26: greeter reuse after logout kept the previous
+        // user's selection, typed manual username and guest
+        // choice on screen for whoever walked up next.
+        self.manual_user.clear();
+        self.guest_selected =
+            self.hints.select_guest && self.hints.has_guest_account;
+        self.use_manual = self.hints.hide_users || self.users.is_empty();
+        self.selected_user = self.hints.select_user.as_ref()
+            .and_then(|name| self.users.iter().position(|u| &u.name == name))
+            .unwrap_or(0);
         if let Some(mut p) = self.pending_response.take() {
             p.zeroize();
         }
@@ -430,5 +469,36 @@ mod tests {
         assert_eq!(s.on_autologin_expired(), Some(Action::AuthenticateAutologin));
         s.on_reset();
         assert_eq!(s.phase, Phase::Entry);
+    }
+
+    #[test]
+    fn r26_empty_guest_reset_and_session_guards() {
+        let mut st = fixture();
+        // Empty password: no PAM round.
+        assert_eq!(st.submit(), None);
+        assert_eq!(st.message, "Enter your password");
+        assert_eq!(st.phase, Phase::Entry);
+        // Guest toggle clears typed password.
+        st.entry = "secret".into();
+        st.hints.has_guest_account = true;
+        st.set_guest(true);
+        assert!(st.guest_selected && st.entry.is_empty());
+        // Session cannot change mid-auth.
+        st.set_guest(false);
+        st.entry = "pw".into();
+        assert!(st.submit().is_some());
+        let idx = st.session_idx;
+        st.cycle_session(true);
+        assert_eq!(st.session_idx, idx);
+        // Reset forgets the previous user.
+        st.manual_user = "someone".into();
+        st.use_manual = true;
+        st.on_reset();
+        assert!(st.manual_user.is_empty());
+        assert!(!st.use_manual || st.hints.hide_users);
+        assert_eq!(st.phase, Phase::Entry);
+        // Daemon text bounded.
+        st.on_show_message(&"x".repeat(5000), true);
+        assert_eq!(st.message.chars().count(), 512);
     }
 }

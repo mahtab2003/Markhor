@@ -25,14 +25,23 @@ const LOCK_CHOICES: [(&str, f64); 4] = [
     ("5 min", 5.0), ("10 min", 10.0), ("15 min", 15.0), ("Never", 0.0),
 ];
 
-fn seed_defaults(lock_minutes: f64) {
+/// `apply_choice` is Get Started only. R26: Esc / window
+/// close used to apply whatever lock timing was selected
+/// (including "Never") as if confirmed; dismissing now
+/// seeds defaults without overwriting anything set.
+fn seed_defaults(lock_minutes: f64, apply_choice: bool) {
     // Seed lock.toml only with keys the user has not set.
     let path = markhor_core::config_file("lock.toml");
     let mut v = markhor_core::read_toml_json(&path);
     if let Some(obj) = v.as_object_mut() {
         obj.entry("saver_idle_minutes".to_string())
             .or_insert(serde_json::json!(markhor_core::DEFAULT_SAVER_IDLE_MINUTES));
-        obj.insert("lock_idle_minutes".into(), serde_json::json!(lock_minutes));
+        if apply_choice {
+            obj.insert("lock_idle_minutes".into(), serde_json::json!(lock_minutes));
+        } else {
+            obj.entry("lock_idle_minutes".to_string())
+                .or_insert(serde_json::json!(lock_minutes));
+        }
         obj.entry("require_password".to_string())
             .or_insert(serde_json::json!(true));
     }
@@ -156,7 +165,8 @@ fn main() {
     let y = ((sh as i32 - h) / 2).max(0);
     let win = markhor_x11::create_window(&conn, root, x as i16, y as i16,
         w as u16, h as u16,
-        EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS,
+        EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS
+            | EventMask::STRUCTURE_NOTIFY,
         false).expect("welcome window");
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(),
         AtomEnum::STRING.into(), "Welcome to Markhor");
@@ -176,9 +186,18 @@ fn main() {
         }
         match conn.poll_for_event() {
             Ok(Some(Event::Expose(_))) => dirty = true,
+            // R26: WM resize/maximise left the paint surface
+            // and hit rects at the original size.
+            Ok(Some(Event::ConfigureNotify(e))) => {
+                if e.width as i32 != ui.w || e.height as i32 != ui.h {
+                    ui.w = (e.width as i32).max(320);
+                    ui.h = (e.height as i32).max(240);
+                    dirty = true;
+                }
+            }
             Ok(Some(ev)) => {
                 if markhor_appkit::wm_delete_window_of(&conn, &ev).is_some() {
-                    seed_defaults(LOCK_CHOICES[ui.lock_choice].1);
+                    seed_defaults(LOCK_CHOICES[ui.lock_choice].1, false);
                     return;
                 }
                 match ev {
@@ -193,16 +212,19 @@ fn main() {
                                     ui.lock_choice = i.min(3);
                                 }
                             } else if hit == "done" {
-                                seed_defaults(LOCK_CHOICES[ui.lock_choice].1);
+                                seed_defaults(LOCK_CHOICES[ui.lock_choice].1, true);
                                 return;
                             }
                         }
                     }
                     Event::KeyPress(e) => {
                         match markhor_appkit::decode_key(e.detail, e.state.into()) {
-                            Some(markhor_appkit::Key::Enter)
-                            | Some(markhor_appkit::Key::Escape) => {
-                                seed_defaults(LOCK_CHOICES[ui.lock_choice].1);
+                            Some(markhor_appkit::Key::Enter) => {
+                                seed_defaults(LOCK_CHOICES[ui.lock_choice].1, true);
+                                return;
+                            }
+                            Some(markhor_appkit::Key::Escape) => {
+                                seed_defaults(LOCK_CHOICES[ui.lock_choice].1, false);
                                 return;
                             }
                             _ => {}

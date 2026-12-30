@@ -428,7 +428,8 @@ struct Ui {
     state: GreeterState,
     focus: Focus,
     hits: Vec<(i32, i32, i32, i32, String)>,
-    confirm_power: Option<&'static str>,
+    /// R26: armed-at; expires after 10 s like the lock.
+    confirm_power: Option<(&'static str, std::time::Instant)>,
     demo: bool,
     can_shutdown: bool,
     can_restart: bool,
@@ -601,9 +602,10 @@ impl Ui {
             }
             let bw = 110;
             px -= bw;
-            let text = if self.confirm_power == Some(which) { "Confirm?" } else { label };
+            let armed = self.confirm_power.map(|(w2, _)| w2) == Some(which);
+            let text = if armed { "Confirm?" } else { label };
             self.button(&ctx, m, t, px, h - m.card_padding - m.button_height,
-                bw, text, self.confirm_power == Some(which));
+                bw, text, armed);
             self.hits.push((px, h - m.card_padding - m.button_height,
                 bw, m.button_height, format!("power:{}", which)));
             px -= m.spacing_sm;
@@ -748,8 +750,10 @@ fn main() {
     if let Ok(g) = std::env::var("MARKHOR_GREETER_GEOMETRY") {
         let parts: Vec<i32> = g.split(',').filter_map(|s| s.parse().ok()).collect();
         if parts.len() == 2 {
-            w = parts[0];
-            h = parts[1];
+            // R26: negative/huge values wrapped through
+            // `as u16` into a broken window.
+            w = parts[0].clamp(320, 16384);
+            h = parts[1].clamp(240, 16384);
         }
     }
     let win = conn.generate_id().expect("window id");
@@ -846,6 +850,12 @@ fn main() {
             }
         }
 
+        if ui.confirm_power
+            .map(|(_, at)| at.elapsed() > std::time::Duration::from_secs(10))
+            .unwrap_or(false) {
+            ui.confirm_power = None;
+            dirty = true;
+        }
         let minute = markhor_appkit::now_local().mi as i32;
         if minute != last_minute {
             last_minute = minute;
@@ -890,7 +900,7 @@ fn main() {
                             "restart" => "restart",
                             _ => "suspend",
                         };
-                        if ui.confirm_power == Some(which) {
+                        if ui.confirm_power.map(|(w2, _)| w2) == Some(which) {
                             ui.confirm_power = None;
                             if ui.demo {
                                 ui.state.message = "Demo mode — power action not sent".into();
@@ -901,7 +911,8 @@ fn main() {
                                 }
                             }
                         } else {
-                            ui.confirm_power = Some(which);
+                            ui.confirm_power =
+                                Some((which, std::time::Instant::now()));
                         }
                     } else {
                         match hit.as_str() {
@@ -912,7 +923,7 @@ fn main() {
                             "field:user" => ui.focus = Focus::User,
                             "field:entry" => ui.focus = Focus::Entry,
                             "session" => ui.state.cycle_session(true),
-                            "guest" => ui.state.guest_selected = !ui.state.guest_selected,
+                            "guest" => ui.state.set_guest(!ui.state.guest_selected),
                             "login" => {
                                 let action = ui.state.submit();
                                 run_action(&mut ui, action);
@@ -976,9 +987,13 @@ fn main() {
                         }
                     }
                     Some(markhor_appkit::Key::Char(c)) => {
+                        // R26: caps like the lock screen (held
+                        // key grew the entry without bound).
                         if ui.focus == Focus::User {
-                            ui.state.manual_user.push(c);
-                        } else {
+                            if ui.state.manual_user.chars().count() < 64 {
+                                ui.state.manual_user.push(c);
+                            }
+                        } else if ui.state.entry.chars().count() < 128 {
                             ui.state.entry.push(c);
                         }
                     }

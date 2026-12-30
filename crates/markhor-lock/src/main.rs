@@ -63,6 +63,11 @@ unsafe extern "C" fn conv_fn(
     resp: *mut *mut PamResponse,
     _appdata: *mut c_void,
 ) -> c_int {
+    // R26: a negative/absurd num_msg from a broken module
+    // wrapped to a huge allocation; refuse instead.
+    if num_msg <= 0 || num_msg > 32 || msg.is_null() || resp.is_null() {
+        return 19; // PAM_BUF_ERR
+    }
     let pw = PASSWORD.lock().unwrap().clone();
     let responses = libc_malloc_responses(num_msg as usize);
     if responses.is_null() {
@@ -72,10 +77,15 @@ unsafe extern "C" fn conv_fn(
         let m = *msg.add(i);
         let style = (*m).msg_style;
         let r = responses.add(i);
-        if style == 1 || style == 2 {
-            // PAM_PROMPT_ECHO_OFF / ON: answer with the password.
+        if style == 1 {
+            // PAM_PROMPT_ECHO_OFF only. R26: echo-ON prompts
+            // (username / OTP questions) were also answered
+            // with the password, leaking it into a field the
+            // module may echo or log; they get an empty answer.
             let cstr = CString::new(pw.clone()).unwrap_or_default();
             (*r).resp = cstr.into_raw();
+        } else if style == 2 {
+            (*r).resp = CString::default().into_raw();
         } else {
             (*r).resp = std::ptr::null_mut();
         }
@@ -146,6 +156,9 @@ fn verify_pam_service(user: &str, password: &str, service_name: &str) -> PamOutc
     let mut handle: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { pam_start(service.as_ptr(), user_c.as_ptr(), &conv, &mut handle) };
     if rc != 0 || handle.is_null() {
+        // R26: the password stayed in the global on this
+        // path (only the success path cleared it).
+        *PASSWORD.lock().unwrap() = String::new();
         return PamOutcome::Unavailable;
     }
     let auth = unsafe { pam_authenticate(handle, 0) };
@@ -260,7 +273,9 @@ struct Lock {
     /// R8: power buttons need a confirming second click
     /// (one stray click shut the machine down from the
     /// lock screen, unsaved work and all).
-    confirm_power: Option<usize>,
+    /// (button, armed-at); R26: expires after 10 s — an
+    /// armed Shut Down used to stay armed indefinitely.
+    confirm_power: Option<(usize, std::time::Instant)>,
     power_rx: std::sync::mpsc::Receiver<String>,
     power_tx: std::sync::mpsc::Sender<String>,
     grabbed: bool,
@@ -381,19 +396,16 @@ impl Lock {
                 l.spacing.avatar_gap, l.spacing.text_gap, l.spacing.field_gap,
                 l.spacing.block_gap, l.content_x, c.alignment);
         }
+        // R26: in-process (was two `date` forks per 1 s tick
+        // and per keystroke repaint, forever while locked).
+        let parts = markhor_core::local_time_parts();
         let date_line = if c.show_date {
-            std::process::Command::new("date")
-                .arg(c.date_strftime())
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            parts.map(|p| c.format_date(p.wday, p.y, p.m, p.d))
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        let clock = std::process::Command::new("date")
-            .arg(c.clock_strftime())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let clock = parts.map(|p| c.format_clock(p.h, p.mi, p.s))
             .unwrap_or_default();
         let date_size = l.ty.date;
         let clock_size = l.ty.clock;
@@ -453,7 +465,7 @@ impl Lock {
         // Power buttons (bottom right): real logind actions,
         // hit-tested in the event loop from these same rects.
         let power_labels = ["Sleep", "Restart", "Shut Down"];
-        let confirm_power = self.confirm_power;
+        let confirm_power = self.confirm_power.map(|(i, _)| i);
         let pw_w = l.power_w;
         self.power_rects = if c.show_power {
             (0..3)
@@ -838,6 +850,13 @@ fn main() {
         if last_tick.elapsed() >= std::time::Duration::from_secs(1) {
             last_tick = std::time::Instant::now();
             lock.theme.poll();
+            if lock.confirm_power
+                .map(|(_, at)| at.elapsed() > std::time::Duration::from_secs(10))
+                .unwrap_or(false) {
+                lock.confirm_power = None;
+                lock.message.clear();
+                println!("LOCK_POWER_CONFIRM_EXPIRED");
+            }
             lock.caps = caps_lock_on(&lock.conn, lock.win);
             // R8: keep retrying a failed keyboard grab.
             if !lock.grabbed {
@@ -970,9 +989,15 @@ fn main() {
                     }
                     Some(markhor_appkit::Key::Backspace) => {
                         lock.entry.pop();
+                        lock.confirm_power = None;
                         lock.draw();
                     }
-                    Some(markhor_appkit::Key::Escape) => {}
+                    Some(markhor_appkit::Key::Escape) => {
+                        if lock.confirm_power.take().is_some() {
+                            lock.message.clear();
+                            lock.draw();
+                        }
+                    }
                     Some(markhor_appkit::Key::Char(ch)) => {
                         if lock.entry.chars().count() < 128 {
                             lock.entry.push(ch);
@@ -995,8 +1020,9 @@ fn main() {
                     if mx >= *x && mx < x + w2 && my >= *y && my < y + h2 {
                         hit_power = true;
                         // R8: first click arms, second confirms.
-                        if lock.confirm_power != Some(i) {
-                            lock.confirm_power = Some(i);
+                        if lock.confirm_power.map(|(j, _)| j) != Some(i) {
+                            lock.confirm_power =
+                                Some((i, std::time::Instant::now()));
                             lock.message = format!(
                                 "Click {} again to confirm",
                                 ["Sleep", "Restart", "Shut Down"][i]);

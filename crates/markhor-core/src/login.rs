@@ -265,6 +265,31 @@ impl LoginCfg {
             _ => "+%H:%M",
         }
     }
+    /// R26: in-process clock/date strings. The lock screen
+    /// forked `date` twice on every 1 s tick (and the saver
+    /// on every drift frame) for these three fixed formats;
+    /// English names match the rest of the shell (widgets /
+    /// Calendar already format in-process). `wday` is
+    /// 0 = Monday (LocalParts).
+    pub fn format_clock(&self, h: u32, mi: u32, s: u32) -> String {
+        crate::fmt_clock_as(h, mi,
+            self.clock_seconds.then_some(s),
+            self.clock_format != "12")
+    }
+    pub fn format_date(&self, wday: usize, y: i32, m: u32, d: u32) -> String {
+        const WD: [&str; 7] = ["Monday", "Tuesday", "Wednesday",
+            "Thursday", "Friday", "Saturday", "Sunday"];
+        const MO: [&str; 12] = ["January", "February", "March",
+            "April", "May", "June", "July", "August", "September",
+            "October", "November", "December"];
+        let wd = WD[wday.min(6)];
+        let mo = MO[(m.clamp(1, 12) - 1) as usize];
+        match self.date_format.as_str() {
+            "short" => format!("{} {} {}", &wd[..3], d, &mo[..3]),
+            "numeric" => format!("{:04}-{:02}-{:02}", y, m, d),
+            _ => format!("{}, {} {}", wd, mo, d),
+        }
+    }
     pub fn date_strftime(&self) -> &'static str {
         match self.date_format.as_str() {
             "short" => "+%a %-d %b",
@@ -738,6 +763,16 @@ mod tests {
         assert_eq!(c.clock_format, "12");
         c.date_format = "numeric".into();
         assert_eq!(c.date_strftime(), "+%Y-%m-%d");
+        // R26 in-process formats match the strftime shapes.
+        assert_eq!(c.format_clock(0, 5, 9), "12:05:09 AM");
+        assert_eq!(c.format_clock(13, 5, 9), "1:05:09 PM");
+        assert_eq!(c.format_date(2, 2026, 12, 30), "2026-12-30");
+        let mut c2 = LoginCfg::default();
+        assert_eq!(c2.format_date(2, 2026, 12, 30), "Wednesday, December 30");
+        c2.date_format = "short".into();
+        assert_eq!(c2.format_date(2, 2026, 12, 30), "Wed 30 Dec");
+        c2.clock_format = "24".into(); c2.clock_seconds = false;
+        assert_eq!(c2.format_clock(9, 5, 59), "09:05");
         let bad = LoginCfg::from_value(&serde_json::json!({
             "density": "wide", "input_style": "blob", "background": "video"}));
         assert_eq!(bad.density, "balanced");

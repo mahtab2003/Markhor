@@ -1504,7 +1504,41 @@ fn first_run_welcome_needed() -> bool {
     true
 }
 
+/// R26: one session per runtime dir. A second
+/// markhor-session (double login, manual run beside the
+/// real one) spawned a duplicate WM/panel/Dock set and
+/// stole the IPC sockets (serve() unlinks the path).
+/// flock on runtime_dir/session.lock, held for life;
+/// the fd is intentionally leaked. Returns false when
+/// another live session holds it.
+fn acquire_single_instance() -> bool {
+    use std::os::unix::io::AsRawFd;
+    let path = markhor_core::runtime_dir().join("session.lock");
+    let file = match std::fs::OpenOptions::new()
+        .create(true).write(true).truncate(false).open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            markhor_core::log("markhor-session",
+                &format!("SESSION_LOCK open failed ({e}); continuing"));
+            return true;
+        }
+    };
+    extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+    const LOCK_EX_NB: i32 = 2 | 4;
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) } != 0 {
+        return false;
+    }
+    std::mem::forget(file);
+    true
+}
+
 fn main() {
+    if !acquire_single_instance() {
+        markhor_core::log("markhor-session",
+            "SESSION_FATAL another markhor-session is already running for this runtime dir; exiting");
+        eprintln!("markhor-session: another session is already running");
+        std::process::exit(1);
+    }
     // Item Q2 first: nothing (polkit agent, xrandr/xset token
     // application, components) starts against a display that is
     // not accepting connections yet.
