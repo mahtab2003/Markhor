@@ -45,7 +45,7 @@ pub fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| {
-            let mut h = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
+            let mut h = home_dir();
             h.push(".config");
             h
         });
@@ -103,7 +103,7 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
+    let home = home_dir();
     let old = home.join(".local/share").join(LEGACY_NAME);
     let mut h = home;
     h.push(".local/share/markhor");
@@ -178,7 +178,16 @@ pub fn migrate_legacy_dir(old: &std::path::Path, new: &std::path::Path, rewrite_
 }
 
 pub fn home_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+    // Round-6 audit: an empty or relative $HOME (a broken
+    // session environment, a proof harness typo) made every
+    // config/data path relative to the process cwd, so each
+    // component read/wrote a different "home" depending on
+    // where it was launched from. Only an absolute HOME is
+    // honoured; anything else falls back like an unset one.
+    match std::env::var("HOME") {
+        Ok(h) if PathBuf::from(&h).is_absolute() => PathBuf::from(h),
+        _ => PathBuf::from("/root"),
+    }
 }
 
 pub fn log(component: &str, msg: &str) {
@@ -791,20 +800,83 @@ pub fn fmt_clock_as(h: u32, mi: u32, sec: Option<u32>, h24: bool) -> String {
     }
 }
 
+/// One TOML value as JSON, or None when JSON cannot
+/// represent it. Round-6 audit: `font_size = inf` (or
+/// `nan`) is valid TOML, but serde_json refuses non-finite
+/// floats, so converting the whole table failed and the
+/// ENTIRE file read as {} — every other setting silently
+/// reverted, and the next Settings toggle rewrote the
+/// file with only its own key, wiping the rest for good
+/// (no .corrupt copy either: the file parsed fine).
+/// Convert value by value: a non-finite float drops only
+/// itself (its consumer falls back to the default for
+/// that one token), datetimes become their ISO string,
+/// and every sibling key survives.
+fn toml_value_to_json(v: &toml::Value) -> Option<serde_json::Value> {
+    match v {
+        toml::Value::String(s) => Some(serde_json::Value::String(s.clone())),
+        toml::Value::Integer(i) => Some(serde_json::json!(*i)),
+        toml::Value::Float(f) => {
+            if f.is_finite() {
+                serde_json::Number::from_f64(*f).map(serde_json::Value::Number)
+            } else {
+                None
+            }
+        }
+        toml::Value::Boolean(b) => Some(serde_json::Value::Bool(*b)),
+        toml::Value::Datetime(d) => {
+            Some(serde_json::Value::String(d.to_string()))
+        }
+        toml::Value::Array(a) => Some(serde_json::Value::Array(
+            a.iter().filter_map(toml_value_to_json).collect())),
+        toml::Value::Table(t) => Some(serde_json::Value::Object(
+            t.iter()
+                .filter_map(|(k, v)| {
+                    toml_value_to_json(v).map(|j| (k.clone(), j))
+                })
+                .collect())),
+    }
+}
+
+/// TOML text as a JSON object ({} when unparseable).
+/// Shared by read_toml_json and markhor-theme's theme
+/// merge, which had the same whole-file-loss shape.
+pub fn toml_text_to_json(text: &str) -> Option<serde_json::Value> {
+    let t = text.parse::<toml::Table>().ok()?;
+    toml_value_to_json(&toml::Value::Table(t))
+}
+
 pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match text.parse::<toml::Table>() {
-            Ok(t) => serde_json::to_value(t)
-                .unwrap_or_else(|_| serde_json::json!({})),
-            Err(_) => {
-                // Corruption tolerance (round-3 audit): a
-                // hand-edited or torn config used to read as
-                // {} and the next read-modify-write toggle
-                // silently wiped every other key. Preserve
-                // the original beside it (once per content)
-                // so the user's settings are recoverable,
-                // then fall back to defaults.
-                preserve_corrupt(path, &text);
+    // A config is a few KB; a multi-MB file at this path is
+    // not a config (a stray copy, a log redirect). Reading
+    // and parsing it on every consumer's poll would stall
+    // the shell, so treat it as unreadable instead.
+    if std::fs::metadata(path).map(|md| md.len()).unwrap_or(0)
+        > 4 * 1024 * 1024
+    {
+        return serde_json::json!({});
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => match toml_text_to_json(&text) {
+                Some(v) => v,
+                None => {
+                    // Corruption tolerance (round-3 audit): a
+                    // hand-edited or torn config used to read as
+                    // {} and the next read-modify-write toggle
+                    // silently wiped every other key. Preserve
+                    // the original beside it (once per content)
+                    // so the user's settings are recoverable,
+                    // then fall back to defaults.
+                    preserve_corrupt(path, &text);
+                    serde_json::json!({})
+                }
+            },
+            Err(e) => {
+                // Not UTF-8 at all (binary junk at the config
+                // path): same preservation, byte for byte,
+                // before any writer replaces it.
+                preserve_corrupt_bytes(path, e.as_bytes());
                 serde_json::json!({})
             }
         },
@@ -821,6 +893,13 @@ pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
 /// and the next save wiped it; same preservation as config).
 pub fn preserve_corrupt(path: &std::path::Path, text: &str) {
     if text.trim().is_empty() { return; }
+    preserve_corrupt_bytes(path, text.as_bytes());
+}
+
+/// Byte twin of [`preserve_corrupt`] for a config that is
+/// not even UTF-8.
+pub fn preserve_corrupt_bytes(path: &std::path::Path, bytes: &[u8]) {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) { return; }
     for n in 0..16 {
         let suffix = if n == 0 { "corrupt".to_string() }
             else { format!("corrupt-{}", n) };
@@ -830,11 +909,11 @@ pub fn preserve_corrupt(path: &std::path::Path, text: &str) {
         name.push('.');
         name.push_str(&suffix);
         let dest = path.with_file_name(name);
-        match std::fs::read_to_string(&dest) {
-            Ok(existing) if existing == text => return,
+        match std::fs::read(&dest) {
+            Ok(existing) if existing == bytes => return,
             Ok(_) => continue,
             Err(_) => {
-                let _ = std::fs::write(&dest, text);
+                let _ = std::fs::write(&dest, bytes);
                 return;
             }
         }
@@ -860,9 +939,24 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let result = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
+        // Round-6 audit: the rename replaced the file with
+        // the temp's default 0644, silently dropping a
+        // user's chmod 600 on a config. Carry the replaced
+        // file's permissions over.
+        if let Ok(md) = std::fs::metadata(path) {
+            let _ = f.set_permissions(md.permissions());
+        }
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // Fsync the directory so the rename itself survives
+        // a power cut, not just the file contents.
+        if let Some(parent) = path.parent() {
+            if let Ok(d) = std::fs::File::open(parent) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -2925,6 +3019,69 @@ mod tests {
     }
 
     #[test]
+    fn write_atomic_readonly_missing_and_permissions() {
+        // Round-6: read-only config dir errors honestly
+        // (no fake success), a deleted parent is
+        // recreated, and chmod 600 survives the rename.
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("gone/deeper/cfg.toml");
+        write_atomic(&nested, "a = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "a = 1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nested,
+                std::fs::Permissions::from_mode(0o600)).unwrap();
+            write_atomic(&nested, "a = 2\n").unwrap();
+            let mode = std::fs::metadata(&nested).unwrap()
+                .permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Root ignores mode bits; only assert the
+            // error where it can actually happen.
+            if std::env::var("USER").as_deref() != Ok("root") {
+                let parent = nested.parent().unwrap();
+                std::fs::set_permissions(parent,
+                    std::fs::Permissions::from_mode(0o500)).unwrap();
+                assert!(write_atomic(&nested, "a = 3\n").is_err());
+                std::fs::set_permissions(parent,
+                    std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_toml_value_drops_only_itself() {
+        // Round-6: font_size = inf is valid TOML but not
+        // JSON; the whole file used to read as {} and the
+        // next toggle wiped every sibling key.
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-inf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.toml");
+        std::fs::write(&path,
+            "font_size = inf\npanel_height = 30\n\
+             animation_scale = nan\nwhen = 2026-12-30T10:00:00Z\n\
+             [nested]\nalpha = -inf\nkeep = 7\n").unwrap();
+        let v = read_toml_json(&path);
+        assert_eq!(v["panel_height"], 30, "sibling survives: {v}");
+        assert!(v.get("font_size").is_none(), "inf dropped: {v}");
+        assert!(v.get("animation_scale").is_none(), "nan dropped: {v}");
+        assert_eq!(v["nested"]["keep"], 7);
+        assert!(v["nested"].get("alpha").is_none());
+        assert_eq!(v["when"], "2026-12-30T10:00:00Z");
+        // Non-UTF8 junk is preserved byte-for-byte.
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        assert_eq!(read_toml_json(&path), serde_json::json!({}));
+        assert_eq!(std::fs::read(dir.join("metrics.toml.corrupt")).unwrap(),
+                   vec![0xff, 0xfe, 0x00, 0x01]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn probes_never_panic() {
         let _ = probe::all();
     }
@@ -3849,7 +4006,10 @@ pub mod keybinds {
                 }
             }
         }
-        std::fs::write(crate::config_file("keybindings.toml"), text)
+        // Atomic (round-6): a torn keybindings.toml reads
+        // as defaults + no customs; the rename also
+        // recreates a config dir deleted mid-session.
+        crate::write_atomic(&crate::config_file("keybindings.toml"), &text)
             .map_err(|e| format!("writing keybindings.toml: {}", e))
     }
 

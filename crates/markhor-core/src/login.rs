@@ -143,8 +143,15 @@ impl LoginCfg {
         let d = LoginCfg::default();
         let s = |k: &str, dv: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or(dv).to_string();
         let b = |k: &str, dv: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(dv);
-        let i = |k: &str, dv: i32| v.get(k).and_then(|x| x.as_i64()).map(|x| x as i32).unwrap_or(dv);
-        let f = |k: &str, dv: f64| v.get(k).and_then(|x| x.as_f64()).unwrap_or(dv);
+        // Clamp in i64 before the cast (a hand-edited
+        // 4294967297 wrapped to 1 as i32, inside every
+        // clamp range below) and reject non-finite floats
+        // (f64::clamp passes NaN straight through).
+        let i = |k: &str, dv: i32| v.get(k).and_then(|x| x.as_i64())
+            .map(|x| x.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+            .unwrap_or(dv);
+        let f = |k: &str, dv: f64| v.get(k).and_then(|x| x.as_f64())
+            .filter(|x| x.is_finite()).unwrap_or(dv);
         let pick = |val: String, allowed: &[&str], dv: &str| {
             if allowed.contains(&val.as_str()) { val } else { dv.to_string() }
         };

@@ -23296,3 +23296,81 @@ controls; status-item menus (Wi-Fi/clock) not yet reachable
 from focus-menubar (left menus only); dock keyboard reorder
 not implemented. Nothing installed on the owner's laptop
 or .67; announcement hold unchanged; X11 only.
+
+## Refinement R6 — large text + config robustness (2026-12-30, dev, no bump)
+
+Large text (font_size 20, the Settings maximum, audited at
+1024x600): fixed-offset empty-state CTAs painted over their
+hints (Music +132, Weather +94, Notes +52) and Player's
+"No Video Open" sat behind its transport bar — appkit
+empty_state now returns the hint bottom, empty_state_fit
+shrinks icon/hint into the space above a bar, and Music
+centres block+CTA between header and player bar. Music
+title bound stopped before Lyrics/Full (a long title, and
+"Nothing playing" at 20pt, painted under them); transport
+takes its own row when the bound gets unreadable. Settings
+About hero offsets derive from line heights (name over
+model, chip text taller than its pill, "Storage used"
+ellipsised; exact old geometry at default text); status
+band pads both sides of its two wrapped lines. Control Hub
+panel floor grows with text (360 -> 522 at 20pt, text_w
+76 -> 157, labels whole) and tile height covers name + two
+state lines. Minder grid cells widen with label size
+("Documents/Downloads" whole). Calculator default honours
+its large-text minimum, sized to the measured memory row
+(was "MCMRM+M-Conv...Scien...") with min height fitting a
+600px work area. Desktop Clock card widens for measured
+date ink like Calendar ("Wednesday, 30 December" whole).
+
+Config robustness: one non-finite TOML value (font_size =
+inf is valid TOML, invalid JSON) made the whole file read
+as {} with no .corrupt copy, so the next Settings toggle
+wiped every sibling key — conversion is now per-value,
+dropping only the non-finite entry (theme.toml same fix).
+Metrics::sanitize clamps every token class to survivable
+ranges wider than Settings (hand-editing stays a feature):
+font 10..20 before derivation, inverted dock/sidebar
+min/max ordered (consumers' clamp() panicked), geometry
+0..2048 (u16 wraps), alphas/scales finite, durations
+capped, fps 1..240 (busy loop), blur/launcher floors,
+enum whitelists with consumer-matching fallbacks, invalid
+window-button colours/order cleared, control chars stripped
+from font/cursor names. Theme::sanitize: bogus mode/colours
+fall back per-field to the builtin (black-on-black lockout
+was possible), cursor 8..128, surface_alpha finite;
+Rgba::rgb no longer panics on multibyte colours. Wallpaper
+angle/dynamic times normalised, non-hex colours defaulted,
+corrupt store preserved, saves atomic. Core: relative/empty
+$HOME no longer makes config cwd-relative; non-UTF8 config
+preserved byte-for-byte; >4MiB config not parsed;
+write_atomic preserves permissions, fsyncs file+parent,
+recreates deleted parents; keybindings write atomic.
+Per-app extremes clamped: Screenshot per-field load +
+delay <=60s (was sleep-for-years) + atomic merge save; Maps
+zoom 2..18 (1<<zoom), lat/lon finite; Stickies geometry/
+font/opacity; Clock timer <=7d; session idle-lock floor 3s
+(lock loop), display scale, repeat delay/rate, terminal
+pad/font/darkness (opt-in rule unchanged); Settings
+repeat-rate clamp bug (rate floored at 100/s); Notify
+corrupt history/seen-apps preserved + atomic; Dock icon,
+Saver drift/dim, Login i64-before-cast + finite floats.
+
+Verified: 829 tests passed / 0 failed (824 + 5 new), 0
+warnings, explicit workspace build. Audits privacy/
+hardcoded/settings-wiring/text-scale OK. Xvfb proofs (demo
+Alex): 1024x600 light comp-off font20 and 1600x900 dark
+comp-on font20 — desktop, Settings Appearance/Accessibility/
+About, Minder, Music, Weather, Player, Calculator, Notes,
+Calendar, Control all alive, labels whole, no overlaps;
+extreme-config desktop (font_size=inf, inverted dock/
+sidebar, nan animation, inf scroll, alpha 40, fps 100000,
+bogus mode/scroll-direction) starts clean, sibling
+panel_height=30 applied, no panics. Screenshots:
+screenshots/refine-r6-20261230/ (11).
+Gaps: no real-hardware proof; read-only-dir write error
+branch untestable as root in this VM (error propagation is
+std fs + Settings readback); zoom/sticky-keys/screen-reader
+backends still deferred as Settings states; Music hint
+ellipsises its second line at 20pt in the 600px empty-state
+width. Nothing installed on the owner's laptop or .67; no
+bump/release/announcement; X11 only.

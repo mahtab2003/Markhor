@@ -1980,8 +1980,30 @@ pub fn two_line_card(ctx: &cairo::Context, x: i32, y: i32, w: i32,
         t.colors.c(&t.colors.text), value, false);
 }
 
+/// Height of the empty-state block below its centre
+/// `cy` (icon half + title + two hint lines), so a
+/// caller placing a CTA under it — or centring the
+/// block in the space above a bottom bar — derives
+/// the offset from the live text size instead of a
+/// fixed constant. Round-6 audit at font_size 20
+/// (the Settings maximum): every fixed-offset CTA
+/// (Music +132, Weather +94, Notes +52) painted over
+/// the hint, because the hint's two lines grow with
+/// the font while the offset did not.
+pub fn empty_state_below(m: &Metrics, hint: bool) -> f64 {
+    36.0 + m.spacing_md as f64
+        + markhor_render::line_height(m, m.heading_font_size)
+        + if hint {
+            m.spacing_xs as f64
+                + 2.0 * markhor_render::line_height(m, m.font_size)
+        } else {
+            0.0
+        }
+}
+
 /// Designed empty state (broken-spaces rule): centred glyph,
 /// title, and a hint line — never a blank region.
+/// Returns the y just below the hint (for CTA placement).
 pub fn empty_state(
     ctx: &cairo::Context,
     icons: &mut markhor_render::IconCache,
@@ -1992,8 +2014,8 @@ pub fn empty_state(
     cy: f64,
     m: &Metrics,
     t: &Theme,
-) {
-    empty_state_w(ctx, icons, icon, title, hint, cx, cy, 600.0, m, t);
+) -> f64 {
+    empty_state_w(ctx, icons, icon, title, hint, cx, cy, 600.0, m, t)
 }
 
 /// v0.0.165: empty_state bounded to a caller width —
@@ -2013,7 +2035,7 @@ pub fn empty_state_w(
     width: f64,
     m: &Metrics,
     t: &Theme,
-) {
+) -> f64 {
     let width = width.max(0.0);
     icons.draw_icon(ctx, icon, "", cx - 36.0, cy - 36.0, 72.0);
     // v0.0.31: stacked text advances by line_height + spacing
@@ -2026,11 +2048,97 @@ pub fn empty_state_w(
         // shipped "…to rec…" in the v0.0.10 capture).
         markhor_render::draw_text_multiline(ctx, cx - width / 2.0, title_y + markhor_render::line_height(m, m.heading_font_size) + m.spacing_xs as f64, width, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, 2, true);
     }
+    cy + empty_state_below(m, !hint.is_empty())
+}
+
+/// Empty-state block fitted into [top, bottom]: the
+/// icon shrinks first (72 -> 32), then the hint drops
+/// to one ellipsised line, so the title/hint never
+/// paint under a bottom bar. Round-6: Player's stage
+/// above its transport bar is ~111 px at font_size 20
+/// on a 1024x600 screen while the full block needs
+/// ~172 — "No Video Open" sat behind the bar. Pure
+/// geometry half: (icon_d, hint_lines, total_h).
+pub fn empty_state_fit_geom(
+    m: &Metrics, avail: f64, hint: bool,
+) -> (f64, usize, f64) {
+    let title_h = markhor_render::line_height(m, m.heading_font_size);
+    let hint_line = markhor_render::line_height(m, m.font_size);
+    let text_h = |lines: usize| {
+        m.spacing_md as f64 + title_h
+            + if hint && lines > 0 {
+                m.spacing_xs as f64 + lines as f64 * hint_line
+            } else {
+                0.0
+            }
+    };
+    for lines in [2usize, 1, 0] {
+        if !hint && lines > 0 {
+            continue;
+        }
+        let icon = (avail - text_h(lines)).clamp(0.0, 72.0);
+        if icon >= 32.0 || lines == 0 {
+            let icon = icon.max(0.0);
+            return (icon, lines, icon + text_h(lines));
+        }
+    }
+    (0.0, 0, text_h(0))
+}
+
+/// Paint [`empty_state_fit_geom`]'s block centred in
+/// [top, bottom]. Returns the block bottom.
+#[allow(clippy::too_many_arguments)]
+pub fn empty_state_fit(
+    ctx: &cairo::Context,
+    icons: &mut markhor_render::IconCache,
+    icon: &str,
+    title: &str,
+    hint: &str,
+    cx: f64,
+    top: f64,
+    bottom: f64,
+    width: f64,
+    m: &Metrics,
+    t: &Theme,
+) -> f64 {
+    let width = width.max(0.0);
+    let (icon_d, lines, total) =
+        empty_state_fit_geom(m, (bottom - top).max(0.0), !hint.is_empty());
+    let y = top + ((bottom - top - total) / 2.0).max(0.0);
+    if icon_d > 0.0 {
+        icons.draw_icon(ctx, icon, "", cx - icon_d / 2.0, y, icon_d);
+    }
+    let title_y = y + icon_d + m.spacing_md as f64;
+    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), title, true);
+    if lines > 0 && !hint.is_empty() {
+        markhor_render::draw_text_multiline(ctx, cx - width / 2.0, title_y + markhor_render::line_height(m, m.heading_font_size) + m.spacing_xs as f64, width, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, lines as i32, true);
+    }
+    y + total
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_state_fit_shrinks_into_bounds() {
+        // Round-6: Player stage above its bar ~111px at
+        // font_size 20; full block needs ~172.
+        let mut m = Metrics::default();
+        m.font_size = 20.0;
+        m.heading_font_size = 22.0;
+        let (icon, lines, total) = empty_state_fit_geom(&m, 111.0, true);
+        assert!(total <= 111.0, "total {total}");
+        assert!(icon >= 0.0 && lines <= 2);
+        // Roomy bounds keep the full 72px icon, 2 lines.
+        let (icon, lines, total) = empty_state_fit_geom(&m, 400.0, true);
+        assert_eq!((icon, lines), (72.0, 2));
+        assert!((total - (36.0 + empty_state_below(&m, true))).abs() < 0.01);
+        // Below grows with text size (fixed CTA offsets
+        // were the defect).
+        let d = Metrics::default();
+        assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
 
     #[test]
     fn two_line_card_padding_balanced() {

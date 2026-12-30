@@ -437,8 +437,13 @@ fn calc_min(scientific: bool) -> (i32, i32) {
     let f = markhor_theme::Theme::load().metrics().font_size;
     let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
     let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
-    if scientific { (mix(600, 700), mix(470, 540)) }
-    else { (mix(340, 400), mix(470, 540)) }
+    // Round-6 font_size 20: the memory row measures
+    // 365px + gaps + margins, so 400 wide scaled it
+    // down to "MCMRM+M-Conv...Scien..."; and 540 tall
+    // exceeds a 1024x600 work area, so the WM could
+    // not fit the window above the Dock.
+    if scientific { (mix(600, 800), mix(470, 505)) }
+    else { (mix(340, 470), mix(470, 505)) }
 }
 
 /// Scale an x/width inside the main pad (display,
@@ -1854,7 +1859,12 @@ fn main() {
     // history column in; the cap stops a drag turning it
     // back into an empty slab, and the layout fills
     // whatever a maximised window gives it.
-    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (240, 110, if scientific { 608 } else { 368 }, 512), { let (mw, mh) = calc_min(scientific); markhor_appkit::WindowSize::capped(mw, mh, 1152, 880) });
+    // Default size honours the large-text minimum
+    // (round-6: at font_size 20 the fixed 368x512
+    // default sat below calc_min's 400x540 and the
+    // memory row crammed to "MCMRM+M-Conv...").
+    let (min_w, min_h) = calc_min(scientific);
+    let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-calculator", "Calculator", "MARKHOR_CALCULATOR_GEOMETRY", (240, 110, (if scientific { 608 } else { 368 }).max(min_w), 512.max(min_h)), markhor_appkit::WindowSize::capped(min_w, min_h, 1152, 880));
     let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(
         EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
             | EventMask::KEY_PRESS | EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY

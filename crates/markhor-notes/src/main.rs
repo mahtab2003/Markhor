@@ -2922,7 +2922,7 @@ impl Notes {
                     println!("NOTES_EMPTY {}", log);
                     self.empty_log = log;
                 }
-                markhor_appkit::empty_state_w(
+                let hint_bottom = markhor_appkit::empty_state_w(
                     &ctx,
                     &mut self.icons,
                     "accessories-text-editor",
@@ -2939,9 +2939,13 @@ impl Notes {
                 // action as the sidebar button), centred on
                 // the 16/20 spacing scale under the hint.
                 let cta_w = markhor_appkit::button_width(&ctx, "+  New Note", &m).max(148);
+                // Below the measured hint, not h/2+52: at
+                // font_size 20 the fixed offset painted the
+                // button over the hint text (round-6).
                 markhor_appkit::button(
                     &ctx, &mut self.hits,
-                    g.cx - cta_w / 2, h / 2 + 52, cta_w,
+                    g.cx - cta_w / 2,
+                    hint_bottom as i32 + m.spacing_md, cta_w,
                     "+  New Note", true, "new", &m, &t,
                 );
             } else {

@@ -33,13 +33,15 @@ fn saver_cfg() -> SaverCfg {
         dim_alpha: v
             .get("saver_dim_alpha")
             .and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite())
             .unwrap_or(0.35)
             .clamp(0.0, 0.85),
         drift_seconds: v
             .get("saver_drift_seconds")
             .and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite())
             .unwrap_or(90.0)
-            .max(5.0),
+            .clamp(5.0, 3600.0),
         style: v.get("saver_style").and_then(|x| x.as_str()).unwrap_or("wallpaper").to_string(),
     }
 }

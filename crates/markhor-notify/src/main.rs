@@ -443,15 +443,25 @@ fn history_path() -> std::path::PathBuf {
 }
 
 fn load_history() -> Vec<Notif> {
-    std::fs::read_to_string(history_path())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    // Corrupt history is preserved aside (round-6):
+    // defaulting then saving over it destroyed the
+    // only copy, same as the appkit stores in R4.
+    match std::fs::read(history_path()) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(h) => h,
+            Err(_) => {
+                markhor_core::preserve_corrupt_bytes(
+                    &history_path(), &bytes);
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    }
 }
 
 fn save_history(h: &[Notif]) {
     if let Ok(text) = serde_json::to_string_pretty(h) {
-        let _ = std::fs::write(history_path(), text);
+        let _ = markhor_core::write_atomic(&history_path(), &text);
     }
 }
 
@@ -514,12 +524,19 @@ fn seen_apps_with(mut list: Vec<String>, app: &str) -> Option<Vec<String>> {
 /// (data dir notify-apps.json, deduped, sorted, uncapped).
 fn record_seen_app(app: &str) {
     let path = markhor_core::data_dir().join("notify-apps.json");
-    let list: Vec<String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
-        .unwrap_or_default();
+    let list: Vec<String> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(l) => l,
+            Err(_) => {
+                markhor_core::preserve_corrupt_bytes(&path, &bytes);
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    };
     if let Some(list) = seen_apps_with(list, app) {
-        let _ = std::fs::write(&path, serde_json::Value::from(list).to_string());
+        let _ = markhor_core::write_atomic(
+            &path, &serde_json::Value::from(list).to_string());
     }
 }
 

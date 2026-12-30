@@ -963,14 +963,42 @@ fn sidebar_bubble_h(m: &markhor_theme::Metrics) -> i32 {
     (sidebar_row_pitch(m) - 4).max(20)
 }
 /// Status band: two wrapped lines at large text
-/// instead of one truncated line.
+/// instead of one truncated line. Padding above AND
+/// below the two lines (round-6: one spacing_sm total
+/// left the second line's descenders in the window's
+/// rounded bottom corner at font_size 20).
 fn status_band_h(m: &markhor_theme::Metrics) -> i32 {
     if m.font_size > 13.0 {
         m.status_band_height.max(
             2 * (m.small_font_size * m.line_height_factor).ceil() as i32
-            + m.spacing_sm)
+            + 2 * m.spacing_sm)
     } else { m.status_band_height }
 }
+/// About hero card geometry: (hero_h, name_y, model_y,
+/// chip_y, chip_h) offsets from the card top. The fixed
+/// 128 / 24 / 52 / 82 / 24 offsets overlapped at large
+/// text (round-6 font_size 20 capture: device name ink
+/// over the model line, chip text taller than its pill,
+/// "Storage used" ellipsised in its 104 px box). Each
+/// offset now derives from the line heights it stacks;
+/// at the default text size every value is the old one.
+fn about_hero_geom(m: &markhor_theme::Metrics) -> (i32, i32, i32, i32, i32) {
+    let name_line = ((m.heading_font_size + 5.0)
+        * m.line_height_factor).ceil() as i32;
+    let model_line = ((m.font_size + 1.0)
+        * m.line_height_factor).ceil() as i32;
+    let name_y = 24.max(m.spacing_lg);
+    // Default: 24 + 25 (18pt line) + 3 gap = 52.
+    let model_y = name_y + name_line + 3;
+    // Default: 52 + 17 (12pt line) + 13 = 82; the gap
+    // keeps at least spacing_sm at large text.
+    let chip_y = model_y + model_line + m.spacing_sm.max(0) + 5;
+    let chip_h = m.settings_control_height.max(24);
+    // Default: 82 + 24 + 22 bottom pad = 128.
+    let hero_h = chip_y + chip_h + 22;
+    (hero_h, name_y, model_y, chip_y, chip_h)
+}
+
 fn sidebar_row_pitch(m: &markhor_theme::Metrics) -> i32 {
     // Row pitch 34 (bubble 30): 20 sections + two
     // group headers read as groups, not a wall, and
@@ -9426,7 +9454,8 @@ let mut bx = x;
         // chips and a storage ring — the page's anchor,
         // not three plain lines on the background.
         let pad = m.grouped_card_inset.max(0);
-        let hero_h = 128;
+        let (hero_h, name_y, model_y, chip_y, chip_h) =
+            about_hero_geom(m);
         self.note_blocker(y, hero_h);
         if self.row_visible(y, hero_h) {
             markhor_render::fill_rounded(ctx, (x - pad) as f64, y as f64,
@@ -9462,13 +9491,18 @@ let mut bx = x;
                     x as f64 + 18.0, ty as f64 + 18.0, 40.0, ink);
             }
             let hx = x + tile + 20;
-            let ring_w = 104;
+            // Ring column widens so "Storage used" fits
+            // whole at large text (was a fixed 104 box).
+            let ring_w = 104.max(
+                markhor_render::text_size(ctx, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Normal,
+                    "Storage used").0.ceil() as i32 + 16);
             let hw = (cw - tile - 20 - ring_w).max(0) as f64;
-            markhor_render::draw_text_box(ctx, hx as f64, (y + 24) as f64,
+            markhor_render::draw_text_box(ctx, hx as f64, (y + name_y) as f64,
                 hw, &m.font_family, m.heading_font_size + 5.0,
                 markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text), &info.device_name, false);
-            markhor_render::draw_text_box(ctx, hx as f64, (y + 52) as f64,
+            markhor_render::draw_text_box(ctx, hx as f64, (y + model_y) as f64,
                 hw, &m.font_family, m.font_size + 1.0,
                 markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
@@ -9486,19 +9520,19 @@ let mut bx = x;
                     &chip).0.ceil() as i32 + 20;
                 if chip_x + tw > x + cw - ring_w { break; }
                 markhor_render::fill_rounded(ctx, chip_x as f64,
-                    (y + 82) as f64, tw as f64, 24.0, 12.0,
+                    (y + chip_y) as f64, tw as f64, chip_h as f64, 12.0,
                     t.colors.c(&t.colors.background));
                 markhor_render::stroke_rounded(ctx, chip_x as f64,
-                    (y + 82) as f64, tw as f64, 24.0, 12.0,
+                    (y + chip_y) as f64, tw as f64, chip_h as f64, 12.0,
                     t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
                 markhor_render::draw_text_box_vcenter(ctx, chip_x as f64,
-                    (y + 82) as f64, tw as f64, m.settings_control_height as f64, &m.font_family,
+                    (y + chip_y) as f64, tw as f64, chip_h as f64, &m.font_family,
                     m.small_font_size, markhor_render::Weight::Semibold,
                     t.colors.c(&t.colors.text), &chip, true);
                 chip_x += tw + 8;
             }
             // Storage ring (right).
-            let cxr = (x + cw - 52) as f64;
+            let cxr = (x + cw - ring_w / 2) as f64;
             let cyr = (y + hero_h / 2 - 8) as f64;
             let r = 34.0;
             ctx.set_line_width(8.0);
@@ -9523,8 +9557,9 @@ let mut bx = x;
                 m.heading_font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text),
                 &format!("{}%", info.storage_pct.clamp(0, 100)), true);
-            markhor_render::draw_text_box_vcenter(ctx, cxr - 52.0,
-                (y + hero_h - 28) as f64, 104.0, 18.0, &m.font_family,
+            markhor_render::draw_text_box_vcenter(ctx, cxr - ring_w as f64 / 2.0,
+                (y + hero_h - 28) as f64, ring_w as f64,
+                (m.small_font_size * m.line_height_factor).ceil(), &m.font_family,
                 m.small_font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
                 "Storage used", true);
@@ -19967,7 +20002,14 @@ let mut bx = x;
                 ("repeat_rate", if action.ends_with('+') { 2 } else { -2 })
             };
             let cur = kv.get(key).and_then(|v| v.as_i64()).unwrap_or(if key == "repeat_delay" { 500 } else { 30 });
-            let next = (cur + delta).clamp(100, 2000);
+            // Per-key range (round-6): the shared
+            // clamp(100, 2000) floored repeat_rate at
+            // 100/s — one press of rate- jumped 30 -> 100.
+            let next = if key == "repeat_delay" {
+                (cur + delta).clamp(100, 2000)
+            } else {
+                (cur + delta).clamp(2, 100)
+            };
             if let Some(obj) = kv.as_object_mut() {
                 obj.insert(key.to_string(), serde_json::json!(next));
             }
@@ -22585,6 +22627,27 @@ mod tests {
         // (incl. a user-dragged one) never rewritten.
         let m = markhor_theme::Metrics::default();
         // Default-font label need fits the preferred
+        // Round-6 About hero: exact old offsets at
+        // default text, no overlap at font_size 20.
+        assert_eq!(about_hero_geom(&m), (128, 24, 52, 82, 24));
+        let mut big = m.clone();
+        big.font_size = 20.0;
+        big.heading_font_size = 22.0;
+        big.small_font_size = 18.0;
+        big.settings_control_height = 33;
+        big.status_band_height = 49;
+        let (hero_h, name_y, model_y, chip_y, chip_h) =
+            about_hero_geom(&big);
+        let name_line = ((22.0f64 + 5.0) * big.line_height_factor).ceil() as i32;
+        let model_line = ((20.0f64 + 1.0) * big.line_height_factor).ceil() as i32;
+        assert!(name_y + name_line <= model_y);
+        assert!(model_y + model_line <= chip_y);
+        assert!(chip_y + chip_h < hero_h);
+        // Status band: two lines + padding both sides.
+        assert_eq!(status_band_h(&m), m.status_band_height);
+        assert!(status_band_h(&big)
+            >= 2 * (18.0f64 * big.line_height_factor).ceil() as i32
+                + 2 * big.spacing_sm);
         // 232: v0.0.235 geometry exact.
         let need = sidebar_label_need(&m, 150);
         assert!(need <= 232, "need={need}");

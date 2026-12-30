@@ -2687,7 +2687,12 @@ impl Player {
                 }
             } else if self.child.is_none() {
                 if self.source.is_none() && l.chrome {
-                    markhor_appkit::empty_state_w(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recent below.", eg.cx as f64, (vy + vh / 2) as f64, eg.w as f64, &m, &t);
+                    // Fitted above the transport bar: at
+                    // font_size 20 on 1024x600 the full
+                    // block is taller than the stage above
+                    // the bar and the title sat behind it
+                    // (round-6 capture).
+                    markhor_appkit::empty_state_fit(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recent below.", eg.cx as f64, (l.stage_y + m.spacing_sm) as f64, (l.bar_y - m.spacing_sm) as f64, eg.w as f64, &m, &t);
                 } else {
                     let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No Video Open" };
                     markhor_render::draw_text_box(&ctx, vx as f64, (vy + vh / 2 - 10) as f64, vw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);

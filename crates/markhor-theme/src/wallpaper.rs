@@ -267,19 +267,32 @@ impl Spec {
 
     fn from_table(t: &toml::Table) -> Option<Spec> {
         let get = |k: &str| t.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+        // A non-hex colour painted black (round-6); fall
+        // back to the dusk default instead.
+        let color = |k: &str, dflt: &str| {
+            get(k).filter(|c| crate::is_hex_color(c))
+                .unwrap_or_else(|| dflt.to_string())
+        };
         let source = match get("source").as_deref() {
-            Some("solid") => Source::Solid { color: get("color")? },
+            Some("solid") => Source::Solid {
+                color: color("color", "#0b1026"),
+            },
             Some("gradient") => Source::Gradient {
-                from: get("from")?,
-                to: get("to")?,
-                angle: t.get("angle").and_then(|v| v.as_float()).unwrap_or(90.0),
+                from: color("from", "#1b2a6b"),
+                to: color("to", "#7b2d8b"),
+                // inf/nan angle made sin/cos NaN and the
+                // gradient painted nothing (round-6).
+                angle: t.get("angle").and_then(|v| v.as_float())
+                    .filter(|a| a.is_finite())
+                    .map(|a| a.rem_euclid(360.0))
+                    .unwrap_or(90.0),
             },
             _ => Source::Image { file: get("file")? },
         };
         let mut spec = Spec {
             source,
             mode: Mode::parse(&get("mode").unwrap_or_default()),
-            bg: get("bg"),
+            bg: get("bg").filter(|c| crate::is_hex_color(c)),
             change_with_appearance: false,
             dark_file: get("dark_file"),
         };
@@ -497,8 +510,8 @@ impl Store {
                         d.enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
                         if let Some(f) = t.get("day_file").and_then(|v| v.as_str()) { d.day_file = f.to_string(); }
                         if let Some(f) = t.get("night_file").and_then(|v| v.as_str()) { d.night_file = f.to_string(); }
-                        if let Some(n) = t.get("day_start").and_then(|v| v.as_integer()) { d.day_start = n; }
-                        if let Some(n) = t.get("night_start").and_then(|v| v.as_integer()) { d.night_start = n; }
+                        if let Some(n) = t.get("day_start").and_then(|v| v.as_integer()) { d.day_start = n.rem_euclid(1440); }
+                        if let Some(n) = t.get("night_start").and_then(|v| v.as_integer()) { d.night_start = n.rem_euclid(1440); }
                     }
                 }
                 "space" => {
@@ -554,8 +567,24 @@ impl Store {
 
     pub fn load() -> Store {
         let path = markhor_core::config_file("wallpapers.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Store::parse(&text),
+        match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    // Round-6: a corrupt wallpapers.toml read
+                    // as the default store and the next save
+                    // overwrote it unpreserved — same
+                    // preservation as every other config.
+                    if text.parse::<toml::Table>().is_err() {
+                        markhor_core::preserve_corrupt(&path, &text);
+                    }
+                    Store::parse(&text)
+                }
+                Err(e) => {
+                    markhor_core::preserve_corrupt_bytes(
+                        &path, e.as_bytes());
+                    Store::default()
+                }
+            },
             Err(_) => Store::default(),
         }
     }
@@ -603,10 +632,11 @@ impl Store {
     /// can never leave a torn file the WM would read as
     /// "no wallpaper".
     pub fn save(&self) -> std::io::Result<()> {
+        // Shared atomic write: unique temp (the fixed
+        // .toml.tmp name raced two writers), fsync,
+        // parent recreated if deleted mid-session.
         let path = markhor_core::config_file("wallpapers.toml");
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.to_toml())?;
-        std::fs::rename(&tmp, &path)
+        markhor_core::write_atomic(&path, &self.to_toml())
     }
 
     /// The spec a Space actually shows: per-Place

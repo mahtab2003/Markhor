@@ -228,7 +228,15 @@ fn proc_running(name: &str) -> bool {
 /// watcher poll so Settings changes apply live.
 fn lock_idle_tokens() -> (f64, f64) {
     let v = markhor_core::read_toml_json(&markhor_core::config_file("lock.toml"));
-    let get = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0).max(0.0);
+    // Floor positive values at 3 s (round-6): a
+    // hand-edited 0.001 min re-locked almost
+    // immediately after unlock — a lock loop. The
+    // idle-lock proof's 0.05 min still works.
+    let get = |k: &str| {
+        let n = v.get(k).and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite()).unwrap_or(0.0);
+        if n <= 0.0 { 0.0 } else { n.clamp(0.05, 1440.0) }
+    };
     (get("lock_idle_minutes"), get("saver_idle_minutes"))
 }
 
@@ -288,7 +296,11 @@ fn apply_display_tokens() {
     let (mode, rate, rotation, primary, arrangement, saved_output) = (
         get("mode"), get("rate"), get("rotation"), get("primary"),
         get("arrangement"), get("output"));
-    let scale = v.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0);
+    // Clamp (round-6): a hand-edited scale of -2 or
+    // 100 went straight to xrandr --scale.
+    let scale = v.get("scale").and_then(|x| x.as_f64())
+        .filter(|n| n.is_finite()).unwrap_or(1.0)
+        .clamp(0.4, 2.5);
     if mode.is_empty() && rotation.is_empty() && primary.is_empty()
         && arrangement.is_empty() && (scale - 1.0).abs() < 0.001
     {
@@ -821,7 +833,8 @@ fn apply_terminal_tokens() {
     let cfg = markhor_core::read_toml_json(&markhor_core::config_file("terminal.toml"));
     let profile = cfg.get("profile").and_then(|x| x.as_str()).unwrap_or("pro").to_string();
     let blink = cfg.get("cursor_blink").and_then(|x| x.as_bool()).unwrap_or(true);
-    let pad = cfg.get("padding_px").and_then(|x| x.as_i64()).unwrap_or(10) as i32;
+    let pad = cfg.get("padding_px").and_then(|x| x.as_i64())
+        .unwrap_or(10).clamp(0, 64) as i32;
     // v0.0.54: macOS Terminal has no in-window menubar.
     let show_menubar = cfg.get("show_menubar").and_then(|x| x.as_bool()).unwrap_or(false);
     let metrics = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
@@ -830,12 +843,16 @@ fn apply_terminal_tokens() {
     let darkness = if metrics.get("reduce_transparency").and_then(|x| x.as_bool()).unwrap_or(false) {
         1.0
     } else {
-        metrics.get("translucency_alpha").and_then(|x| x.as_f64()).unwrap_or(0.72)
+        metrics.get("translucency_alpha").and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite()).unwrap_or(0.72).clamp(0.0, 1.0)
     };
     let font_size = cfg
         .get("font_size")
         .and_then(|x| x.as_f64())
-        .unwrap_or_else(|| metrics.get("font_size").and_then(|x| x.as_f64()).unwrap_or(13.0) - 1.0);
+        .filter(|n| n.is_finite())
+        .unwrap_or_else(|| metrics.get("font_size").and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite()).unwrap_or(13.0) - 1.0)
+        .clamp(6.0, 48.0);
     let applied = markhor_core::apply_terminal_profile(
         &profile,
         &markhor_core::terminal_font_family(),
@@ -1506,12 +1523,15 @@ fn main() {
     // before components start (apply_keyboard_layout, v0.0.216).
     {
         let kv = markhor_core::read_toml_json(&markhor_core::config_file("keyboard.toml"));
-        let delay = kv.get("repeat_delay").and_then(|v| v.as_i64()).unwrap_or(500);
-        let rate = kv.get("repeat_rate").and_then(|v| v.as_i64()).unwrap_or(30);
+        let delay = kv.get("repeat_delay").and_then(|v| v.as_i64())
+            .unwrap_or(500).clamp(100, 2000);
+        let rate = kv.get("repeat_rate").and_then(|v| v.as_i64())
+            .unwrap_or(30).clamp(2, 100);
         let _ = run_cmd("xset",
             &["r", "rate", &delay.to_string(), &rate.to_string()]);
         let mv = markhor_core::read_toml_json(&markhor_core::config_file("metrics.toml"));
-        let speed = mv.get("pointer_speed").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.5, 2.0);
+        let speed = mv.get("pointer_speed").and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
         let num = (speed * 20.0).round() as i32;
         let _ = run_cmd("xset", &["m", &format!("{}/20", num), "4"]);
         markhor_core::log("markhor-session", &format!("applied xset r rate {} {} and xset m {}/20 (pointer_speed {})", delay, rate, num, speed));

@@ -156,7 +156,10 @@ fn load_state() -> (Vec<City>, Vec<Alarm>, u64) {
             });
         }
     }
-    let timer_secs = v.get("timer_secs").and_then(|x| x.as_u64()).unwrap_or(600);
+    // Cap at 7 days (round-6): u64::MAX seconds made
+    // Instant arithmetic overflow downstream.
+    let timer_secs = v.get("timer_secs").and_then(|x| x.as_u64())
+        .unwrap_or(600).min(7 * 24 * 3600);
     (cities, alarms, timer_secs)
 }
 

@@ -1066,9 +1066,19 @@ fn music_lines_geometry(
     let mut vol_max_w = (slider_off - gap).max(0) as f64;
     let mut slider_x = vol_x + slider_off;
     let mut slider_w = slider_w.max(0);
-    // Transport + title.
-    let title_old = (pw - 254).max(0);
-    let title_min = m.music_player_title_min_width.max(0);
+    // Transport + title. The title bound stops before
+    // the Lyrics/Full buttons (bx-156) when they show:
+    // pw-254 alone let a long title paint under them,
+    // and at font_size 20 even "Nothing playing"
+    // overlapped Lyrics (round-6 capture). The row
+    // threshold grows with text size so the title
+    // keeps a readable width or transport takes its
+    // own row.
+    let lyrics_left = if bx - 156 > px + 200 { bx - 156 } else { bx };
+    let title_old = (pw - 254).max(0)
+        .min((lyrics_left - px - gap).max(0));
+    let title_min = m.music_player_title_min_width.max(0)
+        + ((m.font_size - 11.0).max(0.0) * 16.0) as i32;
     let transport_row = title_old < title_min;
     let (title_max_w, transport_x, prev_w, play_w, next_w, stop_w) =
         if transport_row {
@@ -2701,9 +2711,18 @@ impl Music {
     /// (music_empty_geom) and log its geometry.
     #[allow(clippy::too_many_arguments)]
     fn draw_empty(&mut self, ctx: &cairo::Context, kind: &str,
-                  px: i32, pw: i32, cy: f64,
+                  px: i32, pw: i32, top: i32, bottom: i32,
                   heading_max_w: i32, search_w: i32,
                   m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+        // Centre the whole block (icon..hint..CTA) in the
+        // space between header and player bar. The old
+        // fixed cy=h/2-60 with the CTA at cy+132 painted
+        // the buttons over the hint and the player bar at
+        // font_size 20 (round-6 capture).
+        let block = 36.0 + markhor_appkit::empty_state_below(m, true)
+            + m.spacing_md as f64 + m.button_height as f64;
+        let cy = (top as f64 + ((bottom - top) as f64 - block) / 2.0
+            + 36.0).max(top as f64 + 36.0);
         let g = music_empty_geom(px, pw, m);
         let log = format!(
             "kind={} px={} pw={} cx={} w={} heading_max_w={} search_w={}",
@@ -2712,7 +2731,7 @@ impl Music {
             println!("MUSIC_EMPTY {}", log);
             self.empty_log = log;
         }
-        markhor_appkit::empty_state_w(ctx, &mut self.icons,
+        let hint_bottom = markhor_appkit::empty_state_w(ctx, &mut self.icons,
             "gnome-music", "No Songs",
             "Add music from anywhere on this computer, open a file, or drop audio files onto this window.",
             g.cx as f64, cy, g.w as f64, m, t);
@@ -2722,7 +2741,7 @@ impl Music {
         // the hint, bounded inside the pane.
         let bw = 168.min((pw - 12) / 2).max(0);
         if bw >= 96 {
-            let by = cy as i32 + 132;
+            let by = hint_bottom as i32 + m.spacing_md;
             markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, by, bw,
                 "Add Music…", true, "add:music", m, t);
             markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, by, bw,
@@ -2913,7 +2932,7 @@ impl Music {
                 list_total = groups.len();
                 let mut gy = 62;
                 if groups.is_empty() {
-                    self.draw_empty(&ctx, "groups", px, pw, (h / 2 - 60) as f64, hdr.heading_max_w, hdr.search_w, &m, &t);
+                    self.draw_empty(&ctx, "groups", px, pw, 62, h - self.layout.bar_h, hdr.heading_max_w, hdr.search_w, &m, &t);
                 }
                 for (name, count) in groups.iter().skip(self.scroll.max(0) as usize) {
                     // v0.0.31 T10: 40px artwork in a 52px row
@@ -2934,7 +2953,7 @@ impl Music {
             }
             let mut iy = 62;
             if tracks.is_empty() && !(self.view.is_none() && self.browse != 0 && self.group.is_none()) {
-                self.draw_empty(&ctx, "songs", px, pw, (h / 2 - 60) as f64, hdr.heading_max_w, hdr.search_w, &m, &t);
+                self.draw_empty(&ctx, "songs", px, pw, 62, h - self.layout.bar_h, hdr.heading_max_w, hdr.search_w, &m, &t);
             }
             for p in tracks.iter().skip(self.scroll.max(0) as usize) {
                 let playing = self.player.current.as_ref() == Some(p);
@@ -4500,23 +4519,26 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         assert_eq!(m.music_player_title_min_width, 80);
         let d = music_lines_geometry(900, 224, 24, 16, 8, 120, 83, 85, &m);
+        // Title bound stops before Lyrics (bx-156=470):
+        // 470-248-8=214 (round-6; was 374, under the
+        // Lyrics/Full buttons).
         assert_eq!((d.title_max_w, d.transport_row, d.transport_x,
                     d.prev_w, d.play_w, d.next_w, d.stop_w),
-                   (374, false, 626, 44, 56, 44, 70));
+                   (214, false, 626, 44, 56, 44, 70));
         assert_eq!((d.vol_x, d.slider_x, d.slider_w), (626, 719, 120));
         let l = music_lines_geometry(900, 224, 24, 16, 8, 120, 115, 126, &m);
         assert_eq!((l.title_max_w, l.transport_row, l.transport_x),
-                   (374, false, 626));
+                   (214, false, 626));
         assert_eq!((l.vol_x, l.slider_x, l.slider_w), (622, 756, 120));
-        // Boundary pw 334 (w 606): title exactly
-        // the token, geometry exact both sizes
-        // for transport; font_size 17 bottom
-        // still bounds (clock would overlap).
-        let b = music_lines_geometry(606, 224, 24, 16, 8, 120, 83, 85, &m);
+        // Boundary pw 338 (w 610): title exactly
+        // the token (bound is pw-258 since round-6
+        // stops it before the transport/Lyrics),
+        // geometry exact for transport.
+        let b = music_lines_geometry(610, 224, 24, 16, 8, 120, 83, 85, &m);
         assert_eq!((b.title_max_w, b.transport_row, b.transport_x,
                     b.prev_w, b.play_w, b.next_w, b.stop_w),
-                   (80, false, 332, 44, 56, 44, 70));
-        assert_eq!((b.vol_x, b.slider_x, b.slider_w), (332, 425, 120));
+                   (80, false, 336, 44, 56, 44, 70));
+        assert_eq!((b.vol_x, b.slider_x, b.slider_w), (336, 429, 120));
         // Narrow 480 default: title full pane,
         // transport 37/49/37/61 filling the pane,
         // clock 83 reserved, Volume 48 / slider

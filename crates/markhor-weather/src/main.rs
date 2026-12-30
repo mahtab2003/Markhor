@@ -2213,7 +2213,7 @@ impl Weather {
                     println!("WEATHER_NO_LOCATION places=0");
                     self.empty_log = "no-location".into();
                 }
-                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "markhor-weather",
+                let hint_bottom = markhor_appkit::empty_state_w(&ctx, &mut self.icons, "markhor-weather",
                     "No location yet",
                     "Search for your city under Add location and click a result. Markhor does not guess where you live.",
                     g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
@@ -2221,8 +2221,12 @@ impl Weather {
                 // focus the city field (round-2 audit: the only
                 // control was at the far bottom-left).
                 let cta_w = markhor_appkit::button_width(&ctx, "Add a location", &m).max(160);
+                // Below the measured hint, not h/2+94: at
+                // font_size 20 the fixed offset painted the
+                // button over the hint's second line.
                 markhor_appkit::button(&ctx, &mut self.hits,
-                    g.cx - cta_w / 2, h / 2 + 94, cta_w,
+                    g.cx - cta_w / 2,
+                    hint_bottom as i32 + m.spacing_md, cta_w,
                     "Add a location", true, "field:add", &m, &t);
                 if !self.status.is_empty() {
                     markhor_render::draw_text_box_vcenter(&ctx, px as f64, status_band_top(h, &m) as f64, status_max_w(w, px, m.spacing_lg), m.weather_status_band_height.clamp(0, h.max(0)) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);

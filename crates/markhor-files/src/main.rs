@@ -253,8 +253,13 @@ fn file_row_geom(m: &markhor_theme::Metrics) -> FileRowGeom {
 fn grid_cell(icon_size: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
     let icon = icon_size.clamp(32, 96);
     let label_h = (m.file_grid_label_size * 2.6).ceil() as i32;
+    // Cell width grows with the label size too (round-6
+    // font_size 20: "Documents"/"Downloads"/"Pictures"
+    // ellipsised to "Doc..."/"Dow..."/"Pictu..." in the
+    // icon-derived 108px cell). Default unchanged.
+    let label_grow = ((m.file_grid_label_size - 12.0).max(0.0) * 7.0) as i32;
     (
-        icon + 2 * m.spacing_lg.max(0) + m.spacing_md.max(0),
+        icon + 2 * m.spacing_lg.max(0) + m.spacing_md.max(0) + label_grow,
         m.spacing_md.max(0) + icon + m.spacing_sm.max(0) + label_h,
     )
 }
@@ -13307,6 +13312,12 @@ mod tests {
         assert_eq!(grid_cell(32, &m).0, 76);
         assert_eq!(grid_cell(96, &m).0, 140);
         assert!(grid_cell(96, &m).1 > grid_cell(32, &m).1);
+        // Round-6: cell widens with label size so
+        // "Documents" fits at font_size 20.
+        let mut big = m.clone();
+        big.file_grid_label_size = 21.0;
+        assert!(grid_cell(64, &big).0 >= 160,
+            "cell {}", grid_cell(64, &big).0);
         // Contain: aspect preserved, never stretched,
         // never upscaled (crisp).
         assert_eq!(contain_size(400.0, 200.0, 100.0), (100.0, 50.0, 0.25));

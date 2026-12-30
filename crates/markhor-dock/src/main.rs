@@ -570,7 +570,8 @@ fn load_cfg(metrics_default_icon: i32) -> DockCfg {
         });
     let _ = metrics_default_icon;
     DockCfg {
-        icon_size: v.get("icon_size").and_then(|i| i.as_i64()).map(|i| i as i32),
+        icon_size: v.get("icon_size").and_then(|i| i.as_i64())
+            .map(|i| i.clamp(8, 256) as i32),
         magnification: v.get("magnification").and_then(|b| b.as_bool()).unwrap_or(false),
         show_running: v.get("show_running").and_then(|b| b.as_bool()).unwrap_or(true),
         show_indicators: v.get("show_indicators").and_then(|b| b.as_bool()).unwrap_or(true),

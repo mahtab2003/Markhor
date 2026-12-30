@@ -150,14 +150,43 @@ fn cfg_path() -> PathBuf {
 }
 
 fn load_cfg() -> ShotCfg {
-    std::fs::read_to_string(cfg_path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    // Per-field (round-6): one bad field (delay_secs =
+    // "soon", a huge delay that slept for years and
+    // looked like a hang) must not reset the whole
+    // config — the next save then wiped the user's
+    // save folder. Corrupt files are preserved by
+    // read_toml_json.
+    let v = markhor_core::read_toml_json(&cfg_path());
+    let d = ShotCfg::default();
+    ShotCfg {
+        save_folder: v.get("save_folder").and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string()).unwrap_or(d.save_folder),
+        delay_secs: v.get("delay_secs").and_then(|x| x.as_i64())
+            .map(|n| n.clamp(0, 60) as u32).unwrap_or(0),
+        copy_to_clipboard: v.get("copy_to_clipboard")
+            .and_then(|x| x.as_bool()).unwrap_or(false),
+        show_thumbnail: v.get("show_thumbnail")
+            .and_then(|x| x.as_bool()).unwrap_or(true),
+        show_pointer: v.get("show_pointer")
+            .and_then(|x| x.as_bool()).unwrap_or(false),
+    }
 }
 
 fn save_cfg(c: &ShotCfg) {
-    let _ = std::fs::create_dir_all(markhor_core::config_dir());
-    if let Ok(s) = toml::to_string_pretty(c) {
-        let _ = std::fs::write(cfg_path(), s);
-        println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} pointer={} folder={}", c.delay_secs, c.copy_to_clipboard, c.show_thumbnail, c.show_pointer, c.save_folder);
+    // Atomic + unknown keys preserved (write_toml_json
+    // merges), parent recreated if deleted mid-session.
+    let mut v = markhor_core::read_toml_json(&cfg_path());
+    if let Some(o) = v.as_object_mut() {
+        o.insert("save_folder".into(), c.save_folder.clone().into());
+        o.insert("delay_secs".into(), (c.delay_secs.min(60) as i64).into());
+        o.insert("copy_to_clipboard".into(), c.copy_to_clipboard.into());
+        o.insert("show_thumbnail".into(), c.show_thumbnail.into());
+        o.insert("show_pointer".into(), c.show_pointer.into());
+    }
+    match markhor_core::write_toml_json(&cfg_path(), &v) {
+        Ok(()) => println!("SCREENSHOT_OPTIONS delay={} copy={} thumbnail={} pointer={} folder={}", c.delay_secs, c.copy_to_clipboard, c.show_thumbnail, c.show_pointer, c.save_folder),
+        Err(e) => println!("SCREENSHOT_OPTIONS_SAVE_FAILED {e}"),
     }
 }
 

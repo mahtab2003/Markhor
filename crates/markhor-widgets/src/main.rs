@@ -422,7 +422,7 @@ fn clock_geometry(
     m: &markhor_theme::Metrics,
     time: &str,
     date: &str,
-) -> (i32, i32, u16, i32, i32, i32, i32, i32) {
+) -> (i32, i32, u16, i32, i32, i32, i32, i32, i32) {
     let surf = markhor_render::new_surface(4, 4);
     let ctx = cairo::Context::new(&surf).unwrap();
     let (time_w, _) = markhor_render::text_size(
@@ -440,15 +440,27 @@ fn clock_geometry(
     let time_ink_bottom = 16 + (t_ink_y + t_ink_h).ceil() as i32;
     let date_ink_top = d_ink_y.floor() as i32;
     let date_ink_bottom = (d_ink_y + d_ink_h).ceil() as i32;
+    // Card widens for the measured ink like Calendar
+    // (round-6 font_size 20: "Wednesday, 30 December"
+    // ellipsised to "Wednesday,..." in the fixed 248).
+    let card_w = clock_card_width(
+        m.spacing_xl, time_w.ceil() as i32, date_w.ceil() as i32);
     let (max_w, date_y, card_h) = clock_widget_geometry(
-        248, 24, m.spacing_xl, m.spacing_sm, m.spacing_md,
+        card_w, 24, m.spacing_xl, m.spacing_sm, m.spacing_md,
         time_ink_bottom, date_ink_top, date_ink_bottom,
     );
     (
         max_w, date_y, card_h,
         time_w.ceil() as i32, date_w.ceil() as i32,
         time_ink_bottom, date_y + date_ink_top, date_y + date_ink_bottom,
+        card_w,
     )
+}
+
+/// Clock card width from measured ink: standing 248,
+/// wider when time/date need it, capped 400.
+fn clock_card_width(spacing_xl: i32, time_w: i32, date_w: i32) -> i32 {
+    CARD_W.max(24 + time_w.max(date_w) + spacing_xl).min(400)
 }
 
 /// v0.0.133 Weather widget bound. Audit: the primary
@@ -1320,6 +1332,11 @@ fn calendar_geometry(
 fn kind_width(kind: Kind, m: &markhor_theme::Metrics) -> i32 {
     match kind {
         Kind::Calendar => calendar_geometry(m, &today()).21,
+        Kind::Clock => clock_geometry(
+            m,
+            &date_cmd(markhor_core::clock_date_fmt()),
+            &date_cmd("+%A, %e %B"),
+        ).8,
         _ => CARD_W,
     }
 }
@@ -1662,11 +1679,11 @@ impl Widgets {
         let time = date_cmd(markhor_core::clock_date_fmt()); // S14-243
         let date = date_cmd("+%A, %e %B");
         let m = self.theme.metrics.clone();
-        let (max_w, date_y, card_h, time_w, date_w, t_ink_b, d_ink_t, d_ink_b) =
+        let (max_w, date_y, card_h, time_w, date_w, t_ink_b, d_ink_t, d_ink_b, card_w) =
             clock_geometry(&m, &time, &date);
         let log = format!(
-            "time_w={} date_w={} max_w={} date_y={} card_h={} time_ink_bottom={} date_ink_top={} date_ink_bottom={} font_size_x10={}",
-            time_w, date_w, max_w, date_y, card_h, t_ink_b, d_ink_t, d_ink_b,
+            "time_w={} date_w={} max_w={} date_y={} card_w={} card_h={} time_ink_bottom={} date_ink_top={} date_ink_bottom={} font_size_x10={}",
+            time_w, date_w, max_w, date_y, card_w, card_h, t_ink_b, d_ink_t, d_ink_b,
             (m.font_size * 10.0).round() as i32
         );
         if log != self.last_clock_geo {
@@ -1674,7 +1691,7 @@ impl Widgets {
             println!("CLOCK_WIDGET {}", log);
         }
         let version = VersionBuilder::new().str(&time).str(&date).finish();
-        self.present_card(win, CARD_W, card_h, version, &mut |_icons, ctx, m, t| {
+        self.present_card(win, card_w, card_h, version, &mut |_icons, ctx, m, t| {
             // v0.0.132: both lines ellipsise into max_w
             // (was unbounded draw_text); the date y
             // derives from the time ink bottom.
@@ -2658,6 +2675,11 @@ mod tests {
         // 303, the spacing_lg+spacing_xs right margin.
         assert_eq!(calendar_card_width(16, 4, 217, 37, 30), 323);
         assert_eq!(calendar_card_width(16, 4, 120, 21, 17), 248);
+        // Round-6 clock card: standing width at default
+        // ink, widens for a 20pt date line.
+        assert_eq!(clock_card_width(24, 150, 170), 248);
+        assert_eq!(clock_card_width(24, 200, 300), 348);
+        assert_eq!(clock_card_width(24, 900, 900), 400);
         // Small screens: card <= 27% of width.
         assert_eq!(widget_scale(1280, 248), 1.0);
         assert_eq!(widget_scale(920, 248), 1.0);

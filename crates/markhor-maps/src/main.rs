@@ -1763,9 +1763,17 @@ fn main() {
         theme,
         hits: Hits::default(),
         tracker: markhor_appkit::HoverTracker::new(),
-        lat: state.get("lat").and_then(|v| v.as_f64()).unwrap_or(31.55),
-        lon: state.get("lon").and_then(|v| v.as_f64()).unwrap_or(74.34),
-        zoom: state.get("zoom").and_then(|v| v.as_i64()).unwrap_or(12) as i32,
+        // Clamped (round-6): zoom feeds `1 << zoom` —
+        // a hand-edited 100 panicked debug / wrapped
+        // release tile math; inf lat/lon made NaN tiles.
+        lat: state.get("lat").and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite()).unwrap_or(31.55)
+            .clamp(-85.0, 85.0),
+        lon: state.get("lon").and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite()).unwrap_or(74.34)
+            .clamp(-180.0, 180.0),
+        zoom: state.get("zoom").and_then(|v| v.as_i64())
+            .unwrap_or(12).clamp(2, 18) as i32,
         pins,
         query: String::new(),
         query_c: 0,

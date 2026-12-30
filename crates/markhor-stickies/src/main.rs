@@ -194,7 +194,11 @@ fn store_path() -> std::path::PathBuf {
 /// before a field existed) load with defaults.
 fn note_from_json(n: &serde_json::Value) -> Note {
     let g = |k: &str| n.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let gi = |k: &str, d: i64| n.get(k).and_then(|x| x.as_i64()).unwrap_or(d) as i32;
+    // Clamp in i64 before the cast (round-6): a stored
+    // w=2^40 wrapped through `as i32`/`as u16` into a
+    // nonsense window size.
+    let gi = |k: &str, d: i64| n.get(k).and_then(|x| x.as_i64())
+        .unwrap_or(d).clamp(-4096, 8192) as i32;
     let gb = |k: &str| n.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
     let h = gi("h", 170);
     Note {
@@ -207,9 +211,13 @@ fn note_from_json(n: &serde_json::Value) -> Note {
         },
         x: gi("x", 120),
         y: gi("y", 120),
-        w: gi("w", 230),
-        h,
-        font_size: n.get("font_size").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        w: gi("w", 230).clamp(120, 1600),
+        h: h.clamp(60, 1200),
+        // 0 = theme font; anything else survivable.
+        font_size: n.get("font_size").and_then(|x| x.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| if v <= 0.0 { 0.0 } else { v.clamp(8.0, 48.0) })
+            .unwrap_or(0.0),
         font_family: g("font_family"),
         bold: gb("bold"),
         italic: gb("italic"),
@@ -217,12 +225,13 @@ fn note_from_json(n: &serde_json::Value) -> Note {
         opacity: n
             .get("opacity")
             .and_then(|x| x.as_f64())
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(0.0, 1.0),
         float: gb("float"),
         translucent: gb("translucent"),
         collapsed: gb("collapsed"),
-        saved_h: gi("saved_h", h as i64),
+        saved_h: gi("saved_h", h as i64).clamp(60, 1200),
     }
 }
 

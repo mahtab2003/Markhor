@@ -17,18 +17,24 @@ pub mod wallpaper;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba(pub f64, pub f64, pub f64, pub f64);
 
+/// Is this a `#rrggbb` colour token? (Round-6: a
+/// hand-edited colour that is not — a name, a typo, a
+/// multibyte string — used to paint black, and the byte
+/// slicing in Rgba::rgb could panic on a char boundary.)
+pub fn is_hex_color(s: &str) -> bool {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 impl Rgba {
     pub fn rgb(hex: &str) -> Rgba {
         let h = hex.trim_start_matches('#');
-        let (r, g, b) = if h.len() >= 6 {
-            (
-                u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
-                u8::from_str_radix(&h[2..4], 16).unwrap_or(0),
-                u8::from_str_radix(&h[4..6], 16).unwrap_or(0),
-            )
-        } else {
-            (0, 0, 0)
+        let part = |a: usize, b: usize| {
+            h.get(a..b)
+                .and_then(|p| u8::from_str_radix(p, 16).ok())
+                .unwrap_or(0)
         };
+        let (r, g, b) = (part(0, 2), part(2, 4), part(4, 6));
         Rgba(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
     }
     pub fn with_alpha(self, a: f64) -> Rgba {
@@ -1133,6 +1139,275 @@ impl Metrics {
             _ => "rgb",
         }.to_string();
     }
+    /// Round-6 config-robustness pass, run on every load
+    /// (Theme::metrics) after overrides + text-role
+    /// derivation. A hand-edited metrics.toml could carry
+    /// values no Settings control can produce, and several
+    /// were shell-breaking, not just ugly:
+    ///   font_size = 1000 / -5 / inf — derive_text_roles
+    ///     added a saturating delta to row heights
+    ///     (overflow panic in debug, wrapped geometry in
+    ///     release) and Pango got a nonsense size;
+    ///   dock_min_icon > dock_max_icon (or the sidebar
+    ///     min/max pairs) — every consumer's
+    ///     clamp(min, max) PANICS on an inverted range;
+    ///   panel_height / sidebar widths negative or
+    ///     100000 — X window sizes wrap through u16 casts
+    ///     and surface allocations explode;
+    ///   animation_scale / scroll_speed / alphas inf or
+    ///     NaN — durations saturated to u64::MAX (an
+    ///     animation that never ends), scroll offsets NaN;
+    ///   blur_divisor = 0, launcher_columns = 0,
+    ///     frame_fps = 100000 (0 ms frame interval =
+    ///     busy loop).
+    /// Ranges are deliberately WIDER than the Settings
+    /// controls (hand-editing is a feature — Xfce-like
+    /// freedom), just inside what the geometry maths can
+    /// survive. Defaults are untouched.
+    pub fn sanitize(&mut self) {
+        macro_rules! ci {
+            ($lo:expr, $hi:expr, $($f:ident),+ $(,)?) => {
+                $( self.$f = self.$f.clamp($lo, $hi); )+
+            };
+        }
+        macro_rules! cf {
+            ($lo:expr, $hi:expr, $dflt:expr, $($f:ident),+ $(,)?) => {
+                $( self.$f = if self.$f.is_finite() {
+                    self.$f.clamp($lo, $hi)
+                } else { $dflt }; )+
+            };
+        }
+        // Text: font_size is the Settings Text-size range
+        // (10..20, the sizes every surface is proofed at);
+        // role sizes get headroom for pinned values.
+        cf!(10.0, 20.0, 11.0, font_size);
+        cf!(8.0, 36.0, 11.0, panel_font_size, menu_font_size,
+            small_font_size, title_font_size, heading_font_size,
+            caption_font_size, file_list_text_size,
+            file_grid_label_size);
+        // Alphas / opacities.
+        cf!(0.0, 1.0, 0.5, shadow_alpha, veil_alpha,
+            translucency_alpha, mc_dim_alpha, dock_alpha,
+            panel_alpha, grouped_separator_alpha,
+            disabled_alpha, hover_tint_alpha,
+            pressed_tint_alpha, desktop_drop_fill_alpha,
+            weather_radar_opacity);
+        // Radii / ring widths.
+        cf!(0.0, 128.0, 8.0, dock_radius, window_radius,
+            menu_radius, banner_radius, control_tile_radius,
+            widget_radius, radius_xs, radius_sm, radius_md,
+            radius_lg, radius_xl, selection_radius,
+            control_radius, card_radius, popover_card_radius,
+            focus_ring_width);
+        // Multipliers / speeds (Settings ranges, widened).
+        cf!(0.25, 4.0, 1.0, animation_scale);
+        cf!(0.0, 1.5, 1.0, animation_intensity);
+        cf!(0.0, 1.5, 0.6, dock_magnification);
+        cf!(0.0, 0.5, 0.04, window_open_scale_delta);
+        cf!(0.5, 1.5, 0.98, popover_entrance_scale);
+        cf!(0.25, 4.0, 1.0, scroll_speed, pointer_speed);
+        cf!(0.05, 1.0, 0.65, remote_motion_scale);
+        cf!(1.0, 2.5, 1.35, line_height_factor);
+        // Durations: 0 = instant is legitimate; a minute
+        // of menu animation is not.
+        macro_rules! cu {
+            ($hi:expr, $($f:ident),+ $(,)?) => {
+                $( self.$f = self.$f.min($hi); )+
+            };
+        }
+        cu!(10_000, animation_ms, dock_animation_ms,
+            dock_autohide_animation_ms, dock_bounce_ms,
+            window_animation_ms, workspace_animation_ms,
+            page_animation_ms, wallpaper_animation_ms,
+            minimise_animation_ms, launchpad_animation_ms,
+            popover_animation_ms, menu_animation_ms,
+            banner_animation_ms, mission_control_animation_ms,
+            spotlight_animation_ms, control_center_animation_ms,
+            dock_label_delay_ms, caret_blink_ms,
+            spring_tab_delay_ms, compositor_settle_ms);
+        self.frame_fps = self.frame_fps.clamp(1, 240);
+        self.remote_frame_fps = self.remote_frame_fps.clamp(1, 240);
+        self.double_click_ms = self.double_click_ms.clamp(1, 2000);
+        // Geometry: every i32 token into a survivable
+        // band. Offsets may legitimately go negative.
+        ci!(-512, 512, shadow_offset_y, popover_entrance_offset,
+            focus_ring_inset);
+        ci!(1, 16, launcher_columns);
+        ci!(1, 64, blur_divisor);
+        ci!(0, 19, weather_radar_zoom);
+        ci!(1, 100, podcasts_search_limit);
+        ci!(1, 512, repaint_block_px, calendar_year_min_font_size);
+        ci!(0, 2048,
+            panel_height, panel_padding, dock_icon_size,
+            dock_min_icon, dock_max_icon, dock_padding,
+            dock_gap, dock_bottom_margin, dock_dot_row_height,
+            dock_reveal_zone_px, titlebar_height,
+            traffic_diameter, traffic_gap, traffic_margin,
+            menu_item_height, menu_min_width, menu_padding_y,
+            menu_padding_x, menu_separator_height,
+            menu_slider_min_width, shadow_radius,
+            sidebar_width, banner_width, spotlight_width,
+            control_panel_width, resize_border, resize_corner,
+            spacing_xs, spacing_sm, spacing_md, spacing_lg,
+            spacing_xl, spacing_2xl, spacing_3xl, spacing_4xl,
+            file_list_icon_size, file_list_row_height,
+            file_sidebar_icon_size, files_sidebar_width,
+            files_toolbar_crumb_min_width, preview_sidebar_width,
+            preview_empty_max_width, store_sidebar_width,
+            store_empty_max_width, store_detail_card_max_width,
+            notes_sidebar_width, notes_sidebar_min_width,
+            notes_editor_min_width, calculator_pad_width,
+            calculator_scientific_width, notes_empty_max_width,
+            calendar_sidebar_width, reminders_sidebar_width,
+            contacts_sidebar_width, contacts_sidebar_min_width,
+            contacts_editor_min_width, contacts_empty_max_width,
+            voicememos_empty_max_width, player_empty_max_width,
+            maps_actions_max_width, contacts_avatar_size,
+            contacts_avatar_detail_size,
+            contacts_label_column_min_width,
+            calendar_label_column_min_width, form_field_min_width,
+            calendar_header_title_min_width,
+            calendar_today_button_min_width,
+            calendar_new_button_min_width,
+            calendar_footer_button_min_width,
+            calendar_month_day_min_size,
+            calendar_week_day_min_size,
+            calendar_day_time_min_width,
+            calendar_day_title_min_width,
+            calendar_search_empty_max_width, photos_sidebar_width,
+            photos_empty_max_width, photos_header_search_min_width,
+            photos_viewer_text_min_width, music_sidebar_width,
+            music_empty_max_width, music_header_heading_min_width,
+            music_player_title_min_width, music_eq_panel_height,
+            music_eq_slider_height, music_eq_preset_button_width,
+            volume_slider_width, weather_sidebar_width,
+            weather_sidebar_min_width, weather_main_min_width,
+            weather_status_band_height, weather_empty_max_width,
+            podcasts_sidebar_width, podcasts_empty_max_width,
+            podcasts_player_title_min_width, fonts_sidebar_width,
+            fonts_sidebar_min_width, fonts_preview_min_width,
+            fonts_install_field_min_width, fonts_empty_max_width,
+            fonts_collections_top, sidebar_min_width,
+            sidebar_max_width, settings_sidebar_min_width,
+            settings_sidebar_max_width, settings_content_min_width,
+            settings_sidebar_rail_width, sidebar_icon_size,
+            divider_grab_half_width, grouped_card_inset,
+            grouped_card_top, button_height,
+            settings_control_height, button_min_width,
+            field_height, row_padding_x, row_padding_y,
+            selection_padding_x, selection_padding_y,
+            paragraph_spacing, list_row_height, dense_row_height,
+            sidebar_row_height, comfortable_row_height,
+            two_line_row_height, large_row_height,
+            card_row_height, form_row_height, card_padding,
+            section_gap, content_edge_padding, toolbar_padding,
+            toolbar_gap, label_control_gap, settings_page_top,
+            settings_heading_gap, status_band_height, cc_gap,
+            auth_sheet_width, auth_icon_size,
+            desktop_drop_border_px, podcasts_result_row_height,
+            podcasts_artwork_size, podcasts_search_field_width);
+        // Floors the shell cannot run below: a 0-height
+        // menu bar / titlebar / row is a broken desktop,
+        // not a customisation.
+        ci!(16, 128, panel_height, titlebar_height,
+            menu_item_height, button_height, field_height,
+            settings_control_height);
+        ci!(8, 256, dock_icon_size, dock_min_icon, dock_max_icon,
+            traffic_diameter, file_list_icon_size,
+            file_sidebar_icon_size, sidebar_icon_size,
+            contacts_avatar_size, contacts_avatar_detail_size,
+            auth_icon_size, podcasts_artwork_size);
+        ci!(12, 256, dense_row_height, list_row_height,
+            sidebar_row_height, comfortable_row_height,
+            two_line_row_height, large_row_height,
+            card_row_height, form_row_height,
+            file_list_row_height, podcasts_result_row_height);
+        // Inverted min/max pairs panic in clamp() at every
+        // consumer; order them (the wider bound wins).
+        if self.dock_min_icon > self.dock_max_icon {
+            std::mem::swap(&mut self.dock_min_icon,
+                           &mut self.dock_max_icon);
+        }
+        if self.sidebar_min_width > self.sidebar_max_width {
+            std::mem::swap(&mut self.sidebar_min_width,
+                           &mut self.sidebar_max_width);
+        }
+        if self.settings_sidebar_min_width
+            > self.settings_sidebar_max_width
+        {
+            std::mem::swap(&mut self.settings_sidebar_min_width,
+                           &mut self.settings_sidebar_max_width);
+        }
+        // String tokens: enums fall back to their default,
+        // free strings lose control characters (they land
+        // in XSETTINGS blobs, generated GTK/Qt files and
+        // Pango family names) and absurd lengths.
+        let clean = |s: &mut String, dflt: &str| {
+            let t: String = s.chars()
+                .filter(|c| !c.is_control())
+                .take(128).collect();
+            *s = if t.trim().is_empty() {
+                dflt.to_string()
+            } else { t.trim().to_string() };
+        };
+        clean(&mut self.font_family, "Inter");
+        clean(&mut self.cursor_default, "left_ptr");
+        clean(&mut self.cursor_text, "text");
+        clean(&mut self.cursor_divider_v, "ew-resize");
+        clean(&mut self.cursor_divider_h, "ns-resize");
+        clean(&mut self.cursor_drag, "move");
+        clean(&mut self.cursor_busy, "wait");
+        let pick = |s: &mut String, allowed: &[&str], dflt: &str| {
+            let v = s.trim().to_ascii_lowercase();
+            *s = if allowed.contains(&v.as_str()) {
+                v
+            } else { dflt.to_string() };
+        };
+        pick(&mut self.window_controls_side,
+             &["left", "right"], "left");
+        pick(&mut self.window_controls_style,
+             &["traffic", "square", "minimal"], "traffic");
+        pick(&mut self.scroll_direction,
+             &["natural", "traditional"], "natural");
+        // Bogus falls back to "always": that is what every
+        // consumer already did with an unknown value
+        // (appkit scrollbar_shown, GTK overlay off), so
+        // normalising must not change behaviour.
+        pick(&mut self.scrollbar_visibility,
+             &["always", "automatic", "when-scrolling"],
+             "always");
+        pick(&mut self.scrollbar_click,
+             &["page", "position"], "page");
+        pick(&mut self.performance_mode,
+             &["auto", "full", "reduced"], "auto");
+        // Window-button colours: "" = theme colour; anything
+        // else must be a real #rrggbb or it paints black.
+        for c in [&mut self.window_control_close_color,
+                  &mut self.window_control_min_color,
+                  &mut self.window_control_max_color] {
+            if !c.is_empty() && !is_hex_color(c) {
+                c.clear();
+            }
+        }
+        // Button order: a permutation of the three names
+        // or empty (side default); garbage is dropped
+        // rather than half-applied by the WM.
+        if !self.window_controls_order.is_empty() {
+            let parts: Vec<&str> = self.window_controls_order
+                .split(',').map(|p| p.trim()).collect();
+            let mut seen: Vec<&str> = Vec::new();
+            let ok = parts.len() == 3 && parts.iter().all(|p| {
+                ["close", "minimise", "maximise"].contains(p)
+                    && !seen.contains(p)
+                    && { seen.push(p); true }
+            });
+            if !ok {
+                self.window_controls_order.clear();
+            }
+        }
+        self.normalize_text_smoothing();
+    }
+
     /// Signed multiplier for a wheel step: magnitude = scroll_speed,
     /// sign flips with the direction token. Consumers compute
     /// `offset += raw_lines * m.scroll_factor()` where raw_lines is
@@ -1165,11 +1440,14 @@ impl Metrics {
     /// (ms): the remote_frame_fps cap when reduced, the
     /// frame_fps cap (60 fps default) otherwise.
     pub fn frame_interval_ms(&self, reduced: bool) -> u64 {
-        if reduced {
-            (1000 / self.remote_frame_fps.max(1)) as u64
+        // Clamp both ends: fps=100000 gave a 0 ms interval
+        // (busy loop) before sanitize existed.
+        let fps = if reduced {
+            self.remote_frame_fps
         } else {
-            (1000 / self.frame_fps.max(1)) as u64
-        }
+            self.frame_fps
+        }.clamp(1, 240);
+        (1000 / fps) as u64
     }
 
     pub fn motion_ms(&self, kind: MotionKind) -> u64 {
@@ -1198,9 +1476,10 @@ impl Metrics {
             MotionKind::Page => self.page_animation_ms,
         };
         let scale = if reduced {
-            self.animation_scale * self.remote_motion_scale.clamp(0.05, 1.0)
+            self.animation_scale.clamp(0.25, 4.0)
+                * self.remote_motion_scale.clamp(0.05, 1.0)
         } else {
-            self.animation_scale
+            self.animation_scale.clamp(0.25, 4.0)
         };
         (base as f64 * scale).max(0.0) as u64
     }
@@ -1249,6 +1528,9 @@ impl Metrics {
     /// fast): the reciprocal of the animation_scale duration
     /// multiplier, clamped to the Settings slider range.
     pub fn animation_speed(&self) -> f64 {
+        if !self.animation_scale.is_finite() {
+            return 1.0;
+        }
         (1.0 / self.animation_scale.clamp(0.25, 4.0)).clamp(0.25, 4.0)
     }
 
@@ -1256,7 +1538,9 @@ impl Metrics {
     /// token clamped, 0 when motion is off (so a consumer
     /// that multiplies its offset by this lands settled).
     pub fn effective_intensity(&self) -> f64 {
-        if self.animations_on() { self.animation_intensity.clamp(0.0, 1.5) } else { 0.0 }
+        if self.animations_on() && self.animation_intensity.is_finite() {
+            self.animation_intensity.clamp(0.0, 1.5)
+        } else { 0.0 }
     }
 
     /// Effective Dock card alpha given the theme's own
@@ -1300,17 +1584,25 @@ impl Metrics {
     /// Frosted-panel tint alpha honouring Reduce
     /// Transparency (v0.0.154): opaque when on.
     pub fn effective_translucency_alpha(&self) -> f64 {
-        if self.reduce_transparency { 1.0 } else { self.translucency_alpha }
+        if self.reduce_transparency { 1.0 }
+        else if self.translucency_alpha.is_finite() {
+            self.translucency_alpha.clamp(0.0, 1.0)
+        } else { 0.72 }
     }
 
     /// Markpad veil alpha honouring Reduce Transparency.
     pub fn effective_veil_alpha(&self) -> f64 {
-        if self.reduce_transparency { 1.0 } else { self.veil_alpha }
+        if self.reduce_transparency { 1.0 }
+        else if self.veil_alpha.is_finite() {
+            self.veil_alpha.clamp(0.0, 1.0)
+        } else { 0.55 }
     }
 
     pub fn scroll_factor(&self) -> f64 {
         let sign = if self.scroll_direction == "traditional" { 1.0 } else { -1.0 };
-        sign * self.scroll_speed
+        sign * if self.scroll_speed.is_finite() {
+            self.scroll_speed.clamp(0.25, 4.0)
+        } else { 1.0 }
     }
 }
 
@@ -2008,6 +2300,11 @@ impl Theme {
             let map: MetricsFile = obj.clone().into_iter().collect();
             apply(&map);
         }
+        // Round-6: clamp hand-edited extremes BEFORE role
+        // derivation (its delta arithmetic is what an
+        // extreme font_size overflowed), so every consumer
+        // sees survivable tokens.
+        m.sanitize();
         // Role derivation: a role follows the base unless the user
         // pinned it in their own metrics.toml.
         derive_text_roles(&mut m, &user_keys);
@@ -2080,7 +2377,12 @@ impl Theme {
                 (d, s) => *d = s.clone(),
             }
         }
-        let file_json = serde_json::to_value(&t).unwrap_or_default();
+        // Round-6: convert value-by-value (core helper) —
+        // one inf/nan anywhere in theme.toml used to fail
+        // the whole-table JSON conversion and silently
+        // revert the entire theme to the builtin.
+        let file_json = markhor_core::toml_text_to_json(text)
+            .unwrap_or_default();
         if let Some(fo) = file_json.as_object() {
             for (k, v) in fo {
                 if mode == "auto" && matches!(k.as_str(), "colors" | "gtk_theme" | "name") {
@@ -2106,13 +2408,75 @@ impl Theme {
         }
         if let Some(a) = auto_accent.0 { base.colors.accent = a; }
         if let Some(sel) = auto_accent.1 { base.colors.selection = sel; }
+        base.sanitize();
         Some(base)
+    }
+
+    /// Round-6: a hand-edited theme.toml with a bogus
+    /// mode, a non-hex colour (painted black — black text
+    /// on a black surface is a locked-out desktop), an
+    /// alpha of 40 or NaN, a cursor_size of 100000, or
+    /// control characters in a name that lands in
+    /// XSETTINGS/GTK files falls back per-field to the
+    /// builtin for its mode instead of taking the shell
+    /// down with it.
+    pub fn sanitize(&mut self) {
+        if !matches!(self.mode.as_str(),
+                     "light" | "dark" | "auto" | "high-contrast") {
+            self.mode = "light".into();
+        }
+        let builtin = Theme::builtin(&self.mode);
+        let clean = |s: &mut String, dflt: &str| {
+            let t: String = s.chars()
+                .filter(|c| !c.is_control())
+                .take(256).collect();
+            *s = if t.trim().is_empty() {
+                dflt.to_string()
+            } else { t.trim().to_string() };
+        };
+        clean(&mut self.name, &builtin.name);
+        clean(&mut self.icon_theme, &builtin.icon_theme);
+        clean(&mut self.cursor_theme, &builtin.cursor_theme);
+        clean(&mut self.wallpaper, &builtin.wallpaper);
+        clean(&mut self.gtk_theme, &builtin.gtk_theme);
+        self.cursor_size = self.cursor_size.clamp(8, 128);
+        let bc = &builtin.colors;
+        for (slot, dflt) in [
+            (&mut self.colors.background, &bc.background),
+            (&mut self.colors.surface, &bc.surface),
+            (&mut self.colors.text, &bc.text),
+            (&mut self.colors.text_secondary, &bc.text_secondary),
+            (&mut self.colors.accent, &bc.accent),
+            (&mut self.colors.border, &bc.border),
+            (&mut self.colors.traffic_close, &bc.traffic_close),
+            (&mut self.colors.traffic_min, &bc.traffic_min),
+            (&mut self.colors.traffic_max, &bc.traffic_max),
+            (&mut self.colors.selection, &bc.selection),
+            (&mut self.colors.shadow, &bc.shadow),
+            (&mut self.colors.menu_background, &bc.menu_background),
+            (&mut self.colors.wallpaper_fallback,
+             &bc.wallpaper_fallback),
+        ] {
+            if !is_hex_color(slot) {
+                *slot = dflt.clone();
+            }
+        }
+        self.colors.surface_alpha =
+            if self.colors.surface_alpha.is_finite() {
+                self.colors.surface_alpha.clamp(0.0, 1.0)
+            } else {
+                bc.surface_alpha
+            };
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = markhor_core::config_file("theme.toml");
         let text = toml::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, text)
+        // Atomic + parent-recreating (round-6): the plain
+        // write tore theme.toml on a crash and failed
+        // outright if the config dir was deleted
+        // mid-session (ensure_dir_once runs once).
+        markhor_core::write_atomic(&path, &text)
     }
 
     pub fn set_mode(mode: &str) -> std::io::Result<()> {
@@ -2870,6 +3234,84 @@ mod tests {
         // when it differs from the 48 default in the expected direction.
         let m = t.metrics();
         assert!(m.dock_icon_size >= 48);
+    }
+
+    #[test]
+    fn extreme_metrics_sanitize_to_survivable() {
+        // Round-6: hand-edited extremes that broke the
+        // shell (overflow, clamp panics, u16 wraps, NaN).
+        let mut m = Metrics::default();
+        m.font_size = 1000.0;
+        m.panel_height = -50;
+        m.dock_min_icon = 96;
+        m.dock_max_icon = 24; // inverted: clamp() panics
+        m.sidebar_min_width = 900;
+        m.sidebar_max_width = 100;
+        m.animation_scale = f64::INFINITY;
+        m.scroll_speed = f64::NAN;
+        m.translucency_alpha = 40.0;
+        m.blur_divisor = 0;
+        m.launcher_columns = 0;
+        m.frame_fps = 100_000;
+        m.menu_animation_ms = u64::MAX;
+        m.spotlight_width = 1_000_000;
+        m.font_family = "  \n".into();
+        m.scroll_direction = "sideways".into();
+        m.window_control_close_color = "red".into();
+        m.window_controls_order = "close,close,close".into();
+        m.sanitize();
+        assert_eq!(m.font_size, 20.0);
+        assert!(m.panel_height >= 16);
+        assert!(m.dock_min_icon <= m.dock_max_icon);
+        // The consumer shape that used to panic:
+        assert_eq!(48.clamp(m.dock_min_icon, m.dock_max_icon), 48);
+        assert!(m.sidebar_min_width <= m.sidebar_max_width);
+        assert!(m.animation_scale.is_finite());
+        assert_eq!(m.scroll_factor(), -1.0);
+        assert_eq!(m.effective_translucency_alpha(), 1.0);
+        assert_eq!(m.blur_divisor, 1);
+        assert_eq!(m.launcher_columns, 1);
+        assert!(m.frame_interval_ms(false) >= 4);
+        assert!(m.motion_ms(MotionKind::Menu) <= 40_000);
+        assert!(m.spotlight_width <= 2048);
+        assert_eq!(m.font_family, "Inter");
+        assert_eq!(m.scroll_direction, "natural");
+        assert!(m.window_control_close_color.is_empty());
+        assert!(m.window_controls_order.is_empty());
+        // Defaults pass through untouched.
+        let d = Metrics::default();
+        let mut d2 = d.clone();
+        d2.sanitize();
+        assert_eq!(d2.font_size, d.font_size);
+        assert_eq!(d2.panel_height, d.panel_height);
+        assert_eq!(d2.dock_min_icon, d.dock_min_icon);
+        assert_eq!(d2.spotlight_width, d.spotlight_width);
+        assert_eq!(d2.animation_scale, d.animation_scale);
+    }
+
+    #[test]
+    fn bogus_theme_fields_fall_back_per_field() {
+        let t = Theme::from_file_text(
+            "mode = \"dark\"\ncursor_size = 100000\n\
+             [colors]\ntext = \"not-a-colour\"\n\
+             accent = \"#ff0000\"\nsurface_alpha = 40.0\n")
+            .unwrap();
+        assert_eq!(t.mode, "dark");
+        assert_eq!(t.cursor_size, 128);
+        // Bogus text colour -> dark builtin, not black.
+        assert_eq!(t.colors.text,
+                   Theme::builtin("dark").colors.text);
+        // The valid sibling survives.
+        assert_eq!(t.colors.accent, "#ff0000");
+        assert_eq!(t.colors.surface_alpha, 1.0);
+        // inf in theme.toml no longer reverts the theme.
+        let t2 = Theme::from_file_text(
+            "mode = \"dark\"\n[metrics]\nfont_size = inf\n")
+            .unwrap();
+        assert_eq!(t2.mode, "dark");
+        // Multibyte colour cannot panic the parser.
+        let _ = Rgba::rgb("éééé");
+        assert!(!is_hex_color("éééé"));
     }
 
     #[test]

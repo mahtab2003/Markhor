@@ -91,7 +91,15 @@ fn cc_geometry(m: &markhor_theme::Metrics, panel_w: i32, n_tiles: usize) -> CcGe
     let gap = m.cc_gap.max(0);
     let disc_d = 32;
     let tile_w = ((panel_w - 2 * pad - gap) / 2).max(1);
-    let tile_h = disc_d + 2 * pad + m.spacing_xs;
+    // Tile height covers name + two state lines at the
+    // live text size (round-6 font_size 20: the fixed
+    // disc-derived 78 clipped the unavailable reason's
+    // second line at the tile edge). Default unchanged:
+    // text needs 59 < disc-derived 68.
+    let name_line = (m.font_size * m.line_height_factor).ceil() as i32;
+    let state_line = (m.small_font_size * m.line_height_factor).ceil() as i32;
+    let tile_h = (disc_d + 2 * pad + m.spacing_xs)
+        .max(name_line + 2 * state_line + 2 * m.spacing_sm);
     let rows = (n_tiles as i32 + 1) / 2;
     let panel_h = 2 * pad + rows * tile_h + (rows - 1).max(0) * gap;
     let text_x = pad + disc_d + m.spacing_md;
@@ -118,7 +126,13 @@ fn cc_geometry(m: &markhor_theme::Metrics, panel_w: i32, n_tiles: usize) -> CcGe
 /// Floor the panel at 360 (tile 158, text 86) while still
 /// honouring a wider user token; geometry math is unchanged.
 fn panel_width(m: &markhor_theme::Metrics) -> i32 {
-    m.control_panel_width.clamp(360, 640)
+    // The 360 floor is sized for the default text size;
+    // at font_size 20 it left text_w=76 and every label
+    // ellipsised ("Blu...", "Bri...", round-6 capture).
+    // Grow the floor with the text size: 522 at 20pt,
+    // text_w=157, "Brightness" whole.
+    let floor = 360 + ((m.font_size - 11.0).max(0.0) * 18.0) as i32;
+    m.control_panel_width.clamp(floor.min(640), 640)
 }
 
 fn slider_pct_at(x: i32, track_x: i32, track_w: i32) -> i32 {
@@ -1445,9 +1459,13 @@ impl Control {
                     } else {
                         geo.text_w
                     };
-                    markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, (cy - 26) as f64, text_w as f64, 26.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, fg, &tile.name, false);
+                    // Name/state boxes from line heights,
+                    // not fixed 26px halves (round-6).
+                    let name_line = (m.font_size * m.line_height_factor).ceil();
+                    let state_line = (m.small_font_size * m.line_height_factor).ceil();
+                    markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64 - name_line - 2.0, text_w as f64, name_line + 2.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, fg, &tile.name, false);
                     if tile.available {
-                        markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64, text_w as f64, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, false);
+                        markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64, text_w as f64, state_line + 2.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, false);
                     } else {
                         // S7-001: the reason wraps over two lines
                         // instead of ellipsising mid-word.
@@ -2696,6 +2714,18 @@ mod tests {
         let mut wide = m.clone();
         wide.control_panel_width = 420;
         assert_eq!(panel_width(&wide), 420);
+        // Round-6 font_size 20: panel floor grows so
+        // labels fit whole; tile holds name+2 state lines.
+        let mut big = m.clone();
+        big.font_size = 20.0;
+        big.small_font_size = 18.0;
+        big.card_padding = 21;
+        assert_eq!(panel_width(&big), 522);
+        let g = cc_geometry(&big, panel_width(&big), 8);
+        assert!(g.text_w >= 150, "text_w {}", g.text_w);
+        let need = (20.0f64 * big.line_height_factor).ceil() as i32
+            + 2 * (18.0f64 * big.line_height_factor).ceil() as i32;
+        assert!(g.tile_h >= need, "tile_h {} need {need}", g.tile_h);
     }
 
     #[test]
