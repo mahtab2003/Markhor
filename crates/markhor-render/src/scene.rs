@@ -146,15 +146,32 @@ pub struct NodeSpec {
     /// Compositing opacity (entrance fades). Changing only the
     /// opacity recomposites without repainting the raster.
     pub opacity: f64,
+    /// R9: optional window-space clip. A node taller than
+    /// its viewport (Settings content) keeps ONE cached
+    /// full-height raster and moves it under scroll; the
+    /// clip keeps it out of the toolbar/status bands.
+    /// Moving bounds/clip recomposites, never repaints.
+    pub clip: Option<Bounds>,
 }
 
 impl NodeSpec {
     pub fn new(id: NodeId, bounds: Bounds, version: u64) -> NodeSpec {
-        NodeSpec { id, bounds, version, opacity: 1.0 }
+        NodeSpec { id, bounds, version, opacity: 1.0, clip: None }
     }
     pub fn with_opacity(mut self, opacity: f64) -> NodeSpec {
         self.opacity = opacity.clamp(0.0, 1.0);
         self
+    }
+    pub fn with_clip(mut self, clip: Bounds) -> NodeSpec {
+        self.clip = Some(clip);
+        self
+    }
+    /// Bounds actually visible in the window.
+    fn effective(&self) -> Bounds {
+        match self.clip {
+            Some(c) => self.bounds.intersect(&c),
+            None => self.bounds,
+        }
     }
 }
 
@@ -243,7 +260,17 @@ struct Node {
     bounds: Bounds,
     version: u64,
     opacity: f64,
+    clip: Option<Bounds>,
     raster: ImageSurface,
+}
+
+impl Node {
+    fn effective(&self) -> Bounds {
+        match self.clip {
+            Some(c) => self.bounds.intersect(&c),
+            None => self.bounds,
+        }
+    }
 }
 
 /// A retained scene for one window. Not thread-safe; shell
@@ -396,7 +423,7 @@ impl Scene {
         // Removed nodes damage their old bounds.
         for (id, node) in &self.nodes {
             if !specs.iter().any(|s| s.id == *id) {
-                damage.push(node.bounds);
+                damage.push(node.effective());
             }
         }
         // Z-order change among surviving nodes: recomposite
@@ -407,10 +434,10 @@ impl Scene {
             specs.iter().map(|s| s.id).filter(|id| self.nodes.contains_key(id)).collect();
         if old_common != new_common {
             for s in specs {
-                damage.push(s.bounds);
+                damage.push(s.effective());
             }
             for node in self.nodes.values() {
-                damage.push(node.bounds);
+                damage.push(node.effective());
             }
         }
 
@@ -418,7 +445,7 @@ impl Scene {
             match self.nodes.get(&s.id) {
                 None => {
                     to_paint.push(s.id);
-                    damage.push(s.bounds);
+                    damage.push(s.effective());
                 }
                 Some(old) => {
                     let resized = old.bounds.w != s.bounds.w || old.bounds.h != s.bounds.h;
@@ -426,12 +453,13 @@ impl Scene {
                         to_paint.push(s.id);
                     }
                     if old.bounds != s.bounds
+                        || old.clip != s.clip
                         || old.version != s.version
                         || old.opacity != s.opacity
                         || self.force_repaint
                     {
-                        damage.push(old.bounds);
-                        damage.push(s.bounds);
+                        damage.push(old.effective());
+                        damage.push(s.effective());
                     }
                 }
             }
@@ -446,6 +474,7 @@ impl Scene {
                     node.bounds = s.bounds;
                     node.version = s.version;
                     node.opacity = s.opacity;
+                    node.clip = s.clip;
                 }
                 continue;
             }
@@ -457,7 +486,7 @@ impl Scene {
             painted_px += s.bounds.area();
             self.nodes.insert(
                 s.id,
-                Node { bounds: s.bounds, version: s.version, opacity: s.opacity, raster },
+                Node { bounds: s.bounds, version: s.version, opacity: s.opacity, clip: s.clip, raster },
             );
         }
         // Drop removed nodes after damage was recorded above.
@@ -520,7 +549,13 @@ impl Scene {
                 ctx.set_operator(cairo::Operator::Over);
                 for id in &self.order {
                     let node = &self.nodes[id];
-                    if node.bounds.intersects(d) {
+                    if node.effective().intersects(d) {
+                        let _ = ctx.save();
+                        if let Some(c) = node.clip {
+                            ctx.rectangle(c.x as f64, c.y as f64,
+                                c.w as f64, c.h as f64);
+                            ctx.clip();
+                        }
                         let _ = ctx.set_source_surface(
                             &node.raster,
                             node.bounds.x as f64,
@@ -531,6 +566,7 @@ impl Scene {
                         } else {
                             let _ = ctx.paint();
                         }
+                        let _ = ctx.restore();
                     }
                 }
                 ctx.restore().unwrap();
@@ -718,7 +754,7 @@ impl Scene {
     ) -> FrameStats {
         let plain: Vec<NodeSpec> = specs
             .iter()
-            .map(|s| NodeSpec { id: s.id, bounds: s.bounds, version: s.version, opacity: s.opacity })
+            .map(|s| NodeSpec { id: s.id, bounds: s.bounds, version: s.version, opacity: s.opacity, clip: None })
             .collect();
         self.frame(conn, window, win_w, win_h, &plain, &mut |id, ctx, w, h| {
             if let Some(s) = specs.iter_mut().find(|s| s.id == id) {
@@ -848,6 +884,30 @@ mod tests {
         let st = run(&mut scene, &specs, &mut painted);
         assert_eq!(st.presented_px, 30 * 5 + 10 * 10);
         assert_eq!(run(&mut scene, &specs, &mut painted).presented_px, 0);
+    }
+
+    #[test]
+    fn clipped_node_moves_without_repaint_or_leak() {
+        // R9 Settings scroll: a full-height raster moves
+        // under a viewport clip; moving must not repaint
+        // and must never paint outside the clip.
+        let mut scene = Scene::new();
+        let mut painted = Vec::new();
+        let clip = Bounds::new(0, 20, 200, 60);
+        let specs = [spec(1, 0, 20, 200, 200, 1).with_clip(clip)];
+        run(&mut scene, &specs, &mut painted);
+        assert_eq!(painted, vec![1]);
+        // Above/below the clip stays transparent.
+        assert_eq!(pixel(&mut scene, 10, 10)[3], 0);
+        assert_eq!(pixel(&mut scene, 10, 90)[3], 0);
+        assert_eq!(pixel(&mut scene, 10, 40)[3], 255);
+        painted.clear();
+        let specs = [spec(1, 0, -30, 200, 200, 1).with_clip(clip)];
+        let st = run(&mut scene, &specs, &mut painted);
+        assert!(painted.is_empty(), "scroll move repainted: {:?}", painted);
+        assert!(st.presented_px <= 200 * 60);
+        assert_eq!(pixel(&mut scene, 10, 10)[3], 0);
+        assert_eq!(pixel(&mut scene, 10, 40)[3], 255);
     }
 
     fn spec(id: u64, x: i32, y: i32, w: i32, h: i32, version: u64) -> NodeSpec {

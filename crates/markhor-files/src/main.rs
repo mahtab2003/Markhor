@@ -2103,6 +2103,12 @@ struct Files {
     dir: PathBuf,
     in_trash: bool,
     entries: Vec<Entry>,
+    /// R9: bumped whenever entries are replaced
+    /// (refresh / search results); keys the cached
+    /// display order + group labels below.
+    entries_gen: u64,
+    order_cache: Option<(u64, Option<GroupKey>,
+        std::rc::Rc<Vec<usize>>, std::rc::Rc<Vec<String>>)>,
     selected: Option<usize>,
     sidebar_w: i32,
     dragging_divider: bool,
@@ -4918,25 +4924,36 @@ impl Files {
     fn sort_entries(&mut self) {
         // Item I2 sorting: folders first (Minder behaviour),
         // then the chosen key; ascending flips the key order.
+        // R9: lowercase keys computed ONCE per entry — the
+        // comparator allocated two Strings per comparison
+        // (~120k allocations sorting 5,000 files).
         let (sort, asc) = (self.sort, self.sort_asc);
-        self.entries.sort_by(|a, b| {
+        let keys: Vec<(String, String)> = self.entries.iter().map(|e| {
+            (e.name.to_lowercase(),
+             e.path.extension().map(|x| x.to_string_lossy().to_lowercase())
+                 .unwrap_or_default())
+        }).collect();
+        let mut idx: Vec<usize> = (0..self.entries.len()).collect();
+        idx.sort_by(|&ai, &bi| {
+            let (a, b) = (&self.entries[ai], &self.entries[bi]);
             match (a.is_dir, b.is_dir) {
                 (true, false) => return std::cmp::Ordering::Less,
                 (false, true) => return std::cmp::Ordering::Greater,
                 _ => {}
             }
             let ord = match sort {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Name => keys[ai].0.cmp(&keys[bi].0),
                 SortKey::Date => a.mtime.cmp(&b.mtime),
                 SortKey::Size => a.size.cmp(&b.size),
-                SortKey::Kind => {
-                    let ka = a.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    let kb = b.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    ka.cmp(&kb).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                }
+                SortKey::Kind => keys[ai].1.cmp(&keys[bi].1)
+                    .then(keys[ai].0.cmp(&keys[bi].0)),
             };
             if asc { ord } else { ord.reverse() }
         });
+        let old = std::mem::take(&mut self.entries);
+        let mut slots: Vec<Option<Entry>> = old.into_iter().map(Some).collect();
+        self.entries = idx.into_iter()
+            .map(|i| slots[i].take().expect("permutation")).collect();
     }
 
     /// Owner #16: schedule the recursive search on a worker
@@ -5120,6 +5137,7 @@ impl Files {
         if self.selection.is_empty() {
             self.anchor = None;
         }
+        self.entries_gen = self.entries_gen.wrapping_add(1);
     }
 
     fn save_meta(&self) {
@@ -5816,42 +5834,76 @@ impl Files {
         self.sb_max = max_scroll;
         self.scroll_target = self.scroll_target.clamp(0, max_scroll);
         self.scroll = self.scroll.clamp(0, max_scroll);
-        let order = self.display_order();
+        // R9: bands only for rows near the viewport
+        // (one row of margin). Building a band + cell Vec
+        // for EVERY row of a 5,000-file folder on every
+        // draw frame was the large-folder scroll cost;
+        // push_row_specs/paint only ever use visible
+        // bands. The walk itself is now allocation-free
+        // (cached order/labels).
+        let (order, labels) = self.display_order_cached();
+        let vis_top = gy0 + self.scroll - cell_h;
+        let vis_bottom = h - 36 + self.scroll + cell_h;
         let mut bands: Vec<RowBand> = Vec::new();
         let mut row_y = gy0;
         let mut col = 0i32;
-        let mut last_group = String::new();
+        let mut last_group = "";
         let mut cells: Vec<(usize, i32)> = Vec::new();
         let mut cells_first_pos = 0usize;
         let mut cells_y = gy0;
+        let mut row_open = false;
         for (pos, &i) in order.iter().enumerate() {
             if self.group.is_some() {
-                let g = self.group_label(&self.entries[i]);
+                let g = labels[i].as_str();
                 if g != last_group {
-                    if !cells.is_empty() {
-                        bands.push(RowBand { id: 1_000 + cells_first_pos as u64, y_abs: cells_y, h: cell_h, kind: RowKind::Icon(std::mem::take(&mut cells)) });
+                    if row_open {
+                        if cells_y + cell_h > vis_top && cells_y < vis_bottom {
+                            bands.push(RowBand { id: 1_000 + cells_first_pos as u64, y_abs: cells_y, h: cell_h, kind: RowKind::Icon(std::mem::take(&mut cells)) });
+                        } else {
+                            cells.clear();
+                        }
                         row_y += cell_h;
                         col = 0;
+                        row_open = false;
                     }
-                    bands.push(RowBand { id: 100_000 + pos as u64, y_abs: row_y, h: m.menu_item_height, kind: RowKind::Header(g.clone(), false) });
+                    if row_y + m.menu_item_height > vis_top && row_y < vis_bottom {
+                        bands.push(RowBand { id: 100_000 + pos as u64, y_abs: row_y, h: m.menu_item_height, kind: RowKind::Header(g.to_string(), false) });
+                    }
                     row_y += m.menu_item_height;
                     last_group = g;
                 }
             }
-            if cells.is_empty() {
+            if !row_open {
+                row_open = true;
                 cells_first_pos = pos;
                 cells_y = row_y;
             }
-            cells.push((i, gx0 + col * cell_w));
+            if cells_y + cell_h > vis_top && cells_y < vis_bottom {
+                cells.push((i, gx0 + col * cell_w));
+            }
             col += 1;
             if col >= cols {
-                bands.push(RowBand { id: 1_000 + cells_first_pos as u64, y_abs: cells_y, h: cell_h, kind: RowKind::Icon(std::mem::take(&mut cells)) });
+                if cells_y + cell_h > vis_top && cells_y < vis_bottom {
+                    bands.push(RowBand { id: 1_000 + cells_first_pos as u64, y_abs: cells_y, h: cell_h, kind: RowKind::Icon(std::mem::take(&mut cells)) });
+                } else {
+                    cells.clear();
+                }
                 col = 0;
                 row_y += cell_h;
+                row_open = false;
             }
         }
-        if !cells.is_empty() {
+        if row_open && cells_y + cell_h > vis_top && cells_y < vis_bottom {
             bands.push(RowBand { id: 1_000 + cells_first_pos as u64, y_abs: cells_y, h: cell_h, kind: RowKind::Icon(cells) });
+        }
+        // Grouped content is taller than rows_total*cell_h
+        // (headers); the old sb_max stranded the last
+        // group below the scroll range.
+        let total_h = if row_open { row_y + cell_h } else { row_y };
+        if self.group.is_some() {
+            self.sb_max = (total_h - gy0 - view_h).max(0);
+            self.scroll_target = self.scroll_target.clamp(0, self.sb_max);
+            self.scroll = self.scroll.clamp(0, self.sb_max);
         }
         // Scrollbar geometry (v0.0.8 tokens), as before.
         let show_sb = max_scroll > 0
@@ -5889,21 +5941,29 @@ impl Files {
     /// and group headers are row bands clipped under it.
     fn build_list_layout(&mut self, m: &markhor_theme::Metrics, w: i32, h: i32, sw: i32, gy0: i32) {
         let gx0 = sw + m.spacing_lg;
-        let order = self.display_order();
+        // R9: cached order/labels + visible bands only
+        // (see build_icon_layout).
+        let (order, labels) = self.display_order_cached();
         let row_h = file_row_geom(m).pitch;
+        let vis_top = gy0 + self.scroll - row_h;
+        let vis_bottom = h - 36 + self.scroll + row_h;
         let mut bands: Vec<RowBand> = Vec::new();
         let mut y = gy0 + 30;
-        let mut last_group = String::new();
+        let mut last_group = "";
         for (pos, &i) in order.iter().enumerate() {
             if self.group.is_some() {
-                let g = self.group_label(&self.entries[i]);
+                let g = labels[i].as_str();
                 if g != last_group {
-                    bands.push(RowBand { id: 200_000 + pos as u64, y_abs: y, h: 24, kind: RowKind::Header(g.clone(), true) });
+                    if y + 24 > vis_top && y < vis_bottom {
+                        bands.push(RowBand { id: 200_000 + pos as u64, y_abs: y, h: 24, kind: RowKind::Header(g.to_string(), true) });
+                    }
                     y += m.spacing_xl;
                     last_group = g;
                 }
             }
-            bands.push(RowBand { id: 2_000 + pos as u64, y_abs: y, h: row_h, kind: RowKind::List(i) });
+            if y + row_h > vis_top && y < vis_bottom {
+                bands.push(RowBand { id: 2_000 + pos as u64, y_abs: y, h: row_h, kind: RowKind::List(i) });
+            }
             y += row_h;
         }
         self.sb_max = (y - (h - 36)).max(0);
@@ -6152,8 +6212,19 @@ impl Files {
         let visible_rows = ((bottom - top) / file_row_geom(m).pitch).max(1) as usize;
         for (col_idx, (list_dir, selected_in_column, is_final)) in cols.into_iter().enumerate() {
             let x = gx0 + col_idx as i32 * (col_w + gap);
-            let entries = if is_final { self.entries.clone() } else { read_entries_for(&list_dir, self.show_hidden) };
-            let selected_row = selected_in_column.as_ref().and_then(|path| entries.iter().position(|e| &e.path == path));
+            // R9: final column borrows self.entries (was a
+            // full clone per frame); the node below stores
+            // only the visible slice.
+            let owned_entries;
+            let entries: &[Entry] = if is_final {
+                &self.entries
+            } else {
+                owned_entries = read_entries_for(&list_dir, self.show_hidden);
+                &owned_entries
+            };
+            // entries is the visible slice; selected_row is
+        // slice-relative, entry_idx adds start back.
+        let selected_row = selected_in_column.as_ref().and_then(|path| entries.iter().position(|e| &e.path == path));
             let start = match selected_row {
                 Some(row) if row >= visible_rows => row + 1 - visible_rows,
                 _ => 0,
@@ -6166,7 +6237,12 @@ impl Files {
             if is_final && entries.is_empty() {
                 v.str(&self.empty_label());
             }
-            for (entry_idx, e) in entries.iter().enumerate() {
+            // R9: hash only the visible window (+count);
+            // hashing every entry of a large folder per
+            // frame defeated the retained column node.
+            v.u64(entries.len() as u64);
+            for (entry_idx, e) in entries.iter().enumerate()
+                .skip(start).take(visible_rows + 1) {
                 Self::hash_entry(&mut v, e);
                 v.bool(self.favourites.contains(&e.path))
                     .str(&self.tags_for(&e.path).join(","));
@@ -6188,7 +6264,8 @@ impl Files {
                 kind: ContentKind::Column {
                     selected_in_column,
                     is_final,
-                    entries,
+                    entries: entries[start
+                        ..(start + visible_rows).min(entries.len())].to_vec(),
                     start,
                     visible_rows,
                     x,
@@ -6318,9 +6395,10 @@ impl Files {
             return;
         }
         let rg = file_row_geom(m);
-        for (visible_idx, (entry_idx, entry)) in entries.iter().enumerate().skip(start).take(visible_rows).enumerate() {
+        for (visible_idx, entry) in entries.iter().take(visible_rows).enumerate() {
+            let entry_idx = start + visible_idx;
             let y = top + visible_idx as i32 * rg.pitch;
-            let is_selected = selected_row == Some(entry_idx) || (is_final && self.selection.contains(&entry_idx));
+            let is_selected = selected_row == Some(visible_idx) || (is_final && self.selection.contains(&entry_idx));
             if is_selected {
                 markhor_render::fill_rounded(ctx, x as f64, y as f64, col_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
             }
@@ -8265,6 +8343,7 @@ impl Files {
                         let prev_selected: Vec<PathBuf> = self.selected_paths();
                         self.entries = paths.into_iter().map(Self::entry_for).collect();
                         self.sort_entries();
+                        self.entries_gen = self.entries_gen.wrapping_add(1);
                         self.selection = prev_selected.iter()
                             .filter_map(|p| self.entries.iter().position(|e| &e.path == p))
                             .collect();
@@ -9812,6 +9891,35 @@ impl Files {
         idx
     }
 
+    /// R9: cached display order + group labels. Layout
+    /// runs every draw frame; rebuilding the order (and,
+    /// grouped, a label String per entry + a sort) per
+    /// frame made a 5,000-file folder pay O(n log n)
+    /// allocations to scroll one notch.
+    fn display_order_cached(&mut self)
+        -> (std::rc::Rc<Vec<usize>>, std::rc::Rc<Vec<String>>)
+    {
+        if let Some((gen, group, order, labels)) = &self.order_cache {
+            if *gen == self.entries_gen && *group == self.group {
+                return (order.clone(), labels.clone());
+            }
+        }
+        let labels: Vec<String> = if self.group.is_some() {
+            self.entries.iter().map(|e| self.group_label(e)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut idx: Vec<usize> = (0..self.entries.len()).collect();
+        if self.group.is_some() {
+            idx.sort_by(|a, b| labels[*a].cmp(&labels[*b]));
+        }
+        let order = std::rc::Rc::new(idx);
+        let labels = std::rc::Rc::new(labels);
+        self.order_cache = Some((self.entries_gen, self.group,
+            order.clone(), labels.clone()));
+        (order, labels)
+    }
+
     // ---- menu bar publish ----
     fn build_menus(&self) -> markhor_appkit::appmenu::Menus {
         // The panel owns the app menu (About/Hide/Quit) and the
@@ -10637,6 +10745,8 @@ fn main() {
         dir: active_tab.dir.clone(),
         in_trash: active_tab.in_trash,
         entries: Vec::new(),
+        entries_gen: 0,
+        order_cache: None,
         selected: None,
         sidebar_w,
         dragging_divider: false,

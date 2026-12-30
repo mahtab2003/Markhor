@@ -108,6 +108,18 @@ struct Settings {
     /// change without a band repainting — page/theme/size/
     /// config changes all repaint bands).
     content_hits: Vec<Hit>,
+    /// R9: unclamped content hits (content coords) from
+    /// the last content paint. Scroll frames move the
+    /// cached full-height raster without repainting, so
+    /// hits are re-clamped from these every draw.
+    content_hits_raw: Vec<Hit>,
+    /// R9: this frame's content node is the full-height
+    /// clipped raster (vs the old viewport node for
+    /// pages taller than the raster cap).
+    content_full: bool,
+    content_node_h: i32,
+    /// R9: modal-list prewarm deferred past first paint.
+    prewarm_at: Option<std::time::Instant>,
     /// Per-content-band repaint counters + a whole-content
     /// epoch; band versions hash both.
     band_epochs: Vec<u64>,
@@ -315,6 +327,10 @@ struct Settings {
     luks_pw: String,
     luks_pw_c: usize,
     host_geom_last: std::collections::HashMap<String, (i32, i32)>,
+    /// R9: geometry-log throttle (scroll bursts owed a
+    /// settled log, not 127 lines per wheel frame).
+    geom_log_at: Option<std::time::Instant>,
+    geom_pending: bool,
     motion_start: std::time::Instant,
     mouse_test: Option<(i32, i32, i32, i32)>,
     mouse_pos: Option<(i32, i32)>,
@@ -6689,7 +6705,12 @@ impl Settings {
                     || prev.storage_hash != storage_hash
                     || prev.notif_scroll != self.notif_scroll
                     || prev.wp_state != self.wp_state_string()
-                    || prev.content_scroll != self.content_scroll
+                    // R9: scroll alone must not bump the
+                    // epoch when the full-height raster is
+                    // in use (it moves, not repaints);
+                    // tall-page fallback still repaints.
+                    || (prev.content_scroll != self.content_scroll
+                        && self.content_h > 6000)
                     || prev.te_state != self.te_state_string()
                     || prev.host_epoch != self.host_epoch
                     || prev.modal_open != self.modal.is_some()
@@ -6884,6 +6905,28 @@ impl Settings {
                 }),
             ));
         }
+        // R9 scroll: ONE full-height content raster
+        // (backdrop + rows) clipped to the card viewport
+        // and MOVED under scroll — the scene recomposites
+        // the cached raster, the page painter (Pango for
+        // every row, config reads, geometry logs) no
+        // longer runs per wheel tick. Measured before:
+        // 1,140 ms Settings CPU for 40 wheel clicks
+        // (debug, comp-off). Pages taller than the cap
+        // keep the old viewport node.
+        const CONTENT_RASTER_CAP: i32 = 6000;
+        self.content_full = self.content_h <= CONTENT_RASTER_CAP;
+        self.content_node_h = if self.content_full {
+            self.content_h.max(vp.card_h)
+        } else {
+            vp.card_h
+        };
+        let content_y = if self.content_full {
+            vp.offset - self.content_scroll + page_dy
+        } else {
+            vp.card_y + page_dy
+        };
+        let content_clip = Bounds::new(swd, vp.card_y, (w - swd).max(0), vp.card_h);
         {
             // Grouped-card backdrop (node 1999): cards
             // + separators under the content rows,
@@ -6892,28 +6935,41 @@ impl Settings {
             let ranges = if self.group_page == self.page {
                 self.group_ranges.clone()
             } else { Vec::new() };
-            let (scroll, off) = (self.content_scroll, vp.offset);
+            let (scroll, off, full) = (self.content_scroll, vp.offset, self.content_full);
             let version = common(&move |v: &mut VersionBuilder| {
-                v.i32(scroll).i32(off);
+                if !full {
+                    v.i32(scroll).i32(off);
+                }
                 for (top, bottom, seps) in &ranges {
                     v.i32(*top).i32(*bottom);
                     for sep in seps { v.i32(*sep); }
                 }
             });
-            specs.push(NodeSpec::new(1999,
-                Bounds::new(swd, vp.card_y + page_dy, w - swd, vp.card_h),
-                version).with_opacity(page_alpha));
+            let mut spec = NodeSpec::new(1999,
+                Bounds::new(swd, content_y, (w - swd).max(0), self.content_node_h),
+                version).with_opacity(page_alpha);
+            if self.content_full {
+                spec = spec.with_clip(content_clip);
+            }
+            specs.push(spec);
         }
         {
             let (page, epoch, band_epoch) = (self.page.clone(),
                 self.content_epoch, self.band_epochs[0]);
-            let (scroll, off) = (self.content_scroll, vp.offset);
+            let (scroll, off, full) = (self.content_scroll, vp.offset, self.content_full);
             let version = common(&move |v: &mut VersionBuilder| {
-                v.str(&page).u64(epoch).u64(band_epoch).i32(scroll).i32(off);
+                v.str(&page).u64(epoch).u64(band_epoch);
+                if !full {
+                    v.i32(scroll).i32(off);
+                }
             });
-            specs.push(NodeSpec::new(2000,
-                Bounds::new(swd, vp.card_y + page_dy, w - swd, vp.card_h),
-                version).with_opacity(page_alpha));
+            let mut spec = NodeSpec::new(2000,
+                Bounds::new(swd, content_y, (w - swd).max(0), self.content_node_h),
+                version).with_opacity(page_alpha);
+            if self.content_full {
+                spec = spec.with_clip(content_clip);
+            }
+            specs.push(spec);
         }
         // v0.0.153 content scrollbar thumb (node 13);
         // v0.0.224 drag/track wired + paint gated on
@@ -6980,7 +7036,16 @@ impl Settings {
                     }
                 }
             });
-            specs.push(NodeSpec::new(21, Bounds::new(0, 0, w, h), version));
+            // R9: no full-window transparent focus node
+            // when nothing is focused (it recomposited
+            // over every scroll damage rect); when
+            // focused, bounds are the ring rect.
+            if let Some((x, y, w2, h2)) = rect {
+                let i = m.focus_ring_inset;
+                specs.push(NodeSpec::new(21,
+                    Bounds::new((x - i).max(0), (y - i).max(0),
+                        w2 + 2 * i, h2 + 2 * i), version));
+            }
         }
         // v0.0.212 selection modal overlay: painted
         // last, version hashes the whole modal state
@@ -7007,13 +7072,36 @@ impl Settings {
         }
 
         self.content_painted = false;
+        let specs_ms = draw_started.elapsed().as_millis();
+        // R9: block-diff present (full-window clone +
+        // pixel diff every frame) only while an entrance
+        // fade is running; settled frames present the
+        // scene damage rects directly. Scroll frames
+        // were paying ~20 ms debug for clone+diff of a
+        // 920x680 window to move a cached raster.
+        let fading = page_alpha < 1.0 || page_dy != 0
+            || modal_alpha < 1.0 || self.switch_anim.is_some();
         let mut scene = std::mem::take(&mut self.scene);
-        scene.frame_present_changed_begin();
+        if fading {
+            scene.frame_present_changed_begin();
+        }
         let mut stats = scene.frame_to_surface(w, h, &specs, &mut |id, ctx, nw, nh| {
             self.paint_node(id, ctx, nw, nh, &m, &t);
         });
-        scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
+        if fading {
+            scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
+        } else {
+            scene.frame_finish(&self.conn, self.win, &stats);
+        }
         self.scene = scene;
+        // R9: scroll frames move the cached raster
+        // without painting; hits + geometry log follow
+        // the scroll from the raw rects.
+        if !self.content_painted && !self.content_hits_raw.is_empty() {
+            self.content_hits = self.clamp_content_hits(&vp);
+            let page_id = self.page.clone();
+            self.log_host_geom(&page_id, vp.offset);
+        }
         // The new page's bands rasterise on this first frame;
         // the transition clock starts when it lands.
         if page_just_started {
@@ -7052,7 +7140,12 @@ impl Settings {
             let _ = std::io::stdout().flush();
             self.frame_us.clear();
         }
-        if self.groups_dirty && !self.in_redraw {
+        // R9: first paint of a taller page learns the
+        // real content height; repaint once at the
+        // full raster height so no row is clipped.
+        let content_grew = self.content_full
+            && self.content_h > self.content_node_h;
+        if (self.groups_dirty || content_grew) && !self.in_redraw {
             // Backdrop ranges were collected during this
             // frame's content paint; repaint once so the
             // cards land under the rows they belong to
@@ -7068,8 +7161,63 @@ impl Settings {
                 .unwrap_or(true)
         {
             self.draw_log_at = Some(std::time::Instant::now());
-            println!("SETTINGS_DRAW_MS page={} ms={} scroll={}",
-                     self.page, draw_ms, self.content_scroll);
+            println!("SETTINGS_DRAW_MS page={} ms={} specs_ms={} scroll={} painted={} full={} node_h={} epoch={}",
+                     self.page, draw_ms, specs_ms, self.content_scroll,
+                     self.content_painted as u8,
+                     self.content_full as u8,
+                     self.content_node_h, self.content_epoch);
+        }
+    }
+
+    /// R9: clamp raw content hits to the card viewport
+    /// at the current scroll (a row scrolled out of the
+    /// card can never steal a click above/below it).
+    fn clamp_content_hits(&self, vp: &ContentViewport) -> Vec<Hit> {
+        let mut clamped = Vec::with_capacity(self.content_hits_raw.len());
+        for hh in &self.content_hits_raw {
+            let mut hh = hh.clone();
+            hh.y += vp.offset - self.content_scroll;
+            let top = hh.y.max(vp.card_y);
+            let bottom = (hh.y + hh.h).min(vp.card_y + vp.card_h);
+            if bottom > top {
+                hh.h = bottom - top;
+                hh.y = top;
+                clamped.push(hh);
+            }
+        }
+        clamped
+    }
+
+    /// v0.0.231 host-control geometry log (proof clicks;
+    /// unclamped window centres so below-fold controls
+    /// can be scrolled into view). R9: one batched write
+    /// per frame — the old per-hit println+flush ran ~50
+    /// flushes per scroll frame.
+    fn log_host_geom(&mut self, page_id: &str, offset: i32) {
+        // R9: at most ~7 logs/s during a scroll burst;
+        // the loop flushes the settled position.
+        if self.geom_log_at
+            .map(|at| at.elapsed().as_millis() < 150).unwrap_or(false) {
+            self.geom_pending = true;
+            return;
+        }
+        self.geom_log_at = Some(std::time::Instant::now());
+        self.geom_pending = false;
+        let mut out = String::new();
+        for hit in &self.content_hits_raw {
+            let centre = (hit.x + hit.w / 2,
+                hit.y + hit.h / 2 + offset - self.content_scroll);
+            if self.host_geom_last.get(&hit.action) != Some(&centre) {
+                self.host_geom_last.insert(hit.action.clone(), centre);
+                out.push_str(&format!(
+                    "SETTINGS_HOST_GEOM page={} action={} cx={} cy={}\n",
+                    page_id, hit.action, centre.0, centre.1));
+            }
+        }
+        if !out.is_empty() {
+            print!("{}", out);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
         }
     }
 
@@ -7300,7 +7448,11 @@ impl Settings {
                         let y1 = (hit.y as f64 + hit.h as f64 + i)
                             .min(self.h as f64 - 1.0);
                         if x1 > x0 && y1 > y0 {
-                            markhor_render::stroke_rounded(ctx, x0, y0,
+                            // R9: raster origin is the ring
+                            // rect, not the window.
+                            let (ox, oy) = ((hit.x as f64 - i).max(0.0),
+                                            (hit.y as f64 - i).max(0.0));
+                            markhor_render::stroke_rounded(ctx, x0 - ox, y0 - oy,
                                 x1 - x0, y1 - y0, m.control_radius + i,
                                 t.colors.c(&t.colors.accent), m.focus_ring_width);
                         }
@@ -7341,8 +7493,13 @@ impl Settings {
                 let vp = content_viewport(self.w, self.h, swd, m);
                 ctx.rectangle(0.0, 0.0, nw as f64, nh as f64);
                 ctx.clip();
-                ctx.translate(-(swd as f64),
-                    -((vp.card_y + self.content_scroll - vp.offset) as f64));
+                // R9 full raster: raster y == content y.
+                if self.content_full {
+                    ctx.translate(-(swd as f64), 0.0);
+                } else {
+                    ctx.translate(-(swd as f64),
+                        -((vp.card_y + self.content_scroll - vp.offset) as f64));
+                }
                 let (cx, cw) = content_column(self.w, swd, m);
                 let pad = m.grouped_card_inset.max(0);
                 if self.group_page == self.page {
@@ -7435,16 +7592,25 @@ impl Settings {
                 let _ = id;
                 ctx.rectangle(0.0, 0.0, nw as f64, nh as f64);
                 ctx.clip();
-                ctx.translate(-(swd as f64),
-                    -((by + self.content_scroll - vp.offset) as f64));
+                if self.content_full {
+                    ctx.translate(-(swd as f64), 0.0);
+                } else {
+                    ctx.translate(-(swd as f64),
+                        -((by + self.content_scroll - vp.offset) as f64));
+                }
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
                 // This band in content coords (the translate
                 // above, inverted): painters may skip work
-                // wholly outside it.
-                self.paint_band = Some((by + self.content_scroll - vp.offset,
-                                        by + self.content_scroll - vp.offset + nh));
+                // wholly outside it. R9 full raster paints
+                // every row once (band = whole page).
+                self.paint_band = if self.content_full {
+                    None
+                } else {
+                    Some((by + self.content_scroll - vp.offset,
+                          by + self.content_scroll - vp.offset + nh))
+                };
                 let first = !self.content_painted;
                 self.content_painted = true;
                 if first {
@@ -7506,53 +7672,12 @@ impl Settings {
                     }
                 }
                 if first {
-                    // v0.0.231: host-control geometry log
-                    // (proof clicks; unclamped window
-                    // centres so below-fold controls can
-                    // be scrolled into view).
-                    if true { // v0.0.232: geometry log on all pages
-                        for hit in &self.hits {
-                            // v0.0.232: every control's geometry
-                            // (proof clicks on thin pages too).
-                            if true {
-                                let centre = (
-                                    hit.x + hit.w / 2,
-                                    hit.y + hit.h / 2
-                                        + vp.offset - self.content_scroll);
-                                if self.host_geom_last.get(&hit.action)
-                                    != Some(&centre)
-                                {
-                                    self.host_geom_last.insert(
-                                        hit.action.clone(), centre);
-                                    println!(
-                                        "SETTINGS_HOST_GEOM page={} action={} cx={} cy={}",
-                                        page_id, hit.action,
-                                        centre.0, centre.1);
-                                    use std::io::Write;
-                                    let _ = std::io::stdout().flush();
-                                }
-                            }
-                        }
-                    }
                     let hits = std::mem::take(&mut self.hits);
+                    self.content_hits_raw = hits.clone();
+                    self.log_host_geom(&page_id, vp.offset);
                     self.content_h = hits.iter().map(|hh| hh.y + hh.h).max()
                         .unwrap_or(0).max(self.content_bottom) + m.spacing_lg;
-                    // Hits follow paint (offset - scroll)
-                    // and clamp to the card viewport: a
-                    // row scrolled out of the card can
-                    // never steal a click above/below it.
-                    let mut clamped = Vec::with_capacity(hits.len());
-                    for mut hh in hits {
-                        hh.y += vp.offset - self.content_scroll;
-                        let top = hh.y.max(vp.card_y);
-                        let bottom = (hh.y + hh.h).min(vp.card_y + vp.card_h);
-                        if bottom > top {
-                            hh.h = bottom - top;
-                            hh.y = top;
-                            clamped.push(hh);
-                        }
-                    }
-                    self.content_hits = clamped;
+                    self.content_hits = self.clamp_content_hits(&vp);
                 } else {
                     self.hits.clear();
                 }
@@ -21502,6 +21627,10 @@ fn main() {
         applied_cursor: String::new(),
         scene: markhor_render::scene::Scene::new(),
         content_hits: Vec::new(),
+        content_hits_raw: Vec::new(),
+        content_full: false,
+        content_node_h: 0,
+        prewarm_at: None,
         band_epochs: Vec::new(),
         content_epoch: 0,
         prev_snap: None,
@@ -21581,6 +21710,8 @@ fn main() {
         disk_label: String::new(), disk_label_c: 0,
         luks_pw: String::new(), luks_pw_c: 0,
         host_geom_last: std::collections::HashMap::new(),
+        geom_log_at: None,
+        geom_pending: false,
         motion_start: std::time::Instant::now(),
         mouse_test: None, mouse_pos: None, mouse_speed: 0.0, mouse_last: None,
         wifi_cache: None, bt_cache: None, disks_cache: None,
@@ -21594,11 +21725,13 @@ fn main() {
         wp_sources: Vec::new(), paint_band: None,
         modal_icons: None, page_anim: None, modal_anim: None, switch_anim: None, switch_seen: std::collections::HashMap::new(),
     };
-    // Prewarm modal lists off-thread so first open is
-    // already cached (fc-list alone is ~1.8 s).
-    let _ = settings.font_list();
-    let _ = settings.icon_list("");
-    let _ = settings.cursor_list();
+    // R9: modal-list prewarm (fc-list alone ~1.8 s of
+    // worker CPU) used to start BEFORE first paint and
+    // compete with it — Settings launch measured
+    // 724 ms comp-off / 1,146 ms comp-on (debug), 4-5x
+    // every other app. First paint + READY first; the
+    // loop prewarms 8 s later, still long before a
+    // user opens a font/icon/cursor modal.
     settings.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![("Check for Updates".into(), "update:check".into()), ("Open Markhor Store".into(), "update:store".into())]),
@@ -21609,11 +21742,29 @@ fn main() {
     markhor_appkit::appmenu::publish(&settings.conn, settings.win, &menubar);
     println!("SETTINGS_READY");
     markhor_core::log("markhor-settings", "SETTINGS_READY");
+    settings.prewarm_at = Some(std::time::Instant::now()
+        + std::time::Duration::from_millis(8000));
 
     let mut queued_event: Option<Event> = None;
     loop {
         if settings.theme.poll() {
             settings.draw();
+        }
+        if settings.prewarm_at
+            .map(|at| std::time::Instant::now() >= at).unwrap_or(false) {
+            settings.prewarm_at = None;
+            let _ = settings.font_list();
+            let _ = settings.icon_list("");
+            let _ = settings.cursor_list();
+        }
+        if settings.geom_pending
+            && settings.last_content_scroll.elapsed().as_millis() >= 150 {
+            let m = settings.theme.metrics.clone();
+            let swd = settings.eff_sidebar_w(&m);
+            let vp = content_viewport(settings.w, settings.h, swd, &m);
+            let page_id = settings.page.clone();
+            settings.geom_log_at = None;
+            settings.log_host_geom(&page_id, vp.offset);
         }
         // v0.0.214: motion preview / display revert
         // countdown / Date & Time clock.

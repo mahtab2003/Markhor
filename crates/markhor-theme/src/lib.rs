@@ -2961,6 +2961,39 @@ mod tests {
     }
 
     #[test]
+    fn shipped_theme_presets_meet_wcag_aa() {
+        // R9: the assets/themes presets were outside the
+        // builtin AA test — Sahara secondary text was
+        // 3.96:1 and accent 3.21:1 on its background.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/themes");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("themes dir") {
+            let path = entry.expect("entry").path();
+            if path.extension().map(|e| e != "toml").unwrap_or(true) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("theme file");
+            let get = |key: &str| -> String {
+                text.lines()
+                    .filter_map(|l| l.split_once('='))
+                    .find(|(k, _)| k.trim() == key)
+                    .map(|(_, v)| v.trim().trim_matches('"').to_string())
+                    .unwrap_or_else(|| panic!("{path:?} missing {key}"))
+            };
+            for fg_key in ["text", "text_secondary", "accent"] {
+                for bg_key in ["background", "surface", "menu_background"] {
+                    let r = contrast_ratio(&get(fg_key), &get(bg_key));
+                    assert!(r >= 4.5,
+                        "{path:?} {fg_key} on {bg_key} = {r:.2}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 4, "expected shipped presets, got {checked}");
+    }
+
+    #[test]
     fn reduced_motion_crossfades_entrances_only() {
         let mut m = Metrics::default();
         assert_eq!(m.crossfade_ms(), 0);

@@ -3088,9 +3088,11 @@ impl Player {
                     .unwrap_or_else(|| vec![first]);
                 self.panel = None;
                 let mut first_src: Option<String> = None;
+                let mut seen: std::collections::HashSet<String> =
+                    self.playlist.iter().cloned().collect();
                 for path in &paths {
                     let src = path.to_string_lossy().to_string();
-                    if !self.playlist.contains(&src) {
+                    if seen.insert(src.clone()) {
                         self.playlist.push(src.clone());
                     }
                     if first_src.is_none() {
@@ -3111,17 +3113,16 @@ impl Player {
         }
     }
 
-    /// R7: files dropped on Player join the playlist and
-    /// the first plays (folders contribute their media
-    /// files, shallow). Non-media drops are refused in
-    /// status, never silently swallowed.
-    fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+    /// R9: expand files/folders to sorted media paths
+    /// (folders shallow), shared by drop + CLI folder arg
+    /// (a folder argument was silently ignored before).
+    fn expand_media_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
         const EXTS: &[&str] = &["mp4","mkv","webm","mov","avi","mpeg","mpg",
             "ogv","m4v","mp3","flac","ogg","wav","m4a"];
         let is_media = |p: &std::path::Path| p.extension()
             .map(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))).unwrap_or(false);
         let mut media: Vec<String> = Vec::new();
-        for p in &paths {
+        for p in paths {
             if p.is_dir() {
                 if let Ok(rd) = std::fs::read_dir(p) {
                     let mut inner: Vec<_> = rd.flatten().map(|e| e.path())
@@ -3133,14 +3134,27 @@ impl Player {
                 media.push(p.to_string_lossy().to_string());
             }
         }
+        media
+    }
+
+    /// R7: files dropped on Player join the playlist and
+    /// the first plays (folders contribute their media
+    /// files, shallow). Non-media drops are refused in
+    /// status, never silently swallowed.
+    fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        let media = Self::expand_media_paths(&paths);
         println!("PLAYER_XDND_DROPPED paths={} media={}", paths.len(), media.len());
         if media.is_empty() {
             self.status = "That drop had no media files".into();
             self.draw();
             return;
         }
+        // R9: set dedup (contains-per-item was O(n^2)
+        // queueing a large folder).
+        let mut seen: std::collections::HashSet<String> =
+            self.playlist.iter().cloned().collect();
         for src in &media {
-            if !self.playlist.contains(src) { self.playlist.push(src.clone()); }
+            if seen.insert(src.clone()) { self.playlist.push(src.clone()); }
         }
         let first = media[0].clone();
         self.current = self.playlist.iter().position(|x| x == &first);
@@ -3808,6 +3822,15 @@ fn main() {
     let src_arg = args.get(1).cloned().filter(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.starts_with("file://") || std::path::Path::new(a).is_file()
     });
+    // R9: a folder argument queues its media (sorted)
+    // and opens the first, like a drop — it was
+    // silently ignored, leaving an empty Up Next.
+    let folder_media: Vec<String> = match args.get(1) {
+        Some(a) if std::path::Path::new(a).is_dir() => {
+            Player::expand_media_paths(&[std::path::PathBuf::from(a)])
+        }
+        _ => Vec::new(),
+    };
     let (conn, win, w, h) = markhor_appkit::open_window_sized("markhor-player", "Player", "MARKHOR_PLAYER_GEOMETRY", (110, 50, 940, 740), window_size());
     let theme = LiveTheme::new();
     let backend = backend_name();
@@ -3918,6 +3941,23 @@ fn main() {
     app.fetch_outputs();
     if let Some(src) = &src_arg {
         app.open_source(src, false);
+    } else if !folder_media.is_empty() {
+        let mut seen: std::collections::HashSet<String> =
+            app.playlist.iter().cloned().collect();
+        for src in &folder_media {
+            if seen.insert(src.clone()) {
+                app.playlist.push(src.clone());
+            }
+        }
+        let first = folder_media[0].clone();
+        app.current = app.playlist.iter().position(|x| x == &first);
+        app.path_text = first.clone();
+        app.path_c = app.path_text.len();
+        app.status = format!("Queued {} from folder", folder_media.len());
+        println!("PLAYER_FOLDER_QUEUED count={} playlist={}",
+            folder_media.len(), app.playlist.len());
+        app.save();
+        app.open_source(&first, false);
     }
     app.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![

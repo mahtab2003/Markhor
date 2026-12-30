@@ -832,6 +832,11 @@ impl Maps {
         if self.tile_surfaces.contains_key(&key) {
             return;
         }
+        // R9 bound: panning retained every tile surface
+        // (256x256 each) for the process lifetime.
+        if self.tile_surfaces.len() >= 384 {
+            self.tile_surfaces.clear();
+        }
         let path = tile_path_t(&self.map_type.clone(), z, x, y);
         let kind = self.map_type.clone();
         if path.exists() {

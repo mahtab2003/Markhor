@@ -1705,6 +1705,10 @@ impl Weather {
     /// thread (PNG magic checked before caching, so an error
     /// page can never become a "tile"). Offline: honest None.
     fn ensure_tile(&mut self, key: TileKey) {
+        // R9 bound: radar tiles retained without limit.
+        if self.tiles.len() >= 256 {
+            self.tiles.clear();
+        }
         if self.tiles.contains_key(&key) || self.tiles_pending.contains(&key) {
             return;
         }

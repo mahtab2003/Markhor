@@ -23553,3 +23553,85 @@ a full setup assistant (no account/network steps — the
 account already exists by then). Nothing installed on the
 owner's laptop or .67; no bump/release/announcement;
 X11 only.
+
+## Refinement R9 — performance + visual pixel audit (2026-12-30, dev, no bump)
+
+Measured first (debug binaries, Xvfb 1600x900, demo Alex,
+fresh profile, 5,000-file folder, 300-track Music library,
+300-clip Player folder; comp off and on; launch = spawn to
+first present, median of 3). Idle session: 220-230 ms CPU
+per 10 s, ~184 MB RSS, no RSS growth across launches +
+interactions + 5x Settings + 20 s idle. Menu/Dock/drag frame
+intervals were already at pace (Dock p95 19-33 ms). Real
+defects found and fixed:
+
+Music froze solid on a large library: draw() ran ffprobe
+synchronously for EVERY track on the UI thread (300 forks;
+0 frames in a 3.5 s scroll window). Tag probing is now a
+single background worker queue; rows show filenames until
+tags land, Albums/Artists/search fill in progressively, and
+playing a track still probes synchronously so unplayable
+files are refused honestly. After: 142-154 frames in the
+same scroll window, list usable immediately. The scan
+progress line also painted over the playlist form; layout
+now reserves its space and the count repaints live.
+
+Settings was the launch outlier (724 ms comp-off / 1,146 ms
+comp-on, 4-5x every other app): font/icon/cursor modal
+prewarm (fc-list alone ~1.8 s worker CPU) started before
+first paint. Prewarm now runs 8 s after READY; launch
+649 / 457 ms, CPU at 0.7 s 1,710 -> 570 ms. Scroll repainted
+the whole page painter per wheel tick; content is now one
+full-height raster (scene gained clipped nodes) moved under
+scroll — scroll frames log painted=0, presents 720 -> 44
+per 40 notches (settled frames present damage rects, not a
+full-window clone+diff), geometry log batched + throttled
+with a settled flush, focus ring no longer a full-window
+transparent node. Scroll CPU in debug is ~unchanged
+(~1.2-1.3 s/40 notches; composite+present bound), stated
+plainly rather than claimed as a win.
+
+Minder large folders: layout built a band + cell Vec for
+every row every frame and rebuilt display order/group
+labels (sort + a String per entry grouped) per frame; sort
+allocated lowercase keys per comparison; column view cloned
+and hashed every entry per frame. Now visible bands only,
+cached order/labels keyed by entries generation, cached
+sort keys, visible-slice column nodes. Grouped icon view
+also stranded the last group (sb_max ignored header
+height). Big-folder scroll CPU was already paint-bound;
+no CPU win claimed, allocation churn removed.
+
+Player: a folder argument was silently ignored (empty Up
+Next); it now queues sorted media and opens the first, like
+a drop (verified Up Next 300, wheel scroll offset 0 -> 60).
+Bulk playlist dedup is set-based (was O(n^2) contains).
+
+Memory over time: Preview image surfaces, Maps tiles,
+Weather tiles and the render IconCache base cache were
+unbounded for the process lifetime; all now capped
+(12 / 384 / 256 / 512, whole-clear like the existing scaled
+cache).
+
+Visual/contrast: Sahara preset failed WCAG AA (secondary
+3.96:1, accent 3.21:1 on background) and sat outside the
+builtin AA test; colours darkened to >= 5.0:1 and a test
+now covers every shipped preset. Light/dark screenshots
+inspected: no overlap/clipping/stretch regressions; Music
+scan state, Settings Appearance, Minder grid, Player list
+all clean. Known visual gap left: Minder icon labels
+ellipsise to one line (file-0000...) where Finder wraps —
+noted, not changed this round. Music wheel also ignores
+the scroll-direction token Player/Files honour.
+
+Verified: 837 tests passed / 1 failed (same R6 read-only-dir
+test, untestable as root in this VM), 0 warnings, explicit
+workspace build. Audits privacy/hardcoded/settings-wiring/
+text-scale/spacing/card-padding OK. Screenshots:
+screenshots/refine-r9-20261230/ (20, light/dark x comp
+off/on). Gaps: debug/Xvfb/shared-host numbers only — no
+release-profile or real-hardware frame times; Settings
+scroll CPU and big-folder scroll CPU not improved in debug
+(composite/paint bound); no long-soak leak run beyond the
+RSS series + cache caps. Nothing installed on the owner's
+laptop or .67; no bump/release/announcement; X11 only.

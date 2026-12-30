@@ -36,3 +36,20 @@ all of debug/release x comp-off/on, median interval 16.6-16.7 ms,
 pointer lag ~0, comp-off PutImage 10.4-10.7 MB/s, settled = no
 frames (idle 2-4 jiffies/3 s). Icon sources were already cached
 (128 px); SVG was never the cause.
+
+## R9 measured pass (2026-12-30, debug, Xvfb 1600x900)
+
+Same-harness before/after, comp off/on, demo profile,
+5,000-file folder, 300-track library, 300-clip playlist.
+Idle session ~184 MB RSS, 220-230 ms CPU/10 s, no RSS
+growth across the run. Settings launch 724/1,146 ms ->
+649/457 ms (modal-list prewarm deferred past first paint).
+Music large-library scroll 0 frames (synchronous ffprobe
+per track on the UI thread) -> 142-154 frames (background
+tag worker). Settings scroll: page painter no longer runs
+per notch (full-height clipped raster moved under scroll;
+presents 720 -> 44 per 40 notches); debug scroll CPU
+~unchanged, composite/present bound. Player folder arg
+queues 300 and scrolls. Unbounded Preview/Maps/Weather/
+icon caches capped. Debug/shared-host figures only; not
+release or hardware claims. Detail in STATUS.md R9.

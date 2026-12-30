@@ -4109,6 +4109,16 @@ impl IconCache {
     }
 
     pub fn lookup(&mut self, name: &str) -> Option<&ImageSurface> {
+        // R9 bound: long-lived shell processes (Dock /
+        // launcher) retained every icon ever resolved;
+        // scaled variants were bounded, the base cache
+        // was not. Clearing whole is the scaled cache's
+        // existing policy.
+        if self.cache.len() >= 512 && !self.cache.contains_key(name) {
+            self.cache.clear();
+            self.trims.clear();
+            self.scaled.clear();
+        }
         if !self.cache.contains_key(name) {
             if self.decode_failed.get(name)
                 .map(|t| t.elapsed() < std::time::Duration::from_secs(30))

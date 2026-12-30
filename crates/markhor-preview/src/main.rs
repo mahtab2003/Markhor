@@ -927,6 +927,12 @@ impl Preview {
         } else {
             markhor_appkit::load_image_cached(&p, 2400)
         };
+        // R9 bound: full-size surfaces, browsing a large
+        // folder retained every image for the process
+        // lifetime (memory grew without limit).
+        if self.surface_cache.len() >= 12 {
+            self.surface_cache.clear();
+        }
         self.surface_cache.insert(p, v.clone());
         v
     }

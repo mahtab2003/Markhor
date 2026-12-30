@@ -1432,6 +1432,15 @@ struct Music {
     last_draw_s: i64,
     last_pos_s: i64,
     tags: std::collections::HashMap<PathBuf, Tags>,
+    /// R9: tag probing is async (one worker, ffprobe per
+    /// track off the UI thread). Before, draw() probed the
+    /// WHOLE library synchronously on first paint after a
+    /// scan — 300 tracks froze the window for seconds
+    /// (measured: 0 presents during a 3.5 s scroll).
+    tags_pending: std::collections::HashSet<PathBuf>,
+    tags_req: Option<std::sync::mpsc::Sender<PathBuf>>,
+    tags_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Tags)>>,
+    tags_log_done: bool,
     // Item I1/I3: context menu + the Play Next queue.
     eq_open: bool,
     eq_preset: String,
@@ -1509,13 +1518,48 @@ struct Music {
 }
 
 impl Music {
-    /// Tags for a track, probed once and cached for the process
-    /// lifetime (a rescan reuses the cache).
+    /// Tags for a track, cached for the process lifetime
+    /// (a rescan reuses the cache). R9: a cache miss queues
+    /// ONE background worker (sequential ffprobe, no thread
+    /// storm) and returns the unknown state — filename
+    /// title, playable assumed — so first paint after a
+    /// large scan never waits on hundreds of forks. The
+    /// real tags land via poll_workers and repaint.
     fn tags_for(&mut self, p: &PathBuf) -> Tags {
         if let Some(t) = self.tags.get(p) {
             return t.clone();
         }
+        if self.tags_pending.insert(p.clone()) {
+            if self.tags_req.is_none() {
+                let (req_tx, req_rx) = std::sync::mpsc::channel::<PathBuf>();
+                let (res_tx, res_rx) = std::sync::mpsc::channel::<(PathBuf, Tags)>();
+                std::thread::spawn(move || {
+                    while let Ok(path) = req_rx.recv() {
+                        let tags = probe_tags(&path);
+                        if res_tx.send((path, tags)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.tags_req = Some(req_tx);
+                self.tags_rx = Some(res_rx);
+            }
+            if let Some(tx) = &self.tags_req {
+                let _ = tx.send(p.clone());
+            }
+        }
+        Tags { playable: true, ..Tags::default() }
+    }
+
+    /// Synchronous probe for the one track the user just
+    /// asked to play: the unplayable refusal (S13-156)
+    /// must be honest before ffplay is handed the file.
+    fn tags_for_sync(&mut self, p: &PathBuf) -> Tags {
+        if let Some(t) = self.tags.get(p) {
+            return t.clone();
+        }
         let t = probe_tags(p);
+        self.tags_pending.remove(p);
         self.tags.insert(p.clone(), t.clone());
         t
     }
@@ -1643,6 +1687,24 @@ impl Music {
             while let Ok((path, art)) = rx.try_recv() {
                 self.art_cache.insert(path, art);
             }
+        }
+        // R9: landed tag probes repaint once per batch.
+        let mut landed = false;
+        if let Some(rx) = &self.tags_rx {
+            while let Ok((path, tags)) = rx.try_recv() {
+                self.tags_pending.remove(&path);
+                if !self.tags_log_done
+                    && self.library.first() == Some(&path) {
+                    self.tags_log_done = true;
+                    println!("MUSIC_TAGS title={:?} artist={:?} album={:?}",
+                        tags.title, tags.artist, tags.album);
+                }
+                self.tags.insert(path, tags);
+                landed = true;
+            }
+        }
+        if landed {
+            self.draw();
         }
     }
 
@@ -2067,7 +2129,7 @@ impl Music {
         // S13-156: never hand ffplay a file with no audio
         // stream and then auto-advance in silence -- stop,
         // name the problem, and stay on the track.
-        let playable = self.tags_for(path).playable;
+        let playable = self.tags_for_sync(path).playable;
         if let Some(reason) = unplayable_reason(path, playable) {
             self.player.stop();
             self.player.current = None;
@@ -2322,7 +2384,11 @@ impl Music {
                 m.music_eq_slider_height),
             shuffle_label_w, repeat_label_w, eq_label_w,
             preset_label_w,
-            sidebar_extra: sidebar_form_extra(sidebar_status_h, m.spacing_sm),
+            // R9: while a scan runs, reserve its progress
+            // row + Cancel button above the playlist form
+            // (they painted over the form/status before).
+            sidebar_extra: sidebar_form_extra(sidebar_status_h, m.spacing_sm)
+                + if self.scan_job.is_some() { 56 } else { 0 },
             sidebar_status_h,
         }
     }
@@ -2484,21 +2550,11 @@ impl Music {
         // scene bounds below already carry the
         // grown player bar at large text.
         self.layout = self.compute_layout(&m);
-        // Probe tags up front so the content/sidebar hashes
-        // below are stable within the frame (the body would
-        // otherwise fill the cache mid-paint and the next
-        // frame would repaint once for no visual change).
-        let mut all: Vec<PathBuf> = self.library.clone();
-        for pl in &self.playlists {
-            all.extend(pl.tracks.iter().cloned());
-        }
-        all.extend(self.up_next.iter().cloned());
-        if let Some(c) = &self.player.current {
-            all.push(c.clone());
-        }
-        for p in &all {
-            let _ = self.tags_for(p);
-        }
+        // R9: no whole-library tag probe here (it froze
+        // first paint after a scan for seconds). tags_for
+        // queues misses on the background worker; the
+        // fingerprint below hashes cached tags only, so a
+        // landed batch repaints exactly once.
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let gen = self.theme.generation;
         let sw = sidebar_w(&m).min(w);
@@ -2529,35 +2585,65 @@ impl Music {
             let ctl = self.ctl_fp(b);
             let playlists: Vec<String> = self.playlists.iter()
                 .map(|p| format!("{}|{}", p.name, p.tracks.len())).collect();
-            let up_next: Vec<String> = self.up_next.clone().iter()
-                .map(|p| self.display_for(p).0).collect();
+            let up_next_hash = {
+                let mut v = VersionBuilder::new();
+                for p in self.up_next.clone() {
+                    v.str(&p.to_string_lossy());
+                    if let Some(t) = self.tags.get(&p) {
+                        v.str(&t.title);
+                    }
+                }
+                v.finish()
+            };
             let side = (self.library.iter().filter(|p| !self.hidden.contains(p)).count(),
                 self.view.map(|i| i as i64).unwrap_or(-1), self.browse,
-                playlists.join(";"), up_next.join(";"),
+                playlists.join(";"), up_next_hash,
                 self.selected.is_some() && self.view.is_none(),
                 self.f_new.clone(), self.f_new_c, self.focus == 1,
                 self.status.clone(), self.scroll_sub, sub_sb_shown,
-                self.scroll_queue, queue_sb_shown);
+                self.scroll_queue, queue_sb_shown,
+                // R9: scan progress is painted in this
+                // node; hash it or the count freezes.
+                self.scan_job.as_ref().map(|(pr, _, _)| *pr.lock().unwrap()));
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).u64(side.0 as u64).i64(side.1).u64(side.2 as u64)
-                    .str(&side.3).str(&side.4).bool(side.5).str(&side.6)
+                    .str(&side.3).u64(side.4).bool(side.5).str(&side.6)
                     .u64(side.7 as u64).bool(side.8).bool(caret && side.8)
                     .str(&side.9).i32(side.10).bool(side.11)
-                    .i32(side.12).bool(side.13);
+                    .i32(side.12).bool(side.13)
+                    .u64(side.14.map(|(f, d)| (f as u64) << 32 | d as u64).unwrap_or(0));
             }));
         }
         {
             let b = Bounds::new(sw, 0, (w - sw).max(0), (h - self.layout.bar_h).max(0));
             let ctl = self.ctl_fp(b);
-            let tracks: Vec<String> = self.view_tracks().iter()
-                .map(|p| {
-                    let (title, sub) = self.display_for(p);
-                    format!("{}|{}|{}", p.to_string_lossy(), title, sub)
-                }).collect();
-            let groups: Vec<String> = if self.view.is_none() && self.browse != 0 && self.group.is_none() {
-                self.groups().iter().map(|(n, c)| format!("{}|{}", n, c)).collect()
+            // R9: hash paths + cached tags directly; the
+            // old format!-per-track + join built one giant
+            // String per frame for a large library.
+            let view_tracks = self.view_tracks();
+            let tracks_hash = {
+                let mut v = VersionBuilder::new();
+                for p in &view_tracks {
+                    v.str(&p.to_string_lossy());
+                    match self.tags.get(p) {
+                        Some(t) => { v.str(&t.title).str(&t.artist).str(&t.album).bool(t.playable); }
+                        None => { v.str(""); }
+                    }
+                }
+                v.finish()
+            };
+            let tracks_len = view_tracks.len();
+            let groups: Vec<(String, usize)> = if self.view.is_none() && self.browse != 0 && self.group.is_none() {
+                self.groups()
             } else {
                 Vec::new()
+            };
+            let groups_hash = {
+                let mut v = VersionBuilder::new();
+                for (n, c) in &groups {
+                    v.str(n).u64(*c as u64);
+                }
+                v.finish()
             };
             // v0.0.68: the wheel/drag offset can never pass
             // the end of the list (a search or resize that
@@ -2565,7 +2651,7 @@ impl Music {
             let list_total = if self.view.is_none() && self.browse != 0 && self.group.is_none() {
                 groups.len()
             } else {
-                tracks.len()
+                tracks_len
             };
             let max_off = list_total.saturating_sub(list_visible_rows(h, self.layout.bar_h, &self.theme.metrics));
             if self.scroll > max_off as i32 {
@@ -2579,7 +2665,7 @@ impl Music {
                 self.view.and_then(|i| self.playlists.get(i)).map(|p| p.name.clone()).unwrap_or_default(),
                 self.browse, self.group.clone().unwrap_or_default(),
                 self.f_search.clone(), self.f_search_c, self.focus == 2,
-                self.scroll, tracks.join(";"), groups.join(";"),
+                self.scroll, tracks_hash, groups_hash,
                 self.selected.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                 self.player.current.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                 self.eq_open, self.eq_preset.clone(),
@@ -2589,7 +2675,7 @@ impl Music {
                 v.u64(ctl).i64(content.0).str(&content.1).u64(content.2 as u64)
                     .str(&content.3).str(&content.4).u64(content.5 as u64)
                     .bool(content.6).bool(caret && content.6).i32(content.7)
-                    .str(&content.8).str(&content.9).str(&content.10)
+                    .u64(content.8).u64(content.9).str(&content.10)
                     .str(&content.11).bool(content.12).str(&content.13)
                     .str(&content.14).bool(content.15);
             }));
@@ -3951,6 +4037,10 @@ fn main() {
         last_draw_s: 0,
         last_pos_s: -1,
         tags: std::collections::HashMap::new(),
+        tags_pending: std::collections::HashSet::new(),
+        tags_req: None,
+        tags_rx: None,
+        tags_log_done: false,
         menu,
         menu_track: None,
         menu_playlist: None,
@@ -3993,9 +4083,11 @@ fn main() {
         println!("MUSIC_ARG_OPEN inputs={}", arg_tracks.len());
         app.add_tracks(&arg_tracks, true, "cli-arg");
     }
+    // R9: queue the first track's probe; MUSIC_TAGS is
+    // logged when it lands (poll_workers), never blocking
+    // startup on ffprobe.
     if let Some(first) = app.library.first().cloned() {
-        let tg = app.tags_for(&first);
-        println!("MUSIC_TAGS title={:?} artist={:?} album={:?}", tg.title, tg.artist, tg.album);
+        let _ = app.tags_for(&first);
     }
         // Item N5: publish the global-menu tree to the panel.
     // Full menu bar (panel owns App/Window): File/Edit/View/
