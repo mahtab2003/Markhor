@@ -6096,9 +6096,15 @@ impl Wm {
                 self.ipc(&serde_json::json!({"cmd": "zoom"}));
             }
             "switch-window" | "switch-window-back" => {
-                let modifier = if mods & markhor_core::keybinds::MOD_SUPER != 0 {
-                    markhor_core::keybinds::MOD_SUPER
-                } else { markhor_core::keybinds::MOD_ALT };
+                // R31: a Ctrl-bound (or F-key-bound) switcher
+                // recorded Alt as its commit modifier, so
+                // releasing Ctrl never committed and the
+                // switcher hung until Esc/Return. Record the
+                // real chord modifier; 0 = none (F-key: commit
+                // on Return/click, Esc cancels).
+                use markhor_core::keybinds::*;
+                let modifier = [MOD_SUPER, MOD_ALT, MOD_CTRL]
+                    .into_iter().find(|m| mods & m != 0).unwrap_or(0);
                 self.open_switcher(action == "switch-window", modifier);
             }
             "close-window" => {
@@ -7246,6 +7252,17 @@ fn main() {
                     markhor_x11::set_cardinal(&wm.conn, wm.root, wm.atoms.markhor_damage_count, &[n as u32]);
                 }
             }
+            Event::MappingNotify(_) => {
+                // R31: keyboard layout changed (setxkbmap /
+                // Settings language switch). kb_keymap was
+                // loaded once and never invalidated, so grabs
+                // stayed on the old layout's keycodes and
+                // event matching used stale keysyms forever.
+                wm.kb_keymap.clear();
+                wm.load_keymap();
+                wm.grab_bindings();
+                markhor_core::log("markhor-wm", "KEYMAP_RELOADED layout change, bindings re-grabbed");
+            }
             Event::KeyPress(e) => {
                 // Item N8: dispatch through the configurable
                 // bindings table. The stored keysym is compared
@@ -7292,8 +7309,10 @@ fn main() {
                     let syms = wm.kb_keymap.get(&e.detail).cloned().unwrap_or_default();
                     let released_alt = syms.iter().any(|s| [0xffe9, 0xffea, 0xffe7, 0xffe8].contains(s));
                     let released_super = syms.iter().any(|s| [0xffeb, 0xffec].contains(s));
+                    let released_ctrl = syms.iter().any(|s| [0xffe3, 0xffe4].contains(s));
                     let want = sw.modifier;
                     if (want == markhor_core::keybinds::MOD_ALT && released_alt)
+                        || (want == markhor_core::keybinds::MOD_CTRL && released_ctrl)
                         || (want == markhor_core::keybinds::MOD_SUPER && released_super) {
                         wm.close_switcher(true);
                     }

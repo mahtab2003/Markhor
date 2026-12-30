@@ -3735,10 +3735,23 @@ pub mod keybinds {
             "bracketleft" => 0x5b,
             "bracketright" => 0x5d,
             "grave" => 0x60,
+            // R31: navigation/editing keys Settings capture
+            // could not name (format returned None, so the
+            // chord was refused as unusable).
+            "home" => 0xff50,
+            "end" => 0xff57,
+            "prior" | "pageup" | "page_up" => 0xff55,
+            "next" | "pagedown" | "page_down" => 0xff56,
+            "delete" | "del" => 0xffff,
+            "insert" | "ins" => 0xff63,
+            "print" | "printscreen" => 0xff61,
+            "pause" => 0xff13,
+            "menu" => 0xff67,
+            "backspace" => 0xff08,
             _ => {
                 if let Some(rest) = name.strip_prefix('f') {
                     if let Ok(n) = rest.parse::<u32>() {
-                        if (1..=12).contains(&n) {
+                        if (1..=24).contains(&n) {
                             return Some(0xffbd + n);
                         }
                     }
@@ -3775,7 +3788,19 @@ pub mod keybinds {
             0x5b => "bracketleft".into(),
             0x5d => "bracketright".into(),
             0x60 => "grave".into(),
-            0xffbe..=0xffc9 => format!("f{}", ks - 0xffbd),
+            0xff50 => "home".into(),
+            0xff57 => "end".into(),
+            0xff55 => "prior".into(),
+            0xff56 => "next".into(),
+            0xffff => "delete".into(),
+            0xff63 => "insert".into(),
+            0xff61 => "print".into(),
+            0xff13 => "pause".into(),
+            0xff67 => "menu".into(),
+            0xff08 => "backspace".into(),
+            // F1..F12 are 0xffbe..=0xffc9, F13..F24
+            // 0xffca..=0xffd5 (keysymdef.h, contiguous).
+            0xffbe..=0xffd5 => format!("f{}", ks - 0xffbd),
             0x21..=0x7e => ((ks as u8) as char).to_string(),
             _ => return None,
         })
@@ -3801,7 +3826,18 @@ pub mod keybinds {
                 }
             }
         }
-        key.map(|k| (mods, k))
+        let k = key?;
+        // R31: a chord with no Ctrl/Alt/Super is grabbed
+        // globally by the WM, so a hand-written "t" or
+        // "shift+t" stole that key from every app (Settings
+        // capture already refused these; the file path did
+        // not). Function keys alone stay legal, matching
+        // the capture rule.
+        let is_fn = (0xffbe..=0xffd5).contains(&k);
+        if mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 && !is_fn {
+            return None;
+        }
+        Some((mods, k))
     }
 
     /// Inverse of parse_binding, for display and for writing the
@@ -3820,9 +3856,12 @@ pub mod keybinds {
         if mods & MOD_SUPER != 0 {
             parts.push("super");
         }
-        let name = keysym_name(keysym)?;
-        parts.push(Box::leak(name.into_boxed_str()) as &str);
-        Some(parts.join("+"))
+        // R31: was Box::leak per call (a leak in a
+        // long-lived Settings/WM process, however small).
+        let mut out = parts.join("+");
+        if !out.is_empty() { out.push('+'); }
+        out.push_str(&keysym_name(keysym)?);
+        Some(out)
     }
 
     pub fn default_for(action: &str) -> Option<&'static str> {
@@ -4520,6 +4559,20 @@ mod keybind_tests {
         assert_eq!(parse_binding("ctrl+banana"), None);
         assert_eq!(parse_binding("ctrl+"), None);
         assert_eq!(parse_binding("a+b"), None);
+        // R31: plain/shift-only chords would be grabbed
+        // globally and steal typing; F-keys alone are fine.
+        assert_eq!(parse_binding("t"), None);
+        assert_eq!(parse_binding("shift+t"), None);
+        assert_eq!(parse_binding("escape"), None);
+        assert_eq!(parse_binding("f5"), Some((0, 0xffc2)));
+        assert_eq!(parse_binding("shift+f5"), Some((1, 0xffc2)));
+        // R31: navigation keys + F13..F24 round-trip.
+        for b in ["ctrl+home", "ctrl+end", "ctrl+prior",
+                  "ctrl+next", "ctrl+delete", "ctrl+insert",
+                  "ctrl+f13", "ctrl+f24"] {
+            let (m, ks) = parse_binding(b).unwrap_or_else(|| panic!("parses: {}", b));
+            assert_eq!(format_binding(m, ks).as_deref(), Some(b));
+        }
     }
 
     #[test]

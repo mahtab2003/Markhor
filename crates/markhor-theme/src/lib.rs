@@ -1389,19 +1389,30 @@ impl Metrics {
                 c.clear();
             }
         }
-        // Button order: a permutation of the three names
-        // or empty (side default); garbage is dropped
-        // rather than half-applied by the WM.
+        // Button order: any non-empty subset/permutation
+        // of the three names (Settings offers "Close
+        // only") or empty (side default); garbage is
+        // dropped rather than half-applied by the WM.
+        // R31: this required exactly 3 parts, silently
+        // clearing the "Close only" subset the WM had
+        // been fixed (round 1) to honour — a dead control.
+        // US spellings normalise to the canonical names.
         if !self.window_controls_order.is_empty() {
-            let parts: Vec<&str> = self.window_controls_order
-                .split(',').map(|p| p.trim()).collect();
             let mut seen: Vec<&str> = Vec::new();
-            let ok = parts.len() == 3 && parts.iter().all(|p| {
-                ["close", "minimise", "maximise"].contains(p)
-                    && !seen.contains(p)
-                    && { seen.push(p); true }
-            });
-            if !ok {
+            let mut ok = true;
+            for p in self.window_controls_order.split(',') {
+                let name = match p.trim() {
+                    "close" => "close",
+                    "minimise" | "minimize" => "minimise",
+                    "maximise" | "maximize" => "maximise",
+                    _ => { ok = false; break; }
+                };
+                if seen.contains(&name) { ok = false; break; }
+                seen.push(name);
+            }
+            if ok && !seen.is_empty() {
+                self.window_controls_order = seen.join(",");
+            } else {
                 self.window_controls_order.clear();
             }
         }
@@ -3311,6 +3322,18 @@ mod tests {
         assert_eq!(m.scroll_direction, "natural");
         assert!(m.window_control_close_color.is_empty());
         assert!(m.window_controls_order.is_empty());
+        // R31: subsets survive sanitise ("Close only" is a
+        // Settings option); US spellings normalise.
+        let mut sub = Metrics::default();
+        sub.window_controls_order = "close".into();
+        sub.sanitize();
+        assert_eq!(sub.window_controls_order, "close");
+        sub.window_controls_order = "minimize,close".into();
+        sub.sanitize();
+        assert_eq!(sub.window_controls_order, "minimise,close");
+        sub.window_controls_order = "close,bogus".into();
+        sub.sanitize();
+        assert!(sub.window_controls_order.is_empty());
         // Defaults pass through untouched.
         let d = Metrics::default();
         let mut d2 = d.clone();

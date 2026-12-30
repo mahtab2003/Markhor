@@ -5360,7 +5360,12 @@ fn kb_load() -> (std::collections::BTreeMap<String, String>,
 /// builtin action id from keybinds::ACTIONS.
 fn kb_serialise(builtin: &std::collections::BTreeMap<String, String>,
                 custom: &[CustomBinding]) -> String {
-    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    // R31: newline/CR/tab must escape too — a pasted
+    // multi-line command serialised raw, corrupting the
+    // file (entry lost) or injecting extra [[custom]]
+    // entries from a crafted label.
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"")
+        .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
     let mut out = String::from(
         "# Markhor global shortcuts \u{2014} edited by Settings -> Keyboard.\n\
          # Builtin: action = \"chord\" (empty = unbound).\n\
@@ -5381,8 +5386,12 @@ fn kb_serialise(builtin: &std::collections::BTreeMap<String, String>,
 
 fn kb_write(builtin: &std::collections::BTreeMap<String, String>,
             custom: &[CustomBinding]) -> Result<(), String> {
-    std::fs::write(markhor_core::config_file("keybindings.toml"),
-        kb_serialise(builtin, custom))
+    // R31: atomic + parent-creating, like core's
+    // write_all; plain fs::write tore the file the WM
+    // polls and failed outright on a fresh profile
+    // whose config dir did not exist yet.
+    markhor_core::write_atomic(&markhor_core::config_file("keybindings.toml"),
+        &kb_serialise(builtin, custom))
         .map_err(|e| format!("writing keybindings.toml: {}", e))
 }
 
@@ -20402,7 +20411,7 @@ let mut bx = x;
             return;
         }
         let mods = state & markhor_core::keybinds::MOD_RELEVANT;
-        let is_fn = (0xffbe..=0xffc9).contains(&keysym);
+        let is_fn = (0xffbe..=0xffd5).contains(&keysym);
         if mods & (markhor_core::keybinds::MOD_CTRL | markhor_core::keybinds::MOD_ALT | markhor_core::keybinds::MOD_SUPER) == 0 && !is_fn {
             self.status = "Shortcut needs Ctrl, Alt or Super (or a function key)".to_string();
             println!("KEYBIND_CAPTURE_REJECT action={} keysym={:#x}", action, keysym);
@@ -21460,7 +21469,8 @@ fn canonical_preset_text(name: &str, theme: &Theme, eff: &markhor_theme::Metrics
     out.push_str(&format!("# Markhor theme preset: {} (complete theme + metrics set).\n", name));
     out.push_str("# Apply from Settings > Theme Editor, or copy the theme fields to\n");
     out.push_str("# ~/.config/markhor/theme.toml and [metrics] to metrics.toml.\n");
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"")
+        .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
     out.push_str(&format!("name = \"{}\"\n", esc(name)));
     out.push_str(&format!("mode = \"{}\"\n", esc(&theme.mode)));
     out.push_str(&format!("icon_theme = \"{}\"\n", esc(&theme.icon_theme)));
@@ -21519,7 +21529,8 @@ fn fmt_toml_value(v: &serde_json::Value) -> String {
             }
         }
         serde_json::Value::String(s) => {
-            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")
+                .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
         }
         _ => "\"\"".to_string(),
     }
