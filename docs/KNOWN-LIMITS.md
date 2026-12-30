@@ -3,7 +3,8 @@
 One current list, created 2026-12-20 after the full audit found limits
 scattered through `STATUS.md` history and some defects recorded nowhere
 (audit S18-012). `STATUS.md` remains the version-by-version history;
-this file is what is true **now**. Update it in every release round
+this file is what is true **now** (last swept 2026-12-30
+against `dev`). Update it in every release round
 (see `RELEASE-CHECKLIST.md`).
 
 ## X11 only (owner decision, 2026-12-26)
@@ -66,9 +67,20 @@ waiting on a port. Consequences, stated plainly:
 - **IME**: European dead keys, AltGr, Latin-1 and Unicode keysyms work
   in Markhor apps. Full CJK input (IBus/XIM preedit) does not.
 - **File clipboard**: `markhor-appkit` serves/reads `text/uri-list` +
-  `x-special/gnome-copied-files`; Minder must call it on copy/cut/paste
-  instead of only its private JSON (wiring tracked in the 2026-12-20
-  audit fix notes). Text and XDND work both ways; images via xclip.
+  `x-special/gnome-copied-files`, and Minder copy/cut/paste uses it
+  (private JSON is only the fallback for when the copying window has
+  closed). Text and XDND work both ways; a copied image pastes as a
+  PNG file. (The 2026-12-20 "must call it" wiring note was stale.)
+- **Trackpad gestures**: three/four-finger swipes and pinch are not
+  delivered to X11 by libinput, so they are not offered; the Mouse
+  page states this and lists the keyboard equivalents. Two natural-
+  scroll settings exist (libinput device + Markhor-apps direction);
+  both on inverts twice in Markhor apps — both pages say so.
+- **Config backup/restore** is CLI-only (`markhorctl config
+  backup|restore`, dev), covers Markhor's config dir only, and
+  restore never deletes. Minder favourites/tags are per-window in
+  memory: a second Minder window can overwrite the first's tag
+  change on its next save.
 - Portal Request `Close` is not served; cancel in the sheet itself.
   Portal Screenshot has no interactive/region option or permission
   prompt.

@@ -1,7 +1,8 @@
 # Markhor User Guide
 
 Markhor is a macOS-inspired desktop environment for Linux on X11,
-written in Rust. This guide covers the installed session (v0.0.4).
+written in Rust. This guide covers the installed session (0.1.4.1, plus
+unreleased `dev` behaviour where noted).
 
 ## Starting a session
 
@@ -26,12 +27,13 @@ built-in default set) and restarts any that crash.
   centred titles, drag to move, drag any edge or corner to resize,
   titlebar double-click to zoom, drag a maximised window's titlebar to
   un-maximise.
-- **Markpad**: full-screen app grid (Dock icon or F-key via the
-  launcher IPC); type to filter, Enter launches.
+- **Markpad**: full-screen app grid (Dock icon or Super+Space);
+  type to filter, Enter launches. Moonlight search is Ctrl+Space.
+  Both are rebindable in Settings → Keyboard.
 - **Moonlight**: search across applications, a calculator (`2+3*4`,
   `(1+2)^3`), unit conversion (`10 km to mi`, `100 c to f`) and files
   in your home directory. Enter opens the top result.
-- **Mission Deck** (F3): see every window on the current Place as a
+- **Mission Deck** (Ctrl+Up): see every window on the current Place as a
   live thumbnail; click a tile to jump to that window; click a Place
   pill to switch Places. Ctrl+← / Ctrl+→ also switch Places.
 - **Control Hub** (menu-bar button): tiles for Wi-Fi, Bluetooth,
@@ -79,15 +81,20 @@ included.
 
 ## Minder
 
-Places sidebar, breadcrumbs, PNG thumbnails, double-click to open.
-Select a file and choose **Move to Trash** (or press Delete); open the
-Trash place to **Restore** items to their original location or **Empty
-Trash**. The sidebar divider is draggable and its width is remembered.
+Places sidebar, breadcrumbs, thumbnails, double-click to open.
+Four views (Icons / List / Columns / Gallery), tabs, favourites and
+tags in the sidebar (tags and favourites follow renames and moves),
+Quick Peek preview (Space or right-click → Quick Peek; arrow keys
+browse), search in this folder or everywhere, and drag-and-drop
+within Minder and to other windows. Select a file and choose **Move
+to Trash** (or press Delete); open the Trash place to **Put Back**
+items to their original location or **Empty Trash**. The sidebar
+divider is draggable and its width is remembered.
 
 ## Customising
 
 Everything visual is a token: `~/.config/markhor/theme.toml` (colours,
-mode, wallpaper, icon/cursor theme) and `~/.config/markhor/metrics.toml`
+mode, icon/cursor theme) and `~/.config/markhor/metrics.toml`
 (sizes, fonts, radii, spacing) — edits reload live, no restart. Per-
 component files (`dock.toml`, `notify.toml`, `files-ui.toml`, …) sit
 beside them. Settings → Appearance also offers one-click theme
@@ -112,3 +119,6 @@ a multi-display model Markhor does not have yet.
 `markhorctl wm space 2`, `markhorctl wm mission-control`, `markhorctl notify center`,
 `markhorctl launcher spotlight`, `markhorctl theme set-mode dark`,
 `markhorctl session status`, `markhorctl session plugins`, `markhorctl probes`.
+Back up Markhor's own config with `markhorctl config backup <dir>`
+and restore it with `markhorctl config restore <dir>` (dev; config
+dir only, never other desktops' settings).

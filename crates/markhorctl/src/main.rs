@@ -6,7 +6,7 @@
 //!   markhorctl notify center|clear
 //!   markhorctl launcher launchpad|spotlight|hide
 //!   markhorctl theme get|set-mode <light|dark|auto>|set-accent <#rrggbb>
-//!   markhorctl session status|logout
+//!   markhorctl session status|logout|plugins
 //!   markhorctl probes
 
 fn usage() -> ! {
@@ -209,7 +209,7 @@ fn main() {
                 }
             }
         }
-        (Some("session"), Some(cmd @ ("status" | "logout"))) => {
+        (Some("session"), Some(cmd @ ("status" | "logout" | "plugins"))) => {
             let confirmed = args.iter().any(|a| a == "--yes" || a == "yes");
             print(markhor_ipc::call("session", &serde_json::json!({"cmd": cmd, "confirmed": confirmed})));
         }
