@@ -45,7 +45,7 @@ fn intern(conn: &Conn, name: &[u8]) -> Atom {
 }
 
 impl Clipboard {
-    pub fn new(conn: &Conn, screen: usize, root: Window) -> Option<Clipboard> {
+    pub fn new(conn: &Conn, _screen: usize, root: Window) -> Option<Clipboard> {
         let win = markhor_x11::create_window(conn, root, -10, -10, 1, 1, EventMask::PROPERTY_CHANGE, false).ok()?;
         Some(Clipboard {
             win,

@@ -23054,3 +23054,75 @@ dependent-slider dimming, About display probe on virtual
 displays, Music/Weather empty-state substance, 140 compiler
 warnings/dead-code sweep. Nothing installed on the owner's laptop
 or .67; announcement hold unchanged; X11 only.
+
+## Refinement round 2 of 3 (2026-12-30, dev only, no bump/release)
+
+Settings: duplicate Dock/Menu Bar controls removed from Appearance
+(now nav rows to Desktop & Dock / Menu Bar; Menu Bar page owns
+position + auto-hide; Theme Editor mirrors removed incl. a
+hardcoded "Dock position: Bottom" label). Dependent sliders and
+steppers dim + unregister hits while their feature is off
+(magnification size, auto-hide speed/delay, bounce speed, motion
+speed/intensity). Toolbar page title only once the heading has
+scrolled off (no duplicate at rest, incl. narrow rail). Sidebar
+search clears on navigation and Escape (context restored).
+Sidebar rows reserve a scrollbar gutter (thumb no longer crosses
+the selection bubble/divider), edge fades mark clipped rows, and
+the keyboard focus ring is clamped to its side of the divider.
+About names virtual displays ("Virtual display · 1280 × 800",
+xrandr-missing fallback to the X screen size; empty-name EDID
+match bug fixed). Terminal padding label no longer truncates.
+
+Switcher labels are app names (System Settings / Minder / Notes),
+same-app windows disambiguated two-line (Minder / Downloads),
+identical entries numbered; icon lookup resolves WM_CLASS
+variants (Settings/Files/notes). Panel menus near-opaque
+(0.88 -> 0.97 alpha) — no ghosting over busy content.
+
+Empty states: Music/Player transport, seek and playlist actions
+disabled with nothing loaded; Weather gets a centred Add a
+location CTA + sidebar hint, Search disabled on empty city;
+Minder empty folder gets hint + New Folder CTA (clamped at small
+heights). Inactive buttons and unfocused fields gained hairline
+borders (were floating text on surface panes).
+
+Daily-driver E2E found a real bug: Minder Ctrl+V pasted into the
+selected folder, so copy-then-paste of a folder pasted it into
+itself — copy_recursive recursed ~500 levels (sub/sub/sub/...)
+and reported "Pasted 0 items". Ctrl+V now pastes into the viewed
+folder (Paste Into stays on the context menu), folder-into-itself
+is refused in transfer and in copy_recursive, and a zero-item
+transfer reports failure honestly.
+
+Warnings: 135 -> 100 (cargo check --workspace --all-targets,
+touched sources; unused mut/imports/parens via cargo fix, FFI
+read/write signatures, unreachable duplicate show-desktop arm,
+unused doc comments). Remainder is mostly dead-code/test-helper
+surface, left for round 3 rather than churned.
+
+Measured (debug build, Xvfb 1280x800, poll-to-first-paint):
+window map 23-75ms; first paint warm ~90-220ms across Settings
+pages/Minder/Calculator/Music/Player/Notes/Weather/Store, cold
+first run 0.5-1.1s. E2E verified in a real session (demo Alex):
+Notes create/edit/persist, Minder copy/paste/rename/recursive
+search, Music add + play (ffplay, dummy audio driver; real
+no-audio failure surfaces in status), Player open + seek
+(ffplay), panel position change live, Dock left edge live,
+custom keybinding ctrl+alt+n added via config and triggered,
+broken desktop entry surfaces a notification. Small window
+800x500 + narrow Settings 520x400, keyboard Tab focus ring,
+20pt text, dark and compositor-off screenshots taken.
+
+Verified: 813 tests passed / 0 failed (812 + 1 new); explicit
+cargo build --workspace after tests, timestamps checked.
+Audits: privacy/hardcoded/settings-wiring/text-scale green;
+audit-gtk-surfaces still fails on the pre-existing acknowledged
+bundled-tools blocker (owner decision, unchanged).
+Screenshots: screenshots/refine-r2-20261230/ (17, demo Alex).
+Gaps: no real-hardware proof; Chrome window-switch input, GNOME
+Software and mpv not in this VM (ffplay only); ~100 dead-code
+warnings remain; Player duplicate heading, Minder list/gallery/
+column empty states, widget size at 800x500, Settings Tab order
+through ~20 sidebar pages before content are round-3 candidates.
+Nothing installed on the owner's laptop or .67; announcement
+hold unchanged; X11 only.

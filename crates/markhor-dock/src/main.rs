@@ -2151,7 +2151,7 @@ impl Dock {
         };
         if self.shape_b_key != bkey {
             self.shape_b_key = bkey.clone();
-            use x11rb::protocol::shape::{self, SK, SO};
+            use x11rb::protocol::shape::SK;
             // Same XFixes handshake as the INPUT shape above.
             let _ = x11rb::protocol::xfixes::query_version(&self.conn, 5, 0);
             if let Some(rects) = &bounding_rects {

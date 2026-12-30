@@ -18,7 +18,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 
-use markhor_appkit::{decode_key, edit_line, heading, HitKind, HoverTracker, Hits, Key};
+use markhor_appkit::{decode_key, edit_line, HitKind, HoverTracker, Hits, Key};
 use markhor_theme::{LiveTheme, Metrics, Theme};
 
 #[derive(Clone)]
@@ -104,7 +104,7 @@ fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
 /// Pure for tests.
 fn package_info(stanza: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut get = |key: &str| -> Option<String> {
+    let get = |key: &str| -> Option<String> {
         stanza.lines().find_map(|l| {
             l.strip_prefix(key)
                 .and_then(|r| r.strip_prefix(':'))
@@ -191,7 +191,7 @@ fn long_description(name: &str) -> (String, Vec<(String, String)>) {
 /// the disk cache can never serve a stale catalogue.
 fn catalogue_stamp() -> String {
     let mut h: u64 = 1469598103934665603;
-    let mut mix = |h: &mut u64, bytes: &[u8]| {
+    let mix = |h: &mut u64, bytes: &[u8]| {
         for b in bytes {
             *h ^= *b as u64;
             *h = h.wrapping_mul(1099511628211);

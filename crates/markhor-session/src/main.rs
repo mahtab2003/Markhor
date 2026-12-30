@@ -945,7 +945,7 @@ fn polkit_agent_supervisor(
         })
         .unwrap_or_else(|| "markhor-polkit-agent".to_string());
     let mut outcome_sent = false;
-    let mut send_outcome = |v: &'static str, sent: &mut bool| {
+    let send_outcome = |v: &'static str, sent: &mut bool| {
         if !*sent {
             *sent = true;
             let _ = outcome_tx.send(v);

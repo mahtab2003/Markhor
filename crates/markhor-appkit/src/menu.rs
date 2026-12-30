@@ -161,7 +161,7 @@ fn check_col(m: &Metrics) -> f64 {
 }
 
 fn menu_size(items: &[MenuItem], m: &Metrics, theme: &Theme) -> (i32, i32) {
-    let mut surf = markhor_render::new_surface(4, 4);
+    let surf = markhor_render::new_surface(4, 4);
     let ctx = cairo::Context::new(&surf).unwrap();
     let mut w = m.menu_min_width;
     // Row geometry from the shared layout: label starts at
@@ -683,7 +683,7 @@ impl ContextMenu {
                     .with_opacity(alpha),
             );
         }
-        let (screen, root) = (self.screen, self.root);
+        let (_screen, _root) = (self.screen, self.root);
         let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| {
             match id {
                 1 => {

@@ -1159,12 +1159,23 @@ fn header_actions_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
 #[allow(clippy::too_many_arguments)]
 fn icon_button(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h: i32,
                glyph: &str, active: bool, action: &str, m: &markhor_theme::Metrics) {
+    icon_button_enabled(ctx, hits, x, y, w, h, glyph, active, action, true, m);
+}
+
+/// Transport button that can be inert: dimmed chip/ink and a
+/// disabled hit while no media is loaded (round-2 audit:
+/// the whole VLC bar looked live over "No Video Open", Play
+/// accent-filled).
+#[allow(clippy::too_many_arguments)]
+fn icon_button_enabled(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h: i32,
+               glyph: &str, active: bool, action: &str, enabled: bool, m: &markhor_theme::Metrics) {
     if w <= 0 || h <= 0 { return; }
-    let ink = markhor_theme::Rgba(0.93, 0.93, 0.96, 1.0);
-    let fill = if active {
+    let dim = if enabled { 1.0 } else { 0.38 };
+    let ink = markhor_theme::Rgba(0.93, 0.93, 0.96, dim);
+    let fill = if active && enabled {
         markhor_theme::Rgba(0.35, 0.55, 0.95, 0.85)
     } else {
-        markhor_theme::Rgba(1.0, 1.0, 1.0, 0.10)
+        markhor_theme::Rgba(1.0, 1.0, 1.0, 0.10 * dim)
     };
     markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h as f64, 7.0, fill);
     markhor_render::stroke_rounded(ctx, x as f64 + 0.5, y as f64 + 0.5,
@@ -1272,7 +1283,11 @@ fn icon_button(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h:
                 markhor_render::Weight::Semibold, ink, label, true);
         }
     }
-    hits.push(x, y, w, h, action);
+    if enabled {
+        hits.push(x, y, w, h, action);
+    } else {
+        hits.push_disabled(x, y, w, h, action);
+    }
 }
 
 struct ExportJob {
@@ -2750,7 +2765,9 @@ impl Player {
                             markhor_render::Weight::Semibold, ink, &label, true);
                     }
                 }
-                self.hits.push_kind(bx, l.seek_y - 4, bw, 24, "seek", markhor_appkit::HitKind::DividerV);
+                if self.source.is_some() {
+                    self.hits.push_kind(bx, l.seek_y - 4, bw, 24, "seek", markhor_appkit::HitKind::DividerV);
+                }
                 // Transport row: VLC-style icon buttons
                 // (vector glyphs, not text boxes).
                 let ty = l.transport_y;
@@ -2758,18 +2775,19 @@ impl Player {
                 let shown_vol = self.vol_drag.unwrap_or(self.volume);
                 let playing = self.child.is_some() && !self.paused;
                 let _ = (&sub_label, &audio_label);
-                icon_button(&ctx, &mut self.hits, bg.xs[0], ty, bg.ws[0], bh, "prev", false, "prev", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[1], ty, bg.ws[1], bh, if playing { "pause" } else { "play" }, true, "playpause", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[2], ty, bg.ws[2], bh, "next", false, "next", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[3], ty, bg.ws[3], bh, "stop", false, "stop", &m);
+                let loaded = self.source.is_some();
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[0], ty, bg.ws[0], bh, "prev", false, "prev", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[1], ty, bg.ws[1], bh, if playing { "pause" } else { "play" }, loaded, "playpause", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[2], ty, bg.ws[2], bh, "next", false, "next", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[3], ty, bg.ws[3], bh, "stop", false, "stop", loaded, &m);
                 icon_button(&ctx, &mut self.hits, bg.xs[4], ty, bg.ws[4], bh, &format!("{}\u{d7}", self.speed), (self.speed - 1.0).abs() > 0.01, "menu:speed", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], bh, "cc", self.sub_sel.is_some(), "menu:subtitles", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], bh, "audio", self.audio_sel.is_some(), "menu:audio", &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], bh, "cc", self.sub_sel.is_some(), "menu:subtitles", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], bh, "audio", self.audio_sel.is_some(), "menu:audio", loaded, &m);
                 icon_button(&ctx, &mut self.hits, bg.xs[7], ty, bg.ws[7], bh, if self.muted { "mute" } else { "speaker" }, self.muted, "mute", &m);
                 markhor_appkit::volume_slider_w(&ctx, &mut self.hits, bg.xs[8], ty, shown_vol, bg.ws[8], &m, &t);
                 icon_button(&ctx, &mut self.hits, bg.xs[9], ty, bg.ws[9], bh, "list", self.show_lists, "lists", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "pip", self.pip, "pip", &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "fullscreen", self.fullscreen, "fullscreen", &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "pip", self.pip, "pip", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, &m);
                 if self.trim_mode {
                     let row = bounded_row(w, l.bar_x + 12, l.bar_x + l.bar_w - 12,
                         &[76, 76, 120, 76, 220], &m);

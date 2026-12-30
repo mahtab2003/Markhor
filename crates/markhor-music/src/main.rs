@@ -2831,10 +2831,17 @@ impl Music {
                 }
             }
             markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - 156 - extra, pane_text_w(sw, 24), &self.f_new, self.f_new_c, self.focus == 1, "Playlist name", "field:newpl", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, 12, h - 120 - extra, pane_text_w(sw, 24), "Create Playlist", false, "plnew", &m, &t);
+            // Disabled until it can do something (round-2
+            // audit: Create/Rename/Delete all looked live
+            // with no name typed and no playlist selected;
+            // Rename even painted accent-active).
+            markhor_appkit::button_state(&ctx, &mut self.hits, 12, h - 120 - extra, pane_text_w(sw, 24), "Create Playlist", false, "plnew",
+                markhor_appkit::ControlState { disabled: self.f_new.trim().is_empty(), ..Default::default() }, &m, &t);
             // v0.0.148: sized to labels, compact insets.
-            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", self.view.is_some(), "plrename", markhor_appkit::ControlState::default(), &m, &t, m.selection_padding_x);
-            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12 + side.rename_w + m.spacing_sm, h - 84 - extra, side.delete_w, "Delete", false, "pldelete", markhor_appkit::ControlState::default(), &m, &t, m.selection_padding_x);
+            let no_playlist = markhor_appkit::ControlState {
+                disabled: self.view.is_none(), ..Default::default() };
+            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", false, "plrename", no_playlist, &m, &t, m.selection_padding_x);
+            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12 + side.rename_w + m.spacing_sm, h - 84 - extra, side.delete_w, "Delete", false, "pldelete", no_playlist, &m, &t, m.selection_padding_x);
             // Track list.
             let px = sw + m.spacing_xl;
             let pw = (w - px - m.spacing_xl).max(0);
@@ -2925,7 +2932,7 @@ impl Music {
                 } else {
                     let th = (m.font_size * m.line_height_factor).ceil() as i32;
                     markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4) as f64, pane_text_w(pw, 170) as f64, th as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &name, false);
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4 + th) as f64, pane_text_w(pw, 170) as f64, (m.small_font_size * m.line_height_factor), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4 + th) as f64, pane_text_w(pw, 170) as f64, m.small_font_size * m.line_height_factor, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
                 }
                 if self.tags_for(p).playable {
                     let ext = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
@@ -3069,7 +3076,9 @@ impl Music {
             if frac > 0.0 {
                 markhor_render::fill_rounded(&ctx, px as f64, (by + 60 + lay.player_extra) as f64, pw as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
             }
-            self.hits.push_kind(px, by + 52 + lay.player_extra, pw, 22, "seek", markhor_appkit::HitKind::DividerV);
+            if self.player.current.is_some() {
+                self.hits.push_kind(px, by + 52 + lay.player_extra, pw, 22, "seek", markhor_appkit::HitKind::DividerV);
+            }
             // v0.0.147: bottom row (elapsed + volume)
             // sits below the Shuffle row when the bar
             // grew a second row.
@@ -3083,10 +3092,16 @@ impl Music {
             // otherwise).
             let bx = lines.transport_x;
             let ty = if lines.transport_row { by + 60 } else { by + m.spacing_md };
-            markhor_appkit::button(&ctx, &mut self.hits, bx, ty, lines.prev_w, "|‹", false, "prev", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" }, true, "playpause", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + 2 * m.spacing_sm, ty, lines.next_w, "›|", false, "next", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + lines.next_w + 3 * m.spacing_sm, ty, lines.stop_w, "Stop", false, "stop", &m, &t);
+            // Transport is inert with nothing loaded: dim it
+            // and register disabled hits (round-2 audit: Play
+            // painted accent-active over "Nothing playing").
+            // Shuffle/Repeat/EQ/volume are settings and stay live.
+            let idle = markhor_appkit::ControlState {
+                disabled: self.player.current.is_none(), ..Default::default() };
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx, ty, lines.prev_w, "|‹", false, "prev", idle, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" }, self.player.current.is_some(), "playpause", idle, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + 2 * m.spacing_sm, ty, lines.next_w, "›|", false, "next", idle, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + lines.next_w + 3 * m.spacing_sm, ty, lines.stop_w, "Stop", false, "stop", idle, &m, &t);
             // v0.0.146: the row follows the derived
             // Shuffle offset (px+96 at default size).
             // v0.0.147: buttons sized to their widest
@@ -3101,8 +3116,8 @@ impl Music {
             markhor_appkit::button(&ctx, &mut self.hits, sx + lay.shuffle_w + m.spacing_sm, row_y, lay.repeat_w, match self.repeat { 1 => "Repeat: All", 2 => "Repeat: One", _ => "Repeat: Off" }, self.repeat != 0, "repeat", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, sx + lay.shuffle_w + lay.repeat_w + 2 * m.spacing_sm, row_y, lay.eq_w, "EQ", self.eq_open || self.eq_preset != "Flat", "eq:toggle", &m, &t);
             if bx - 156 > px + 200 {
-                markhor_appkit::button(&ctx, &mut self.hits, bx - 156, ty, 76, "Lyrics", self.lyrics_open, "lyrics:toggle", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, bx - 72, ty, 64, "Full", self.np_full, "np:full", &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, bx - 156, ty, 76, "Lyrics", self.lyrics_open, "lyrics:toggle", idle, &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, bx - 72, ty, 64, "Full", self.np_full, "np:full", idle, &m, &t);
             }
             // v0.0.64: macOS-style volume slider (drag, live
             // preview, commit on release) replaces the +/-
@@ -4017,7 +4032,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                 let ran = app.player.started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(99.0);
                 let (pos, dur) = *app.player.state.lock().unwrap();
                 if !app.player.last_exit_ok || (ran < 1.5 && dur > 3.0 && pos < 1.0) {
-                    app.status = "Playback failed \u{2014} no audio output, or the codec cannot be decoded".into();
+                    app.status = "Playback failed \u{2014} no audio output or unsupported codec".into();
                     println!("MUSIC_PLAYBACK_FAILED ran={:.2} pos={:.1} dur={:.1} ok={}", ran, pos, dur, app.player.last_exit_ok);
                     app.draw();
                 } else if app.repeat == 2 {

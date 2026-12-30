@@ -205,7 +205,7 @@ impl Entrance {
 /// pass final position + remaining offset; the settled frame
 /// (offset 0) restores exact geometry.
 pub fn slide_window(conn: &Conn, win: u32, x: i32, y: i32) {
-    use x11rb::connection::Connection;
+    
     use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(x).y(y));
 }

@@ -807,7 +807,7 @@ impl Daemon {
         ];
         let icons = &mut self.icons;
         let conn = &self.conn;
-        let (screen, root) = (self.screen, self.root);
+        let (_screen, _root) = (self.screen, self.root);
         let use_pc = alpha < 0.999 || self.banners[idx].prev_alpha < 0.999;
         self.banners[idx].prev_alpha = alpha;
         let scene = &mut self.banners[idx].scene;

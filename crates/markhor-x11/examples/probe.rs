@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 
 fn main() {

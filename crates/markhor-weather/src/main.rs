@@ -2148,6 +2148,15 @@ impl Weather {
             ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
             let _ = ctx.fill();
             markhor_render::draw_text_box(&ctx, 16.0, 16.0, lines.sidebar_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Locations", false);
+            if self.places.is_empty() {
+                // Empty sidebar says what belongs here instead
+                // of a blank column (round-2 audit).
+                markhor_render::draw_text_multiline(&ctx, 16.0, 44.0,
+                    lines.sidebar_max, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    "No locations yet. Add your city below.", 2, false);
+            }
             // v0.0.87: only the visible rows paint/hit (never
             // over the Add location block below); indices stay
             // absolute so selection/reorder/remove are correct
@@ -2183,7 +2192,8 @@ impl Weather {
             let fy = h - lines.addloc_block_h;
             markhor_render::draw_text_box(&ctx, 16.0, fy as f64, lines.sidebar_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Add location", false);
             markhor_appkit::text_field(&ctx, &mut self.hits, 12, fy + lines.addloc_off, pane_text_w(sw, 24), &self.f_add, self.f_add_c, self.focus_add, "City name", "field:add", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", false, "place:add", &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", false, "place:add",
+                markhor_appkit::ControlState { disabled: self.f_add.trim().is_empty(), ..Default::default() }, &m, &t);
             for (i, r) in self.results.iter().enumerate() {
                 let ry = fy - 36 - i as i32 * 32;
                 if ry < 60 { break; }
@@ -2207,6 +2217,13 @@ impl Weather {
                     "No location yet",
                     "Search for your city under Add location and click a result. Markhor does not guess where you live.",
                     g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
+                // The empty state carries its own next step:
+                // focus the city field (round-2 audit: the only
+                // control was at the far bottom-left).
+                let cta_w = markhor_appkit::button_width(&ctx, "Add a location", &m).max(160);
+                markhor_appkit::button(&ctx, &mut self.hits,
+                    g.cx - cta_w / 2, h / 2 + 94, cta_w,
+                    "Add a location", true, "field:add", &m, &t);
                 if !self.status.is_empty() {
                     markhor_render::draw_text_box_vcenter(&ctx, px as f64, status_band_top(h, &m) as f64, status_max_w(w, px, m.spacing_lg), m.weather_status_band_height.clamp(0, h.max(0)) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
                 }

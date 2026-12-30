@@ -84,9 +84,9 @@ impl WakePipe {
     }
 
     pub fn drain(&self) {
-        extern "C" { fn read(fd: i32, buf: *mut u8, n: usize) -> isize; }
+        extern "C" { fn read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize; }
         let mut buf = [0u8; 64];
-        while unsafe { read(self.read_fd, buf.as_mut_ptr(), buf.len()) } > 0 {}
+        while unsafe { read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
     }
 }
 
@@ -95,10 +95,10 @@ pub struct WakeHandle(i32);
 
 impl WakeHandle {
     pub fn wake(&self) {
-        extern "C" { fn write(fd: i32, buf: *const u8, n: usize) -> isize; }
+        extern "C" { fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize; }
         let byte = [1u8];
         // Full pipe = already awake; EAGAIN is fine.
-        let _ = unsafe { write(self.0, byte.as_ptr(), 1) };
+        let _ = unsafe { write(self.0, byte.as_ptr().cast(), 1) };
     }
 }
 

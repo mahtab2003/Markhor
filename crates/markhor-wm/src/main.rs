@@ -4712,7 +4712,6 @@ impl Wm {
                     .stdin(std::process::Stdio::null())
                     .spawn();
             }
-            "show-desktop" => self.toggle_show_desktop(),
             _ => {}
         }
     }
@@ -5340,7 +5339,7 @@ impl Wm {
             if forward { 1 } else { wins.len() - 1 }
         } else { 0 };
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let cell = 96i32;
+        let cell = 112i32;
         let cols = (wins.len() as i32).min(((sw as i32 - 48) / cell).max(1));
         let rows = (wins.len() as i32 + cols - 1) / cols;
         let (w, h) = (cols * cell + 24, rows * 104 + 44);
@@ -5417,8 +5416,20 @@ impl Wm {
                 m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base.with_alpha(1.0) });
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
                 m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
-            let cell = 96i32;
+            let cell = 112i32;
             let cols = ((w - 24) / cell).max(1);
+            // Round-2 audit: cells were labelled by window
+            // TITLE (folder/document names), so the switcher
+            // named documents, not apps, and identical titles
+            // were indistinguishable. Label by app, with the
+            // title/number only to disambiguate repeats.
+            let label_src: Vec<(&str, &str, &str)> = wins.iter()
+                .map(|target| match self.clients.get(target) {
+                    Some(c) => (c.class.as_str(), c.instance.as_str(),
+                                c.title.as_str()),
+                    None => ("", "", ""),
+                }).collect();
+            let labels = markhor_core::names::switcher_labels(&label_src);
             for (i, target) in wins.iter().enumerate() {
                 let Some(c) = self.clients.get(target).cloned() else { continue };
                 let (cx, cy) = (12 + (i as i32 % cols) * cell, 12 + (i as i32 / cols) * 104);
@@ -5430,14 +5441,35 @@ impl Wm {
                 }
                 self.icons.draw_icon_app(&ctx, &c.class, &c.title, "",
                     cx as f64 + (cell as f64 - 56.0) / 2.0, cy as f64 + 8.0, 56.0);
-                markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 68.0,
-                    (cell - 8) as f64, 28.0, &m.font_family, m.small_font_size,
-                    markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &c.title, true);
+                // Two lines when disambiguated ("Minder" /
+                // "Downloads"): one line truncated both
+                // Minder cells to the same "Minder — Do…".
+                let label = labels.get(i).map(|l| l.as_str())
+                    .unwrap_or(&c.title);
+                match label.split_once(" \u{2014} ") {
+                    Some((app, doc)) => {
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 66.0,
+                            (cell - 8) as f64, 16.0, &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Semibold, t.colors.c(&t.colors.text),
+                            app, true);
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 82.0,
+                            (cell - 8) as f64, 16.0, &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary),
+                            doc, true);
+                    }
+                    None => {
+                        markhor_render::draw_text_box_vcenter(&ctx, cx as f64 + 4.0, cy as f64 + 68.0,
+                            (cell - 8) as f64, 28.0, &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+                            label, true);
+                    }
+                }
             }
             if let Some(c) = wins.get(sel).and_then(|t2| self.clients.get(t2)) {
                 markhor_render::draw_text_box_vcenter(&ctx, 12.0, h as f64 - 34.0, (w - 24) as f64, 24.0,
                     &m.font_family, m.font_size, markhor_render::Weight::Semibold,
-                    t.colors.c(&t.colors.text), &c.title, true);
+                    t.colors.c(&t.colors.text),
+                    labels.get(sel).map(|l| l.as_str()).unwrap_or(&c.title), true);
             }
         }
         markhor_render::present(&self.conn, win, &mut surf, 0, 0);

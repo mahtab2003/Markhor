@@ -2,8 +2,8 @@
 //! Replicate paint() step by step on the live overlay (0x3f) and read back
 //! after each step: (a) OVER widget with clip set, (b) SRC bg then OVER.
 use x11rb::connection::Connection;
-use x11rb::protocol::composite::{self, ConnectionExt as _};
-use x11rb::protocol::render::{self, ConnectionExt as _, PictOp};
+use x11rb::protocol::composite::{self};
+use x11rb::protocol::render::{self, PictOp};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Rectangle};
 fn read_back(conn: &impl Connection, ov: u32, x: i16, y: i16) -> u32 {
     let img = conn.get_image(ImageFormat::Z_PIXMAP, ov, x, y, 1, 1, u32::MAX).unwrap().reply().unwrap();

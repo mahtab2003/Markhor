@@ -1777,7 +1777,7 @@ impl Launcher {
         let icons = &mut self.icons;
         let bg = &self.spot_bg;
         let conn = &self.conn;
-        let (screen, root, spot_win) = (self.screen, self.root, self.spot_win);
+        let (_screen, _root, spot_win) = (self.screen, self.root, self.spot_win);
         let (spot_x, spot_y) = (self.spot_x, self.spot_y);
         let painter = &mut |id, ctx: &cairo::Context, _w, _h| {
             // Item P1: comp-off corners show the wallpaper, not

@@ -3,12 +3,12 @@
 //! (0x3f), then read back the overlay region. If margins go black here,
 //! the destination (overlay window) is the difference.
 use x11rb::connection::Connection;
-use x11rb::protocol::composite::{self, ConnectionExt as _};
-use x11rb::protocol::render::{self, ConnectionExt as _, PictOp};
+use x11rb::protocol::composite::{self};
+use x11rb::protocol::render::{self, PictOp};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 fn main() {
     let win: u32 = 0x1000001;
-    let (conn, screen) = markhor_x11::connect().expect("connect");
+    let (conn, _screen) = markhor_x11::connect().expect("connect");
     let fmt = markhor_x11::find_pict_format(&conn, 32, true).unwrap();
     let pix = conn.generate_id().unwrap();
     composite::name_window_pixmap(&conn, win, pix).unwrap();

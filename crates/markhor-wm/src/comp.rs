@@ -475,7 +475,7 @@ impl Compositor {
         if sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192 {
             return None;
         }
-        let mut sil = markhor_render::new_surface(sw, sh);
+        let sil = markhor_render::new_surface(sw, sh);
         {
             let ctx = cairo::Context::new(&sil).unwrap();
             markhor_render::fill_rounded(&ctx, pad as f64, pad as f64, w as f64, h as f64, self.shadow_corner, markhor_theme::Rgba(0.0, 0.0, 0.0, 1.0));

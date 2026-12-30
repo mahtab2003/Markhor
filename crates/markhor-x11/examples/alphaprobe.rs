@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Print raw 32-bit pixels of a window (default: first arg window id, hex).
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetImageReply, ImageFormat};
 fn main() {
     let win: u32 = u32::from_str_radix(std::env::args().nth(1).unwrap().trim_start_matches("0x"), 16).unwrap();

@@ -1904,7 +1904,7 @@ impl Panel {
         self.draw_dropdown();
     }
 
-    fn show_dropdown(&mut self, mut menu: Menu, kind: Option<String>) {
+    fn show_dropdown(&mut self, menu: Menu, kind: Option<String>) {
         // Phase 3 acceptance: menu open < 100 ms from click,
         // from cache. Measured on every open, logged, so the
         // claim is checkable in a session log (PANEL_MENU_OPEN_MS).
@@ -2063,7 +2063,7 @@ impl Panel {
         }
         let m = &self.theme.metrics;
         let mut w = m.menu_min_width;
-        let mut surf = markhor_render::new_surface(4, 4);
+        let surf = markhor_render::new_surface(4, 4);
         let ctx = cairo::Context::new(&surf).unwrap();
         for item in &menu.items {
             if item.label != "-" {
@@ -2302,8 +2302,8 @@ impl Panel {
         let items = menu.items.clone();
         let hover = self.menu_hover;
         let conn = &self.conn;
-        let (screen, root) = (self.screen, self.root);
-        let (rect_x, rect_y) = (self.menu_rect.0, self.menu_rect.1);
+        let (_screen, _root) = (self.screen, self.root);
+        let (_rect_x, _rect_y) = (self.menu_rect.0, self.menu_rect.1);
         let painter = &mut |id, ctx: &cairo::Context, _nw, _nh| {
             match id {
                 1 => {
@@ -2316,7 +2316,11 @@ impl Panel {
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.45));
                 }
                 2 => {
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(if mg == 0 { 1.0 } else { 0.88 }));
+                    // 0.97, not 0.88: at 0.88 the selected sidebar
+                    // bubble and window text ghosted through the
+                    // menu over busy content (round-2 audit shot);
+                    // mac menus are near-opaque for legibility.
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(if mg == 0 { 1.0 } else { 0.97 }));
                     markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
                 }
                 _ => {

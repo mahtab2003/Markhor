@@ -4010,7 +4010,7 @@ fn short_cpu_model(model: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn about_snapshot() -> AboutInfo {
+fn about_snapshot(root: (i32, i32)) -> AboutInfo {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let os = parse_os_release(&read("/etc/os-release"));
     let kernel = read("/proc/sys/kernel/osrelease").trim().to_string();
@@ -4079,7 +4079,16 @@ fn about_snapshot() -> AboutInfo {
         .and_then(|o| parse_lspci_gpu(&o));
     // Display: friendly name + resolution/Hz.
     let (output, _, current, hz) = xrandr_first_output_hz();
-    let display = if current.is_empty() {
+    // Round-2 audit: on a virtual framebuffer (Xvfb/RDP/QEMU)
+    // About said "No display detected" whenever xrandr was
+    // missing or reported no connected output — while drawing
+    // on that very display. Fall back to the X screen size:
+    // it is a virtual display at a real resolution.
+    let display = if output.is_empty() && root.0 > 0 && root.1 > 0 {
+        format!("Virtual display · {}",
+            markhor_core::names::resolution_friendly(
+                &format!("{}x{}", root.0, root.1), None))
+    } else if current.is_empty() {
         display_friendly(&output)
     } else {
         format!("{} · {}", display_friendly(&output),
@@ -6725,12 +6734,18 @@ impl Settings {
             let (label, can_back, can_fwd) = (
                 page_label(&self.page).to_string(),
                 !self.nav_back.is_empty(), !self.nav_fwd.is_empty());
+            // Duplicate-title fix (round-2 audit): the content
+            // already carries a large page heading, so the
+            // toolbar repeats it only when that heading is not
+            // visible — icon rail, or scrolled past it.
+            let show_title = self.content_scroll > 48;
             specs.push(NodeSpec::new(
                 15,
                 Bounds::new(swd, 0, (w - swd).max(0), TOOLBAR_H),
                 common(&move |v: &mut VersionBuilder| {
                     v.str(&search).u64(search_c as u64).bool(focus)
-                        .str(&label).bool(can_back).bool(can_fwd);
+                        .str(&label).bool(can_back).bool(can_fwd)
+                        .bool(show_title);
                 }),
             ));
         }
@@ -6804,7 +6819,7 @@ impl Settings {
                     let node_id = 1000 + pi as u64;
                     specs.push(NodeSpec::new(node_id, Bounds::new(0, top, swd, bottom - top), version));
                     self.frame_rows.push((node_id, pi, y, top));
-                    let row = markhor_render::list_row_layout(&m, 0.0, (y - 3) as f64, swd as f64, bubble_h as f64, true, 20.0);
+                    let row = markhor_render::list_row_layout(&m, 0.0, (y - 3) as f64, (swd - 10).max(0) as f64, bubble_h as f64, true, 20.0);
                     side_hits.push(Hit {
                         x: row.bubble_x as i32,
                         y: y - 3,
@@ -6815,6 +6830,22 @@ impl Settings {
                 }
             }
             y += sidebar_row_pitch(&m);
+        }
+        {
+            // Sidebar edge fade (node 16): a half row at the
+            // bottom at rest read as a rendering glitch
+            // (round-2 audit); fade rows into the sidebar
+            // surface at whichever edge hides more, like the
+            // content card fade. Painted under the scrollbar.
+            let (off, max_off) = (self.sidebar_scroll, max_scroll);
+            let top = sidebar_list_top(&m);
+            specs.push(NodeSpec::new(
+                16,
+                Bounds::new(0, top, swd, (h - top).max(0)),
+                common(&move |v: &mut VersionBuilder| {
+                    v.i32(off).i32(max_off);
+                }),
+            ));
         }
         // v0.0.70 sidebar scrollbar thumb node: fingerprint
         // carries the shown state + offset, so it repaints /
@@ -7126,6 +7157,34 @@ impl Settings {
                 }
                 let _ = vp;
             }
+            16 => {
+                let max_off = sidebar_scroll_max(self.h,
+                    &self.search.to_lowercase(), m);
+                let fade = (m.spacing_lg.max(0) + 8) as f64;
+                // Sidebar surface is surface@0.65 over background.
+                let bgc = t.colors.c(&t.colors.background);
+                let sfc = t.colors.c(&t.colors.surface);
+                let mix = Rgba(bgc.0 * 0.35 + sfc.0 * 0.65,
+                               bgc.1 * 0.35 + sfc.1 * 0.65,
+                               bgc.2 * 0.35 + sfc.2 * 0.65, 1.0);
+                if self.sidebar_scroll > 0 {
+                    let g = cairo::LinearGradient::new(0.0, 0.0, 0.0, fade);
+                    g.add_color_stop_rgba(0.0, mix.0, mix.1, mix.2, 1.0);
+                    g.add_color_stop_rgba(1.0, mix.0, mix.1, mix.2, 0.0);
+                    let _ = ctx.set_source(&g);
+                    ctx.rectangle(0.0, 0.0, nw as f64, fade);
+                    let _ = ctx.fill();
+                }
+                if self.sidebar_scroll < max_off {
+                    let y0 = nh as f64 - fade;
+                    let g = cairo::LinearGradient::new(0.0, y0, 0.0, nh as f64);
+                    g.add_color_stop_rgba(0.0, mix.0, mix.1, mix.2, 0.0);
+                    g.add_color_stop_rgba(1.0, mix.0, mix.1, mix.2, 1.0);
+                    let _ = ctx.set_source(&g);
+                    ctx.rectangle(0.0, y0, nw as f64, fade);
+                    let _ = ctx.fill();
+                }
+            }
             15 => {
                 // Phase 2 unified toolbar (§4.1): back/
                 // forward chevrons, section title 15
@@ -7151,7 +7210,7 @@ impl Settings {
                 let (sx, sy, sw2, _sh2) = toolbar_search_rect(self.w, swd, m);
                 let title_x = 88.0;
                 let title_w = ((sx - swd) as f64 - title_x - 12.0).max(0.0);
-                if title_w > 40.0 {
+                if title_w > 40.0 && self.content_scroll > 48 {
                     markhor_render::draw_text_box_vcenter(ctx, title_x, 0.0,
                         title_w, TOOLBAR_H as f64, &m.font_family, m.heading_font_size + 2.0,
                         markhor_render::Weight::Semibold,
@@ -7203,7 +7262,27 @@ impl Settings {
                 if let Some(fa) = self.focused.clone() {
                     if let Some(hit) = self.hits.iter().rev().find(|hh| hh.action == fa).cloned() {
                         let i = m.focus_ring_inset as f64;
-                        markhor_render::stroke_rounded(ctx, hit.x as f64 - i, hit.y as f64 - i, hit.w as f64 + 2.0 * i, hit.h as f64 + 2.0 * i, m.control_radius + i, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                        // Clamp the ring inside the window and on
+                        // its own side of the sidebar divider
+                        // (round-2 audit: ring crossed it).
+                        let swd = self.eff_sidebar_w(m) as f64;
+                        let mut x0 = hit.x as f64 - i;
+                        let mut x1 = hit.x as f64 + hit.w as f64 + i;
+                        if fa.starts_with("page:") {
+                            x1 = x1.min(swd - 1.0);
+                        } else if hit.x as f64 >= swd {
+                            x0 = x0.max(swd + 1.0);
+                        }
+                        x0 = x0.max(1.0);
+                        x1 = x1.min(self.w as f64 - 1.0);
+                        let y0 = (hit.y as f64 - i).max(1.0);
+                        let y1 = (hit.y as f64 + hit.h as f64 + i)
+                            .min(self.h as f64 - 1.0);
+                        if x1 > x0 && y1 > y0 {
+                            markhor_render::stroke_rounded(ctx, x0, y0,
+                                x1 - x0, y1 - y0, m.control_radius + i,
+                                t.colors.c(&t.colors.accent), m.focus_ring_width);
+                        }
                     }
                 }
             }
@@ -7275,7 +7354,10 @@ impl Settings {
                 ctx.set_font_options(&fo);
                 ctx.translate(0.0, -(top as f64));
                 // v0.0.31 shared row layout (see git history).
-                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, nw as f64, sidebar_bubble_h(m) as f64, true, m.sidebar_icon_size.clamp(16, 28) as f64);
+                // 10 px gutter reserved for the scrollbar thumb so
+                // it never paints across the selection bubble /
+                // divider (round-2 audit crop).
+                let row = markhor_render::list_row_layout(m, 0.0, (y - 3) as f64, (nw - 10).max(0) as f64, sidebar_bubble_h(m) as f64, true, m.sidebar_icon_size.clamp(16, 28) as f64);
                 // Selected row carries the page label, so the
                 // filled pair SOLID: raw accent at 0.85 alpha
                 // over the sidebar + white text failed WCAG
@@ -7426,7 +7508,7 @@ impl Settings {
                             }
                         }
                     }
-                    let mut hits = std::mem::take(&mut self.hits);
+                    let hits = std::mem::take(&mut self.hits);
                     self.content_h = hits.iter().map(|hh| hh.y + hh.h).max()
                         .unwrap_or(0).max(self.content_bottom) + m.spacing_lg;
                     // Hits follow paint (offset - scroll)
@@ -8017,6 +8099,15 @@ impl Settings {
     }
 
     fn button(&mut self, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, m: &markhor_theme::Metrics, t: &Theme) {
+        self.button_enabled(ctx, x, y, w, label, active, action, true, m, t);
+    }
+
+    /// Button that can be honestly disabled: dimmed, and no
+    /// hit is registered, so it can neither be clicked nor
+    /// Tab-focused while its feature is off (round-2 audit:
+    /// dependent controls stayed live-looking and live).
+    #[allow(clippy::too_many_arguments)]
+    fn button_enabled(&mut self, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, enabled: bool, m: &markhor_theme::Metrics, t: &Theme) {
         // v0.0.215: token height (was literal 24; ink pad
         // ~3/3 at font17). Row pitch 44 absorbs the growth.
         // v0.0.235: never paint/hit past the content
@@ -8037,7 +8128,9 @@ impl Settings {
         let ch = m.settings_control_height;
         self.note_row(y, ch);
         if !self.row_visible(y, ch) {
-            self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
+            if enabled {
+                self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
+            }
             return;
         }
         // Active = filled pair (white ink, accent minimally
@@ -8046,13 +8139,18 @@ impl Settings {
         // white on the raw accent (3.65:1 dark blue).
         let (col, fg) = if active { t.colors.accent_pair() }
             else { (t.colors.c(&t.colors.background), t.colors.c(&t.colors.text)) };
+        let (col, fg) = if enabled { (col, fg) } else {
+            (col.with_alpha(m.disabled_alpha), fg.with_alpha(m.disabled_alpha))
+        };
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, col);
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, t.colors.c(&t.colors.border), 1.0);
+        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, t.colors.c(&t.colors.border).with_alpha(if enabled { 1.0 } else { m.disabled_alpha }), 1.0);
         let label_w = markhor_render::text_size(ctx, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, label).0;
         let pad = markhor_appkit::button_label_pad(w, label_w, m.row_padding_x);
         markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, fg, label, true);
-        self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
+        if enabled {
+            self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
+        }
     }
 
     // ---- v0.0.158 Theme Editor (owner: visual styling/positioning
@@ -8303,6 +8401,16 @@ impl Settings {
     }
 
     fn te_slider(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, label: &str, value: f64, lo: f64, hi: f64, readout: &str, action: &str, m: &markhor_theme::Metrics, t: &Theme) {
+        self.te_slider_enabled(ctx, x, y, cw, label, value, lo, hi, readout, action, true, m, t);
+    }
+
+    /// Slider for a dependent setting: while the feature it
+    /// tunes is off it paints dimmed and registers no hit
+    /// (round-2 audit: Magnification size / Auto-hide speed /
+    /// Bounce speed stayed full-strength and draggable with
+    /// their feature off, implying a live effect).
+    #[allow(clippy::too_many_arguments)]
+    fn te_slider_enabled(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, label: &str, value: f64, lo: f64, hi: f64, readout: &str, action: &str, enabled: bool, m: &markhor_theme::Metrics, t: &Theme) {
         // v0.0.160: the track shifts right for the
         // measured canonical label (uniform column,
         // label bounded before it) instead of the
@@ -8318,16 +8426,19 @@ impl Settings {
         let frac = ((value - lo) / (hi - lo).max(f64::EPSILON)).clamp(0.0, 1.0);
         let ch = m.settings_control_height;
         let cy = y + ch / 2;
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, tw as f64, 6.0, 3.0, t.colors.c(&t.colors.border));
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (tw as f64 * frac).max(6.0), 6.0, 3.0, t.colors.c(&t.colors.accent));
+        let dim = if enabled { 1.0 } else { m.disabled_alpha };
+        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, tw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(dim));
+        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (tw as f64 * frac).max(6.0), 6.0, 3.0, t.colors.c(&t.colors.accent).with_alpha(dim));
         let kx = tx as f64 + tw as f64 * frac;
         ctx.arc(kx, cy as f64, 9.0, 0.0, std::f64::consts::TAU);
-        markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
+        markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, dim));
         let _ = ctx.fill();
-        markhor_render::stroke_rounded(ctx, kx - 9.0, cy as f64 - 9.0, 18.0, 18.0, 9.0, t.colors.c(&t.colors.border), 1.0);
-        markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), readout, false);
+        markhor_render::stroke_rounded(ctx, kx - 9.0, cy as f64 - 9.0, 18.0, 18.0, 9.0, t.colors.c(&t.colors.border).with_alpha(dim), 1.0);
+        markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(dim), readout, false);
         self.note_row(y, ch);
-        self.hits.push(Hit { x: tx, y, w: tw, h: ch, action: action.to_string() });
+        if enabled {
+            self.hits.push(Hit { x: tx, y, w: tw, h: ch, action: action.to_string() });
+        }
     }
 
     fn page_theme_editor(&mut self, ctx: &cairo::Context, x: i32, cw: i32, m: &markhor_theme::Metrics, t: &Theme) {
@@ -8467,59 +8578,19 @@ let mut bx = x;
             y += m.comfortable_row_height;
         }
         y += m.section_gap;
-        // Positioning mirrors (single source: same files the
-        // Desktop & Dock / Menu Bar / Control Hub pages write).
+        // Round-2 dedupe: this section mirrored Dock size /
+        // magnification / auto-hide / reserve-space, widget
+        // choices and hot edges from Desktop & Dock (with a
+        // hardcoded "Dock position: Bottom" label that lied
+        // on any other edge). One home each — link there.
         self.row_label(ctx, x, y, m, t, "Positioning");
         y += m.sidebar_row_height;
-        let dv = cached_toml(&markhor_core::config_file("dock.toml"));
-        let magn = dv.get("magnification").and_then(|v| v.as_bool()).unwrap_or(false);
-        let hide = dv.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
-        let size = dv.get("icon_size").and_then(|v| v.as_i64()).unwrap_or(m.dock_icon_size as i64);
-        self.row_label(ctx, x, y, m, t, "Dock position: Bottom");
-        self.button(ctx, x + 300, y, 30, "-", false, "dock-size:-", m, t);
-        markhor_render::draw_text_box_vcenter(ctx, (x + 338) as f64, y as f64, 60.0, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} px", size), true);
-        self.button(ctx, x + 406, y, 30, "+", false, "dock-size:+", m, t);
-        y += m.form_row_height;
-        y += m.form_row_height + self.switch_row(ctx, x, y, "Dock magnification", magn, "dock:magnification", m, t);
-        y += m.form_row_height + self.switch_row(ctx, x, y, "Dock automatically hide", hide, "dock:autohide", m, t);
-        // v0.0.246: same dock.toml key as Desktop & Dock.
-        let reserve = dv.get("reserve_space").and_then(|v| v.as_bool()).unwrap_or(false);
-        y += m.form_row_height + self.switch_row(ctx, x, y, "Reserve space for Dock", reserve, "dock:reserve_space", m, t);
-        self.row_label(ctx, x, y, m, t, "Desktop widget choices");
-        y += m.sidebar_row_height;
-        // Shared model: same defaults/selection as the
-        // Desktop & Dock switches and markhor-widgets.
-        let kinds = markhor_core::widgets::WidgetsConfig::load().selected;
-        let mut wx = x;
-        for (kind, label) in markhor_core::widgets::KINDS {
-            let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, label);
-            let bw = (tw as i32 + 28).max(76);
-            if wx + bw > x + cw && wx > x {
-                wx = x;
-                y += m.comfortable_row_height;
-            }
-            self.button(ctx, wx, y, bw, label, kinds.iter().any(|k| k == kind), &format!("te-widget:{}", kind), m, t);
-            wx += bw + m.spacing_md;
-        }
-        y += m.form_row_height;
-        self.row_label(ctx, x, y, m, t, "Hot Edges");
-        y += m.sidebar_row_height;
-        let cv = cached_toml(&markhor_core::config_file("corners.toml"));
-        let corner_label = |k: &str| -> String {
-            match cv.get(k).and_then(|v| v.as_str()).unwrap_or("none") {
-                "mission-control" => "Mission Deck".into(),
-                "launchpad" => "Markpad".into(),
-                "notification-center" => "Notice Center".into(),
-                "lock-screen" => "Lock Screen".into(),
-                "show-desktop" => "Show Desktop".into(),
-                _ => "Off".into(),
-            }
-        };
-        self.button(ctx, x, y, 200, &format!("Top-left: {}", corner_label("top_left")), false, "modal:corner:tl", m, t);
-        self.button(ctx, x + 212, y, 200, &format!("Top-right: {}", corner_label("top_right")), false, "modal:corner:tr", m, t);
-        y += m.comfortable_row_height;
-        self.button(ctx, x, y, 200, &format!("Bottom-left: {}", corner_label("bottom_left")), false, "modal:corner:bl", m, t);
-        self.button(ctx, x + 212, y, 200, &format!("Bottom-right: {}", corner_label("bottom_right")), false, "modal:corner:br", m, t);
+        let extra = self.note_line(ctx, x, y as f64, cw,
+            m.small_font_size,
+            t.colors.c(&t.colors.text_secondary), m,
+            "Dock, menu bar, widgets and hot edges are set on Desktop & Dock and Menu Bar.");
+        y += m.sidebar_row_height + extra;
+        self.button(ctx, x, y, 220, "Desktop & Dock\u{2026}", false, "te-goto:desktop-dock", m, t);
         y += m.form_row_height;
         self.button(ctx, x, y, 190, "Menu Bar items…", false, "te-goto:panel-items", m, t);
         self.button(ctx, x + 202, y, 220, "Control Hub modules…", false, "te-goto:control-center", m, t);
@@ -8756,8 +8827,12 @@ let mut bx = x;
                 "Terminal cursor blink", blink, "termblink", m, t);
             let pad = tv.get("padding_px")
                 .and_then(|v| v.as_i64()).unwrap_or(10);
+            // Stepper is right-aligned: bound the label by
+            // the stepper, not the control column (which
+            // ellipsised this to "Terminal paddi…" at the
+            // default size, round-2 shot).
             self.row_label_w(ctx, x, y,
-                (loff - m.label_control_gap).max(0) as f64, m, t,
+                (cw - 170).max(0) as f64, m, t,
                 "Terminal padding");
             self.stepper_right(ctx, x, y, cw, &format!("{} px", pad),
                 "termpad:-", "termpad:+", m, t);
@@ -8899,69 +8974,19 @@ let mut bx = x;
         self.note_blocker(gy, card_h);
         let mut vy = gy + card_h + m.section_gap;
         vy += self.section_header(ctx, x, vy, m, t, "Dock & Menu Bar");
-        let dv = cached_toml(&markhor_core::config_file("dock.toml"));
-        let dock_size = dv.get("icon_size").and_then(|v| v.as_i64())
-            .unwrap_or(m.dock_icon_size as i64);
-        self.row_label(ctx, x, vy, m, t, "Dock size");
-        self.stepper_right(ctx, x, vy, cw,
-            &format!("{} px", dock_size),
-            "dock-size:-", "dock-size:+", m, t);
-        vy += m.form_row_height;
-        let magn = dv.get("magnification")
-            .and_then(|v| v.as_bool()).unwrap_or(false);
-        vy += m.form_row_height + self.switch_row(ctx, x, vy,
-            "Dock magnification", magn, "dock:magnification", m, t);
-        let hide = dv.get("autohide")
-            .and_then(|v| v.as_bool()).unwrap_or(false);
-        vy += m.form_row_height + self.switch_row(ctx, x, vy,
-            "Dock automatically hide", hide, "dock:autohide", m, t);
-        let indicators = dv.get("show_indicators")
-            .and_then(|v| v.as_bool()).unwrap_or(true);
-        vy += m.form_row_height + self.switch_row(ctx, x, vy,
-            "Show indicators for open applications", indicators,
-            "dock:show_indicators", m, t);
-        // Panel / Dock position (Xfce-grade, mac-like
-        // defaults: panel top, dock bottom).
-        // panel.toml position is read live by
-        // markhor-panel; dock.toml position +
-        // panel.toml autohide are the documented keys
-        // for the dock/panel backends.
-        {
-            let pv = cached_toml(&markhor_core::config_file("panel.toml"));
-            let ppos = pv.get("position").and_then(|v| v.as_str())
-                .unwrap_or("top").to_string();
-            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
-                "Menu bar position", &[
-                    ("Top", ppos == "top", "panel-pos:top", 64),
-                    ("Bottom", ppos == "bottom", "panel-pos:bottom", 76),
-                    ("Left", ppos == "left", "panel-pos:left", 64),
-                    ("Right", ppos == "right", "panel-pos:right", 64),
-                ], m, t);
-            let phide = pv.get("autohide").and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            vy += m.form_row_height + self.switch_row(ctx, x, vy,
-                "Menu bar automatically hide", phide,
-                "panel-autohide", m, t);
-            let dpos = dv.get("position").and_then(|v| v.as_str())
-                .unwrap_or("bottom").to_string();
-            vy += m.form_row_height + self.segmented_row(ctx, x, vy, cw,
-                "Dock position", &[
-                    ("Bottom", dpos == "bottom", "dock-pos:bottom", 76),
-                    ("Left", dpos == "left", "dock-pos:left", 64),
-                    ("Right", dpos == "right", "dock-pos:right", 64),
-                    ("Top", dpos == "top", "dock-pos:top", 64),
-                ], m, t);
-        }
-        // Menu bar opacity (existing panelalpha actions).
-        self.row_label(ctx, x, vy, m, t, "Menu bar opacity");
-        {
-            let pa = if m.panel_alpha > 0.0 {
-                format!("{}%", (m.panel_alpha * 100.0).round() as i32)
-            } else { "Theme".to_string() };
-            self.stepper_right(ctx, x, vy, cw, &pa,
-                "panelalpha:-", "panelalpha:+", m, t);
-        }
-        vy += m.form_row_height;
+        // Round-2 audit: this section duplicated Dock size /
+        // magnification / auto-hide / indicators / positions /
+        // menu-bar opacity that Desktop & Dock and Menu Bar
+        // already own — two doors for one setting, and the
+        // copies could disagree in wording. One home each:
+        // nav rows to the owning pages; only the geometry
+        // tokens (below) live here.
+        vy = self.nav_group(ctx, x, vy, cw, &[
+            ("desktop-dock", "Desktop & Dock",
+             "Dock size, position, magnification, auto-hide"),
+            ("panel-items", "Menu Bar",
+             "Position, auto-hide, opacity and items"),
+        ], m, t) + m.spacing_md;
         for (key, label, _, _, _, unit) in VIS_STEPS.iter()
             .filter(|(k, _, _, _, _, _)| matches!(*k,
                 "panel_height" | "dock_gap" | "dock_padding"
@@ -9340,7 +9365,7 @@ let mut bx = x;
             + note1_extra as f64, cw, m.font_size,
             t.colors.c(&t.colors.text_secondary), m,
             "(Moonlight, Places, screenshots) and to Super for Markpad.");
-        let mut ky = ry + m.form_row_height + markhor_render::line_height(m, m.font_size) as i32
+        let _ky = ry + m.form_row_height + markhor_render::line_height(m, m.font_size) as i32
             + note1_extra + m.form_row_height;
         // v0.0.214 keyboard layout/variant (xkb data,
         // selection modal with sample-row preview).
@@ -9387,7 +9412,7 @@ let mut bx = x;
 
     fn about_info(&mut self) -> AboutInfo {
         if self.about_cache.is_none() {
-            self.about_cache = Some(about_snapshot());
+            self.about_cache = Some(about_snapshot(self.wp_root));
         }
         self.about_cache.clone().unwrap()
     }
@@ -10828,11 +10853,11 @@ let mut bx = x;
                 let mut yy = page_top(m);
                 let e = self.switch_row(ctx, x, yy, "Animations", m.animations_enabled, "motion-enabled", m, t);
                 yy += pitch + e;
-                self.te_slider(ctx, x, yy, cw, "Animation speed", m.animation_speed(),
-                    0.25, 3.0, &format!("{:.2}\u{d7}", m.animation_speed()), "hslider:anim-speed", m, t);
+                self.te_slider_enabled(ctx, x, yy, cw, "Animation speed", m.animation_speed(),
+                    0.25, 3.0, &format!("{:.2}\u{d7}", m.animation_speed()), "hslider:anim-speed", m.animations_on(), m, t);
                 yy += pitch;
-                self.te_slider(ctx, x, yy, cw, "Animation intensity", m.animation_intensity,
-                    0.0, 1.5, &format!("{:.0}%", m.animation_intensity * 100.0), "hslider:anim-intensity", m, t);
+                self.te_slider_enabled(ctx, x, yy, cw, "Animation intensity", m.animation_intensity,
+                    0.0, 1.5, &format!("{:.0}%", m.animation_intensity * 100.0), "hslider:anim-intensity", m.animations_on(), m, t);
                 yy += pitch;
                 let mut dy = yy - 108;
                 self.switch_row(ctx, x, 108 + dy, "Reduce Motion", m.reduce_motion, "motion-reduce", m, t);
@@ -11034,22 +11059,22 @@ let mut bx = x;
                     self.te_slider(ctx, x, sy, cw, "Dock opacity", alpha * 100.0,
                         35.0, 100.0, &format!("{:.0}%", alpha * 100.0), "hslider:dock-opacity", m, t);
                     sy += pitch;
-                    self.te_slider(ctx, x, sy, cw, "Magnification size", m.dock_magnification * 100.0,
-                        10.0, 100.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", m, t);
+                    self.te_slider_enabled(ctx, x, sy, cw, "Magnification size", m.dock_magnification * 100.0,
+                        10.0, 100.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", magn, m, t);
                     sy += pitch;
                     let ds = 120.0 / m.dock_animation_ms.max(1) as f64;
                     self.te_slider(ctx, x, sy, cw, "Dock motion speed", ds,
                         0.25, 3.0, &format!("{:.2}\u{d7}", ds), "hslider:dock-speed", m, t);
                     sy += pitch;
                     let hs = 240.0 / m.dock_autohide_animation_ms.max(1) as f64;
-                    self.te_slider(ctx, x, sy, cw, "Auto-hide speed", hs,
-                        0.25, 3.0, &format!("{:.2}\u{d7}", hs), "hslider:dock-hide-speed", m, t);
+                    self.te_slider_enabled(ctx, x, sy, cw, "Auto-hide speed", hs,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", hs), "hslider:dock-hide-speed", hide, m, t);
                     sy += pitch;
                     let e = self.switch_row(ctx, x, sy, "Launch bounce", m.dock_bounce, "dock-bounce", m, t);
                     extra += e; sy += pitch + e;
                     let bs = 600.0 / m.dock_bounce_ms.max(1) as f64;
-                    self.te_slider(ctx, x, sy, cw, "Bounce speed", bs,
-                        0.25, 3.0, &format!("{:.2}\u{d7}", bs), "hslider:dock-bounce-speed", m, t);
+                    self.te_slider_enabled(ctx, x, sy, cw, "Bounce speed", bs,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", bs), "hslider:dock-bounce-speed", m.dock_bounce, m, t);
                     shift += 6 * pitch + e;
                     let log = format!("SETTINGS_DOCK_MOTION alpha={:.2} mag={:.2} dock_ms={} hide_ms={} bounce={} bounce_ms={}",
                         alpha, m.dock_magnification, m.dock_animation_ms,
@@ -11128,9 +11153,9 @@ let mut bx = x;
                 self.row_label_w(ctx, x, 356 + pos_extra + shift,
                     (ah_start - m.label_control_gap).max(0) as f64, m, t,
                     "Auto-hide delay");
-                self.button(ctx, x + ah_start, 356 + pos_extra + shift, 30, "−", false, "dockhide:-", m, t);
+                self.button_enabled(ctx, x + ah_start, 356 + pos_extra + shift, 30, "−", false, "dockhide:-", hide, m, t);
                 markhor_render::draw_text_box_vcenter(ctx, (x + ah_value_off) as f64, (356 + pos_extra + shift) as f64, ah_value_max as f64, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{:.2} s", hide_delay as f64 / 1000.0), true);
-                self.button(ctx, x + ah_plus_off, 356 + pos_extra + shift, 30, "+", false, "dockhide:+", m, t);
+                self.button_enabled(ctx, x + ah_plus_off, 356 + pos_extra + shift, 30, "+", false, "dockhide:+", hide, m, t);
                 let hot_extra = self.standalone_row(ctx, x, 404 + pos_extra + shift, cw, m, t, "Hot Edges (move the pointer into a corner)");
                 let cv = cached_toml(&markhor_core::config_file("corners.toml"));
                 let corner_label = |k: &str| -> String {
@@ -11224,7 +11249,7 @@ let mut bx = x;
                 let mut extra = self.switch_row(ctx, x, page_top(m), "Do Not Disturb", dnd, "notif-dnd", m, t);
                 let list_top = NOTIF_TOP + extra;
                 let seen: Vec<String> = seen_notify_apps();
-                let mut end_y = list_top;
+                let end_y;
                 if seen.is_empty() {
                     self.info_lines(ctx, x, list_top, &[
                         "No app has sent a notification yet.".to_string(),
@@ -11323,9 +11348,25 @@ let mut bx = x;
                 // form pitch + wrap extra), rows below
                 // shift by the accumulated amount.
                 let pitch = m.form_row_height;
-                let mut shift = 0;
-                let mut extra = 0;
-                let e = self.switch_row(ctx, x, page_top(m), "Battery", getb("show_battery", true), "panelitem:show_battery", m, t);
+                // Position + auto-hide live here (their one
+                // home; round-2 dedupe removed the Appearance
+                // copies). panel.toml is read live by
+                // markhor-panel.
+                let ppos = pv.get("position").and_then(|v| v.as_str())
+                    .unwrap_or("top").to_string();
+                let pos_extra = self.segmented_row(ctx, x, page_top(m), cw,
+                    "Menu bar position", &[
+                        ("Top", ppos == "top", "panel-pos:top", 64),
+                        ("Bottom", ppos == "bottom", "panel-pos:bottom", 76),
+                        ("Left", ppos == "left", "panel-pos:left", 64),
+                        ("Right", ppos == "right", "panel-pos:right", 64),
+                    ], m, t);
+                let phide = getb("autohide", false);
+                let e = self.switch_row(ctx, x, page_top(m) + pitch + pos_extra,
+                    "Automatically hide", phide, "panel-autohide", m, t);
+                let mut shift = 2 * pitch + pos_extra + e;
+                let mut extra = pos_extra + e;
+                let e = self.switch_row(ctx, x, page_top(m) + shift, "Battery", getb("show_battery", true), "panelitem:show_battery", m, t);
                 extra += e; shift += pitch - 44 + e;
                 let e = self.switch_row(ctx, x, 108 + shift, "Wi-Fi", getb("show_wifi", true), "panelitem:show_wifi", m, t);
                 extra += e; shift += pitch - 44 + e;
@@ -18787,6 +18828,17 @@ let mut bx = x;
         }
         self.page = page.to_string();
         self.content_scroll = 0;
+        // Round-2 audit: search text persisted after choosing
+        // a result, leaving the sidebar filtered to one row
+        // with no context and no way to browse onward without
+        // manually clearing. Navigating ends the search.
+        if !self.search.is_empty() {
+            self.search.clear();
+            self.search_c = 0;
+            self.search_all = false;
+            self.sidebar_scroll = 0;
+        }
+        self.focus_search = false;
         if page == "wallpaper" {
             self.wp_refresh_context();
         }
@@ -20333,6 +20385,9 @@ fn display_friendly(output: &str) -> String {
             return v.clone();
         }
     }
+    if output.trim().is_empty() {
+        return "Virtual display".into();
+    }
     let mut found: Option<String> = None;
     if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
         for e in rd.flatten() {
@@ -21336,6 +21391,7 @@ fn main() {
     let (job_tx, job_rx) = std::sync::mpsc::channel::<HostJobResult>();
     let (accent_tx, accent_rx) =
         std::sync::mpsc::channel::<Option<String>>();
+    let root_size = markhor_x11::screen_size(&conn, screen);
     let menu = markhor_appkit::context_menu(&conn, screen);
     let clip = markhor_appkit::Clipboard::new(&conn, screen, root).expect("clipboard");
     let mut settings = Settings {
@@ -21382,7 +21438,7 @@ fn main() {
         wp_sel: None,
         wp_scope_all: true,
         wp_space: 0,
-        wp_root: (1280, 720),
+        wp_root: (root_size.0 as i32, root_size.1 as i32),
         wp_pending: None,
         wp_log: String::new(),
         panel: None,
@@ -21769,7 +21825,16 @@ fn main() {
                     }
                 } else if settings.focus_search {
                     if let Some(key) = settings.key_decode(e.detail, u16::from(e.state)) {
-                        if key == markhor_appkit::Key::Enter {
+                        if key == markhor_appkit::Key::Escape {
+                            // Escape ends the search and restores
+                            // the full sidebar (round-2 audit).
+                            settings.search.clear();
+                            settings.search_c = 0;
+                            settings.search_all = false;
+                            settings.focus_search = false;
+                            settings.sidebar_scroll = 0;
+                            settings.draw();
+                        } else if key == markhor_appkit::Key::Enter {
                             let q = settings.search.to_lowercase();
                             if let Some((id, _, _, _)) = PAGES.iter().find(|(id, label, _, _)| page_matches(id, label, &q)) {
                                 println!("SETTINGS_SEARCH query={} page={}", settings.search, id);

@@ -2057,7 +2057,7 @@ fn main() {
                     // zone over the left of the window),
                     // clamped at both ends (was clamped
                     // only at the top).
-                    let m = app.theme.metrics.clone();
+                    let _m = app.theme.metrics.clone();
                     let (x, y) = (e.event_x as i32, e.event_y as i32);
                     if y >= app.list_top(&app.theme.metrics) && y < app.h - WAVE_NODE_H {
                         let _ = x;

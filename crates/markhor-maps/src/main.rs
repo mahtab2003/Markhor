@@ -430,7 +430,7 @@ fn steps_top(h: i32, pins: usize, steps: usize, m: &markhor_theme::Metrics) -> i
     136 + slot * favs_pitch(&m)
 }
 
-fn steps_max_off(total: usize, m: &markhor_theme::Metrics) -> i32 {
+fn steps_max_off(total: usize, _m: &markhor_theme::Metrics) -> i32 {
     (total as i32 - STEPS_VISIBLE).max(0)
 }
 

@@ -208,21 +208,21 @@ pub fn rounded_shape_rects(x0: i32, y0: i32, w: i32, h: i32, r: i32) -> Vec<Rect
     out
 }
 
-/// v0.0.53 (owner stale-partial-render defect): shape a popup
-/// window to its card's rounded rect — BOUNDING and INPUT — so
-/// the area outside the card (rounded corners, and comp-off the
-/// whole shadow margin, which no longer exists: mg == 0) shows
-/// whatever is ACTUALLY beneath the window. This replaces the
-/// comp-off wallpaper-backdrop painting (item P1/I5): painting
-/// the wallpaper slice behind a card was only correct over the
-/// desktop itself; over a window it painted a stale-looking
-/// wallpaper strip/slab where the semi-transparent shadow
-/// should have blended (owner screenshots 2026-12-12: Dock slab
-/// over Files, Control Hub strip). A bare server cannot
-/// blend, so comp-off the honest rendering is an opaque card
-/// with shaped corners and no shadow. Comp-on callers keep the
-/// full margin + shadow and do not shape (or shape to the
-/// margin-inclusive bounds, which is a no-op visually).
+// v0.0.53 (owner stale-partial-render defect): shape a popup
+// window to its card's rounded rect — BOUNDING and INPUT — so
+// the area outside the card (rounded corners, and comp-off the
+// whole shadow margin, which no longer exists: mg == 0) shows
+// whatever is ACTUALLY beneath the window. This replaces the
+// comp-off wallpaper-backdrop painting (item P1/I5): painting
+// the wallpaper slice behind a card was only correct over the
+// desktop itself; over a window it painted a stale-looking
+// wallpaper strip/slab where the semi-transparent shadow
+// should have blended (owner screenshots 2026-12-12: Dock slab
+// over Files, Control Hub strip). A bare server cannot
+// blend, so comp-off the honest rendering is an opaque card
+// with shaped corners and no shadow. Comp-on callers keep the
+// full margin + shadow and do not shape (or shape to the
+// margin-inclusive bounds, which is a no-op visually).
 thread_local! {
     static SHAPED_CACHE: std::cell::RefCell<std::collections::HashMap<Window, (i32, i32, i32, i32, i32)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -330,7 +330,7 @@ pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w:
     let pad = (radius as f64 * 2.0).ceil();
     let sw = (w + pad * 2.0).max(1.0) as i32;
     let sh = (h + pad * 2.0).max(1.0) as i32;
-    let mut sil = new_surface(sw, sh);
+    let sil = new_surface(sw, sh);
     {
         let sctx = Context::new(&sil).unwrap();
         fill_rounded(&sctx, pad, pad, w, h, r, Rgba(0.0, 0.0, 0.0, 1.0));
@@ -1312,7 +1312,7 @@ pub fn capture_window(
     w: u32,
     h: u32,
 ) -> Option<cairo::ImageSurface> {
-    use x11rb::connection::Connection as _;
+    
     use x11rb::protocol::xproto::ConnectionExt as _;
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return None;
@@ -2038,7 +2038,7 @@ pub fn paint_wallpaper_region(ctx: &Context, path: &std::path::Path, sw: i32, sh
                 return false;
             }
             let (cw, ch) = ((sw / 2).max(1), (sh / 2).max(1));
-            let mut cover = new_surface(cw, ch);
+            let cover = new_surface(cw, ch);
             {
                 let cctx = match Context::new(&cover) {
                     Ok(c) => c,
@@ -2290,7 +2290,7 @@ fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
     // clip never reads as a line.
     {
         let px = size.round().max(1.0) as i32;
-        let mut sil = new_surface(px, px);
+        let sil = new_surface(px, px);
         if let Ok(sctx) = Context::new(&sil) {
             fill_rounded(&sctx, tx, ty, tile, tile, radius, Rgba(0.0, 0.0, 0.0, 1.0));
         }
@@ -4301,6 +4301,17 @@ impl IconCache {
             self.draw_icon(ctx, name, label, x, y, size);
             return;
         }
+        // WM_CLASS is not an icon name: Settings/Files/notes
+        // must resolve to markhor-settings / markhor-files /
+        // markhor-notes (round-2 switcher audit: Minder and
+        // Settings showed a generic clock tile).
+        for variant in [name.to_lowercase(),
+                        format!("markhor-{}", name.to_lowercase())] {
+            if variant != name && self.lookup(&variant).is_some() {
+                self.draw_icon(ctx, &variant, label, x, y, size);
+                return;
+            }
+        }
         if let Some(cat) = Self::category_icon(categories) {
             if self.wants_dynamic_calendar(cat) || self.lookup(cat).is_some() {
                 self.draw_icon(ctx, cat, label, x, y, size);
@@ -4515,7 +4526,7 @@ impl IconCache {
         let found = self.lookup(name).map(|s| (s.width() as f64, s.height() as f64));
         let Some((iw, ih)) = found else { return false };
         let surf = self.cache.get(name).and_then(|o| o.as_ref()).unwrap();
-        let mut tmp = new_surface(size.max(1.0) as i32, size.max(1.0) as i32);
+        let tmp = new_surface(size.max(1.0) as i32, size.max(1.0) as i32);
         {
             let tctx = Context::new(&tmp).unwrap();
             // Contain, never stretch (non-square glyphs kept
@@ -4964,7 +4975,7 @@ mod tests {
         // confined to one area yields only that area's blocks
         // (the Markpad veil / Files sidebar case).
         let paint = |rects: &[(f64, f64, f64, f64)]| {
-            let mut surf = new_surface(256, 192);
+            let surf = new_surface(256, 192);
             {
                 let ctx = Context::new(&surf).unwrap();
                 set(&ctx, Rgba(1.0, 1.0, 1.0, 1.0));
@@ -4993,7 +5004,7 @@ mod tests {
         // the strips beyond the old size (Moonlight growing by
         // one result row), never the whole surface.
         let solid = |w: i32, h: i32| {
-            let mut surf = new_surface(w, h);
+            let surf = new_surface(w, h);
             let ctx = Context::new(&surf).unwrap();
             set(&ctx, Rgba(1.0, 1.0, 1.0, 1.0));
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
@@ -5043,7 +5054,7 @@ mod tests {
 
     #[test]
     fn blur_preserves_size_and_opacity() {
-        let mut src = new_surface(64, 48);
+        let src = new_surface(64, 48);
         {
             let ctx = Context::new(&src).unwrap();
             set(&ctx, Rgba(0.2, 0.4, 0.9, 1.0));
@@ -5064,7 +5075,7 @@ mod tests {
 
     #[test]
     fn crop_surface_copies_region() {
-        let mut src = new_surface(32, 32);
+        let src = new_surface(32, 32);
         {
             let ctx = Context::new(&src).unwrap();
             set(&ctx, Rgba(1.0, 0.0, 0.0, 1.0));

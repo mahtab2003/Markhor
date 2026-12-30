@@ -419,7 +419,7 @@ fn show_thumbnail(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, im
     // v0.0.48 scene: card / image / caption nodes.
     let mut scene = markhor_render::scene::Scene::new();
     let mut hits_painted = false;
-    let mut render = |scene: &mut markhor_render::scene::Scene, hits_painted: &mut bool| {
+    let render = |scene: &mut markhor_render::scene::Scene, hits_painted: &mut bool| {
         let m = theme.metrics.clone();
         let t = theme.theme.clone();
         use markhor_render::scene::Bounds;

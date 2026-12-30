@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Composite the clock widget's named pixmap OVER a red pixmap; read back margins.
 use x11rb::connection::Connection;
-use x11rb::protocol::composite::{self, ConnectionExt as _};
-use x11rb::protocol::render::{self, ConnectionExt as _, PictOp};
+use x11rb::protocol::composite::{self};
+use x11rb::protocol::render::{self, PictOp};
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 fn main() {
     let win: u32 = 0xE00001;

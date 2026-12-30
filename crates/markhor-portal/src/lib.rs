@@ -95,7 +95,7 @@ pub fn filter_extensions(
     filters: &[(String, Vec<(u32, String)>)],
 ) -> Vec<String> {
     let mut exts: Vec<String> = Vec::new();
-    let mut push = |e: &str, exts: &mut Vec<String>| {
+    let push = |e: &str, exts: &mut Vec<String>| {
         let e = e.to_lowercase();
         if !e.is_empty() && e != "*" && !exts.contains(&e) {
             exts.push(e);

@@ -2,7 +2,6 @@
 // (XFixesGetCursorImage) — size, hotspot, and a pixel hash, so a
 // proof can show a cursor-theme/size change really changed the
 // cursor on screen. Usage: cursorprobe (reads DISPLAY).
-use x11rb::connection::Connection;
 use x11rb::protocol::xfixes;
 
 fn main() {

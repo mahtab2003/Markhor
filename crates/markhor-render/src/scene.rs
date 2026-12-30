@@ -621,7 +621,7 @@ impl Scene {
         if let Some(composite) = self.composite.as_ref() {
             // present_changed consumes its surface; clone the
             // composite (one copy per animation frame).
-            let mut copy = crate::new_surface(win_w.max(1), win_h.max(1));
+            let copy = crate::new_surface(win_w.max(1), win_h.max(1));
             {
                 let ctx = Context::new(&copy).expect("composite clone context");
                 let _ = ctx.set_source_surface(composite, 0.0, 0.0);

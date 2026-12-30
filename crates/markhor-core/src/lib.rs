@@ -3526,7 +3526,7 @@ pub mod keybinds {
         // action="command:<cmd>". Accept BOTH (2026-12-30
         // integration: the two agents' formats differed and
         // Settings-added shortcuts silently never fired).
-        let mut flush = |keys: &mut Option<String>, action: &mut Option<String>,
+        let flush = |keys: &mut Option<String>, action: &mut Option<String>,
                          command: &mut Option<String>, out: &mut Vec<(String, String)>| {
             let (k, a, c) = (keys.take(), action.take(), command.take());
             if let (Some(k), Some(a)) = (k, a) {

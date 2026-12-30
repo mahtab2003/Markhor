@@ -554,6 +554,123 @@ pub fn prettify_name(raw: &str) -> String {
         .join(" ")
 }
 
+/// Window class/instance -> the app name a person
+/// recognises (switcher, panel, dock). Markhor apps set
+/// instance=markhor-<app> with a generic class, and their
+/// window titles are document/folder names — labelling a
+/// switcher by title made two Minder windows read as two
+/// unrelated folders and Settings read as its page name
+/// (round-2 audit). Pure.
+pub fn app_friendly(class: &str, instance: &str, title: &str) -> String {
+    for raw in [instance, class] {
+        let key = raw.trim().to_lowercase();
+        let name = match key.as_str() {
+            "markhor-files" => "Minder",
+            "markhor-settings" | "settings" => "System Settings",
+            "markhor-launcher" => "Markpad",
+            "markhor-search" => "Moonlight",
+            "markhor-store" => "Markhor Store",
+            "markhor-stickies" => "Sticky Notes",
+            "markhor-voicememos" => "Voice Notes",
+            "markhor-terminal" | "xfce4-terminal" => "Terminal",
+            "markhor-control" => "Control Hub",
+            "markhor-notify" => "Notice Center",
+            "markhor-widgets" => "Desktop Widgets",
+            // First-party apps via appkit set WM_CLASS to the
+            // bare app id (notes/music/weather/...).
+            "files" => "Minder",
+            "launcher" => "Markpad",
+            "search" => "Moonlight",
+            "store" => "Markhor Store",
+            "stickies" => "Sticky Notes",
+            "voicememos" => "Voice Notes",
+            "control" => "Control Hub",
+            "notify" => "Notice Center",
+            "widgets" => "Desktop Widgets",
+            "notes" => "Notes",
+            "music" => "Music",
+            "weather" => "Weather",
+            "player" => "Player",
+            "calculator" => "Calculator",
+            "calendar" => "Calendar",
+            "clock" => "Clock",
+            "contacts" => "Contacts",
+            "photos" => "Photos",
+            "preview" => "Preview",
+            "reminders" => "Reminders",
+            "maps" => "Maps",
+            "fonts" => "Fonts",
+            "podcasts" => "Podcasts",
+            "screenshot" => "Screenshot",
+            _ => "",
+        };
+        if !name.is_empty() {
+            return name.into();
+        }
+        if let Some(rest) = key.strip_prefix("markhor-") {
+            if !rest.is_empty() {
+                // Title-case: markhor-notes -> Notes (the
+                // switcher showed lowercase "notes").
+                let pretty = prettify_name(rest);
+                let mut chars = pretty.chars();
+                return match chars.next() {
+                    Some(first) => first.to_uppercase()
+                        .collect::<String>() + chars.as_str(),
+                    None => pretty,
+                };
+            }
+        }
+    }
+    let cap = |raw: &str| {
+        let pretty = prettify_name(raw);
+        let mut chars = pretty.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>()
+                + chars.as_str(),
+            None => pretty,
+        }
+    };
+    let class = class.trim();
+    if !class.is_empty() {
+        return cap(class);
+    }
+    let instance = instance.trim();
+    if !instance.is_empty() {
+        return cap(instance);
+    }
+    let title = title.trim();
+    if title.is_empty() { "App".into() } else { title.into() }
+}
+
+/// Switcher cell labels for (class, instance, title)
+/// windows: the app name, disambiguated only where the
+/// same app appears more than once — by its window title
+/// when titles differ, else by a (2)/(3) suffix so two
+/// identical entries are never indistinguishable. Pure.
+pub fn switcher_labels(windows: &[(&str, &str, &str)]) -> Vec<String> {
+    let apps: Vec<String> = windows.iter()
+        .map(|(c, i, t)| app_friendly(c, i, t)).collect();
+    let mut seen: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    windows.iter().enumerate().map(|(idx, (_, _, title))| {
+        let app = &apps[idx];
+        let count = apps.iter().filter(|a| *a == app).count();
+        if count <= 1 {
+            return app.clone();
+        }
+        let title = title.trim();
+        let same_title = windows.iter().enumerate()
+            .filter(|(j, (_, _, t2))| &apps[*j] == app
+                && t2.trim() == title).count();
+        if !title.is_empty() && title != app && same_title <= 1 {
+            return format!("{app} — {title}");
+        }
+        let n = seen.entry(format!("{app}|{title}")).or_insert(0);
+        *n += 1;
+        if *n <= 1 { app.clone() } else { format!("{app} ({n})") }
+    }).collect()
+}
+
 /// "aurora-dark.png" -> "Aurora Dark". Pure.
 pub fn wallpaper_friendly(file_name: &str) -> String {
     let stem = file_name
@@ -710,6 +827,13 @@ pub fn connector_friendly(output: &str) -> String {
     let o = output.trim();
     if o.is_empty() {
         return "No display detected".into();
+    }
+    if o.eq_ignore_ascii_case("screen") {
+        // Xvfb/Xephyr/RDP virtual framebuffers report one
+        // output literally named "screen" (round-2 audit:
+        // About showed the redundant "Display · 1280 × 800",
+        // and "No display detected" when xrandr was absent).
+        return "Virtual display".into();
     }
     if o.starts_with("eDP") || o.starts_with("LVDS") || o.starts_with("DSI") {
         return "Built-in display".into();
@@ -1008,7 +1132,7 @@ pub fn parse_pactl_sinks(text: &str) -> Vec<(String, String, String)> {
     let mut active_port = String::new();
     let mut ports: Vec<(String, String)> = Vec::new();
     let mut in_ports = false;
-    let mut flush = |name: &str,
+    let flush = |name: &str,
                      desc: &str,
                      active_port: &str,
                      ports: &Vec<(String, String)>,
@@ -1181,6 +1305,7 @@ mod tests {
         assert_eq!(connector_friendly("DP-1"), "DisplayPort display");
         assert_eq!(connector_friendly("Virtual-1"), "Virtual display");
         assert_eq!(connector_friendly("Virtual-2"), "Virtual display 2");
+        assert_eq!(connector_friendly("screen"), "Virtual display");
         assert_eq!(resolution_friendly("1920x1080", Some(60.0)),
                    "1920 × 1080 (Full HD) — 60 Hz");
         assert_eq!(resolution_friendly("1280x720", None), "1280 × 720 (HD)");
@@ -1190,6 +1315,30 @@ mod tests {
         assert_eq!(upower_time_minutes("3.5 hours"), Some(210));
         assert_eq!(fmt_speed_mbps(1000), "1 Gb/s");
         assert_eq!(fmt_speed_mbps(100), "100 Mb/s");
+    }
+
+    #[test]
+    fn switcher_labels_name_apps_and_disambiguate() {
+        // Two Minder folders + Settings: app names first,
+        // titles only to tell the two Minders apart.
+        let labels = switcher_labels(&[
+            ("Files", "markhor-files", "Documents"),
+            ("Files", "markhor-files", "Downloads"),
+            ("Settings", "markhor-settings", "System Settings"),
+            ("Firefox", "firefox", "Example — Mozilla Firefox"),
+        ]);
+        assert_eq!(labels, vec![
+            "Minder — Documents", "Minder — Downloads",
+            "System Settings", "Firefox"]);
+        // Identical app+title pairs get numbered.
+        let labels = switcher_labels(&[
+            ("Notes", "markhor-notes", "Notes"),
+            ("Notes", "markhor-notes", "Notes"),
+            ("Notes", "markhor-notes", "Notes"),
+        ]);
+        assert_eq!(labels, vec!["Notes", "Notes (2)", "Notes (3)"]);
+        assert_eq!(app_friendly("", "", ""), "App");
+        assert_eq!(app_friendly("xfce4-terminal", "", "shell"), "Terminal");
     }
 
     #[test]

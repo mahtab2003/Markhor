@@ -6262,7 +6262,7 @@ mod tests {
     #[test]
     fn rotate_crop_preview_transforms_pixels() {
         // 4x2 quadrant surface: TL red, TR green, BL blue, BR white.
-        let mut src = cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 2).unwrap();
+        let src = cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 2).unwrap();
         {
             let ctx = cairo::Context::new(&src).unwrap();
             for (x, y, rgb) in [(0.0, 0.0, (1.0, 0.0, 0.0)), (2.0, 0.0, (0.0, 1.0, 0.0)), (0.0, 1.0, (0.0, 0.0, 1.0)), (2.0, 1.0, (1.0, 1.0, 1.0))] {

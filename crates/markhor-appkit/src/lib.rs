@@ -186,10 +186,10 @@ pub fn open_window(
     open_window_sized(class, title, geo_env, default, WindowSize::from_default(default))
 }
 
-/// [`open_window`] with the app's declared [`WindowSize`].
-/// An explicit `MARKHOR_<APP>_GEOMETRY` is honoured
-/// exactly (proof scripts measure named sizes); the
-/// preferred default is fitted to the usable screen.
+// [`open_window`] with the app's declared [`WindowSize`].
+// An explicit `MARKHOR_<APP>_GEOMETRY` is honoured
+// exactly (proof scripts measure named sizes); the
+// preferred default is fitted to the usable screen.
 thread_local! {
     static EXPLICIT_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1446,6 +1446,17 @@ pub fn button_state_inset(
         fg = fg.with_alpha(m.disabled_alpha);
     }
     markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
+    if !active {
+        // Borderless-control fix (round-2 audit): a surface
+        // fill on a surface pane left buttons as floating
+        // text (Music/Weather/Player toolbars). A hairline
+        // border defines the control in both themes without
+        // making it fancy; filled/active buttons need none.
+        let ba = if state.disabled { m.disabled_alpha } else { 0.55 };
+        markhor_render::stroke_rounded(ctx, x as f64 + 0.5, y as f64 + 0.5,
+            (w as f64 - 1.0).max(0.0), (h - 1.0).max(0.0), m.control_radius,
+            t.colors.c(&t.colors.border).with_alpha(ba), 1.0);
+    }
     if state.focused && !state.disabled {
         stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
     }
@@ -1663,6 +1674,16 @@ pub fn text_field_state(
         bg = bg.with_alpha(m.disabled_alpha);
     }
     markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, bg);
+    if !focused && !state.focused {
+        // Same borderless-field fix as buttons: an unfocused
+        // field must still read as a field (round-2 audit:
+        // Music playlist name / Weather city / Player path
+        // were invisible until clicked).
+        let ba = if state.disabled { m.disabled_alpha } else { 0.55 };
+        markhor_render::stroke_rounded(ctx, x as f64 + 0.5, y as f64 + 0.5,
+            (w as f64 - 1.0).max(0.0), (h - 1.0).max(0.0), m.control_radius,
+            t.colors.c(&t.colors.border).with_alpha(ba), 1.0);
+    }
     if focused || state.focused {
         if state.focused {
             stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
@@ -2251,7 +2272,7 @@ pub mod appmenu {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, PropMode};
     use x11rb::protocol::Event;
-    use x11rb::wrapper::ConnectionExt as _;
+    
 
     /// (menu title, [(item label, action), ...]). A label of
     /// "-" is a separator. The app menu (About/Hide/Quit) and

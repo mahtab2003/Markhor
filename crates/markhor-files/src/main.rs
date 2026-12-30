@@ -1286,6 +1286,15 @@ fn unique_name(dir: &Path, name: &str) -> String {
 
 /// Recursive copy (files + directories), used by Paste/Duplicate.
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // Defence in depth: copying a folder into itself or a
+    // descendant recurses creating sub/sub/sub/… until the
+    // path overflows (round-2 E2E created ~500 levels).
+    // Callers guard too; never trust them alone here.
+    if src.is_dir() && dst.starts_with(src) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot copy a folder into itself"));
+    }
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
         for e in std::fs::read_dir(src)?.flatten() {
@@ -5969,6 +5978,28 @@ impl Files {
                 let ccy = (gy0 + h) / 2 - 40;
                 self.icons.draw_icon(ctx, if self.in_trash { "trash" } else { folder_icon_for_path(&self.dir.clone()) }, "", (ccx - 32) as f64, ccy as f64, 64.0);
                 markhor_render::draw_text_box(ctx, sw as f64, (ccy + 76) as f64, (w - sw) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &self.empty_label(), true);
+                // The empty state carries its next step
+                // (round-2 audit: a bare caption, next action
+                // only in the toolbar/right-click menu).
+                let plain_empty = !self.in_trash
+                    && self.smart_active.is_none()
+                    && self.tag_filter.is_none()
+                    && self.search_text.is_empty();
+                if plain_empty {
+                    markhor_render::draw_text_box(ctx, sw as f64, (ccy + 102) as f64, (w - sw) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Drop files here, or create a folder to get started.", true);
+                    let bw = 140;
+                    let bx = ccx - bw / 2;
+                    // Clamp inside the content area: at
+                    // 800x500 the unclamped button fell under
+                    // the status bar (round-2 shot).
+                    let by = (ccy + 130).min(h - 84).max(gy0 + 8);
+                    let (fill, ink) = t.colors.accent_pair();
+                    markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, 28.0, m.control_radius, fill);
+                    markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, bw as f64, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, "New Folder", true);
+                    self.hits.push(Hit { x: bx, y: by, w: bw, h: 28, action: "new-folder".into() });
+                } else if !self.search_text.is_empty() && !self.search_running {
+                    markhor_render::draw_text_box(ctx, sw as f64, (ccy + 102) as f64, (w - sw) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Try a different search, or clear it to see everything.", true);
+                }
             }
         } else if list_mode {
             // Background only; header + rows are their own nodes.
@@ -7847,9 +7878,10 @@ impl Files {
             self.draw();
             return;
         }
-        // Refuse dropping a folder into itself/descendant.
+        // Refuse dropping a folder into itself/descendant
+        // (including dest == src: copy-into-itself).
         for src in &paths {
-            if src.is_dir() && dest_dir.starts_with(src) && dest_dir != *src {
+            if src.is_dir() && dest_dir.starts_with(src) {
                 self.set_status("Cannot move a folder into itself");
                 self.draw();
                 return;
@@ -7953,7 +7985,11 @@ impl Files {
             self.push_undo("copy", Undo::Created { paths: pairs.iter().map(|(_, b)| b.clone()).collect() });
         }
         println!("FILES_PASTE cut={} done={} into={} kept_both={} cancelled={}", cut, done, dest_dir.to_string_lossy(), kept_both, cancelled);
-        self.set_status(if cancelled {
+        self.set_status(if done == 0 && !cancelled {
+            // Never report a silent no-op as success
+            // ("Pasted 0 items", round-2 E2E).
+            "Nothing was pasted \u{2014} the items could not be copied here".to_string()
+        } else if cancelled {
             format!("Cancelled — {} item{} transferred", done, if done == 1 { "" } else { "s" })
         } else if kept_both > 0 {
             format!("Pasted {} item{} (kept both where names clashed)", done, if done == 1 { "" } else { "s" })
@@ -9333,7 +9369,7 @@ impl Files {
                     continue;
                 }
                 let lower = name.to_lowercase();
-                let mut cmd = if lower.ends_with(".zip") {
+                let cmd = if lower.ends_with(".zip") {
                     let mut c = std::process::Command::new("unzip");
                     c.args(["-q", "-o"]).arg(src).arg("-d").arg(&dest);
                     c
@@ -11958,16 +11994,16 @@ fn main() {
                             'x' => files.clip_selection(true),
                             'v' => {
                                 if !files.in_trash {
-                                    // Paste into selected folder if one is selected, else here.
-                                    if let Some(p) = files.selected_path().filter(|p| p.is_dir()) {
-                                        if files.selection.len() == 1 {
-                                            files.paste_into(p);
-                                        } else {
-                                            files.paste_here();
-                                        }
-                                    } else {
-                                        files.paste_here();
-                                    }
+                                    // Ctrl+V pastes into the folder
+                                    // being viewed (Finder/Xfce
+                                    // semantics). The old "into the
+                                    // selected folder" rule made
+                                    // copy-then-paste of a folder
+                                    // paste it into itself and
+                                    // silently do nothing (round-2
+                                    // E2E); explicit Paste Into
+                                    // stays on the context menu.
+                                    files.paste_here();
                                 }
                             }
                             'i' => {

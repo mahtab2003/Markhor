@@ -1970,7 +1970,6 @@ impl Theme {
             // every component start / theme poll / XSETTINGS
             // publish. Only a file with a bad token pays the
             // per-key isolation loop.
-            let base = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null);
             let mut obj = serde_json::to_value(&m).unwrap_or(serde_json::Value::Null).as_object().cloned().unwrap_or_default();
             for (k, v) in map {
                 obj.insert(k.clone(), v.clone());

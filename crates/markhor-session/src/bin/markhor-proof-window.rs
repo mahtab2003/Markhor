@@ -7,7 +7,6 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::*;
-use x11rb::wrapper::ConnectionExt as _;
 
 fn main() {
     let (conn, screen) = markhor_x11::connect().expect("connect");

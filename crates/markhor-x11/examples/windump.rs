@@ -4,7 +4,6 @@
 //!   windump <window-id> <out> [w h]
 //! Window id accepts decimal or 0x-hex; w/h default to the
 //! window's own geometry. Used by scripts/dock-align-proof.sh.
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 
 fn main() {

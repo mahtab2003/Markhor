@@ -4,7 +4,6 @@
 //! OV_OUT (default /tmp/wp-ovdump.rgb). xwd mis-parses the 24bpp
 //! overlay XWD (bpp=24 vs bpl=5120), painting transparent margins
 //! black in the PNG; this GetImage path is the true content.
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
 fn main() {
     let (conn, _) = markhor_x11::connect().expect("connect");
