@@ -12186,8 +12186,10 @@ let mut bx = x;
             (w - 2 * m.spacing_sm).max(0) as f64, ch as f64, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, col, &shown, false);
         if focused {
-            let upto = if masked { "•".repeat(text[..cursor.min(text.len())].chars().count()) }
-                else { text[..cursor.min(text.len())].to_string() };
+            // R21: clamp to a char boundary (see appkit).
+            let cur = { let mut c = cursor.min(text.len()); while c > 0 && !text.is_char_boundary(c) { c -= 1; } c };
+            let upto = if masked { "•".repeat(text[..cur].chars().count()) }
+                else { text[..cur].to_string() };
             let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal, &upto);
             markhor_render::set(ctx, t.colors.c(&t.colors.accent));

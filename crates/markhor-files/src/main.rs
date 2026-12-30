@@ -3236,7 +3236,7 @@ impl Files {
         self.sort_asc = state.sort_asc;
         self.group = state.group;
         self.search_text = state.search_text.clone();
-        self.search_cursor = self.search_text.chars().count();
+        self.search_cursor = self.search_text.len(); // R21: byte cursor (edit_line), not char count
         self.search_focus = false;
         self.search_recursive = state.search_recursive;
         self.search_everywhere = state.search_everywhere;
@@ -3388,7 +3388,7 @@ impl Files {
         self.dir = def.base();
         self.in_trash = false;
         self.search_text = def.query.clone();
-        self.search_cursor = self.search_text.chars().count();
+        self.search_cursor = self.search_text.len(); // R21: byte cursor (edit_line), not char count
         self.search_focus = false;
         self.search_recursive = true;
         self.search_everywhere = def.everywhere;
@@ -7255,8 +7255,9 @@ impl Files {
                         }
                         markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &self.search_text, false);
                         if self.search_focus {
-                            let before: String = self.search_text.chars().take(self.search_cursor).collect();
-                            let (bw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &before);
+                            let cur = { let mut c = self.search_cursor.min(self.search_text.len()); while c > 0 && !self.search_text.is_char_boundary(c) { c -= 1; } c };
+                            let before: &str = &self.search_text[..cur];
+                            let (bw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, before);
                             let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &self.search_text);
                             fill_rect(&ctx, ((fx + 10) as f64 + bw + 0.5).min((fx + fw - 8) as f64), ay as f64 + 13.0 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
                         }
@@ -11003,7 +11004,7 @@ fn main() {
             files.dir = def.base();
             files.in_trash = false;
             files.search_text = def.query.clone();
-            files.search_cursor = files.search_text.chars().count();
+            files.search_cursor = files.search_text.len();
             files.search_recursive = true;
             files.search_everywhere = def.everywhere;
             files.tag_filter = def.tag.clone();
@@ -12406,7 +12407,7 @@ fn main() {
                     if let Some(markhor_appkit::Key::Char(c)) = markhor_appkit::decode_key(e.detail, state) {
                         if c.to_ascii_lowercase() == 'a' {
                             files.search_all_selected = true;
-                            files.search_cursor = files.search_text.chars().count();
+                            files.search_cursor = files.search_text.len();
                             files.draw();
                             let _ = files.conn.flush();
                             continue;

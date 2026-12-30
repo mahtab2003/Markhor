@@ -841,6 +841,14 @@ impl Keymap {
 /// Apply an editing key to a single-line text field with a byte
 /// cursor. Returns true when the text changed.
 pub fn edit_line(text: &mut String, cursor: &mut usize, key: &Key) -> bool {
+    // R21: a caller that stored a CHAR count as the byte
+    // cursor (Minder search did) landed mid-codepoint on
+    // Urdu text and panicked on the next keystroke. Clamp
+    // to a char boundary first, whatever the caller held.
+    *cursor = (*cursor).min(text.len());
+    while *cursor > 0 && !text.is_char_boundary(*cursor) {
+        *cursor -= 1;
+    }
     match key {
         Key::Char(c) => {
             text.insert(*cursor, *c);
@@ -1873,7 +1881,9 @@ pub fn text_field_state(
             let _ = ctx.fill();
         }
     } else {
-        let before = &text[..cursor.min(text.len())];
+        let mut cur = cursor.min(text.len());
+        while cur > 0 && !text.is_char_boundary(cur) { cur -= 1; }
+        let before = &text[..cur];
         let (bw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, before);
         let avail = w as f64 - 2.0 * pad - 4.0;
         // v0.0.58: an UNFOCUSED field whose text overflows
@@ -2336,6 +2346,14 @@ mod tests {
         edit_line(&mut s, &mut c, &Key::End);
         assert!(edit_line(&mut s, &mut c, &Key::Char('!')));
         assert_eq!(s, "helo!");
+        // R21: char-count cursor on multi-byte text must
+        // clamp to a boundary, never panic mid-codepoint.
+        let mut u = "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645}".to_string();
+        let mut uc = u.chars().count(); // the Minder bug shape
+        assert!(edit_line(&mut u, &mut uc, &Key::Backspace));
+        assert!(u.is_char_boundary(uc.min(u.len())));
+        let mut oc = 999usize;
+        assert!(edit_line(&mut u, &mut oc, &Key::Char('x')));
     }
 
     #[test]

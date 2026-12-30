@@ -1890,12 +1890,20 @@ fn main() {
         mem_label_log: Vec::new(),
         hist_sb_drag: None,
         last_hist_scroll: std::time::Instant::now(),
-        history: saved.get("history").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        history: saved.get("history").and_then(|v| v.as_array()).map(|a| {
+            // R21: corrupt state could carry 100k history
+            // rows (paint/scroll cost, re-saved forever);
+            // keep the newest 50, each capped.
+            let mut h: Vec<String> = a.iter().filter_map(|x| x.as_str())
+                .map(|s| s.chars().take(200).collect()).collect();
+            if h.len() > 50 { h.drain(..h.len() - 50); }
+            h
+        }).unwrap_or_default(),
         scientific,
         programmer,
         prog_base: saved.get("prog_base").and_then(|v| v.as_u64()).map(|b| b as u32).filter(|b| [2, 8, 10, 16].contains(b)).unwrap_or(16),
         deg: saved.get("deg").and_then(|v| v.as_bool()).unwrap_or(true),
-        memory: saved.get("memory").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        memory: saved.get("memory").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(0.0),
         ans: saved.get("ans").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
         status: String::new(),
         menu,
@@ -1915,7 +1923,7 @@ fn main() {
         conv_fresh: true,
         fx: saved.get("fx").and_then(|fx| {
             let rates: std::collections::BTreeMap<String, f64> = fx.get("rates")?.as_object()?
-                .iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect();
+                .iter().filter_map(|(k, v)| { let r = v.as_f64()?; (r.is_finite() && r > 0.0).then(|| (k.clone(), r)) }).collect();
             (rates.len() >= 10).then(|| convert::FxRates {
                 date: fx.get("date").and_then(|d| d.as_str()).unwrap_or("").to_string(),
                 // Absent in pre-merge caches: ECB-only table.

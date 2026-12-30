@@ -20,9 +20,16 @@ pub fn calculate(expr: &str) -> Option<f64> {
     {
         return None;
     }
+    // R21: pasted input is unbounded; deep nesting
+    // ("((((…", "----…1", "1^1^1…") recursed until the
+    // stack overflowed and killed Moonlight/Calculator.
+    if expr.len() > 4096 {
+        return None;
+    }
     let mut p = Parser {
         chars: expr.chars().collect(),
         pos: 0,
+        depth: 0,
     };
     let v = p.expr()?;
     p.skip_ws();
@@ -35,6 +42,7 @@ pub fn calculate(expr: &str) -> Option<f64> {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -95,7 +103,10 @@ impl Parser {
         let base = self.unary()?;
         if self.peek() == Some('^') {
             self.pos += 1;
+            self.depth += 1;
+            if self.depth > 64 { return None; }
             let exp = self.factor()?;
+            self.depth -= 1;
             Some(base.powf(exp))
         } else {
             Some(base)
@@ -104,11 +115,18 @@ impl Parser {
     fn unary(&mut self) -> Option<f64> {
         if self.peek() == Some('-') {
             self.pos += 1;
-            return Some(-self.unary()?);
+            self.depth += 1;
+            if self.depth > 64 { return None; }
+            let v = self.unary()?;
+            self.depth -= 1;
+            return Some(-v);
         }
         if self.peek() == Some('(') {
             self.pos += 1;
+            self.depth += 1;
+            if self.depth > 64 { return None; }
             let v = self.expr()?;
+            self.depth -= 1;
             if self.peek() != Some(')') {
                 return None;
             }
@@ -131,7 +149,10 @@ impl Parser {
                         return None;
                     }
                     self.pos += 1;
+                    self.depth += 1;
+                    if self.depth > 64 { return None; }
                     let arg = self.expr()?;
+                    self.depth -= 1;
                     if self.peek() != Some(')') {
                         return None;
                     }
@@ -209,6 +230,14 @@ mod tests {
         assert_eq!(calculate("2+"), None);
         assert_eq!(calculate("hello"), None);
         assert_eq!(calculate(""), None);
+    }
+
+    #[test]
+    fn deep_nesting_refused_not_stack_overflow() {
+        assert_eq!(calculate(&"(".repeat(5000)), None);
+        assert_eq!(calculate(&format!("{}1", "-".repeat(500))), None);
+        assert_eq!(calculate(&format!("1{}", "^1".repeat(500))), None);
+        assert_eq!(calculate(&format!("{}1{}", "(".repeat(20), ")".repeat(20))), Some(1.0));
     }
 
     #[test]

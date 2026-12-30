@@ -55,6 +55,13 @@ fn probe_device() -> Option<(&'static str, &'static str)> {
 /// Waveform peaks (0..1) from a PCM WAV file, parsed directly —
 /// no external tool. Empty for non-WAV / non-PCM files.
 fn waveform_peaks(path: &std::path::Path, bars: usize) -> Vec<f64> {
+    if bars == 0 { return Vec::new(); }
+    // R21: a multi-GB file dropped in memos/ was read
+    // whole into RAM on selection. Waveform is a preview;
+    // refuse absurd sizes instead of OOMing the app.
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 512 * 1024 * 1024 {
+        return Vec::new();
+    }
     let Ok(data) = std::fs::read(path) else { return Vec::new() };
     if data.len() < 44 || &data[0..4] != b"RIFF" {
         return Vec::new();
@@ -116,7 +123,7 @@ fn rename_memo(old_stem: &str, new_name: &str) -> Result<std::path::PathBuf, Str
         if memo.name == old_stem {
             let ext = memo.path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "wav".into());
             let target = memos_dir().join(format!("{}.{}", clean, ext));
-            if target.exists() {
+            if target.symlink_metadata().is_ok() {
                 return Err("a memo with that name exists".into());
             }
             std::fs::rename(&memo.path, &target).map_err(|e| e.to_string())?;
@@ -132,10 +139,15 @@ fn export_memo(stem: &str, dest_dir: &std::path::Path) -> Result<std::path::Path
     for memo in list_memos() {
         if memo.name == stem {
             let name = memo.path.file_name().ok_or("bad name")?;
+            // R21: "memo.wav 2" lost its extension (the
+            // Photos R17 shape); uniquify before it, and a
+            // dangling symlink counts as taken.
+            let stem = memo.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "memo".into());
+            let ext = memo.path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "wav".into());
             let mut target = dest_dir.join(name);
             let mut i = 2;
-            while target.exists() {
-                target = dest_dir.join(format!("{} {}", name.to_string_lossy(), i));
+            while target.symlink_metadata().is_ok() {
+                target = dest_dir.join(format!("{} {}.{}", stem, i, ext));
                 i += 1;
             }
             std::fs::copy(&memo.path, &target).map_err(|e| e.to_string())?;
@@ -148,7 +160,7 @@ fn export_memo(stem: &str, dest_dir: &std::path::Path) -> Result<std::path::Path
 
 fn duration_of(path: &std::path::Path) -> f64 {
     let out = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_format"])
+        .args(["-v", "quiet", "-print_format", "json", "-show_format", "--"])
         .arg(path)
         .output();
     if let Ok(o) = out {
@@ -168,6 +180,8 @@ const PLAY_SPEEDS: [f64; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
 /// is well inside). Unknown speeds clamp to the nearest
 /// offered one so a stale value cannot break playback.
 fn speed_filter(speed: f64) -> Option<String> {
+    // R21: NaN speed panicked in partial_cmp().unwrap().
+    let speed = if speed.is_finite() { speed } else { 1.0 };
     let nearest = PLAY_SPEEDS.iter()
         .min_by(|a, b| (*a - speed).abs().partial_cmp(&(*b - speed).abs()).unwrap())
         .copied().unwrap_or(1.0);
@@ -187,6 +201,9 @@ fn speed_label(speed: f64) -> String {
 }
 
 fn fmt_dur(s: f64) -> String {
+    // R21: corrupt duration (negative/NaN/inf from a
+    // broken ffprobe reply) printed "-1:-30" / huge mins.
+    let s = if s.is_finite() { s.clamp(0.0, 359_999.0) } else { 0.0 };
     let s = s.round() as i64;
     format!("{}:{:02}", s / 60, s % 60)
 }
@@ -317,7 +334,7 @@ fn trim_memo(stem_or_path: &str, start: f64, end: f64, replace: bool) -> Result<
         let dir = memo.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(memos_dir);
         let mut target = dir.join(format!("{} trimmed.{}", memo.name, ext));
         let mut i = 2;
-        while target.exists() {
+        while target.symlink_metadata().is_ok() {
             target = dir.join(format!("{} trimmed {}.{}", memo.name, i, ext));
             i += 1;
         }
@@ -2126,6 +2143,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_duration_and_speed_do_not_panic() {
+        assert_eq!(fmt_dur(-90.0), "0:00");
+        assert_eq!(fmt_dur(f64::NAN), "0:00");
+        assert_eq!(fmt_dur(f64::INFINITY), "0:00");
+        assert_eq!(fmt_dur(65.0), "1:05");
+        assert_eq!(speed_filter(f64::NAN), None);
+        assert!(waveform_peaks(std::path::Path::new("/nonexistent.wav"), 0).is_empty());
+    }
 
     #[test]
     fn trim_range_validation() {
