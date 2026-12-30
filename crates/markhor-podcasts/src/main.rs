@@ -3253,7 +3253,7 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                 app.tracker.focused = None;
                 if e.detail == 4 || e.detail == 5 {
                     // Wheel: 3 rows/notch, sidebar vs main list.
-                    let d = if e.detail == 5 { 3 } else { -3 };
+                    let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                     if (e.event_x as i32) < sidebar_w(&app.theme.metrics) {
                         // v0.0.75: clamped at both ends (was
                         // clamped only at the top).

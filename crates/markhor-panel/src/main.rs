@@ -2540,6 +2540,47 @@ impl Panel {
         println!("PANEL_MENU_SWITCH idx={} why={} hover={}", idx, why, self.menu_hover);
     }
 
+    /// R10: status kinds in visual (left-to-right) order.
+    /// status_rects is built right-to-left, so reverse it.
+    fn status_kinds_visual(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.status_rects.iter().map(|(_, _, k)| k.clone()).collect();
+        v.reverse();
+        v.dedup();
+        v
+    }
+
+    /// R10: one keyboard walk across app menus AND status
+    /// menus (Wi-Fi/Bluetooth/Sound/Battery were pointer-only
+    /// from focus-menubar). Position = app index, or
+    /// menus.len() + status index. Wraps both ways.
+    fn walk_menus(&mut self, delta: i32) {
+        let kinds = self.status_kinds_visual();
+        let total = self.menus.len() + kinds.len();
+        if total == 0 { return; }
+        let cur = if let Some(i) = self.open_menu {
+            i as i32
+        } else if let Some(kind) = &self.dropdown_kind {
+            match kinds.iter().position(|k| k == kind) {
+                Some(si) => (self.menus.len() + si) as i32,
+                None => return,
+            }
+        } else { return };
+        let next = neighbour_menu(cur.max(0) as usize, total, delta);
+        if next < self.menus.len() {
+            self.switch_to_menu(next, true, "key");
+        } else {
+            let kind = kinds[next - self.menus.len()].clone();
+            self.open_status_menu(&kind);
+            if let Some(menu) = &self.dropdown {
+                self.menu_hover = menu.items.iter()
+                    .position(|i| i.enabled && i.label != "-")
+                    .map(|i| i as i32).unwrap_or(-1);
+            }
+            self.draw_dropdown();
+            println!("PANEL_MENU_SWITCH status={} hover={}", kind, self.menu_hover);
+        }
+    }
+
     /// S5-005: Log Out… confirms first. The ellipsis item used
     /// to end the session instantly ("terminating 14 session
     /// app(s)"), unsaved work and all. A centred modal alert
@@ -3540,14 +3581,21 @@ fn main() {
                                 panel.draw_bar();
                                 panel.refresh_dropdown();
                                 println!("PANEL_MENU_KEY volume={}", next);
-                            } else if let Some(cur) = panel.open_menu {
-                                // S5-017: Left/Right walk the menu
-                                // bar (wrapping), selecting the
-                                // first actionable item.
+                            } else {
+                                // S5-017 + R10: Left/Right walk
+                                // app menus then status menus
+                                // (wrapping), first actionable
+                                // item selected.
                                 let delta = if key == Some(markhor_appkit::Key::Right) { 1 } else { -1 };
-                                let idx = neighbour_menu(cur, panel.menus.len(), delta);
-                                panel.switch_to_menu(idx, true, "key");
+                                panel.walk_menus(delta);
                             }
+                        }
+                        Some(markhor_appkit::Key::Tab) => {
+                            // R10: Tab/Shift+Tab walk menus too —
+                            // the escape from the Sound slider row,
+                            // where Left/Right adjusts volume.
+                            let shift = u16::from(e.state) & 1 != 0;
+                            panel.walk_menus(if shift { -1 } else { 1 });
                         }
                         Some(markhor_appkit::Key::Char(c)) if c.is_alphanumeric() => {
                             // S5-017 type-ahead: keystrokes within

@@ -652,7 +652,7 @@ impl OpenPanel {
         let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         if detail == 4 || detail == 5 {
             if in_rect(geom.main, x, y) {
-                let step = if detail == 5 { 48 } else { -48 };
+                let step = crate::wheel_delta(detail, 48.0, m.scroll_factor());
                 let max = (content_height(&geom, self.view, self.entries.len(), m)
                     - geom.main.3)
                     .max(0);

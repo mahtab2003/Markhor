@@ -2926,7 +2926,7 @@ fn main() {
                     let side_w = app.theme.metrics.preview_sidebar_width.min(app.w);
                     if matches!(app.kind, DocKind::Text | DocKind::Folder | DocKind::Other)
                         && y >= 88 && y < app.h - 34 {
-                        let delta = if e.detail == 5 { 3 } else { -3 };
+                        let delta = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                         app.text_scroll = (app.text_scroll + delta).max(0);
                         app.draw();
                     } else if app.sidebar && x < side_w && y >= 88 && y < app.h - 34 {

@@ -2080,7 +2080,7 @@ fn main() {
                     let (x, y) = (e.event_x as i32, e.event_y as i32);
                     if y >= app.list_top(&app.theme.metrics) && y < app.h - WAVE_NODE_H {
                         let _ = x;
-                        let d = if e.detail == 5 { 3 } else { -3 };
+                        let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                         let max_off = (app.filtered_count() as i32
                             - list_visible_rows(app.h, app.list_top(&app.theme.metrics), &app.theme.metrics)).max(0);
                         app.scroll = (app.scroll + d).clamp(0, max_off);

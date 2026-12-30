@@ -4368,7 +4368,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                 app.tracker.focused = None;
                 if e.detail == 4 || e.detail == 5 {
                     // Wheel: 3 rows/notch, sidebar vs main list.
-                    let d = if e.detail == 5 { 3 } else { -3 };
+                    let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                     if (e.event_x as i32) < sidebar_w(&app.theme.metrics)
                         && !app.up_next.is_empty()
                         && (e.event_y as i32) >= app.queue_list_y
@@ -4376,7 +4376,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                         // v0.0.108: wheel over the queue
                         // scrolls the queue only, one row
                         // pitch per notch, clamped.
-                        let delta = if e.detail == 5 { queue_pitch(&app.theme.metrics) } else { -queue_pitch(&app.theme.metrics) };
+                        let delta = markhor_appkit::wheel_delta(e.detail, queue_pitch(&app.theme.metrics) as f64, app.theme.metrics.scroll_factor());
                         app.scroll_queue = (app.scroll_queue + delta).clamp(0, app.queue_max);
                         app.last_scroll = std::time::Instant::now();
                         println!("MUSIC_QUEUE_SCROLL offset={} max={} items={}",

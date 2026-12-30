@@ -4029,7 +4029,7 @@ fn main() {
                 app.tracker.focused = None;
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if e.detail == 4 || e.detail == 5 {
-                    let d = if e.detail == 5 { 3 } else { -3 };
+                    let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                     let lay = app.layout(&app.theme.metrics.clone());
                     if x >= lay.sw {
                         // v0.0.72: clamped at both ends (was

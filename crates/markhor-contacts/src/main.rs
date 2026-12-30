@@ -4280,7 +4280,7 @@ fn main() {
                         app.group_scroll_by(delta);
                         app.draw();
                     } else {
-                    let d = if e.detail == 5 { 3 } else { -3 };
+                    let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                     if x < sidebar_w(app.w, &app.theme.metrics) {
                         // v0.0.73: clamped at both ends (was
                         // clamped only at the top, so wheeling

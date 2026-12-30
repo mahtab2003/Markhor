@@ -1633,12 +1633,8 @@ impl App {
             let count = d.challenge.identities.len();
             if in_list && count > g.identity_rows_visible {
                 let max_scroll = count - g.identity_rows_visible;
-                if detail == 4 {
-                    d.list_scroll = d.list_scroll.saturating_sub(1);
-                } else {
-                    d.list_scroll =
-                        (d.list_scroll + 1).min(max_scroll);
-                }
+                let delta = markhor_appkit::wheel_delta(detail, 1.0, self.theme.metrics.scroll_factor());
+                d.list_scroll = (d.list_scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
                 d.dirty = true;
                 self.draw();
             }

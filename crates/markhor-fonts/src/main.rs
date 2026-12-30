@@ -1798,7 +1798,7 @@ fn main() {
                     // included), clamped at both ends (was
                     // clamped only at the top).
                     if (e.event_x as i32) < sidebar_w(app.w, &app.theme.metrics) {
-                        let d = if e.detail == 5 { 3 } else { -3 };
+                        let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                         let max_off = (app.visible().len() as i32
                             - list_visible_rows(app.h, &app.theme.metrics)).max(0);
                         app.scroll = (app.scroll + d).clamp(0, max_off);

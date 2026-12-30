@@ -45,6 +45,24 @@ pub fn menu_and_clipboard(conn: &Conn) -> (ContextMenu, Clipboard) {
     (context_menu(conn, 0), Clipboard::new(conn, 0, root).expect("clipboard helper window"))
 }
 
+/// R10: one wheel notch as a signed scroll delta honouring
+/// the scroll-direction/speed tokens (Metrics::scroll_factor:
+/// natural default flips the sign, traditional keeps it).
+/// `base` is the surface's per-notch amount (rows or px).
+/// A notch always moves at least one unit when scrolling is
+/// enabled, so a slow scroll_speed cannot dead-zone a list.
+/// Surfaces that hardcoded `detail == 5 { 3 } else { -3 }`
+/// scrolled traditional-only while Files/Player/Settings
+/// followed the token — the same gesture moved opposite
+/// ways depending on the app.
+pub fn wheel_delta(detail: u8, base: f64, scroll_factor: f64) -> i32 {
+    let raw = match detail { 4 => -base, 5 => base, _ => return 0 };
+    let d = (raw * scroll_factor).round() as i32;
+    if d == 0 && scroll_factor != 0.0 && base != 0.0 {
+        (raw * scroll_factor).signum() as i32
+    } else { d }
+}
+
 // --- Windows ---------------------------------------------------------------
 
 /// Per-app window size contract (2026-12-19 owner QEMU
@@ -2134,6 +2152,21 @@ pub fn empty_state_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_delta_honours_scroll_direction() {
+        // Natural (factor -1): wheel down (5) moves up-list.
+        assert_eq!(wheel_delta(5, 3.0, -1.0), -3);
+        assert_eq!(wheel_delta(4, 3.0, -1.0), 3);
+        // Traditional (+1) keeps the raw sign.
+        assert_eq!(wheel_delta(5, 3.0, 1.0), 3);
+        assert_eq!(wheel_delta(4, 3.0, 1.0), -3);
+        // Speed scales; slow speed never dead-zones.
+        assert_eq!(wheel_delta(5, 3.0, 2.0), 6);
+        assert_eq!(wheel_delta(5, 1.0, -0.25), -1);
+        assert_eq!(wheel_delta(1, 3.0, 1.0), 0);
+        assert_eq!(wheel_delta(5, 3.0, 0.0), 0);
+    }
 
     #[test]
     fn empty_state_fit_shrinks_into_bounds() {

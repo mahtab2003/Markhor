@@ -30,6 +30,12 @@ pub struct Clipboard {
     targets: Atom,
     prop: Atom,
     text: std::cell::RefCell<String>,
+    /// R10 PRIMARY selection (middle-click paste): separate
+    /// payload + ownership from CLIPBOARD, text targets only.
+    /// Selecting text in a foreign app and middle-clicking a
+    /// Markhor editor did nothing; Markhor selections were
+    /// likewise invisible to foreign middle-click paste.
+    primary_text: std::cell::RefCell<String>,
     /// S12-003: file selection (cut, paths), served as
     /// text/uri-list + x-special/gnome-copied-files so
     /// foreign file managers can paste Markhor files.
@@ -76,6 +82,7 @@ impl Clipboard {
             targets: intern(conn, b"TARGETS"),
             prop: intern(conn, b"MARKHOR_CLIP_TEXT"),
             text: std::cell::RefCell::new(String::new()),
+            primary_text: std::cell::RefCell::new(String::new()),
             files: std::cell::RefCell::new(None),
             uri_list: intern(conn, b"text/uri-list"),
             gnome_files: intern(conn, b"x-special/gnome-copied-files"),
@@ -149,6 +156,37 @@ impl Clipboard {
         let _ = conn.flush();
     }
 
+    /// Own PRIMARY with `text` (a selection, not a copy:
+    /// CLIPBOARD is untouched, as in every X11 toolkit).
+    pub fn set_primary_text(&self, conn: &Conn, text: &str) {
+        if text.is_empty() { return; }
+        *self.primary_text.borrow_mut() = text.to_string();
+        let _ = conn.set_selection_owner(self.win, u32::from(AtomEnum::PRIMARY), Time::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+
+    /// Fetch PRIMARY text from any owner (foreign selection
+    /// or our own). None when nobody owns it / no text target.
+    pub fn get_primary_text(&self, conn: &Conn) -> Option<String> {
+        let primary = u32::from(AtomEnum::PRIMARY);
+        let owner = conn.get_selection_owner(primary).ok()
+            .and_then(|c| c.reply().ok()).map(|r| r.owner).unwrap_or(0);
+        if owner == 0 { return None; }
+        if owner == self.win {
+            let t = self.primary_text.borrow().clone();
+            return if t.is_empty() { None } else { Some(t) };
+        }
+        for target in [self.utf8, self.text_plain_utf8, self.text_plain] {
+            if let Some(bytes) = self.get_selection_bytes(conn, primary, target) {
+                if let Ok(t) = String::from_utf8(bytes) {
+                    if !t.is_empty() { return Some(t); }
+                }
+            }
+        }
+        self.get_selection_bytes(conn, primary, u32::from(AtomEnum::STRING))
+            .map(|b| latin1_decode(&b)).filter(|t| !t.is_empty())
+    }
+
     /// Own CLIPBOARD as a FILE selection (S12-003). Foreign
     /// apps get text/uri-list, GNOME-family managers also
     /// x-special/gnome-copied-files (which carries cut vs
@@ -179,7 +217,11 @@ impl Clipboard {
     }
 
     fn get_target_bytes(&self, conn: &Conn, target: Atom) -> Option<Vec<u8>> {
-        let _ = conn.convert_selection(self.win, self.clipboard, target, self.prop, Time::CURRENT_TIME);
+        self.get_selection_bytes(conn, self.clipboard, target)
+    }
+
+    fn get_selection_bytes(&self, conn: &Conn, selection: Atom, target: Atom) -> Option<Vec<u8>> {
+        let _ = conn.convert_selection(self.win, selection, target, self.prop, Time::CURRENT_TIME);
         let _ = conn.flush();
         let start = std::time::Instant::now();
         while start.elapsed().as_millis() < 400 {
@@ -311,21 +353,31 @@ impl Clipboard {
             }
             // Build payload first (no borrow held across X calls).
             enum Serve { Targets(Vec<Atom>), Bytes(Vec<u8>), Refuse }
-            let has_text = !self.text.borrow().is_empty();
+            // R10: PRIMARY serves only its own text payload;
+            // CLIPBOARD keeps files/image/text as before.
+            let is_primary = e.selection == u32::from(AtomEnum::PRIMARY);
+            let payload = if is_primary { self.primary_text.borrow().clone() }
+                          else { self.text.borrow().clone() };
+            let has_text = !payload.is_empty();
             let serve = if e.target == self.targets {
                 let mut list = vec![self.targets];
                 if has_text {
                     list.extend([self.utf8, self.text_plain_utf8, self.text_plain,
                                  u32::from(AtomEnum::STRING)]);
                 }
-                if self.files.borrow().is_some() {
+                if !is_primary && self.files.borrow().is_some() {
                     list.push(self.uri_list);
                     list.push(self.gnome_files);
                 }
-                if self.image_png.borrow().is_some() {
+                if !is_primary && self.image_png.borrow().is_some() {
                     list.push(self.png);
                 }
                 Serve::Targets(list)
+            } else if is_primary && e.target != self.utf8
+                && e.target != self.text_plain_utf8
+                && e.target != self.text_plain
+                && e.target != u32::from(AtomEnum::STRING) {
+                Serve::Refuse
             } else if e.target == self.png {
                 match &*self.image_png.borrow() {
                     Some(bytes) => Serve::Bytes(bytes.clone()),
@@ -342,10 +394,10 @@ impl Clipboard {
                 }
             } else if e.target == self.utf8 || e.target == self.text_plain_utf8
                 || e.target == self.text_plain {
-                if has_text { Serve::Bytes(self.text.borrow().clone().into_bytes()) }
+                if has_text { Serve::Bytes(payload.clone().into_bytes()) }
                 else { Serve::Refuse }
             } else if e.target == u32::from(AtomEnum::STRING) {
-                if has_text { Serve::Bytes(latin1_encode(&self.text.borrow())) }
+                if has_text { Serve::Bytes(latin1_encode(&payload)) }
                 else { Serve::Refuse }
             } else {
                 Serve::Refuse
@@ -388,6 +440,10 @@ impl Clipboard {
             return true;
         }
         if let Event::SelectionClear(e) = event {
+            if e.selection == u32::from(AtomEnum::PRIMARY) && e.owner == self.win {
+                self.primary_text.borrow_mut().clear();
+                return true;
+            }
             if e.selection == self.clipboard && e.owner == self.win {
                 self.text.borrow_mut().clear();
                 *self.files.borrow_mut() = None;

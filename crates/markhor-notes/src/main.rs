@@ -4771,7 +4771,7 @@ fn main() {
                 app.tracker.focused = None;
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if e.detail == 4 || e.detail == 5 {
-                    let d = if e.detail == 5 { 3 } else { -3 };
+                    let d = markhor_appkit::wheel_delta(e.detail, 3.0, app.theme.metrics.scroll_factor());
                     // v0.0.169: wheel over the folder tree
                     // scrolls the tree only (3 row pitches
                     // per notch via scroll_factor, natural
@@ -4805,6 +4805,23 @@ fn main() {
                         println!("NOTES_EDITOR_SCROLL offset={} max={}", app.scroll, app.editor_max_scroll);
                     }
                     app.draw();
+                } else if e.detail == 2 {
+                    // R10 PRIMARY: middle-click in the editor
+                    // pastes the current X selection at the
+                    // click point (select in a terminal/browser,
+                    // middle-click here). No selection = no-op,
+                    // never a CLIPBOARD fallback surprise.
+                    if app.hits.at(x, y).as_deref() == Some("editor") && app.dialog.is_none() {
+                        if let Some(t) = app.clip.get_primary_text(&app.conn) {
+                            app.focus_editor = true;
+                            app.editor_click(x, y);
+                            app.editor.insert(&t);
+                            app.dirty_since = Some(std::time::Instant::now());
+                            app.follow_cursor = true;
+                            println!("NOTES_PRIMARY_PASTE bytes={}", t.len());
+                            app.draw();
+                        }
+                    }
                 } else if e.detail == 3 {
                     if let Some(action) = app.hits.at(x, y) {
                         if let Some(rel) = action.strip_prefix("note:") {
@@ -4843,7 +4860,20 @@ fn main() {
                     }
                 }
             }
-            Event::KeyPress(e) => app.key(e.detail, u16::from(e.state)),
+            Event::KeyPress(e) => {
+                app.key(e.detail, u16::from(e.state));
+                // R10 PRIMARY: a live editor selection owns
+                // PRIMARY (foreign middle-click paste), like
+                // every X11 toolkit; CLIPBOARD untouched.
+                if let Some((lo, hi)) = app.editor.sel() {
+                    if let Some(sel) = app.editor.text.get(lo..hi) {
+                        if !sel.is_empty() {
+                            let sel = sel.to_string();
+                            app.clip.set_primary_text(&app.conn, &sel);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         let _ = app.conn.flush();

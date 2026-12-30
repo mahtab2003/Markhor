@@ -2524,10 +2524,13 @@ fn main() {
                     // Wheel: scroll the list, or nudge a
                     // slider tile by 5 (v0.0.213).
                     let dir = if e.detail == 4 { -1 } else { 1 };
+                    // R10: list scroll honours scroll-direction;
+                    // slider nudge keeps wheel-up = raise.
+                    let list_dir = markhor_appkit::wheel_delta(e.detail, 1.0, control.theme.metrics.scroll_factor());
                     if control.view != View::Tiles {
                         let visible_rows = control.list_layout_cur.as_ref().map(|l| l.visible).unwrap_or(8);
                         let max_scroll = control.list_len().saturating_sub(visible_rows);
-                        let next = (control.list_scroll as i32 + dir).clamp(0, max_scroll as i32) as usize;
+                        let next = (control.list_scroll as i32 + list_dir).clamp(0, max_scroll as i32) as usize;
                         if next != control.list_scroll {
                             control.list_scroll = next;
                             control.list_last_scroll = std::time::Instant::now();

@@ -23635,3 +23635,52 @@ scroll CPU and big-folder scroll CPU not improved in debug
 (composite/paint bound); no long-soak leak run beyond the
 RSS series + cache caps. Nothing installed on the owner's
 laptop or .67; no bump/release/announcement; X11 only.
+
+## Refinement R10 — final audit sweep (2026-12-30, dev, no bump)
+
+Final round of R4–R10: swept the gaps those rounds noted,
+real defects only. Scroll-direction token was honoured by
+Files/Player/Settings but ignored by Music (noted R9) and,
+same class, Podcasts/Fonts/Reminders/Voice Memos/Contacts/
+Preview/Notes list+editor/Control list/open-panel/polkit
+picker — the same wheel gesture moved opposite ways per
+app under the natural default. One shared
+appkit::wheel_delta now drives all of them (slider nudges
+keep wheel-up = raise). Status menus were pointer-only
+from focus-menubar (noted R5): Left/Right now walk app
+menus then Wi-Fi/Bluetooth/Sound/Battery in visual order
+(wrapping, first actionable selected), and Tab/Shift+Tab
+walk too — the escape from the Sound slider row where
+Left/Right adjusts volume. Minder icon labels ellipsised
+to one line (noted R9): grid + gallery labels wrap to two
+centred Finder-style lines, cell label height 2.6x -> 3.1x
+so line 2 is not clipped at the node bounds (search mode
+keeps one line + parent label). PRIMARY selection (noted
+R7) implemented in appkit Clipboard (own/serve/fetch,
+text targets only, CLIPBOARD untouched); Notes
+middle-click pastes PRIMARY at the click point and a live
+editor selection owns PRIMARY for foreign middle-click
+paste. Text drag between apps and PRIMARY in other
+editors remain absent, stated plainly.
+
+Verified: 838 tests passed / 1 failed (same R6 read-only-dir
+test, untestable as root in this VM), 0 warnings, explicit
+workspace build. Audits privacy/hardcoded/settings-wiring/
+text-scale/spacing/card-padding OK. Xvfb proofs (demo Alex,
+fake pactl so Sound status exists): 1024x600 light comp-off
+and 1600x900 dark comp-on — Ctrl+F2 + Right walk reaches
+status=sound with slider selected, Right adjusts volume,
+Tab escapes to first app menu; Music wheel button4 offset
+0->3->6, button5 back to 3 (natural honoured); Minder
+long names wrap two whole lines; Notes middle-click paste
+NOTES_PRIMARY_PASTE bytes=19 and foreign xclip PRIMARY
+readback of the select-all selection. Launch sanity: 22/24
+user apps stayed up, Stickies idle-exited by design (no
+notes), Control exited 0 (toggle/CLI path). Screenshots:
+screenshots/refine-r10-20261230/ (15). Gaps: no
+real-hardware proof; status walk proven with Sound only
+(no Wi-Fi/Bluetooth/battery hardware in this VM, same code
+path); PRIMARY wired in Notes only. Nothing installed on
+the owner's laptop or .67; no bump/release/announcement;
+X11 only. Single amd64 test .deb built from this commit
+for the owner's own test when he chooses.

@@ -252,7 +252,9 @@ fn file_row_geom(m: &markhor_theme::Metrics) -> FileRowGeom {
 /// 0.82 optical shrink made a "64 px" slider paint 52 px).
 fn grid_cell(icon_size: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
     let icon = icon_size.clamp(32, 96);
-    let label_h = (m.file_grid_label_size * 2.6).ceil() as i32;
+    // R10: two wrapped label lines + descender room;
+    // 2.6x clipped line 2 at the cell/node bounds.
+    let label_h = (m.file_grid_label_size * 3.1).ceil() as i32;
     // Cell width grows with the label size too (round-6
     // font_size 20: "Documents"/"Downloads"/"Pictures"
     // ellipsised to "Doc..."/"Dow..."/"Pictu..." in the
@@ -6476,7 +6478,7 @@ impl Files {
         if self.favourites.contains(&entry.path) {
             markhor_render::draw_text_box(ctx, (x + 10) as f64, (strip_y + 8) as f64, (item_w - 20).max(0) as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", false);
         }
-        markhor_render::draw_text_box(ctx, (x + m.spacing_sm) as f64, (strip_y + m.spacing_sm + 64 + m.spacing_sm) as f64, (item_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, true);
+        markhor_render::draw_text_multiline(ctx, (x + m.spacing_sm) as f64, (strip_y + m.spacing_sm + 64 + m.spacing_sm) as f64, (item_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, 2, true);
         self.hits.push(Hit { x, y: strip_y, w: item_w, h: item_h, action: format!("entry:{}", entry_idx) });
     }
 
@@ -6574,7 +6576,15 @@ impl Files {
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
                         self.draw_rename_field(ctx, m, t, cell_x + m.spacing_sm, label_y as i32 - 2, cell_w - 2 * m.spacing_sm, 24);
                     } else {
-                        markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
+                        if self.search_active() {
+                            markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
+                        } else {
+                            // R10 Finder rule: icon labels wrap
+                            // to two centred lines (cell already
+                            // reserves 2.6x label height) instead
+                            // of ellipsising to one ("file-0000...").
+                            markhor_render::draw_text_multiline(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, 2, true);
+                        }
                         if self.search_active() {
                             let label = self.search_parent_label(&e);
                             markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y + m.file_grid_label_size + 4.0, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &label, true);
@@ -13488,9 +13498,9 @@ mod tests {
         assert_eq!((rg.pitch, rg.bubble_h, rg.icon), (40, 36, 30));
         assert_eq!((rg.icon_dx, rg.icon_dy, rg.text_dx), (8, 3, 46));
         assert!(rg.icon as f64 >= 2.0 * m.file_list_text_size);
-        // Grid: full icon size in the cell (64 -> 108x116),
+        // Grid: full icon size in the cell (64 -> 108x122),
         // label space below, cell grows with the slider.
-        assert_eq!(grid_cell(64, &m), (108, 116));
+        assert_eq!(grid_cell(64, &m), (108, 122));
         assert_eq!(grid_cell(32, &m).0, 76);
         assert_eq!(grid_cell(96, &m).0, 140);
         assert!(grid_cell(96, &m).1 > grid_cell(32, &m).1);
