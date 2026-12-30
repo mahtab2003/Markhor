@@ -1118,6 +1118,45 @@ fn valid_tag_name(name: &str) -> bool {
     !n.is_empty() && n.chars().count() <= 24 && !n.contains([',', '/', '\\'])
 }
 
+/// R41: favourites/tags are keyed by path, so a rename or
+/// move must rekey the item AND everything under it (a
+/// renamed folder's tagged children), or the metadata is
+/// orphaned at the old path — and a new file created there
+/// would inherit the old file's tags. Merges on collision
+/// (tag lists union, favourite duplicates dropped).
+fn rekey_meta(
+    favourites: &mut Vec<PathBuf>,
+    tags: &mut std::collections::BTreeMap<String, Vec<String>>,
+    from: &Path,
+    to: &Path,
+) -> bool {
+    if from == to { return false; }
+    let remap = |path: &Path| -> Option<PathBuf> {
+        if path == from {
+            Some(to.to_path_buf())
+        } else {
+            path.strip_prefix(from).ok().map(|rest| to.join(rest))
+        }
+    };
+    let mut changed = false;
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for f in favourites.iter_mut() {
+        if let Some(n) = remap(f) { *f = n; changed = true; }
+    }
+    favourites.retain(|f| if seen.contains(f) { changed = true; false } else { seen.push(f.clone()); true });
+    let keys: Vec<String> = tags.keys()
+        .filter(|k| remap(Path::new(k)).is_some()).cloned().collect();
+    for k in keys {
+        if let Some(list) = tags.remove(&k) {
+            let nk = remap(Path::new(&k)).unwrap().to_string_lossy().to_string();
+            let entry = tags.entry(nk).or_default();
+            for t in list { if !entry.contains(&t) { entry.push(t); } }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn meta_path() -> PathBuf {
     markhor_core::data_dir().join("files.json")
 }
@@ -3822,10 +3861,7 @@ impl Files {
         match std::fs::rename(&e.path, &target) {
             Ok(()) => {
                 println!("FILES_RENAMED {} -> {}", e.name, new_name);
-                if let Some(f) = self.favourites.iter_mut().find(|p| **p == e.path) {
-                    *f = target.clone();
-                    self.save_meta();
-                }
+                self.rekey_meta(&e.path, &target);
                 self.push_undo("rename", Undo::Rename { from: e.path.clone(), to: target.clone() });
                 self.set_status(format!("Renamed to {}", new_name));
                 self.refresh();
@@ -5265,6 +5301,12 @@ impl Files {
         self.entries_gen = self.entries_gen.wrapping_add(1);
     }
 
+    /// R41: follow a rename/move in favourites+tags.
+    fn rekey_meta(&mut self, from: &Path, to: &Path) {
+        if rekey_meta(&mut self.favourites, &mut self.tags, from, to) {
+            self.save_meta();
+        }
+    }
     fn save_meta(&self) {
         let favourites: Vec<String> = {
             self.favourites.iter().map(|p| p.to_string_lossy().to_string()).collect()
@@ -8174,10 +8216,12 @@ impl Files {
             return;
         };
         let mut ok = 0usize;
+        let mut rekeys: Vec<(PathBuf, PathBuf)> = Vec::new();
         match &undo {
             Undo::Rename { from, to } => {
                 if std::fs::rename(to, from).is_ok() {
                     ok += 1;
+                    rekeys.push((to.clone(), from.clone()));
                 }
             }
             Undo::Trash { items } => {
@@ -8201,6 +8245,7 @@ impl Files {
                             && if dst.is_dir() { std::fs::remove_dir_all(dst).is_ok() } else { std::fs::remove_file(dst).is_ok() })
                     {
                         ok += 1;
+                        rekeys.push((dst.clone(), src.clone()));
                     }
                 }
             }
@@ -8217,6 +8262,7 @@ impl Files {
                 }
             }
         }
+        for (a, b) in &rekeys { self.rekey_meta(a, b); }
         println!("FILES_UNDO label={} ok={}", label, ok);
         self.set_status(format!("Undid {}", label));
         self.refresh();
@@ -8437,6 +8483,7 @@ impl Files {
             }
         }
         if cut {
+            for (a, b) in &pairs { self.rekey_meta(a, b); }
             let real: Vec<_> = pairs.iter().filter(|(a, b)| a != b).cloned().collect();
             if !real.is_empty() {
                 self.push_undo("move", Undo::Move { pairs: real });
@@ -8748,6 +8795,10 @@ impl Files {
         let performed = if failed
             || (action == XAction::Move && already.iter().any(|a| *a))
         { XAction::Copy } else { action };
+        if performed == XAction::Move {
+            // Source deletes originals next: metadata follows.
+            for (a, b) in &pairs { self.rekey_meta(a, b); }
+        }
         if performed == XAction::Copy {
             // Undoable: the originals still exist. A performed
             // MOVE gets no undo entry here — the source is
@@ -11769,7 +11820,10 @@ fn main() {
                             let current = files.selected.filter(|i| *i < files.entries.len()).unwrap_or(0) as i32;
                             let step = if e.detail == 5 { 1 } else { -1 };
                             let next = (current + step).clamp(0, files.entries.len() as i32 - 1);
-                            files.selected = Some(next as usize);
+                            // R41: keep selection in step, or
+                            // copy/trash acted on the item the
+                            // wheel had already moved away from.
+                            files.set_single(next as usize);
                             println!("FILES_GALLERY index={}", next);
                         }
                         files.draw();
@@ -13235,6 +13289,29 @@ mod tests {
         assert_eq!(tab_drop_decision(&smart_tab, true, false), TabDrop::RefuseSmart);
         let missing = TabState::new(PathBuf::from("/definitely/not/a/folder-xyz"), FilesView::Icon, SortKey::Name, true, None);
         assert_eq!(tab_drop_decision(&missing, false, false), TabDrop::RefuseMissing);
+    }
+
+    #[test]
+    fn r41_rekey_meta_follows_rename_and_descendants() {
+        let mut favs = vec![PathBuf::from("/home/alex/Docs"), PathBuf::from("/home/alex/Docs/a.txt"), PathBuf::from("/home/alex/Other")];
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("/home/alex/Docs".to_string(), vec!["Work".to_string()]);
+        tags.insert("/home/alex/Docs/sub/b.txt".to_string(), vec!["Red".to_string()]);
+        tags.insert("/home/alex/Docs2/c.txt".to_string(), vec!["Blue".to_string()]);
+        // Prefix trap: Docs2 must not follow Docs.
+        assert!(rekey_meta(&mut favs, &mut tags, Path::new("/home/alex/Docs"), Path::new("/home/alex/Papers")));
+        assert_eq!(favs, vec![PathBuf::from("/home/alex/Papers"), PathBuf::from("/home/alex/Papers/a.txt"), PathBuf::from("/home/alex/Other")]);
+        assert_eq!(tags.get("/home/alex/Papers").unwrap(), &vec!["Work".to_string()]);
+        assert_eq!(tags.get("/home/alex/Papers/sub/b.txt").unwrap(), &vec!["Red".to_string()]);
+        assert!(tags.contains_key("/home/alex/Docs2/c.txt"));
+        assert!(!tags.keys().any(|k| k.starts_with("/home/alex/Docs/")));
+        // No-op and merge-on-collision.
+        assert!(!rekey_meta(&mut favs, &mut tags, Path::new("/x"), Path::new("/x")));
+        tags.insert("/home/alex/Papers".to_string(), vec!["Work".to_string(), "Green".to_string()]);
+        tags.insert("/home/alex/incoming".to_string(), vec!["Work".to_string(), "Red".to_string()]);
+        assert!(rekey_meta(&mut favs, &mut tags, Path::new("/home/alex/incoming"), Path::new("/home/alex/Papers")));
+        let merged = tags.get("/home/alex/Papers").unwrap();
+        assert_eq!(merged.len(), 3);
     }
 
     #[test]
