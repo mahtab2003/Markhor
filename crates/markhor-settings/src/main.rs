@@ -18981,8 +18981,11 @@ let mut bx = x;
             };
             match candidates.iter().find(|p| std::path::Path::new(p).is_file()) {
                 Some(p) => {
-                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-                    self.status = format!("Opened {}", p);
+                    self.status = if markhor_core::apps::launch(&["xdg-open".into(), p.to_string()]) {
+                        format!("Opened {}", p)
+                    } else {
+                        format!("Could not open {}", p)
+                    };
                 }
                 None => self.status =
                     "Licence file not found in this installation".into(),
@@ -19273,8 +19276,11 @@ let mut bx = x;
             };
             println!("SETTINGS_TERMINAL_MENUBAR {}", !cur);
         } else if action == "createlauncher" {
-            let _ = std::process::Command::new("markhor-launcher").arg("create").spawn();
-            self.status = "Launcher editor opened".into();
+            self.status = if markhor_core::apps::launch(&["markhor-launcher".into(), "create".into()]) {
+                "Launcher editor opened".into()
+            } else {
+                "Could not open the launcher editor".into()
+            };
             println!("SETTINGS_CREATE_LAUNCHER");
         } else if let Some(name) = action.strip_prefix("fontfamily:set:") {
             // v0.0.212 modal Apply: same metrics
@@ -19930,13 +19936,20 @@ let mut bx = x;
             // Preview regardless of the toggle: temporarily
             // honour the file if present via direct player.
             if let Some(path) = markhor_core::ui_sound_path("startup") {
+                // Round-4: no player installed (or spawn
+                // failed) used to still claim "Playing".
+                let mut playing = false;
                 for player in ["paplay", "pw-play", "aplay"] {
                     if markhor_core::which(player) {
-                        let _ = std::process::Command::new(player).arg(&path).spawn();
+                        playing = std::process::Command::new(player).arg(&path).spawn().is_ok();
                         break;
                     }
                 }
-                self.status = "Playing startup chime".into();
+                self.status = if playing {
+                    "Playing startup chime".into()
+                } else {
+                    "No audio player found (paplay/pw-play/aplay) \u{2014} chime not played".into()
+                };
             } else {
                 self.status = "Startup chime sound not installed".into();
             }

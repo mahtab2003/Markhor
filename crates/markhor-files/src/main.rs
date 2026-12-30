@@ -921,6 +921,22 @@ fn content_matches(base: &Path, query: &str, limit: usize, show_hidden: bool) ->
 /// gio mount on a dead server, zip on a stalled FUSE mount)
 /// is killed at the deadline instead of hanging Minder.
 /// Returns None on spawn failure or timeout.
+/// User-facing label for an unreadable folder (round-4).
+/// Permission denied gets the plain-words treatment;
+/// a vanished folder says so; anything else carries the
+/// OS error verbatim rather than a guessed cause.
+fn dir_error_label(dir: &Path, e: &std::io::Error) -> String {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| dir.display().to_string());
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied =>
+            format!("\u{201c}{}\u{201d} cannot be opened \u{2014} permission denied", name),
+        std::io::ErrorKind::NotFound =>
+            format!("\u{201c}{}\u{201d} no longer exists", name),
+        _ => format!("\u{201c}{}\u{201d} cannot be opened: {}", name, e),
+    }
+}
+
 fn run_timed(mut cmd: std::process::Command, secs: u64) -> Option<std::process::Output> {
     use std::io::Read as _;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -955,7 +971,7 @@ fn run_timed(mut cmd: std::process::Command, secs: u64) -> Option<std::process::
 enum JobDone {
     Compress { out: PathBuf, ok: bool, count: usize },
     Extract { created: Vec<PathBuf> },
-    Eject { mp: String, ok: bool },
+    Eject { mp: String, ok: bool, error: String },
     Connect { url: String, edit: markhor_appkit::TextEdit, result: Result<(), String> },
     /// Owner #16: recursive-search worker result. `gen`
     /// must still be the live generation or the result is
@@ -2161,6 +2177,11 @@ struct Files {
     /// Paths of the last applied search (status count +
     /// "results" identity for the row path subtitle).
     search_result_count: usize,
+    /// Round-4 audit: current folder could not be read
+    /// (permission denied, deleted, unmounted). Shown as
+    /// the empty-state label + status instead of the old
+    /// indistinguishable "This folder is empty".
+    dir_error: Option<String>,
     info_h: i32,
     lasso: Option<((i32, i32), (i32, i32), std::collections::BTreeSet<usize>)>,
     rename: Option<(usize, markhor_appkit::TextEdit)>,
@@ -3482,7 +3503,9 @@ impl Files {
 
     /// Honest empty-state label for the current view.
     fn empty_label(&self) -> String {
-        if self.in_trash {
+        if let Some(err) = &self.dir_error {
+            err.clone()
+        } else if self.in_trash {
             "Trash is empty".into()
         } else if let Some(name) = &self.smart_active {
             if self.search_text.is_empty() {
@@ -4756,7 +4779,7 @@ impl Files {
             "new-folder" => self.act("new-folder"),
             "new-file" => self.act("new-file"),
             "create-launcher" => {
-                let _ = std::process::Command::new("markhor-launcher").arg("create").spawn();
+                markhor_core::apps::launch(&["markhor-launcher".into(), "create".into()]);
                 println!("FILES_CREATE_LAUNCHER");
             }
             "pin-dock" => {
@@ -5009,13 +5032,22 @@ impl Files {
         let prev_selected: Vec<PathBuf> = self.selected_paths();
         let prev_primary = self.selected_path();
         self.entries.clear();
+        self.dir_error = None;
         let mk = Self::entry_for;
         if self.in_trash {
             let (files, _) = trash_dirs();
-            if let Ok(rd) = std::fs::read_dir(&files) {
-                for e in rd.flatten() {
-                    self.entries.push(mk(e.path()));
+            match std::fs::read_dir(&files) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        self.entries.push(mk(e.path()));
+                    }
                 }
+                // A missing trash dir is just an empty trash;
+                // any other error (permission) is surfaced.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    self.dir_error = Some(format!("Trash cannot be read: {}", e));
+                }
+                Err(_) => {}
             }
         } else if self.tag_filter.is_some() {
             let tag = self.tag_filter.clone().unwrap();
@@ -5036,16 +5068,30 @@ impl Files {
                 self.entries.push(mk(p));
             }
             println!("FILES_TAG_FILTER tag={} results={}", tag, self.entries.len());
-        } else if let Ok(rd) = std::fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !self.show_hidden && name.starts_with('.') {
-                    continue;
+        } else {
+            match std::fs::read_dir(&self.dir) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if !self.show_hidden && name.starts_with('.') {
+                            continue;
+                        }
+                        if !self.search_text.is_empty() && !name.to_lowercase().contains(&self.search_text.to_lowercase()) {
+                            continue;
+                        }
+                        self.entries.push(mk(e.path()));
+                    }
                 }
-                if !self.search_text.is_empty() && !name.to_lowercase().contains(&self.search_text.to_lowercase()) {
-                    continue;
+                Err(e) => {
+                    // Permission denied / deleted / unmounted
+                    // must not look like an empty folder
+                    // (round-4): label + status name it, and
+                    // the New Folder CTA is suppressed below.
+                    let msg = dir_error_label(&self.dir, &e);
+                    println!("FILES_DIR_ERROR dir={} err={}", self.dir.display(), e);
+                    self.status = msg.clone();
+                    self.dir_error = Some(msg);
                 }
-                self.entries.push(mk(e.path()));
             }
         }
         self.sort_entries();
@@ -5997,6 +6043,7 @@ impl Files {
                        cx: i32, label_y: i32, area_x: i32,
                        area_w: i32, bottom: i32) {
         let plain_empty = !self.in_trash
+            && self.dir_error.is_none()
             && self.smart_active.is_none()
             && self.tag_filter.is_none()
             && self.search_text.is_empty();
@@ -7352,15 +7399,37 @@ impl Files {
             self.set_status(format!("Ejecting {}…", mp));
             let tx = self.jobs_tx.clone();
             std::thread::spawn(move || {
+                // Round-4: keep the backend's own reason
+                // (busy / not mounted by this user / gio
+                // missing) instead of guessing in the status.
+                let reason = |o: &Option<std::process::Output>| -> String {
+                    match o {
+                        Some(out) => {
+                            let text = String::from_utf8_lossy(&out.stderr);
+                            let line = text.lines().rev()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("").trim().to_string();
+                            if line.is_empty() {
+                                format!("exit {}", out.status)
+                            } else { line.chars().take(160).collect() }
+                        }
+                        None => "timed out or helper not installed".into(),
+                    }
+                };
                 let mut c = std::process::Command::new("gio");
                 c.args(["mount", "-e", &mp]);
-                let mut ok = run_timed(c, 15).map(|o| o.status.success()).unwrap_or(false);
+                let out = run_timed(c, 15);
+                let mut ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+                let mut error = if ok { String::new() } else { reason(&out) };
                 if !ok {
                     let mut c = std::process::Command::new("umount");
                     c.arg(&mp);
-                    ok = run_timed(c, 15).map(|o| o.status.success()).unwrap_or(false);
+                    let out = run_timed(c, 15);
+                    ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+                    if ok { error.clear(); }
+                    else if error.is_empty() { error = reason(&out); }
                 }
-                let _ = tx.send(JobDone::Eject { mp, ok });
+                let _ = tx.send(JobDone::Eject { mp, ok, error });
             });
             self.draw();
         } else if let Some(raw_path) = action.strip_prefix("favgo:") {
@@ -8109,9 +8178,11 @@ impl Files {
                         self.set_status("Extract failed");
                     }
                 }
-                JobDone::Eject { mp, ok } => {
-                    println!("FILES_EJECT path={} ok={}", mp, ok);
-                    self.set_status(if ok { format!("Ejected {}", mp) } else { format!("Could not eject {} (not mounted by this user?)", mp) });
+                JobDone::Eject { mp, ok, error } => {
+                    println!("FILES_EJECT path={} ok={} error={}", mp, ok, error);
+                    self.set_status(if ok { format!("Ejected {}", mp) }
+                        else if error.is_empty() { format!("Could not eject {}", mp) }
+                        else { format!("Could not eject {}: {}", mp, error) });
                     if ok && self.dir.to_string_lossy() == mp {
                         self.navigate(home(), false);
                     }
@@ -10354,8 +10425,16 @@ fn main() {
     };
     let root = markhor_x11::root(&conn, screen);
     let want_trash = args.iter().any(|a| a == "--trash" || a == "trash://" || a == "--place=trash");
+    // Round-4: an explicit path that no longer exists (or
+    // is unreadable) used to be filtered out and Minder
+    // silently opened Home — the user could not tell the
+    // folder was gone. Keep it: refresh() surfaces the
+    // dir_error label. A file argument reveals its parent.
     let arg_dir = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.contains("://"))
-        .map(PathBuf::from).filter(|p| p.is_dir());
+        .map(PathBuf::from)
+        .map(|p| if p.is_file() {
+            p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+        } else { p });
     // Default fitted to the usable screen (appkit);
     // explicit proof geometry honoured exactly.
     let fitted = {
@@ -10534,6 +10613,7 @@ fn main() {
         search_running: false,
         search_truncated: false,
         search_result_count: 0,
+        dir_error: None,
         info_h: 520,
         lasso: None,
         rename: None,
@@ -13245,6 +13325,17 @@ mod tests {
         assert_eq!(icon_name_for(&e), "image");
         let e = Entry { name: "song.MP3".into(), path: PathBuf::from("/a/song.MP3"), is_dir: false, size: 1, mtime: 0 };
         assert_eq!(icon_name_for(&e), "audio-x-generic");
+    }
+
+    #[test]
+    fn dir_error_label_names_the_cause() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let l = dir_error_label(Path::new("/home/alex/Private"), &denied);
+        assert!(l.contains("Private") && l.contains("permission denied"), "{}", l);
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(dir_error_label(Path::new("/media/usb"), &gone).contains("no longer exists"));
+        let other = std::io::Error::new(std::io::ErrorKind::Other, "input/output error");
+        assert!(dir_error_label(Path::new("/mnt/x"), &other).contains("input/output error"));
     }
 
     #[test]

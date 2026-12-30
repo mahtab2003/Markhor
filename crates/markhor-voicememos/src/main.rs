@@ -1508,18 +1508,37 @@ impl Memos {
                 // SIGINT lets ffmpeg finalise the WAV header.
                 let _ = Command::new("kill").args(["-INT", &c.id().to_string()]).status();
                 let _ = c.wait();
+                // Round-4: conversion failure deleted the raw
+                // capture and still claimed "Saved". Keep the
+                // raw file and say so when the memo did not
+                // actually land.
+                let mut saved = true;
                 if let Some(path) = self.rec_path.take() {
                     let raw = path.with_extension("raw");
                     if raw.exists() {
-                        let _ = Command::new("ffmpeg")
+                        let converted = Command::new("ffmpeg")
                             .args(["-y", "-loglevel", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i"])
                             .arg(&raw)
                             .arg(&path)
-                            .status();
-                        let _ = std::fs::remove_file(&raw);
+                            .status()
+                            .map(|st| st.success())
+                            .unwrap_or(false);
+                        if converted {
+                            let _ = std::fs::remove_file(&raw);
+                        } else {
+                            saved = false;
+                            println!("VOICEMEMO_CONVERT_FAILED raw={} kept", raw.display());
+                        }
+                    }
+                    if saved {
+                        saved = path.metadata().map(|m| m.len() > 0).unwrap_or(false);
                     }
                 }
-                self.status = "Saved".into();
+                self.status = if saved {
+                    "Saved".into()
+                } else {
+                    "Recording could not be saved \u{2014} raw capture kept".into()
+                };
                 self.memos = list_memos();
             }
         } else if let Some(i) = action.strip_prefix("play:") {

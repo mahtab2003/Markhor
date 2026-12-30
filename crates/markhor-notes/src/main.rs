@@ -1107,6 +1107,12 @@ struct Notes {
     query: Field,
     focus_editor: bool,
     dirty_since: Option<std::time::Instant>,
+    /// Round-4 audit: the selected note exists but could
+    /// not be read (permission denied, invalid UTF-8,
+    /// vanished mid-scan). The editor shows empty; saving
+    /// that empty/fragment over the original would destroy
+    /// it, so save_now refuses while this is set.
+    load_error: Option<String>,
     status: String,
     scroll: i32,
     /// Wheel/scrollbar scrolling is free; only typing and
@@ -1529,11 +1535,24 @@ impl Notes {
     }
 
     fn load_selected(&mut self) {
-        let text = self
-            .selected
-            .as_ref()
-            .and_then(|rel| std::fs::read_to_string(notes_dir().join(rel)).ok())
-            .unwrap_or_default();
+        self.load_error = None;
+        let text = match &self.selected {
+            None => String::new(),
+            Some(rel) => match std::fs::read_to_string(notes_dir().join(rel)) {
+                Ok(t) => t,
+                Err(e) => {
+                    // Never present an unreadable note as an
+                    // empty one (round-4): typing + autosave
+                    // would overwrite the original with the
+                    // fragment. Name it, block saving.
+                    self.load_error = Some(e.to_string());
+                    self.status = format!(
+                        "Could not read this note ({}) \u{2014} editing is blocked so the original is not overwritten", e);
+                    println!("NOTES_LOAD_ERROR rel={} err={}", rel, e);
+                    String::new()
+                }
+            },
+        };
         self.editor.set(&text);
         self.editor.cursor = 0;
         self.scroll = 0;
@@ -1541,12 +1560,37 @@ impl Notes {
         self.dirty_since = None;
     }
 
-    fn save_now(&mut self) {
-        if let Some(rel) = &self.selected {
-            if self.dirty_since.is_some() {
-                let _ = std::fs::write(notes_dir().join(rel), &self.editor.text);
+    /// Returns true when the editor contents are safely on
+    /// disk (or there is nothing to save). On failure the
+    /// note stays dirty, the status names the error, and
+    /// callers must not claim "Saved" or close over it —
+    /// the old shape cleared dirty on a failed write
+    /// (disk full / permission denied) and the text was
+    /// silently gone at the next selection change.
+    fn save_now(&mut self) -> bool {
+        let Some(rel) = self.selected.clone() else { return true };
+        if self.dirty_since.is_none() {
+            return true;
+        }
+        if self.load_error.is_some() {
+            return false;
+        }
+        match markhor_core::write_atomic(&notes_dir().join(&rel), &self.editor.text) {
+            Ok(()) => {
                 self.dirty_since = None;
                 self.refresh();
+                true
+            }
+            Err(e) => {
+                let msg = format!("Could not save this note: {}", e);
+                if self.status != msg {
+                    println!("NOTES_SAVE_ERROR rel={} err={}", rel, e);
+                }
+                self.status = msg;
+                // Stay dirty; autosave retries (a freed disk
+                // or fixed permission then just works).
+                self.dirty_since = Some(std::time::Instant::now());
+                false
             }
         }
     }
@@ -1583,7 +1627,11 @@ impl Notes {
         };
         // Empty: the first thing typed becomes the title
         // (prefilled "Untitled Note" made every title that).
-        let _ = std::fs::write(&path, "");
+        if let Err(e) = std::fs::write(&path, "") {
+            self.status = format!("Could not create a note: {}", e);
+            println!("NOTES_NEW_ERROR path={} err={}", path.display(), e);
+            return;
+        }
         self.meta
             .created
             .insert(rel.clone(), markhor_appkit::now_unix().max(0) as u64);
@@ -3283,7 +3331,9 @@ impl Notes {
                 }
             }
             let (words, chars) = self.word_count();
-            let saved = if self.dirty_since.is_some() {
+            let saved = if self.load_error.is_some() {
+                "Read-only (load failed)"
+            } else if self.dirty_since.is_some() {
                 "Saving…"
             } else {
                 "Saved"
@@ -4389,8 +4439,9 @@ impl Notes {
                 ('s', _) => {
                     self.dirty_since =
                         Some(std::time::Instant::now() - std::time::Duration::from_millis(600));
-                    self.save_now();
-                    self.status = "Saved".into();
+                    if self.save_now() {
+                        self.status = "Saved".into();
+                    }
                     self.draw();
                 }
                 ('x', _) => {
@@ -4556,6 +4607,7 @@ fn main() {
         query: Field::default(),
         focus_editor: false,
         dirty_since: None,
+        load_error: None,
         status: String::new(),
         scroll: 0,
         follow_cursor: true,
@@ -4604,9 +4656,14 @@ fn main() {
         }
         let Some(event) = markhor_appkit::poll_event(&app.conn) else {
             if markhor_appkit::take_close_request().is_some() {
-                app.save_now();
-                println!("WM_DELETE_CLOSE app=notes saved=true");
-                std::process::exit(0);
+                if app.save_now() || app.load_error.is_some() {
+                    println!("WM_DELETE_CLOSE app=notes saved=true");
+                    std::process::exit(0);
+                }
+                // Save failed: stay open with the error in
+                // the status bar instead of discarding text.
+                println!("WM_DELETE_CLOSE app=notes saved=false staying-open");
+                app.draw();
             }
             continue;
         };

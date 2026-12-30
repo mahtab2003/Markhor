@@ -816,7 +816,10 @@ pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
 /// `.corrupt-1`, `-2`, ... when a different corrupt copy
 /// already sits there). Best effort; never overwrites a
 /// previous preserved copy.
-fn preserve_corrupt(path: &std::path::Path, text: &str) {
+/// Public for markhor-appkit's JSON stores (round-4 audit:
+/// a torn calendar/reminders/contacts store read as empty
+/// and the next save wiped it; same preservation as config).
+pub fn preserve_corrupt(path: &std::path::Path, text: &str) {
     if text.trim().is_empty() { return; }
     for n in 0..16 {
         let suffix = if n == 0 { "corrupt".to_string() }
@@ -889,7 +892,13 @@ pub fn write_toml_json(path: &std::path::Path, value: &serde_json::Value) -> std
     let text = toml::to_string_pretty(&table)
         .map_err(|e| std::io::Error::new(
             std::io::ErrorKind::InvalidData, e.to_string()))?;
-    write_atomic(path, &text)
+    // Round-4: most callers `let _ =` this; a read-only
+    // config dir made every toggle look applied until it
+    // reverted at restart. At least leave a log line.
+    write_atomic(path, &text).map_err(|e| {
+        eprintln!("[markhor-core] config write {} failed: {}", path.display(), e);
+        e
+    })
 }
 
 /// Hardware probes: honest Available / Unavailable answers, never faked.
@@ -2164,6 +2173,13 @@ pub mod apps {
     /// instance and exit 0. The thread also reaps the
     /// child, so launches stop leaving zombies in the
     /// Dock/launcher for the session's lifetime.
+    /// Pure: is this an early-death launch failure worth
+    /// surfacing? Non-zero exit inside the window only;
+    /// exit 0 early is single-instance forwarding.
+    pub fn early_launch_failure(elapsed_secs: f64, success: bool) -> bool {
+        elapsed_secs < 4.0 && !success
+    }
+
     fn watch_launch(
         mut child: std::process::Child,
         component: String,
@@ -2171,35 +2187,56 @@ pub mod apps {
     ) {
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let mut tail = String::new();
+            // Drain stderr on its own thread into a shared
+            // tail. Round-4 audit: the old shape read stderr
+            // to EOF *before* wait(), so an app that died at
+            // once but left a grandchild holding the pipe
+            // (daemonising helpers, shell wrappers) was only
+            // noticed when the pipe closed — by then the 4 s
+            // early window had passed and the failure was
+            // never reported. Exit time is what counts.
+            let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
             if let Some(mut err) = child.stderr.take() {
-                use std::io::Read;
-                let mut buf = [0u8; 4096];
-                loop {
-                    match err.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if tail.len() > 4096 {
-                                let cut = tail.len() - 4096;
-                                tail.drain(..cut);
+                let tail = tail.clone();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match err.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut t = tail.lock().unwrap();
+                                t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if t.len() > 4096 {
+                                    let cut = t.len() - 4096;
+                                    t.drain(..cut);
+                                }
                             }
                         }
                     }
-                }
+                });
             }
-            let status = child.wait();
-            let early = started.elapsed() < std::time::Duration::from_secs(4);
-            if early {
-                if let Ok(st) = status {
-                    if !st.success() {
-                        let last = tail.lines().rev()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("exited immediately")
-                            .trim().chars().take(240).collect::<String>();
-                        report_launch_failure(&component, &name,
-                            &format!("{} ({})", last, st));
-                    }
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => std::thread::sleep(
+                        std::time::Duration::from_millis(50)),
+                    Err(e) => break Err(e),
+                }
+            };
+            let elapsed = started.elapsed().as_secs_f64();
+            if let Ok(st) = status {
+                if early_launch_failure(elapsed, st.success()) {
+                    // Brief grace for the drain thread to
+                    // deliver the last stderr line.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let tail = tail.lock().unwrap().clone();
+                    let last = tail.lines().rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("exited immediately")
+                        .trim().chars().take(240).collect::<String>();
+                    report_launch_failure(&component, &name,
+                        &format!("{} ({})", last, st));
                 }
             }
         });
@@ -3266,6 +3303,17 @@ mod tests {
     /// 2026-12-19 Markpad audit: OnlyShowIn/NotShowIn,
     /// TryExec and user shadowing, against the real
     /// entries from the owner's QEMU screenshot.
+    #[test]
+    fn early_launch_failure_window() {
+        assert!(apps::early_launch_failure(0.2, false));
+        assert!(apps::early_launch_failure(3.9, false));
+        assert!(!apps::early_launch_failure(0.2, true),
+            "exit 0 early = single-instance forwarding");
+        assert!(!apps::early_launch_failure(4.0, false));
+        assert!(!apps::early_launch_failure(30.0, false),
+            "a later crash is not a launch failure");
+    }
+
     #[test]
     fn scan_filters_foreign_and_unlaunchable_entries() {
         let base = std::env::temp_dir().join(format!("markhor-scan-test-{}", std::process::id()));

@@ -2106,7 +2106,17 @@ impl Player {
             c
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-        if let Ok(mut child) = cmd.spawn() {
+        // Round-4: spawn failure (backend removed or made
+        // non-executable after the startup probe, resource
+        // exhaustion) was silent — status kept claiming the
+        // previous state. Name it and stay stopped.
+        let spawned = cmd.spawn();
+        if let Err(e) = &spawned {
+            self.status = format!("Could not start {}: {}", self.backend, e);
+            println!("PLAYER_SPAWN_FAILED backend={} err={}", self.backend, e);
+            self.paused = false;
+        }
+        if let Ok(mut child) = spawned {
             if let Some(mut err) = child.stderr.take() {
                 let state = self.state.clone();
                 std::thread::spawn(move || {

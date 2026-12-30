@@ -4450,9 +4450,9 @@ impl Photos {
             "ctx:preview" => {
                 let sibling = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("markhor-preview"))).filter(|p| p.exists());
                 let program = sibling.unwrap_or_else(|| PathBuf::from("markhor-preview"));
-                let _ = std::process::Command::new(program).arg(&p).spawn();
-                println!("PHOTOS_PREVIEW path={}", p.to_string_lossy());
-                self.status = "Opened in Preview".into();
+                let ok = markhor_core::apps::launch(&[program.to_string_lossy().to_string(), p.to_string_lossy().to_string()]);
+                println!("PHOTOS_PREVIEW path={} ok={}", p.to_string_lossy(), ok);
+                self.status = if ok { "Opened in Preview".into() } else { "Could not open Preview".into() };
             }
             "ctx:wallpaper" => {
                 // v0.0.229: register (byte-exact copy into
@@ -4489,8 +4489,9 @@ impl Photos {
                 if let Some(parent) = p.parent() {
                     let sibling = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("markhor-files"))).filter(|p| p.exists());
                     let program = sibling.unwrap_or_else(|| PathBuf::from("markhor-files"));
-                    let _ = std::process::Command::new(program).arg(parent).spawn();
-                    println!("PHOTOS_SHOW_FILES dir={}", parent.to_string_lossy());
+                    let ok = markhor_core::apps::launch(&[program.to_string_lossy().to_string(), parent.to_string_lossy().to_string()]);
+                    println!("PHOTOS_SHOW_FILES dir={} ok={}", parent.to_string_lossy(), ok);
+                    if !ok { self.status = "Could not open Files".into(); }
                 }
             }
             "ctx:restore" => {
@@ -4827,8 +4828,8 @@ impl Photos {
                 "preview" => {
                     if let Some(i) = self.viewing {
                         if let Some(p) = self.photos.get(i) {
-                            let _ = std::process::Command::new("markhor-preview").arg(p).spawn();
-                            self.status = "Opened in Preview".into();
+                            let ok = markhor_core::apps::launch(&["markhor-preview".into(), p.to_string_lossy().to_string()]);
+                            self.status = if ok { "Opened in Preview".into() } else { "Could not open Preview".into() };
                         }
                     }
                 }

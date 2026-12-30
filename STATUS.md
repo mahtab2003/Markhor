@@ -23179,3 +23179,65 @@ GNOME Software and mpv not in this VM (ffplay only); Store
 PackageKit deadlines unit-tested, not live against a hung
 backend. Nothing installed on the owner's laptop or .67;
 announcement hold unchanged; X11 only.
+
+## Refinement round 4 (2026-12-30, dev only, no bump/release)
+
+Error paths + unresponsive apps. Hung clients: the WM now
+implements _NET_WM_PING (advertised in _NET_SUPPORTED; ping
+sent before WM_DELETE so a teardown hang still counts).
+No pong in 5 s (MARKHOR_WM_HUNG_MS overrides for proofs)
+opens a "<app> is not responding" Wait / Force Quit dialog
+(XKillClient on explicit click only; Esc/Wait dismisses;
+a late pong dismisses it too). Clients without ping get
+the same dialog on a second close attempt within 20 s of
+a refused close. First-party apps now advertise and answer
+ping via appkit (poll_event + raw-loop wm_delete_window_of);
+before this a hung app's close button silently restored
+geometry forever. Launch failures: watch_launch judges
+early death by exit time, not stderr-pipe EOF (a grandchild
+holding the pipe hid failures past the 4 s window); every
+remaining silent `let _ = spawn()` user action (Dock/panel
+Settings, Moonlight lock/sleep/screenshot/settings, Files/
+Settings launcher editor, Fonts/Photos/Music reveal,
+Photos Preview, Settings licence/chime) goes through the
+watched launch() with honest status instead of false
+"Opened/Playing" claims. Session: autostart failures log +
+notify; supervisor give-up notifies instead of log-only.
+Lock-screen power buttons report failure in the message
+line. Permission/data-loss surfaces: Minder names an
+unreadable folder ("permission denied" / "no longer
+exists", no New Folder CTA) instead of showing it empty,
+an explicit deleted-path argument no longer silently opens
+Home, and eject carries gio/umount's real reason. Notes:
+an unreadable note is read-only-labelled and cannot be
+overwritten by typing+autosave; a failed save stays dirty,
+names the error, and blocks close/Ctrl+S "Saved" claims
+(atomic write). Player/Music backend spawn failure is
+named in status (was silent / false "Playing"). Voice
+Memos keeps the raw capture and says so when conversion
+fails (was deleted + "Saved"). Appkit JSON stores
+(Calendar/Reminders/Contacts/Music/Stickies/Photos/...)
+save atomically and a corrupt store is preserved as
+<name>.corrupt instead of reading empty and being wiped
+by the next save; config write failures at least log.
+
+Verified: 821 tests passed / 0 failed (817 + 4 new);
+cargo check --workspace --all-targets 0 warnings;
+privacy + hardcoded audits green. (This VM lacks the
+libpam.so dev symlink; tests linked via a /tmp symlink to
+libpam.so.0.) Real Xvfb proof (demo Alex, 1280x800,
+comp-on): alive Calculator pongs and closes cleanly;
+SIGSTOP-hung Calculator gets the dialog 1.31 s after close
+at a 1.2 s proof threshold, Wait dismisses and it recovers;
+dark theme Force Quit kills it (exit after SIGCONT);
+Minder on a deleted folder shows "Gone" no longer exists
+(comp-off capture; permission label unit-tested, root in
+this VM ignores chmod 000). Screenshots:
+screenshots/refine-r4-20261230/ (3, demo Alex only).
+Gaps: no real-hardware proof; hung dialog not yet proven
+against a foreign GTK/Qt app or a save-prompt refusal on
+hardware; session give-up/autostart notifications not
+live-proven (notify path unit-adjacent only); Notes
+save-failure close-block not Xvfb-proven. Nothing installed
+on the owner's laptop or .67; announcement hold unchanged;
+X11 only.

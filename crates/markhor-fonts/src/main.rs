@@ -1716,8 +1716,11 @@ fn main() {
                         }
                         "ctx:reveal" => {
                             if let Some(dir) = app.families.get(app.selected).and_then(|f| f.files.first()).and_then(|f| std::path::PathBuf::from(f).parent().map(|d| d.to_path_buf())) {
-                                let _ = std::process::Command::new("markhor-files").arg(&dir).spawn();
-                                app.status = format!("Opened {} in Files", dir.display());
+                                app.status = if markhor_core::apps::launch(&["markhor-files".into(), dir.to_string_lossy().to_string()]) {
+                                    format!("Opened {} in Files", dir.display())
+                                } else {
+                                    "Could not open Files".into()
+                                };
                             }
                             app.draw();
                         }

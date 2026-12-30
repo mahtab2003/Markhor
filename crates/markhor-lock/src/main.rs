@@ -939,7 +939,25 @@ fn main() {
                     if mx >= *x && mx < x + w2 && my >= *y && my < y + h2 {
                         let verb = ["suspend", "reboot", "poweroff"][i];
                         markhor_core::log("markhor-lock", &format!("POWER {verb}"));
-                        let _ = std::process::Command::new("systemctl").arg(verb).spawn();
+                        // Round-4: a failed power action on the
+                        // lock screen was silent — the button
+                        // looked dead. Say so in the message
+                        // line (never unlocks anything).
+                        match std::process::Command::new("systemctl").arg(verb).spawn() {
+                            Ok(_) => {
+                                lock.message = match verb {
+                                    "suspend" => "Suspending\u{2026}".into(),
+                                    "reboot" => "Restarting\u{2026}".into(),
+                                    _ => "Shutting down\u{2026}".into(),
+                                };
+                            }
+                            Err(e) => {
+                                lock.message = format!("Could not {}: {}", verb, e);
+                                markhor_core::log("markhor-lock",
+                                    &format!("POWER_FAIL {verb} {e}"));
+                            }
+                        }
+                        lock.draw();
                     }
                 }
             }

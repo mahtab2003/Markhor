@@ -3166,7 +3166,7 @@ impl Dock {
         // Item P7: Dock-level actions need no item.
         match action {
             "dock-settings" => {
-                let _ = std::process::Command::new("markhor-settings").arg("--page").arg("desktop-dock").spawn();
+                markhor_core::apps::launch(&["markhor-settings".into(), "--page".into(), "desktop-dock".into()]);
                 return;
             }
             "toggle-magnification" => {

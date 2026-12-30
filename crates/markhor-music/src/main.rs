@@ -668,10 +668,13 @@ impl Player {
         }
     }
 
-    fn play(&mut self, path: &PathBuf, seek: f64) {
+    /// False when ffplay could not be started at all
+    /// (removed/non-executable after the startup probe):
+    /// the caller must not claim "Playing" (round-4).
+    fn play(&mut self, path: &PathBuf, seek: f64) -> bool {
         self.stop();
         if !self.backend {
-            return;
+            return false;
         }
         let mut cmd = Command::new("ffplay");
         cmd.arg("-nodisp").arg("-autoexit").arg("-loglevel").arg("info");
@@ -684,7 +687,14 @@ impl Player {
         }
         cmd.arg(path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-        if let Ok(mut child) = cmd.spawn() {
+        let spawned = cmd.spawn();
+        if let Err(e) = &spawned {
+            println!("MUSIC_SPAWN_FAILED err={}", e);
+            self.last_exit_ok = false;
+            self.current = None;
+            return false;
+        }
+        if let Ok(mut child) = spawned {
             if let Some(mut err) = child.stderr.take() {
                 let state = self.state.clone();
                 std::thread::spawn(move || {
@@ -737,6 +747,9 @@ impl Player {
             // position never advanced).
             let dur = self.state.lock().unwrap().1;
             *self.state.lock().unwrap() = (seek, dur);
+            true
+        } else {
+            false
         }
     }
 
@@ -1963,8 +1976,9 @@ impl Music {
                 if let Some(parent) = path.parent() {
                     let sibling = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("markhor-files"))).filter(|p| p.exists());
                     let program = sibling.unwrap_or_else(|| PathBuf::from("markhor-files"));
-                    let _ = std::process::Command::new(program).arg(parent).spawn();
-                    println!("MUSIC_SHOW_FILES dir={}", parent.to_string_lossy());
+                    let ok = markhor_core::apps::launch(&[program.to_string_lossy().to_string(), parent.to_string_lossy().to_string()]);
+                    println!("MUSIC_SHOW_FILES dir={} ok={}", parent.to_string_lossy(), ok);
+                    if !ok { self.status = "Could not open Files".into(); }
                 }
             }
             _ => {
@@ -2051,9 +2065,11 @@ impl Music {
             println!("MUSIC_UNPLAYABLE path={} reason={}", path.to_string_lossy(), reason);
             return;
         }
-        self.player.play(path, 0.0);
-        self.status = if self.player.backend {
+        let started = self.player.play(path, 0.0);
+        self.status = if started {
             format!("Playing {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+        } else if self.player.backend {
+            "Could not start ffplay \u{2014} playback unavailable".into()
         } else {
             "No player backend: install ffmpeg (ffplay) to play audio".into()
         };
@@ -2075,9 +2091,12 @@ impl Music {
         if let Some(cur) = self.player.current.clone() {
             let pos = self.player.state.lock().unwrap().0;
             let was_paused = self.player.paused;
-            self.player.play(&cur, pos);
-            if was_paused {
-                self.player.toggle_pause();
+            if self.player.play(&cur, pos) {
+                if was_paused {
+                    self.player.toggle_pause();
+                }
+            } else {
+                self.status = "Playback stopped \u{2014} could not restart ffplay".into();
             }
         }
     }
@@ -2380,9 +2399,12 @@ impl Music {
         if let Some(cur) = self.player.current.clone() {
             let pos = self.player.state.lock().unwrap().0;
             let was_paused = self.player.paused;
-            self.player.play(&cur, pos);
-            if was_paused {
-                self.player.toggle_pause();
+            if self.player.play(&cur, pos) {
+                if was_paused {
+                    self.player.toggle_pause();
+                }
+            } else {
+                self.status = "Playback stopped \u{2014} could not restart ffplay".into();
             }
         }
         self.draw();
@@ -3517,9 +3539,12 @@ impl Music {
             if dur > 0.0 {
                 let was_paused = self.player.paused;
                 println!("MUSIC_SEEK frac={:.3} position={:.1} duration={:.1}", frac, frac * dur, dur);
-                self.player.play(&cur, frac * dur);
-                if was_paused {
-                    self.player.toggle_pause();
+                if self.player.play(&cur, frac * dur) {
+                    if was_paused {
+                        self.player.toggle_pause();
+                    }
+                } else {
+                    self.status = "Playback stopped \u{2014} could not restart ffplay".into();
                 }
             }
         }

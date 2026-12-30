@@ -439,6 +439,24 @@ pub fn is_background_window(
     splash || utility || toolbar || skip_taskbar
 }
 
+/// Hung-client policy (round-4 audit): after a close
+/// request, a client that advertised _NET_WM_PING but
+/// never ponged within the threshold is not responding —
+/// offer Force Quit instead of the old silent geometry
+/// restore loop. A pong means the app is alive and
+/// refused (save prompt): never offer to kill it on the
+/// ping path. Clients without ping support get the
+/// dialog only on a second close attempt shortly after a
+/// refused one (`close_refused_recently`), and even then
+/// killing requires an explicit Force Quit click.
+pub fn hung_dialog_due(elapsed_ms: u64, ping_advertised: bool, ponged: bool, threshold_ms: u64) -> bool {
+    ping_advertised && !ponged && elapsed_ms >= threshold_ms
+}
+
+pub fn close_refused_recently(since_refused_ms: Option<u64>) -> bool {
+    matches!(since_refused_ms, Some(ms) if ms <= 20_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +745,19 @@ mod stage_tests {
         assert!(drag_top_maximise(30, 28, 2));
         assert!(!drag_top_maximise(31, 28, 2));
         assert!(drag_top_maximise(0, 28, 2));
+    }
+
+    #[test]
+    fn hung_client_policy() {
+        assert!(hung_dialog_due(5_000, true, false, 5_000));
+        assert!(hung_dialog_due(9_000, true, false, 5_000));
+        assert!(!hung_dialog_due(4_999, true, false, 5_000), "still within grace");
+        assert!(!hung_dialog_due(9_000, true, true, 5_000), "pong = alive, save prompt");
+        assert!(!hung_dialog_due(9_000, false, false, 5_000), "no ping protocol, no verdict");
+        assert!(close_refused_recently(Some(0)));
+        assert!(close_refused_recently(Some(20_000)));
+        assert!(!close_refused_recently(Some(20_001)));
+        assert!(!close_refused_recently(None));
     }
 
     #[test]

@@ -340,25 +340,53 @@ pub fn open_window_sized(
 thread_local! {
     static CLOSE_MANUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLOSE_REQUESTED: std::cell::Cell<Option<Window>> = const { std::cell::Cell::new(None) };
-    static WM_ATOMS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    static WM_ATOMS: std::cell::Cell<Option<(u32, u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
-fn wm_atoms(conn: &Conn) -> Option<(u32, u32)> {
+fn wm_atoms(conn: &Conn) -> Option<(u32, u32, u32)> {
     if let Some(a) = WM_ATOMS.with(|c| c.get()) {
         return Some(a);
     }
     let protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok()?.reply().ok()?.atom;
     let delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").ok()?.reply().ok()?.atom;
-    WM_ATOMS.with(|c| c.set(Some((protocols, delete))));
-    Some((protocols, delete))
+    let ping = conn.intern_atom(false, b"_NET_WM_PING").ok()?.reply().ok()?.atom;
+    WM_ATOMS.with(|c| c.set(Some((protocols, delete, ping))));
+    Some((protocols, delete, ping))
 }
 
-/// Advertise WM_DELETE_WINDOW in WM_PROTOCOLS (before mapping).
+/// Advertise WM_DELETE_WINDOW + _NET_WM_PING in
+/// WM_PROTOCOLS (before mapping). Round-4: first-party
+/// apps never advertised ping, so a hung Markhor app got
+/// no Force Quit dialog from the WM's hung detection.
 pub fn advertise_wm_delete(conn: &Conn, win: Window) {
     use x11rb::wrapper::ConnectionExt as _;
-    if let Some((protocols, delete)) = wm_atoms(conn) {
-        let _ = conn.change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[delete]);
+    if let Some((protocols, delete, ping)) = wm_atoms(conn) {
+        let _ = conn.change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[delete, ping]);
     }
+}
+
+/// Answer a _NET_WM_PING with the spec pong (same message
+/// back to the root window). Returns true when the event
+/// was a ping (consumed). Called from poll_event and
+/// wm_delete_window_of so raw-loop apps pong too.
+fn answer_wm_ping(conn: &Conn, event: &Event) -> bool {
+    use x11rb::protocol::xproto::ClientMessageEvent;
+    let Event::ClientMessage(e) = event else { return false };
+    let Some((protocols, _, ping)) = wm_atoms(conn) else { return false };
+    let data = e.data.as_data32();
+    if e.type_ != protocols || data[0] != ping {
+        return false;
+    }
+    {
+        let pong = ClientMessageEvent::new(32, e.window, protocols,
+            [ping, data[1], e.window, 0, 0]);
+        let _ = conn.send_event(false, markhor_x11::root(conn, 0),
+            x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY
+                | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT,
+            pong);
+        let _ = conn.flush();
+    }
+    true
 }
 
 /// Pure ICCCM check: a WM_PROTOCOLS ClientMessage whose first
@@ -370,8 +398,13 @@ pub fn is_wm_delete(type_: u32, data0: u32, protocols: u32, delete: u32) -> bool
 /// The window a WM_DELETE_WINDOW event asks to close, if this
 /// event is one. For raw event loops (Files, Settings).
 pub fn wm_delete_window_of(conn: &Conn, event: &Event) -> Option<Window> {
+    // Pings are answered here too (raw-loop apps never see
+    // poll_event); a ping is not a close request.
+    if answer_wm_ping(conn, event) {
+        return None;
+    }
     let Event::ClientMessage(e) = event else { return None };
-    let (protocols, delete) = wm_atoms(conn)?;
+    let (protocols, delete, _) = wm_atoms(conn)?;
     is_wm_delete(e.type_, e.data.as_data32()[0], protocols, delete).then_some(e.window)
 }
 
@@ -401,6 +434,9 @@ pub fn take_close_request() -> Option<Window> {
 pub fn poll_event(conn: &Conn) -> Option<Event> {
     match conn.poll_for_event() {
         Ok(Some(e)) => {
+            if answer_wm_ping(conn, &e) {
+                return None;
+            }
             if let Some(win) = wm_delete_window_of(conn, &e) {
                 if CLOSE_MANUAL.with(|c| c.get()) {
                     CLOSE_REQUESTED.with(|c| c.set(Some(win)));
@@ -878,18 +914,45 @@ pub fn parse_time(s: &str) -> Option<(u32, u32)> {
 // --- Stores ------------------------------------------------------------------
 
 pub fn load_json(path: &std::path::Path) -> serde_json::Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(serde_json::Value::Null)
+    // Round-4 audit: a torn/corrupt store (Calendar,
+    // Reminders, Contacts, Music, Stickies, Photos...)
+    // read as Null = empty, and the next save silently
+    // wiped the original. Preserve the corrupt bytes
+    // beside it (same contract as config files) so the
+    // data is recoverable, then fall back to empty.
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                markhor_core::preserve_corrupt(path, &text);
+                eprintln!("[markhor-appkit] corrupt JSON store {} preserved as .corrupt: {}",
+                    path.display(), e);
+                serde_json::Value::Null
+            }
+        },
+        Err(_) => serde_json::Value::Null,
+    }
 }
 
-pub fn save_json(path: &std::path::Path, v: &serde_json::Value) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(v) {
-        let _ = std::fs::write(path, text);
+/// Atomic save (temp + fsync + rename via core): a crash
+/// or power loss mid-write can never truncate the store.
+/// Returns false and logs on failure instead of the old
+/// silent `let _ =` (disk-full/permission-denied saves
+/// looked successful and the data was simply gone).
+pub fn save_json(path: &std::path::Path, v: &serde_json::Value) -> bool {
+    let text = match serde_json::to_string_pretty(v) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[markhor-appkit] save_json {}: {}", path.display(), e);
+            return false;
+        }
+    };
+    match markhor_core::write_atomic(path, &text) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[markhor-appkit] save_json {} failed: {}", path.display(), e);
+            false
+        }
     }
 }
 
@@ -2401,5 +2464,34 @@ mod wm_delete_tests {
         assert!(!super::is_wm_delete(10, 12, 10, 11)); // take-focus
         assert!(!super::is_wm_delete(99, 11, 10, 11)); // other message
         assert!(!super::is_wm_delete(0, 0, 0, 0));     // atoms unresolved
+    }
+}
+
+#[cfg(test)]
+mod json_store_tests {
+    #[test]
+    fn save_json_atomic_roundtrip_and_corrupt_preserved() {
+        let dir = std::env::temp_dir().join(format!("markhor-json-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        assert!(super::save_json(&path, &serde_json::json!({"a": 1})));
+        assert_eq!(super::load_json(&path)["a"], 1);
+        // No temp litter left beside the store.
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["store.json".to_string()], "{:?}", names);
+        // Torn write: preserved, reads empty, original copy intact.
+        std::fs::write(&path, "{\"a\": 1, \"b\":").unwrap();
+        assert!(super::load_json(&path).is_null());
+        let preserved = dir.join("store.json.corrupt");
+        assert_eq!(std::fs::read_to_string(&preserved).unwrap(), "{\"a\": 1, \"b\":");
+        // A later save must not destroy the preserved copy.
+        assert!(super::save_json(&path, &serde_json::json!({"a": 2})));
+        assert_eq!(std::fs::read_to_string(&preserved).unwrap(), "{\"a\": 1, \"b\":");
+        // Save into a path whose parent is a file: honest false.
+        let bad = path.join("child.json");
+        assert!(!super::save_json(&bad, &serde_json::json!({})));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

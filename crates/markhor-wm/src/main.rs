@@ -433,12 +433,34 @@ struct Wm {
     desktop_icons_stamp: String,
     desktop_drag: Option<(std::path::PathBuf, i32, i32, bool)>,
     confirm_logout: Option<Window>,
-    /// Close animation sent WM_DELETE at this instant; if
-    /// the client is still mapped 700 ms later it refused
-    /// (save prompt) and its geometry is restored.
-    pending_close: Option<(Window, std::time::Instant)>,
+    /// Close sent WM_DELETE at this instant; if the client
+    /// is still mapped 700 ms later it refused (save
+    /// prompt) and its geometry is restored. Round-4 hung
+    /// handling rides on the same record (see PendingClose).
+    pending_close: Option<PendingClose>,
+    /// When each client's close was last refused (still
+    /// mapped after WM_DELETE): a second close attempt
+    /// within 20 s offers Force Quit (no-ping clients).
+    close_refused: std::collections::HashMap<Window, std::time::Instant>,
+    /// "X is not responding" dialog: (dialog window,
+    /// target client, display name).
+    force_quit_dialog: Option<(Window, Window, String)>,
     /// Compositor paints since start (sync-roundtrip pacing).
     paint_count: u64,
+}
+
+/// One in-flight close request (round-4 hung-client
+/// handling). `ping` = client advertised _NET_WM_PING and
+/// we sent one with the WM_DELETE; `pong` = it answered
+/// (alive: a refusal is a save prompt, not a hang);
+/// `restored` = the 700 ms geometry restore already ran.
+#[derive(Clone, Copy)]
+struct PendingClose {
+    win: Window,
+    at: std::time::Instant,
+    ping: bool,
+    pong: bool,
+    restored: bool,
 }
 
 /// An XDND drag hovering the desktop background (v0.0.32).
@@ -2613,6 +2635,9 @@ impl Wm {
         if let Some(w) = self.confirm_logout {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
+        if let Some((w, _, _)) = self.force_quit_dialog {
+            let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        }
     }
 
     /// S15-019: Ctrl+Q quit for first-party apps only, grabbed
@@ -2630,6 +2655,13 @@ impl Wm {
     }
 
     fn unframe(&mut self, win: Window) {
+        self.close_refused.remove(&win);
+        if self.pending_close.map(|pc| pc.win) == Some(win) {
+            self.pending_close = None;
+        }
+        if self.force_quit_dialog.as_ref().map(|d| d.1) == Some(win) {
+            self.close_force_quit_dialog();
+        }
         self.frame_scenes.remove(&win);
         self.frame_forced_at.remove(&win);
         self.frame_last_size.remove(&win);
@@ -3928,16 +3960,49 @@ impl Wm {
     }
 
     fn tick_anim(&mut self) {
-        // Close refused (save prompt): restore geometry.
-        if let Some((win, at)) = self.pending_close {
+        // Close refused (save prompt) or hung (no pong):
+        // restore geometry at 700 ms; a ping-advertising
+        // client that never ponged gets the Force Quit
+        // dialog at the threshold (round-4 — before this a
+        // hung app's close button silently did nothing,
+        // forever). A ponged client is alive: restore and
+        // stand down, its save prompt owns the refusal.
+        if let Some(pc) = self.pending_close {
+            let win = pc.win;
             if !self.clients.contains_key(&win) {
                 self.pending_close = None;
-            } else if at.elapsed() > std::time::Duration::from_millis(700)
-                && self.anim.as_ref().map(|a| a.win) != Some(win)
-            {
-                self.pending_close = None;
-                println!("CLOSE_REFUSED win={:#x} geometry restored", win);
-                self.layout(win);
+                self.close_refused.remove(&win);
+                if self.force_quit_dialog.as_ref().map(|d| d.1) == Some(win) {
+                    self.close_force_quit_dialog();
+                }
+            } else {
+                let elapsed_ms = pc.at.elapsed().as_millis() as u64;
+                if !pc.restored && elapsed_ms > 700
+                    && self.anim.as_ref().map(|a| a.win) != Some(win)
+                {
+                    if let Some(p) = &mut self.pending_close {
+                        p.restored = true;
+                    }
+                    self.close_refused.insert(win, std::time::Instant::now());
+                    println!("CLOSE_REFUSED win={:#x} geometry restored pong={}", win, pc.pong);
+                    self.layout(win);
+                }
+                let threshold_ms: u64 = std::env::var("MARKHOR_WM_HUNG_MS")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(5_000);
+                if wmcore::hung_dialog_due(elapsed_ms, pc.ping, pc.pong, threshold_ms) {
+                    self.pending_close = None;
+                    println!("HUNG_CLIENT win={:#x} no pong in {}ms", win, elapsed_ms);
+                    self.open_force_quit_dialog(win);
+                } else if pc.pong && pc.restored {
+                    self.pending_close = None;
+                } else if !pc.ping && pc.restored
+                    && elapsed_ms > 20_000
+                {
+                    // No-ping client: nothing more to learn;
+                    // the second-attempt path stays armed via
+                    // close_refused's own 20 s window.
+                    self.pending_close = None;
+                }
             }
         }
         // v0.1.4 stage 2: Mission Deck entrance ticks here,
@@ -4102,10 +4167,31 @@ impl Wm {
     }
 
     fn close_client_now(&mut self, win: Window) {
-        self.pending_close = Some((win, std::time::Instant::now()));
         // Prefer WM_DELETE_WINDOW; fall back to killing the client.
         let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
+        let ping = protocols.contains(&self.atoms.net_wm_ping);
+        self.pending_close = Some(PendingClose {
+            win, at: std::time::Instant::now(),
+            ping, pong: false, restored: false,
+        });
         if protocols.contains(&self.atoms.wm_delete_window) {
+            // Round-4 hung detection: ping BEFORE the delete
+            // (Xvfb proof: delete-first meant a clean-exit
+            // app died before ever seeing the ping, and an
+            // app that hangs in teardown/save-prompt after
+            // the delete would never pong either). A live
+            // app pongs, then handles the delete; no pong
+            // within the threshold = not responding ->
+            // Force Quit dialog (tick_anim).
+            if ping {
+                let ev = ClientMessageEvent::new(
+                    32,
+                    win,
+                    self.atoms.wm_protocols,
+                    [self.atoms.net_wm_ping, 0, win, 0, 0],
+                );
+                let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, ev);
+            }
             let ev = ClientMessageEvent::new(
                 32,
                 win,
@@ -4117,6 +4203,98 @@ impl Wm {
             let _ = self.conn.kill_client(win);
         }
         let _ = self.conn.flush();
+        // Second close attempt shortly after a refused one:
+        // the user is telling us the window will not go.
+        // Offer Force Quit now (explicit click still
+        // required to kill) — this is also the only path
+        // for clients without _NET_WM_PING.
+        let since = self.close_refused.get(&win)
+            .map(|t| t.elapsed().as_millis() as u64);
+        if wmcore::close_refused_recently(since)
+            && self.clients.contains_key(&win)
+        {
+            println!("CLOSE_SECOND_ATTEMPT win={:#x} offering force quit", win);
+            self.open_force_quit_dialog(win);
+        }
+    }
+
+    fn client_display_name(&self, win: Window) -> String {
+        match self.clients.get(&win) {
+            Some(c) if !c.title.trim().is_empty() => {
+                c.title.trim().chars().take(42).collect()
+            }
+            Some(c) if !c.class.is_empty() => c.class.clone(),
+            Some(c) if !c.instance.is_empty() => c.instance.clone(),
+            _ => "This app".into(),
+        }
+    }
+
+    /// "X is not responding — Wait / Force Quit" (round-4).
+    /// Same card pattern as the logout confirm. Force Quit
+    /// is XKillClient: the hung app's X connection is cut,
+    /// which is the standard WM remedy (GNOME/Metacity).
+    fn open_force_quit_dialog(&mut self, target: Window) {
+        if self.force_quit_dialog.is_some()
+            || !self.clients.contains_key(&target)
+        {
+            return;
+        }
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let (w, h) = (440i32, 190i32);
+        let Ok(win) = markhor_x11::create_window(&self.conn, self.root,
+            ((sw as i32 - w) / 2) as i16, ((sh as i32 - h) / 2) as i16, w as u16, h as u16,
+            EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE, true) else { return };
+        markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-force-quit");
+        let _ = self.conn.map_window(win);
+        let name = self.client_display_name(target);
+        self.force_quit_dialog = Some((win, target, name));
+        self.draw_force_quit_dialog();
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        println!("FORCE_QUIT_DIALOG_SHOWN target={:#x}", target);
+        let _ = self.conn.flush();
+    }
+
+    fn draw_force_quit_dialog(&mut self) {
+        let Some((win, _, name)) = self.force_quit_dialog.clone() else { return };
+        let m = self.theme.metrics.clone(); let t = self.theme.theme.clone();
+        let mut surf = markhor_render::new_surface(440, 190);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            markhor_render::rounded_rect(&ctx, 0.0, 0.0, 440.0, 190.0, m.card_radius);
+            ctx.clip();
+            markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(1.0)); let _ = ctx.paint();
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0, 440.0, 190.0, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+            markhor_render::draw_text_box(&ctx, 24.0, 24.0, 392.0, &m.font_family, m.font_size + 3.0,
+                markhor_render::Weight::Semibold, t.colors.c(&t.colors.text),
+                &format!("\u{201c}{}\u{201d} is not responding", name), true);
+            // Two explicit lines: draw_text_box is single-line
+            // with ellipsis (Xvfb proof truncated the body).
+            markhor_render::draw_text_box(&ctx, 24.0, 62.0, 392.0, &m.font_family, m.font_size,
+                markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+                "It did not answer the close request.", true);
+            markhor_render::draw_text_box(&ctx, 24.0, 84.0, 392.0, &m.font_family, m.font_size,
+                markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
+                "Force Quit closes it now; unsaved work may be lost.", true);
+            let (accent_fill, accent_ink) = t.colors.accent_pair();
+            for (x, label, accent) in [(84.0, "Wait", false), (236.0, "Force Quit", true)] {
+                let bg = if accent { accent_fill } else { t.colors.c(&t.colors.surface) };
+                markhor_render::fill_rounded(&ctx, x, 132.0, 120.0, 36.0, 9.0, bg);
+                markhor_render::stroke_rounded(&ctx, x + 0.5, 132.5, 119.0, 35.0, 9.0, t.colors.c(&t.colors.border), 1.0);
+                let fg = if accent { accent_ink } else { t.colors.c(&t.colors.text) };
+                markhor_render::draw_text_box_vcenter(&ctx, x, 132.0, 120.0, 36.0, &m.font_family,
+                    m.font_size, markhor_render::Weight::Semibold, fg, label, true);
+            }
+        }
+        markhor_render::shape_window_rounded(&self.conn, win, 0, 0, 440, 190, m.card_radius);
+        markhor_render::present(&self.conn, win, &mut surf, 0, 0);
+        let _ = self.conn.flush();
+    }
+
+    fn close_force_quit_dialog(&mut self) {
+        if let Some((w, _, _)) = self.force_quit_dialog.take() {
+            let _ = self.conn.destroy_window(w);
+            self.focus_fallback("force-quit-dialog-closed");
+        }
     }
 
     fn zone_at(&self, c: &Client, fx: i32, fy: i32) -> Zone {
@@ -6068,6 +6246,11 @@ fn main() {
         atoms.net_wm_state_hidden,
         atoms.net_wm_moveresize,
         atoms.net_close_window,
+        // Round-4: _NET_WM_PING hung-client detection is
+        // implemented (close + ping, Force Quit dialog on
+        // no pong), so advertise it — toolkits only answer
+        // pings from WMs that list it.
+        atoms.net_wm_ping,
         atoms.net_request_frame_extents,
         atoms.net_wm_window_type,
         atoms.net_wm_window_type_dock,
@@ -6171,7 +6354,9 @@ fn main() {
         corner_cache: std::cell::RefCell::new(None),
         desktop_icons: Vec::new(), desktop_icon_sel: None,
         desktop_icons_stamp: String::new(), desktop_drag: None, confirm_logout: None,
-        pending_close: None, paint_count: 0,
+        pending_close: None,
+        close_refused: std::collections::HashMap::new(),
+        force_quit_dialog: None, paint_count: 0,
     };
     wm.refresh_wallpaper(true);
     wm.publish_workarea();
@@ -6824,7 +7009,9 @@ fn main() {
                 // the digit keysym (not the shifted '#').
                 let state = wm.mods_to_canonical(u16::from(e.state));
                 let syms = wm.kb_keymap.get(&e.detail).cloned().unwrap_or_default();
-                if wm.confirm_logout.is_some() && syms.first() == Some(&0xff1b) {
+                if wm.force_quit_dialog.is_some() && syms.first() == Some(&0xff1b) {
+                    wm.close_force_quit_dialog();
+                } else if wm.confirm_logout.is_some() && syms.first() == Some(&0xff1b) {
                     wm.close_confirm_logout();
                 } else if state == markhor_core::keybinds::MOD_CTRL && syms.first() == Some(&('q' as u32))
                     && wm.clients.get(&e.event).map(|c| first_party(&c.class, &c.instance)).unwrap_or(false) {
@@ -6963,7 +7150,22 @@ fn main() {
             }
             Event::ClientMessage(e) => {
                 let data = e.data.as_data32();
-                if e.type_ == wm.xdnd.enter
+                if e.type_ == wm.atoms.wm_protocols
+                    && data[0] == wm.atoms.net_wm_ping
+                {
+                    // _NET_WM_PING pong (round-4): the client
+                    // is alive. Stand down the hung path; if
+                    // the dialog already showed, it recovered
+                    // — dismiss it.
+                    let win = data[2];
+                    println!("WM_PONG win={:#x}", win);
+                    if let Some(pc) = &mut wm.pending_close {
+                        if pc.win == win { pc.pong = true; }
+                    }
+                    if wm.force_quit_dialog.as_ref().map(|d| d.1) == Some(win) {
+                        wm.close_force_quit_dialog();
+                    }
+                } else if e.type_ == wm.xdnd.enter
                     || e.type_ == wm.xdnd.position
                     || e.type_ == wm.xdnd.leave
                     || e.type_ == wm.xdnd.drop
@@ -7105,7 +7307,29 @@ fn main() {
                 if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
                     markhor_core::log("markhor-wm", &format!("PRESS event={:#x} child={:#x} root=({}, {}) ev=({}, {})", e.event, e.child, e.root_x, e.root_y, e.event_x, e.event_y));
                 }
-                if Some(e.event) == wm.confirm_logout {
+                if wm.force_quit_dialog.as_ref().map(|d| d.0) == Some(e.event) {
+                    let (x, y) = (e.event_x as i32, e.event_y as i32);
+                    let target = wm.force_quit_dialog.as_ref().map(|d| d.1);
+                    if (132..168).contains(&y) && (236..356).contains(&x) {
+                        if let Some(t) = target {
+                            println!("FORCE_QUIT win={:#x}", t);
+                            let _ = wm.conn.kill_client(t);
+                            wm.close_refused.remove(&t);
+                            if wm.pending_close.map(|pc| pc.win) == Some(t) {
+                                wm.pending_close = None;
+                            }
+                        }
+                        wm.close_force_quit_dialog();
+                    } else if (132..168).contains(&y) && (84..204).contains(&x) {
+                        // Wait: fresh start — the next close is
+                        // a first attempt again (ping timeout
+                        // re-arms if it stays hung).
+                        if let Some(t) = target {
+                            wm.close_refused.remove(&t);
+                        }
+                        wm.close_force_quit_dialog();
+                    }
+                } else if Some(e.event) == wm.confirm_logout {
                     let (x, y) = (e.event_x as i32, e.event_y as i32);
                     if (122..158).contains(&y) && (216..336).contains(&x) {
                         wm.close_confirm_logout();
@@ -7543,6 +7767,8 @@ fn main() {
                     wm.draw_desktop_icons(true);
                 } else if Some(e.window) == wm.confirm_logout && e.count == 0 {
                     wm.draw_confirm_logout();
+                } else if wm.force_quit_dialog.as_ref().map(|d| d.0) == Some(e.window) && e.count == 0 {
+                    wm.draw_force_quit_dialog();
                 } else if let Some(&win) = wm.frame_of.get(&e.window) {
                     // Mid-animation the tick draws the frame at
                     // the step rect; an expose redraw at stored

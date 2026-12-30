@@ -2007,7 +2007,7 @@ impl Panel {
 
     fn bar_menu_action(&mut self, action: &str) {
         if let Some(page) = action.strip_prefix("page:") {
-            let _ = std::process::Command::new("markhor-settings").arg("--page").arg(page).spawn();
+            markhor_core::apps::launch(&["markhor-settings".into(), "--page".into(), page.to_string()]);
             println!("PANEL_MENU_PAGE {}", page);
         }
     }

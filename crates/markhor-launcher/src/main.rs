@@ -1335,7 +1335,7 @@ impl Launcher {
                 self.hide();
                 let dir = std::path::Path::new(&app.desktop_file)
                     .parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                let _ = std::process::Command::new("markhor-files").arg(&dir).spawn();
+                markhor_core::apps::launch(&["markhor-files".into(), dir.clone()]);
                 println!("MARKPAD_REVEAL dir={}", dir);
             }
             _ => {}
@@ -1932,8 +1932,8 @@ fn copy_to_clipboard(text: &str) {
 fn run_moonlight_action(id: &str) {
     println!("SPOTLIGHT_ACTION id={}", id);
     match id {
-        "lock" => { let _ = std::process::Command::new("markhor-lock").spawn(); }
-        "sleep" => { let _ = std::process::Command::new("systemctl").arg("suspend").spawn(); }
+        "lock" => { markhor_core::apps::launch(&["markhor-lock".into()]); }
+        "sleep" => { markhor_core::apps::launch(&["systemctl".into(), "suspend".into()]); }
         "empty-trash" => {
             // Same store/semantics as the Dock's empty_trash().
             let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
@@ -1963,8 +1963,8 @@ fn run_moonlight_action(id: &str) {
             }
             let _ = markhor_core::write_toml_json(&path, &v);
         }
-        "screenshot" => { let _ = std::process::Command::new("markhor-screenshot").spawn(); }
-        "settings" => { let _ = std::process::Command::new("markhor-settings").spawn(); }
+        "screenshot" => { markhor_core::apps::launch(&["markhor-screenshot".into()]); }
+        "settings" => { markhor_core::apps::launch(&["markhor-settings".into()]); }
         "mission-deck" => {
             let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "mission-control"}));
         }

@@ -1215,6 +1215,16 @@ fn schedule_restart(name: &str, r: &mut Running, runtime: Duration) -> String {
                 r.policy.failures(),
                 r.last_error
             );
+            // Round-4: give-up was log-only — the panel/Dock
+            // simply never came back with no explanation on
+            // screen. Notify (best effort: if markhor-notify
+            // itself gave up, the log line remains).
+            let _ = Command::new("notify-send")
+                .args(["-a", "Markhor",
+                       &format!("{} stopped and could not restart", name),
+                       &format!("Last error: {}. Log out and back in to try again.", r.last_error)])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn();
             format!(
                 "gave up after {} consecutive instant failures; last error: {}",
                 r.policy.failures(),
@@ -1476,7 +1486,16 @@ fn main() {
     // XDG autostart (fire and forget; not supervised).
     for (name, exec) in markhor_session::autostart_commands() {
         markhor_core::log("markhor-session", &format!("autostart {}", name));
-        let _ = Command::new(&exec[0]).args(&exec[1..]).stdin(Stdio::null()).spawn();
+        // Round-4: silent spawn failure (missing binary,
+        // permission denied, empty Exec) meant a login app
+        // simply never appeared. Watched launch logs +
+        // notifies spawn and early-death failures.
+        if exec.is_empty() {
+            markhor_core::apps::report_launch_failure(
+                "markhor-session", &name, "empty Exec line in autostart entry");
+        } else {
+            markhor_core::apps::launch(&exec);
+        }
     }
 
     // Pointer & keyboard tokens (v0.0.8): Settings applies these via
