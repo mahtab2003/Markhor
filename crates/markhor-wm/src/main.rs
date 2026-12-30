@@ -2893,7 +2893,15 @@ impl Wm {
             desktop: c.desktop,
             minimised: c.minimised,
             above: c.above,
+            exempt: c.fullscreen || c.background || c.modal
+                || c.transient_for.is_some(),
         }).collect();
+        // R24: prune stage-hidden entries that closed or
+        // were manually restored since — switching Stage
+        // Manager off must not resurrect windows the user
+        // has since taken back (R11 show-desktop shape).
+        self.stage_hidden.retain(|w| windows.iter()
+            .any(|sw| sw.id == *w && sw.minimised));
         let focused_class = windows.iter().find(|w| w.id == focused).map(|w| w.class.clone());
         // Restore this app's previously stage-hidden windows.
         let restore: Vec<Window> = self.stage_hidden.iter().copied()
@@ -5235,13 +5243,19 @@ impl Wm {
             .iter()
             .filter_map(|w| {
                 self.clients.get(w).and_then(|c| {
+                    // R24: background palettes (skip-taskbar)
+                    // are not Deck tiles; class/instance come
+                    // from the stored Client — this ran two X
+                    // round-trips per tile per entrance frame.
+                    if c.background {
+                        return None;
+                    }
                     let filter = self.mc.as_ref().and_then(|s| s.filter_class.clone());
                     let class_ok = filter.as_ref().map(|f| {
-                        let (inst, class) = markhor_x11::window_class(&self.conn, *w);
-                        class.to_lowercase() == *f || inst.to_lowercase() == *f
+                        c.class.to_lowercase() == *f || c.instance.to_lowercase() == *f
                     }).unwrap_or(true);
                     if class_ok && !self.mc.as_ref().map(|s| s.closed.contains(w)).unwrap_or(false) {
-                        let (_, class) = markhor_x11::window_class(&self.conn, *w);
+                        let class = c.class.clone();
                         // S3-003: all Places; other-Place tiles say so.
                         let title = if c.desktop == self.current_desktop { c.title.clone() }
                             else { format!("{} — {}", c.title, place_name(c.desktop)) };

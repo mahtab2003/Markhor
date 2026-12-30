@@ -812,6 +812,12 @@ pub struct StageWindow {
     pub desktop: u32,
     pub minimised: bool,
     pub above: bool,
+    /// R24: fullscreen / background palette / modal /
+    /// transient — never stage-hidden, and focusing one
+    /// never takes the stage (a file dialog hid every
+    /// other app; focusing a normal window minimised a
+    /// fullscreen video in another app).
+    pub exempt: bool,
 }
 
 /// Group window ids by app class (first-seen order), the
@@ -836,14 +842,20 @@ pub fn stage_hide_set(windows: &[StageWindow], focused: u32) -> Vec<u32> {
     let Some(f) = windows.iter().find(|w| w.id == focused) else {
         return Vec::new();
     };
+    if f.exempt {
+        return Vec::new();
+    }
     windows
         .iter()
         .filter(|w| {
             w.id != focused
-                && w.class != f.class
+                // Empty class is not an app identity: two
+                // classless windows are not one group.
+                && (f.class.is_empty() || w.class != f.class)
                 && w.desktop == f.desktop
                 && !w.minimised
                 && !w.above
+                && !w.exempt
         })
         .map(|w| w.id)
         .collect()
@@ -854,7 +866,7 @@ mod stage_tests {
     use super::*;
 
     fn w(id: u32, class: &str) -> StageWindow {
-        StageWindow { id, class: class.into(), desktop: 0, minimised: false, above: false }
+        StageWindow { id, class: class.into(), desktop: 0, minimised: false, above: false, exempt: false }
     }
 
     #[test]
@@ -950,6 +962,13 @@ mod stage_tests {
         wins2[3].above = false;
         wins2[3].desktop = 1;
         assert!(stage_hide_set(&wins2, 1).is_empty());
+        // R24: exempt windows stay; exempt focus hides
+        // nothing; classless windows are not one group.
+        let mut wins3 = vec![w(1, "Files"), w(2, "Video"), w(3, ""), w(4, "")];
+        wins3[1].exempt = true;
+        assert_eq!(stage_hide_set(&wins3, 1), vec![3, 4]);
+        assert!(stage_hide_set(&wins3, 2).is_empty());
+        assert_eq!(stage_hide_set(&wins3, 3), vec![1, 4]);
     }
 }
 

@@ -231,6 +231,9 @@ pub fn search_files_deadline(
     let mut truncated = false;
     while let Some(dir) = stack.pop() {
         if out.len() >= 500 || visited > 20000 {
+            // R24: cap cut the walk — say so (search_tree
+            // already did; this path claimed completeness).
+            truncated = true;
             break;
         }
         if let Some(d) = deadline {
@@ -245,6 +248,16 @@ pub fn search_files_deadline(
         };
         for entry in entries.flatten() {
             visited += 1;
+            // R24: one huge directory must not blow the
+            // deadline — check inside the entry loop too.
+            if visited % 1024 == 0 {
+                if visited > 20000
+                    || deadline.map(|d| std::time::Instant::now() >= d).unwrap_or(false)
+                {
+                    truncated = true;
+                    break;
+                }
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -994,9 +1007,15 @@ mod tests {
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1)));
         assert!(truncated);
         assert!(out.iter().any(|r| r.kind == "settings"));
-        // No deadline: not truncated.
-        let (_, truncated) = search_files_deadline(&home, "zzz-no-match", 5, None);
+        // No deadline, small tree: not truncated. (R24:
+        // this walked the whole of /tmp, which now exceeds
+        // the 20k visited cap — truncated was honest.)
+        let small = std::env::temp_dir().join(format!("markhor-search-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&small);
+        std::fs::create_dir_all(&small).unwrap();
+        let (_, truncated) = search_files_deadline(&small, "zzz-no-match", 5, None);
         assert!(!truncated);
+        let _ = std::fs::remove_dir_all(&small);
     }
 
     #[test]
