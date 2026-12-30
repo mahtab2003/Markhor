@@ -563,12 +563,16 @@ fn panel_thickness(m: &markhor_theme::Metrics, pos: PanelPos) -> i32 {
 }
 
 /// Bar window rect (x, y, w, h) for a position.
-fn panel_rect(pos: PanelPos, sw: i32, sh: i32, thick: i32) -> (i32, i32, i32, i32) {
+/// R28: on the primary monitor, not spanning every
+/// monitor in the X screen.
+fn panel_rect(pos: PanelPos, mon: markhor_x11::Monitor, thick: i32)
+    -> (i32, i32, i32, i32)
+{
     match pos {
-        PanelPos::Top => (0, 0, sw, thick),
-        PanelPos::Bottom => (0, sh - thick, sw, thick),
-        PanelPos::Left => (0, 0, thick, sh),
-        PanelPos::Right => (sw - thick, 0, thick, sh),
+        PanelPos::Top => (mon.x, mon.y, mon.w, thick),
+        PanelPos::Bottom => (mon.x, mon.bottom() - thick, mon.w, thick),
+        PanelPos::Left => (mon.x, mon.y, thick, mon.h),
+        PanelPos::Right => (mon.right() - thick, mon.y, thick, mon.h),
     }
 }
 
@@ -576,28 +580,32 @@ fn panel_rect(pos: PanelPos, sw: i32, sh: i32, thick: i32) -> (i32, i32, i32, i3
 /// bottom, left_start_y, left_end_y, right_start_y,
 /// right_end_y, top_start_x, top_end_x, bottom_start_x,
 /// bottom_end_x) reserving the bar's edge in the work area.
-fn panel_strut(pos: PanelPos, sw: i32, sh: i32, thick: i32) -> [u32; 12] {
+fn panel_strut(pos: PanelPos, mon: markhor_x11::Monitor,
+               sw: i32, sh: i32, thick: i32) -> [u32; 12] {
+    // R28: inset measured from the screen edge to the
+    // bar's inner edge; the partial range spans only the
+    // primary monitor.
     let mut s = [0u32; 12];
     match pos {
         PanelPos::Top => {
-            s[2] = thick as u32;
-            s[8] = 0;
-            s[9] = (sw - 1).max(0) as u32;
+            s[2] = (mon.y + thick).max(0) as u32;
+            s[8] = mon.x.max(0) as u32;
+            s[9] = (mon.right() - 1).max(0) as u32;
         }
         PanelPos::Bottom => {
-            s[3] = thick as u32;
-            s[10] = 0;
-            s[11] = (sw - 1).max(0) as u32;
+            s[3] = (sh - (mon.bottom() - thick)).max(0) as u32;
+            s[10] = mon.x.max(0) as u32;
+            s[11] = (mon.right() - 1).max(0) as u32;
         }
         PanelPos::Left => {
-            s[0] = thick as u32;
-            s[4] = 0;
-            s[5] = (sh - 1).max(0) as u32;
+            s[0] = (mon.x + thick).max(0) as u32;
+            s[4] = mon.y.max(0) as u32;
+            s[5] = (mon.bottom() - 1).max(0) as u32;
         }
         PanelPos::Right => {
-            s[1] = thick as u32;
-            s[6] = 0;
-            s[7] = (sh - 1).max(0) as u32;
+            s[1] = (sw - (mon.right() - thick)).max(0) as u32;
+            s[6] = mon.y.max(0) as u32;
+            s[7] = (mon.bottom() - 1).max(0) as u32;
         }
     }
     s
@@ -786,8 +794,8 @@ impl Panel {
     }
 
     fn in_bar(&self, root_x: i32, root_y: i32) -> bool {
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let (x, y, w, h) = panel_rect(self.pos(), sw as i32, sh as i32, self.thickness());
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (x, y, w, h) = panel_rect(self.pos(), mon, self.thickness());
         root_x >= x && root_x < x + w && root_y >= y && root_y < y + h
     }
 
@@ -807,14 +815,15 @@ impl Panel {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let (sw, sh) = (sw as i32, sh as i32);
         let thick = self.thickness();
-        let (mut x, mut y, w, h) = panel_rect(self.pos(), sw, sh, thick);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (mut x, mut y, w, h) = panel_rect(self.pos(), mon, thick);
         if self.items_cfg.autohide && self.hidden {
             // Slide off-edge leaving a 2px reveal strip.
             match self.pos() {
-                PanelPos::Top => y = -(thick - 2),
-                PanelPos::Bottom => y = sh - 2,
-                PanelPos::Left => x = -(thick - 2),
-                PanelPos::Right => x = sw - 2,
+                PanelPos::Top => y = mon.y - (thick - 2),
+                PanelPos::Bottom => y = mon.bottom() - 2,
+                PanelPos::Left => x = mon.x - (thick - 2),
+                PanelPos::Right => x = mon.right() - 2,
             }
         }
         if close_menu && self.menu_win.is_some() {
@@ -831,7 +840,7 @@ impl Panel {
         let strut = if self.items_cfg.autohide {
             [0u32; 12]
         } else {
-            panel_strut(self.pos(), sw, sh, thick)
+            panel_strut(self.pos(), mon, sw, sh, thick)
         };
         let _ = self.conn.change_property32(
             PropMode::REPLACE, self.win, self.atoms.net_wm_strut_partial,
@@ -2954,7 +2963,8 @@ fn main() {
     // Owner 2026-12-30: position from panel.toml (default top).
     let initial_items = load_panel_items();
     let thick = panel_thickness(&theme.metrics, initial_items.position);
-    let (bx, by, bw, bh) = panel_rect(initial_items.position, sw as i32, sh as i32, thick);
+    let mon = markhor_x11::primary_monitor(&conn, screen);
+    let (bx, by, bw, bh) = panel_rect(initial_items.position, mon, thick);
     let win = markhor_x11::create_argb_window(
         &conn,
         screen,
@@ -2971,7 +2981,7 @@ fn main() {
     .expect("panel window");
     // Dock type + strut so maximised windows and the WM workarea respect it.
     let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_window_type, AtomEnum::ATOM, &[atoms.net_wm_window_type_dock]);
-    let strut = panel_strut(initial_items.position, sw as i32, sh as i32, thick);
+    let strut = panel_strut(initial_items.position, mon, sw as i32, sh as i32, thick);
     let _ = conn.change_property32(PropMode::REPLACE, win, atoms.net_wm_strut_partial, AtomEnum::CARDINAL, &strut);
     println!("PANEL_POSITION pos={} rect={},{},{}x{}", initial_items.position.name(), bx, by, bw, bh);
     markhor_x11::set_str_property(&conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-panel");
@@ -3697,16 +3707,23 @@ mod tests {
         assert_eq!(PanelPos::parse(Some("bottom")), PanelPos::Bottom);
         assert_eq!(PanelPos::parse(Some(" Left ")), PanelPos::Left);
         assert_eq!(PanelPos::parse(Some("nonsense")), PanelPos::Top);
-        assert_eq!(panel_rect(PanelPos::Top, 1280, 800, 25), (0, 0, 1280, 25));
-        assert_eq!(panel_rect(PanelPos::Bottom, 1280, 800, 25), (0, 775, 1280, 25));
-        assert_eq!(panel_rect(PanelPos::Left, 1280, 800, 44), (0, 0, 44, 800));
-        assert_eq!(panel_rect(PanelPos::Right, 1280, 800, 44), (1236, 0, 44, 800));
+        let mon = markhor_x11::Monitor { x: 0, y: 0, w: 1280, h: 800, primary: true };
+        assert_eq!(panel_rect(PanelPos::Top, mon, 25), (0, 0, 1280, 25));
+        assert_eq!(panel_rect(PanelPos::Bottom, mon, 25), (0, 775, 1280, 25));
+        assert_eq!(panel_rect(PanelPos::Left, mon, 44), (0, 0, 44, 800));
+        assert_eq!(panel_rect(PanelPos::Right, mon, 44), (1236, 0, 44, 800));
         // Struts reserve exactly the bar edge.
-        assert_eq!(&panel_strut(PanelPos::Top, 1280, 800, 25)[0..4], &[0, 0, 25, 0]);
-        assert_eq!(&panel_strut(PanelPos::Bottom, 1280, 800, 25)[0..4], &[0, 0, 0, 25]);
-        assert_eq!(&panel_strut(PanelPos::Left, 1280, 800, 44)[0..4], &[44, 0, 0, 0]);
-        assert_eq!(&panel_strut(PanelPos::Right, 1280, 800, 44)[0..4], &[0, 44, 0, 0]);
-        assert_eq!(panel_strut(PanelPos::Left, 1280, 800, 44)[5], 799);
+        assert_eq!(&panel_strut(PanelPos::Top, mon, 1280, 800, 25)[0..4], &[0, 0, 25, 0]);
+        assert_eq!(&panel_strut(PanelPos::Bottom, mon, 1280, 800, 25)[0..4], &[0, 0, 0, 25]);
+        assert_eq!(&panel_strut(PanelPos::Left, mon, 1280, 800, 44)[0..4], &[44, 0, 0, 0]);
+        assert_eq!(&panel_strut(PanelPos::Right, mon, 1280, 800, 44)[0..4], &[0, 44, 0, 0]);
+        assert_eq!(panel_strut(PanelPos::Left, mon, 1280, 800, 44)[5], 799);
+        // R28: primary is the second monitor in the screen:
+        // bar + strut range follow it, not the whole screen.
+        let mon2 = markhor_x11::Monitor { x: 1024, y: 0, w: 1280, h: 800, primary: true };
+        assert_eq!(panel_rect(PanelPos::Top, mon2, 25), (1024, 0, 1280, 25));
+        let st = panel_strut(PanelPos::Top, mon2, 2304, 800, 25);
+        assert_eq!((st[2], st[8], st[9]), (25, 1024, 2303));
         // Dropdown anchors: below/above/beside, clamped.
         assert_eq!(dropdown_card_pos(PanelPos::Top, 100, 220, 160, 1280, 800, 25), (102, 29));
         assert_eq!(dropdown_card_pos(PanelPos::Bottom, 100, 220, 160, 1280, 800, 25), (102, 611));

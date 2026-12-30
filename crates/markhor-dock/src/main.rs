@@ -1911,7 +1911,10 @@ impl Dock {
             return;
         }
         let perf_t0 = std::time::Instant::now();
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // R28: Dock lives on the primary monitor (was
+        // centred across the bezel on two monitors).
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (sw, sh) = (mon.w, mon.h);
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let (total_w, height, widths) = self.layout();
@@ -2021,7 +2024,7 @@ impl Dock {
                 let y = if settled_hidden { 4 - wh + mg } else {
                     m.dock_bottom_margin - mg - slide_px
                 };
-                (ww, wh, (sw as i32 - ww) / 2, y)
+                (ww, wh, mon.x + (sw - ww) / 2, mon.y + y)
             }
             "left" => {
                 let ww = height + 2 * mg + head;
@@ -2029,29 +2032,29 @@ impl Dock {
                 let x = if settled_hidden { 4 - ww + mg } else {
                     m.dock_bottom_margin - mg - slide_px
                 };
-                (ww, wh, x, (sh as i32 - wh) / 2)
+                (ww, wh, mon.x + x, mon.y + (sh - wh) / 2)
             }
             "right" => {
                 let ww = height + 2 * mg + head;
                 let wh = fixed_inner + 2 * mg;
-                let shown = sw as i32 - m.dock_bottom_margin - mg - head - height;
-                let x = if settled_hidden { sw as i32 - 4 - mg } else { shown + slide_px };
-                (ww.min((sw as i32 - x).max(1)), wh, x, (sh as i32 - wh) / 2)
+                let shown = sw - m.dock_bottom_margin - mg - head - height;
+                let x = if settled_hidden { sw - 4 - mg } else { shown + slide_px };
+                (ww.min((sw - x).max(1)), wh, mon.x + x, mon.y + (sh - wh) / 2)
             }
             _ => { // bottom (v0.0.18 clamp comment applies)
                 let ww = fixed_inner + 2 * mg;
                 let y = if settled_hidden {
-                    sh as i32 - 4 - mg
+                    sh - 4 - mg
                 } else {
-                    let shown = sh as i32 - height - m.dock_bottom_margin - mg - head;
+                    let shown = sh - height - m.dock_bottom_margin - mg - head;
                     shown + slide_px
                 };
                 let wh = if settled_hidden {
                     height + 2 * mg
                 } else {
-                    (height + 2 * mg + head).min((sh as i32 - y).max(1))
+                    (height + 2 * mg + head).min((sh - y).max(1))
                 };
-                (ww, wh, (sw as i32 - ww) / 2, y)
+                (ww, wh, mon.x + (sw - ww) / 2, mon.y + y)
             }
         };
         let _ = vertical;
@@ -2595,12 +2598,20 @@ impl Dock {
     /// 26/28): the WM work area excludes this edge's band.
     /// Overlay default deletes the property.
     fn publish_strut(&mut self, total_w: i32, height: i32) {
+        // R28: primary monitor; inset from the screen edge.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let m = &self.theme.metrics;
-        let thick = (height + m.dock_bottom_margin + m.spacing_md).max(0) as u32;
+        let band = (height + m.dock_bottom_margin + m.spacing_md).max(0);
+        let thick = match self.pos() {
+            "left" => (mon.x + band).max(0) as u32,
+            "right" => (sw as i32 - (mon.right() - band)).max(0) as u32,
+            "top" => (mon.y + band).max(0) as u32,
+            _ => (sh as i32 - (mon.bottom() - band)).max(0) as u32,
+        };
         let start = match self.pos() {
-            "left" | "right" => ((sh as i32 - total_w) / 2).max(0) as u32,
-            _ => ((sw as i32 - total_w) / 2).max(0) as u32,
+            "left" | "right" => (mon.y + (mon.h - total_w) / 2).max(0) as u32,
+            _ => (mon.x + (mon.w - total_w) / 2).max(0) as u32,
         };
         let end = start + total_w.max(0) as u32;
         let mut v = [0u32; 12];
@@ -2627,7 +2638,9 @@ impl Dock {
     }
 
     fn publish_icon_centres(&mut self) {
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // R28: icon rects are root coords on the primary.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (sw, sh) = (mon.w, mon.h);
         // Signature gate: draw() runs per motion event while
         // magnifying; only recompute (incl. WM_CLASS lookups)
         // when items/geometry actually changed.
@@ -2659,20 +2672,20 @@ impl Dock {
         // Resting icon rect per edge (shown position even
         // while auto-hidden: genie aims where the dock lives).
         let along0 = match self.pos() {
-            "left" | "right" => (sh as i32 - total) / 2,
-            _ => (sw as i32 - total) / 2,
+            "left" | "right" => mon.y + (sh - total) / 2,
+            _ => mon.x + (sw - total) / 2,
         };
         let icon_v = dock_icon_top(height, mg, base, base, m.dock_dot_row_height);
         let rect_of = |slot_u: i32, sz: i32| -> (i32, i32) {
             match self.pos() {
                 "top" => (along0 + slot_u,
-                          m.dock_bottom_margin + height - icon_v - sz),
-                "left" => (m.dock_bottom_margin + height - icon_v - sz,
+                          mon.y + m.dock_bottom_margin + height - icon_v - sz),
+                "left" => (mon.x + m.dock_bottom_margin + height - icon_v - sz,
                            along0 + slot_u),
-                "right" => (sw as i32 - m.dock_bottom_margin - height + icon_v,
+                "right" => (mon.right() - m.dock_bottom_margin - height + icon_v,
                             along0 + slot_u),
                 _ => (along0 + slot_u,
-                      sh as i32 - height - m.dock_bottom_margin + icon_v),
+                      mon.bottom() - height - m.dock_bottom_margin + icon_v),
             }
         };
         let mut lines: Vec<String> = Vec::new();

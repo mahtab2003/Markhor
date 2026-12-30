@@ -503,7 +503,9 @@ impl Lock {
                 ver("lock-power", &|v: &mut VersionBuilder| {
                     v.u64(confirm_power.map(|i| i as u64 + 1).unwrap_or(0));
                 })),
-            NodeSpec::new(12, if c.show_keyboard || c.show_session { Bounds::new(l.chips_x - pad, l.chips_y - pad, 340, l.power_h + 2 * pad) } else { hidden },
+            // R28: chips node clamped so it cannot run
+            // under the power buttons on narrow screens.
+            NodeSpec::new(12, if c.show_keyboard || c.show_session { Bounds::new(l.chips_x - pad, l.chips_y - pad, (w - 28 - 3 * (pw_w + 10) - l.chips_x - 10).clamp(120, 340), l.power_h + 2 * pad) } else { hidden },
                 ver("lock-chips", &|v: &mut VersionBuilder| { v.str(&self.keyboard_label).str(&self.session_label); })),
         ];
         // v0.1.4 stage 2 motion over the retained nodes:

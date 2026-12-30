@@ -154,6 +154,155 @@ pub fn screen_size(conn: &Conn, screen: usize) -> (u16, u16) {
     size
 }
 
+/// R28: one physical monitor (RandR CRTC rect).
+/// Everything used to lay out against the whole X screen,
+/// so on two monitors the panel spanned both, the Dock
+/// centred on the bezel, banners sat on the far monitor
+/// and maximise/fullscreen stretched across both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
+impl Monitor {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w
+            && py >= self.y && py < self.y + self.h
+    }
+    pub fn right(&self) -> i32 { self.x + self.w }
+    pub fn bottom(&self) -> i32 { self.y + self.h }
+}
+
+/// Monitor containing a point; nearest centre when the
+/// point is in a dead zone between monitors.
+pub fn monitor_at(monitors: &[Monitor], px: i32, py: i32)
+    -> Option<Monitor>
+{
+    if let Some(m) = monitors.iter().find(|m| m.contains(px, py)) {
+        return Some(*m);
+    }
+    monitors.iter().min_by_key(|m| {
+        let dx = (m.x + m.w / 2 - px) as i64;
+        let dy = (m.y + m.h / 2 - py) as i64;
+        dx * dx + dy * dy
+    }).copied()
+}
+
+pub fn primary_of(monitors: &[Monitor]) -> Option<Monitor> {
+    monitors.iter().find(|m| m.primary).copied()
+        .or_else(|| monitors.first().copied())
+}
+
+/// Parse MARKHOR_MONITORS="x,y,w,h;x,y,w,h" (first =
+/// primary). Proof seam (Xvfb has one output), same
+/// disclosed pattern as MARKHOR_GREETER_GEOMETRY.
+pub fn parse_monitors_env(v: &str) -> Vec<Monitor> {
+    let mut out: Vec<Monitor> = Vec::new();
+    for (i, part) in v.split(';').enumerate() {
+        let nums: Vec<i32> = part.split(',')
+            .filter_map(|n| n.trim().parse().ok()).collect();
+        if nums.len() == 4 && nums[2] > 0 && nums[3] > 0 {
+            let m = Monitor { x: nums[0], y: nums[1],
+                w: nums[2], h: nums[3], primary: i == 0 };
+            if !out.iter().any(|o: &Monitor|
+                (o.x, o.y, o.w, o.h) == (m.x, m.y, m.w, m.h)) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Live monitor list via RandR (cached 1 s; shell loops
+/// poll geometry). Mirrored outputs dedupe to one rect.
+/// Falls back to the whole screen as one monitor.
+pub fn monitors(conn: &Conn, screen: usize) -> Vec<Monitor> {
+    if let Ok(v) = std::env::var("MARKHOR_MONITORS") {
+        let parsed = parse_monitors_env(&v);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(Window,
+            std::time::Instant, Vec<Monitor>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let root = conn.setup().roots[screen].root;
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow().as_ref().and_then(|(r, at, mons)| {
+            (*r == root
+                && at.elapsed() < std::time::Duration::from_secs(1))
+                .then(|| mons.clone())
+        })
+    }) {
+        return hit;
+    }
+    let mons = monitors_uncached(conn, screen, root);
+    CACHE.with(|c| *c.borrow_mut() =
+        Some((root, std::time::Instant::now(), mons.clone())));
+    mons
+}
+
+fn monitors_uncached(conn: &Conn, screen: usize, root: Window)
+    -> Vec<Monitor>
+{
+    use x11rb::protocol::randr::ConnectionExt as _;
+    let fallback = || {
+        let (sw, sh) = screen_size(conn, screen);
+        vec![Monitor { x: 0, y: 0, w: sw as i32, h: sh as i32,
+                       primary: true }]
+    };
+    let Some(res) = conn.randr_get_screen_resources_current(root)
+        .ok().and_then(|c| c.reply().ok()) else { return fallback() };
+    let primary_output = conn.randr_get_output_primary(root)
+        .ok().and_then(|c| c.reply().ok()).map(|r| r.output).unwrap_or(0);
+    let mut out: Vec<Monitor> = Vec::new();
+    for output in res.outputs {
+        let Some(info) = conn.randr_get_output_info(output, res.config_timestamp)
+            .ok().and_then(|c| c.reply().ok()) else { continue };
+        if info.crtc == 0 {
+            continue;
+        }
+        let Some(crtc) = conn.randr_get_crtc_info(info.crtc, res.config_timestamp)
+            .ok().and_then(|c| c.reply().ok()) else { continue };
+        if crtc.width == 0 || crtc.height == 0 {
+            continue;
+        }
+        let m = Monitor {
+            x: crtc.x as i32, y: crtc.y as i32,
+            w: crtc.width as i32, h: crtc.height as i32,
+            primary: output == primary_output,
+        };
+        // Mirror: same rect from two outputs = one monitor
+        // (primary flag wins).
+        if let Some(existing) = out.iter_mut().find(|o: &&mut Monitor|
+            (o.x, o.y, o.w, o.h) == (m.x, m.y, m.w, m.h)) {
+            existing.primary |= m.primary;
+        } else {
+            out.push(m);
+        }
+    }
+    if out.is_empty() {
+        return fallback();
+    }
+    if !out.iter().any(|m| m.primary) {
+        out[0].primary = true;
+    }
+    out
+}
+
+/// The primary monitor (panel/Dock/banners live here).
+pub fn primary_monitor(conn: &Conn, screen: usize) -> Monitor {
+    let mons = monitors(conn, screen);
+    primary_of(&mons).unwrap_or(Monitor {
+        x: 0, y: 0, w: 1280, h: 800, primary: true })
+}
+
 /// v0.0.229: current Place index from the root
 /// _NET_CURRENT_DESKTOP property (0 when unset / no WM).
 /// Lock, saver and Settings read it so per-Place

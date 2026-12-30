@@ -646,12 +646,14 @@ impl Daemon {
     }
 
     fn banner_geom(&self, idx: usize) -> (i32, i32, i32, i32) {
-        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        // R28: primary monitor's top-right (was the far
+        // monitor's), width clamped to small screens.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let m = &self.theme.metrics;
-        let w = m.banner_width;
+        let w = m.banner_width.min((mon.w - 24).max(200));
         let h = self.banners.get(idx).map(|b| b.height).unwrap_or(84);
-        let x = sw as i32 - w - 12;
-        let mut y = m.panel_height + 12;
+        let x = mon.right() - w - 12;
+        let mut y = mon.y + m.panel_height + 12;
         for b in self.banners.iter().take(idx) {
             y += b.height + 10;
         }
@@ -762,8 +764,8 @@ impl Daemon {
         // tall banners on a 600px screen stacked past the
         // bottom edge, unreachable (critical ones never
         // expire). Oldest non-critical goes first.
-        let (_, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let avail_h = sh as i32 - self.theme.metrics.panel_height - 24;
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let avail_h = mon.h - self.theme.metrics.panel_height - 24;
         let (new_h, _) = self.banner_height(n);
         while self.banners.len() >= 5
             || (!self.banners.is_empty()
@@ -1116,10 +1118,11 @@ impl Daemon {
                 markhor_theme::MotionKind::Banner,
                 self.theme.metrics.reduced_performance(markhor_x11::comp_off(&self.conn, self.root)));
             if dur > 0 && !closing {
-                let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
-                let cw = CENTER_W;
+                let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+                let cw = CENTER_W.min(mon.w);
                 self.center_anim = Some((Entrance::named(dur, "notice-center-out"),
-                    true, sw as i32 - cw, self.theme.metrics.panel_height, cw));
+                    true, mon.right() - cw,
+                    mon.y + self.theme.metrics.panel_height, cw));
                 return;
             }
             self.center = None;
@@ -1143,12 +1146,13 @@ impl Daemon {
             &self.atoms,
             self.theme.metrics.blur_divisor,
         );
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // R28: primary monitor's right edge.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let m = &self.theme.metrics;
-        let w = CENTER_W;
-        let x = sw as i32 - w;
-        let y = m.panel_height;
-        let h = sh as i32 - y;
+        let w = CENTER_W.min(mon.w);
+        let x = mon.right() - w;
+        let y = mon.y + m.panel_height;
+        let h = mon.h - m.panel_height;
         // v0.0.151: surface background pixel when comp-off
         // (the center is an opaque card there; comp-on keeps
         // transparent for the frosted entrance fade).
@@ -1276,11 +1280,12 @@ impl Daemon {
     fn draw_center(&mut self) {
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let Some(win) = self.center else { return };
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let w = CENTER_W;
-        let h = sh as i32 - m.panel_height;
+        let w = CENTER_W.min(mon.w);
+        let h = mon.h - m.panel_height;
+        let _ = mon;
         let total = self.history.len();
         // Real measured cards (owner screenshot round): the
         // scroll range, the rows on screen and each node
@@ -1387,7 +1392,7 @@ impl Daemon {
                 1 => {
                     // Frosted glass (v0.0.7) + left border.
                     if let Some(bg) = bg {
-                        let cx = sw as i32 - w;
+                        let cx = markhor_x11::primary_monitor(conn, self.screen).right() - w;
                         let _ = ctx.set_source_surface(bg, -(cx as f64), -(m.panel_height as f64));
                         let _ = ctx.paint();
                         markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(m.effective_translucency_alpha()));
@@ -1933,9 +1938,10 @@ fn main() {
                     // delivered here with root coords outside the
                     // Center's rect — dismiss, consumed.
                     if daemon.center_grabbed && e.detail != 4 && e.detail != 5 {
-                        let (sw2, _) = markhor_x11::screen_size(&daemon.conn, daemon.screen);
+                        let mon2 = markhor_x11::primary_monitor(&daemon.conn, daemon.screen);
                         let (rx, ry) = (e.root_x as i32, e.root_y as i32);
-                        if rx < sw2 as i32 - CENTER_W || ry < daemon.theme.metrics.panel_height {
+                        if rx < mon2.right() - CENTER_W.min(mon2.w)
+                            || ry < mon2.y + daemon.theme.metrics.panel_height {
                             daemon.toggle_center();
                             let _ = daemon.conn.flush();
                             continue;

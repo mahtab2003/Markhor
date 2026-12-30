@@ -872,7 +872,7 @@ impl Wm {
 
     /// Hints + max box for one client (wmcore::clamp_size).
     fn clamp_for(&self, c: &Client, w: i64, h: i64) -> (u32, u32) {
-        let (_, _, waw, wah) = self.workarea();
+        let (_, _, waw, wah) = self.workarea_for_client(c);
         wmcore::clamp_size(w, h, c.min_w, c.min_h, c.max_w, c.max_h, waw,
             wah.saturating_sub(self.tb_for(c).max(0) as u32).max(1))
     }
@@ -882,7 +882,9 @@ impl Wm {
     /// fixed-max app centres in the work area instead of
     /// being stretched past the size it can draw).
     fn maximised_rect(&self, c: &Client) -> (i32, i32, u32, u32) {
-        let (x, y, w, h) = self.workarea();
+        // R28: the client's own monitor, not the whole
+        // multi-monitor screen.
+        let (x, y, w, h) = self.workarea_for_client(c);
         let tb = self.tb_for(c);
         // CSD shadow margin lives inside the client rect:
         // grow the client by the extents and offset it so
@@ -986,22 +988,60 @@ impl Wm {
         insets
     }
 
-    fn workarea(&self) -> (i32, i32, u32, u32) {
+    /// R28: work area of one monitor. Strut insets are
+    /// distances from the SCREEN edges; an inset only
+    /// bites the monitor that touches that edge (panel on
+    /// the primary's top must not shrink the second
+    /// monitor). Legacy fallback (no struts): menu bar +
+    /// dock reserve on the primary only.
+    fn workarea_on(&self, mon: markhor_x11::Monitor)
+        -> (i32, i32, u32, u32)
+    {
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         if let Some((l, r, t, b)) = self.strut_insets() {
+            let li = if mon.x <= 0 { (l - mon.x).max(0) } else { 0 };
+            let ti = if mon.y <= 0 { (t - mon.y).max(0) } else { 0 };
+            let ri = if mon.right() >= sw as i32 {
+                (r - (sw as i32 - mon.right())).max(0) } else { 0 };
+            let bi = if mon.bottom() >= sh as i32 {
+                (b - (sh as i32 - mon.bottom())).max(0) } else { 0 };
             return (
-                l,
-                t,
-                (sw as i32 - l - r).max(1) as u32,
-                (sh as i32 - t - b).max(1) as u32,
+                mon.x + li,
+                mon.y + ti,
+                (mon.w - li - ri).max(1) as u32,
+                (mon.h - ti - bi).max(1) as u32,
             );
         }
-        // Legacy fallback (no struts published): menu bar
-        // on top + optional dock reserve band at bottom.
-        let top = self.theme.metrics.panel_height;
-        let cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
-        let reserve = dock_band_reserve(&self.theme.metrics, &cfg);
-        (0, top, sw as u32, (sh as i32 - top - reserve).max(1) as u32)
+        if mon.primary {
+            let top = self.theme.metrics.panel_height;
+            let cfg = markhor_core::read_toml_json(
+                &markhor_core::config_file("dock.toml"));
+            let reserve = dock_band_reserve(&self.theme.metrics, &cfg);
+            (mon.x, mon.y + top, mon.w.max(1) as u32,
+             (mon.h - top - reserve).max(1) as u32)
+        } else {
+            (mon.x, mon.y, mon.w.max(1) as u32,
+             mon.h.max(1) as u32)
+        }
+    }
+
+    fn workarea(&self) -> (i32, i32, u32, u32) {
+        // Published _NET_WORKAREA + placement default:
+        // the primary monitor's work area.
+        self.workarea_on(
+            markhor_x11::primary_monitor(&self.conn, self.screen))
+    }
+
+    fn monitor_for_client(&self, c: &Client) -> markhor_x11::Monitor {
+        let mons = markhor_x11::monitors(&self.conn, self.screen);
+        markhor_x11::monitor_at(&mons,
+            c.x + c.w as i32 / 2, c.y + c.h as i32 / 2)
+            .unwrap_or_else(|| markhor_x11::primary_monitor(
+                &self.conn, self.screen))
+    }
+
+    fn workarea_for_client(&self, c: &Client) -> (i32, i32, u32, u32) {
+        self.workarea_on(self.monitor_for_client(c))
     }
 
     /// v0.0.229: the wallpaper spec for the current
@@ -2072,7 +2112,6 @@ impl Wm {
     /// Returns how many windows were repaired.
     fn enforce_maximised_fullscreen(&mut self, relayout_log: bool) -> usize {
         let (x, y, w, h) = self.workarea();
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         let mut repaired = 0;
         for win in wins {
@@ -2085,8 +2124,14 @@ impl Wm {
                 continue;
             }
             let target = match self.clients.get(&win) {
-                Some(cl) if cl.fullscreen => { let tb = self.tb_for(cl); Some((
-                    0, tb, sw.max(1) as u32, (sh as i32 - tb).max(1) as u32, true)) }
+                Some(cl) if cl.fullscreen => {
+                    // R28: fullscreen = the client's monitor,
+                    // not the whole multi-monitor screen.
+                    let mon = self.monitor_for_client(cl);
+                    let tb = self.tb_for(cl);
+                    Some((mon.x, mon.y + tb, mon.w.max(1) as u32,
+                          (mon.h - tb).max(1) as u32, true))
+                }
                 Some(cl) if cl.maximised => { let r = self.maximised_rect(cl); Some((r.0, r.1, r.2, r.3, false)) }
                 _ => None,
             };
@@ -3556,14 +3601,15 @@ impl Wm {
         let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.fullscreen {
             c.saved = Some((c.x, c.y, c.w, c.h));
-            let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+            // R28: the client's monitor, not both screens.
+            let mon = self.monitor_for_client(&c);
             // S2-010 true fullscreen, no titlebar; CSD
             // shadow margin offset so the visible window
-            // fills the screen exactly.
+            // fills the monitor exactly.
             let (el, er, et, eb) = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
-            c.x = -el; c.y = -et;
-            c.w = (sw as i32 + el + er).max(1) as u32;
-            c.h = (sh as i32 + et + eb).max(1) as u32; c.tiled = None;
+            c.x = mon.x - el; c.y = mon.y - et;
+            c.w = (mon.w + el + er).max(1) as u32;
+            c.h = (mon.h + et + eb).max(1) as u32; c.tiled = None;
             c.fullscreen = true;
         } else if !on && c.fullscreen {
             if let Some((x, y, w, h)) = c.saved.take() {
