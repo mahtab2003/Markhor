@@ -76,6 +76,8 @@ struct Term {
     scroll_bot: usize,
     cursor_visible: bool,
     bracketed_paste: bool,
+    /// R133: DECCKM application cursor keys (?1 / ESC =).
+    app_cursor: bool,
     title: String,
     // parser state
     state: u8, // 0 ground 1 esc 2 csi 3 osc 4 charset
@@ -103,6 +105,7 @@ impl Term {
             scroll_bot: rows.saturating_sub(1),
             cursor_visible: true,
             bracketed_paste: false,
+            app_cursor: false,
             title: String::new(),
             state: 0,
             params: Vec::new(),
@@ -262,6 +265,7 @@ impl Term {
                         }
                     }
                     2004 => self.bracketed_paste = set,
+                    1 => self.app_cursor = set,
                     _ => {}
                 }
             }
@@ -369,6 +373,8 @@ impl Term {
                         b'[' => { self.state = 2; self.params.clear(); self.param_buf.clear(); self.private = false; }
                         b']' => { self.state = 3; self.osc_buf.clear(); }
                         b'(' | b')' | b'*' | b'+' | b'#' => self.state = 4,
+                        b'=' => self.app_cursor = true,
+                        b'>' => self.app_cursor = false,
                         b'7' => self.saved = (self.cx, self.cy),
                         b'8' => {
                             self.cx = self.saved.0.min(self.cols - 1);
@@ -394,8 +400,14 @@ impl Term {
                     } else if (0x30..=0x3b).contains(&b) {
                         self.param_buf.push(b as char);
                     } else if (0x40..=0x7e).contains(&b) {
+                        // R133: colon sub-parameters
+                        // (38:2::r:g:b, 38:5:n) flatten to
+                        // the semicolon form SGR expects;
+                        // empty sub-fields are dropped.
                         self.params = self.param_buf.split(';')
-                            .map(|s| s.parse::<i64>().unwrap_or(0)).collect();
+                            .flat_map(|s| s.split(':').filter(|x| !x.is_empty())
+                                .map(|x| x.parse::<i64>().unwrap_or(0)).collect::<Vec<_>>())
+                            .collect();
                         if self.param_buf.is_empty() { self.params.clear(); }
                         self.csi(b);
                         self.state = 0;
@@ -1047,6 +1059,7 @@ fn main() {
                             _ => {}
                         }
                     }
+                    let app_cursor = app.tabs.get(app.active).map(|t| t.term.app_cursor).unwrap_or(false);
                     let bytes: Vec<u8> = match key {
                         Some(Key::Char(c)) => {
                             let mut v = Vec::new();
@@ -1059,12 +1072,12 @@ fn main() {
                         Some(Key::Backspace) => vec![0x7f],
                         Some(Key::Escape) => vec![0x1b],
                         Some(Key::Tab) => vec![b'\t'],
-                        Some(Key::Up) => b"\x1b[A".to_vec(),
-                        Some(Key::Down) => b"\x1b[B".to_vec(),
-                        Some(Key::Right) => b"\x1b[C".to_vec(),
-                        Some(Key::Left) => b"\x1b[D".to_vec(),
-                        Some(Key::Home) => b"\x1b[H".to_vec(),
-                        Some(Key::End) => b"\x1b[F".to_vec(),
+                        Some(Key::Up) => if app_cursor { b"\x1bOA".to_vec() } else { b"\x1b[A".to_vec() },
+                        Some(Key::Down) => if app_cursor { b"\x1bOB".to_vec() } else { b"\x1b[B".to_vec() },
+                        Some(Key::Right) => if app_cursor { b"\x1bOC".to_vec() } else { b"\x1b[C".to_vec() },
+                        Some(Key::Left) => if app_cursor { b"\x1bOD".to_vec() } else { b"\x1b[D".to_vec() },
+                        Some(Key::Home) => if app_cursor { b"\x1bOH".to_vec() } else { b"\x1b[H".to_vec() },
+                        Some(Key::End) => if app_cursor { b"\x1bOF".to_vec() } else { b"\x1b[F".to_vec() },
                         Some(Key::Delete) => b"\x1b[3~".to_vec(),
                         Some(Key::PageUp) => b"\x1b[5~".to_vec(),
                         Some(Key::PageDown) => b"\x1b[6~".to_vec(),
@@ -1098,6 +1111,24 @@ fn paste(app: &mut App, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r133_app_cursor_and_colon_sgr() {
+        let mut t = Term::new(10, 3);
+        assert!(!t.app_cursor);
+        t.feed(b"\x1b[?1h");
+        assert!(t.app_cursor, "DECCKM set");
+        t.feed(b"\x1b[?1l");
+        assert!(!t.app_cursor, "DECCKM reset");
+        t.feed(b"\x1b=");
+        assert!(t.app_cursor, "DECKPAM");
+        t.feed(b"\x1b>");
+        assert!(!t.app_cursor, "DECKPNM");
+        t.feed(b"\x1b[38:2::255:0:0mX");
+        assert_eq!(t.grid[0][0].fg, 0xff0000, "colon truecolour");
+        t.feed(b"\x1b[48:5:196mY");
+        assert_eq!(t.grid[0][1].bg, color256(196), "colon 256-colour");
+    }
 
     #[test]
     fn plain_text_and_newline() {
