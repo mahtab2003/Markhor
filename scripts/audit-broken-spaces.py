@@ -88,6 +88,10 @@ def grey_slab_fraction(img):
 
 
 def main():
+    # R198: usage instead of IndexError traceback.
+    if len(sys.argv) < 2:
+        print("usage: audit-broken-spaces.py <shots-dir>", file=sys.stderr)
+        return 2
     d = sys.argv[1]
     exclusions = {}
     if len(sys.argv) > 2 and sys.argv[2] != "-":

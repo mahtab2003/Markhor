@@ -63,6 +63,10 @@ def ink_rows(img, rect, bg=None, thresh=48):
 
 
 def main():
+    # R198: usage instead of IndexError traceback.
+    if len(sys.argv) < 3:
+        print("usage: audit-surface-geometry.py <shots-dir> <manifest.json>", file=sys.stderr)
+        return 2
     shots = pathlib.Path(sys.argv[1])
     manifest = json.loads(pathlib.Path(sys.argv[2]).read_text())
     fails = []
