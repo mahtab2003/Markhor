@@ -2691,7 +2691,9 @@ impl Contacts {
                 );
                 // Empty-state CTAs (same wired actions as
                 // the sidebar footer).
-                let bw = 148;
+                // R68 measured (fixed 148 truncated at 17pt).
+                let bw = markhor_appkit::button_width(&ctx, "+  New Contact", &m)
+                    .max(markhor_appkit::button_width(&ctx, "Import .vcf", &m)).max(148);
                 markhor_appkit::button(&ctx, &mut self.hits, eg0.cx - bw - 6, h / 2 + 52, bw, "+  New Contact", true, "new", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, eg0.cx + 6, h / 2 + 52, bw, "Import .vcf", false, "import", &m, &t);
             } else {

@@ -3723,7 +3723,10 @@ impl Photos {
             if !self.trash_view {
                 // 2026-12-30: empty state carries its CTAs
                 // (same wired actions as the sidebar footer).
-                let bw = 148;
+                // R68 measured (fixed 148 truncated
+                // "Import Phot…" at font_size 17).
+                let bw = markhor_appkit::button_width(ctx, "Import Photos", m)
+                    .max(markhor_appkit::button_width(ctx, "Add Folder", m)).max(148);
                 markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, h / 2 + 52, bw, "Import Photos", true, "import", m, t);
                 markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, h / 2 + 52, bw, "Add Folder", false, "folder:add", m, t);
             }

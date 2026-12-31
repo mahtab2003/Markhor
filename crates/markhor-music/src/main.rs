@@ -3086,13 +3086,19 @@ impl Music {
             // at usable widths; the heading ellipsises first.
             // At narrow widths the File menu, Cmd+O and the
             // empty-state buttons carry the same actions.
-            let toolbar = hdr.heading_max_w >= 320 && self.group.is_none();
-            let heading_max = if toolbar { hdr.heading_max_w - 224 } else { hdr.heading_max_w };
+            // R68: measured button widths — fixed 104
+            // truncated both labels at font_size 17
+            // ("Add Mu…/Open Fi…", large-text sweep).
+            let add_w = markhor_appkit::button_width(&ctx, "Add Music…", &m).max(104);
+            let open_w = markhor_appkit::button_width(&ctx, "Open File…", &m).max(104);
+            let toolbar_w = add_w + 8 + open_w;
+            let toolbar = hdr.heading_max_w >= toolbar_w + 120 && self.group.is_none();
+            let heading_max = if toolbar { hdr.heading_max_w - toolbar_w - 8 } else { hdr.heading_max_w };
             markhor_appkit::heading_box(&ctx, px, 16, heading_max, &m, &t, &view_title);
             if toolbar {
-                let bx = px + hdr.search_off - 216;
-                markhor_appkit::button(&ctx, &mut self.hits, bx, 12, 104, "Add Music…", false, "add:music", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, bx + 112, 12, 104, "Open File…", false, "open:file", &m, &t);
+                let bx = px + hdr.search_off - toolbar_w;
+                markhor_appkit::button(&ctx, &mut self.hits, bx, 12, add_w, "Add Music…", false, "add:music", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bx + add_w + 8, 12, open_w, "Open File…", false, "open:file", &m, &t);
             }
             markhor_appkit::text_field(&ctx, &mut self.hits, px + hdr.search_off, 12, hdr.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search", "field:search", &m, &t);
             if self.group.is_some() {
