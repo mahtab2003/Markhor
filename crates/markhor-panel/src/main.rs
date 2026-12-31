@@ -1206,6 +1206,34 @@ impl Panel {
             drop(ctx2);
             let _ = &mut surf2;
         }
+        // R75: desktop focus = Minder, Finder-style: File
+        // and Go menus with real launches (was Minder/Window
+        // only, sparse against every app menu bar).
+        if self.active_win == 0 {
+            let surf5 = markhor_render::new_surface(4, 4);
+            let ctx5 = cairo::Context::new(&surf5).unwrap();
+            for (title, items) in [
+                ("File", vec![
+                    Item { label: "New Minder Window".into(), action: "minder:home".into(), enabled: true },
+                    Item { label: "-".into(), action: "".into(), enabled: false },
+                    Item { label: "Open Desktop".into(), action: "minder:Desktop".into(), enabled: true },
+                ]),
+                ("Go", vec![
+                    Item { label: "Home".into(), action: "minder:home".into(), enabled: true },
+                    Item { label: "Desktop".into(), action: "minder:Desktop".into(), enabled: true },
+                    Item { label: "Documents".into(), action: "minder:Documents".into(), enabled: true },
+                    Item { label: "Downloads".into(), action: "minder:Downloads".into(), enabled: true },
+                    Item { label: "Pictures".into(), action: "minder:Pictures".into(), enabled: true },
+                    Item { label: "Music".into(), action: "minder:Music".into(), enabled: true },
+                ]),
+            ] {
+                let (tw, _) = markhor_render::text_size(&ctx5, &m.font_family, m.panel_font_size, markhor_render::Weight::Normal, title);
+                let mw = tw as i32 + 16;
+                menus.push(Menu { title: title.into(), x, w: mw, items });
+                x += mw + markhor_appkit::hw_async::spacing::XS;
+            }
+            drop(ctx5);
+        }
         // Window menu: panel-owned, all real. Move to Space is
         // a flat item per Space (the dropdown has no submenu
         // support; the count/current come from the WM's own
@@ -2717,6 +2745,12 @@ impl Panel {
 
     fn dispatch(&mut self, action: &str) {
         match action {
+            _ if action.starts_with("minder:") => {
+                let place = &action["minder:".len()..];
+                let home = std::env::var("HOME").unwrap_or_default();
+                let path = if place == "home" { home } else { format!("{}/{}", home, place) };
+                markhor_core::apps::launch(&["markhor-files".into(), path]);
+            }
             "settings" => {
                 markhor_core::apps::launch(&["markhor-settings".into()]);
             }
