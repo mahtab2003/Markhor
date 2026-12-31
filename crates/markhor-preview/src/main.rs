@@ -95,7 +95,7 @@ fn folder_summary(path: &PathBuf) -> Vec<String> {
             }
         }
     }
-    names.sort();
+    names.sort_by(|a, b| natural_cmp(a, b));
     let mut out = vec![
         format!("{}, {}, {:.1} MB in this folder",
             markhor_core::count_noun(files, "file", "files"), markhor_core::count_noun(dirs, "folder", "folders"), bytes as f64 / 1_048_576.0),
@@ -129,6 +129,32 @@ fn text_search(lines: &[String], query: &str) -> Vec<usize> {
         .map(|(i, _)| i + 1).collect()
 }
 
+/// R137: natural order for sibling stepping (img2
+/// before img10, as in Minder R135 / Finder).
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() { i += 1; }
+            while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+            let na = std::str::from_utf8(&a[si..i]).unwrap_or("").trim_start_matches('0');
+            let nb = std::str::from_utf8(&b[sj..j]).unwrap_or("").trim_start_matches('0');
+            match na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)) {
+                Equal => continue,
+                ord => return ord,
+            }
+        }
+        match a[i].to_ascii_lowercase().cmp(&b[j].to_ascii_lowercase()) {
+            Equal => { i += 1; j += 1; }
+            ord => return ord,
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
 fn siblings(path: &PathBuf) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else { return vec![path.clone()] };
     let mut out = Vec::new();
@@ -140,7 +166,9 @@ fn siblings(path: &PathBuf) -> Vec<PathBuf> {
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| natural_cmp(
+        &a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        &b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     if out.is_empty() {
         out.push(path.clone());
     }
@@ -3119,7 +3147,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{doc_kind, export_pdf_target, folder_summary, info_line, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, text_search, thumb_geom, thumb_reveal, DocKind};
+    use super::{doc_kind, natural_cmp, export_pdf_target, folder_summary, info_line, pane_w, parse_bbox_boxes, preview_empty_geom, row1_geom, row2_geom, search_hits_max_w, text_search, thumb_geom, thumb_reveal, DocKind};
+
+    #[test]
+    fn r137_sibling_natural_order() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("img2.png", "img10.png"), Less);
+        assert_eq!(natural_cmp("IMG2.png", "img10.png"), Less);
+        assert_eq!(natural_cmp("a.png", "b.png"), Less);
+    }
 
     #[test]
     fn export_target_never_the_source_or_an_existing_file() {
