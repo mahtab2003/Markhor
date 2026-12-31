@@ -850,6 +850,7 @@ struct Pods {
     clip: markhor_appkit::Clipboard,
     menu_ep: Option<Episode>,
     up_next: Vec<Episode>,
+    last_episode: Option<Episode>, // R54 bar Play/replay after end
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
     download_job: Option<(String,
@@ -1409,6 +1410,7 @@ impl Pods {
     }
 
     fn play_episode(&mut self, ep: &Episode, seek: f64) {
+        self.last_episode = Some(ep.clone()); // R54
         // Prefer the downloaded copy when present.
         let src = self
             .downloads
@@ -2332,7 +2334,11 @@ impl Pods {
             let idle = self.player.current.is_none();
             let dis = markhor_appkit::ControlState { disabled: idle, ..Default::default() };
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.speed_x, by + 10, player_g.speed_w, &speed_label, false, "speed", dis, &m, &t);
-            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if self.player.paused { "Resume" } else { "Pause" }, false, "pause", dis, &m, &t);
+            // R54: bar always offers Play (owner: no play
+            // option) — replay last episode when idle.
+            let can_replay = idle && self.last_episode.is_some();
+            let dis_play = markhor_appkit::ControlState { disabled: idle && !can_replay, ..Default::default() };
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else if self.player.paused { "Resume" } else { "Pause" }, can_replay, "pause", dis_play, &m, &t);
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", dis, &m, &t);
             if !self.player.backend {
                 markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
@@ -2646,7 +2652,13 @@ impl Pods {
                 println!("PODCASTS_DOWNLOAD_CANCEL");
             }
         } else if action == "pause" {
-            self.player.toggle_pause();
+            if self.player.current.is_none() {
+                if let Some(ep) = self.last_episode.clone() {
+                    self.play_episode(&ep, 0.0); // R54 replay
+                }
+            } else {
+                self.player.toggle_pause();
+            }
         } else if action == "stop" {
             self.save_progress_now();
             self.player.stop();
@@ -3030,6 +3042,7 @@ fn main() {
         clip,
         menu_ep: None,
         up_next: Vec::new(),
+        last_episode: None,
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
         download_job: None,
@@ -3118,6 +3131,8 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                     }
                 }
                 app.save();
+                *app.player.state.lock().unwrap() = (0.0, 0.0); // R54 end reset
+                if app.up_next.is_empty() { app.status = "Finished \u{2014} press Play to replay".into(); }
                 if app.sleep_minutes == -1 {
                     app.sleep_minutes = 0;
                     app.status = "Sleep timer: episode finished, not advancing".into();
