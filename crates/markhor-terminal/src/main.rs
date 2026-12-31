@@ -691,7 +691,7 @@ impl App {
         let plus_x = 8 + self.tabs.len() as i32 * tab_w;
         if plus_x + 32 < w {
             markhor_render::draw_text_box_vcenter(&ctx, plus_x as f64, 5.0, 30.0, (TAB_H - 10) as f64,
-                &m.font_family, 16.0, markhor_render::Weight::Normal,
+                &m.font_family, m.font_size + 5.0, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text), "+", true);
             self.hits.push(plus_x, 5, 30, TAB_H - 10, "newtab");
         }

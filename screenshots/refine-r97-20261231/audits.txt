@@ -1,0 +1,7 @@
+cargo test --workspace: 893 passed, 0 failed
+SPACING_AUDIT_OK, CARD_PADDING_AUDIT_OK, PRIVACY_AUDIT_OK demo=alex,
+AUDIT_HARDCODED_OK tokens=146, BROKEN_SPACES_OK files=24
+TEXT_SCALE_FAIL initially: markhor-terminal literal 16.0 (+ glyph)
+  -> m.font_size + 5.0; TEXT_SCALE_OK after
+SETTINGS_WIRING_OK controls=115 pages=34 (was FAIL via text-scale)
+audit-surface-geometry needs a manifest json (not run; pixel scans R91/R92 stand)
