@@ -2738,9 +2738,11 @@ impl Player {
             if self.bar_visible() {
                 // Shadow + translucent dark pill (both themes:
                 // video chrome is dark, ink is light).
-                markhor_render::fill_rounded(&ctx, l.bar_x as f64, (l.bar_y + 4) as f64,
-                    l.bar_w as f64, l.bar_h as f64, 16.0,
-                    markhor_theme::Rgba(0.0, 0.0, 0.0, 0.35));
+                // R69: shared blurred shadow (was a hard
+                // offset slab, alpha .35, visible box edge
+                // under the floating bar in both themes).
+                markhor_render::draw_shadow(&ctx, &m, l.bar_x as f64,
+                    l.bar_y as f64, l.bar_w as f64, l.bar_h as f64, 16.0);
                 markhor_render::fill_rounded(&ctx, l.bar_x as f64, l.bar_y as f64,
                     l.bar_w as f64, l.bar_h as f64, 16.0,
                     markhor_theme::Rgba(0.10, 0.10, 0.12, 0.94));
