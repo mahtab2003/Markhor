@@ -2343,8 +2343,8 @@ mod tests {
         // No answer yet: invalid, not silently zero.
         assert_eq!(eval_ans("ans+1", true, None), None);
         assert_eq!(eval("ans+1", true), None);
-        // ans is a value, not a function.
-        assert_eq!(eval_ans("ans(2)", true, Some(3.0)), None);
+        // R138: ans(2) is implicit multiplication ans*(2).
+        assert_eq!(eval_ans("ans(2)", true, Some(3.0)), Some(6.0));
     }
 
     #[test]
