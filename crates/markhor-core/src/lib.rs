@@ -983,6 +983,12 @@ pub fn read_toml_json(path: &std::path::Path) -> serde_json::Value {
     if std::fs::metadata(path).map(|md| md.len()).unwrap_or(0)
         > 4 * 1024 * 1024
     {
+        // R149: oversized read as {} with no preservation,
+        // so the next read-modify-write wiped it silently
+        // (same loss the corrupt path prevents). Move it
+        // aside by rename — no multi-MB copy on a poll
+        // path — to the first free .corrupt slot.
+        preserve_oversized(path);
         return serde_json::json!({});
     }
     match std::fs::read(path) {
@@ -1045,6 +1051,26 @@ pub fn preserve_corrupt_bytes(path: &std::path::Path, bytes: &[u8]) {
                 let _ = std::fs::write(&dest, bytes);
                 return;
             }
+        }
+    }
+}
+
+/// Move an oversized config aside to `<name>.corrupt`
+/// (first free slot), never overwriting a preserved
+/// copy. Best effort.
+fn preserve_oversized(path: &std::path::Path) {
+    for n in 0..16 {
+        let suffix = if n == 0 { "corrupt".to_string() }
+            else { format!("corrupt-{}", n) };
+        let mut name = path.file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "config".into());
+        name.push('.');
+        name.push_str(&suffix);
+        let dest = path.with_file_name(name);
+        if !dest.exists() {
+            let _ = std::fs::rename(path, &dest);
+            return;
         }
     }
 }
@@ -3478,6 +3504,28 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp-"))
             .collect();
         assert!(debris.is_empty(), "temp files left: {:?}", debris);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_config_moved_aside_not_wiped() {
+        // R149: >4 MiB at a config path reads as {} but
+        // is preserved by rename, not wiped by next write.
+        let dir = std::env::temp_dir().join(format!(
+            "markhor-oversized-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dock.toml");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(5 * 1024 * 1024).unwrap();
+        drop(f);
+        assert_eq!(read_toml_json(&path), serde_json::json!({}));
+        assert!(!path.exists(), "moved aside");
+        assert_eq!(std::fs::metadata(dir.join("dock.toml.corrupt"))
+            .unwrap().len(), 5 * 1024 * 1024);
+        write_toml_json(&path, &serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(read_toml_json(&path)["a"], 1);
+        assert!(dir.join("dock.toml.corrupt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
