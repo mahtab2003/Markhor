@@ -852,7 +852,7 @@ impl Launcher {
             .apps
             .iter()
             .enumerate()
-            .filter(|(_, a)| q.is_empty() || a.name.to_lowercase().contains(&q))
+            .filter(|(_, a)| markhor_core::multi_term_match(&[&a.name], &q))
             .map(|(i, _)| i)
             .collect();
         self.page = 0;

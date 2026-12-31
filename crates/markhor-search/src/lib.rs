@@ -188,14 +188,19 @@ pub fn convert(query: &str) -> Option<(f64, String, f64, String)> {
 /// alphabetically, so ranking is deterministic.
 pub fn match_rank(name: &str, ql: &str) -> Option<(u8, usize, String)> {
     let n = name.to_lowercase();
-    if !n.contains(ql) {
+    // R163 multi-term: every term must appear, in any
+    // order ("report 2026" finds "2026 report.pdf").
+    let terms: Vec<&str> = ql.split_whitespace().collect();
+    if terms.is_empty() || !terms.iter().all(|t| n.contains(t)) {
         return None;
     }
+    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty()).collect();
     let class = if n == ql {
         0
     } else if n.starts_with(ql) {
         1
-    } else if n.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.starts_with(ql)) {
+    } else if terms.iter().all(|t| words.iter().any(|w| w.starts_with(t))) {
         2
     } else {
         3
@@ -265,7 +270,7 @@ pub fn search_files_deadline(
                 if !name.starts_with('.') && !["target", "node_modules", ".git"].contains(&name.as_str()) {
                     stack.push(path);
                 }
-            } else if !name.starts_with('.') && name.to_lowercase().contains(&q) {
+            } else if !name.starts_with('.') && match_rank(&name, &q).is_some() {
                 out.push(path);
             }
         }
@@ -330,7 +335,7 @@ pub fn search_tree(
             let ft = entry.file_type().ok();
             let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
             let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
-            if name.to_lowercase().contains(&q) {
+            if match_rank(&name, &q).is_some() {
                 out.push(path.clone());
             }
             if is_dir && !is_symlink
@@ -436,7 +441,7 @@ fn search_contacts(arr: &[serde_json::Value], ql: &str) -> Vec<ResultItem> {
         if title.is_empty() {
             continue;
         }
-        if title.to_lowercase().contains(ql) || joined.to_lowercase().contains(ql) {
+        if match_rank(&title, ql).is_some() || match_rank(&joined, ql).is_some() {
             let phone = if !g("phone").is_empty() {
                 g("phone").to_string()
             } else {
@@ -880,6 +885,10 @@ mod tests {
         names.sort_by_key(|n| match_rank(n, "ma").unwrap());
         assert_eq!(names, vec!["Ma", "Maps", "Markhor Store", "Disk Manager", "ImageMagick"]);
         assert!(match_rank("Clock", "ma").is_none());
+        // R163 multi-term, any order.
+        assert!(match_rank("2026 report.pdf", "report 2026").is_some());
+        assert!(match_rank("2026 report.pdf", "report 2027").is_none());
+        assert_eq!(match_rank("2026 report.pdf", "rep 2026").unwrap().0, 2);
     }
 
     #[test]
