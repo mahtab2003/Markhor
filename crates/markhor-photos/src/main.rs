@@ -2038,6 +2038,21 @@ fn unique_photo_target(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// R160: copy that leaves no partial destination on
+/// failure (disk full mid-import left a truncated photo
+/// in Pictures that looked imported; restore left one
+/// beside the still-trashed original). Destination is
+/// always a fresh unique target at call sites.
+fn copy_clean(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    match std::fs::copy(src, dst) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
 /// Copy every image in `src` (non-recursive) into ~/Pictures.
 fn import_folder(src: &PathBuf) -> usize {
     let dest = markhor_core::home_dir().join("Pictures");
@@ -2053,7 +2068,7 @@ fn import_folder(src: &PathBuf) -> usize {
                     } else {
                         unique_photo_target(&dest, &name.to_string_lossy())
                     };
-                    if target != p && std::fs::copy(&p, &target).is_ok() {
+                    if target != p && copy_clean(&p, &target).is_ok() {
                         n += 1;
                     }
                 }
@@ -2096,7 +2111,7 @@ fn import_folder_progress(src: &PathBuf,
             } else {
                 unique_photo_target(&dest, &name.to_string_lossy())
             };
-            if target != *p && std::fs::copy(p, &target).is_ok() {
+            if target != *p && copy_clean(p, &target).is_ok() {
                 n += 1;
             }
         }
@@ -2150,7 +2165,7 @@ fn restore_trashed(trashed: &PathBuf) -> Result<PathBuf, String> {
         .unwrap_or_else(|| "photo".into());
     let target = unique_photo_target(&dir, &name);
     std::fs::rename(trashed, &target)
-        .or_else(|_| std::fs::copy(trashed, &target)
+        .or_else(|_| copy_clean(trashed, &target)
             .map(|_| ()).and_then(|_| std::fs::remove_file(trashed)))
         .map_err(|e| format!("Restore failed: {}", e))?;
     let info_name = trashed.file_name().map(|n| n.to_string_lossy().to_string())
@@ -6678,4 +6693,17 @@ mod tests {
         assert!(cancelled || _total == 0);
     }
 
+    #[test]
+    fn copy_clean_no_partial_on_failure() {
+        let dir = std::env::temp_dir().join(format!("markhor-photos-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("out.jpg");
+        assert!(copy_clean(&dir.join("missing.jpg"), &dst).is_err());
+        assert!(!dst.exists());
+        std::fs::write(dir.join("in.jpg"), b"jpeg").unwrap();
+        assert_eq!(copy_clean(&dir.join("in.jpg"), &dst).unwrap(), 4);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"jpeg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
