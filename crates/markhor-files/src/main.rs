@@ -606,8 +606,12 @@ fn toolbar_text_geometry(
     // hit. Exact wherever the natural row fits
     // (980: view_x0 608 default / 571 large).
     let crumb_x = tx + 76;
-    let min_view_x0 = crumb_x
-        + m.files_toolbar_crumb_min_width.max(0)
+    // R169: crumb reserve grows with text size — at
+    // font 20 the fixed 64px reserve ellipsised even
+    // "Home" while view buttons kept full width.
+    let crumb_min = m.files_toolbar_crumb_min_width.max(0)
+        + ((m.font_size - 11.0).max(0.0) * 6.0) as i32;
+    let min_view_x0 = crumb_x + crumb_min
         + m.spacing_sm.max(0);
     let view_total: i32 =
         natural_view.iter().sum::<i32>() + 3 * gap;
