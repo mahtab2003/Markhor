@@ -726,7 +726,11 @@ struct Dock {
     published_rects: String,
     /// Cheap signature of everything publish_icon_centres depends
     /// on, checked before any WM_CLASS round-trips.
-    centres_sig: String,
+    centres_sig: u64,
+    /// R83: true while a glide/animation frame is drawn;
+    /// strut/centre publishing is resting-geometry work
+    /// and is skipped until settle.
+    animating_frame: bool,
     geom_log: String,
     drag_resize: Option<(i32, i32)>, // start pointer root y, start icon size
     hidden: bool,
@@ -2377,6 +2381,11 @@ impl Dock {
         }
 
         let items = self.items.clone();
+        let item_ids: Vec<u64> = items.iter().map(|item| {
+            let mut v = VersionBuilder::new();
+            v.str("dock-item").str(&item.id);
+            v.finish()
+        }).collect();
         let show_indicators = self.cfg.show_indicators;
         let launching_id = self.bounce.as_ref().map(|(id, _)| id.clone());
         let pressed_id = self.press.as_ref()
@@ -2431,11 +2440,7 @@ impl Dock {
                 }
                 // Item node: node-local (0,0) is the slot's
                 // top-left in bar coords; draw in bar coords.
-                let Some(i) = items.iter().position(|item| {
-                    let mut v = VersionBuilder::new();
-                    v.str("dock-item").str(&item.id);
-                    v.finish() == id
-                }) else {
+                let Some(i) = item_ids.iter().position(|&iid| iid == id) else {
                     return;
                 };
                 let item = &items[i];
@@ -2568,8 +2573,10 @@ impl Dock {
                 println!("{}", line);
             }
         }
-        self.publish_strut(total_w, height);
-        self.publish_icon_centres();
+        if !self.animating_frame {
+            self.publish_strut(total_w, height);
+            self.publish_icon_centres();
+        }
         if self.perf_out.is_some() {
             use std::io::Write as _;
             let line = format!(
@@ -2649,21 +2656,22 @@ impl Dock {
         // Signature gate: draw() runs per motion event while
         // magnifying; only recompute (incl. WM_CLASS lookups)
         // when items/geometry actually changed.
-        let sig = format!(
-            "{}x{} pos={} base={} pad={} gap={} margin={} mg={} items={:?}",
-            sw,
-            sh,
-            self.cfg.position,
-            self.base_icon(),
-            self.theme.metrics.dock_padding,
-            self.theme.metrics.dock_gap,
-            self.theme.metrics.dock_bottom_margin,
-            self.margin(),
-            self.items
-                .iter()
-                .map(|i| (i.id.clone(), i.label.clone(), i.exec.clone(), i.running_win, i.separator, i.entry.as_ref().map(|e| (e.id.clone(), e.startup_wm_class.clone()))))
-                .collect::<Vec<_>>()
-        );
+        // R83: hash, don't format — the Debug-string sig
+        // allocated ~1 KB per glide frame.
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (sw, sh, &self.cfg.position, self.base_icon(),
+             self.theme.metrics.dock_padding, self.theme.metrics.dock_gap,
+             self.theme.metrics.dock_bottom_margin, self.margin()).hash(&mut h);
+            for i in &self.items {
+                (&i.id, &i.label, &i.exec, i.running_win, i.separator).hash(&mut h);
+                if let Some(e) = &i.entry {
+                    (&e.id, &e.startup_wm_class).hash(&mut h);
+                }
+            }
+            h.finish()
+        };
         if sig == self.centres_sig {
             return;
         }
@@ -3976,7 +3984,8 @@ fn main() {
         label_pending: None,
         published_centres: String::new(),
         published_rects: String::new(),
-        centres_sig: String::new(),
+        centres_sig: 0,
+            animating_frame: false,
         geom_log: String::new(),
         drag_resize: None,
         shape_key: (0, 0, 0, 0, 0, Vec::new()),
@@ -4263,7 +4272,7 @@ fn main() {
                 dock.shape_key = (0, 0, 0, 0, 0, Vec::new());
                 dock.shape_b_key = (0, 0, 0, 0, 0, false, 0, Vec::new());
                 dock.last_configure = (i32::MIN, 0, 0, 0, false);
-                dock.centres_sig.clear();
+                dock.centres_sig = 0;
                 dock.scene.invalidate_present();
                 dock.hide_label();
             }
@@ -4765,8 +4774,10 @@ fn main() {
             let dt_ms = (now.duration_since(last_step).as_secs_f64() * 1000.0).clamp(0.0, 100.0);
             last_step = now;
             animating = dock.step_animation(dt_ms);
+            dock.animating_frame = animating;
             dock.dirty = false;
             dock.draw();
+            dock.animating_frame = false;
             let _ = dock.conn.flush();
             // Advance from the SCHEDULE, not from now, so
             // sleep quantisation cannot drift 60 fps to 52.

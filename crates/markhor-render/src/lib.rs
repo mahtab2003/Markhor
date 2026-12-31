@@ -328,15 +328,36 @@ pub fn clear_window_shape(conn: &markhor_x11::Conn, win: Window) {
 pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let radius = m.shadow_radius.max(1);
     let pad = (radius as f64 * 2.0).ceil();
-    let sw = (w + pad * 2.0).max(1.0) as i32;
-    let sh = (h + pad * 2.0).max(1.0) as i32;
-    let sil = new_surface(sw, sh);
-    {
-        let sctx = Context::new(&sil).unwrap();
-        fill_rounded(&sctx, pad, pad, w, h, r, Rgba(0.0, 0.0, 0.0, 1.0));
+    // R83: the blurred silhouette depends only on geometry +
+    // radius, yet every magnification frame repainted the
+    // Dock card node and re-blurred the whole bar (draw p99
+    // 21 ms debug). Single-entry cache; a size change during
+    // glide re-blurs once per distinct size, settled frames
+    // and every other shadow caller hit the cache.
+    thread_local! {
+        static SHADOW_CACHE: std::cell::RefCell<Option<((i32, i32, i32, i32), ImageSurface)>> =
+            const { std::cell::RefCell::new(None) };
     }
-    sil.flush();
-    let blurred = blur_surface(&sil, sw, sh, radius);
+    let key = (w.round() as i32, h.round() as i32, r.round() as i32, radius);
+    let blurred = SHADOW_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((k, surf)) = c.as_ref() {
+            if *k == key {
+                return surf.clone();
+            }
+        }
+        let sw = (w + pad * 2.0).max(1.0) as i32;
+        let sh = (h + pad * 2.0).max(1.0) as i32;
+        let sil = new_surface(sw, sh);
+        {
+            let sctx = Context::new(&sil).unwrap();
+            fill_rounded(&sctx, pad, pad, w, h, r, Rgba(0.0, 0.0, 0.0, 1.0));
+        }
+        sil.flush();
+        let blurred = blur_surface(&sil, sw, sh, radius);
+        *c = Some((key, blurred.clone()));
+        blurred
+    });
     ctx.save().unwrap();
     ctx.translate(x - pad, y - pad + m.shadow_offset_y as f64);
     let _ = ctx.set_source_surface(&blurred, 0.0, 0.0);

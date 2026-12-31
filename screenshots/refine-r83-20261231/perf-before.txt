@@ -1,0 +1,11 @@
+PERF_ENV label=r83-before comp=on profile=debug load=2.42 2.09 1.49 cpus=4
+SWEEP sent=362 wall_ms=3000 hz=120 passes=2
+SWEEP sent=964 wall_ms=8000 hz=120 passes=4
+SWEEP sent=2 wall_ms=10 hz=120 passes=1
+PERF_IDLE dock_jiffies_3s=1 hz=100 load=2.50 2.13 1.52
+PERF r83-before on debug: 681 draws, active 11.68s = 58.3 fps (span 12.01s incl. inter-sweep sleep); motion events 1326 exposes 1300 (1.0 exposes/motion)
+  frame interval ms med 16.63 p90 18.63 p99 39.20 max 327.3 >16.7 321/680 >33.4 12
+  draw ms med 2.63 p90 3.88 p99 21.15 max 54.8; painted nodes med 4
+  presented 57.2 Mpx total = 19.1 MB/s PutImage, med 115824 px/frame
+  pointer-event age growth ms med 4 p90 9 max 674
+  after pointer stopped: 35 extra draws over 1081 ms (backlog/settle)
