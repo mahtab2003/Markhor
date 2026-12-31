@@ -24,6 +24,9 @@ struct Proc {
     mem_mb: f64,
     state: String,
     ticks: u64,
+    /// R162: /proc starttime — (pid, start) is the real
+    /// identity; pid alone is reused.
+    start: u64,
 }
 
 fn user_name(uid: u32) -> String {
@@ -55,8 +58,27 @@ fn full_proc_name(comm: &str, exe_base: Option<&str>, argv0_base: Option<&str>) 
     comm.to_string()
 }
 
-fn read_procs(prev: &HashMap<i32, u64>, elapsed_s: f64) -> Vec<Proc> {
-    let page_kb = 4.0f64;
+/// Page size in KiB from /proc/self/auxv AT_PAGESZ
+/// (6), cached. Hardcoded 4 KiB under-reported memory
+/// 4x on 16 KiB-page arm64 kernels.
+fn page_kb() -> f64 {
+    static KB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| {
+        if let Ok(auxv) = std::fs::read("/proc/self/auxv") {
+            for pair in auxv.chunks_exact(16) {
+                let key = u64::from_ne_bytes(pair[..8].try_into().unwrap());
+                let val = u64::from_ne_bytes(pair[8..].try_into().unwrap());
+                if key == 6 && val >= 1024 {
+                    return val as f64 / 1024.0;
+                }
+            }
+        }
+        4.0
+    })
+}
+
+fn read_procs(prev: &HashMap<(i32, u64), u64>, elapsed_s: f64) -> Vec<Proc> {
+    let page_kb = page_kb();
     let mut users: HashMap<u32, String> = HashMap::new();
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -89,7 +111,8 @@ fn read_procs(prev: &HashMap<i32, u64>, elapsed_s: f64) -> Vec<Proc> {
         let stime: u64 = rest[12].parse().unwrap_or(0);
         let ticks = utime + stime;
         let rss_pages: f64 = rest[21].parse().unwrap_or(0.0);
-        let cpu = match prev.get(&pid) {
+        let start: u64 = rest[19].parse().unwrap_or(0);
+        let cpu = match prev.get(&(pid, start)) {
             Some(&old) if elapsed_s > 0.0 => {
                 // 100 ticks/s (USER_HZ on Linux x86/arm).
                 ((ticks.saturating_sub(old)) as f64 / 100.0) / elapsed_s * 100.0
@@ -125,6 +148,7 @@ fn read_procs(prev: &HashMap<i32, u64>, elapsed_s: f64) -> Vec<Proc> {
             mem_mb: rss_pages * page_kb / 1024.0,
             state,
             ticks,
+            start,
         });
     }
     out
@@ -168,7 +192,7 @@ struct App {
     hits: Hits,
     tracker: markhor_appkit::HoverTracker,
     procs: Vec<Proc>,
-    prev_ticks: HashMap<i32, u64>,
+    prev_ticks: HashMap<(i32, u64), u64>,
     last_sample: std::time::Instant,
     sort: Sort,
     search: String,
@@ -176,7 +200,7 @@ struct App {
     search_focus: bool,
     selected: Option<i32>,
     scroll: usize,
-    confirm_kill: Option<i32>,
+    confirm_kill: Option<(i32, u64)>,
     status: String,
     dirty: bool,
 }
@@ -185,7 +209,7 @@ impl App {
     fn sample(&mut self) {
         let elapsed = self.last_sample.elapsed().as_secs_f64();
         self.procs = read_procs(&self.prev_ticks, elapsed.max(0.1));
-        self.prev_ticks = self.procs.iter().map(|p| (p.pid, p.ticks)).collect();
+        self.prev_ticks = self.procs.iter().map(|p| ((p.pid, p.start), p.ticks)).collect();
         self.last_sample = std::time::Instant::now();
         self.dirty = true;
     }
@@ -221,7 +245,16 @@ impl App {
             "field:search" => self.search_focus = true,
             "kill" => {
                 if let Some(pid) = self.selected {
-                    if self.confirm_kill == Some(pid) {
+                    // R162: identity is (pid, starttime). If
+                    // the selected process exited and its pid
+                    // was reused, confirm must not kill the
+                    // new owner of the pid.
+                    let cur = self.procs.iter().find(|p| p.pid == pid)
+                        .map(|p| (p.pid, p.start));
+                    if cur.is_none() {
+                        self.status = format!("Process {} already exited", pid);
+                        self.confirm_kill = None;
+                    } else if self.confirm_kill == cur {
                         // SIGTERM via kill(1); own processes
                         // only — the kernel enforces it and
                         // we report the result honestly.
@@ -239,7 +272,7 @@ impl App {
                         self.confirm_kill = None;
                         self.sample();
                     } else {
-                        self.confirm_kill = Some(pid);
+                        self.confirm_kill = cur;
                         let name = self
                             .procs
                             .iter()
@@ -640,6 +673,8 @@ mod tests {
         let procs = read_procs(&HashMap::new(), 1.0);
         assert!(!procs.is_empty());
         assert!(procs.iter().any(|p| p.pid == std::process::id() as i32));
+        assert!(procs.iter().all(|p| p.start > 0));
+        assert!(page_kb() >= 4.0);
         let (used, total, _load) = system_totals();
         assert!(total > 0.0 && used >= 0.0 && used <= total);
     }
