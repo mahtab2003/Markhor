@@ -637,34 +637,39 @@ fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, s
     }
     a.push("-volume".to_string());
     a.push(volume.clamp(0, 100).to_string());
-    if (speed - 1.0).abs() > 0.01 {
-        a.push("-vf".to_string());
-        a.push(format!("setpts=PTS/{:.2}", speed));
-        a.push("-af".to_string());
-        a.push(format!("atempo={:.2}", speed.clamp(0.5, 2.0)));
-    }
-    // ffplay cannot select embedded subtitle streams; an
-    // external .srt sidecar is burned via the subtitles
-    // filter when subtitles are on. A speed filter and the
-    // subtitles filter cannot both ride -vf; subtitles win
-    // (the previous behaviour, kept honest in the status).
+    // R114 accurate seek: ffplay -ss alone lands on the
+    // previous keyframe (measured: -ss 15 on a 10s-GOP file
+    // plays from 9.89, -ss 9.9 from 0), so every seek and
+    // every restart-in-place (mute/volume/speed) replayed
+    // up to a GOP. trim/atrim discard the keyframe-to-target
+    // span and reset timestamps; the status clock is then
+    // relative and position() adds pos_base = seek.
+    // Composition order: subtitles first (absolute cue
+    // times), then trim, then aspect, then speed setpts on
+    // the reset clock. Audio: atrim then atempo.
+    let mut vf: Vec<String> = Vec::new();
     if let Some(srt) = srt_sidecar {
-        if let Some(i) = a.iter().position(|x| x == "-vf") {
-            a[i + 1] = format!("subtitles={}", srt.replace(':', "\\:"));
-        } else {
-            a.push("-vf".to_string());
-            a.push(format!("subtitles={}", srt.replace(':', "\\:")));
-        }
+        vf.push(format!("subtitles={}", srt.replace(':', "\\:")));
     }
-    // r100fix1 aspect filter joins the -vf chain
-    // (speed/subtitles/aspect compose, none replaces).
+    let mut af: Vec<String> = Vec::new();
+    if seek > 0.5 {
+        vf.push(format!("trim=start={:.3},setpts=PTS-STARTPTS", seek));
+        af.push(format!("atrim=start={:.3},asetpts=PTS-STARTPTS", seek));
+    }
     if let Some(f) = ffplay_aspect_filter(aspect, stage_w, stage_h) {
-        if let Some(i) = a.iter().position(|x| x == "-vf") {
-            a[i + 1] = format!("{},{}", f, a[i + 1]);
-        } else {
-            a.push("-vf".to_string());
-            a.push(f);
-        }
+        vf.push(f);
+    }
+    if (speed - 1.0).abs() > 0.01 {
+        vf.push(format!("setpts=PTS/{:.2}", speed));
+        af.push(format!("atempo={:.2}", speed.clamp(0.5, 2.0)));
+    }
+    if !vf.is_empty() {
+        a.push("-vf".to_string());
+        a.push(vf.join(","));
+    }
+    if !af.is_empty() {
+        a.push("-af".to_string());
+        a.push(af.join(","));
     }
     if let Some(t) = audio {
         // ffplay -ast takes the global stream index.
@@ -1540,10 +1545,12 @@ struct Player {
     /// when the current chapter changes, so manual wheel
     /// scrolling within a chapter is left alone.
     last_followed_chapter: Option<usize>,
-    /// Kept for position() shape; always 0 since 2026-12-24:
-    /// ffplay's status clock is ABSOLUTE after -ss (measured:
-    /// -ss 45 reports ~39.9 at the keyframe, then counts up),
-    /// so the old seek base double-counted every seek.
+    /// Seek base added to the backend clock in position().
+    /// R114: ffplay seek uses trim/atrim (see ffplay_args),
+    /// which resets timestamps, so its status clock is
+    /// relative to the seek target and position() adds
+    /// pos_base = seek. mpv IPC time-pos is absolute:
+    /// base 0 there.
     pos_base: f64,
     /// v0.0.63: seek-bar drag preview fraction (None = not
     /// dragging); the seek commits once, on release.
@@ -1631,8 +1638,13 @@ impl Player {
         // r100fix1: the open panel is painted in-window, so
         // the embedded backend window must hide while it is
         // up — it covered the panel (proof screenshot).
+        // R114: same for the Open Path/URL modal — it was
+        // painted under the embedded ffplay window, so its
+        // field was unclickable and typed paths fell through
+        // to playback shortcuts (proof: t/m/f/l in the path
+        // toggled trim/mute/fullscreen/seek).
         if self.child.is_some() && self.media.has_video
-            && self.panel.is_none() {
+            && self.panel.is_none() && !self.url_modal {
             let _ = self.conn.map_window(self.video_win);
             let _ = self.conn.map_window(self.overlay_win);
             let _ = self.conn.configure_window(self.overlay_win,
@@ -2332,8 +2344,15 @@ impl Player {
             self.sync_stage_windows();
             self.try_embed();
             let dur = self.state.lock().unwrap().1;
-            self.pos_base = 0.0;
-            *self.state.lock().unwrap() = (seek, dur);
+            if self.backend == "ffplay" && seek > 0.5 {
+                self.pos_base = seek;
+                *self.state.lock().unwrap() = (0.0, dur);
+            } else {
+                self.pos_base = 0.0;
+                *self.state.lock().unwrap() = (seek, dur);
+            }
+            // (ffplay seek <= 0.5: no -ss/trim, clock absolute
+            // from ~0, state seeded with seek above.)
             self.stalled = false;
             self.last_pos_seen = (seek, std::time::Instant::now());
             let up_next = self.current.and_then(|i| self.playlist.get(i + 1))
@@ -3558,10 +3577,11 @@ impl Player {
         }
         match action {
             "field:path" => self.focus_path = true,
-            "urlmodal:open" => { self.url_modal = true; self.focus_path = true; }
-            "urlmodal:cancel" => { self.url_modal = false; self.focus_path = false; }
+            "urlmodal:open" => { self.url_modal = true; self.focus_path = true; self.sync_stage_windows(); }
+            "urlmodal:cancel" => { self.url_modal = false; self.focus_path = false; self.sync_stage_windows(); }
             "open" => {
                 self.url_modal = false;
+                self.sync_stage_windows();
                 let src = self.path_text.trim().to_string();
                 if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
                     self.open_source(&src, true);
@@ -4880,6 +4900,19 @@ mod tests {
         // Stretch composes with subtitles in one chain.
         assert!(a.iter().any(|x| x.contains("scale=892:310")
             && x.contains("subtitles=")), "{a:?}");
+        // R114 accurate seek: trim/atrim to the target,
+        // subtitles burned before trim (absolute cues),
+        // speed setpts after the timestamp reset.
+        let vf = a.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone()).unwrap();
+        assert!(vf.contains("trim=start=12.000"), "{vf}");
+        assert!(vf.find("subtitles=").unwrap() < vf.find("trim=").unwrap(), "{vf}");
+        assert!(vf.find("trim=").unwrap() < vf.find("setpts=PTS/1.50").unwrap(), "{vf}");
+        let af = a.windows(2).find(|w| w[0] == "-af").map(|w| w[1].clone()).unwrap();
+        assert!(af.contains("atrim=start=12.000"), "{af}");
+        assert!(af.find("atrim=").unwrap() < af.find("atempo=").unwrap(), "{af}");
+        // No seek: no trim.
+        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, None, AspectMode::Original, "/v.mp4");
+        assert!(!a.iter().any(|x| x.contains("trim=")), "{a:?}");
     }
 
     #[test]

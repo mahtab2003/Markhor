@@ -185,24 +185,40 @@ geom() {
 }
 geom
 echo "PLAYER_GEOM X=$X Y=$Y WIDTH=$WIDTH HEIGHT=$HEIGHT"
-# layout(): stage 24,124,(w-48),stage_h; seek/transport/volume below.
+# R114: click points from the CURRENT layout (R89 header +
+# floating bar): stage_y=52, lists hidden, bar_h=90,
+# bar_y=h-136, seek_y=bar_y+12, transport_y=bar_y+44,
+# bar_x=40, bar_w=w-80, transport natural widths below with
+# spare width added to the volume slider (segment 9).
 clicks=$(python3 - "$X" "$Y" "$WIDTH" "$HEIGHT" <<'PYEOF'
 import sys
 x, y, w, h = map(int, sys.argv[1:5])
-bh = 26
-stage_h = max(120, min(620, h - 124 - (26 + bh + 8 + bh + 18) - 168 - 34))
-seek_y = 124 + stage_h + 10
-transport_y = seek_y + 26
-volume_y = transport_y + bh + 8
-print(f"STAGE_CX={x + w//2} STAGE_CY={y + 124 + stage_h//2}")
-print(f"SEEK_X={x + 24 + (w - 48 - 140)//2} SEEK_Y={y + seek_y + 10}")
-print(f"PLAY_X={x + 148} PLAY_Y={y + transport_y + 13}")
-print(f"MUTE_X={x + 66} MUTE_Y={y + volume_y + 13}")
-print(f"SPEED_X={x + 563} SPEED_Y={y + transport_y + 13}")
-print(f"SUB_X={x + 417} SUB_Y={y + volume_y + 13}")
-print(f"VOL_X={x + 292} VOL_Y={y + volume_y + 13}")
-print(f"FIELD_X={x + 200} FIELD_Y={y + 71}")
-print(f"OPEN_X={x + w - 24 - 110 - 8 - 52} OPEN_Y={y + 72}")
+stage_h = h - 52 - 34
+bar_y = 52 + stage_h - 90 - 12
+seek_y = bar_y + 12
+transport_y = bar_y + 44
+bar_x, bar_w = 40, w - 80
+natural = [40, 52, 40, 40, 56, 44, 44, 52, 40, 110, 40, 44, 44]
+start, right = bar_x + 12, bar_x + bar_w - 12
+ws = list(natural)
+extra = (right - start) - (sum(ws) + 8 * (len(ws) - 1))
+if extra > 0:
+    ws[9] += extra
+xs = []
+cx = start
+for bw in ws:
+    xs.append(cx); cx += bw + 8
+def centre(i):
+    return x + xs[i] + ws[i] // 2, y + transport_y + 13
+play = centre(1); speed = centre(4); sub = centre(5)
+mute = centre(8); vol = centre(9)
+print(f"STAGE_CX={x + w//2} STAGE_CY={y + 52 + (stage_h - 114)//2}")
+print(f"SEEK_X={x + bar_x + 68 + (bar_w - 180)//2} SEEK_Y={y + seek_y + 8}")
+print(f"PLAY_X={play[0]} PLAY_Y={play[1]}")
+print(f"MUTE_X={mute[0]} MUTE_Y={mute[1]}")
+print(f"SPEED_X={speed[0]} SPEED_Y={speed[1]}")
+print(f"SUB_X={sub[0]} SUB_Y={sub[1]}")
+print(f"VOL_X={vol[0]} VOL_Y={vol[1]}")
 PYEOF
 )
 eval "$clicks"
@@ -224,11 +240,17 @@ grep -q "PLAYER_MUTE muted=true" "$PROOF_TMP/player.log" || fail "M did not mute
 xdotool mousemove $MUTE_X $MUTE_Y click 1; sleep 1.5
 grep -q "PLAYER_MUTE muted=false" "$PROOF_TMP/player.log" || fail "Mute button did not unmute"
 
-# --- Speed button, Subtitles button, volume slider ---
-xdotool mousemove $SPEED_X $SPEED_Y click 1; sleep 1.5
-grep -q "PLAYER_SPEED speed=1.25" "$PROOF_TMP/player.log" || fail "Speed button did not set 1.25x: $(tail -5 "$PROOF_TMP/player.log")"
-xdotool mousemove $SUB_X $SUB_Y click 1; sleep 1.5
-grep -q "PLAYER_SUBTITLES sel=Some(0)" "$PROOF_TMP/player.log" || fail "Subtitles button did not select track 0: $(tail -5 "$PROOF_TMP/player.log")"
+# --- Speed menu, Subtitles menu, volume slider ---
+# R114: speed/subtitle buttons open picker menus at
+# (click_x, transport_y); item height 26, card padding 5.
+# Speed items [0.5,0.75,1,1.25,1.5,2]: 1.25 is index 3.
+# Subtitle items [Off, track0]: track 0 is index 1.
+xdotool mousemove $SPEED_X $SPEED_Y click 1; sleep 1
+xdotool mousemove $((SPEED_X + 60)) $((SPEED_Y - 13 + 5 + 3 * 26 + 13)) click 1; sleep 1.5
+grep -q "PLAYER_SPEED speed=1.25" "$PROOF_TMP/player.log" || fail "Speed menu did not set 1.25x: $(tail -5 "$PROOF_TMP/player.log")"
+xdotool mousemove $SUB_X $SUB_Y click 1; sleep 1
+xdotool mousemove $((SUB_X + 60)) $((SUB_Y - 13 + 5 + 1 * 26 + 13)) click 1; sleep 1.5
+grep -q "PLAYER_SUBTITLES sel=Some(0)" "$PROOF_TMP/player.log" || fail "Subtitles menu did not select track 0: $(tail -5 "$PROOF_TMP/player.log")"
 xdotool mousemove $VOL_X $VOL_Y click 1; sleep 1.5
 grep -q "PLAYER_VOLUME volume=" "$PROOF_TMP/player.log" || fail "volume slider did not commit: $(tail -5 "$PROOF_TMP/player.log")"
 shot "$SHOT_PREFIX-controls.png"
@@ -315,10 +337,32 @@ else:
     print("RESIZE_OK no separate media window (mpv wid child)")
 PYEOF
 
-# --- open second file via the path field + Open button ---
+# --- open second file via Open URL modal path field ---
+# R114: header actions are right-aligned (Open File, Open
+# URL, Up Next, Trim, Output; natural 104/96/84/64/168,
+# 8px gaps, ay=12); the path field lives in the modal
+# (460x176 centred, field cy+56, Open button bottom-right).
 geom
-FIELD_X=$((X + 200)); FIELD_Y=$((Y + 71))
-OPEN_X=$((X + WIDTH - 24 - 110 - 8 - 52)); OPEN_Y=$((Y + 72))
+clicks=$(python3 - "$X" "$Y" "$WIDTH" "$HEIGHT" <<'PYEOF'
+import sys
+x, y, w, h = map(int, sys.argv[1:5])
+natural = [104, 96, 84, 64, 168]
+total = sum(natural) + 32
+hx = max(24, w - 24 - total)
+xs = []
+cx = hx
+for bw in natural:
+    xs.append(cx); cx += bw + 8
+print(f"URLBTN_X={x + xs[1] + natural[1]//2} URLBTN_Y={y + 25}")
+cw = min(460, w - 32); ch = 176
+mcx, mcy = (w - cw)//2, (h - ch)//2
+bw = (cw - 56)//3
+print(f"FIELD_X={x + mcx + cw//2} FIELD_Y={y + mcy + 56 + 13}")
+print(f"OPEN_X={x + mcx + 36 + bw*2 + bw//2} OPEN_Y={y + mcy + ch - 52 + 13}")
+PYEOF
+)
+eval "$clicks"
+xdotool mousemove $URLBTN_X $URLBTN_Y click 1; sleep 1
 xdotool mousemove $FIELD_X $FIELD_Y click 1; sleep 0.5
 xdotool key End; xdotool key --repeat 140 --delay 5 BackSpace; sleep 0.3
 xdotool type --delay 10 "$SAMPLE2"; sleep 0.5
