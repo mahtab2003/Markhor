@@ -3001,6 +3001,23 @@ fn wifi_set_enabled_timed(on: bool) -> Result<String, String> {
     }
 }
 
+/// R171: Wi-Fi/hotspot passwords never in argv (visible
+/// to every user in ps) — nmcli --ask reads the secret
+/// from stdin, same pattern as the LUKS passphrase.
+/// Pure argv builders; password is stdin only.
+fn wifi_connect_argv(ssid: &str, has_password: bool) -> Vec<String> {
+    let mut a: Vec<String> = vec!["--wait".into(), "30".into()];
+    if has_password { a.push("--ask".into()); }
+    a.extend(["device", "wifi", "connect", ssid]
+        .iter().map(|s| s.to_string()));
+    a
+}
+
+fn hotspot_argv(ssid: &str) -> Vec<String> {
+    vec!["--ask".into(), "device".into(), "wifi".into(),
+         "hotspot".into(), "ssid".into(), ssid.into()]
+}
+
 /// Timed join with readback: nmcli --wait bounds
 /// activation; afterwards the active SSID must
 /// match, otherwise the error says why + remedy.
@@ -3011,14 +3028,14 @@ fn wifi_connect_timed(ssid: &str, password: Option<&str>)
         return Err(wifi_error_remedy(
             "no NetworkManager to join Wi-Fi (host-managed interface)"));
     }
-    let mut args = vec!["--wait", "30", "device", "wifi",
-                        "connect", ssid];
-    if let Some(pw) = password {
-        args.push("password");
-        args.push(pw);
-    }
-    run_cmd_long("nmcli", &args, 45)
-        .map_err(|e| wifi_error_remedy(&e))?;
+    let args = wifi_connect_argv(ssid, password.is_some());
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    match password {
+        Some(pw) => with_cmd_timeout(45, || {
+            run_cmd_stdin("nmcli", &refs, &format!("{pw}\n"))
+        }),
+        None => run_cmd_long("nmcli", &refs, 45),
+    }.map_err(|e| wifi_error_remedy(&e))?;
     let active = wifi_list_timed().into_iter()
         .find(|n| n.active).map(|n| n.ssid);
     match active.as_deref() {
@@ -17705,10 +17722,13 @@ let mut bx = x;
                 } else {
                     self.host_async(action, "Start hotspot",
                         Some("network"), None, move || {
-                            // Password is an nmcli argv (its only
-                            // interface); never logged by Settings.
-                            run_cmd("nmcli", &["device", "wifi", "hotspot",
-                                "ssid", &ssid, "password", &pw])
+                            // R171: password via stdin (--ask),
+                            // never argv, never logged.
+                            let args = hotspot_argv(&ssid);
+                            let refs: Vec<&str> =
+                                args.iter().map(|a| a.as_str()).collect();
+                            run_cmd_stdin("nmcli", &refs,
+                                &format!("{pw}\n"))
                                 .map(|_| format!(
                                     "hotspot “{}” is on", ssid))
                         });
@@ -24525,4 +24545,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wifi_password_never_in_argv() {
+        let a = super::wifi_connect_argv("HomeNet", true);
+        assert!(a.iter().any(|x| x == "--ask"));
+        assert!(!a.iter().any(|x| x == "password"));
+        let a = super::wifi_connect_argv("OpenNet", false);
+        assert!(!a.iter().any(|x| x == "--ask"));
+        let h = super::hotspot_argv("MyHotspot");
+        assert!(h.iter().any(|x| x == "--ask"));
+        assert!(!h.iter().any(|x| x == "password"));
+    }
 }
