@@ -1483,19 +1483,17 @@ impl Rem {
 
     fn visible(&self) -> Vec<Reminder> {
         let q = self.query.text.trim().to_lowercase();
-        let q_tag = q.trim_start_matches('#');
         let mut out: Vec<Reminder> = self
             .items
             .iter()
             .filter(|r| {
                 (q.is_empty() && self.matches_filter(r))
                     || (!q.is_empty()
-                        && (r.title.to_lowercase().contains(&q)
-                            || r.notes.to_lowercase().contains(&q)
-                            || r.tags.iter().any(|t| t.contains(q_tag))
-                            || r.subtasks
-                                .iter()
-                                .any(|s| s.title.to_lowercase().contains(&q))))
+                        && markhor_core::multi_term_match(
+                            &[&r.title, &r.notes, &r.tags.join(" "),
+                              &r.subtasks.iter().map(|s| s.title.as_str())
+                                  .collect::<Vec<_>>().join(" ")],
+                            &q))
             })
             .cloned()
             .collect();

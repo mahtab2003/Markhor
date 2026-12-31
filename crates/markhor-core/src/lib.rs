@@ -132,6 +132,22 @@ pub fn trash_dir() -> PathBuf {
 /// read "Library: 1 songs"; the same bare-plural format sat
 /// in Minder, Photos and Player). One helper so counts
 /// never disagree with their noun again.
+/// R158: multi-term search shared by Calendar,
+/// Reminders and Contacts — every whitespace term must
+/// appear in some field (whole-phrase contains missed
+/// "dentist friday" for title/location split across
+/// fields). A leading '+' or '#' on a term is optional
+/// (phone country code / reminder tag). Empty query
+/// matches everything. Case-insensitive.
+pub fn multi_term_match(fields: &[&str], query: &str) -> bool {
+    let lowered: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    query.split_whitespace().all(|term| {
+        let t = term.to_lowercase();
+        let bare = t.trim_start_matches(['+', '#']);
+        lowered.iter().any(|f| f.contains(&t) || f.contains(bare))
+    })
+}
+
 pub fn count_noun(n: impl TryInto<u64>, singular: &str, plural: &str) -> String {
     let n = n.try_into().unwrap_or(u64::MAX);
     format!("{} {}", n, if n == 1 { singular } else { plural })
@@ -5302,5 +5318,17 @@ mod clock_format_tests {
         assert_eq!(super::fmt_clock_as(12, 0, Some(9), false), "12:00:09 PM");
         assert_eq!(super::fmt_clock_as(18, 42, None, false), "6:42 PM");
         assert_eq!(super::fmt_clock_as(18, 42, None, true), "18:42");
+    }
+}
+
+#[cfg(test)]
+mod multi_term_tests {
+    #[test]
+    fn terms_may_split_across_fields() {
+        assert!(super::multi_term_match(&["Dentist", "Clinic"], "dentist clinic"));
+        assert!(super::multi_term_match(&["Dentist"], ""));
+        assert!(!super::multi_term_match(&["Dentist"], "dentist friday"));
+        assert!(super::multi_term_match(&["work"], "#work"));
+        assert!(super::multi_term_match(&["92300123"], "+92 300"));
     }
 }

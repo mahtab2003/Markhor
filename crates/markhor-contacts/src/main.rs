@@ -1992,13 +1992,16 @@ impl Contacts {
                         .map(|gr| gr.members.contains(&c.id))
                         .unwrap_or(false),
                 };
-                let matches = q.is_empty()
-                    || c.full_name().to_lowercase().contains(&q)
-                    || c.phones.iter().any(|p| p.contains(&self.query.text))
-                    || c.emails.iter().any(|e| e.to_lowercase().contains(&q))
-                    || c.org.to_lowercase().contains(&q)
-                    || c.address.to_lowercase().contains(&q)
-                    || c.notes.to_lowercase().contains(&q);
+                // Phone digits as a field too: searching
+                // 0300123 finds "+92 300 123..." formatted.
+                let phone_digits: String = c.phones.iter()
+                    .map(|p| p.chars().filter(|ch| ch.is_ascii_digit())
+                        .collect::<String>())
+                    .collect::<Vec<_>>().join(" ");
+                let matches = markhor_core::multi_term_match(
+                    &[&c.full_name(), &c.phones.join(" "), &phone_digits,
+                      &c.emails.join(" "), &c.org, &c.address, &c.notes],
+                    &self.query.text);
                 // Search is global; group filter applies when
                 // not searching.
                 if q.is_empty() {

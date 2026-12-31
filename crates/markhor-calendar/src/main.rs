@@ -2294,10 +2294,8 @@ impl Cal {
         let today = markhor_appkit::now_local().date;
         let mut out = Vec::new();
         for e in &self.events {
-            if e.title.to_lowercase().contains(&q)
-                || e.location.to_lowercase().contains(&q)
-                || e.invitees.iter().any(|i| i.to_lowercase().contains(&q))
-                || e.notes.to_lowercase().contains(&q)
+            if markhor_core::multi_term_match(
+                &[&e.title, &e.location, &e.invitees.join(" "), &e.notes], &q)
             {
                 let occ = next_occurrence(e, today).unwrap_or(e.date);
                 out.push((e.clone(), occ));
