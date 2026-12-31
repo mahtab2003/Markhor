@@ -928,8 +928,11 @@ fn reminders_layout(
     // a caret margin, list button for the current list.
     let due_y = y;
     let date_x = 40.max(needs.due + gap);
-    let date_w = 120.max(needs.date + 2 * m.row_padding_x.max(0) + m.spacing_xs.max(0));
-    let time_w = 76.max(needs.time + 2 * m.row_padding_x.max(0) + m.spacing_xs.max(0));
+    // R117: +26 picker-button reserve — the ▾ button
+    // overlays the field's right end and clipped the
+    // placeholder/value ("YYYY-MM-▾", "09:0▾" in sweep).
+    let date_w = 146.max(needs.date + 2 * m.row_padding_x.max(0) + m.spacing_xs.max(0) + 26);
+    let time_w = 102.max(needs.time + 2 * m.row_padding_x.max(0) + m.spacing_xs.max(0) + 26);
     let list_w = btn(needs.list, 140);
     let (time_x, time_y, dot_cx, list_x, list_y);
     if date_x + date_w + gap + time_w + 28 + list_w <= pw {
@@ -1040,8 +1043,8 @@ fn reminders_layout(
         repeat_w - 2 * gap - needs.repeat,
         every_w - 2 * gap - needs.every,
         tags_w - tags_need,
-        date_w - (needs.date + 2 * m.row_padding_x.max(0)),
-        time_w - (needs.time + 2 * m.row_padding_x.max(0)),
+        date_w - (needs.date + 2 * m.row_padding_x.max(0) + 26),
+        time_w - (needs.time + 2 * m.row_padding_x.max(0) + 26),
         list_w - 2 * gap - needs.list,
         prio_w - 2 * gap - needs.priority,
         flag_w - 2 * gap - needs.flagged,
@@ -2938,13 +2941,13 @@ impl Rem {
             // date/time fields (typed entry still works).
             markhor_appkit::button(
                 &ctx, &mut self.hits,
-                px + lay.date_x + lay.date_w - 30,
-                fy + lay.due_y + 2, 28, "\u{25be}", false,
+                px + lay.date_x + lay.date_w - 26,
+                fy + lay.due_y + 2, 24, "\u{25be}", false,
                 "pick:date", &m, &t);
             markhor_appkit::button(
                 &ctx, &mut self.hits,
-                px + lay.time_x + lay.time_w - 30,
-                fy + lay.time_y + 2, 28, "\u{25be}", false,
+                px + lay.time_x + lay.time_w - 26,
+                fy + lay.time_y + 2, 24, "\u{25be}", false,
                 "pick:time", &m, &t);
             ctx.new_path();
             ctx.arc(
@@ -4487,8 +4490,8 @@ mod tests {
         // Date field widens past the old 120 so the
         // YYYY-MM-DD placeholder fits whole even at the
         // default size; time/list shift with it.
-        assert_eq!((l.date_x, l.date_w), (40, 128));
-        assert_eq!((l.time_x, l.time_w, l.list_x, l.list_w), (176, 76, 280, 140));
+        assert_eq!((l.date_x, l.date_w), (40, 154));
+        assert_eq!((l.time_x, l.time_w, l.list_x, l.list_w), (202, 102, 332, 140));
         assert_eq!((l.prio_w, l.flag_x, l.flag_w), (170, 178, 110));
         assert_eq!((l.subtask_field_w, l.subtask_btn_x, l.subtask_btn_w), (482, 490, 110));
         assert_eq!((l.add_y, l.add_w), (FORM_ADD_Y, 120));
@@ -4507,8 +4510,8 @@ mod tests {
         assert_eq!((l.px, l.pw, l.form_h), (302, 574, LIST_FORM_H));
         assert_eq!((l.add_list_x, l.add_list_w), (157, 107));
         assert_eq!((l.tags_w, l.repeat_x, l.repeat_w, l.every_w), (248, 256, 195, 115));
-        assert_eq!((l.date_x, l.date_w, l.time_x, l.time_w), (51, 184, 243, 108));
-        assert_eq!((l.list_x, l.list_w), (379, 140));
+        assert_eq!((l.date_x, l.date_w, l.time_x, l.time_w), (51, 210, 269, 134));
+        assert_eq!((l.list_x, l.list_w), (431, 140));
         assert_eq!((l.prio_w, l.flag_x, l.flag_w), (216, 224, 110));
         assert_eq!((l.subtask_field_w, l.subtask_btn_w), (409, 157));
         assert_eq!((l.add_y, l.status_row), (FORM_ADD_Y, false));
