@@ -6244,6 +6244,16 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
 }
 
 /// Pages painted from HostSnap in v0.0.231.
+/// R178: a collection is wedged only after 20 s with NO
+/// progress. The clock restarts when a fast/storage
+/// partial lands (host_poll), so a slow-but-alive full
+/// collection (sequential 5 s command timeouts on a hung
+/// backend) is not abandoned and respawned forever, which
+/// left the page on "Reading…" permanently. Pure.
+fn snap_is_wedged(elapsed_secs: Option<u64>) -> bool {
+    elapsed_secs.map(|s| s >= 20).unwrap_or(false)
+}
+
 fn host_snap_page(page: &str) -> bool {
     matches!(page, "storage" | "bluetooth" | "displays" | "sound"
         | "network" | "wifi" | "battery" | "users" | "date-time"
@@ -12661,9 +12671,8 @@ let mut bx = x;
             // "loading" forever — after 20 s abandon it and
             // collect again; the generation check in
             // host_poll drops the late result.
-            let wedged = self.snap_started
-                .map(|t| t.elapsed().as_secs() >= 20)
-                .unwrap_or(false);
+            let wedged = snap_is_wedged(
+                self.snap_started.map(|t| t.elapsed().as_secs()));
             if !wedged {
                 return;
             }
@@ -12829,6 +12838,10 @@ let mut bx = x;
                 && self.snap_loading.as_deref() == Some(page.as_str()) {
                 self.snap_loading = None;
                 self.snap_started = None;
+            } else if (snap.storage_measuring || snap.partial)
+                && self.snap_loading.as_deref() == Some(page.as_str()) {
+                // R178 progress: restart the wedge clock.
+                self.snap_started = Some(std::time::Instant::now());
             }
             // A partial never replaces a fuller snap.
             if snap.partial {
@@ -23406,6 +23419,11 @@ mod tests {
         }
         assert_eq!(te_hex_layout(888, 180), (140, 332, false));
         assert!(te_hex_layout(320, 140).2);
+        // R178 wedge clock: progress resets it (host_poll),
+        // so only 20s of silence abandons a collection.
+        assert!(!snap_is_wedged(None));
+        assert!(!snap_is_wedged(Some(19)));
+        assert!(snap_is_wedged(Some(20)));
         // R105: narrow panes never overflow (cols*tile+gaps<=cw).
         for cw in [80, 100, 140, 200, 260, 333] {
             let (cols, tile) = grid_columns(cw, 12, 150, 2, 6);
