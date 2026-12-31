@@ -3057,12 +3057,31 @@ fn parse_dns_list(text: &str) -> Result<Vec<String>, String> {
         .filter(|t| !t.is_empty())
     {
         match tok.parse::<std::net::IpAddr>() {
-            Ok(ip) => out.push(ip.to_string()),
+            Ok(ip) => {
+                let s = ip.to_string();
+                if !out.contains(&s) { out.push(s); }
+            }
             Err(_) => return Err(format!(
                 "“{}” is not a DNS server address — enter IPs like                  1.1.1.1, 8.8.8.8, or leave blank for automatic", tok)),
         }
     }
     Ok(out)
+}
+
+/// R155: split a validated DNS list by family.
+/// parse_dns_list accepts IPv6, but nmcli stores the
+/// families separately — writing a v6 address into
+/// ipv4.dns is rejected by NetworkManager.
+fn split_dns(dns: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for d in dns {
+        match d.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(_)) => v6.push(d.clone()),
+            _ => v4.push(d.clone()),
+        }
+    }
+    (v4, v6)
 }
 
 /// Edit DNS on a saved connection via nmcli, with
@@ -3076,18 +3095,29 @@ fn nm_dns_apply(uuid: &str, device: &str, dns: &[String])
         return Err(wifi_error_remedy(
             "no NetworkManager to edit DNS settings"));
     }
-    let joined = dns.join(",");
-    let ignore = if dns.is_empty() { "no" } else { "yes" };
+    let (v4, v6) = split_dns(dns);
+    // Empty family = automatic for that family; a manual
+    // list in one family must not leave stale manual
+    // servers in the other.
     run_cmd_long("nmcli", &["connection", "modify", uuid,
-        "ipv4.dns", &joined, "ipv4.ignore-auto-dns", ignore], 15)
+        "ipv4.dns", &v4.join(","),
+        "ipv4.ignore-auto-dns", if v4.is_empty() { "no" } else { "yes" },
+        "ipv6.dns", &v6.join(","),
+        "ipv6.ignore-auto-dns", if v6.is_empty() { "no" } else { "yes" }], 15)
         .map_err(|e| wifi_error_remedy(&e))?;
-    let back = run_cmd_long("nmcli",
-        &["-g", "ipv4.dns", "connection", "show", uuid], 10)
-        .map_err(|e| wifi_error_remedy(&e))?;
-    let back_list: Vec<String> = back.split(',')
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty()).collect();
-    if back_list != dns {
+    let mut back_list: Vec<String> = Vec::new();
+    for field in ["ipv4.dns", "ipv6.dns"] {
+        let back = run_cmd_long("nmcli",
+            &["-g", field, "connection", "show", uuid], 10)
+            .map_err(|e| wifi_error_remedy(&e))?;
+        back_list.extend(back.split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()));
+    }
+    // Readback order is family-grouped; compare as sets
+    // via the same split the write used.
+    let (bv4, bv6) = split_dns(&back_list);
+    if bv4 != v4 || bv6 != v6 {
         return Err(wifi_error_remedy(&format!(
             "DNS did not save (read back {:?})", back_list)));
     }
@@ -24308,6 +24338,12 @@ mod tests {
                    vec!["1.1.1.1", "8.8.8.8"]);
         assert!(parse_dns_list("").unwrap().is_empty());
         assert!(parse_dns_list("not-an-ip").is_err());
+        // R155: duplicates collapse, v6 splits out.
+        assert_eq!(parse_dns_list("1.1.1.1 1.1.1.1").unwrap(), vec!["1.1.1.1"]);
+        let (v4, v6) = split_dns(&parse_dns_list(
+            "2606:4700:4700::1111, 1.1.1.1").unwrap());
+        assert_eq!(v4, vec!["1.1.1.1"]);
+        assert_eq!(v6, vec!["2606:4700:4700::1111"]);
         // Autoconnect column parses; missing column defaults on.
         let conns = parse_nmcli_conns(
             "Home:uuid-1:802-11-wireless:wlan0:no\nWired:uuid-2:802-3-ethernet:eth0\n",
