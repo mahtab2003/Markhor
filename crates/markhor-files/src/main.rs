@@ -4475,9 +4475,14 @@ impl Files {
                 }
             };
             if let Some(s) = self.icons.lookup(&icon_name).cloned() {
-                let scale = 48.0 / s.width().max(1) as f64;
+                // R183: contain-fit both axes — width-only
+                // scale let a tall document icon overflow
+                // the 48px slot into the name/kind lines.
+                let (ix, iy, iw2, _ih2) = markhor_render::contain_rect(
+                    s.width() as f64, s.height() as f64, 20.0, 18.0, 48.0, 48.0);
+                let scale = iw2 / s.width().max(1) as f64;
                 ctx.save().unwrap();
-                ctx.translate(20.0, 18.0);
+                ctx.translate(ix, iy);
                 ctx.scale(scale, scale);
                 let _ = ctx.set_source_surface(&s, 0.0, 0.0);
                 let _ = ctx.paint();

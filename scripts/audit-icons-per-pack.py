@@ -12,8 +12,8 @@ reference Ubuntu set the VPS carries).
 Asserts: supplements/aliases (markhor-extra, default, LoginIcons)
 are not listed; every listed pack resolves >=1 preview icon
 from itself+Inherits; zero letter tiles in preview and
-first-party sets; vendored packs map 20/21 first-party apps
-(Sticky Notes custom, named). Prints per-pack pack/custom/
+first-party sets; vendored packs map 21/24 first-party apps
+(3 custom, named in the failure line). Prints per-pack pack/custom/
 symbolic/letter counts so a new system pack changes packs=N
 visibly instead of passing silently."""
 import pathlib
@@ -329,10 +329,14 @@ for name, chain, from_pack in listed:
                 fails.append(f"{name}: {label} {s} letter tile")
         counts[label] = c
     if name in ("WhiteSur", "MacTahoe"):
-        if counts["first_party"]["pack"] != 20 or counts["first_party"]["custom"] != 1:
+        # R183: 24 first-party icons since Activity/Mail/
+        # TextEdit joined (r100fix1); proven mapping is
+        # 21 pack + 3 custom. Exact counts so a mapping
+        # change still fails visibly.
+        if counts["first_party"]["pack"] != 21 or counts["first_party"]["custom"] != 3:
             fails.append(
                 f"{name}: vendored mapping changed {counts['first_party']} "
-                "(want 20 pack + 1 custom Sticky Notes)"
+                "(want 21 pack + 3 custom)"
             )
     print(
         f"pack={name} preview_pack={counts['preview']['pack']}/5 "
