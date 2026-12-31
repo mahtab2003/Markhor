@@ -275,12 +275,11 @@ pub fn search_files_deadline(
             }
         }
     }
-    out.sort_by(|a, b| {
-        let key = |p: &std::path::PathBuf| {
-            match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
-                .unwrap_or((9, 0, String::new()))
-        };
-        key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+    // R173: cached keys — the comparator recomputed
+    // match_rank (allocating) O(n log n) times.
+    out.sort_by_cached_key(|p| {
+        (match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
+            .unwrap_or((9, 0, String::new())), p.clone())
     });
     out.truncate(limit);
     (out, truncated)
@@ -345,15 +344,12 @@ pub fn search_tree(
             }
         }
     }
-    out.sort_by(|a, b| {
-        let key = |p: &std::path::PathBuf| {
-            match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
-                .unwrap_or((9, 0, String::new()))
-        };
-        key(a)
-            .cmp(&key(b))
-            .then_with(|| b.is_dir().cmp(&a.is_dir()))
-            .then_with(|| a.cmp(b))
+    // R173: cached keys — comparator also called
+    // Path::is_dir() (a stat syscall) per comparison.
+    out.sort_by_cached_key(|p| {
+        (match_rank(&p.file_name().unwrap_or_default().to_string_lossy(), &q)
+            .unwrap_or((9, 0, String::new())),
+         std::cmp::Reverse(p.is_dir()), p.clone())
     });
     if out.len() > limit {
         truncated = true;
