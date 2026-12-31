@@ -4907,6 +4907,7 @@ struct HostSnap {
     bt_discoverable: Option<bool>,
     bt_pairable: Option<bool>,
     bt_alias: String,
+    bt_present: bool, // R56 controller/tools present even if power unreadable
     bt_devs: Vec<markhor_core::BtDevice>,
     // Sound
     snd_vol: Option<i32>,
@@ -5558,6 +5559,9 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
                 s.bt_pairable = pa;
                 s.bt_alias = alias;
             }
+            s.bt_present = std::fs::read_dir("/sys/class/bluetooth")
+                .map(|mut d| d.next().is_some()).unwrap_or(false)
+                || cmd_exists("bluetoothctl");
             s.bt_devs = bt_devices_timed();
         }
         "sound" => {
@@ -13329,10 +13333,30 @@ let mut bx = x;
                 }
             }
             None => {
-                y = self.info_lines(ctx, x, y, &[
-                    "Bluetooth power is not readable/controllable here \
-                     (no controller, or bluetoothd not reachable).".into(),
-                ], m, t) + m.section_gap;
+                // R56: never a dead end (owner: Bluetooth not
+                // accessible / can't change hardware). Offer
+                // the real recovery path: rfkill unblock +
+                // bluetoothctl power on, or honest no-controller
+                // state with a retry.
+                if snap.bt_present {
+                    y = self.info_lines(ctx, x, y, &[
+                        "Bluetooth is present but its power state is \
+                         not readable (bluetoothd not reachable, or \
+                         the radio is blocked).".into(),
+                    ], m, t) + m.spacing_sm;
+                    self.button(ctx, x, y, 260, "Turn On Bluetooth",
+                        false, "host:bt-recover", m, t);
+                    y += pitch;
+                } else {
+                    y = self.info_lines(ctx, x, y, &[
+                        "No Bluetooth controller found on this \
+                         computer. Connect a Bluetooth adapter, \
+                         then retry.".into(),
+                    ], m, t) + m.spacing_sm;
+                    self.button(ctx, x, y, 200, "Retry",
+                        false, "host:bt-retry", m, t);
+                    y += pitch;
+                }
             }
         }
         let devs = &snap.bt_devs;
@@ -16998,6 +17022,18 @@ let mut bx = x;
                     if on { "Bluetooth off" } else { "Bluetooth on" },
                     Some("bluetooth"), None,
                     move || run_cmd_long("bluetoothctl", &["power", if !on { "on" } else { "off" }], 20));
+            }
+            "bt-recover" => {
+                self.host_async(action, "Turn on Bluetooth",
+                    Some("bluetooth"), None, move || {
+                        let _ = run_cmd_long("rfkill", &["unblock", "bluetooth"], 10);
+                        run_cmd_long("bluetoothctl", &["power", "on"], 20)
+                            .map(|_| "Bluetooth power on requested".into())
+                    });
+            }
+            "bt-retry" => {
+                self.snap_request("bluetooth", true);
+                self.status = "Re-checking Bluetooth\u{2026}".into();
             }
             "bt-scan" => {
                 self.host_async(action, "Scan for Bluetooth devices",
