@@ -2683,7 +2683,7 @@ impl Contacts {
                 }
             }
             if self.store.contacts.is_empty() && self.selected.is_none() && self.focus.is_none() {
-                markhor_appkit::empty_state_w(
+                let hint_bottom = markhor_appkit::empty_state_w(
                     &ctx,
                     &mut self.icons,
                     "address-book",
@@ -2700,8 +2700,8 @@ impl Contacts {
                 // R68 measured (fixed 148 truncated at 17pt).
                 let bw = markhor_appkit::button_width(&ctx, "+  New Contact", &m)
                     .max(markhor_appkit::button_width(&ctx, "Import .vcf", &m)).max(148);
-                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx - bw - 6, h / 2 + 52, bw, "+  New Contact", true, "new", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx + 6, h / 2 + 52, bw, "Import .vcf", false, "import", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx - bw - 6, (hint_bottom + m.spacing_md as f64) as i32, bw, "+  New Contact", true, "new", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, eg0.cx + 6, (hint_bottom + m.spacing_md as f64) as i32, bw, "Import .vcf", false, "import", &m, &t);
             } else {
                 let heading_text = if self.selected.is_some() {
                     self.store

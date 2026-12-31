@@ -1342,16 +1342,16 @@ impl Preview {
                 // dead toolbar over "1 of 0".
                 markhor_render::draw_text_box(&ctx, 20.0, 16.0, (w - 40).max(0) as f64, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Preview", false);
                 markhor_render::draw_text_box(&ctx, 20.0, 48.0, (w - 40).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "View, annotate and print images and PDFs.", false);
-                empty_state_w(&ctx, &mut self.icons, "eog", "No document open",
+                let hint_bottom = empty_state_w(&ctx, &mut self.icons, "eog", "No document open",
                     "Open an image or a PDF to view, annotate and print it.",
                     w as f64 / 2.0, h as f64 / 2.0 - 24.0,
                     (w - 64).clamp(0, 600) as f64, &m, &t);
                 let bw = markhor_appkit::button_width(&ctx, "Open…", &m).max(120);
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
-                    (w - bw) / 2, h / 2 + 96, bw, "Open\u{2026}", true, "open-file", &m, &t);
+                    (w - bw) / 2, (hint_bottom + m.spacing_md as f64) as i32, bw, "Open\u{2026}", true, "open-file", &m, &t);
                 // R72: supported formats as a plain
                 // caption (pills read as clickable).
-                markhor_render::draw_text_box_vcenter(&ctx, 16.0, (h / 2 + 148) as f64,
+                markhor_render::draw_text_box_vcenter(&ctx, 16.0, hint_bottom + m.spacing_md as f64 + 52.0,
                     pane_w(w, 32) as f64, 26.0, &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary),

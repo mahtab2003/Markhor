@@ -32,7 +32,7 @@ cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null 
 printf 'dnd = true\n' > "$HOME/.config/markhor/notify.toml"
 printf 'comp_mode = "%s"\n' "${SWEEP_COMP:-on}" > "$HOME/.config/markhor/wm.toml"
 printf 'mode = "%s"\n' "${SWEEP_THEME:-light}" > "$HOME/.config/markhor/theme.toml"
-if [ -n "$SWEEP_FONT" ]; then printf 'font_size = %s\n' "$SWEEP_FONT" >> "$HOME/.config/markhor/theme.toml"; fi
+if [ -n "$SWEEP_FONT" ]; then printf 'font_size = %s\n' "$SWEEP_FONT" > "$HOME/.config/markhor/metrics.toml"; fi
 export XDG_RUNTIME_DIR="$TMPDIR/run"; chmod 700 "$XDG_RUNTIME_DIR"
 export SDL_AUDIODRIVER=dummy
 PIDS=""

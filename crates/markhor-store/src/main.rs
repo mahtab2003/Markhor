@@ -2004,7 +2004,7 @@ impl Store {
             println!("STORE_EMPTY {}", log);
             self.empty_log = log;
         }
-        markhor_appkit::empty_state_w(ctx, &mut self.icons,
+        let hint_bottom = markhor_appkit::empty_state_w(ctx, &mut self.icons,
             "application-software", title, hint,
             g.cx as f64, cy, g.w as f64, m, t);
         // R80: obvious recovery primary in the empty
@@ -2012,7 +2012,7 @@ impl Store {
         // the toolbar).
         let bw = markhor_appkit::button_width(ctx, "Refresh Catalogue", m).max(160);
         markhor_appkit::button(ctx, &mut self.hits,
-            g.cx - bw / 2, (cy + 92.0) as i32, bw,
+            g.cx - bw / 2, (hint_bottom + m.spacing_md as f64) as i32, bw,
             "Refresh Catalogue", true, "refresh-cache", m, t);
     }
 

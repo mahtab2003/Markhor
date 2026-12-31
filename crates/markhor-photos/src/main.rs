@@ -3722,7 +3722,7 @@ impl Photos {
             } else {
                 ("No Photos", "Add a folder with pictures to see them here.")
             };
-            markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", empty_title, empty_hint, g.cx as f64, h as f64 / 2.0 - 44.0, g.w as f64, m, t);
+            let hint_bottom = markhor_appkit::empty_state_w(ctx, &mut self.icons, "org.gnome.Loupe", empty_title, empty_hint, g.cx as f64, h as f64 / 2.0 - 44.0, g.w as f64, m, t);
             if !self.trash_view {
                 // 2026-12-30: empty state carries its CTAs
                 // (same wired actions as the sidebar footer).
@@ -3730,8 +3730,8 @@ impl Photos {
                 // "Import Phot…" at font_size 17).
                 let bw = markhor_appkit::button_width(ctx, "Import Photos", m)
                     .max(markhor_appkit::button_width(ctx, "Add Folder", m)).max(148);
-                markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, h / 2 + 52, bw, "Import Photos", true, "import", m, t);
-                markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, h / 2 + 52, bw, "Add Folder", false, "folder:add", m, t);
+                markhor_appkit::button(ctx, &mut self.hits, g.cx - bw - 6, (hint_bottom + m.spacing_md as f64) as i32, bw, "Import Photos", true, "import", m, t);
+                markhor_appkit::button(ctx, &mut self.hits, g.cx + 6, (hint_bottom + m.spacing_md as f64) as i32, bw, "Add Folder", false, "folder:add", m, t);
             }
             self.sb_max = 0;
             self.sb_geom = None;
