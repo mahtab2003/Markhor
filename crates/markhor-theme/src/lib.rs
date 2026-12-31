@@ -1585,7 +1585,11 @@ impl Metrics {
         } else if self.dock_alpha > 0.0 {
             self.dock_alpha.clamp(0.35, 1.0)
         } else {
-            theme_alpha.clamp(0.0, 1.0)
+            // R181: theme alpha floored at the Theme
+            // Editor slider minimum (0.3); a hand-edited
+            // 0 made the Dock card invisible, icons
+            // floating on the wallpaper.
+            theme_alpha.clamp(0.3, 1.0)
         }
     }
 
@@ -1599,9 +1603,11 @@ impl Metrics {
         if self.reduce_transparency {
             1.0
         } else if self.panel_alpha > 0.0 {
-            self.panel_alpha.clamp(0.0, 1.0)
+            // R181: explicit floor = Settings stepper
+            // minimum (0.45); theme floor 0.3 as Dock.
+            self.panel_alpha.clamp(0.45, 1.0)
         } else {
-            theme_alpha.clamp(0.0, 1.0)
+            theme_alpha.clamp(0.3, 1.0)
         }
     }
 
@@ -2518,7 +2524,7 @@ impl Theme {
         }
         self.colors.surface_alpha =
             if self.colors.surface_alpha.is_finite() {
-                self.colors.surface_alpha.clamp(0.0, 1.0)
+                self.colors.surface_alpha.clamp(0.3, 1.0)
             } else {
                 bc.surface_alpha
             };
@@ -3227,6 +3233,10 @@ mod tests {
         m.reduce_transparency = false;
         assert_eq!(m.effective_panel_alpha(0.72), 0.72);
         assert_eq!(m.effective_panel_alpha(0.3), 0.3);
+        // R181 floors: invisible surfaces impossible.
+        assert_eq!(m.effective_panel_alpha(0.0), 0.3);
+        m.dock_alpha = 0.0;
+        assert_eq!(m.effective_dock_alpha(0.0), 0.3);
         m.panel_alpha = 0.85;
         assert_eq!(m.effective_panel_alpha(0.3), 0.85);
         m.reduce_transparency = true;
