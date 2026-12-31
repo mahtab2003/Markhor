@@ -803,6 +803,15 @@ fn sidebar_row_y(id: &str, q: &str, m: &markhor_theme::Metrics, current: &str) -
     None
 }
 
+/// R148: Enter/Space activates the Tab-focused control
+/// only when the search field is not capturing keys.
+/// Ctrl+F focuses search without clearing `focused`,
+/// so typing a space in the query activated the stale
+/// focused control instead of inserting the space.
+fn keyboard_activate_allowed(focused: Option<&str>, focus_search: bool) -> bool {
+    !focus_search && focused.map(|a| a != "field:search").unwrap_or(false)
+}
+
 /// Tab order (round-3 audit): the sidebar is ONE Tab
 /// stop — the current (or arrow-focused) page row —
 /// then the page controls. The old order walked all
@@ -22560,7 +22569,7 @@ fn main() {
                     }
                 } else if is_enter_key
                     && u16::from(e.state) & (4 | 64) == 0
-                    && settings.focused.as_deref().map(|a| a != "field:search").unwrap_or(false)
+                    && keyboard_activate_allowed(settings.focused.as_deref(), settings.focus_search)
                 {
                     let action = settings.focused.clone().unwrap();
                     println!("CONTROL_ACTIVATE app=settings action={}", action);
@@ -23497,6 +23506,10 @@ mod tests {
 
     #[test]
     fn tab_order_one_sidebar_stop_and_arrows() {
+        assert!(keyboard_activate_allowed(Some("page:about"), false));
+        assert!(!keyboard_activate_allowed(Some("page:about"), true));
+        assert!(!keyboard_activate_allowed(Some("field:search"), false));
+        assert!(!keyboard_activate_allowed(None, false));
         let hits: Vec<String> = ["page:wifi", "field:search",
             "toggle:dark", "slider:size", "toggle:dark"]
             .iter().map(|s| s.to_string()).collect();
