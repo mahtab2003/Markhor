@@ -91,7 +91,7 @@ pub struct Compositor {
     pub shadow_alpha: f64,
     pub shadow_offset_y: i32,
     pub shadow_corner: f64,
-    shadow_cache: HashMap<(u16, u16, i32, i32), (Pixmap, render::Picture)>,
+    shadow_cache: HashMap<(u16, u16, i32, i32, i32), (Pixmap, render::Picture)>, // +corner (R116)
     /// Item L: rounded-corner alpha masks. `round_full` holds
     /// frame windows (all four corners rounded); `round_bottom`
     /// holds their client windows (bottom corners only — the top
@@ -206,9 +206,12 @@ impl Compositor {
             bg_cache: None,
             back: None,
             shadow_for: std::collections::HashSet::new(),
-            shadow_radius: 28,
-            shadow_alpha: 0.38,
-            shadow_offset_y: 10,
+            // R116: token defaults, not the old preset —
+            // any paint before the WM syncs metrics must
+            // not resurrect the big black box (28/0.38/10).
+            shadow_radius: 16,
+            shadow_alpha: 0.22,
+            shadow_offset_y: 5,
             shadow_corner: 10.0,
             shadow_cache: HashMap::new(),
             round_full: std::collections::HashSet::new(),
@@ -458,7 +461,10 @@ impl Compositor {
     /// vs cairo's upscale are sub-pixel on a gradient this
     /// soft; the v058 proof samples the shadow band.
     fn shadow_picture(&mut self, conn: &Conn, root: Window, w: u16, h: u16) -> Option<render::Picture> {
-        let key = (w, h, self.shadow_radius, (self.shadow_alpha * 100.0) as i32);
+        // R116: corner in key — a window_radius theme
+        // change served the stale-corner silhouette.
+        let key = (w, h, self.shadow_radius, (self.shadow_alpha * 100.0) as i32,
+                   (self.shadow_corner * 10.0) as i32);
         if let Some((_, pic)) = self.shadow_cache.get(&key) {
             return Some(*pic);
         }
