@@ -38,6 +38,23 @@ fn user_name(uid: u32) -> String {
     uid.to_string()
 }
 
+/// R119: /proc stat comm is truncated to 15 chars by the
+/// kernel ("markhor-activit", "markhor-clipboa" in the
+/// sweep). When comm looks truncated, recover the full
+/// name from the exe link / argv[0] basename when it
+/// extends the comm prefix. Pure.
+fn full_proc_name(comm: &str, exe_base: Option<&str>, argv0_base: Option<&str>) -> String {
+    if comm.chars().count() >= 15 {
+        for cand in [exe_base, argv0_base].into_iter().flatten() {
+            let cand = cand.trim();
+            if cand.len() > comm.len() && cand.starts_with(comm) {
+                return cand.to_string();
+            }
+        }
+    }
+    comm.to_string()
+}
+
 fn read_procs(prev: &HashMap<i32, u64>, elapsed_s: f64) -> Vec<Proc> {
     let page_kb = 4.0f64;
     let mut users: HashMap<u32, String> = HashMap::new();
@@ -89,9 +106,20 @@ fn read_procs(prev: &HashMap<i32, u64>, elapsed_s: f64) -> Vec<Proc> {
             })
             .unwrap_or(0);
         let user = users.entry(uid).or_insert_with(|| user_name(uid)).clone();
+        let name = if comm.chars().count() >= 15 {
+            let exe = std::fs::read_link(base.join("exe")).ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+            let argv0 = std::fs::read(base.join("cmdline")).ok()
+                .and_then(|b| b.split(|&c| c == 0).next().map(|a| {
+                    String::from_utf8_lossy(a).rsplit('/').next().unwrap_or("").to_string()
+                }));
+            full_proc_name(&comm, exe.as_deref(), argv0.as_deref())
+        } else {
+            comm
+        };
         out.push(Proc {
             pid,
-            name: comm,
+            name,
             user,
             cpu,
             mem_mb: rss_pages * page_kb / 1024.0,
@@ -556,6 +584,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_comm_recovers_full_name() {
+        assert_eq!(full_proc_name("markhor-activit", Some("markhor-activity"), None),
+                   "markhor-activity");
+        assert_eq!(full_proc_name("markhor-clipboa", None, Some("markhor-clipboard")),
+                   "markhor-clipboard");
+        assert_eq!(full_proc_name("Xvfb", Some("Xvfb"), None), "Xvfb");
+        assert_eq!(full_proc_name("systemd-journal", Some("systemd-journald"), None),
+                   "systemd-journald");
+        assert_eq!(full_proc_name("markhor-activit", Some("other"), None),
+                   "markhor-activit");
+    }
 
     #[test]
     fn reads_real_procs() {
