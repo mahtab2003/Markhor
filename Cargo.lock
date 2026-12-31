@@ -963,6 +963,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-mail"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-maps"
 version = "0.1.4"
 dependencies = [

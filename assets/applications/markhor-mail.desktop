@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Mail
+Comment=Markhor Mail
+Exec=markhor-mail %u
+Icon=markhor-mail
+Terminal=false
+Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=markhor-mail

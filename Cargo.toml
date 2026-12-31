@@ -12,7 +12,7 @@ members = [
     "crates/markhor-podcasts", "crates/markhor-voicememos", "crates/markhor-fonts", "crates/markhor-player",
     "crates/markhor-polkit-agent", "crates/markhor-portal",
     "crates/markhor-secrets", "crates/markhor-greeter", "crates/markhor-clipboard",
-    "crates/markhor-terminal",
+    "crates/markhor-terminal", "crates/markhor-mail",
 ]
 [workspace.package]
 version = "0.1.4"

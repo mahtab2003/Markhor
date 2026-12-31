@@ -573,6 +573,7 @@ pub fn app_friendly(class: &str, instance: &str, title: &str) -> String {
             "markhor-stickies" => "Sticky Notes",
             "markhor-voicememos" => "Voice Notes",
             "markhor-terminal" | "xfce4-terminal" => "Terminal",
+            "markhor-mail" | "mail" => "Mail",
             "markhor-control" => "Control Hub",
             "markhor-notify" => "Notice Center",
             "markhor-widgets" => "Desktop Widgets",

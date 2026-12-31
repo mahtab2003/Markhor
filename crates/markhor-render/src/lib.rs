@@ -4274,6 +4274,7 @@ impl IconCache {
             "markhor-files" => "file-manager",
             "markhor-settings" => "preferences-system",
             "markhor-terminal" => "terminal",
+            "markhor-mail" => "internet-mail",
             "markhor-store" => "softwarecenter",
             "markhor-calendar" => "calendar",
             "markhor-maps" => "gnome-maps",
