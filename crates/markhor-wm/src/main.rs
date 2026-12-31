@@ -3863,6 +3863,10 @@ impl Wm {
     /// bar. Never a screen corner, never the bare bottom edge.
     /// Returns (rect, class, source).
     fn dock_anim_rect(&self, win: Window) -> ((i32, i32, i32, i32), String, &'static str) {
+        self.dock_anim_rect_edge(win, None)
+    }
+
+    fn dock_anim_rect_edge(&self, win: Window, edge_hint: Option<&str>) -> ((i32, i32, i32, i32), String, &'static str) {
         if let Some((r, class)) = self.dock_icon_rect(win) {
             return (r, class, "dock");
         }
@@ -3870,8 +3874,11 @@ impl Wm {
         let m = &self.theme.metrics;
         // R11: fallback sits in the Dock bar on its configured
         // edge (dock.toml position), not always bottom-centre.
-        let edge = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
-            .get("position").and_then(|v| v.as_str()).unwrap_or("bottom").to_string();
+        let edge = match edge_hint {
+            Some(e) => e.to_string(),
+            None => markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
+                .get("position").and_then(|v| v.as_str()).unwrap_or("bottom").to_string(),
+        };
         let r = wmcore::fallback_dock_rect_edge(
             &edge, sw as i32, sh as i32, m.dock_icon_size, m.dock_padding,
             m.dock_dot_row_height, m.dock_bottom_margin);
@@ -3886,13 +3893,16 @@ impl Wm {
         }
         // Effect first: genie and scale have different §3.7
         // durations, and the instant path depends on it.
-        let effect_early = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
-            .get("minimise_effect")
-            .and_then(|v| v.as_str())
-            .unwrap_or("scale")
-            .to_string();
+        // R102: dock.toml was read+parsed three times before
+        // the first animation frame (effect x2, edge, plus
+        // fallback) — file IO on the anim-start path. Read once.
+        let dock_cfg = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"));
+        let effect = dock_cfg.get("minimise_effect")
+            .and_then(|v| v.as_str()).unwrap_or("scale").to_string();
+        let edge = dock_cfg.get("position")
+            .and_then(|v| v.as_str()).unwrap_or("bottom").to_string();
         let dur = self.anim_duration_ms(
-            if on { "minimise" } else { "restore" }, effect_early == "genie");
+            if on { "minimise" } else { "restore" }, effect == "genie");
         if dur == 0 {
             // Instant path: publish a 0 measured duration so proofs
             // can tell Reduce Motion / zero scale from an animation.
@@ -3910,22 +3920,15 @@ impl Wm {
         // "scale" shrinks the frame toward a small rect at the Dock
         // (the default); "slide" keeps the window's x/width and
         // sinks it into the bottom edge.
-        let effect = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
-            .get("minimise_effect")
-            .and_then(|v| v.as_str())
-            .unwrap_or("scale")
-            .to_string();
         // Genie/scale/restore target the app's own Dock icon
         // RECT; slide keeps the window's x/width and sinks to
         // the icon's bottom. Unknown icon falls back to a
         // rect centred in the Dock bar (never a corner).
-        let (icon, class, source) = self.dock_anim_rect(win);
+        let (icon, class, source) = self.dock_anim_rect_edge(win, Some(&edge));
         let dock_rect = if effect == "slide" {
             // R11: slide sinks toward the Dock's edge, not
             // always down: a left/right Dock gets a vertical
             // slit at the icon's x, top sinks up.
-            let edge = markhor_core::read_toml_json(&markhor_core::config_file("dock.toml"))
-                .get("position").and_then(|v| v.as_str()).unwrap_or("bottom").to_string();
             match edge.as_str() {
                 "left" => (icon.0, c.y - tb, 6u32, c.h + tb as u32),
                 "right" => (icon.0 + icon.2 - 6, c.y - tb, 6u32, c.h + tb as u32),
