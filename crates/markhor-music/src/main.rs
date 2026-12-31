@@ -1496,6 +1496,10 @@ struct Music {
     player: Player,
     f_new: String,
     f_new_c: usize,
+    /// R89: playlist create/rename is a dedicated modal
+    /// (Some(false)=create, Some(true)=rename), not an
+    /// always-visible sidebar form.
+    pl_modal: Option<bool>,
     f_search: String,
     f_search_c: usize,
     focus: u8, // 0 none, 1 new-playlist, 2 search
@@ -2183,8 +2187,8 @@ impl Music {
                     self.f_new_c = self.f_new.len();
                 }
                 self.view = Some(i);
+                self.pl_modal = Some(true);
                 self.focus = 1;
-                self.status = "Edit the name, then Rename Playlist".into();
             }
             "plctx:delete" => {
                 if i < self.playlists.len() {
@@ -2687,7 +2691,7 @@ impl Music {
                 playlists.join(";"), up_next_hash,
                 self.selected.is_some() && self.view.is_none(),
                 self.f_new.clone(), self.f_new_c, self.focus == 1,
-                self.status.clone(), self.scroll_sub, sub_sb_shown,
+                format!("{}|{:?}", self.status, self.pl_modal), self.scroll_sub, sub_sb_shown,
                 self.scroll_queue, queue_sb_shown,
                 // R9: scan progress is painted in this
                 // node; hash it or the count freezes.
@@ -3045,13 +3049,10 @@ impl Music {
                     }
                 }
             }
-            markhor_appkit::text_field(&ctx, &mut self.hits, 12, h - 156 - extra, pane_text_w(sw, 24), &self.f_new, self.f_new_c, self.focus == 1, "Playlist name", "field:newpl", &m, &t);
-            // Disabled until it can do something (round-2
-            // audit: Create/Rename/Delete all looked live
-            // with no name typed and no playlist selected;
-            // Rename even painted accent-active).
-            markhor_appkit::button_state(&ctx, &mut self.hits, 12, h - 120 - extra, pane_text_w(sw, 24), "Create Playlist", false, "plnew",
-                markhor_appkit::ControlState { disabled: self.f_new.trim().is_empty(), ..Default::default() }, &m, &t);
+            // R89: one obvious entry point; the form
+            // itself lives in the modal (drawn last).
+            markhor_appkit::button_state(&ctx, &mut self.hits, 12, h - 120 - extra, pane_text_w(sw, 24), "New Playlist", false, "plmodal:new",
+                markhor_appkit::ControlState::default(), &m, &t);
             // v0.0.148: sized to labels, compact insets.
             let no_playlist = markhor_appkit::ControlState {
                 disabled: self.view.is_none(), ..Default::default() };
@@ -3059,7 +3060,7 @@ impl Music {
             // selected (density; disabled pair read as
             // permanent form clutter).
             if self.view.is_some() {
-                markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", false, "plrename", no_playlist, &m, &t, m.selection_padding_x);
+                markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", false, "plmodal:rename", no_playlist, &m, &t, m.selection_padding_x);
                 markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12 + side.rename_w + m.spacing_sm, h - 84 - extra, side.delete_w, "Delete", false, "pldelete", no_playlist, &m, &t, m.selection_padding_x);
             }
             // Track list.
@@ -3395,6 +3396,28 @@ impl Music {
             if self.np_full {
                 self.draw_np_full(&ctx, &m, &t);
             }
+            if let Some(rename) = self.pl_modal {
+                // R89 dedicated modal: dim + centred card,
+                // one accent primary, Cancel secondary.
+                // Only modal hits are live while open.
+                self.hits.clear();
+                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+                ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = ctx.fill();
+                let cw = 360.min(w - 32).max(240);
+                let ch = 176;
+                let cx = (w - cw) / 2;
+                let cy = (h - ch) / 2;
+                markhor_render::fill_rounded(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, m.card_radius, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+                markhor_render::draw_text_box(&ctx, (cx + 20) as f64, (cy + 16) as f64, (cw - 40) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), if rename { "Rename Playlist" } else { "New Playlist" }, false);
+                markhor_appkit::text_field(&ctx, &mut self.hits, cx + 20, cy + 56, cw - 40, &self.f_new, self.f_new_c, self.focus == 1, "Playlist name", "field:newpl", &m, &t);
+                let bw = (cw - 48) / 2;
+                markhor_appkit::button_state(&ctx, &mut self.hits, cx + 20, cy + ch - 52, bw, "Cancel", false, "plmodal:cancel",
+                    markhor_appkit::ControlState::default(), &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, cx + 28 + bw, cy + ch - 52, bw, if rename { "Rename" } else { "Create" }, true, if rename { "plrename" } else { "plnew" },
+                    markhor_appkit::ControlState { disabled: self.f_new.trim().is_empty(), ..Default::default() }, &m, &t);
+            }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
     }
@@ -3653,6 +3676,15 @@ impl Music {
             match action {
                 "view:library" => { self.view = None; self.browse = 0; self.group = None; }
                 "field:newpl" => self.focus = 1,
+                "plmodal:new" => {
+                    self.pl_modal = Some(false);
+                    self.f_new.clear(); self.f_new_c = 0;
+                    self.focus = 1;
+                }
+                "plmodal:cancel" => {
+                    self.pl_modal = None;
+                    self.focus = 0;
+                }
                 "field:search" => self.focus = 2,
                 "rescan" => self.rescan(),
                 "shuffle" => {
@@ -3667,7 +3699,17 @@ impl Music {
                     println!("MUSIC_REPEAT mode={}", self.repeat);
                     self.status = match self.repeat { 1 => "Repeat all".into(), 2 => "Repeat one".into(), _ => "Repeat off".into() };
                 }
+                "plmodal:rename" => {
+                    if let Some(pl) = self.view.and_then(|i| self.playlists.get(i)) {
+                        self.f_new = pl.name.clone();
+                        self.f_new_c = self.f_new.len();
+                    }
+                    self.pl_modal = Some(true);
+                    self.focus = 1;
+                }
                 "plrename" => {
+                    self.pl_modal = None;
+                    self.focus = 0;
                     let name = self.f_new.trim().to_string();
                     if let (Some(i), false) = (self.view, name.is_empty()) {
                         if let Some(pl) = self.playlists.get_mut(i) {
@@ -3718,6 +3760,8 @@ impl Music {
                     }
                 }
                 "plnew" => {
+                    self.pl_modal = None;
+                    self.focus = 0;
                     let name = self.f_new.trim().to_string();
                     if !name.is_empty() {
                         self.playlists.push(Playlist { name, tracks: Vec::new() });
@@ -3873,10 +3917,13 @@ impl Music {
         }
         if self.focus != 0 {
             if key == markhor_appkit::Key::Enter {
-                if self.focus == 1 { self.act("plnew"); } else { self.focus = 0; self.draw(); }
+                if self.focus == 1 {
+                    self.act(if self.pl_modal == Some(true) { "plrename" } else { "plnew" });
+                } else { self.focus = 0; self.draw(); }
                 return;
             }
             if key == markhor_appkit::Key::Escape {
+                self.pl_modal = None;
                 self.focus = 0;
                 self.draw();
                 return;
@@ -4141,6 +4188,7 @@ fn main() {
         eq_gains: store.eq_gains,
         player: { let mut pl = Player::new(); pl.volume = store.volume; pl.eq_filter = eq_filter(&store.eq_gains); pl },
         f_new: String::new(),
+        pl_modal: None,
         f_new_c: 0,
         f_search: String::new(),
         f_search_c: 0,

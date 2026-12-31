@@ -845,7 +845,7 @@ fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics,
     let bh = m.button_height.max(20);
     let chrome = !fullscreen && !pip;
     let stage_x = if chrome { 24.min(w) } else { 0 };
-    let stage_y = if chrome { 84 + player_d(m) * 2 } else { 0 };
+    let stage_y = if chrome { 52 + player_d(m) * 2 } else { 0 }; // R89 one header row
     let stage_w = (w - if chrome { 48 } else { 0 }).max(0);
     let status_h = if chrome { 34 } else { 20 };
     let lists_h = if chrome && show_lists { 168 } else { 0 };
@@ -1155,8 +1155,8 @@ fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
 /// Output), right-aligned on the name line.
 fn header_actions_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
     let d = player_d(m);
-    let natural = [104 + d * 4, 84 + d * 4, 64 + d * 4, 168 + d * 8];
-    let total: i32 = natural.iter().sum::<i32>() + 24;
+    let natural = [104 + d * 4, 96 + d * 4, 84 + d * 4, 64 + d * 4, 168 + d * 8];
+    let total: i32 = natural.iter().sum::<i32>() + 32;
     bounded_row(w, (w - 24 - total).max(24), w - 24, &natural, m)
 }
 
@@ -1386,6 +1386,9 @@ struct Player {
     path_text: String,
     path_c: usize,
     focus_path: bool,
+    /// R89: path/URL entry is a dedicated modal opened
+    /// from the single header row.
+    url_modal: bool,
     edit_anchor: Option<usize>,
     status: String,
     menu: markhor_appkit::ContextMenu,
@@ -2400,8 +2403,8 @@ impl Player {
             };
             let head = (self.backend, self.path_text.clone(), self.path_c, self.focus_path,
                 self.fullscreen, self.source.clone().unwrap_or_default(), sub_label, self.subs.len());
-            let head_extra = format!("lists={} trim={} sink={} pip={}",
-                self.show_lists, self.trim_mode, self.sink_current, self.pip);
+            let head_extra = format!("lists={} trim={} sink={} pip={} urlmodal={}",
+                self.show_lists, self.trim_mode, self.sink_current, self.pip, self.url_modal);
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(head.0).str(&head.1).u64(head.2 as u64)
                     .bool(head.3).bool(caret && head.3).bool(head.4)
@@ -2614,11 +2617,9 @@ impl Player {
                 // name line below carries the media title.
                 // The reclaimed 28 px goes to the stage.
                 let _ = hg.backend_x;
-                markhor_appkit::text_field(&ctx, &mut self.hits, 24, 16, pg.field_w, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.open_x, 17, pg.open_w, "Open URL", false, "open", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, pg.add_x, 17, pg.add_w, "Add to List", false, "playlist:add", &m, &t);
-                // Name line: title/file left; Up Next / Trim /
-                // Output actions right (all wired).
+                let _ = pg;
+                // R89 single header row: title left, actions
+                // right; path/URL entry in its modal.
                 let name = if !self.media.title.is_empty() {
                     self.media.title.clone()
                 } else {
@@ -2628,15 +2629,16 @@ impl Player {
                         .unwrap_or_default()
                 };
                 let hag = header_actions_geom(w, &m);
-                markhor_render::draw_text_box(&ctx, 24.0, (l.stage_y - 26) as f64,
+                markhor_render::draw_text_box(&ctx, 24.0, 18.0,
                     pane_w(hag.xs[0], 24 + 12) as f64, &m.font_family, m.heading_font_size,
                     markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
-                let ay = l.stage_y - 36;
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", false, "open:file", &m, &t); // R76 stage holds the one accent primary when empty
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Up Next", self.show_lists, "lists", &m, &t);
-                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Trim", self.trim_mode, "trim",
+                let ay = 12;
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", false, "open:file", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Open URL\u{2026}", false, "urlmodal:open", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Up Next", self.show_lists, "lists", &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[3], ay, hag.ws[3], "Trim", self.trim_mode, "trim",
                     markhor_appkit::ControlState { disabled: self.source.is_none(), ..Default::default() }, &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[3], ay, hag.ws[3],
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[4], ay, hag.ws[4],
                     &format!("Output: {}", sink_label(&self.sink_current)), false, "output", &m, &t);
             }
             // ---- Stage backdrop (backend child covers the
@@ -2719,7 +2721,7 @@ impl Player {
                         (cy + 14) as f64, eg.w as f64, &m.font_family,
                         m.font_size, markhor_render::Weight::Normal,
                         markhor_theme::Rgba(0.72, 0.72, 0.78, 1.0),
-                        "Open a video file, or paste a URL above.", true);
+                        "Open a video file, or open a URL.", true);
                     if cy + 84 < l.bar_y {
                         markhor_appkit::button(&ctx, &mut self.hits,
                             eg.cx - 70, cy + 48, 140, "Open File\u{2026}",
@@ -3027,6 +3029,24 @@ impl Player {
                 markhor_render::draw_text_box(&ctx, facts_x, status_y as f64,
                     facts_w, &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal, status_color, &facts_text, false);
+            }
+            if self.url_modal {
+                self.hits.clear();
+                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+                ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = ctx.fill();
+                let cw = 460.min(w - 32).max(280);
+                let ch = 176;
+                let cx = (w - cw) / 2;
+                let cy = (h - ch) / 2;
+                markhor_render::fill_rounded(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, m.card_radius, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+                markhor_render::draw_text_box(&ctx, (cx + 20) as f64, (cy + 16) as f64, (cw - 40) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Open Path or URL", false);
+                markhor_appkit::text_field(&ctx, &mut self.hits, cx + 20, cy + 56, cw - 40, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);
+                let bw = (cw - 56) / 3;
+                markhor_appkit::button(&ctx, &mut self.hits, cx + 20, cy + ch - 52, bw, "Cancel", false, "urlmodal:cancel", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, cx + 28 + bw, cy + ch - 52, bw, "Add to List", false, "playlist:add", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, cx + 36 + bw * 2, cy + ch - 52, bw, "Open", true, "open", &m, &t);
             }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
@@ -3351,7 +3371,10 @@ impl Player {
         }
         match action {
             "field:path" => self.focus_path = true,
+            "urlmodal:open" => { self.url_modal = true; self.focus_path = true; }
+            "urlmodal:cancel" => { self.url_modal = false; self.focus_path = false; }
             "open" => {
+                self.url_modal = false;
                 let src = self.path_text.trim().to_string();
                 if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
                     self.open_source(&src, true);
@@ -3950,6 +3973,7 @@ fn main() {
         path_text: src_arg.clone().unwrap_or_default(),
         path_c: 0,
         focus_path: false,
+        url_modal: false,
         edit_anchor: None,
         status: String::new(),
         menu,
@@ -4679,7 +4703,7 @@ mod tests {
         // Default window: slim header, stage with the
         // floating bar over its bottom strip, lists below.
         let l = player_layout(940, 740, &m, false, false, true, false);
-        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 84, 892, 454));
+        assert_eq!((l.stage_x, l.stage_y, l.stage_w, l.stage_h), (24, 52, 892, 486));
         assert_eq!((l.bar_x, l.bar_w), (40, 860));
         assert!(l.bar_y + l.bar_h <= l.stage_y + l.stage_h - 12 + 1, "{l:?}");
         assert!(l.seek_y > l.bar_y && l.transport_y > l.seek_y);
@@ -4899,7 +4923,7 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         // Empty state centred in the stage at default size.
         let eg = player_empty_geom(940, 740, &m);
-        assert_eq!((eg.cx, eg.cy, eg.w), (470, 311, 600));
+        assert_eq!((eg.cx, eg.cy, eg.w), (470, 295, 600)); // R89 single header row
         let mut big = m.clone();
         big.font_size = 17.0;
         big.heading_font_size = 19.0;
@@ -4922,7 +4946,7 @@ mod tests {
         assert!(bg.xs[11] + bg.ws[11] <= l.bar_x + l.bar_w - 12 + 1, "{bg:?}");
         assert!(bg.ws[8] > 0); // volume slider segment
         let hag = header_actions_geom(940, &m);
-        assert_eq!(hag.xs[3] + hag.ws[3], 916);
+        assert_eq!(hag.xs[4] + hag.ws[4], 916);
         // Narrow 480: empty box bounded by the stage.
         let eg = player_empty_geom(480, 580, &m);
         assert_eq!((eg.cx, eg.w), (240, 432));
