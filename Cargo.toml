@@ -19,7 +19,7 @@ version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 [workspace.dependencies]
-x11rb = { version = "0.14", features = ["render", "shape", "xfixes", "damage", "composite", "randr", "screensaver", "xtest", "allow-unsafe-code"] }
+x11rb = { version = "0.14", features = ["render", "shape", "xfixes", "damage", "composite", "randr", "screensaver", "xtest", "sync", "allow-unsafe-code"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

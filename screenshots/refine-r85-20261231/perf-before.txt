@@ -1,0 +1,6 @@
+PERF_ENV label=r85-before comp=on wm_pid=65719 load=1.38 1.44 1.47
+DRAG wall_ms=4000 hz=120 steps=480
+DRAG_MOVE wm_jiffies=6 hz=100
+DRAG wall_ms=4000 hz=120 steps=480
+DRAG_RESIZE wm_jiffies=64 hz=100
+WM_DRAG_PERF_OK r85-before on

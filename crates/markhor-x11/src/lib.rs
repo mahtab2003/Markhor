@@ -372,6 +372,7 @@ atoms! {
     net_moveresize_window => b"_NET_MOVERESIZE_WINDOW",
     net_wm_ping => b"_NET_WM_PING",
     net_wm_sync_request => b"_NET_WM_SYNC_REQUEST",
+    net_wm_sync_request_counter => b"_NET_WM_SYNC_REQUEST_COUNTER",
     net_wm_user_time => b"_NET_WM_USER_TIME",
     wm_transient_for => b"WM_TRANSIENT_FOR",
     motif_wm_hints => b"_MOTIF_WM_HINTS",

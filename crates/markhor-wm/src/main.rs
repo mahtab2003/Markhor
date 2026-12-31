@@ -103,6 +103,15 @@ struct Client {
     /// never show it, _NET_WM_STATE_SKIP_TASKBAR preserved.
     /// Still framed/closable; a click focuses it normally.
     background: bool,
+    /// R85 _NET_WM_SYNC_REQUEST: XSync counter id (0 =
+    /// client does not support sync pacing), last value
+    /// sent, when it was sent, and whether a resize
+    /// configure is deferred waiting for the client's
+    /// paint ack (50 ms timeout, never a wedge).
+    sync_counter: u32,
+    sync_value: u64,
+    sync_sent_at: Option<std::time::Instant>,
+    sync_deferred: bool,
 }
 
 /// EWMH _NET_WM_STATE action: 0=REMOVE, 1=ADD, 2=TOGGLE.
@@ -2563,6 +2572,14 @@ impl Wm {
         let transient_for = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_transient_for)
             .first().copied().filter(|w| *w != 0 && *w != win && *w != self.root);
         let modal = init_states.contains(&self.atoms.net_wm_state_modal);
+        // R85: sync-request counter for resize pacing.
+        let sync_counter = {
+            let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
+            if protocols.contains(&self.atoms.net_wm_sync_request) {
+                markhor_x11::get_cardinals(&self.conn, win, self.atoms.net_wm_sync_request_counter)
+                    .first().copied().unwrap_or(0)
+            } else { 0 }
+        };
         // R7: a transient dialog belongs to its parent's
         // Place, not whichever Place is current when it maps.
         let preset_desktop = transient_for
@@ -2595,6 +2612,7 @@ impl Wm {
             instance,
             csd, gtk_extents, above: init_above, transient_for, modal, tiled: None,
             background,
+            sync_counter, sync_value: 0, sync_sent_at: None, sync_deferred: false,
         };
         self.set_wm_state(&client);
         self.frame_of.insert(frame, win);
@@ -3361,7 +3379,86 @@ impl Wm {
     /// exactly the stutter the owner reported over RDP. The
     /// titlebar content does not change while moving; corner
     /// shapes/grips are refreshed once on release (full layout).
-    fn layout_drag(&self, win: Window) {
+    /// R85: has the client acked the last sync value
+    /// (counter reached it), or is there nothing pending?
+    fn sync_acked(&self, c: &Client) -> bool {
+        if c.sync_counter == 0 || c.sync_sent_at.is_none() {
+            return true;
+        }
+        use x11rb::protocol::sync::ConnectionExt as _;
+        match self.conn.sync_query_counter(c.sync_counter) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(r) => {
+                    let v = ((r.counter_value.hi as u64) << 32) | r.counter_value.lo as u64;
+                    v >= c.sync_value
+                }
+                Err(_) => true,
+            },
+            Err(_) => true,
+        }
+    }
+
+    /// R85 loop tick: apply a deferred resize configure
+    /// once the client acks, or after 50 ms regardless
+    /// (a wedged client must never freeze the drag).
+    fn sync_tick(&mut self) {
+        let deferred: Vec<Window> = self.clients.values()
+            .filter(|c| c.sync_deferred)
+            .map(|c| c.win).collect();
+        for win in deferred {
+            let due = match self.clients.get(&win) {
+                Some(c) => self.sync_acked(c)
+                    || c.sync_sent_at.map(|at| at.elapsed().as_millis() >= 50).unwrap_or(true),
+                None => false,
+            };
+            if due {
+                if let Some(c) = self.clients.get_mut(&win) {
+                    c.sync_deferred = false;
+                    c.sync_sent_at = None;
+                }
+                self.layout_drag(win);
+            }
+        }
+    }
+
+    fn layout_drag(&mut self, win: Window) {
+        // R85 sync pacing: during a resize drag of a
+        // sync-capable client, do not queue another
+        // configure until it acked the last paint (or
+        // 50 ms passed). Latest geometry is already in
+        // the Client record; sync_tick applies it.
+        let resizing = matches!(&self.drag, Drag::Resize { win: w, .. } if *w == win);
+        if resizing {
+            if let Some(c) = self.clients.get(&win).cloned() {
+                if c.sync_counter != 0 && !self.sync_acked(&c)
+                    && c.sync_sent_at.map(|at| at.elapsed().as_millis() < 50).unwrap_or(false)
+                {
+                    if let Some(cc) = self.clients.get_mut(&win) {
+                        cc.sync_deferred = true;
+                    }
+                    return;
+                }
+                if c.sync_counter != 0 {
+                    let value = c.sync_value + 1;
+                    let msg = x11rb::protocol::xproto::ClientMessageEvent {
+                        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+                        format: 32,
+                        sequence: 0,
+                        window: win,
+                        type_: self.atoms.wm_protocols,
+                        data: [self.atoms.net_wm_sync_request, 0,
+                               (value & 0xffff_ffff) as u32, (value >> 32) as u32, 0].into(),
+                    };
+                    let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, msg);
+                    if let Some(cc) = self.clients.get_mut(&win) {
+                        cc.sync_value = value;
+                        cc.sync_sent_at = Some(std::time::Instant::now());
+                        cc.sync_deferred = false;
+                    }
+                    println!("WM_SYNC_REQUEST win={:#x} value={}", win, value);
+                }
+            }
+        }
         if let Some(c) = self.clients.get(&win).cloned() {
             let tb = self.tb_for(&c);
             let _ = self.conn.configure_window(
@@ -6502,6 +6599,8 @@ fn main() {
         // no pong), so advertise it — toolkits only answer
         // pings from WMs that list it.
         atoms.net_wm_ping,
+        // R85: _NET_WM_SYNC_REQUEST resize pacing implemented.
+        atoms.net_wm_sync_request,
         atoms.net_request_frame_extents,
         atoms.net_wm_window_type,
         atoms.net_wm_window_type_dock,
@@ -7081,6 +7180,7 @@ fn main() {
                     if let Some(p) = &wake_pipe { p.drain(); }
                     // v0.0.151: a paced compositor paint or a
                     // settle expiry must not wait for input.
+                    wm.sync_tick();
                     wm.paint_compositor();
                     continue;
                 }
