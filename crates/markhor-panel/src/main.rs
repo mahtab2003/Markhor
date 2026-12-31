@@ -1197,6 +1197,9 @@ impl Panel {
                 // with the desktop focused — there is no app to
                 // hide; Quit below stays always-enabled (K2).
                 Item { label: format!("Hide {}", app), action: "hide-app".into(), enabled: self.active_win != 0 },
+                // R147 macOS app menu: Hide Others / Show All.
+                Item { label: "Hide Others".into(), action: "hide-others".into(), enabled: self.active_win != 0 },
+                Item { label: "Show All".into(), action: "show-all".into(), enabled: true },
                 // Item K2: Quit is ALWAYS enabled and always real.
                 // It used to be disabled whenever the desktop had
                 // focus (active_win == 0, app shown as "Minder"),
@@ -2840,6 +2843,14 @@ impl Panel {
             "hide-app" => {
                 let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "hide-app", "window": self.active_win}));
                 println!("PANEL_HIDE_APP win={:#x}", self.active_win);
+            }
+            "hide-others" => {
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "hide-others", "window": self.active_win}));
+                println!("PANEL_HIDE_OTHERS win={:#x}", self.active_win);
+            }
+            "show-all" => {
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "show-all", "window": self.active_win}));
+                println!("PANEL_SHOW_ALL");
             }
             "darkmode" => {
                 let cur = markhor_theme::Theme::load().mode;

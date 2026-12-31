@@ -6568,6 +6568,42 @@ impl Wm {
                     serde_json::json!({"ok": false, "error": "no window"})
                 }
             }
+            "hide-others" => {
+                // R147 macOS app menu: Hide Others —
+                // minimise every window not belonging to
+                // the active window's process (same
+                // desktop only; other Places untouched).
+                if let Some(w) = target {
+                    let pid = self.client_pid(w);
+                    let desk = self.clients.get(&w).map(|c| c.desktop)
+                        .unwrap_or(self.current_desktop);
+                    let wins: Vec<Window> = self.clients.iter()
+                        .filter(|(x, c)| **x != w && c.desktop == desk
+                            && !c.minimised
+                            && !(pid > 0 && self.client_pid(**x) == pid))
+                        .map(|(x, _)| *x).collect();
+                    for x in &wins {
+                        self.set_minimised(*x, true);
+                    }
+                    println!("HIDE_OTHERS pid={} wins={}", pid, wins.len());
+                    serde_json::json!({"ok": true, "hidden": wins.len()})
+                } else {
+                    serde_json::json!({"ok": false, "error": "no window"})
+                }
+            }
+            "show-all" => {
+                // R147 macOS app menu: Show All — restore
+                // every minimised window on this desktop.
+                let desk = self.current_desktop;
+                let wins: Vec<Window> = self.clients.iter()
+                    .filter(|(_, c)| c.desktop == desk && c.minimised)
+                    .map(|(x, _)| *x).collect();
+                for x in &wins {
+                    self.set_minimised(*x, false);
+                }
+                println!("SHOW_ALL wins={}", wins.len());
+                serde_json::json!({"ok": true, "shown": wins.len()})
+            }
             "space-move" => {
                 if let Some(w) = target {
                     let n = req.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
