@@ -231,9 +231,11 @@ fn hourly_entries(data: &serde_json::Value) -> Vec<HourEntry> {
         .filter_map(|i| {
             Some(HourEntry {
                 time: times[i].as_str()?.to_string(),
-                temp: f64_at("temperature_2m", i).unwrap_or(0.0),
+                // R128: a null/missing temperature is no
+                // data, not an invented 0 degrees.
+                temp: f64_at("temperature_2m", i)?,
                 feels: f64_at("apparent_temperature", i),
-                code: i64_at("weather_code", i).unwrap_or(0),
+                code: i64_at("weather_code", i).unwrap_or(-1),
                 precip_prob: i64_at("precipitation_probability", i),
                 precip_mm: f64_at("precipitation", i),
                 wind: f64_at("wind_speed_10m", i),
@@ -1415,6 +1417,10 @@ impl Weather {
     fn temp(&self, c: f64) -> String {
         if self.fahrenheit { format!("{:.0}°F", c * 9.0 / 5.0 + 32.0) } else { format!("{:.0}°C", c) }
     }
+    /// R128: missing API value shows a dash, never 0.
+    fn temp_opt(&self, c: Option<f64>) -> String {
+        c.map(|v| self.temp(v)).unwrap_or_else(|| "\u{2014}".into())
+    }
     /// v0.0.86: days the daily list can show (capped at 10,
     /// as painted).
     fn daily_total(&self) -> usize {
@@ -2428,8 +2434,8 @@ impl Weather {
 
     fn draw_forecast(&mut self, ctx: &cairo::Context, data: &serde_json::Value, px: i32, pw: i32, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         let cur = &data["current"];
-        let temp = cur["temperature_2m"].as_f64().unwrap_or(0.0);
-        let code = cur["weather_code"].as_i64().unwrap_or(0);
+        let temp = cur["temperature_2m"].as_f64();
+        let code = cur["weather_code"].as_i64().unwrap_or(-1);
         let (label, icon) = wmo(code);
         self.icons.draw_icon(ctx, icon, "", px as f64, 64.0, 84.0);
         // v0.0.157: bounded hero lines; the detail
@@ -2439,9 +2445,9 @@ impl Weather {
         let (label_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, label);
         let lines = weather_lines_geometry(weather_sidebar_w(self.w, m), pw, label_w.round() as i32, m.spacing_xs, m.spacing_sm, m.spacing_md, m.spacing_lg, m.font_size, m.small_font_size, m.line_height_factor, m.spacing_xl, m.field_height, m.button_height);
         self.log_weather_lines(ctx, px, pw, &lines, m);
-        markhor_render::draw_text_box(ctx, (px + 100) as f64, 66.0, lines.hero_temp_max, &m.font_family, lines.hero_temp_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &self.temp(temp), false);
+        markhor_render::draw_text_box(ctx, (px + 100) as f64, 66.0, lines.hero_temp_max, &m.font_family, lines.hero_temp_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &self.temp_opt(temp), false);
         markhor_render::draw_text_box(ctx, (px + 102) as f64, lines.label_y as f64, lines.hero_label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), label, false);
-        let details = format!("Feels like {}", self.temp(cur["apparent_temperature"].as_f64().unwrap_or(0.0)));
+        let details = format!("Feels like {}", self.temp_opt(cur["apparent_temperature"].as_f64()));
         markhor_render::draw_text_box(ctx, (px + 102) as f64, lines.details_y as f64, lines.hero_label_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &details, false);
         // Hero summary from real fields only: today's
         // high/low and rain chance; a missing field drops
@@ -2638,7 +2644,7 @@ impl Weather {
                 markhor_render::fill_rounded(ctx, bar_x as f64, (y + 7) as f64, bar_w as f64, 5.0, 2.5, t.colors.c(&t.colors.text_secondary).with_alpha(0.18));
                 markhor_render::fill_rounded(ctx, bx, (y + 7) as f64, bw, 5.0, 2.5, t.colors.c(&t.colors.accent).with_alpha(0.75));
             }
-            markhor_render::draw_text_box(ctx, (px + daily.daily_temps_off - inset) as f64, y as f64, daily.daily_temps_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} / {}", self.temp(dmin.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0)), self.temp(dmax.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0))), false);
+            markhor_render::draw_text_box(ctx, (px + daily.daily_temps_off - inset) as f64, y as f64, daily.daily_temps_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} / {}", self.temp_opt(dmin.get(i).and_then(|v| v.as_f64())), self.temp_opt(dmax.get(i).and_then(|v| v.as_f64()))), false);
             if i + 1 < daily_last {
                 markhor_render::fill_rounded(ctx, (px + inset) as f64, (y + daily_pitch(&m) - 5) as f64, (pw - m.spacing_sm - 2 * inset).max(0) as f64, 1.0, 0.5, t.colors.c(&t.colors.text_secondary).with_alpha(0.14));
             }
@@ -2696,7 +2702,7 @@ impl Weather {
             println!("WEATHER_UNITS fahrenheit={}", self.fahrenheit);
         } else if action == "copy-summary" {
             let Some(place) = self.places.get(self.selected) else { self.draw(); return };
-            let text = format!("{} {}", place.name, self.data.as_ref().map(|d| self.temp(d["current"]["temperature_2m"].as_f64().unwrap_or(0.0))).unwrap_or_default());
+            let text = format!("{} {}", place.name, self.data.as_ref().map(|d| self.temp_opt(d["current"]["temperature_2m"].as_f64())).unwrap_or_default());
             self.clip.set_text(&self.conn, &text);
             self.status = "Summary copied".into();
         } else if let Some(i) = action.strip_prefix("result:").and_then(|s| s.parse::<usize>().ok()) {
@@ -3358,6 +3364,18 @@ mod tests {
         assert_eq!(entries[0].precip_mm, Some(0.2));
         assert_eq!(entries[0].wind, Some(12.0));
         assert_eq!(entries[0].humidity, Some(55));
+    }
+
+    #[test]
+    fn r128_null_temperature_is_not_zero_degrees() {
+        let mut data = synthetic(Some("2026-12-01T00:05"), 4, false);
+        data["hourly"]["temperature_2m"] = serde_json::json!([null, 5.0, null, 7.0]);
+        data["hourly"]["weather_code"] = serde_json::json!([61, null, 61, 3]);
+        let entries = hourly_entries(&data);
+        assert_eq!(entries.len(), 2, "null-temp hours dropped, not shown as 0");
+        assert_eq!(entries[0].temp, 5.0);
+        assert_eq!(entries[0].code, -1, "missing code is unknown, not Clear");
+        assert_eq!(wmo(entries[0].code).0, "—");
     }
 
     #[test]
