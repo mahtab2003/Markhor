@@ -1661,9 +1661,9 @@ impl Default for Metrics {
             text_antialias: "system".into(),
             text_hinting: "system".into(),
             text_subpixel_order: "rgb".into(),
-            shadow_radius: 28,
-            shadow_alpha: 0.38,
-            shadow_offset_y: 10,
+            shadow_radius: 16, // R60 soft, contained
+            shadow_alpha: 0.22,
+            shadow_offset_y: 5,
             animation_ms: 160,
             launcher_columns: 7,
             sidebar_width: 220,

@@ -67,7 +67,7 @@ pub fn mime_icon_candidates(ext: &str) -> &'static [&'static str] {
             &["image-x-generic", "image", "photos"],
         "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" | "aac" => &["audio-x-generic", "application-audio", "audio", "music"],
         "mp4" | "mkv" | "webm" | "mov" | "avi" => &["video-x-generic", "video"],
-        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "deb" | "iso" =>
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "iso" =>
             &["application-zip", "package-x-generic", "archive"],
         "html" | "htm" => &["text-html", "text"],
         "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "sh" | "toml"
