@@ -3055,8 +3055,13 @@ impl Music {
             // v0.0.148: sized to labels, compact insets.
             let no_playlist = markhor_appkit::ControlState {
                 disabled: self.view.is_none(), ..Default::default() };
-            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", false, "plrename", no_playlist, &m, &t, m.selection_padding_x);
-            markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12 + side.rename_w + m.spacing_sm, h - 84 - extra, side.delete_w, "Delete", false, "pldelete", no_playlist, &m, &t, m.selection_padding_x);
+            // R76: Rename/Delete only with a playlist
+            // selected (density; disabled pair read as
+            // permanent form clutter).
+            if self.view.is_some() {
+                markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12, h - 84 - extra, side.rename_w, "Rename", false, "plrename", no_playlist, &m, &t, m.selection_padding_x);
+                markhor_appkit::button_state_inset(&ctx, &mut self.hits, 12 + side.rename_w + m.spacing_sm, h - 84 - extra, side.delete_w, "Delete", false, "pldelete", no_playlist, &m, &t, m.selection_padding_x);
+            }
             // Track list.
             let px = sw + m.spacing_xl;
             let pw = (w - px - m.spacing_xl).max(0);

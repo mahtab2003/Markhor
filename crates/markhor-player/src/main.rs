@@ -2632,9 +2632,10 @@ impl Player {
                     pane_w(hag.xs[0], 24 + 12) as f64, &m.font_family, m.heading_font_size,
                     markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
                 let ay = l.stage_y - 36;
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", self.source.is_none(), "open:file", &m, &t); // R54 obvious primary when empty
+                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", false, "open:file", &m, &t); // R76 stage holds the one accent primary when empty
                 markhor_appkit::button(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Up Next", self.show_lists, "lists", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Trim", self.trim_mode, "trim", &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Trim", self.trim_mode, "trim",
+                    markhor_appkit::ControlState { disabled: self.source.is_none(), ..Default::default() }, &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, hag.xs[3], ay, hag.ws[3],
                     &format!("Output: {}", sink_label(&self.sink_current)), false, "output", &m, &t);
             }
