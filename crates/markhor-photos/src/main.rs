@@ -3626,8 +3626,11 @@ impl Photos {
             let col2_x = 12 + foot_col_w + m.spacing_sm;
             markhor_appkit::button(ctx, &mut self.hits, 12, btn_y, foot_col_w, "Add Folder", false, "folder:add", m, t);
             markhor_appkit::button(ctx, &mut self.hits, col2_x, btn_y, foot_col2_w, "Import", false, "import", m, t);
-            markhor_appkit::button(ctx, &mut self.hits, 12, btn_y + btn_pitch, foot_col_w, "New Album", false, "album:new", m, t);
-            markhor_appkit::button(ctx, &mut self.hits, col2_x, btn_y + btn_pitch, foot_col2_w, "Remove", false, "folder:remove", m, t);
+            // R72: not live-looking when they cannot act.
+            markhor_appkit::button_state(ctx, &mut self.hits, 12, btn_y + btn_pitch, foot_col_w, "New Album", false, "album:new",
+                markhor_appkit::ControlState { disabled: self.f_folder.trim().is_empty(), ..Default::default() }, m, t);
+            markhor_appkit::button_state(ctx, &mut self.hits, col2_x, btn_y + btn_pitch, foot_col2_w, "Remove", false, "folder:remove",
+                markhor_appkit::ControlState { disabled: self.filter.is_none(), ..Default::default() }, m, t);
         } else {
             for (i, (label, action)) in [("Add Folder", "folder:add"),
                 ("Import", "import"), ("New Album", "album:new"),

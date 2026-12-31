@@ -2640,15 +2640,21 @@ impl Contacts {
             }
             let mut sbx = side_x0;
             for (i, label) in side_labels.iter().enumerate() {
-                markhor_appkit::button(
+                // R72: New is the primary; Export All
+                // disabled with no contacts to export.
+                markhor_appkit::button_state(
                     &ctx,
                     &mut self.hits,
                     sbx,
                     h - 40,
                     side_widths[i],
                     label,
-                    false,
+                    i == 0,
                     side_actions[i],
+                    markhor_appkit::ControlState {
+                        disabled: i == 2 && self.store.contacts.is_empty(),
+                        ..Default::default()
+                    },
                     &m,
                     &t,
                 );

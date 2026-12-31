@@ -1349,18 +1349,13 @@ impl Preview {
                 let bw = markhor_appkit::button_width(&ctx, "Open…", &m).max(120);
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx,
                     (w - bw) / 2, h / 2 + 96, bw, "Open\u{2026}", true, "open-file", &m, &t);
-                // Supported-format chips under the CTA.
-                let chips = ["PDF", "PNG", "JPEG", "GIF", "WebP", "BMP"];
-                let chip_ws: Vec<i32> = chips.iter().map(|c| {
-                    markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, c).0.ceil() as i32 + 24
-                }).collect();
-                let total: i32 = chip_ws.iter().sum::<i32>() + 8 * (chips.len() as i32 - 1);
-                let mut cx = (w - total) / 2;
-                for (chip, cw) in chips.iter().zip(chip_ws.iter()) {
-                    markhor_render::fill_rounded(&ctx, cx as f64, (h / 2 + 148) as f64, *cw as f64, 26.0, 13.0, t.colors.c(&t.colors.surface));
-                    markhor_render::draw_text_box_vcenter(&ctx, cx as f64, (h / 2 + 148) as f64, *cw as f64, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), chip, true);
-                    cx += cw + 8;
-                }
+                // R72: supported formats as a plain
+                // caption (pills read as clickable).
+                markhor_render::draw_text_box_vcenter(&ctx, 16.0, (h / 2 + 148) as f64,
+                    pane_w(w, 32) as f64, 26.0, &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    "Supports PDF, PNG, JPEG, GIF, WebP and BMP", true);
                 if !self.status.is_empty() {
                     markhor_render::draw_text_box(&ctx, 16.0, (h - 24) as f64, pane_w(w, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
                 }
