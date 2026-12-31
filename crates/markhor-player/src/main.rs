@@ -2641,11 +2641,11 @@ impl Player {
             // ---- Stage backdrop (backend child covers the
             // video rect while playing; audio-only paints
             // the artwork view here) ----
-            if self.source.is_none() && l.chrome {
-                markhor_render::set(&ctx, t.colors.c(&t.colors.surface));
-            } else {
-                ctx.set_source_rgb(0.0, 0.0, 0.0);
-            }
+            // R64: stage is always dark (QuickTime/VLC);
+            // the empty stage painted theme surface —
+            // white in light mode, read as a blank/broken
+            // window, not a video stage.
+            ctx.set_source_rgb(0.05, 0.05, 0.07);
             ctx.rectangle(l.stage_x as f64, l.stage_y as f64, l.stage_w as f64, l.stage_h as f64);
             let _ = ctx.fill();
             let (vx, vy, vw, vh) = video_rect(&l);
@@ -2701,7 +2701,29 @@ impl Player {
                     // block is taller than the stage above
                     // the bar and the title sat behind it
                     // (round-6 capture).
-                    markhor_appkit::empty_state_fit(&ctx, &mut self.icons, "multimedia-video-player", "No Video Open", "Open a file or URL above, or pick from Recent below.", eg.cx as f64, (l.stage_y + m.spacing_sm) as f64, (l.bar_y - m.spacing_sm) as f64, eg.w as f64, &m, &t);
+                    // R64 bespoke dark-stage empty state:
+                    // light ink, honest hint (lists are
+                    // hidden until Up Next — no "Recent
+                    // below"), one obvious primary action
+                    // centred where the video will be.
+                    let cy = (l.stage_y + (l.bar_y - l.stage_y) / 2).max(l.stage_y + 70);
+                    self.icons.draw_icon(&ctx, "multimedia-video-player", "",
+                        (eg.cx - 32) as f64, (cy - 92) as f64, 64.0);
+                    markhor_render::draw_text_box(&ctx, (eg.cx - eg.w / 2) as f64,
+                        (cy - 16) as f64, eg.w as f64, &m.font_family,
+                        m.heading_font_size, markhor_render::Weight::Semibold,
+                        markhor_theme::Rgba(0.93, 0.93, 0.96, 1.0),
+                        "No Video Open", true);
+                    markhor_render::draw_text_box(&ctx, (eg.cx - eg.w / 2) as f64,
+                        (cy + 14) as f64, eg.w as f64, &m.font_family,
+                        m.font_size, markhor_render::Weight::Normal,
+                        markhor_theme::Rgba(0.72, 0.72, 0.78, 1.0),
+                        "Open a video file, or paste a URL above.", true);
+                    if cy + 84 < l.bar_y {
+                        markhor_appkit::button(&ctx, &mut self.hits,
+                            eg.cx - 70, cy + 48, 140, "Open File\u{2026}",
+                            true, "open:file", &m, &t);
+                    }
                 } else {
                     let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No Video Open" };
                     markhor_render::draw_text_box(&ctx, vx as f64, (vy + vh / 2 - 10) as f64, vw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);
