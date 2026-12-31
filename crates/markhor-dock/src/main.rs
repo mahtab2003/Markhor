@@ -1299,11 +1299,26 @@ fn item_matches_window(it: &DockItem, instance: &str, class: &str) -> bool {
 /// StartupWMClass first, then id / exec basename, normalised
 /// (org.mozilla.firefox window class Firefox, PWA desktop id
 /// == PWA window class, xfce4-terminal, ...).
+fn app_is_pwa(app: &markhor_core::apps::AppEntry) -> bool {
+    is_pwa_identity(&app.id)
+        || app.startup_wm_class.as_deref()
+            .map(is_pwa_identity).unwrap_or(false)
+}
+
 fn app_matches_identity(
     app: &markhor_core::apps::AppEntry,
     instance: &str,
     class: &str,
 ) -> bool {
+    // R176: same PWA/browser kind guard as item_matches_window.
+    // A PWA entry's exec basename IS the browser binary, so an
+    // unpinned Chrome window matched the first-scanned PWA entry
+    // (Claude name/icon/exec on the Chrome running tile), and a
+    // PWA window could take the browser entry. Kind must match.
+    let win_pwa = is_pwa_identity(class) || is_pwa_identity(instance);
+    if win_pwa != app_is_pwa(app) {
+        return false;
+    }
     let keys = [norm_identity(class), norm_identity(instance)];
     let mut cands = vec![norm_identity(&app.id)];
     if let Some(wm) = &app.startup_wm_class {
@@ -1517,9 +1532,7 @@ impl Dock {
                 // a browser recent is not a duplicate of a
                 // pinned PWA — exec-basename dedupe only within
                 // the same PWA/browser kind.
-                let app_pwa = is_pwa_identity(&app.id)
-                    || app.startup_wm_class.as_deref()
-                        .map(is_pwa_identity).unwrap_or(false);
+                let app_pwa = app_is_pwa(&app);
                 let dup = items.iter().chain(recents.iter()).any(|i| {
                     i.id == app.id
                         || item_matches(i, &app.id)
@@ -5305,6 +5318,26 @@ mod tests {
         let files = pin_spec("files").unwrap();
         assert!(item_matches_window(&files, "markhor-files", "Markhor-files"));
         assert!(!item_matches_window(&files, "markhor-music", "Markhor-music"));
+    }
+
+    #[test]
+    fn unpinned_window_never_takes_other_kind_entry() {
+        // R176: PWA entry exec basename is the browser binary.
+        let pwa = markhor_core::apps::AppEntry::simple(
+            "chrome-abcdefghijklmnop-Default", "Claude",
+            vec!["google-chrome".into(), "--app-id=abcdefghijklmnop".into()],
+            "chrome-abcdefghijklmnop-Default", "");
+        let chrome = markhor_core::apps::AppEntry::simple(
+            "google-chrome", "Google Chrome",
+            vec!["google-chrome".into()], "google-chrome", "");
+        // Normal Chrome window must not take the PWA entry.
+        assert!(!app_matches_identity(&pwa, "google-chrome", "Google-chrome"));
+        assert!(app_matches_identity(&chrome, "google-chrome", "Google-chrome"));
+        // PWA window must not take the browser entry.
+        assert!(!app_matches_identity(&chrome,
+            "crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"));
+        assert!(app_matches_identity(&pwa,
+            "crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"));
     }
 
     #[test]
