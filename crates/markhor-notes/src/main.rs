@@ -784,6 +784,17 @@ fn list_folders() -> Vec<String> {
 /// relpaths like "Work/Projects/idea.md". Dot-directories are
 /// skipped at any depth (so the root scan never descends into
 /// `.trash`) and symlinked directories are not followed.
+/// R131: title is the first NON-EMPTY line (a note
+/// starting with a blank line showed "Untitled" with
+/// its real title as the preview); preview is the next
+/// non-empty line after it.
+fn note_title_preview(text: &str) -> (String, String) {
+    let mut lines = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).filter(|l| !l.is_empty());
+    let title = lines.next().unwrap_or("").to_string();
+    let preview = lines.next().unwrap_or("").to_string();
+    (if title.is_empty() { "Untitled".into() } else { title }, preview)
+}
+
 fn scan_dir(dir: &PathBuf, prefix: &str, meta: &Meta, out: &mut Vec<NoteMeta>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         let mut entries: Vec<_> = rd.flatten().collect();
@@ -796,23 +807,10 @@ fn scan_dir(dir: &PathBuf, prefix: &str, meta: &Meta, out: &mut Vec<NoteMeta>) {
                 if !name.starts_with('.') {
                     scan_dir(&p, &format!("{}{}/", prefix, name), meta, out);
                 }
-            } else if p.extension().map(|x| x == "md").unwrap_or(false) && !p.is_dir() {
+            } else if p.extension().map(|x| x.eq_ignore_ascii_case("md")).unwrap_or(false) && !p.is_dir() {
                 let rel = format!("{}{}", prefix, e.file_name().to_string_lossy());
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
-                let mut lines = text.lines();
-                let title = lines
-                    .next()
-                    .unwrap_or("")
-                    .trim_start_matches('#')
-                    .trim()
-                    .to_string();
-                let preview = lines
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-                    .trim_start_matches('#')
-                    .trim()
-                    .to_string();
+                let (title, preview) = note_title_preview(&text);
                 let mtime = e
                     .metadata()
                     .and_then(|m| m.modified())
@@ -825,11 +823,7 @@ fn scan_dir(dir: &PathBuf, prefix: &str, meta: &Meta, out: &mut Vec<NoteMeta>) {
                     pinned: meta.pinned.contains(&rel),
                     body_lower: text.to_lowercase(),
                     rel,
-                    title: if title.is_empty() {
-                        "Untitled".into()
-                    } else {
-                        title
-                    },
+                    title,
                     preview,
                     mtime,
                 });
@@ -4989,6 +4983,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r131_title_is_first_nonempty_line() {
+        assert_eq!(note_title_preview("\n\n# Real Title\nbody line\n"),
+            ("Real Title".to_string(), "body line".to_string()));
+        assert_eq!(note_title_preview(""), ("Untitled".to_string(), String::new()));
+        assert_eq!(note_title_preview("Only\n"), ("Only".to_string(), String::new()));
+    }
 
     #[test]
     fn line_offsets_paragraph_and_heading_gaps() {
