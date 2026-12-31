@@ -1104,7 +1104,15 @@ fn is_pwa_identity(s: &str) -> bool {
     let joined = toks.concat();
     (joined.starts_with("crx") && joined.len() > 8)
         || joined.starts_with("ffpwa")
-        || (toks.first().map(|t| t.as_str()) == Some("chrome")
+        // R103: Chromium-family PWA classes are
+        // "<browser>-<appid>-Default" for every vendor
+        // (brave-…, msedge-…, vivaldi-…), not only chrome-…;
+        // the chrome-only check grouped a Brave/Edge PWA
+        // under its browser tile again.
+        || (toks.len() >= 3
+            && matches!(toks.first().map(|t| t.as_str()),
+                Some("chrome" | "chromium" | "brave" | "msedge" | "edge"
+                    | "vivaldi" | "opera" | "arc" | "thorium" | "ungoogled"))
             && toks.iter().any(|t| t == "default" || t == "profile"))
 }
 
@@ -5247,6 +5255,13 @@ mod tests {
         assert_eq!(browser_family("org.mozilla.firefox"), Some("firefox"));
         assert!(is_pwa_identity("chrome-examplecom-Default"));
         assert!(!is_pwa_identity("Google-chrome"));
+        // R103: other Chromium vendors' PWA classes.
+        assert!(is_pwa_identity("brave-abcdefghijklmnop-Default"));
+        assert!(is_pwa_identity("msedge-abcdefghijklmnop-Default"));
+        assert!(!is_pwa_identity("brave-browser"));
+        assert_ne!(
+            running_group_key("crx_abcdefghijklmnop", "brave-abcdefghijklmnop-Default"),
+            running_group_key("brave-browser", "Brave-browser"));
         assert_eq!(running_group_key("xfce4-terminal", "Xfce4-terminal"),
                    running_group_key("Xfce4-terminal", ""));
         assert_ne!(running_group_key("a", "Alpha"), running_group_key("b", "Beta"));
