@@ -797,14 +797,17 @@ impl App {
 
     fn draw_account(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pad: i32, top: i32, w: i32, _h: i32) {
         let col_w = (w - pad * 2).min(560);
-        markhor_render::draw_text_multiline(ctx, pad as f64, top as f64, col_w as f64,
+        // R118: centre the capped form column — left-aligned
+        // at 560 in a ~980 window left the right half dead.
+        let col_x = pad + ((w - pad * 2 - col_w) / 2).max(0);
+        markhor_render::draw_text_multiline(ctx, col_x as f64, top as f64, col_w as f64,
             &m.font_family, m.font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text_secondary),
             "IMAP over TLS (usually port 993). Your password is kept only for this session and never written to disk. Gmail/iCloud need an app password.",
             3, false);
         let mut y = top + 64;
         for (i, label) in ACCOUNT_LABELS.iter().enumerate() {
-            markhor_render::draw_text_box(ctx, pad as f64, y as f64, col_w as f64,
+            markhor_render::draw_text_box(ctx, col_x as f64, y as f64, col_w as f64,
                 &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text_secondary), label, false);
             y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
@@ -814,12 +817,12 @@ impl App {
             // (993/143 IMAP, 465/587/25 SMTP) beside the
             // typed field.
             let fw = if i == 3 || i == 7 { col_w - 84 } else { col_w };
-            markhor_appkit::text_field(ctx, &mut self.hits, pad, y, fw,
+            markhor_appkit::text_field(ctx, &mut self.hits, col_x, y, fw,
                 &shown, cur.min(shown.len()), self.focus == Some(i), label,
                 &format!("field:{}", i), m, t);
             if i == 3 || i == 7 {
                 markhor_appkit::button(ctx, &mut self.hits,
-                    pad + fw + m.spacing_sm, y, 76,
+                    col_x + fw + m.spacing_sm, y, 76,
                     "Presets \u{25be}", false,
                     &format!("port-preset:{}", i), m, t);
             }
