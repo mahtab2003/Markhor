@@ -232,8 +232,14 @@ pub fn menu_type_ahead(rows: &[(&str, bool)], query: &str, from: i32) -> i32 {
     for k in 0..n {
         let i = (from.max(0) + k).rem_euclid(n);
         let (label, enabled) = rows[i as usize];
-        if enabled && label != "-" && label.to_lowercase().starts_with(&q) {
-            return i;
+        // R175: word-start match too ("out" -> Log Out),
+        // the macOS menu type-ahead behaviour.
+        if enabled && label != "-" {
+            let low = label.to_lowercase();
+            if low.starts_with(&q)
+                || low.split_whitespace().any(|w| w.starts_with(&q)) {
+                return i;
+            }
         }
     }
     -1
@@ -1252,6 +1258,8 @@ mod tests {
         assert_eq!(menu_type_ahead(&rows, "log ", 0), 3);
         assert_eq!(menu_type_ahead(&rows, "l", 3), 3);
         assert_eq!(menu_type_ahead(&rows, "a", 2), 0); // wraps
+        assert_eq!(menu_type_ahead(&rows, "out", 0), 3);
+        assert_eq!(menu_type_ahead(&rows, "scr", 0), 2);
         assert_eq!(menu_type_ahead(&rows, "z", 0), -1);
         assert_eq!(menu_type_ahead(&rows, "", 0), -1);
     }
