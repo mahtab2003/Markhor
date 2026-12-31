@@ -210,6 +210,25 @@ fn parse_sni_kind(kind: &str) -> Option<(&str, &str)> {
     kind.strip_prefix("sni:")?.split_once('|')
 }
 
+/// R187: off/muted status glyphs get a diagonal slash,
+/// not only dimming — owner verdict: enabled and
+/// disabled panel icons looked identical (only the
+/// vendored on-glyphs exist; no wifi-off/volume-x).
+/// Pure predicate + one draw helper, both orientations.
+fn status_off_slash(kind: &str, dim: bool) -> bool {
+    dim && matches!(kind, "wifi" | "bluetooth" | "sound")
+}
+fn draw_off_slash(ctx: &cairo::Context, x: f64, y: f64, col: Rgba) {
+    ctx.save().unwrap();
+    markhor_render::set(ctx, col);
+    ctx.set_line_width(1.8);
+    ctx.set_line_cap(cairo::LineCap::Round);
+    ctx.move_to(x + 2.0, y + 14.0);
+    ctx.line_to(x + 14.0, y + 2.0);
+    let _ = ctx.stroke();
+    ctx.restore().unwrap();
+}
+
 fn is_status_menu_kind(kind: &str) -> bool {
     matches!(kind, "wifi" | "bluetooth" | "sound" | "battery")
 }
@@ -1573,6 +1592,9 @@ impl Panel {
                     );
                 } else {
                     glyphs.draw(ctx, glyph, gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, 16.0, col);
+                    if status_off_slash(kind, *dim) {
+                        draw_off_slash(ctx, gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, col);
+                    }
                 }
             }
             if show_cc {
@@ -1869,6 +1891,9 @@ impl Panel {
                             glyphs.draw(ctx, glyph, *x as f64 + 8.0 + tw, gy, 16.0, col);
                         } else {
                             glyphs.draw(ctx, glyph, *x as f64 + 8.0, gy, 16.0, col);
+                            if status_off_slash(kind, *dim) {
+                                draw_off_slash(ctx, *x as f64 + 8.0, gy, col);
+                            }
                         }
                     }
                 }
@@ -4109,6 +4134,16 @@ mod tests {
         assert_eq!(parse_sni_kind(&a), Some((":1.42", "/StatusNotifierItem")));
         assert_eq!(parse_sni_kind("wifi"), None);
         assert!(!is_status_menu_kind(&a));
+    }
+
+    #[test]
+    fn off_status_glyphs_get_slash() {
+        for k in ["wifi", "bluetooth", "sound"] {
+            assert!(status_off_slash(k, true), "{k}");
+            assert!(!status_off_slash(k, false), "{k}");
+        }
+        assert!(!status_off_slash("battery", true));
+        assert!(!status_off_slash("sni::1.1|/x", true));
     }
 
     #[test]
