@@ -1,0 +1,21 @@
+KBD_OK markhor-settings alive-after-keys
+KBD_OK markhor-files alive-after-keys
+KBD_OK markhor-notes alive-after-keys
+KBD_OK markhor-calendar alive-after-keys
+KBD_OK markhor-mail alive-after-keys
+KBD_OK markhor-terminal alive-after-keys
+KBD_OK markhor-music alive-after-keys
+KBD_OK markhor-player alive-after-keys
+KBD_OK markhor-photos alive-after-keys
+KBD_OK markhor-clock alive-after-keys
+KBD_OK markhor-calculator alive-after-keys
+KBD_OK markhor-weather alive-after-keys
+KBD_OK markhor-store alive-after-keys
+KBD_OK markhor-reminders alive-after-keys
+KBD_OK markhor-contacts alive-after-keys
+KBD_OK markhor-maps alive-after-keys
+KBD_SWITCHER shot
+KBD_NOTICE shot
+KBD_PLACES shot
+KBD_NO_PANICS
+KEYBOARD_DRIVE_OK
