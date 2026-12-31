@@ -940,9 +940,12 @@ fn city_pitch(m: &markhor_theme::Metrics) -> i32 { m.two_line_row_height }
 fn city_row_h(m: &markhor_theme::Metrics) -> i32 { m.two_line_row_height - m.spacing_xs }
 
 fn city_visible_rows(h: i32, m: &Metrics) -> i32 {
-    // Painted rows: y = 248, 296, ... while the next row
-    // top stays <= h-110 (the old draw loop's break).
-    ((h - 110 - CITY_TOP).max(0) / city_pitch(&m) + 1).max(1)
+    // R77: rows that fit WHOLE above the Add-city label
+    // (label_y ~ h-76, keep spacing above it). The old
+    // formula counted a row whose bottom ran under the
+    // label at small heights (800x600: card sized for 4,
+    // Dubai half-clipped by the label).
+    ((h - 92 - CITY_TOP).max(0) / city_pitch(&m)).max(1)
 }
 
 struct CityScrollbar {
@@ -1836,7 +1839,7 @@ impl Clock {
                 self.hits.push(w - 56, y, 34, 34, &format!("city:remove:{}", i));
             }
             y += city_pitch(m); // was form_row_height: rows overlapped at large text
-            if y > self.h - 110 {
+            if y + city_pitch(m) > self.h - 92 {
                 break;
             }
         }
@@ -3304,12 +3307,13 @@ mod tests {
         // Default 720x560 window: 5 visible rows, track
         // x=706 y=248 h=226 (two-line pitch 46), page = 5
         // rows. 20 cities -> max offset 15, thumb 56 px.
-        assert_eq!(city_visible_rows(560, &markhor_theme::Metrics::default()), 5);
-        assert!(city_scrollbar(720, 560, 5, 0, &markhor_theme::Metrics::default()).is_none());
+        assert_eq!(city_visible_rows(560, &markhor_theme::Metrics::default()), 4);
+        assert_eq!(city_visible_rows(520, &markhor_theme::Metrics::default()), 3);
+        assert!(city_scrollbar(720, 560, 4, 0, &markhor_theme::Metrics::default()).is_none());
         assert!(city_scrollbar(720, 560, 0, 0, &markhor_theme::Metrics::default()).is_none());
         let sb = city_scrollbar(720, 560, 20, 0, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (706, 248, 226));
-        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (248, 56, 15, 5));
+        assert_eq!((sb.track_x, sb.track_y, sb.track_h), (706, 248, 180));
+        assert_eq!((sb.thumb_y, sb.thumb_h, sb.max_off, sb.page), (248, 36, 16, 4));
         // Grab at thumb centre (grab=29): no jump, half
         // travel (+88) lands near half the offset, ends clamp.
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(277, 29, 248, 226, 56, 15), 0);
@@ -3317,8 +3321,8 @@ mod tests {
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(447, 29, 248, 226, 56, 15), 15);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 29, 248, 226, 56, 15), 15);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 29, 248, 226, 56, 15), 0);
-        let end = city_scrollbar(720, 560, 20, 15, &markhor_theme::Metrics::default()).unwrap();
-        assert_eq!(end.thumb_y + end.thumb_h, 248 + 226);
+        let end = city_scrollbar(720, 560, 20, 16, &markhor_theme::Metrics::default()).unwrap();
+        assert_eq!(end.thumb_y + end.thumb_h, 248 + 180);
         // Track click pages one screen, or jumps.
         assert_eq!(markhor_appkit::scrollbar_click_scroll(466, 248, 226, 2, 15, 5, false), 7);
         assert_eq!(markhor_appkit::scrollbar_click_scroll(256, 248, 226, 7, 15, 5, false), 2);
