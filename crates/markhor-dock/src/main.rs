@@ -209,7 +209,14 @@ fn spring_step(value: f64, vel: f64, target: f64, dt_ms: f64) -> (f64, f64, bool
     if dt_ms <= 0.0 {
         return (value, vel, (target - value).abs() <= 0.3 && vel.abs() < 5.0);
     }
-    let steps = ((dt_ms / 4.0).ceil() as usize).clamp(1, 16);
+    // R144: substeps capped at 16 made dt/step grow with
+    // the frame gap — after a suspend/hitch (dt seconds,
+    // x3 magnification speed) the semi-implicit spring
+    // diverged to 1e16 px icon sizes. Keep dt/step <=
+    // 4 ms and cap integrated time at 2 s (settled by
+    // then anyway).
+    let dt_ms = dt_ms.min(2000.0);
+    let steps = ((dt_ms / 4.0).ceil() as usize).clamp(1, 512);
     let dt = (dt_ms / 1000.0) / steps as f64;
     let (mut x, mut v) = (value, vel);
     for _ in 0..steps {
@@ -4982,6 +4989,11 @@ mod tests {
         }
         assert!(settled && v == 72.0);
         assert_eq!(approach(48.0, 72.0, 1.0, 0.3), (72.0, true));
+        // R144: a multi-second frame gap (suspend) settles
+        // the spring instead of diverging.
+        let (v, vel, settled) = spring_step(48.0, 0.0, 72.0, 9000.0);
+        assert!(v.is_finite() && vel.is_finite());
+        assert!(settled && (v - 72.0).abs() <= 0.3);
         // Bounce: rests at period edges, peaks mid-period,
         // intensity scales it, 0 intensity/period = none.
         assert_eq!(bounce_lift(0.0, 600, 48, 1.0), 0.0);
