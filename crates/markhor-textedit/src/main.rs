@@ -591,6 +591,9 @@ fn main() {
         println!("Usage: markhor-textedit [file]");
         return;
     }
+    // R192: manual close so unsaved work is not silently
+    // discarded by the red dot / WM_DELETE (R161 gap).
+    markhor_appkit::manual_close();
     let (conn, win, w, h) = markhor_appkit::open_window_sized(
         "markhor-textedit",
         "TextEdit",
@@ -654,6 +657,17 @@ fn main() {
     markhor_core::log("markhor-textedit", "TEXTEDIT_READY");
     app.draw();
     loop {
+        if markhor_appkit::take_close_request().is_some() {
+            if app.dirty_doc
+                && app.pending_discard.as_deref() != Some("close") {
+                app.pending_discard = Some("close".into());
+                app.status = "Unsaved changes \u{2014} close again to discard, or Ctrl+S to save".into();
+                app.dirty = true;
+            } else {
+                println!("WM_DELETE_CLOSE app=textedit");
+                return;
+            }
+        }
         if app.theme.poll() {
             app.dirty = true;
         }
