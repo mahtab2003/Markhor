@@ -1944,10 +1944,18 @@ fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
 /// to centre or leave as margin. Pure.
 fn grid_columns(cw: i32, gap: i32, target: i32,
                 min_cols: i32, max_cols: i32) -> (i32, i32) {
-    let cols = ((cw + gap) / (target + gap).max(1))
+    let mut cols = ((cw + gap) / (target + gap).max(1))
         .clamp(min_cols.max(1), max_cols.max(1));
+    // R105 hard overflow: the old tile floor (60) could make
+    // cols*tile+gaps exceed a narrow pane (2x60+12 > 100px
+    // pane) and clip the last column. Drop columns until
+    // tiles are usable, and never return a tile wider than
+    // the pane itself.
+    while cols > 1 && (cw - (cols - 1) * gap) / cols < 80 {
+        cols -= 1;
+    }
     let tile = ((cw - (cols - 1) * gap) / cols)
-        .min(target + 40).max(60);
+        .min(target + 40).min(cw.max(1)).max(1);
     (cols, tile)
 }
 /// v0.0.227 status sanitiser: collapse every run of
@@ -23205,6 +23213,13 @@ mod tests {
         assert_eq!(grid_columns(636, 12, 150, 2, 6), (4, 150));
         assert_eq!(grid_columns(888, 12, 150, 2, 6), (5, 168));
         assert_eq!(grid_columns(400, 12, 150, 2, 6), (2, 190));
+        // R105: narrow panes never overflow (cols*tile+gaps<=cw).
+        for cw in [80, 100, 140, 200, 260, 333] {
+            let (cols, tile) = grid_columns(cw, 12, 150, 2, 6);
+            assert!(cols * tile + (cols - 1) * 12 <= cw, "cw={cw} cols={cols} tile={tile}");
+            let (cols, tile) = grid_columns(cw, 12, 204, 1, 3);
+            assert!(cols * tile + (cols - 1) * 12 <= cw, "cw={cw} cols={cols} tile={tile}");
+        }
         assert_eq!((vp.card_x, vp.card_w), (296, 920)); // r100fix1 cap
         assert_eq!(18 + vp.offset - vp.card_y, 10);
         // Card bottom above the 40 px status band.
