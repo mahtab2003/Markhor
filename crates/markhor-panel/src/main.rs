@@ -164,6 +164,31 @@ fn type_ahead(items: &[Item], buf: &str, from: i32) -> i32 {
 /// hover/keyboard menu-walk used to pass them to
 /// open_status_menu, whose default arm built the BATTERY
 /// menu under an indicator icon.
+/// R154: fingerprint of published app menus for the
+/// build cache key. Title+item-count alone meant an app
+/// republishing the same menus with a changed label or
+/// enabled state (Undo greying, a new recent file) kept
+/// serving the stale menu until focus changed.
+fn published_menus_fingerprint(menus: &[PubMenu]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for m in menus {
+        mix(m.title.as_bytes());
+        for it in &m.items {
+            mix(it.label.as_bytes());
+            mix(&[it.enabled as u8]);
+        }
+    }
+    h
+}
+
 fn is_status_menu_kind(kind: &str) -> bool {
     matches!(kind, "wifi" | "bluetooth" | "sound" | "battery")
 }
@@ -1146,8 +1171,7 @@ impl Panel {
         let key = format!("{}|{}|{}|{}|{}|{}|{}",
             self.active_win, self.active_name, self.active_desktop,
             self.theme.generation, n_desktops, cur_desktop,
-            self.published.iter().map(|m| format!("{}:{}", m.title, m.items.len()))
-                .collect::<Vec<_>>().join(","));
+            published_menus_fingerprint(&self.published));
         if key == self.menus_key && !self.menus.is_empty() {
             return;
         }
@@ -4032,5 +4056,17 @@ mod tests {
         assert_eq!(pending_timeout_ms("sound-mute"), 5_000);
         assert!(!pending_expired("bt-connect", 9_999));
         assert!(pending_expired("bt-connect", 10_000));
+    }
+
+    #[test]
+    fn published_fingerprint_sees_label_and_enabled() {
+        let mk = |label: &str, enabled: bool| vec![PubMenu {
+            title: "Edit".into(),
+            items: vec![PubItem { label: label.into(), enabled }],
+        }];
+        let base = published_menus_fingerprint(&mk("Undo", true));
+        assert_eq!(base, published_menus_fingerprint(&mk("Undo", true)));
+        assert_ne!(base, published_menus_fingerprint(&mk("Undo Typing", true)));
+        assert_ne!(base, published_menus_fingerprint(&mk("Undo", false)));
     }
 }
