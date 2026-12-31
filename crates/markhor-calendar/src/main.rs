@@ -64,6 +64,10 @@ struct CalEvent {
     /// Phase 4 invitees (§6.2): names or email addresses,
     /// ICS ATTENDEE on import/export. Absent in old stores.
     invitees: Vec<String>,
+    /// R130: ICS EXDATE occurrence dates (deleted single
+    /// occurrences of a recurring event). Absent in old
+    /// stores; preserved across editor edits.
+    exdates: Vec<Date>,
 }
 
 /// Parse the editor's comma-separated invitees field.
@@ -187,6 +191,11 @@ fn load_store() -> (Vec<CalList>, Vec<CalEvent>) {
                             .collect()
                     })
                     .unwrap_or_default(),
+                exdates: e
+                    .get("exdates")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().and_then(parse_date)).collect())
+                    .unwrap_or_default(),
             });
         }
     }
@@ -213,6 +222,7 @@ fn save_store(calendars: &[CalList], events: &[CalEvent]) {
                 "all_day": e.all_day,
                 "end_date": e.end_date.map(|d| fmt_date(&d)),
                 "invitees": e.invitees,
+                "exdates": e.exdates.iter().map(|d| fmt_date(d)).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -245,6 +255,9 @@ fn span_days(e: &CalEvent) -> i64 {
 
 /// Does an occurrence of the event START on `date`?
 fn occurs_start_on(e: &CalEvent, date: Date) -> bool {
+    if e.exdates.contains(&date) {
+        return false;
+    }
     if date < e.date {
         return false;
     }
@@ -457,6 +470,13 @@ fn export_ics(calendars: &[CalList], events: &[CalEvent]) -> String {
                 None => s.push_str(&format!("RRULE:FREQ={}{}\r\n", freq, interval)),
             }
         }
+        for d in &e.exdates {
+            if e.all_day {
+                s.push_str(&format!("EXDATE;VALUE=DATE:{:04}{:02}{:02}\r\n", d.y, d.m, d.d));
+            } else {
+                s.push_str(&format!("EXDATE:{:04}{:02}{:02}T{:02}{:02}00\r\n", d.y, d.m, d.d, e.start.0, e.start.1));
+            }
+        }
         if let Some(cal) = calendars.iter().find(|c| c.id == e.calendar) {
             s.push_str(&format!("X-MARKHOR-CALENDAR:{}\r\n", ics_escape(&cal.name)));
         }
@@ -631,6 +651,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                     all_day: false,
                     end_date: None,
                     invitees: Vec::new(),
+                    exdates: Vec::new(),
                 });
             }
             "UID" => {
@@ -743,6 +764,19 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                     }
                 }
             }
+            "EXDATE" => {
+                // R130: one or comma-separated dates; a
+                // deleted occurrence must stay deleted.
+                if let Some(c) = &mut cur {
+                    for v in value.split(',') {
+                        if let Some((d, _)) = parse_ics_dt(v.trim()) {
+                            if !c.exdates.contains(&d) {
+                                c.exdates.push(d);
+                            }
+                        }
+                    }
+                }
+            }
             "TRIGGER" => {
                 if let Some(c) = &mut cur {
                     if let Some(mins) = parse_trigger(value) {
@@ -848,6 +882,7 @@ struct Editor {
     calendar: String,
     recur: String,
     recur_interval: u32,
+    exdates: Vec<Date>,
     reminder_min: i64,
     all_day: bool,
     end_date: Field,
@@ -2037,6 +2072,7 @@ impl Cal {
                 .unwrap_or_else(|| "home".into()),
             recur: "none".into(),
             recur_interval: 1,
+            exdates: Vec::new(),
             reminder_min: 15,
             all_day: false,
             end_date: Field::new(&fmt_date(&date)),
@@ -2061,6 +2097,7 @@ impl Cal {
                 calendar: e.calendar.clone(),
                 recur: e.recur.clone(),
                 recur_interval: e.recur_interval,
+                exdates: e.exdates.clone(),
                 reminder_min: e.reminder_min,
                 all_day: e.all_day,
                 end_date: Field::new(
@@ -2159,6 +2196,7 @@ impl Cal {
             all_day: ed.all_day,
             end_date,
             invitees: parse_invitees(&ed.invitees.text),
+            exdates: if ed.recur == "none" { Vec::new() } else { ed.exdates.clone() },
         };
         if let Some(pos) = self.events.iter().position(|e| e.id == ev.id) {
             println!(
@@ -5652,6 +5690,7 @@ mod tests {
             all_day: false,
             end_date: None,
             invitees: Vec::new(),
+            exdates: Vec::new(),
         }
     }
 
@@ -5776,6 +5815,23 @@ mod tests {
         // Export keeps INTERVAL.
         let out = export_ics(&cals, &back[..1]);
         assert!(out.contains("RRULE:FREQ=WEEKLY;INTERVAL=2;UNTIL=20270104T235959"), "{}", out);
+    }
+
+    #[test]
+    fn r130_exdate_deleted_occurrence_stays_deleted() {
+        let mut cals = default_calendars();
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x2\r\nDTSTART:20261207T093000\r\nDTEND:20261207T100000\r\nSUMMARY:Weekly\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20261221T093000,20261228T093000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let back = import_ics(text, &mut cals);
+        assert_eq!(back.len(), 1);
+        assert!(occurs_on(&back[0], Date { y: 2026, m: 12, d: 14 }));
+        assert!(!occurs_on(&back[0], Date { y: 2026, m: 12, d: 21 }), "EXDATE occurrence must not occur");
+        assert!(!occurs_on(&back[0], Date { y: 2026, m: 12, d: 28 }));
+        assert!(occurs_on(&back[0], Date { y: 2027, m: 1, d: 4 }));
+        let out = export_ics(&cals, &back);
+        assert!(out.contains("EXDATE:20261221T093000"), "{}", out);
+        let mut cals2 = default_calendars();
+        let back2 = import_ics(&out, &mut cals2);
+        assert!(!occurs_on(&back2[0], Date { y: 2026, m: 12, d: 21 }), "round-trip keeps EXDATE");
     }
 
     #[test]
