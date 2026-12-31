@@ -2227,7 +2227,7 @@ impl Pods {
                             t.colors.c(&t.colors.accent));
                     }
                     self.hits.push(ex - 8, ey - 4, pane_text_w(w - ex, 12), m.card_row_height - 16, &format!("eprow:{}", i));
-                    markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, if is_current && !self.player.paused { "Pause" } else { "Play" }, false, &format!("play:{}", i), &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, if is_current && !self.player.paused { "Pause" } else { "Play" }, true, &format!("play:{}", i), &m, &t); // R65 play-first: episode Play is the primary action
                     ey += list_row_pitch(&m);
                     if ey > h - LIST_BOTTOM_GAP {
                         break;
@@ -2303,7 +2303,9 @@ impl Pods {
             if frac > 0.0 {
                 markhor_render::fill_rounded(&ctx, sx as f64, (h - 14) as f64, swd as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
             }
-            self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
+            if self.player.current.is_some() {
+                self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
+            }
             // v0.0.49: Speed measured at its widest label
             // ("Speed 1.5×" ellipsised at the guessed 96);
             // the group stays right-aligned.
@@ -2338,7 +2340,7 @@ impl Pods {
             // option) — replay last episode when idle.
             let can_replay = idle && self.last_episode.is_some();
             let dis_play = markhor_appkit::ControlState { disabled: idle && !can_replay, ..Default::default() };
-            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else if self.player.paused { "Resume" } else { "Pause" }, can_replay, "pause", dis_play, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else if self.player.paused { "Resume" } else { "Pause" }, can_replay || !idle, "pause", dis_play, &m, &t); // R65 transport is primary
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", dis, &m, &t);
             if !self.player.backend {
                 markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
@@ -2385,7 +2387,7 @@ impl Pods {
             &[m.podcasts_search_field_width, search_nat], eg.pw, m);
         let (field_w, search_w) = (dir_row[0], dir_row[1]);
         markhor_appkit::text_field(ctx, &mut self.hits, ex, 52, field_w, &self.dir_query, self.dir_query_c, self.focus == 3, "Search podcasts", "field:dirsearch", m, t);
-        markhor_appkit::button(ctx, &mut self.hits, ex + field_w + m.spacing_sm, 53, search_w, "Search", false, "dirsearch", m, t);
+        markhor_appkit::button(ctx, &mut self.hits, ex + field_w + m.spacing_sm, 53, search_w, "Search", !self.dir_query.trim().is_empty(), "dirsearch", m, t); // R65 accent once a term is typed
         let status = if self.dir_status.is_empty() {
             match &self.dir {
                 Some(s) => format!(
@@ -3016,7 +3018,9 @@ fn main() {
         url_c: 0,
         f_search: String::new(),
         f_search_c: 0,
-        focus: 0,
+        // R65: first run lands in Discover with the
+        // search field focused — type, Enter, subscribe.
+        focus: if count == 0 { 3 } else { 0 },
         // First run (no subscriptions) opens on Discover;
         // last search restored from the disk cache, labelled.
         discover: count == 0,
