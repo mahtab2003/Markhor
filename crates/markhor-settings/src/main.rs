@@ -123,6 +123,9 @@ struct Settings {
     content_node_h: i32,
     /// R9: modal-list prewarm deferred past first paint.
     prewarm_at: Option<std::time::Instant>,
+    /// R61: wallpaper decode budget per paint + deferred flag.
+    wp_decodes_this_paint: usize,
+    wp_decode_deferred: bool,
     /// Per-content-band repaint counters + a whole-content
     /// epoch; band versions hash both.
     band_epochs: Vec<u64>,
@@ -6612,6 +6615,8 @@ impl Settings {
     }
 
     fn draw(&mut self) {
+        self.wp_decodes_this_paint = 0;
+        self.wp_decode_deferred = false;
         let draw_started = std::time::Instant::now();
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let m = self.theme.metrics.clone();
@@ -8318,11 +8323,22 @@ impl Settings {
     /// Measured buttons flowing left-to-right, wrapping
     /// to the next row instead of truncating/overlapping
     /// at large text. Returns y below the last row.
-    fn button_flow(&mut self, ctx: &cairo::Context, x: i32, mut y: i32,
+    fn button_flow(&mut self, ctx: &cairo::Context, x: i32, y: i32,
                    cw: i32, items: &[(&str, &str, bool)],
                    m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let items: Vec<(&str, &str, bool, bool)> =
+            items.iter().map(|(l, a, act)| (*l, *a, *act, true)).collect();
+        self.button_flow_enabled(ctx, x, y, cw, &items, m, t)
+    }
+
+    /// R61: flow with per-button enabled state, so a
+    /// pending-change action (Set/Cancel) is honestly
+    /// disabled — dimmed, no hit — until dirty.
+    fn button_flow_enabled(&mut self, ctx: &cairo::Context, x: i32, mut y: i32,
+                   cw: i32, items: &[(&str, &str, bool, bool)],
+                   m: &markhor_theme::Metrics, t: &Theme) -> i32 {
         let mut bx = x;
-        for (label, action, active) in items {
+        for (label, action, active, enabled) in items {
             let bw = (markhor_render::text_size(ctx, &m.font_family,
                 m.font_size, markhor_render::Weight::Normal, label)
                 .0.ceil() as i32 + 2 * m.spacing_lg).min(cw.max(40));
@@ -8330,7 +8346,7 @@ impl Settings {
                 bx = x;
                 y += m.form_row_height;
             }
-            self.button(ctx, bx, y, bw, label, *active, action, m, t);
+            self.button_enabled(ctx, bx, y, bw, label, *active, action, *enabled, m, t);
             bx += bw + m.spacing_sm;
         }
         y + m.form_row_height
@@ -8655,7 +8671,16 @@ impl Settings {
         // label painting under the track at larger
         // text sizes; +180 at the default size.
         let lines = self.lines_geometry(ctx, m);
-        self.row_label_w(ctx, x, y, lines.slider_label_max, m, t, label);
+        if enabled {
+            self.row_label_w(ctx, x, y, lines.slider_label_max, m, t, label);
+        } else {
+            // R61: label dims with its slider (was full
+            // strength, read as live while track dimmed).
+            markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
+                lines.slider_label_max as f64, m.settings_control_height as f64,
+                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha), label, false);
+        }
         let tx = x + lines.slider_track_off;
         let readout_w = (markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, readout)
@@ -8666,7 +8691,7 @@ impl Settings {
         let cy = y + ch / 2;
         let dim = if enabled { 1.0 } else { m.disabled_alpha };
         markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, tw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(dim));
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (9.0 + (tw as f64 - 18.0).max(0.0) * frac).max(6.0), 6.0, 3.0, t.colors.c(&t.colors.accent).with_alpha(dim));
+        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (9.0 + (tw as f64 - 18.0).max(0.0) * frac).max(6.0), 6.0, 3.0, if enabled { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.text_secondary).with_alpha(dim) });
         // R51: knob (r=9) stays INSIDE the track bounds
         // — at frac 0/1 it used to overflow 9px into the
         // label/readout (owner: slider stuck against
@@ -10222,6 +10247,17 @@ let mut bx = x;
             self.wp_sources.push(entry);
             return hit;
         }
+        // R61: first paint used to decode the preview +
+        // every visible tile serially (2560px PNGs) —
+        // the whole window stayed blank white for
+        // seconds. Budget 2 new decodes per paint;
+        // the rest paint their fallback placeholder and
+        // the event loop redraws until all are in.
+        if self.wp_decodes_this_paint >= 2 {
+            self.wp_decode_deferred = true;
+            return None;
+        }
+        self.wp_decodes_this_paint += 1;
         self.wp_sources.retain(|(p, _, _)| p != path);
         let decoded = markhor_render::load_image_surface(path).map(|full| {
             let (ow, oh) = (full.width(), full.height());
@@ -10346,7 +10382,9 @@ let mut bx = x;
                 }
             }
         }
-        self.thumb_cache.insert(key, Some(surf.clone()));
+        if !self.wp_decode_deferred {
+            self.thumb_cache.insert(key, Some(surf.clone()));
+        }
         Some(surf)
     }
 
@@ -10535,10 +10573,10 @@ let mut bx = x;
             || (self.wp_scope_all && store.has_override(self.wp_space))
             || (!self.wp_scope_all && !store.has_override(self.wp_space));
         let flow_y = y;
-        y = self.button_flow(ctx, x, y, cw, &[
-            ("Set Wallpaper", "wp:set", dirty),
-            ("Cancel", "wp:cancel", false),
-            ("Add Photo…", "wp:add", false),
+        y = self.button_flow_enabled(ctx, x, y, cw, &[
+            ("Set Wallpaper", "wp:set", dirty, dirty),
+            ("Cancel", "wp:cancel", false, dirty),
+            ("Add Photo…", "wp:add", false, true),
         ], m, t);
         let xy_of = |hits: &[Hit], a: &str| hits.iter().rev()
             .find(|h| h.action == a)
@@ -21855,6 +21893,8 @@ fn main() {
         content_full: false,
         content_node_h: 0,
         prewarm_at: None,
+        wp_decodes_this_paint: 0,
+        wp_decode_deferred: false,
         band_epochs: Vec::new(),
         content_epoch: 0,
         prev_snap: None,
@@ -21972,6 +22012,14 @@ fn main() {
     let mut queued_event: Option<Event> = None;
     loop {
         if settings.theme.poll() {
+            settings.draw();
+        }
+        // R61: progressive wallpaper decode — keep
+        // painting (2 decodes/frame) until no tile is
+        // still a placeholder.
+        if settings.wp_decode_deferred {
+            settings.content_epoch =
+                settings.content_epoch.wrapping_add(1);
             settings.draw();
         }
         if settings.prewarm_at
