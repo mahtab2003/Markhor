@@ -123,10 +123,30 @@ fn rename_memo(old_stem: &str, new_name: &str) -> Result<std::path::PathBuf, Str
         if memo.name == old_stem {
             let ext = memo.path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "wav".into());
             let target = memos_dir().join(format!("{}.{}", clean, ext));
+            if clean == old_stem {
+                return Ok(memo.path.clone()); // rename to self: no-op
+            }
             if target.symlink_metadata().is_ok() {
                 return Err("a memo with that name exists".into());
             }
             std::fs::rename(&memo.path, &target).map_err(|e| e.to_string())?;
+            // R159: trim backups follow the memo, else Undo
+            // Trim after a rename finds nothing and a later
+            // memo reusing the old name could restore this
+            // memo's backup over itself.
+            if let Ok(rd) = std::fs::read_dir(trim_backup_dir()) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if parse_backup_epoch(&name, old_stem).is_some() {
+                        let rest = &name[old_stem.len() + 2..];
+                        let dest = trim_backup_dir()
+                            .join(format!("{}__{}", clean, rest));
+                        if dest.symlink_metadata().is_err() {
+                            let _ = std::fs::rename(e.path(), dest);
+                        }
+                    }
+                }
+            }
             println!("VOICEMEMOS_RENAMED from={} to={}", old_stem, clean);
             return Ok(target);
         }
@@ -282,15 +302,28 @@ fn backup_name(stem: &str, ext: &str, epoch: u64) -> String {
     format!("{}__{}.{}", stem, epoch, ext)
 }
 
+/// R159: epoch of a trim backup "<stem>__<epoch>.<ext>",
+/// strictly — stem "a" must not claim backups of stem
+/// "a__1" ("a__1__1700000000.wav" prefix-matches "a__"
+/// and the old parse fell back to epoch 0, still
+/// eligible to be restored over the wrong memo).
+fn parse_backup_epoch(name: &str, stem: &str) -> Option<u64> {
+    let rest = name.strip_prefix(&format!("{}__", stem))?;
+    let (epoch, ext) = rest.rsplit_once('.')?;
+    if ext.is_empty() || epoch.is_empty()
+        || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    epoch.parse().ok()
+}
+
 /// Latest backup for a stem, if any.
 fn latest_backup(stem: &str) -> Option<std::path::PathBuf> {
-    let prefix = format!("{}__", stem);
     let mut best: Option<(u64, std::path::PathBuf)> = None;
     if let Ok(rd) = std::fs::read_dir(trim_backup_dir()) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                let epoch: u64 = rest.split('.').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if let Some(epoch) = parse_backup_epoch(&name, stem) {
                 if best.as_ref().map(|(b, _)| epoch >= *b).unwrap_or(true) {
                     best = Some((epoch, e.path()));
                 }
@@ -2490,4 +2523,12 @@ mod tests {
         assert!((rec_elapsed(10.0, t0, false, t1) - 15.0).abs() < 0.001);
     }
 
+    #[test]
+    fn backup_epoch_strict_stem() {
+        assert_eq!(parse_backup_epoch("a__1700000000.wav", "a"), Some(1700000000));
+        assert_eq!(parse_backup_epoch("a__1__1700000000.wav", "a"), None);
+        assert_eq!(parse_backup_epoch("a__1__1700000000.wav", "a__1"), Some(1700000000));
+        assert_eq!(parse_backup_epoch("a__x.wav", "a"), None);
+        assert_eq!(parse_backup_epoch("a__123", "a"), None);
+    }
 }
