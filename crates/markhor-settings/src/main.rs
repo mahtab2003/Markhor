@@ -1900,6 +1900,17 @@ fn page_top(m: &markhor_theme::Metrics) -> i32 {
 fn heading_y(m: &markhor_theme::Metrics) -> i32 {
     (page_top(m) - m.settings_heading_gap.max(0)).max(0)
 }
+/// R141: layout size to adopt from the X server's actual
+/// client geometry, or None when already in sync / the
+/// reported size is degenerate. Pure.
+fn geometry_sync(cur: (i32, i32), actual: (i32, i32)) -> Option<(i32, i32)> {
+    if actual.0 >= 1 && actual.1 >= 1 && actual != cur {
+        Some(actual)
+    } else {
+        None
+    }
+}
+
 /// Content column x/width: card_x = sidebar +
 /// spacing_sm, content inset grouped_card_inset
 /// inside the card on both sides (was literal 24
@@ -6711,6 +6722,28 @@ impl Settings {
     }
 
     fn draw(&mut self) {
+        // R141: the WM restores the saved window size at
+        // manage time, after our first paint at the
+        // requested size. On heavy pages (Wallpaper
+        // decode) the ConfigureNotify sat queued behind
+        // paint work and the pane kept the requested
+        // 920 layout inside a restored 760 frame —
+        // buttons clipped off the right edge (proof
+        // shot). For the first seconds, adopt the X
+        // server's actual client size at draw start;
+        // after that ConfigureNotify owns resizes, so
+        // scroll frames pay no round-trip.
+        if self.motion_start.elapsed().as_secs() < 5 {
+            if let Some(geo) = markhor_x11::geometry(&self.conn, self.win) {
+                if let Some((gw, gh)) = geometry_sync(
+                    (self.w, self.h),
+                    (geo.width as i32, geo.height as i32),
+                ) {
+                    self.w = gw;
+                    self.h = gh;
+                }
+            }
+        }
         self.wp_decodes_this_paint = 0;
         self.wp_decode_deferred = false;
         let draw_started = std::time::Instant::now();
@@ -10630,7 +10663,7 @@ let mut bx = x;
                 })
                 .collect();
             let hits_before = self.hits.len();
-            let extra = self.segmented_row(ctx, x, y, cw, "Fill", &buttons, m, t);
+            let extra = self.segmented_row(ctx, x, y, cw, "Layout", &buttons, m, t);
             for hit in self.hits.iter().skip(hits_before) {
                 if let Some(mode) = hit.action.strip_prefix("wp:mode:") {
                     mode_xy.push(format!(
@@ -23216,6 +23249,14 @@ mod tests {
         assert_eq!(g.title.0 - g.card.0, m.card_padding);
         assert_eq!(g.search.unwrap().1 - (g.title.1 + g.title.3),
             m.spacing_sm);
+    }
+
+        #[test]
+    fn geometry_sync_adopts_restored_size() {
+        // R141: requested 920, WM restored 760.
+        assert_eq!(geometry_sync((920, 640), (760, 620)), Some((760, 620)));
+        assert_eq!(geometry_sync((760, 620), (760, 620)), None);
+        assert_eq!(geometry_sync((920, 640), (0, 0)), None);
     }
 
     #[test]
