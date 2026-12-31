@@ -1220,7 +1220,7 @@ impl Maps {
                     // Honest retry: failed tiles are not retried
                     // silently forever; the user asks again.
                     let retry_w = 120.min((w - 24).max(0));
-                    markhor_appkit::button(&ctx, &mut self.hits, ((w - retry_w) / 2).max(0), (card_y + card_h - 52.0) as i32, retry_w, "Retry", false, "tiles:retry", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, ((w - retry_w) / 2).max(0), (card_y + card_h - 52.0) as i32, retry_w, "Retry", true, "tiles:retry", &m, &t);
                 }
                 if loading {
                     // Spinner + honest progress (loaded / needed).
@@ -1255,7 +1255,7 @@ impl Maps {
                 }
                 markhor_render::draw_text_box_vcenter(&ctx, pill_x + 32.0, pill_y, (pill_w - 40.0 - if retry { retry_w as f64 + 8.0 } else { 0.0 }).max(0.0), pill_h, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 if retry {
-                    markhor_appkit::button(&ctx, &mut self.hits, (pill_x + pill_w - retry_w as f64 - 6.0) as i32, (pill_y + 5.0) as i32, retry_w, "Retry", false, "tiles:retry", &m, &t);
+                    markhor_appkit::button(&ctx, &mut self.hits, (pill_x + pill_w - retry_w as f64 - 6.0) as i32, (pill_y + 5.0) as i32, retry_w, "Retry", true, "tiles:retry", &m, &t);
                 }
             }
             ctx.restore().unwrap();

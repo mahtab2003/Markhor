@@ -2135,7 +2135,7 @@ impl Store {
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + search_w + gap, 15, clear_w, "×", false, "search:clear", &m, &t);
             }
             let sort_label = ["Sort: Name", "Sort: Size", "Sort: Installed"][self.sort as usize];
-            btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, sort_x, 15, tb.sort_w, sort_label, false, "sort:cycle", &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, sort_x, 15, tb.sort_w, sort_label, false, "sort:cycle", self.loading || self.catalogue.is_empty(), &m, &t);
             btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, refresh_x, 15, tb.refresh_w, "Refresh", false, "refresh-cache", self.busy || self.loading, &m, &t);
             if tb.show_count {
                 markhor_render::draw_text_box_vcenter(&ctx, count_x as f64, 14.0, count_w as f64, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &count_label, false);
