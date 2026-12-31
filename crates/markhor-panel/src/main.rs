@@ -664,20 +664,26 @@ fn dropdown_card_pos(
     along: i32,
     card_w: i32,
     card_h: i32,
-    sw: i32,
-    sh: i32,
+    mon: markhor_x11::Monitor,
     thick: i32,
 ) -> (i32, i32) {
+    // R166: `along` is bar-local; the card lands in root
+    // coords on the primary monitor (which may not start
+    // at 0,0 and is not the whole screen).
     match pos {
-        PanelPos::Top => ((along + 2).clamp(2, (sw - card_w - 6).max(2)), thick + 4),
+        PanelPos::Top => (
+            mon.x + (along + 2).clamp(2, (mon.w - card_w - 6).max(2)),
+            mon.y + thick + 4),
         PanelPos::Bottom => (
-            (along + 2).clamp(2, (sw - card_w - 6).max(2)),
-            (sh - thick - 4 - card_h).max(2),
+            mon.x + (along + 2).clamp(2, (mon.w - card_w - 6).max(2)),
+            (mon.bottom() - thick - 4 - card_h).max(mon.y + 2),
         ),
-        PanelPos::Left => (thick + 4, along.clamp(2, (sh - card_h - 6).max(2))),
+        PanelPos::Left => (
+            mon.x + thick + 4,
+            mon.y + along.clamp(2, (mon.h - card_h - 6).max(2))),
         PanelPos::Right => (
-            (sw - thick - 4 - card_w).max(2),
-            along.clamp(2, (sh - card_h - 6).max(2)),
+            (mon.right() - thick - 4 - card_w).max(mon.x + 2),
+            mon.y + along.clamp(2, (mon.h - card_h - 6).max(2)),
         ),
     }
 }
@@ -834,7 +840,10 @@ impl Panel {
     /// (x horizontal, y vertical). Menu/status rects are
     /// stored along-axis, so hit tests share one code path.
     fn along(&self, root_x: i32, root_y: i32) -> i32 {
-        if self.pos().vertical() { root_y } else { root_x }
+        // R166: rects are bar-local; root coords convert
+        // through the primary monitor origin.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        if self.pos().vertical() { root_y - mon.y } else { root_x - mon.x }
     }
 
     fn in_bar(&self, root_x: i32, root_y: i32) -> bool {
@@ -1386,9 +1395,8 @@ impl Panel {
     /// horizontal bar uses for x.
     fn draw_bar_vertical(&mut self) {
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let _ = sw;
-        let sh = sh as i32;
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let sh = mon.h;
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let pos = self.pos();
@@ -1589,8 +1597,13 @@ impl Panel {
             return;
         }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let sw = sw as i32;
+        // R166: bar length is the primary monitor, not the
+        // whole screen — right-side items were laid out at
+        // screen width inside a monitor-width window and
+        // never visible on multi-monitor.
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let sw = mon.w;
+        let sh = mon.h;
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
         let h = m.panel_height;
@@ -1907,8 +1920,10 @@ impl Panel {
         if let Some(win) = self.menu_win {
             let mg = self.menu_mg;
             let along = self.dropdown.as_ref().map(|m| m.x).unwrap_or(0);
+            let _ = (sw, sh);
+            let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
             let (card_x, card_y) = dropdown_card_pos(
-                self.pos(), along, w, h, sw as i32, sh as i32, self.thickness());
+                self.pos(), along, w, h, mon, self.thickness());
             let _ = self.conn.configure_window(
                 win,
                 &ConfigureWindowAux::new()
@@ -2033,8 +2048,10 @@ impl Panel {
         if let Some(win) = self.menu_win {
             let mg = self.menu_mg;
             let along = self.dropdown.as_ref().map(|m| m.x).unwrap_or(0);
+            let _ = (sw, sh);
+            let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
             let (card_x, card_y) = dropdown_card_pos(
-                self.pos(), along, w, h, sw as i32, sh as i32, self.thickness());
+                self.pos(), along, w, h, mon, self.thickness());
             let _ = self.conn.configure_window(
                 win,
                 &ConfigureWindowAux::new()
@@ -2073,8 +2090,10 @@ impl Panel {
         // position (below top / above bottom / beside
         // left/right), clamped on-screen.
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let _ = (sw, sh);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let (card_x, card_y) = dropdown_card_pos(
-            self.pos(), menu.x, w, h, sw as i32, sh as i32, self.thickness());
+            self.pos(), menu.x, w, h, mon, self.thickness());
         // Item K1: window = card + popup margin on every side.
         let mg = markhor_render::popup_margin_live(&self.theme.metrics, markhor_x11::comp_off(&self.conn, self.root));
         self.menu_mg = mg;
@@ -3485,7 +3504,7 @@ fn main() {
                 } else if (e.detail == 4 || e.detail == 5) && e.event == panel.win {
                     // Wheel over the Sound item adjusts the
                     // volume (v0.0.213).
-                    let x = panel.along(e.event_x as i32, e.event_y as i32);
+                    let x = panel.along(e.root_x as i32, e.root_y as i32);
                     if panel.status_rects.iter().any(|(rx, w, k)| k == "sound" && x >= *rx && x < rx + w) {
                         // Cached volume (Batch B: was a
                         // synchronous pactl fork per notch).
@@ -3499,7 +3518,7 @@ fn main() {
                 } else if e.detail == 3 && e.event == panel.win {
                     // Indicator item: right-click is its
                     // ContextMenu (SNI spec), not the bar menu.
-                    let x = panel.along(e.event_x as i32, e.event_y as i32);
+                    let x = panel.along(e.root_x as i32, e.root_y as i32);
                     let sni_kind = panel.status_rects.iter()
                         .find(|(rx, w, k)| k.starts_with("sni:")
                             && x >= *rx && x < rx + w)
@@ -3521,7 +3540,7 @@ fn main() {
                         println!("PANEL_RIGHTCLICK menu");
                     }
                 } else if e.event == panel.win {
-                    let x = panel.along(e.event_x as i32, e.event_y as i32);
+                    let x = panel.along(e.root_x as i32, e.root_y as i32);
                     if let Some(kind) = panel
                         .status_rects
                         .iter()
@@ -3928,12 +3947,17 @@ mod tests {
         let st = panel_strut(PanelPos::Top, mon2, 2304, 800, 25);
         assert_eq!((st[2], st[8], st[9]), (25, 1024, 2303));
         // Dropdown anchors: below/above/beside, clamped.
-        assert_eq!(dropdown_card_pos(PanelPos::Top, 100, 220, 160, 1280, 800, 25), (102, 29));
-        assert_eq!(dropdown_card_pos(PanelPos::Bottom, 100, 220, 160, 1280, 800, 25), (102, 611));
-        assert_eq!(dropdown_card_pos(PanelPos::Left, 100, 220, 160, 1280, 800, 44), (48, 100));
-        assert_eq!(dropdown_card_pos(PanelPos::Right, 100, 220, 160, 1280, 800, 44), (1012, 100));
-        assert_eq!(dropdown_card_pos(PanelPos::Top, 1200, 220, 160, 1280, 800, 25).0, 1054);
-        assert_eq!(dropdown_card_pos(PanelPos::Left, 780, 220, 160, 1280, 800, 44).1, 634);
+        let mon = markhor_x11::Monitor { x: 0, y: 0, w: 1280, h: 800, primary: true };
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 100, 220, 160, mon, 25), (102, 29));
+        assert_eq!(dropdown_card_pos(PanelPos::Bottom, 100, 220, 160, mon, 25), (102, 611));
+        assert_eq!(dropdown_card_pos(PanelPos::Left, 100, 220, 160, mon, 44), (48, 100));
+        assert_eq!(dropdown_card_pos(PanelPos::Right, 100, 220, 160, mon, 44), (1012, 100));
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 1200, 220, 160, mon, 25).0, 1054);
+        assert_eq!(dropdown_card_pos(PanelPos::Left, 780, 220, 160, mon, 44).1, 634);
+        // R166: primary on the right monitor.
+        let mon2 = markhor_x11::Monitor { x: 1280, y: 0, w: 1280, h: 800, primary: true };
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 100, 220, 160, mon2, 25), (1382, 29));
+        assert_eq!(dropdown_card_pos(PanelPos::Top, 1200, 220, 160, mon2, 25).0, 2334);
         assert_eq!(clock_hh_mm("Tue 8 Dec  21:37"), ("21".into(), "37".into()));
     }
 
