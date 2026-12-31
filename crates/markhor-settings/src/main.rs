@@ -13400,6 +13400,23 @@ let mut bx = x;
             self.row_label(ctx, x, y, m, t,
                 &format!("DNS servers for “{}”", active.name));
             y += m.sidebar_row_height;
+            // R107 picker instead of typing: common DNS
+            // presets fill the field (still editable for
+            // custom servers); Apply stays explicit.
+            let presets: [(&str, &str); 4] = [
+                ("Automatic", ""),
+                ("Cloudflare", "1.1.1.1, 1.0.0.1"),
+                ("Google", "8.8.8.8, 8.8.4.4"),
+                ("Quad9", "9.9.9.9, 149.112.112.112"),
+            ];
+            let items: Vec<(&str, String, bool)> = presets.iter()
+                .map(|(label, val)| (*label,
+                    format!("host:dns-preset:{val}"),
+                    self.net_dns.trim() == *val))
+                .collect();
+            let refs: Vec<(&str, &str, bool)> = items.iter()
+                .map(|(l, a, act)| (*l, a.as_str(), *act)).collect();
+            y = self.button_flow(ctx, x, y, cw, &refs, m, t);
             let fw = (cw - 130).clamp(140, 340);
             self.host_field(ctx, x, y, fw, "net-dns",
                 "e.g. 1.1.1.1, 8.8.8.8 (blank = automatic)",
@@ -17525,6 +17542,12 @@ let mut bx = x;
                 self.status = "Add the printer with the name +                     address fields on this page (driverless IPP)".into();
             }
             // ---- v0.0.232 wave 2 ----
+            r if r.starts_with("dns-preset:") => {
+                let val = r.trim_start_matches("dns-preset:").to_string();
+                self.net_dns_c = val.len();
+                self.net_dns = val;
+                self.status = "DNS preset filled — Apply DNS to save it".into();
+            }
             "dns-apply" => {
                 match parse_dns_list(&self.net_dns.clone()) {
                     Err(e) => self.status = e,
