@@ -3271,10 +3271,14 @@ impl Player {
     fn seek_to(&mut self, frac: f64) {
         let (_, dur) = self.position();
         if dur > 0.0 && self.source.is_some() {
-            self.seek_absolute(frac * dur);
-            self.show_indicator(fmt_t(frac * dur));
+            // R184: far-right scrubber click sought to
+            // exactly dur -> EOF/auto-advance; delta
+            // seeks already clamp to dur-0.5. Same here.
+            let target = seek_target(0.0, frac * dur, dur);
+            self.seek_absolute(target);
+            self.show_indicator(fmt_t(target));
             println!("PLAYER_SEEK frac={:.3} position={:.1} duration={:.1} paused={}",
-                frac, frac * dur, dur, self.paused);
+                frac, target, dur, self.paused);
         }
         self.draw();
     }
@@ -4923,6 +4927,8 @@ mod tests {
         assert_eq!(seek_target(10.0, 5.0, 120.0), 15.0);
         assert_eq!(seek_target(10.0, -30.0, 120.0), 0.0);
         assert_eq!(seek_target(118.0, 30.0, 120.0), 119.5);
+        // R184 scrubber far-right: frac 1.0 clamps off EOF.
+        assert_eq!(seek_target(0.0, 120.0, 120.0), 119.5);
         assert_eq!(seek_target(10.0, 5.0, 0.0), 15.0);
     }
 
