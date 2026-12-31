@@ -383,7 +383,7 @@ impl App {
         toolbar!("Wrap", "wrap", self.wrap);
         toolbar!("Find", "find", self.find_open);
 
-        let mut top = 56;
+        let mut top = m.spacing_md + m.button_height + m.spacing_lg; // toolbar row + gap (R109 tokenised)
         if self.find_open {
             markhor_appkit::text_field(
                 &ctx,

@@ -623,7 +623,7 @@ impl App {
             side_w as f64, &m.font_family, m.small_font_size,
             markhor_render::Weight::Semibold,
             t.colors.c(&t.colors.text_secondary), "FAVOURITES", false);
-        let mut sy = top + 24;
+        let mut sy = top + m.spacing_xl;
         for name in ["Inbox", "Drafts", "Sent", "Trash"] {
             let count = self.messages.iter()
                 .filter(|msg| msg.mailbox == name).count();
@@ -632,33 +632,33 @@ impl App {
             if self.mailbox == name {
                 let (fill, _) = t.colors.accent_pair();
                 markhor_render::fill_rounded(ctx, (pad - 6) as f64,
-                    sy as f64, (side_w + 6) as f64, 28.0,
+                    sy as f64, (side_w + 6) as f64, m.sidebar_row_height as f64,
                     m.selection_radius, fill.with_alpha(0.22));
             }
             markhor_render::draw_text_box_vcenter(ctx, pad as f64,
-                sy as f64, (side_w - 44) as f64, 28.0,
+                sy as f64, (side_w - 44) as f64, m.sidebar_row_height as f64,
                 &m.font_family, m.font_size,
                 if unread > 0 { markhor_render::Weight::Semibold }
                 else { markhor_render::Weight::Normal },
                 t.colors.c(&t.colors.text), name, false);
             if count > 0 {
                 markhor_render::draw_text_box_vcenter(ctx,
-                    (pad + side_w - 40) as f64, sy as f64, 34.0, 28.0,
+                    (pad + side_w - 40) as f64, sy as f64, 34.0, m.sidebar_row_height as f64,
                     &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary),
                     &count.to_string(), false);
             }
-            self.hits.push(pad - 6, sy, side_w + 6, 28,
+            self.hits.push(pad - 6, sy, side_w + 6, m.sidebar_row_height,
                            &format!("mailbox:{}", name));
-            sy += 28 + m.spacing_xs;
+            sy += m.sidebar_row_height + m.spacing_xs;
         }
         sy += m.spacing_md;
         markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
             side_w as f64, &m.font_family, m.small_font_size,
             markhor_render::Weight::Semibold,
             t.colors.c(&t.colors.text_secondary), "ACCOUNT", false);
-        sy += 24;
+        sy += m.spacing_xl;
         markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
             side_w as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal,
