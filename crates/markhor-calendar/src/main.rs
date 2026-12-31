@@ -71,6 +71,15 @@ struct CalEvent {
 }
 
 /// Parse the editor's comma-separated invitees field.
+/// R182: editor date/time field width with its Pick…
+/// button (76 + gap) reserved INSIDE the card. Date
+/// fields took the full field width, so the button
+/// painted ~62 px past the sheet's right edge (clipped,
+/// half-clickable). Pure.
+fn pick_field_width(fw: i32, spacing_sm: i32) -> i32 {
+    (fw - 76 - spacing_sm.max(0)).max(90).min(fw.max(90))
+}
+
 fn parse_invitees(text: &str) -> Vec<String> {
     text.split(',')
         .map(|x| x.trim().to_string())
@@ -4153,7 +4162,10 @@ impl Cal {
                 false,
             );
             // Start/End share a row visually via narrower fields.
-            let width = if idx == 2 || idx == 3 { 110 } else { fw };
+            // R182: date rows reserve the Pick… button inside.
+            let width = if idx == 2 || idx == 3 { 110 }
+                else if matches!(idx, 1 | 6 | 7) { pick_field_width(fw, m.spacing_sm) }
+                else { fw };
             draw_field(
                 ctx,
                 &mut self.hits,
@@ -5689,6 +5701,15 @@ mod tests {
             end_date: None,
             invitees: Vec::new(),
             exdates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pick_button_reserved_inside_card() {
+        for fw in [200, 300, 416, 600] {
+            let w = pick_field_width(fw, 8);
+            assert!(w + 8 + 76 <= fw, "fw={fw} w={w}");
+            assert!(w >= 90);
         }
     }
 
