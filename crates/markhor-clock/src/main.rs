@@ -307,15 +307,36 @@ fn parse_alarm_time(s: &str) -> Option<(u32, u32)> {
 /// ran late) — before, missing the exact minute meant
 /// no alarm that day. Pure for tests.
 fn alarm_due(a: &Alarm, now_h: u32, now_mi: u32, today: &str, wd: u32) -> bool {
-    if !a.enabled || a.fired_date == today {
-        return false;
-    }
-    if !(a.repeat.is_empty() || a.repeat.contains(&wd)) {
-        return false;
+    alarm_due_day(a, now_h, now_mi, today, "", wd).is_some()
+}
+
+/// R193: grace across midnight. A 23:30 alarm checked at
+/// 00:15 next day (machine asleep) had negative diff and
+/// never fired; repeat weekday was also today's, not the
+/// alarm day's. Returns the date to stamp fired_date
+/// (yesterday for the wrapped case, so tomorrow's wrap
+/// is not blocked). Pure.
+fn alarm_due_day<'a>(a: &Alarm, now_h: u32, now_mi: u32,
+                     today: &'a str, yesterday: &'a str, wd: u32)
+    -> Option<&'a str>
+{
+    if !a.enabled {
+        return None;
     }
     let alarm_min = (a.time.0 * 60 + a.time.1) as i64;
     let now_min = (now_h * 60 + now_mi) as i64;
-    (0..=60).contains(&(now_min - alarm_min))
+    let repeat_ok = |d: u32| a.repeat.is_empty() || a.repeat.contains(&d);
+    if (0..=60).contains(&(now_min - alarm_min))
+        && a.fired_date != today && repeat_ok(wd) {
+        return Some(today);
+    }
+    if !yesterday.is_empty()
+        && (0..=60).contains(&(now_min + 1440 - alarm_min))
+        && a.fired_date != yesterday && a.fired_date != today
+        && repeat_ok((wd + 6) % 7) {
+        return Some(yesterday);
+    }
+    None
 }
 
 /// fired_date to store on create/edit: an alarm set for
@@ -341,11 +362,13 @@ fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
         let snoozed_due = a.enabled
             && a.snooze_until > 0
             && markhor_appkit::now_unix() >= a.snooze_until;
-        let due = alarm_due(a, now.h, now.mi, &today, wd);
-        if due || snoozed_due {
+        let yesterday = fmt_date(&markhor_appkit::civil_from_days(
+            markhor_appkit::days_from_civil(now.date.y, now.date.m, now.date.d) - 1));
+        let due_day = alarm_due_day(a, now.h, now.mi, &today, &yesterday, wd);
+        if due_day.is_some() || snoozed_due {
             if markhor_appkit::notify("markhor-clock", &a.label, &format!("Alarm — {} (Snooze/Dismiss in Clock)", alarm_time_text(a.time.0, a.time.1)), "preferences-system-time") {
                 play_sound(&a.sound.clone());
-                a.fired_date = today.clone();
+                a.fired_date = due_day.unwrap_or(&today).to_string();
                 a.snooze_until = 0;
                 fired += 1;
             }
@@ -3063,6 +3086,17 @@ mod tests {
         let mut fired = mk(vec![]);
         fired.fired_date = "2027-01-01".into();
         assert!(!alarm_due(&fired, 7, 45, "2027-01-01", 4), "already fired today");
+        // R193 midnight grace: 23:30 alarm, checked 00:15
+        // next day (wd 5 = today, alarm day wd 4).
+        let mut late = mk(vec![4]);
+        late.time = (23, 30);
+        assert_eq!(alarm_due_day(&late, 0, 15, "2027-01-02", "2027-01-01", 5),
+                   Some("2027-01-01"));
+        assert_eq!(alarm_due_day(&late, 0, 31, "2027-01-02", "2027-01-01", 5),
+                   None, "past wrapped grace");
+        late.fired_date = "2027-01-01".into();
+        assert_eq!(alarm_due_day(&late, 0, 15, "2027-01-02", "2027-01-01", 5),
+                   None, "already fired for that day");
     }
 
     #[test]
