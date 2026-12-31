@@ -189,6 +189,15 @@ fn published_menus_fingerprint(menus: &[PubMenu]) -> u64 {
     h
 }
 
+/// R180: only the primary button activates panel items.
+/// The click branch previously caught every remaining
+/// button, so middle-click, side buttons and horizontal
+/// wheel (6/7) over Sound/CC/clock opened targets exactly
+/// like a left click. Pure.
+fn panel_primary_click(detail: u8) -> bool {
+    detail == 1
+}
+
 fn is_status_menu_kind(kind: &str) -> bool {
     matches!(kind, "wifi" | "bluetooth" | "sound" | "battery")
 }
@@ -3539,7 +3548,7 @@ fn main() {
                         panel.open_bar_menu(x, e.root_x as i32, e.root_y as i32);
                         println!("PANEL_RIGHTCLICK menu");
                     }
-                } else if e.event == panel.win {
+                } else if panel_primary_click(e.detail) && e.event == panel.win {
                     let x = panel.along(e.root_x as i32, e.root_y as i32);
                     if let Some(kind) = panel
                         .status_rects
@@ -4069,6 +4078,14 @@ mod tests {
         }
         for k in ["sni:org.kde.StatusNotifierItem-1", "clock", ""] {
             assert!(!is_status_menu_kind(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn only_primary_button_activates_panel() {
+        assert!(panel_primary_click(1));
+        for d in [2, 3, 4, 5, 6, 7, 8, 9] {
+            assert!(!panel_primary_click(d), "detail {d}");
         }
     }
 
