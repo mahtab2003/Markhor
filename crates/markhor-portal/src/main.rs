@@ -207,6 +207,9 @@ fn run_host(mut host: Host, title: &str) -> Option<String> {
             ctx.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = ctx.fill();
             let (m, t) = (&theme.metrics, &theme.theme);
+            // Framed window over an opaque background fill:
+            // solid card, same layout (r100fix1).
+            markhor_appkit::sheets::set_standalone_comp_off(true);
             match host {
                 Host::Panel(p) => p.paint(&ctx, w, h, m, t),
                 Host::Alert(a) => a.paint(&ctx, w, h, m, t),

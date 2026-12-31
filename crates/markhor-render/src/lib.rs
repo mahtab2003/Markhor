@@ -86,6 +86,48 @@ pub fn contain_rect(src_w: f64, src_h: f64, dst_x: f64, dst_y: f64, dst_w: f64, 
 /// consistent breathing margin while staying optically even.
 pub const ICON_CONTENT_FRACTION: f64 = 0.92;
 
+/// r100fix1 (owner: "Chrome open, its icons far too big"):
+/// fraction of the slot an icon's SOLID body (alpha > 160)
+/// may occupy. Measured through IconCache at a 200 px slot
+/// (examples/icon_optical_measure): pack tiles (WhiteSur
+/// google-chrome/firefox/settings/terminal) paint a solid
+/// body of 160 px = 80% of slot, because their canvas
+/// carries padding + soft shadow that the alpha>8 trim
+/// counts as content. A full-bleed foreign icon (Chrome's
+/// product-logo PNG, PWA icons, hicolor art) has no such
+/// padding, so trim normalisation alone painted its solid
+/// body at 92% of slot — 15% wider, ~32% more area than
+/// every neighbour. Cap the solid body at 80% (the pack's own
+/// painted size): full-bleed icons shrink to match.
+pub const ICON_SOLID_FRACTION: f64 = 0.80;
+
+/// Icon draw scale for a slot: trim-box contain scale,
+/// capped so the solid body never exceeds
+/// ICON_SOLID_FRACTION of the slot. Returns (scale,
+/// centre_on_solid): when the cap bites, centring must
+/// follow the solid box, not the shadow-inclusive trim.
+/// Pure.
+pub fn icon_draw_scale(
+    size: f64,
+    trim: (f64, f64),
+    solid: (f64, f64),
+) -> (f64, bool) {
+    let (_, _, dw, _) = contain_rect(
+        trim.0.max(1.0), trim.1.max(1.0), 0.0, 0.0,
+        size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
+    let s_trim = dw / trim.0.max(1.0);
+    if solid.0 <= 0.0 || solid.1 <= 0.0 {
+        return (s_trim, false);
+    }
+    let s_cap = (size * ICON_SOLID_FRACTION / solid.0)
+        .min(size * ICON_SOLID_FRACTION / solid.1);
+    if s_cap < s_trim {
+        (s_cap, true)
+    } else {
+        (s_trim, false)
+    }
+}
+
 /// The one modal scrim for the whole shell: BLACK at 0.32,
 /// never a theme colour. 2026-12-21 owner screenshot (dark,
 /// RDP/comp-off): the Log Out dialog sat in a thick opaque
@@ -2323,15 +2365,16 @@ fn paint_icon_text(
 
 /// The live Calendar tile in a `size` box at the origin.
 /// Geometry is measured against the neighbours it sits beside:
-/// after the cache's alpha-trim normalisation the WhiteSur
-/// tiles land at ~94-96% of the slot with a ~22% corner, so
-/// this tile is 94% / 22.5% — same optical box, same baseline,
-/// no jump when the pack changes.
+/// r100fix1 measurement (icon_optical_measure) puts pack
+/// tiles' solid body at 80% of slot (85% with shadow), not
+/// the 94-96% once assumed — the live tile at 94% stood out
+/// oversized exactly like a full-bleed foreign icon. Tile
+/// is 82% / 22.5% corner, inside the solid cap.
 fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
     // Grayscale AA: subpixel fringes show on a transparent
     // raster. with_gray_text below enforces this even when
     // the global smoothing choice is subpixel/none.
-    let tile = size * 0.94;
+    let tile = size * 0.82;
     let (tx, ty) = ((size - tile) / 2.0, (size - tile) / 2.0);
     let radius = tile * 0.225;
     // Soft ground shadow, kept inside the slot (a Dock node
@@ -2426,11 +2469,12 @@ pub struct IconCache {
     dir_index: std::cell::RefCell<
         std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>>>,
     cache: std::collections::HashMap<String, Option<ImageSurface>>,
-    /// Alpha-trim boxes (item N2): icon name -> (left, top, width,
-    /// height) of the opaque content inside the rasterised
-    /// surface, so grid surfaces (Dock, Markpad) can normalise
-    /// every icon to the same optical box.
-    trims: std::collections::HashMap<String, (f64, f64, f64, f64)>,
+    /// Alpha-trim boxes (item N2): icon name -> ((left, top,
+    /// width, height) of any paint, same for the solid body
+    /// alpha > 160) inside the rasterised surface, so grid
+    /// surfaces (Dock, Markpad) can normalise every icon to
+    /// the same optical box (r100fix1 solid cap).
+    trims: std::collections::HashMap<String, ((f64, f64, f64, f64), (f64, f64, f64, f64))>,
     /// Item P6: mac-style remap layer — the curated override map
     /// (data file when installed, compiled-in fallback otherwise)
     /// and the owner's preference flag (default ON).
@@ -3618,37 +3662,59 @@ impl IconCache {
     /// Opaque-content trim box of a cached icon, in surface
     /// pixels: (left, top, width, height). Computed once per
     /// icon. Fully transparent icons fall back to the full box.
-    fn trim_of(&mut self, name: &str) -> Option<(f64, f64, f64, f64)> {
+    fn trim_of(&mut self, name: &str)
+        -> Option<((f64, f64, f64, f64), (f64, f64, f64, f64))>
+    {
         if let Some(t) = self.trims.get(name) {
             return Some(*t);
         }
-        let mut surf = self.cache.get(name).and_then(|o| o.as_ref())?.clone();
-        let (w, h) = (surf.width(), surf.height());
+        let src = self.cache.get(name).and_then(|o| o.as_ref())?.clone();
+        let (w, h) = (src.width(), src.height());
         if w <= 0 || h <= 0 {
             return None;
         }
+        // r100fix1 root cause: data() on the shared cached
+        // surface always failed (other references exist), so
+        // trim silently fell back to the full canvas and
+        // optical normalisation never ran. Copy 1:1 first.
+        let mut surf = new_surface(w, h);
+        {
+            let cctx = Context::new(&surf).ok()?;
+            cctx.set_operator(cairo::Operator::Source);
+            let _ = cctx.set_source_surface(&src, 0.0, 0.0);
+            let _ = cctx.paint();
+        }
+        surf.flush();
         let stride = surf.stride() as usize;
         let data = surf.data().ok()?;
         let alpha = |x: usize, y: usize| -> u8 {
             // ARGB32 in memory is BGRA on little-endian: alpha at +3.
             data[y * stride + x * 4 + 3]
         };
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1i32, -1i32);
+        // (x0, y0, x1, y1) for any paint (alpha > 8, shadow
+        // included) and for the solid body (alpha > 160).
+        let mut any = (w, h, -1i32, -1i32);
+        let mut solid = (w, h, -1i32, -1i32);
         for y in 0..h {
             for x in 0..w {
-                if alpha(x as usize, y as usize) > 8 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
+                let a = alpha(x as usize, y as usize);
+                if a > 8 {
+                    any.0 = any.0.min(x); any.1 = any.1.min(y);
+                    any.2 = any.2.max(x); any.3 = any.3.max(y);
+                }
+                if a > 160 {
+                    solid.0 = solid.0.min(x); solid.1 = solid.1.min(y);
+                    solid.2 = solid.2.max(x); solid.3 = solid.3.max(y);
                 }
             }
         }
-        let t = if x1 < 0 {
-            (0.0, 0.0, w as f64, h as f64)
-        } else {
-            (x0 as f64, y0 as f64, (x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64)
+        let full = (0.0, 0.0, w as f64, h as f64);
+        let boxed = |b: (i32, i32, i32, i32)| {
+            if b.2 < 0 { full }
+            else { (b.0 as f64, b.1 as f64,
+                    (b.2 - b.0 + 1) as f64, (b.3 - b.1 + 1) as f64) }
         };
+        let t = (boxed(any), boxed(solid));
         self.trims.insert(name.to_string(), t);
         Some(t)
     }
@@ -4408,7 +4474,18 @@ impl IconCache {
         // the OPAQUE trim box instead of the raw canvas so
         // every icon's visible content occupies the same box,
         // on the same baseline.
-        let (tx, ty, tw, th) = self.trim_of(key).unwrap_or((0.0, 0.0, iw, ih));
+        let ((tx, ty, tw, th), (sx, sy, sw, sh)) = self
+            .trim_of(key)
+            .unwrap_or(((0.0, 0.0, iw, ih), (0.0, 0.0, iw, ih)));
+        let (sc, centre_solid) = icon_draw_scale(size, (tw, th), (sw, sh));
+        // Translation that centres the chosen box in the slot.
+        let (bx, by, bw, bh) = if centre_solid {
+            (sx, sy, sw, sh)
+        } else {
+            (tx, ty, tw, th)
+        };
+        let ox = (size - bw * sc) / 2.0 - bx * sc;
+        let oy = (size - bh * sc) / 2.0 - by * sc;
         // v0.1.4: pre-scaled variant cache (integer sizes —
         // the Dock's magnification slots). First visit to a
         // size pays the scale once; every later frame at that
@@ -4421,15 +4498,7 @@ impl IconCache {
                 let variant = new_surface(px, px);
                 if let Ok(vctx) = Context::new(&variant) {
                     let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
-                    // Contain (uniform scale, aspect preserved)
-                    // into the content fraction of the slot —
-                    // never stretch, never touch neighbours.
-                    let (dx, dy, dw, _dh) = contain_rect(
-                        tw, th, 0.0, 0.0,
-                        size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
-                    let sc = dw / tw;
-                    let ox = (size - size * ICON_CONTENT_FRACTION) / 2.0;
-                    vctx.translate(ox + dx - tx * sc, ox + dy - ty * sc);
+                    vctx.translate(ox, oy);
                     vctx.scale(sc, sc);
                     let _ = vctx.set_source_surface(surf, 0.0, 0.0);
                     let _ = vctx.paint();
@@ -4445,14 +4514,9 @@ impl IconCache {
             return true;
         }
         let surf = self.cache.get(key).and_then(|o| o.as_ref()).unwrap();
-        let (dx, dy, dw, _dh) = contain_rect(
-            tw, th, 0.0, 0.0,
-            size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
-        let s = dw / tw;
-        let ox = (size - size * ICON_CONTENT_FRACTION) / 2.0;
         ctx.save().unwrap();
-        ctx.translate(x + ox + dx - tx * s, y + ox + dy - ty * s);
-        ctx.scale(s, s);
+        ctx.translate(x + ox, y + oy);
+        ctx.scale(sc, sc);
         let _ = ctx.set_source_surface(surf, 0.0, 0.0);
         let _ = ctx.paint();
         ctx.restore().unwrap();
@@ -4727,7 +4791,10 @@ impl GlyphCache {
         ctx.translate(dx, dy);
         ctx.scale(dw / iw, dw / iw);
         let _ = ctx.set_source_surface(surf, 0.0, 0.0);
-        let _ = ctx.paint();
+        // r100fix1: honour the caller's alpha — dim/off
+        // status glyphs painted at full strength, so
+        // enabled and disabled looked identical.
+        let _ = ctx.paint_with_alpha(color.3.clamp(0.0, 1.0));
         ctx.restore().unwrap();
         true
     }
@@ -4817,6 +4884,19 @@ mod tests {
         assert_eq!(contain_rect(0.0, 64.0, 5.0, 5.0, 48.0, 48.0), (5.0, 5.0, 48.0, 48.0));
         // Content fraction leaves a breathing margin.
         assert!(ICON_CONTENT_FRACTION < 1.0 && ICON_CONTENT_FRACTION > 0.85);
+        // r100fix1 solid cap: pack tile (trim 85% of a 128
+        // canvas, solid 80%) keeps trim scale; full-bleed
+        // foreign icon (trim = solid = canvas) is capped so
+        // its solid body is ICON_SOLID_FRACTION of the slot.
+        let (s_pack, cap_pack) = icon_draw_scale(200.0, (118.0, 118.0), (102.0, 102.0));
+        assert!(!cap_pack);
+        assert!((102.0 * s_pack - 160.0).abs() < 2.0, "pack solid {s_pack}");
+        let (s_fb, cap_fb) = icon_draw_scale(200.0, (256.0, 256.0), (252.0, 252.0));
+        assert!(cap_fb);
+        assert!((252.0 * s_fb - 200.0 * ICON_SOLID_FRACTION).abs() < 0.01);
+        // Symbolic glyph (small solid, padded trim): no cap.
+        let (_, cap_sym) = icon_draw_scale(48.0, (40.0, 40.0), (24.0, 24.0));
+        assert!(!cap_sym);
     }
 
     #[test]

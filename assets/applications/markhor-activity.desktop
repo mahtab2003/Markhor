@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Activity
+Comment=Processes, CPU and memory
+Exec=markhor-activity
+Icon=markhor-activity
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=markhor-activity

@@ -18,3 +18,4 @@ markhor-appkit = { path = "../markhor-appkit" }
 x11rb.workspace = true
 cairo = { version = "0.20", package = "cairo-rs" }
 serde_json.workspace = true
+zbus.workspace = true

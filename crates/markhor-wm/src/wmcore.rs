@@ -550,6 +550,77 @@ pub fn is_foreign_locker_identity(class: &str, instance: &str) -> bool {
 /// list (2026-12-29 background non-closable windows); they
 /// stay framed and closable, and a user click still focuses
 /// them. Pure over the type flags the WM read from X.
+/// r100fix1 (owner: indicator windows — ibus, KDE Connect —
+/// appear as separate small windows on login, can't close,
+/// only minimise): tray/indicator-only identity. These apps
+/// belong in the menu-bar tray (panel SNI host), never as
+/// task windows: the WM classifies their framed windows
+/// background + starts them hidden (iconic); a tray Activate
+/// / _NET_ACTIVE_WINDOW restores them, and their close
+/// button hides instead of sending a WM_DELETE they ignore.
+/// Settings/setup UIs of the same families stay real windows.
+pub fn is_indicator_identity(class: &str, instance: &str, role: &str) -> bool {
+    let role_norm = norm_identity(role);
+    if matches!(role_norm.as_str(),
+        "tray" | "indicator" | "applet" | "statusicon" | "systray")
+    {
+        return true;
+    }
+    for raw in [class, instance] {
+        let toks = identity_tokens(raw);
+        if toks.is_empty() { continue; }
+        let joined = toks.concat();
+        if joined.ends_with("setup") || joined.ends_with("settings")
+            || joined.ends_with("preferences") || joined.ends_with("manager")
+        {
+            continue;
+        }
+        const TOKENS: &[&str] = &[
+            "ibus", "fcitx", "fcitx5", "indicator", "ayatana",
+            "appindicator", "kdeconnect", "blueman", "pasystray",
+            "systray", "statusicon", "udiskie", "solaar",
+        ];
+        if toks.iter().any(|t| TOKENS.contains(&t.as_str())) {
+            return true;
+        }
+        // Glued daemon names: ibus-ui-gtk3, nm-applet,
+        // kdeconnect-indicator, xfce4-...-plugin panels.
+        const PREFIXES: &[&str] = &[
+            "ibus", "fcitx", "indicator", "ayatana", "kdeconnect",
+            "nmapplet", "networkmanagerapplet",
+        ];
+        if PREFIXES.iter().any(|p| joined.starts_with(p)) {
+            return true;
+        }
+        if joined == "nmapplet" || joined.ends_with("applet")
+            && (joined.starts_with("nm") || joined.starts_with("blueman")
+                || joined.starts_with("pasystray"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// r100fix1 (owner: fullscreen apps override the top
+/// panel): fullscreen fills the monitor BELOW the menu
+/// bar (and inside a side panel), never over it. Bottom
+/// strut (Dock reserve) is not subtracted — the Dock
+/// overlays/auto-hides as designed. Pure.
+pub fn fullscreen_rect(
+    mon: (i32, i32, i32, i32),
+    insets: (i32, i32, i32), // left, right, top (panel edges)
+) -> (i32, i32, u32, u32) {
+    let (x, y, w, h) = mon;
+    let (l, r, t) = (insets.0.max(0), insets.1.max(0), insets.2.max(0));
+    (
+        x + l,
+        y + t,
+        (w - l - r).max(1) as u32,
+        (h - t).max(1) as u32,
+    )
+}
+
 pub fn is_background_window(
     splash: bool,
     utility: bool,
@@ -580,6 +651,35 @@ pub fn close_refused_recently(since_refused_ms: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indicator_identities_are_tray_only() {
+        assert!(is_indicator_identity("Ibus-ui-gtk3", "ibus-ui-gtk3", ""));
+        assert!(is_indicator_identity("kdeconnect-indicator", "kdeconnect-indicator", ""));
+        assert!(is_indicator_identity("org.kde.kdeconnect", "kdeconnect", ""));
+        assert!(is_indicator_identity("Indicator-sound", "indicator-sound", ""));
+        assert!(is_indicator_identity("Nm-applet", "nm-applet", ""));
+        assert!(is_indicator_identity("Blueman-applet", "blueman-applet", ""));
+        assert!(is_indicator_identity("Anything", "anything", "tray"));
+        // Settings/manager UIs and real apps stay windows.
+        assert!(!is_indicator_identity("Ibus-setup", "ibus-setup", ""));
+        assert!(!is_indicator_identity("Blueman-manager", "blueman-manager", ""));
+        assert!(!is_indicator_identity("Firefox", "firefox", ""));
+        assert!(!is_indicator_identity("Google-chrome", "google-chrome", ""));
+    }
+
+    #[test]
+    fn fullscreen_stays_below_panel() {
+        // 1920x1080, 28px top panel: fills below it.
+        assert_eq!(fullscreen_rect((0, 0, 1920, 1080), (0, 0, 28)),
+                   (0, 28, 1920, 1052));
+        // Side panel + top panel.
+        assert_eq!(fullscreen_rect((0, 0, 1920, 1080), (64, 0, 28)),
+                   (64, 28, 1856, 1052));
+        // No panel: whole monitor.
+        assert_eq!(fullscreen_rect((1920, 0, 1280, 800), (0, 0, 0)),
+                   (1920, 0, 1280, 800));
+    }
 
     #[test]
     fn dock_icon_rect_parsing_and_identity_resolution() {

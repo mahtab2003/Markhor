@@ -19,6 +19,8 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use markhor_theme::{LiveTheme, Rgba};
 
+mod sni;
+
 type Conn = markhor_x11::Conn;
 
 /// §5.3 hang rule: a backend action that never answers must
@@ -80,7 +82,10 @@ fn item_h(item: &Item, m: &markhor_theme::Metrics) -> i32 {
     if item.label == "-" {
         m.menu_separator_height.max(1)
     } else if parse_slider_pct(&item.action).is_some() {
-        m.menu_item_height + m.spacing_md
+        // r100fix1 spacing: label row + spacing_sm gap +
+        // 6px track + spacing_sm bottom pad (was label +
+        // spacing_md total, track attached to the label).
+        m.menu_item_height + 2 * m.spacing_sm + 6
     } else {
         m.menu_item_height
     }
@@ -347,9 +352,11 @@ fn battery_menu_items(pct: i64, status: &str) -> Vec<Item> {
 /// muted/not-connected state at reduced alpha.
 #[derive(Clone)]
 struct StatusItem {
-    kind: &'static str,
+    kind: String,
     label: String,
     dim: bool,
+    /// SNI indicator payload (service, path, icon name).
+    sni: Option<(String, String, String)>,
 }
 
 /// Item N5: one menu published by the focused app through
@@ -467,6 +474,9 @@ struct Panel {
     /// by draw_bar, so a right-click knows WHICH item it hit.
     status_rects: Vec<(i32, i32, String)>,
     glyphs: markhor_render::GlyphCache,
+    icons: markhor_render::IconCache,
+    sni_items: sni::Shared,
+    sni_sig: String,
     /// Item P7: menu-bar item visibility/format (panel.toml).
     items_cfg: PanelItems,
     /// Item P7: shared context menu for bar items.
@@ -746,7 +756,7 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
             if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
                 if p >= 0 {
-                    items.push(StatusItem { kind: "battery", label: format!("{}%", p), dim: false });
+                    items.push(StatusItem { kind: "battery".into(), label: format!("{}%", p), dim: false, sni: None });
                 }
             }
         }
@@ -754,20 +764,20 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
     if cfg.wifi {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::wifi() {
             let ssid = v.get("ssid").and_then(|s| s.as_str()).unwrap_or("");
-            items.push(StatusItem { kind: "wifi", label: String::new(), dim: ssid.is_empty() });
+            items.push(StatusItem { kind: "wifi".into(), label: String::new(), dim: ssid.is_empty(), sni: None });
         }
     }
     if cfg.bluetooth {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::bluetooth() {
             let powered = v.get("powered").and_then(|p| p.as_bool());
-            items.push(StatusItem { kind: "bluetooth", label: String::new(), dim: powered == Some(false) });
+            items.push(StatusItem { kind: "bluetooth".into(), label: String::new(), dim: powered == Some(false), sni: None });
         }
     }
     if cfg.sound {
         let volume = markhor_core::sound_volume();
         if volume.is_some() || markhor_core::probe::sound().available() {
             let dim = markhor_core::sound_muted() || volume == Some(0);
-            items.push(StatusItem { kind: "sound", label: String::new(), dim });
+            items.push(StatusItem { kind: "sound".into(), label: String::new(), dim, sni: None });
         }
     }
     items
@@ -1028,9 +1038,27 @@ impl Panel {
         self.items_cfg = load_panel_items();
         let cfg = self.items_cfg.clone();
         self.status_cache.refresh_if_stale(move || fetch_status_items(&cfg));
-        if let Some(items) = self.status_cache.get() {
-            self.status_items = items.clone();
+        self.apply_status_items();
+    }
+
+    /// Built-in status items + registered SNI indicators
+    /// (r100fix1 tray host), one list for the bar.
+    fn apply_status_items(&mut self) {
+        let mut items = self.status_cache.get().cloned().unwrap_or_default();
+        for sni in self.sni_items.lock().unwrap().iter() {
+            items.push(StatusItem {
+                kind: format!("sni:{}", sni.service),
+                label: if sni.title.is_empty() {
+                    sni.id.clone()
+                } else {
+                    sni.title.clone()
+                },
+                dim: false,
+                sni: Some((sni.service.clone(), sni.path.clone(),
+                           sni.icon_name.clone())),
+            });
         }
+        self.status_items = items;
     }
 
     /// Force status + dropdown caches to revalidate (after
@@ -1059,9 +1087,16 @@ impl Panel {
     fn poll_caches(&mut self) {
         let mut bar_dirty = false;
         if self.status_cache.poll() {
-            if let Some(items) = self.status_cache.get() {
-                self.status_items = items.clone();
-            }
+            self.apply_status_items();
+            bar_dirty = true;
+        }
+        // SNI indicators register/unregister asynchronously.
+        let sig = self.sni_items.lock().unwrap().iter()
+            .map(|i| format!("{}|{}|{}", i.service, i.icon_name, i.title))
+            .collect::<Vec<_>>().join(";");
+        if sig != self.sni_sig {
+            self.sni_sig = sig;
+            self.apply_status_items();
             bar_dirty = true;
         }
         let wifi_changed = self.wifi_cache.poll();
@@ -1352,12 +1387,12 @@ impl Panel {
         self.cc_rect = if self.items_cfg.control_center { (ry, 40) } else { (ry, 0) };
         let cc_y = ry;
         self.status_rects.clear();
-        let mut status_draw: Vec<(i32, i32, String, &'static str, bool)> = Vec::new();
+        let mut status_draw: Vec<(i32, i32, String, String, bool, Option<String>)> = Vec::new();
         for item in self.status_items.iter().rev() {
             let ih = if item.kind == "battery" { 44 } else { 36 };
             ry -= ih;
             self.status_rects.push((ry, ih, item.kind.to_string()));
-            status_draw.push((ry, ih, item.label.clone(), item.kind, item.dim));
+            status_draw.push((ry, ih, item.label.clone(), item.kind.clone(), item.dim, item.sni.as_ref().map(|s| s.2.clone())));
         }
         self.menus_limit = ry.max(0);
 
@@ -1373,14 +1408,15 @@ impl Panel {
             for menu in &self.menus {
                 v.str(&menu.title).i32(menu.x).i32(menu.w);
             }
-            for (y, _h, label, kind, dim) in &status_draw {
-                v.i32(*y).str(label).str(kind).bool(*dim);
+            for (y, _h, label, kind, dim, icon) in &status_draw {
+                v.i32(*y).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
             }
             v.finish()
         };
         let specs = [NodeSpec::new(1, Bounds::new(0, 0, thick, sh), version)];
         let menus = self.menus.clone();
         let glyphs = &mut self.glyphs;
+        let icons = &mut self.icons;
         let open_menu = self.open_menu;
         let clock = self.clock.clone();
         let show_cc = self.items_cfg.control_center;
@@ -1438,8 +1474,8 @@ impl Panel {
                 }
             }
             // Status items stacked.
-            for (y, ih, label, kind, dim) in &status_draw {
-                if open_kind.as_deref() == Some(*kind) {
+            for (y, ih, label, kind, dim, icon) in &status_draw {
+                if open_kind.as_deref() == Some(kind.as_str()) {
                     markhor_render::fill_rounded(
                         ctx, 3.0, *y as f64 + 2.0,
                         thick as f64 - 6.0, (*ih - 4) as f64,
@@ -1447,7 +1483,7 @@ impl Panel {
                         t.colors.c(&t.colors.text).with_alpha(0.12),
                     );
                 }
-                let glyph = match *kind {
+                let glyph = match kind.as_str() {
                     "wifi" => "lucide:wifi",
                     "bluetooth" => "lucide:bluetooth",
                     "sound" => "lucide:volume-2",
@@ -1455,7 +1491,15 @@ impl Panel {
                 };
                 let col = if *dim { text.with_alpha(0.45) } else { text };
                 let gx = (thick as f64 - 16.0) / 2.0;
-                if *kind == "battery" {
+                if let Some(icon_name) = icon {
+                    if !icon_name.is_empty() {
+                        icons.draw_icon_app(ctx, icon_name, label, "",
+                            gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, 16.0);
+                    } else {
+                        glyphs.draw(ctx, "lucide:circle-dot", gx,
+                            *y as f64 + (*ih as f64 - 16.0) / 2.0, 16.0, col);
+                    }
+                } else if kind == "battery" {
                     glyphs.draw(ctx, glyph, gx, *y as f64 + 4.0, 16.0, col);
                     markhor_render::draw_text_box_vcenter(
                         ctx, 0.0, *y as f64 + 22.0, thick as f64, 18.0,
@@ -1547,7 +1591,7 @@ impl Panel {
         // keeps its percentage beside the battery glyph.
         // v0.0.213: Bluetooth joins the row; dim items are
         // the real off/muted/not-connected state.
-        let mut status_draw: Vec<(i32, i32, String, &'static str, bool)> = Vec::new(); // (x, w, label, kind, dim)
+        let mut status_draw: Vec<(i32, i32, String, String, bool, Option<String>)> = Vec::new(); // (x, w, label, kind, dim)
         for item in self.status_items.iter().rev() {
             let tw = if item.kind == "battery" {
                 let (tw, _) = markhor_render::text_size(&sctx, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, &item.label);
@@ -1557,7 +1601,7 @@ impl Panel {
             };
             rx -= tw + 12;
             self.status_rects.push((rx, tw + 12, item.kind.to_string()));
-            status_draw.push((rx, tw + 12, item.label.clone(), item.kind, item.dim));
+            status_draw.push((rx, tw + 12, item.label.clone(), item.kind.clone(), item.dim, item.sni.as_ref().map(|s| s.2.clone())));
         }
         drop(sctx);
         let _ = &mut scratch;
@@ -1610,8 +1654,8 @@ impl Panel {
                 .bool(self.items_cfg.spotlight)
                 .bool(self.items_cfg.control_center)
                 .str(self.dropdown_kind.as_deref().unwrap_or(""));
-            for (x, _w, label, kind, dim) in &status_draw {
-                v.i32(x - right_start).str(label).str(kind).bool(*dim);
+            for (x, _w, label, kind, dim, icon) in &status_draw {
+                v.i32(x - right_start).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
             }
             v.i32(spot_rx - right_start).i32(cc_rx - right_start);
             v.finish()
@@ -1642,6 +1686,7 @@ impl Panel {
         let pos = self.pos();
         let menus = self.menus.clone();
         let glyphs = &mut self.glyphs;
+        let icons = &mut self.icons;
         let open_menu = self.open_menu;
         let clock = self.clock.clone();
         let show_cc = self.items_cfg.control_center;
@@ -1718,10 +1763,10 @@ impl Panel {
                             markhor_render::fill_rounded(ctx, bx + 1.5, knob_y, 8.0, 5.0, m.radius_xs, t.colors.surface_rgba().with_alpha(1.0));
                         }
                     }
-                    for (x, w2, label, kind, dim) in &status_draw {
+                    for (x, w2, label, kind, dim, icon) in &status_draw {
                         // Open-dropdown highlight, same pill as
                         // an open left menu title.
-                        if open_kind.as_deref() == Some(*kind) {
+                        if open_kind.as_deref() == Some(kind.as_str()) {
                             markhor_render::fill_rounded(
                                 ctx,
                                 *x as f64 + 2.0,
@@ -1732,7 +1777,7 @@ impl Panel {
                                 t.colors.c(&t.colors.text).with_alpha(0.12),
                             );
                         }
-                        let glyph = match *kind {
+                        let glyph = match kind.as_str() {
                             "wifi" => "lucide:wifi",
                             "bluetooth" => "lucide:bluetooth",
                             "sound" => "lucide:volume-2",
@@ -1740,7 +1785,15 @@ impl Panel {
                         };
                         let col = if *dim { text.with_alpha(0.45) } else { text };
                         let gy = (h as f64 - 16.0) / 2.0;
-                        if *kind == "battery" {
+                        if let Some(icon_name) = icon {
+                            if !icon_name.is_empty() {
+                                icons.draw_icon_app(ctx, icon_name, label, "",
+                                    *x as f64 + 8.0, gy, 16.0);
+                            } else {
+                                glyphs.draw(ctx, "lucide:circle-dot",
+                                    *x as f64 + 8.0, gy, 16.0, col);
+                            }
+                        } else if kind == "battery" {
                             markhor_render::draw_text_vcenter(ctx, *x as f64 + 4.0, 0.0, h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, col, label);
                             let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, label);
                             glyphs.draw(ctx, glyph, *x as f64 + 8.0 + tw, gy, 16.0, col);
@@ -2387,11 +2440,10 @@ impl Panel {
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
                 2 => {
-                    // 0.97, not 0.88: at 0.88 the selected sidebar
-                    // bubble and window text ghosted through the
-                    // menu over busy content (round-2 audit shot);
-                    // mac menus are near-opaque for legibility.
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(if mg == 0 { 1.0 } else { 0.97 }));
+                    // r100fix1: shared popup alpha (mac-like
+                    // translucent comp-on, solid comp-off);
+                    // was 0.97, which read as opaque.
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(mg == 0)));
                     markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
                 }
                 _ => {
@@ -2434,7 +2486,7 @@ impl Panel {
                         // both ends, matching the text inset).
                         markhor_render::draw_text_vcenter(ctx, m.menu_padding_x as f64, iy as f64, m.menu_item_height as f64, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, col, &item.label);
                         let (track_x, track_w) = slider_track(w, &m);
-                        let track_y = iy + ih - m.spacing_md - 6;
+                        let track_y = iy + m.menu_item_height + m.spacing_sm;
                         markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, 6.0, m.radius_xs, col.with_alpha(0.35));
                         let knob_x = slider_knob_x(pct, track_x, track_w);
                         if knob_x > track_x {
@@ -2710,6 +2762,8 @@ impl Panel {
             markhor_render::rounded_rect(&ctx, 0.0, 0.0,
                 w as f64, h as f64, m.card_radius);
             ctx.clip();
+            markhor_appkit::sheets::set_standalone_comp_off(
+                markhor_x11::comp_off(&self.conn, self.root));
             sheet.paint(&ctx, w, h, &m, &t);
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0,
                 w as f64, h as f64, m.card_radius,
@@ -3082,6 +3136,9 @@ fn main() {
         panel_mtime: panel_toml_mtime(),
         status_rects: Vec::new(),
         glyphs: markhor_render::GlyphCache::new(),
+        icons: markhor_render::IconCache::new("WhiteSur"),
+        sni_items: sni::start(),
+        sni_sig: String::new(),
         items_cfg: initial_items,
         ctx,
         cc_rect: (0, 0),
@@ -3223,6 +3280,7 @@ fn main() {
             panel.ctx.tick(&panel.conn);
         }
         if panel.theme.poll() {
+            panel.icons.set_theme(&panel.theme.theme.icon_theme.clone());
             panel.apply_position_inner(false);
             panel.build_menus_cached();
             panel.draw_bar();
@@ -3386,10 +3444,29 @@ fn main() {
                         }
                     }
                 } else if e.detail == 3 && e.event == panel.win {
-                    // Item P7: right-click opens the per-item
-                    // context menu (clock / status items / bar).
-                    panel.open_bar_menu(panel.along(e.event_x as i32, e.event_y as i32), e.root_x as i32, e.root_y as i32);
-                    println!("PANEL_RIGHTCLICK menu");
+                    // Indicator item: right-click is its
+                    // ContextMenu (SNI spec), not the bar menu.
+                    let x = panel.along(e.event_x as i32, e.event_y as i32);
+                    let sni_kind = panel.status_rects.iter()
+                        .find(|(rx, w, k)| k.starts_with("sni:")
+                            && x >= *rx && x < rx + w)
+                        .map(|(_, _, k)| k.clone());
+                    if let Some(svc) = sni_kind.as_deref()
+                        .and_then(|k| k.strip_prefix("sni:"))
+                    {
+                        panel.close_dropdown();
+                        if let Some(item) = panel.sni_items.lock().unwrap()
+                            .iter().find(|i| i.service == svc).cloned()
+                        {
+                            sni::activate(&item,
+                                e.root_x as i32, e.root_y as i32, true);
+                        }
+                    } else {
+                        // Item P7: right-click opens the per-item
+                        // context menu (clock / status items / bar).
+                        panel.open_bar_menu(x, e.root_x as i32, e.root_y as i32);
+                        println!("PANEL_RIGHTCLICK menu");
+                    }
                 } else if e.event == panel.win {
                     let x = panel.along(e.event_x as i32, e.event_y as i32);
                     if let Some(kind) = panel
@@ -3398,17 +3475,30 @@ fn main() {
                         .find(|(rx, w, _)| x >= *rx && x < rx + w)
                         .map(|(_, _, k)| k.clone())
                     {
-                        // Left-click a status item: its working
-                        // dropdown (or close it if already open).
-                        if panel.dropdown_kind.as_deref() == Some(kind.as_str()) {
+                        if let Some(svc) = kind.strip_prefix("sni:") {
+                            // Indicator item: Activate it.
+                            panel.close_dropdown();
+                            if let Some(item) = panel.sni_items.lock().unwrap()
+                                .iter().find(|i| i.service == svc).cloned()
+                            {
+                                sni::activate(&item,
+                                    e.root_x as i32, e.root_y as i32, false);
+                            }
+                        } else if panel.dropdown_kind.as_deref() == Some(kind.as_str()) {
                             panel.close_dropdown();
                         } else {
                             panel.open_status_menu(&kind);
                         }
-                    } else if panel.menu_win.is_some() {
-                        panel.close_dropdown();
                     } else if let Some(idx) = panel.menus.iter().position(|mn| x >= mn.x - 4 && x < mn.x + mn.w && x < panel.menus_limit) {
-                        panel.open_dropdown(idx);
+                        // r100fix1: a menu left open without
+                        // the grab (another popup held it)
+                        // must not eat this click: same title
+                        // toggles closed, another switches.
+                        if panel.open_menu == Some(idx) {
+                            panel.close_dropdown();
+                        } else {
+                            panel.open_dropdown(idx);
+                        }
                     } else if x >= panel.cc_rect.0 && x < panel.cc_rect.0 + panel.cc_rect.1 {
                         // Toggle the running Control Hub; only
                         // launch when none is running. Launching
@@ -3417,13 +3507,28 @@ fn main() {
                         // the IPC toggle had just shown), so CC
                         // never reopened after its first close
                         // (v0.0.38 proof find).
+                        panel.close_dropdown();
                         if markhor_ipc::call("control", &serde_json::json!({"cmd": "toggle"})).is_err() {
                             markhor_core::apps::launch(&["markhor-control".into(), "gui".into()]);
                         }
+                        panel_log("open-target", "control-center");
                     } else if x >= panel.spot_rect.0 && x < panel.spot_rect.0 + panel.spot_rect.1 {
-                        let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"}));
+                        panel.close_dropdown();
+                        // r100fix1: IPC failure used to be
+                        // swallowed — the item simply did
+                        // not open. Launch the owner instead.
+                        if markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"})).is_err() {
+                            markhor_core::apps::launch(&["markhor-launcher".into(), "spotlight".into()]);
+                        }
+                        panel_log("open-target", "spotlight");
                     } else if x >= panel.clock_rect.0 && x < panel.clock_rect.0 + panel.clock_rect.1 {
-                        let _ = markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"}));
+                        panel.close_dropdown();
+                        if markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"})).is_err() {
+                            markhor_core::apps::launch(&["markhor-notify".into(), "center".into()]);
+                        }
+                        panel_log("open-target", "notice-center");
+                    } else if panel.menu_win.is_some() {
+                        panel.close_dropdown();
                     }
                 } else if Some(e.event) == panel.menu_win {
                     // Item P8: with the pointer grab held, presses
@@ -3449,9 +3554,14 @@ fn main() {
                                 .find(|(x0, w, _)| along >= *x0 && along < x0 + w)
                                 .map(|(_, _, k)| k.clone())
                             {
-                                // Switch straight to the status
-                                // menu (or close if it is open).
-                                if panel.dropdown_kind.as_deref() == Some(kind.as_str()) {
+                                if let Some(svc) = kind.strip_prefix("sni:") {
+                                    panel.close_dropdown();
+                                    if let Some(item) = panel.sni_items.lock().unwrap()
+                                        .iter().find(|i| i.service == svc).cloned()
+                                    {
+                                        sni::activate(&item, rx, ry, false);
+                                    }
+                                } else if panel.dropdown_kind.as_deref() == Some(kind.as_str()) {
                                     panel.close_dropdown();
                                 } else {
                                     panel.open_status_menu(&kind);
@@ -3463,10 +3573,16 @@ fn main() {
                                 }
                             } else if along >= panel.spot_rect.0 && along < panel.spot_rect.0 + panel.spot_rect.1 {
                                 panel.close_dropdown();
-                                let _ = markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"}));
+                                if markhor_ipc::call("launcher", &serde_json::json!({"cmd": "spotlight"})).is_err() {
+                                    markhor_core::apps::launch(&["markhor-launcher".into(), "spotlight".into()]);
+                                }
+                                panel_log("open-target", "spotlight");
                             } else if along >= panel.clock_rect.0 && along < panel.clock_rect.0 + panel.clock_rect.1 {
                                 panel.close_dropdown();
-                                let _ = markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"}));
+                                if markhor_ipc::call("notify", &serde_json::json!({"cmd": "toggle-center"})).is_err() {
+                                    markhor_core::apps::launch(&["markhor-notify".into(), "center".into()]);
+                                }
+                                panel_log("open-target", "notice-center");
                             } else {
                                 panel.close_dropdown();
                             }
@@ -3780,7 +3896,7 @@ mod tests {
         assert_eq!(parse_slider_pct("sound-mute"), None);
         let m = markhor_theme::Metrics::default();
         let slider = Item { label: "Volume 42%".into(), action: "slider:sound:42".into(), enabled: true };
-        assert_eq!(item_h(&slider, &m), m.menu_item_height + m.spacing_md);
+        assert_eq!(item_h(&slider, &m), m.menu_item_height + 2 * m.spacing_sm + 6); // r100fix1 spaced slider row
         assert_eq!(item_h(&sep(), &m), 9);
     }
 

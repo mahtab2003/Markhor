@@ -103,6 +103,10 @@ struct Client {
     /// never show it, _NET_WM_STATE_SKIP_TASKBAR preserved.
     /// Still framed/closable; a click focuses it normally.
     background: bool,
+    /// r100fix1: tray/indicator-only identity (ibus, KDE
+    /// Connect, ayatana...). Background + starts hidden;
+    /// close hides instead of WM_DELETE (they ignore it).
+    indicator: bool,
     /// R85 _NET_WM_SYNC_REQUEST: XSync counter id (0 =
     /// client does not support sync pacing), last value
     /// sent, when it was sent, and whether a resize
@@ -2134,12 +2138,11 @@ impl Wm {
             }
             let target = match self.clients.get(&win) {
                 Some(cl) if cl.fullscreen => {
-                    // R28: fullscreen = the client's monitor,
-                    // not the whole multi-monitor screen.
-                    let mon = self.monitor_for_client(cl);
-                    let tb = self.tb_for(cl);
-                    Some((mon.x, mon.y + tb, mon.w.max(1) as u32,
-                          (mon.h - tb).max(1) as u32, true))
+                    // r100fix1: fullscreen = monitor below
+                    // the panel, repaired live if the panel
+                    // edge moves.
+                    let (fx, fy, fw, fh) = self.fullscreen_geometry(cl);
+                    Some((fx, fy, fw, fh, true))
                 }
                 Some(cl) if cl.maximised => { let r = self.maximised_rect(cl); Some((r.0, r.1, r.2, r.3, false)) }
                 _ => None,
@@ -2560,7 +2563,18 @@ impl Wm {
             || (utility != 0 && types.contains(&utility));
         // Background palette/splash/skip-taskbar: framed and
         // closable, but no focus steal and no Dock/task tile.
-        let background = wmcore::is_background_window(
+        let role = {
+            let atom = type_atom(b"WM_WINDOW_ROLE");
+            if atom != 0 {
+                self.conn.get_property(false, win, atom, AtomEnum::ANY, 0, 64)
+                    .ok().and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.value)
+                        .trim_end_matches('\0').to_string())
+                    .unwrap_or_default()
+            } else { String::new() }
+        };
+        let indicator = wmcore::is_indicator_identity(&class, &instance, &role);
+        let background = indicator || wmcore::is_background_window(
             splash != 0 && types.contains(&splash),
             utility != 0 && types.contains(&utility),
             toolbar != 0 && types.contains(&toolbar),
@@ -2612,6 +2626,7 @@ impl Wm {
             instance,
             csd, gtk_extents, above: init_above, transient_for, modal, tiled: None,
             background,
+            indicator,
             sync_counter, sync_value: 0, sync_sent_at: None, sync_deferred: false,
         };
         self.set_wm_state(&client);
@@ -2653,6 +2668,17 @@ impl Wm {
             } else {
                 self.focus(win);
             }
+        }
+        if indicator && on_current {
+            // Tray-only: never a visible task window on
+            // login. It stays running (tray Activate /
+            // _NET_ACTIVE_WINDOW restores via focus()).
+            println!("INDICATOR_WINDOW_HIDDEN win={:#x} class={} instance={} (tray-only, no task window)",
+                     win, client.class, client.instance);
+            markhor_core::log("markhor-wm", &format!(
+                "INDICATOR_WINDOW_HIDDEN win={:#x} class={} instance={}",
+                win, client.class, client.instance));
+            self.set_minimised_now(win, true);
         }
         self.sync_grips(win);
         self.draw_frame(win);
@@ -2733,11 +2759,26 @@ impl Wm {
                 }
             }
         }
-        // S2-010: a visible fullscreen window covers panel/Dock.
-        for w in &self.stacking {
-            if let Some(c) = self.clients.get(w) {
-                if c.fullscreen && !c.minimised && c.desktop == self.current_desktop {
-                    let _ = self.conn.configure_window(c.frame, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        // r100fix1: fullscreen stays BELOW the panel (see
+        // fullscreen_geometry) and the shell bars stay
+        // above it: raise non-client strut windows (panel,
+        // Dock) over framed clients.
+        if let Ok(tree) = self.conn.query_tree(self.root) {
+            if let Ok(reply) = tree.reply() {
+                for w in reply.children {
+                    if self.clients.contains_key(&w)
+                        || self.frame_of.contains_key(&w)
+                        || w == self.desktop_win
+                    {
+                        continue;
+                    }
+                    let types = markhor_x11::get_cardinals(
+                        &self.conn, w, self.atoms.net_wm_window_type);
+                    if types.contains(&self.atoms.net_wm_window_type_dock) {
+                        let _ = self.conn.configure_window(
+                            w, &ConfigureWindowAux::new()
+                                .stack_mode(StackMode::ABOVE));
+                    }
                 }
             }
         }
@@ -3693,20 +3734,43 @@ impl Wm {
         }
     }
 
+    /// r100fix1: fullscreen geometry — monitor minus the
+    /// panel edges (top/side struts), so the menu bar
+    /// always stays visible above a fullscreen app.
+    fn fullscreen_geometry(&self, c: &Client) -> (i32, i32, u32, u32) {
+        let mon = self.monitor_for_client(c);
+        let (sw, _sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let insets = match self.strut_insets() {
+            Some((l, r, t, _b)) => (
+                if mon.x <= 0 { (l - mon.x).max(0) } else { 0 },
+                if mon.right() >= sw as i32 {
+                    (r - (sw as i32 - mon.right())).max(0)
+                } else { 0 },
+                if mon.y <= 0 { (t - mon.y).max(0) } else { 0 },
+            ),
+            None => (0, 0, if mon.primary {
+                self.theme.metrics.panel_height
+            } else { 0 }),
+        };
+        wmcore::fullscreen_rect((mon.x, mon.y, mon.w, mon.h), insets)
+    }
+
     fn set_fullscreen(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
         let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.fullscreen {
             c.saved = Some((c.x, c.y, c.w, c.h));
-            // R28: the client's monitor, not both screens.
-            let mon = self.monitor_for_client(&c);
-            // S2-010 true fullscreen, no titlebar; CSD
+            // r100fix1: fullscreen below the panel (owner:
+            // fullscreen overriding the top panel). CSD
             // shadow margin offset so the visible window
-            // fills the monitor exactly.
+            // fills the fullscreen rect exactly.
+            let (fx, fy, fw, fh) = self.fullscreen_geometry(&c);
             let (el, er, et, eb) = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
-            c.x = mon.x - el; c.y = mon.y - et;
-            c.w = (mon.w + el + er).max(1) as u32;
-            c.h = (mon.h + et + eb).max(1) as u32; c.tiled = None;
+            c.x = fx - el; c.y = fy - et;
+            c.w = (fw as i32 + el + er).max(1) as u32;
+            c.h = (fh as i32 + et + eb).max(1) as u32; c.tiled = None;
+            println!("FULLSCREEN_BELOW_PANEL win={:#x} x={} y={} w={} h={}",
+                     win, fx, fy, fw, fh);
             c.fullscreen = true;
         } else if !on && c.fullscreen {
             if let Some((x, y, w, h)) = c.saved.take() {
@@ -4388,6 +4452,15 @@ impl Wm {
     }
 
     fn close_client(&mut self, win: Window) {
+        // r100fix1: an indicator window's close hides it
+        // back to the tray — these apps ignore WM_DELETE
+        // (owner: "can't close, only minimise"), and killing
+        // the daemon from a window button would be wrong.
+        if self.clients.get(&win).map(|c| c.indicator).unwrap_or(false) {
+            println!("INDICATOR_WINDOW_CLOSE_HIDES win={:#x}", win);
+            self.set_minimised(win, true);
+            return;
+        }
         // Close animation (2026-12-30 owner (2)): shrink
         // toward the window centre, THEN WM_DELETE. If the
         // app refuses (save prompt) pending_close restores

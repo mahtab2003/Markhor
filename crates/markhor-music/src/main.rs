@@ -3282,9 +3282,19 @@ impl Music {
                 match art.and_then(|a| cairo::ImageSurface::create_from_png(
                     &mut std::fs::File::open(&a).ok()?).ok()) {
                     Some(img) if img.width() > 0 && img.height() > 0 => {
+                        // r100fix1: cover-crop, never stretch
+                        // non-square artwork into the tile.
+                        let sc = (48.0 / img.width() as f64)
+                            .max(48.0 / img.height() as f64);
                         ctx.save().unwrap();
-                        ctx.translate(px as f64, (by + 6) as f64);
-                        ctx.scale(48.0 / img.width() as f64, 48.0 / img.height() as f64);
+                        markhor_render::rounded_rect(&ctx, px as f64,
+                            (by + 6) as f64, 48.0, 48.0, m.radius_sm);
+                        ctx.clip();
+                        ctx.translate(px as f64
+                            + (48.0 - img.width() as f64 * sc) / 2.0,
+                            (by + 6) as f64
+                            + (48.0 - img.height() as f64 * sc) / 2.0);
+                        ctx.scale(sc, sc);
                         let _ = ctx.set_source_surface(&img, 0.0, 0.0);
                         let _ = ctx.paint();
                         ctx.restore().unwrap();

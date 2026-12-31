@@ -1623,6 +1623,8 @@ struct Cal {
     menu_day: Option<Date>,
     menu_cal: Option<String>,
     dialog: Option<Dialog>,
+    /// r100fix1 date/time picker + editor field index.
+    picker: Option<(markhor_appkit::Picker, usize)>,
     last_check: std::time::Instant,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
@@ -2463,6 +2465,14 @@ impl Cal {
                 v.u64(ctl).str(&d.0).str(&d.1).str(&d.2).str(&d.3).str(&d.4).bool(caret);
             }));
         }
+        if let Some((picker, idx)) = &self.picker {
+            let b = Bounds::new(0, 0, w, h);
+            let fp = picker.fingerprint();
+            let idx = *idx;
+            specs.push(base(8, b, &move |v: &mut VersionBuilder| {
+                v.u64(fp).u64(idx as u64);
+            }));
+        }
         self.hits_painted = false;
         let bounds: std::collections::HashMap<u64, Bounds> =
             specs.iter().map(|s| (s.id, s.bounds)).collect();
@@ -3085,6 +3095,9 @@ impl Cal {
             }
             if let Some(dlg) = &self.dialog {
                 draw_dialog(&ctx, &mut self.hits, w, h, dlg, &m, &t);
+            }
+            if let Some((picker, _)) = &self.picker {
+                picker.paint(&ctx, w, h, &m, &t);
             }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
@@ -4118,6 +4131,14 @@ impl Cal {
                 m,
                 t,
             );
+            // r100fix1: date/time fields get a picker
+            // button (typed entry still works).
+            if matches!(idx, 1 | 2 | 3 | 6 | 7) {
+                markhor_appkit::button(
+                    ctx, &mut self.hits, fx + width + m.spacing_sm, y,
+                    76, "Pick\u{2026}", false,
+                    &format!("pick:{}", idx), m, t);
+            }
             y += pitch;
             if idx == 1 {
                 // All-day toggle (macOS switch) under the date.
@@ -4470,6 +4491,41 @@ impl Cal {
             }
             return;
         }
+        if let Some(idx) = action.strip_prefix("pick:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if let Some(ed) = &self.editor {
+                let text = match idx {
+                    1 => ed.date.text.clone(),
+                    2 => ed.start.text.clone(),
+                    3 => ed.end.text.clone(),
+                    6 => ed.until.text.clone(),
+                    _ => ed.end_date.text.clone(),
+                };
+                let picker = if matches!(idx, 2 | 3) {
+                    let (hh, mi) = markhor_appkit::parse_hhmm(&text)
+                        .unwrap_or((9, 0));
+                    markhor_appkit::Picker::time(
+                        if idx == 2 { "Start time" } else { "End time" },
+                        hh, mi)
+                } else {
+                    markhor_appkit::Picker::date(
+                        match idx {
+                            1 => "Event date",
+                            6 => "Repeat until",
+                            _ => "End date",
+                        },
+                        markhor_appkit::parse_iso_date(&text),
+                        idx == 6)
+                };
+                println!("CALENDAR_PICKER field={} {}",
+                    idx, picker.log_line(self.w, self.h,
+                                         &self.theme.metrics));
+                self.picker = Some((picker, idx));
+            }
+            self.draw();
+            return;
+        }
         match action {
             "about" => {
                 markhor_core::apps::launch(&[
@@ -4818,7 +4874,53 @@ impl Cal {
         self.draw();
     }
 
+    fn picker_outcome(&mut self,
+                      outcome: Option<markhor_appkit::PickerOutcome>) {
+        use markhor_appkit::PickerOutcome as O;
+        match outcome {
+            Some(O::Date(y, mo, d)) => {
+                if let (Some((_, idx)), Some(ed)) =
+                    (self.picker.take(), &mut self.editor)
+                {
+                    ed.field_mut(idx).set(&format!(
+                        "{:04}-{:02}-{:02}", y, mo, d));
+                    println!("CALENDAR_PICKED field={} {:04}-{:02}-{:02}",
+                             idx, y, mo, d);
+                }
+            }
+            Some(O::Time(hh, mi)) => {
+                if let (Some((_, idx)), Some(ed)) =
+                    (self.picker.take(), &mut self.editor)
+                {
+                    ed.field_mut(idx).set(&format!("{:02}:{:02}", hh, mi));
+                    println!("CALENDAR_PICKED field={} {:02}:{:02}",
+                             idx, hh, mi);
+                }
+            }
+            Some(O::Clear) => {
+                if let (Some((_, idx)), Some(ed)) =
+                    (self.picker.take(), &mut self.editor)
+                {
+                    ed.field_mut(idx).set("");
+                }
+            }
+            Some(O::Cancelled) => {
+                self.picker = None;
+            }
+            None => {}
+        }
+        self.draw();
+    }
+
     fn key(&mut self, detail: u8, state: u16) {
+        if self.picker.is_some() {
+            if let Some(key) = decode_key(detail, state) {
+                let outcome = self.picker.as_mut()
+                    .and_then(|(p, _)| p.key(&key));
+                self.picker_outcome(outcome);
+            }
+            return;
+        }
         // v0.0.170: PageUp/PageDown page the calendars
         // list by one viewport. They had no meaning in
         // Calendar before (decode_key does not map
@@ -5170,6 +5272,7 @@ fn main() {
         menu_day: None,
         menu_cal: None,
         dialog: None,
+        picker: None,
         last_check: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
@@ -5487,7 +5590,15 @@ fn main() {
                     }
                     app.draw();
                 } else if e.detail == 1 {
-                    if app.cal_scrollbar_press(x, y) {
+                    if app.picker.is_some() {
+                        let outcome = {
+                            let m = app.theme.metrics.clone();
+                            app.picker.as_mut().and_then(|(p, _)| {
+                                p.press(x, y, app.w, app.h, &m)
+                            })
+                        };
+                        app.picker_outcome(outcome);
+                    } else if app.cal_scrollbar_press(x, y) {
                         // consumed by the calendars scrollbar
                     } else if app.search_scrollbar_press(x, y) {
                         // consumed by the search scrollbar

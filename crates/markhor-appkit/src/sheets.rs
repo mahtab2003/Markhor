@@ -23,6 +23,18 @@ pub enum SheetOutcome<T> {
     Cancelled,
 }
 
+thread_local! {
+    static STANDALONE_COMP_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Hosts painting a standalone sheet in its own window
+/// declare compositor state so the card is translucent
+/// comp-on and solid comp-off (same layout).
+pub fn set_standalone_comp_off(comp_off: bool) {
+    STANDALONE_COMP_OFF.with(|c| c.set(comp_off));
+}
+
 fn card_in(r: (i32, i32, i32, i32), w: i32, h: i32)
     -> (i32, i32, i32, i32) {
     let w = w.min((r.2 - 32).max(200));
@@ -37,7 +49,9 @@ fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
     markhor_render::paint_scrim(ctx, r.0 as f64, r.1 as f64,
         r.2 as f64, r.3 as f64);
     markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
-        c.3 as f64, m.card_radius, t.colors.c(&t.colors.surface));
+        c.3 as f64, m.card_radius,
+        t.colors.c(&t.colors.surface)
+            .with_alpha(m.popup_card_alpha(false)));
     markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
         c.3 as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
 }
@@ -51,7 +65,12 @@ fn sheet_card(ctx: &cairo::Context, r: (i32, i32, i32, i32),
               w: i32, h: i32, standalone: bool,
               m: &Metrics, t: &Theme) -> (i32, i32, i32, i32) {
     if standalone {
-        markhor_render::set(ctx, t.colors.c(&t.colors.surface));
+        // r100fix1: translucent comp-on; the host sets
+        // comp_off on the sheet for the solid fallback
+        // (alpha in a comp-off ARGB window darkens).
+        markhor_render::set(ctx, t.colors.c(&t.colors.surface)
+            .with_alpha(m.popup_card_alpha(
+                STANDALONE_COMP_OFF.with(|c| c.get()))));
         ctx.rectangle(r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
         let _ = ctx.fill();
         return r;
@@ -913,10 +932,32 @@ mod tests {
             let ctx = cairo::Context::new(&surf).unwrap();
             a.paint(&ctx, w, h, &m, &t);
         }
+        // r100fix1: comp-on the standalone card is
+        // translucent (premultiplied surface x popup
+        // alpha over transparency); comp-off solid.
+        let alpha = m.popup_card_alpha(false);
+        assert!(alpha < 1.0);
+        let want = ((surf_rgb.0 as f64 * alpha).round() as i32,
+                    (surf_rgb.1 as f64 * alpha).round() as i32,
+                    (surf_rgb.2 as f64 * alpha).round() as i32);
+        for (x, y) in [(2, h / 2), (w - 3, 2), (w / 2, 2), (2, h - 3)] {
+            let got = px(&mut surf, x, y);
+            assert!((got.0 - want.0).abs() <= 1
+                    && (got.1 - want.1).abs() <= 1
+                    && (got.2 - want.2).abs() <= 1,
+                "standalone card must reach the edge translucent at {x},{y} of {w}x{h}: got {got:?} want {want:?}");
+        }
+        set_standalone_comp_off(true);
+        let mut surf = markhor_render::new_surface(w, h);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            a.paint(&ctx, w, h, &m, &t);
+        }
+        set_standalone_comp_off(false);
         for (x, y) in [(2, h / 2), (w - 3, 2), (w / 2, 2), (2, h - 3)] {
             let got = px(&mut surf, x, y);
             assert_eq!(got, surf_rgb,
-                "standalone card must reach the window edge at {x},{y} of {w}x{h}");
+                "comp-off standalone card must be solid at {x},{y} of {w}x{h}");
         }
     }
 

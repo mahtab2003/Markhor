@@ -1209,6 +1209,8 @@ struct Contacts {
     menu_id: Option<String>,
     menu_group: Option<String>,
     dialog: Option<Dialog>,
+    /// r100fix1 birthday date-picker modal.
+    picker: Option<markhor_appkit::Picker>,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
     /// Decoded avatar surfaces by contact id, keyed also by
@@ -1523,7 +1525,93 @@ struct EditorGeom {
 }
 
 fn editor_row_step(m: &markhor_theme::Metrics) -> i32 {
-    m.field_height + m.spacing_xs
+    m.field_height + m.spacing_sm
+}
+
+/// r100fix1 grouped editor layout (owner: new-contact
+/// items had no spacing, no field-type data): section
+/// headers (Name / Phone / Email / Details), spacing_sm
+/// between fields, spacing_md between groups. Returns
+/// (field y offsets, (header y, title) list, content_h).
+/// Pure; paint, reveal and geometry share it.
+fn editor_layout(m: &markhor_theme::Metrics)
+    -> ([i32; 14], Vec<(i32, &'static str)>, i32)
+{
+    const GROUPS: [(usize, &str); 4] = [
+        (0, "Name"), (3, "Phone"), (7, "Email"), (11, "Details"),
+    ];
+    let header_h = 18 + m.spacing_xs;
+    let mut offsets = [0i32; 14];
+    let mut headers = Vec::new();
+    let mut y = 0;
+    for (gi, (start, title)) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            y += m.spacing_md;
+        }
+        headers.push((y, *title));
+        y += header_h;
+        let end = GROUPS.get(gi + 1).map(|g| g.0).unwrap_or(14);
+        for fi in *start..end {
+            offsets[fi] = y;
+            y += m.field_height;
+            if fi + 1 < end {
+                y += m.spacing_sm;
+            }
+        }
+    }
+    (offsets, headers, y)
+}
+
+/// Typed-field validation (r100fix1): phone/email/
+/// birthday values are checked by type on save, with
+/// the offending field named. Empty is always allowed.
+/// Pure.
+fn validate_editor(values: &[String; 14]) -> Option<String> {
+    for i in 3..7 {
+        let v = values[i].trim();
+        if !v.is_empty()
+            && !v.chars().all(|c| c.is_ascii_digit()
+                || "+()-. ".contains(c))
+        {
+            return Some(format!(
+                "{} looks invalid — digits, +, spaces and                  ( ) - . only", FIELDS[i].1));
+        }
+    }
+    for i in 7..11 {
+        let v = values[i].trim();
+        if !v.is_empty() {
+            let ok = v.split_once('@').map(|(a, b)| {
+                !a.is_empty() && b.contains('.')
+                    && !b.starts_with('.') && !b.ends_with('.')
+                    && !v.contains(char::is_whitespace)
+            }).unwrap_or(false);
+            if !ok {
+                return Some(format!(
+                    "{} looks invalid — expected name@example.com",
+                    FIELDS[i].1));
+            }
+        }
+    }
+    let b = values[12].trim();
+    if !b.is_empty() && markhor_appkit::parse_iso_date(b).is_none() {
+        return Some(
+            "Birthday looks invalid — pick a date or use              YYYY-MM-DD".into());
+    }
+    None
+}
+
+/// Typed placeholder per field (r100fix1).
+fn field_placeholder(fi: usize) -> &'static str {
+    match fi {
+        0 => "First name",
+        1 => "Last name",
+        2 => "Company",
+        3..=6 => "+92 300 0000000",
+        7..=10 => "name@example.com",
+        11 => "Street, City",
+        12 => "Pick a date",
+        _ => "Notes",
+    }
 }
 
 fn editor_geom(w: i32, h: i32, off: i32, m: &markhor_theme::Metrics) -> EditorGeom {
@@ -1532,7 +1620,7 @@ fn editor_geom(w: i32, h: i32, off: i32, m: &markhor_theme::Metrics) -> EditorGe
     let button_y = status_y - m.spacing_sm - m.button_height;
     let fields_top = (m.spacing_md + m.contacts_avatar_detail_size + m.spacing_sm).max(72);
     let view_h = (button_y - m.spacing_sm - fields_top).max(0);
-    let content_h = FIELDS.len() as i32 * editor_row_step(m) - m.spacing_xs;
+    let content_h = editor_layout(m).2;
     let max_off = (content_h - view_h).max(0);
     let (thumb_y, thumb_h) = if max_off > 0 && view_h > 0 {
         markhor_appkit::scrollbar_thumb(fields_top, view_h, view_h, max_off, off.clamp(0, max_off))
@@ -1560,7 +1648,15 @@ fn editor_geom(w: i32, h: i32, off: i32, m: &markhor_theme::Metrics) -> EditorGe
 /// minimum amount, clamped.
 fn editor_reveal(fi: usize, h: i32, off: i32, m: &markhor_theme::Metrics) -> i32 {
     let g = editor_geom(0, h, off, m);
-    let row_top = fi as i32 * editor_row_step(m);
+    let (offsets, headers, _) = editor_layout(m);
+    // First field of a group reveals its header too.
+    let row_top = match fi {
+        0 => headers[0].0,
+        3 => headers[1].0,
+        7 => headers[2].0,
+        11 => headers[3].0,
+        _ => offsets[fi.min(13)],
+    };
     let row_bottom = row_top + m.field_height;
     let mut next = off.clamp(0, g.max_off);
     if row_top < next {
@@ -2158,6 +2254,14 @@ impl Contacts {
             specs.push(base(5, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&d.0).str(&d.1).str(&d.2).str(&d.3)
                     .str(&d.4).bool(caret && d.5);
+            }));
+        }
+        if let Some(picker) = &self.picker {
+            let b = Bounds::new(0, 0, w, h);
+            let pfp = picker.fingerprint();
+            let fp = self.edit[12].text.clone();
+            specs.push(base(6, b, &move |v: &mut VersionBuilder| {
+                v.u64(pfp).str(&fp);
             }));
         }
         self.hits_painted = false;
@@ -2820,7 +2924,8 @@ impl Contacts {
                     println!("CONTACTS_LABEL_COL {}", llog);
                     self.label_log = llog;
                 }
-                let row_step = editor_row_step(&m);
+                let (field_offsets, group_headers, _) =
+                    editor_layout(&m);
                 ctx.save().unwrap();
                 ctx.rectangle(
                     sw as f64,
@@ -2829,8 +2934,23 @@ impl Contacts {
                     eg.view_h as f64,
                 );
                 ctx.clip();
+                for (hy_off, title) in &group_headers {
+                    let hy = eg.fields_top - editor_off + hy_off;
+                    if hy + 18 > eg.fields_top
+                        && hy < eg.fields_top + eg.view_h
+                    {
+                        markhor_render::draw_text_box(
+                            &ctx, ex as f64, hy as f64,
+                            ew as f64, &m.font_family,
+                            m.small_font_size,
+                            markhor_render::Weight::Semibold,
+                            t.colors.c(&t.colors.text_secondary),
+                            &title.to_uppercase(), false);
+                    }
+                }
                 for (fi, (_, label)) in FIELDS.iter().enumerate() {
-                    let fy = eg.fields_top - editor_off + fi as i32 * row_step;
+                    let fy = eg.fields_top - editor_off
+                        + field_offsets[fi];
                     if fy + m.field_height <= eg.fields_top
                         || fy >= eg.fields_top + eg.view_h
                     {
@@ -2849,11 +2969,7 @@ impl Contacts {
                         label,
                         false,
                     );
-                    let placeholder = if *label == "Birthday" {
-                        "YYYY-MM-DD"
-                    } else {
-                        label
-                    };
+                    let placeholder = field_placeholder(fi);
                     // Draw into a scratch hit list, then
                     // register only the visible part.
                     let mut scratch = Hits::default();
@@ -2881,6 +2997,19 @@ impl Contacts {
                             &format!("field:{}", fi),
                             markhor_appkit::HitKind::TextField,
                         );
+                    }
+                    // r100fix1: birthday gets a date-picker
+                    // button (typed entry still works).
+                    if fi == 12 && vh >= m.spacing_sm {
+                        let bw = 92;
+                        let bx = ex + lc.col + lc.field_w - bw;
+                        let mut scratch2 = Hits::default();
+                        markhor_appkit::button(
+                            &ctx, &mut scratch2, bx, fy, bw,
+                            "Pick date\u{2026}", false,
+                            "birthday:pick", &m, &t);
+                        self.hits.push(bx, hy, bw, vh,
+                                       "birthday:pick");
                     }
                 }
                 ctx.restore().unwrap();
@@ -2984,6 +3113,9 @@ impl Contacts {
             );
             if let Some(dlg) = &self.dialog {
                 draw_dialog(&ctx, &mut self.hits, w, h, dlg, &m, &t);
+            }
+            if let Some(picker) = &self.picker {
+                picker.paint(&ctx, w, h, &m, &t);
             }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
@@ -3353,7 +3485,24 @@ impl Contacts {
                     self.query.select_all();
                 }
             }
+            "birthday:pick" => {
+                let initial = markhor_appkit::parse_iso_date(
+                    self.edit[12].text.trim());
+                self.picker = Some(markhor_appkit::Picker::date(
+                    "Birthday", initial, true));
+                println!("CONTACTS_PICKER {}",
+                    self.picker.as_ref().unwrap()
+                        .log_line(self.w, self.h,
+                                  &self.theme.metrics));
+            }
             "save" => {
+                let values: [String; 14] = std::array::from_fn(
+                    |i| self.edit[i].text.trim().to_string());
+                if let Some(problem) = validate_editor(&values) {
+                    self.status = problem;
+                    self.draw();
+                    return;
+                }
                 let v = |i: usize| self.edit[i].text.trim().to_string();
                 let mut c = self
                     .selected
@@ -3724,6 +3873,29 @@ impl Contacts {
     }
 
     fn key(&mut self, detail: u8, state: u16) {
+        if self.picker.is_some() {
+            if let Some(key) = decode_key(detail, state) {
+                let outcome = self.picker.as_mut()
+                    .and_then(|p| p.key(&key));
+                match outcome {
+                    Some(markhor_appkit::PickerOutcome::Date(y2, mo, d)) => {
+                        self.edit[12].set(&format!(
+                            "{:04}-{:02}-{:02}", y2, mo, d));
+                        self.picker = None;
+                    }
+                    Some(markhor_appkit::PickerOutcome::Clear) => {
+                        self.edit[12].set("");
+                        self.picker = None;
+                    }
+                    Some(markhor_appkit::PickerOutcome::Cancelled) => {
+                        self.picker = None;
+                    }
+                    _ => {}
+                }
+                self.draw();
+            }
+            return;
+        }
         // v0.0.171: PageUp/PageDown page the groups
         // list by one viewport. They had no meaning in
         // Contacts before (decode_key does not map
@@ -4152,6 +4324,7 @@ fn main() {
         menu_id: None,
         menu_group: None,
         dialog: None,
+        picker: None,
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
         avatar_cache: std::collections::HashMap::new(),
@@ -4362,6 +4535,28 @@ fn main() {
                                 app.open_group_menu(&g, e.root_x as i32, e.root_y as i32);
                             }
                         }
+                    }
+                    app.draw();
+                } else if e.detail == 1 && app.picker.is_some() {
+                    let m = app.theme.metrics.clone();
+                    let outcome = app.picker.as_mut()
+                        .and_then(|p| p.press(x, y, app.w, app.h, &m));
+                    match outcome {
+                        Some(markhor_appkit::PickerOutcome::Date(y2, mo, d)) => {
+                            app.edit[12].set(&format!(
+                                "{:04}-{:02}-{:02}", y2, mo, d));
+                            app.picker = None;
+                            app.status = "Birthday set".into();
+                            println!("CONTACTS_BIRTHDAY_PICKED {:04}-{:02}-{:02}", y2, mo, d);
+                        }
+                        Some(markhor_appkit::PickerOutcome::Clear) => {
+                            app.edit[12].set("");
+                            app.picker = None;
+                        }
+                        Some(markhor_appkit::PickerOutcome::Cancelled) => {
+                            app.picker = None;
+                        }
+                        _ => {}
                     }
                     app.draw();
                 } else if e.detail == 1 && app.group_scrollbar_press(x, y) {
@@ -5036,34 +5231,34 @@ mod tests {
         // viewport 76..556 = 480 tall, content 444 fits
         // with no scroll and no thumb.
         let g = editor_geom(980, 620, 0, &m);
-        assert_eq!((g.fields_top, g.view_h, g.content_h, g.max_off), (76, 480, 444, 0));
-        assert_eq!((g.button_y, g.status_y, g.status_h, g.thumb_h), (564, 598, 14, 0));
+        assert_eq!((g.fields_top, g.view_h, g.content_h, g.max_off), (76, 480, 596, 116)); // r100fix1 grouped+spaced
+        assert_eq!((g.button_y, g.status_y, g.status_h, g.thumb_h), (564, 598, 14, 386));
         assert_eq!(g.track_x, 980 - 18);
         // The reported overlap height, h 572: previously
         // buttons 532..558 under status text at 548; now
         // buttons 516..542, status 550..564, and the form
         // scrolls the 12 px that no longer fit.
         let g = editor_geom(900, 572, 0, &m);
-        assert_eq!((g.view_h, g.max_off, g.button_y, g.status_y), (432, 12, 516, 550));
+        assert_eq!((g.view_h, g.max_off, g.button_y, g.status_y), (432, 164, 516, 550));
         assert!(g.button_y + m.button_height + m.spacing_sm <= g.status_y);
         assert_eq!(g.status_y + g.status_h + m.spacing_sm, 572);
         assert_eq!(g.thumb_y, 76);
-        let end = editor_geom(900, 572, 12, &m);
+        let end = editor_geom(900, 572, 164, &m);
         assert_eq!(end.thumb_y + end.thumb_h, 76 + 432);
         // Last field bottom lands exactly at the
         // viewport foot at max offset.
         assert_eq!(g.content_h - g.max_off, g.view_h);
         // Smaller still: h 480 scrolls 104, h 400 184;
         // the footer never moves relative to the foot.
-        assert_eq!(editor_geom(900, 480, 0, &m).max_off, 104);
-        assert_eq!(editor_geom(900, 400, 0, &m).max_off, 184);
+        assert_eq!(editor_geom(900, 480, 0, &m).max_off, 256);
+        assert_eq!(editor_geom(900, 400, 0, &m).max_off, 336);
         // font_size 17 (small 15): status_h grows to 21,
         // footer grows with it, form scrolls 19 at 572.
         let mut big = m.clone();
         big.font_size = 17.0;
         big.small_font_size = 15.0;
         let g = editor_geom(900, 572, 0, &big);
-        assert_eq!((g.status_h, g.status_y, g.button_y, g.view_h, g.max_off), (21, 543, 509, 425, 19));
+        assert_eq!((g.status_h, g.status_y, g.button_y, g.view_h, g.max_off), (21, 543, 509, 425, 171));
         // No-overlap invariant at every height: form
         // viewport, button row and status line stack
         // with spacing_sm gaps and the status line ends
@@ -5080,10 +5275,35 @@ mod tests {
         // Shared drag/track math reaches both ends and
         // pages one viewport (h 480: view 340, max 104).
         let g = editor_geom(900, 480, 0, &m);
-        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 10, g.fields_top, g.view_h, g.thumb_h, g.max_off), 104);
+        assert_eq!(markhor_appkit::scrollbar_drag_scroll(9999, 10, g.fields_top, g.view_h, g.thumb_h, g.max_off), 256);
         assert_eq!(markhor_appkit::scrollbar_drag_scroll(-9999, 10, g.fields_top, g.view_h, g.thumb_h, g.max_off), 0);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(400, g.fields_top, g.view_h, 0, g.max_off, g.page, false), 104);
-        assert_eq!(markhor_appkit::scrollbar_click_scroll(80, g.fields_top, g.view_h, 104, g.max_off, g.page, false), 0);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(400, g.fields_top, g.view_h, 0, g.max_off, g.page, false), 256);
+        assert_eq!(markhor_appkit::scrollbar_click_scroll(80, g.fields_top, g.view_h, 256, g.max_off, g.page, false), 0);
+    }
+
+    #[test]
+    fn editor_typed_validation() {
+        let mut v: [String; 14] = Default::default();
+        assert_eq!(validate_editor(&v), None);
+        v[3] = "+92 300 1234567".into();
+        v[7] = "alex@example.com".into();
+        v[12] = "1990-05-17".into();
+        assert_eq!(validate_editor(&v), None);
+        v[7] = "not-an-email".into();
+        assert!(validate_editor(&v).unwrap().contains("Email"));
+        v[7] = String::new();
+        v[12] = "17/05/1990".into();
+        assert!(validate_editor(&v).unwrap().contains("Birthday"));
+        v[12] = String::new();
+        v[4] = "call me".into();
+        assert!(validate_editor(&v).unwrap().contains("Phone 2"));
+        // Grouped layout: headers in order, fields spaced.
+        let m = markhor_theme::Metrics::default();
+        let (offsets, headers, content_h) = editor_layout(&m);
+        assert_eq!(headers.iter().map(|h| h.1).collect::<Vec<_>>(),
+                   vec!["Name", "Phone", "Email", "Details"]);
+        assert!(offsets[1] - offsets[0] >= m.field_height + 8);
+        assert_eq!(content_h, 596, "offsets={offsets:?} headers={headers:?} fh={} xs={} sm={} md={}", m.field_height, m.spacing_xs, m.spacing_sm, m.spacing_md);
     }
 
     #[test]
@@ -5091,16 +5311,16 @@ mod tests {
         let m = markhor_theme::Metrics::default();
         // h 480 (view 340, max 104): last field reveals
         // at max offset, first field back to 0.
-        assert_eq!(editor_reveal(13, 480, 0, &m), 104);
-        assert_eq!(editor_reveal(0, 480, 104, &m), 0);
+        assert_eq!(editor_reveal(13, 480, 0, &m), 256);
+        assert_eq!(editor_reveal(0, 480, 256, &m), 0);
         // Minimum scroll for a field just past the fold
         // (field 10: 320..348 in a 340 viewport).
-        assert_eq!(editor_reveal(10, 480, 0, &m), 8);
+        assert_eq!(editor_reveal(10, 480, 0, &m), 122);
         // Already visible: offset unchanged.
         assert_eq!(editor_reveal(5, 480, 0, &m), 0);
         assert_eq!(editor_reveal(5, 480, 40, &m), 40);
-        // Fits at the default height: always 0.
-        assert_eq!(editor_reveal(13, 620, 0, &m), 0);
+        // Default height scrolls the grouped form.
+        assert_eq!(editor_reveal(13, 620, 0, &m), 116);
     }
 
     #[test]

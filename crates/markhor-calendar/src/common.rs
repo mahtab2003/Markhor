@@ -702,7 +702,8 @@ pub fn draw_dialog(
         dw as f64,
         dh as f64,
         m.window_radius,
-        t.colors.c(&t.colors.menu_background),
+        t.colors.c(&t.colors.menu_background)
+            .with_alpha(m.popup_card_alpha(false)),
     );
     markhor_render::stroke_rounded(
         ctx,

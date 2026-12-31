@@ -660,6 +660,7 @@ struct Rem {
     menu_id: Option<String>,
     menu_list: Option<String>,
     dialog: Option<Dialog>,
+    picker: Option<(markhor_appkit::Picker, &'static str)>,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
     // v0.0.164 last logged form/Add geometry lines.
@@ -1907,6 +1908,14 @@ impl Rem {
                 v.u64(ctl).str(&d.0).str(&d.1).str(&d.2).str(&d.3).str(&d.4).bool(caret);
             }));
         }
+        if let Some((picker, target)) = &self.picker {
+            let b = Bounds::new(0, 0, w, h);
+            let fp = picker.fingerprint();
+            let target = target.to_string();
+            specs.push(base(6, b, &move |v: &mut VersionBuilder| {
+                v.u64(fp).str(&target);
+            }));
+        }
         self.hits_painted = false;
         let bounds: std::collections::HashMap<u64, Bounds> =
             specs.iter().map(|s| (s.id, s.bounds)).collect();
@@ -2925,6 +2934,18 @@ impl Rem {
                 &m,
                 &t,
             );
+            // r100fix1: picker buttons on the due
+            // date/time fields (typed entry still works).
+            markhor_appkit::button(
+                &ctx, &mut self.hits,
+                px + lay.date_x + lay.date_w - 30,
+                fy + lay.due_y + 2, 28, "\u{25be}", false,
+                "pick:date", &m, &t);
+            markhor_appkit::button(
+                &ctx, &mut self.hits,
+                px + lay.time_x + lay.time_w - 30,
+                fy + lay.time_y + 2, 28, "\u{25be}", false,
+                "pick:time", &m, &t);
             ctx.new_path();
             ctx.arc(
                 (px + lay.dot_cx) as f64,
@@ -3086,6 +3107,9 @@ impl Rem {
             if let Some(dlg) = &self.dialog {
                 draw_dialog(&ctx, &mut self.hits, w, h, dlg, &m, &t);
             }
+            if let Some((picker, _)) = &self.picker {
+                picker.paint(&ctx, w, h, &m, &t);
+            }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
     }
@@ -3238,6 +3262,25 @@ impl Rem {
     }
 
     fn act(&mut self, action: &str) {
+        if action == "pick:date" || action == "pick:time" {
+            let picker = if action == "pick:date" {
+                markhor_appkit::Picker::date(
+                    "Due date",
+                    markhor_appkit::parse_iso_date(&self.f_date.text),
+                    true)
+            } else {
+                let (hh, mi) = markhor_appkit::parse_hhmm(&self.f_time.text)
+                    .unwrap_or((9, 0));
+                markhor_appkit::Picker::time("Due time", hh, mi)
+            };
+            println!("REMINDERS_PICKER {} {}",
+                action, picker.log_line(self.w, self.h,
+                                        &self.theme.metrics));
+            self.picker = Some((picker,
+                if action == "pick:date" { "date" } else { "time" }));
+            self.draw();
+            return;
+        }
         if self.dialog.is_some() {
             match action {
                 "dlg:ok" => self.dialog_ok(),
@@ -3626,7 +3669,39 @@ impl Rem {
         self.draw();
     }
 
+    fn picker_outcome(&mut self,
+                      outcome: Option<markhor_appkit::PickerOutcome>) {
+        use markhor_appkit::PickerOutcome as O;
+        match outcome {
+            Some(O::Date(y, mo, d)) => {
+                self.picker = None;
+                self.f_date.set(&format!("{:04}-{:02}-{:02}", y, mo, d));
+                println!("REMINDERS_PICKED date {:04}-{:02}-{:02}", y, mo, d);
+            }
+            Some(O::Time(hh, mi)) => {
+                self.picker = None;
+                self.f_time.set(&format!("{:02}:{:02}", hh, mi));
+                println!("REMINDERS_PICKED time {:02}:{:02}", hh, mi);
+            }
+            Some(O::Clear) => {
+                self.picker = None;
+                self.f_date.set("");
+            }
+            Some(O::Cancelled) => self.picker = None,
+            None => {}
+        }
+        self.draw();
+    }
+
     fn key(&mut self, detail: u8, state: u16) {
+        if self.picker.is_some() {
+            if let Some(key) = decode_key(detail, state) {
+                let outcome = self.picker.as_mut()
+                    .and_then(|(p, _)| p.key(&key));
+                self.picker_outcome(outcome);
+            }
+            return;
+        }
         // v0.0.20 Tab traversal across appkit controls.
         if self.dialog.is_none() {
             if let Some(fk) = self.tracker.focus_key(&self.hits, detail, state) {
@@ -3920,6 +3995,7 @@ fn main() {
         menu_id: None,
         menu_list: None,
         dialog: None,
+        picker: None,
     };
     app.clear_form();
     // Land on Today when something is due, else All (macOS opens
@@ -4085,6 +4161,14 @@ fn main() {
                         }
                     }
                     app.draw();
+                } else if e.detail == 1 && app.picker.is_some() {
+                    let outcome = {
+                        let m = app.theme.metrics.clone();
+                        app.picker.as_mut().and_then(|(p, _)| {
+                            p.press(x, y, app.w, app.h, &m)
+                        })
+                    };
+                    app.picker_outcome(outcome);
                 } else if e.detail == 1 && (app.sidebar_scrollbar_press(x, y) || app.list_scrollbar_press(x, y)) {
                     // v0.0.72: scrollbar gutter before row hits.
                 } else if e.detail == 1 {

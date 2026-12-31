@@ -78,6 +78,104 @@ struct Store {
     /// duration s), most recent first, capped.
     positions: Vec<(String, f64, f64)>,
     show_lists: bool,
+    aspect: String,
+}
+
+/// r100fix1 aspect-ratio modes (owner: aspect ratio
+/// could not be changed). Original/Fit keep the media
+/// aspect inside the stage; Fill crops to the stage;
+/// Stretch distorts to the stage; fixed ratios force
+/// that display aspect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AspectMode {
+    Original,
+    Fit,
+    Fill,
+    Stretch,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+}
+impl AspectMode {
+    const ALL: [AspectMode; 7] = [
+        AspectMode::Original, AspectMode::Fit, AspectMode::Fill,
+        AspectMode::Stretch, AspectMode::Ratio16x9,
+        AspectMode::Ratio4x3, AspectMode::Ratio21x9,
+    ];
+    fn key(self) -> &'static str {
+        match self {
+            AspectMode::Original => "original",
+            AspectMode::Fit => "fit",
+            AspectMode::Fill => "fill",
+            AspectMode::Stretch => "stretch",
+            AspectMode::Ratio16x9 => "16:9",
+            AspectMode::Ratio4x3 => "4:3",
+            AspectMode::Ratio21x9 => "21:9",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            AspectMode::Original => "Original",
+            AspectMode::Fit => "Fit",
+            AspectMode::Fill => "Fill",
+            AspectMode::Stretch => "Stretch",
+            AspectMode::Ratio16x9 => "16:9",
+            AspectMode::Ratio4x3 => "4:3",
+            AspectMode::Ratio21x9 => "21:9",
+        }
+    }
+    fn from_key(k: &str) -> AspectMode {
+        AspectMode::ALL.iter().copied()
+            .find(|m| m.key() == k).unwrap_or(AspectMode::Original)
+    }
+    /// Forced display aspect, when the mode has one.
+    fn ratio(self) -> Option<f64> {
+        match self {
+            AspectMode::Ratio16x9 => Some(16.0 / 9.0),
+            AspectMode::Ratio4x3 => Some(4.0 / 3.0),
+            AspectMode::Ratio21x9 => Some(21.0 / 9.0),
+            _ => None,
+        }
+    }
+}
+
+/// mpv live commands for an aspect mode. Pure.
+fn mpv_aspect_commands(mode: AspectMode) -> Vec<serde_json::Value> {
+    let (override_v, panscan, keep) = match mode {
+        AspectMode::Original | AspectMode::Fit => {
+            (serde_json::json!("no"), 0.0, true)
+        }
+        AspectMode::Fill => (serde_json::json!("no"), 1.0, true),
+        AspectMode::Stretch => (serde_json::json!("no"), 0.0, false),
+        AspectMode::Ratio16x9 => (serde_json::json!(16.0 / 9.0), 0.0, true),
+        AspectMode::Ratio4x3 => (serde_json::json!(4.0 / 3.0), 0.0, true),
+        AspectMode::Ratio21x9 => (serde_json::json!(21.0 / 9.0), 0.0, true),
+    };
+    vec![
+        serde_json::json!(["set_property", "video-aspect-override", override_v]),
+        serde_json::json!(["set_property", "panscan", panscan]),
+        serde_json::json!(["set_property", "keepaspect", keep]),
+    ]
+}
+
+/// ffplay -vf aspect filter for a mode (stage aspect
+/// for fill/stretch). None = no filter. Pure.
+fn ffplay_aspect_filter(mode: AspectMode, stage_w: i32, stage_h: i32)
+    -> Option<String>
+{
+    match mode {
+        AspectMode::Original | AspectMode::Fit => None,
+        AspectMode::Ratio16x9 => Some("setdar=16/9".into()),
+        AspectMode::Ratio4x3 => Some("setdar=4/3".into()),
+        AspectMode::Ratio21x9 => Some("setdar=21/9".into()),
+        AspectMode::Stretch => Some(format!(
+            "scale={}:{},setsar=1",
+            stage_w.max(2), stage_h.max(2))),
+        AspectMode::Fill => Some(format!(
+            "scale={}:{}:force_original_aspect_ratio=increase,             crop={}:{},setsar=1",
+            stage_w.max(2), stage_h.max(2),
+            stage_w.max(2), stage_h.max(2))),
+    }
 }
 
 fn store_path() -> std::path::PathBuf {
@@ -101,6 +199,7 @@ fn load_store() -> Store {
             Some((src, pos, dur))
         }).collect()).unwrap_or_default(),
         show_lists: v.get("show_lists").and_then(|x| x.as_bool()).unwrap_or(false), // R54 progressive disclosure: stage first, lists on demand
+        aspect: v.get("aspect").and_then(|x| x.as_str()).unwrap_or("original").to_string(),
     }
 }
 
@@ -110,7 +209,7 @@ fn save_store(st: &Store) {
         "volume": st.volume, "muted": st.muted, "fullscreen": st.fullscreen,
         "positions": st.positions.iter().map(|(src, pos, dur)|
             serde_json::json!({"src": src, "pos": pos, "dur": dur})).collect::<Vec<_>>(),
-        "show_lists": st.show_lists,
+        "show_lists": st.show_lists, "aspect": st.aspect,
     }));
 }
 
@@ -460,7 +559,7 @@ fn sink_label(name: &str) -> String {
 /// IPC socket at `ipc_path` instead of being parsed from
 /// stderr (which stays empty under mpv). Fullscreen is
 /// this window's state, never the backend's.
-fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleTrack>, audio: Option<&AudioTrack>, ipc_path: &str, src: &str) -> Vec<String> {
+fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleTrack>, audio: Option<&AudioTrack>, ipc_path: &str, aspect: AspectMode, src: &str) -> Vec<String> {
     let mut a = vec![
         "--no-terminal".to_string(),
         format!("--wid={}", wid),
@@ -468,6 +567,19 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
         "--input-default-bindings=no".to_string(),
         "--force-window=yes".to_string(),
         "--vo=gpu,x11".to_string(),
+        // r100fix1 codec/perf (owner: codecs slow,
+        // processing slowly, looks bad): hardware
+        // decode when the machine has it (auto-safe
+        // falls back cleanly), all-core software
+        // decode otherwise, generous cache so a slow
+        // disk/USB source does not stutter, and
+        // frame-drop only as a last resort.
+        "--hwdec=auto-safe".to_string(),
+        "--vd-lavc-threads=0".to_string(),
+        "--cache=yes".to_string(),
+        "--demuxer-max-bytes=64MiB".to_string(),
+        "--demuxer-readahead-secs=20".to_string(),
+        "--framedrop=vo".to_string(),
         format!("--input-ipc-server={}", ipc_path),
         format!("--speed={}", speed),
         format!("--volume={}", volume),
@@ -481,6 +593,15 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
     }
     if let Some(t) = audio {
         a.push(format!("--aid={}", t.mpv_aid));
+    }
+    match aspect {
+        AspectMode::Fill => a.push("--panscan=1".to_string()),
+        AspectMode::Stretch => a.push("--keepaspect=no".to_string()),
+        m => {
+            if let Some(r) = m.ratio() {
+                a.push(format!("--video-aspect-override={:.6}", r));
+            }
+        }
     }
     // R15: "--" — a source named like an mpv option
     // (--script=..., --input-ipc-server=...) must stay a
@@ -497,13 +618,18 @@ fn mpv_args(speed: f64, volume: i32, wid: u32, seek: f64, sub: Option<&SubtitleT
 /// _NET_WM_PID (see Player::try_embed). `-x/-y` only set
 /// the initial size; later stage resizes configure the
 /// adopted window and SDL scales the video (letterboxed).
-fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, srt_sidecar: Option<&str>, audio: Option<&AudioTrack>, src: &str) -> Vec<String> {
+fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, srt_sidecar: Option<&str>, audio: Option<&AudioTrack>, aspect: AspectMode, src: &str) -> Vec<String> {
     let mut a = vec![
         "-autoexit".to_string(), "-loglevel".to_string(), "info".to_string(),
         "-noborder".to_string(),
         "-x".to_string(), stage_w.max(1).to_string(),
         "-y".to_string(), stage_h.max(1).to_string(),
         "-window_title".to_string(), "Player".to_string(),
+        // r100fix1 codec/perf: all-core decode +
+        // framedrop so a slow codec degrades to
+        // dropped frames, never a frozen stage.
+        "-threads".to_string(), "0".to_string(),
+        "-framedrop".to_string(),
     ];
     if seek > 0.5 {
         a.push("-ss".to_string());
@@ -528,6 +654,16 @@ fn ffplay_args(speed: f64, volume: i32, seek: f64, stage_w: i32, stage_h: i32, s
         } else {
             a.push("-vf".to_string());
             a.push(format!("subtitles={}", srt.replace(':', "\\:")));
+        }
+    }
+    // r100fix1 aspect filter joins the -vf chain
+    // (speed/subtitles/aspect compose, none replaces).
+    if let Some(f) = ffplay_aspect_filter(aspect, stage_w, stage_h) {
+        if let Some(i) = a.iter().position(|x| x == "-vf") {
+            a[i + 1] = format!("{},{}", f, a[i + 1]);
+        } else {
+            a.push("-vf".to_string());
+            a.push(f);
         }
     }
     if let Some(t) = audio {
@@ -1133,7 +1269,7 @@ fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
 /// icon buttons (speed carries its value as text).
 fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
     let d = player_d(m);
-    let natural = [40, 52, 40, 40, 56 + d * 4, 44, 44, 40,
+    let natural = [40, 52, 40, 40, 56 + d * 4, 44, 44, 52 + d * 4, 40,
                    110, 40, 44, 44];
     let start = (l.bar_x + 12).min(l.bar_x + l.bar_w);
     let right = (l.bar_x + l.bar_w - 12).max(start).min(l.bar_x + l.bar_w);
@@ -1142,8 +1278,8 @@ fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
     // transport row spans the bar instead of huddling left.
     let used: i32 = ws.iter().sum::<i32>() + 8 * (ws.len() as i32 - 1);
     let extra = (right - start) - used;
-    if extra > 0 && ws.len() > 8 {
-        ws[8] += extra;
+    if extra > 0 && ws.len() > 9 {
+        ws[9] += extra;
     }
     let mut xs = Vec::with_capacity(natural.len());
     let mut x = start;
@@ -1333,6 +1469,7 @@ struct Player {
     volume: i32,
     muted: bool,
     fullscreen: bool,
+    aspect: AspectMode,
     /// Stage child window the backend renders into, and
     /// the input-only overlay above it that routes clicks
     /// and wheel to this app (never to the backend).
@@ -1433,6 +1570,7 @@ impl Player {
             recents: self.recents.clone(),
             playlist: self.playlist.clone(),
             speed: self.speed,
+            aspect: self.aspect.key().to_string(),
             volume: self.volume,
             muted: self.muted,
             fullscreen: self.fullscreen,
@@ -1452,7 +1590,17 @@ impl Player {
     /// the stage over the bar/lists (2026-12-30).
     fn fitted_video_rect(&self) -> (i32, i32, i32, i32) {
         let (vx, vy, vw, vh) = video_rect(&self.layout());
-        fit_rect(vx, vy, vw, vh, self.media.width, self.media.height)
+        match self.aspect {
+            // Fill/Stretch use the whole stage; the
+            // backend crops/distorts inside it.
+            AspectMode::Fill | AspectMode::Stretch => (vx, vy, vw, vh),
+            m => match m.ratio() {
+                Some(r) => fit_rect(vx, vy, vw, vh,
+                                    (r * 1000.0) as i32, 1000),
+                None => fit_rect(vx, vy, vw, vh,
+                                 self.media.width, self.media.height),
+            },
+        }
     }
 
     fn columns(&self) -> ColumnGeometry {
@@ -1480,7 +1628,11 @@ impl Player {
         }
         // Audio-only: the parent paints the artwork view;
         // the backend window stays unmapped.
-        if self.child.is_some() && self.media.has_video {
+        // r100fix1: the open panel is painted in-window, so
+        // the embedded backend window must hide while it is
+        // up — it covered the panel (proof screenshot).
+        if self.child.is_some() && self.media.has_video
+            && self.panel.is_none() {
             let _ = self.conn.map_window(self.video_win);
             let _ = self.conn.map_window(self.overlay_win);
             let _ = self.conn.configure_window(self.overlay_win,
@@ -2103,7 +2255,7 @@ impl Player {
             let sub = self.sub_sel.and_then(|i| self.subs.get(i));
             let mut c = Command::new("mpv");
             let audio = self.audio_sel.and_then(|i| self.audio.get(i));
-            c.args(mpv_args(self.speed, vol, self.video_win, seek, sub, audio, &path.to_string_lossy(), &src));
+            c.args(mpv_args(self.speed, vol, self.video_win, seek, sub, audio, &path.to_string_lossy(), self.aspect, &src));
             ipc_path = Some(path);
             c
         } else {
@@ -2114,7 +2266,7 @@ impl Player {
             let mut c = Command::new("ffplay");
             let (_, _, vw, vh) = self.fitted_video_rect();
             let audio = self.audio_sel.and_then(|i| self.audio.get(i));
-            c.args(ffplay_args(self.speed, vol, seek, vw, vh, sidecar.as_deref(), audio, &src));
+            c.args(ffplay_args(self.speed, vol, seek, vw, vh, sidecar.as_deref(), audio, self.aspect, &src));
             c
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -2838,11 +2990,12 @@ impl Player {
                 icon_button(&ctx, &mut self.hits, bg.xs[4], ty, bg.ws[4], bh, &format!("{}\u{d7}", self.speed), (self.speed - 1.0).abs() > 0.01, "menu:speed", &m);
                 icon_button_enabled(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], bh, "cc", self.sub_sel.is_some(), "menu:subtitles", loaded, &m);
                 icon_button_enabled(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], bh, "audio", self.audio_sel.is_some(), "menu:audio", loaded, &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[7], ty, bg.ws[7], bh, if self.muted { "mute" } else { "speaker" }, self.muted, "mute", &m);
-                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, bg.xs[8], ty, shown_vol, bg.ws[8], &m, &t);
-                icon_button(&ctx, &mut self.hits, bg.xs[9], ty, bg.ws[9], bh, "list", self.show_lists, "lists", &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "pip", self.pip, "pip", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[7], ty, bg.ws[7], bh, self.aspect.label(), self.aspect != AspectMode::Original, "menu:aspect", loaded, &m);
+                icon_button(&ctx, &mut self.hits, bg.xs[8], ty, bg.ws[8], bh, if self.muted { "mute" } else { "speaker" }, self.muted, "mute", &m);
+                markhor_appkit::volume_slider_w(&ctx, &mut self.hits, bg.xs[9], ty, shown_vol, bg.ws[9], &m, &t);
+                icon_button(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "list", self.show_lists, "lists", &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "pip", self.pip, "pip", loaded, &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[12], ty, bg.ws[12], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, &m);
                 if self.trim_mode {
                     let row = bounded_row(w, l.bar_x + 12, l.bar_x + l.bar_w - 12,
                         &[76, 76, 120, 76, 220], &m);
@@ -3123,6 +3276,7 @@ impl Player {
         spec.multiple = true;
         self.panel = Some(markhor_appkit::OpenPanel::new(spec));
         println!("PLAYER_PANEL_OPEN");
+        self.sync_stage_windows();
         self.draw();
     }
 
@@ -3132,6 +3286,7 @@ impl Player {
             Some(markhor_appkit::PanelOutcome::Cancelled) => {
                 self.panel = None;
                 println!("PLAYER_PANEL_CANCEL");
+                self.sync_stage_windows();
                 self.draw();
             }
             Some(markhor_appkit::PanelOutcome::Chosen(first)) => {
@@ -3227,6 +3382,11 @@ impl Player {
                 MenuItem::new(&format!("{}{}\u{d7}", mark, v),
                     &format!("set-speed:{}", v))
             }).collect(),
+            "aspect" => AspectMode::ALL.iter().map(|m| {
+                let mark = if *m == self.aspect { "\u{2713} " } else { "" };
+                MenuItem::new(&format!("{}{}", mark, m.label()),
+                    &format!("set-aspect:{}", m.key()))
+            }).collect(),
             "subtitles" => {
                 let mut v = vec![MenuItem::new(
                     if self.sub_sel.is_none() { "\u{2713} Off" } else { "Off" },
@@ -3262,6 +3422,29 @@ impl Player {
             .unwrap_or((click_x, bar_top));
         println!("PLAYER_TRACK_MENU kind={} items={}", kind, items.len());
         self.menu.open(&self.conn, rx, ry, items);
+    }
+
+    fn set_aspect(&mut self, mode: AspectMode) {
+        self.aspect = mode;
+        self.save();
+        println!("PLAYER_ASPECT mode={} backend={}", mode.key(), self.backend);
+        self.status = format!("Aspect ratio: {}", mode.label());
+        self.sync_stage_windows();
+        if self.child.is_some() {
+            let mut live = self.backend == "mpv";
+            if live {
+                for cmd in mpv_aspect_commands(mode) {
+                    if !self.mpv_live("aspect", cmd) {
+                        live = false;
+                        break;
+                    }
+                }
+            }
+            if !live {
+                self.restart_in_place();
+            }
+        }
+        self.draw();
     }
 
     fn set_speed(&mut self, v: f64) {
@@ -3341,6 +3524,10 @@ impl Player {
                 self.set_speed(v);
             }
             self.draw();
+            return;
+        }
+        if let Some(v) = action.strip_prefix("set-aspect:") {
+            self.set_aspect(AspectMode::from_key(v));
             return;
         }
         if let Some(v) = action.strip_prefix("set-sub:") {
@@ -3931,6 +4118,7 @@ fn main() {
         paused: false,
         backend,
         speed: store.speed,
+        aspect: AspectMode::from_key(&store.aspect),
         volume: store.volume,
         muted: store.muted,
         // Fullscreen is a live window state, never restored
@@ -4149,6 +4337,11 @@ fn main() {
                 app.bar_was_visible = bar_now;
             }
         }
+        // r100fix1: open-panel async scan/thumbs need
+        // repaints while they stream in.
+        if app.panel.as_ref().map(|p| p.needs_tick()).unwrap_or(false) {
+            app.draw();
+        }
         // R7: bounded drop conversion wait.
         if app.drop_target.expire(&app.conn, app.win).is_some() {
             app.status = "Drop timed out \u{2014} the source sent no data".into();
@@ -4285,7 +4478,7 @@ fn main() {
                     }
                 } else if app.vol_drag.is_some() {
                     // v0.0.63/64: live drag previews (no commit).
-                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[8], g.ws[8]) };
+                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[9], g.ws[9]) };
                     if app.vol_drag != Some(v) {
                         app.vol_drag = Some(v);
                         println!("PLAYER_VOLUME_DRAG volume={}", v);
@@ -4313,7 +4506,7 @@ fn main() {
                 }
                 // v0.0.63/64: commit a drag exactly once.
                 if e.detail == 1 && app.vol_drag.take().is_some() {
-                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[8], g.ws[8]) };
+                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[9], g.ws[9]) };
                     app.set_volume(v);
                 } else if e.detail == 1 && app.seek_drag.take().is_some() {
                     let frac = app.seek_frac(e.event_x as i32);
@@ -4365,7 +4558,7 @@ fn main() {
                     } else if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
                         let x = e.event_x as i32;
                         if action == "volume" {
-                            let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(x, g.xs[8], g.ws[8]) };
+                            let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(x, g.xs[9], g.ws[9]) };
                             app.vol_drag = Some(v);
                             println!("PLAYER_VOLUME_DRAG volume={}", v);
                             app.draw();
@@ -4403,10 +4596,10 @@ mod tests {
 
     #[test]
     fn r15_backend_args_dashdash_before_source() {
-        let m = mpv_args(1.0, 80, 42, 0.0, None, None, "/tmp/s.sock", "--script=/tmp/evil.lua");
+        let m = mpv_args(1.0, 80, 42, 0.0, None, None, "/tmp/s.sock", AspectMode::Original, "--script=/tmp/evil.lua");
         assert_eq!(m[m.len() - 2], "--");
         assert_eq!(m[m.len() - 1], "--script=/tmp/evil.lua");
-        let f = ffplay_args(1.0, 80, 0.0, 640, 360, None, None, "-volume");
+        let f = ffplay_args(1.0, 80, 0.0, 640, 360, None, None, AspectMode::Original, "-volume");
         assert_eq!(f[f.len() - 2], "--");
         assert_eq!(f[f.len() - 1], "-volume");
     }
@@ -4641,7 +4834,7 @@ mod tests {
     #[test]
     fn mpv_args_carry_sid_and_ipc_socket() {
         let t = SubtitleTrack { stream_index: 3, mpv_sid: 2, label: "urd (subrip)".into() };
-        let a = mpv_args(1.5, 60, 0x1234, 4.0, Some(&t), None, "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.5, 60, 0x1234, 4.0, Some(&t), None, "/run/x.sock", AspectMode::Fill, "/v.mkv");
         assert!(a.contains(&"--sid=2".to_string()), "{a:?}");
         assert!(!a.contains(&"--sid=3".to_string()), "{a:?}");
         assert!(a.contains(&"--input-ipc-server=/run/x.sock".to_string()));
@@ -4655,27 +4848,38 @@ mod tests {
         // Explicit VO fallback list: default-VO fallback
         // loses --wid embedding (measured mpv 0.37/Xvfb).
         assert!(a.contains(&"--vo=gpu,x11".to_string()), "{a:?}");
+        // r100fix1 codec/perf + aspect initial state.
+        assert!(a.contains(&"--hwdec=auto-safe".to_string()), "{a:?}");
+        assert!(a.contains(&"--vd-lavc-threads=0".to_string()), "{a:?}");
+        assert!(a.contains(&"--panscan=1".to_string()), "{a:?}");
         assert!(!a.iter().any(|x| x.contains("fullscreen")), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mkv"));
-        let a = mpv_args(1.0, 80, 0x1234, 0.0, None, None, "/run/x.sock", "/v.mkv");
+        let a = mpv_args(1.0, 80, 0x1234, 0.0, None, None, "/run/x.sock", AspectMode::Ratio4x3, "/v.mkv");
         assert!(a.contains(&"--sid=no".to_string()), "{a:?}");
+        assert!(a.iter().any(|x| x.starts_with("--video-aspect-override=1.333")), "{a:?}");
         assert!(!a.iter().any(|x| x.starts_with("--start")), "{a:?}");
     }
 
     #[test]
     fn ffplay_args_stage_sized_no_fullscreen() {
-        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, None, "/v.mp4");
+        let a = ffplay_args(1.0, 80, 0.0, 892, 310, None, None, AspectMode::Ratio16x9, "/v.mp4");
         assert!(a.windows(2).any(|w| w == ["-x", "892"]), "{a:?}");
         assert!(a.windows(2).any(|w| w == ["-y", "310"]), "{a:?}");
         assert!(a.contains(&"-noborder".to_string()), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-threads", "0"]), "{a:?}");
+        assert!(a.contains(&"-framedrop".to_string()), "{a:?}");
+        assert!(a.iter().any(|x| x.contains("setdar=16/9")), "{a:?}");
         assert!(!a.contains(&"-fs".to_string()), "{a:?}");
         assert_eq!(a.last().map(String::as_str), Some("/v.mp4"));
         // Seek + mute volume + speed filters + srt sidecar.
-        let a = ffplay_args(1.5, 0, 12.0, 892, 310, Some("/v.srt"), None, "/v.mp4");
+        let a = ffplay_args(1.5, 0, 12.0, 892, 310, Some("/v.srt"), None, AspectMode::Stretch, "/v.mp4");
         assert!(a.windows(2).any(|w| w == ["-ss", "12.0"]), "{a:?}");
         assert!(a.windows(2).any(|w| w == ["-volume", "0"]), "{a:?}");
-        assert!(a.iter().any(|x| x.starts_with("subtitles=")), "{a:?}");
+        assert!(a.iter().any(|x| x.contains("subtitles=")), "{a:?}");
         assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "{a:?}");
+        // Stretch composes with subtitles in one chain.
+        assert!(a.iter().any(|x| x.contains("scale=892:310")
+            && x.contains("subtitles=")), "{a:?}");
     }
 
     #[test]
@@ -4736,7 +4940,7 @@ mod tests {
                     assert!(l.seek_y >= l.bar_y && l.transport_y > l.seek_y, "{w}x{h} {l:?}");
                     let bg = bar_geom(&l, &m);
                     assert!(bg.ws.iter().all(|&x| x >= 0));
-                    assert!(bg.xs[11] + bg.ws[11] <= l.bar_x + l.bar_w, "{w}x{h} {bg:?}");
+                    assert!(bg.xs[12] + bg.ws[12] <= l.bar_x + l.bar_w, "{w}x{h} {bg:?}");
                 }
             }
         }
@@ -4942,9 +5146,9 @@ mod tests {
         // Floating bar row exact at default size.
         let l = player_layout(940, 740, &m, false, false, true, false);
         let bg = bar_geom(&l, &m);
-        assert_eq!(bg.xs.len(), 12);
-        assert!(bg.xs[11] + bg.ws[11] <= l.bar_x + l.bar_w - 12 + 1, "{bg:?}");
-        assert!(bg.ws[8] > 0); // volume slider segment
+        assert_eq!(bg.xs.len(), 13);
+        assert!(bg.xs[12] + bg.ws[12] <= l.bar_x + l.bar_w - 12 + 1, "{bg:?}");
+        assert!(bg.ws[9] > 0); // volume slider segment
         let hag = header_actions_geom(940, &m);
         assert_eq!(hag.xs[4] + hag.ws[4], 916);
         // Narrow 480: empty box bounded by the stage.
@@ -4966,7 +5170,7 @@ mod tests {
             assert!(pg.field_w >= 0 && pg.add_x + pg.add_w <= w.max(0), "w={w}");
             let bg = bar_geom(&l, &m);
             assert!(bg.ws.iter().all(|&x| x >= 0));
-            assert!(bg.xs[11] + bg.ws[11] <= w.max(0), "w={w}");
+            assert!(bg.xs[12] + bg.ws[12] <= w.max(0), "w={w}");
             let hag = header_actions_geom(w, &m);
             assert!(hag.ws.iter().all(|&x| x >= 0));
             assert!(hag.xs[3] + hag.ws[3] <= w.max(0), "w={w}");

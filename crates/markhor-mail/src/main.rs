@@ -29,10 +29,16 @@ use markhor_theme::LiveTheme;
 #[derive(Clone, Default)]
 struct Message {
     from: String,
+    to: String,
     subject: String,
     date: String,
     body: String,
     source: String,
+    /// r100fix1 three-pane: mailbox, read state and the
+    /// local file (Delete moves it to Trash for real).
+    mailbox: String,
+    read: bool,
+    path: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -203,10 +209,28 @@ fn parse_message(raw: &str, source: &str) -> Message {
             let s = get("Subject");
             if s.is_empty() { "(no subject)".into() } else { s }
         },
+        to: get("To"),
         date: get("Date"),
         body: text.trim().chars().take(20000).collect(),
         source: source.to_string(),
+        mailbox: "Inbox".into(),
+        read: false,
+        path: None,
     }
+}
+
+/// "Tue, 31 Dec 2026 19:31:00 +0500" -> "31 Dec".
+fn short_date(date: &str) -> String {
+    let parts: Vec<&str> = date.split_whitespace().collect();
+    for win in parts.windows(2) {
+        if win[0].chars().all(|c| c.is_ascii_digit())
+            && win[1].len() == 3
+            && win[1].chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return format!("{} {}", win[0], win[1]);
+        }
+    }
+    date.chars().take(10).collect()
 }
 
 fn load_local() -> Vec<Message> {
@@ -217,13 +241,28 @@ fn load_local() -> Vec<Message> {
         home.join(".maildir/cur"), home.join(".maildir/new"),
         home.join(".local/share/markhor/mail"),
     ];
+    dirs.push(home.join(".local/share/markhor/mail/trash"));
     for dir in dirs.drain(..) {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
             files.sort();
             for f in files.into_iter().rev().take(200) {
                 if let Ok(raw) = std::fs::read_to_string(&f) {
-                    out.push(parse_message(&raw, "Local"));
+                    let name = f.file_name().map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let mut msg = parse_message(&raw, "Local");
+                    msg.mailbox = if dir.ends_with("trash") {
+                        "Trash".into()
+                    } else if name.starts_with("draft-") {
+                        "Drafts".into()
+                    } else if name.starts_with("sent-") {
+                        "Sent".into()
+                    } else {
+                        "Inbox".into()
+                    };
+                    msg.read = dir.to_string_lossy().contains("/cur");
+                    msg.path = Some(f);
+                    out.push(msg);
                 }
             }
         }
@@ -391,6 +430,7 @@ struct App {
     hits: Hits,
     tracker: markhor_appkit::HoverTracker,
     page: Page,
+    mailbox: String,
     messages: Vec<Message>,
     selected: usize,
     list_scroll: usize,
@@ -512,30 +552,45 @@ impl App {
         markhor_render::set(&ctx, t.colors.c(&t.colors.background));
         ctx.rectangle(0.0, 0.0, w as f64, h as f64);
         let _ = ctx.fill();
-        // Toolbar: one obvious primary per page.
+        // r100fix1 toolbar: grouped like macOS Mail —
+        // Get Mail | Compose | Reply Forward Delete
+        // (disabled with no selection) | Account, search
+        // stays over the message list.
         let pad = m.spacing_lg;
         markhor_appkit::heading_box(&ctx, pad, 14, 200, &m, &t, "Mail");
+        let has_sel = self.messages.get(self.selected)
+            .map(|msg| msg.mailbox == self.mailbox).unwrap_or(false);
         let mut bx = w - pad;
-        let mut toolbar = |ctx: &cairo::Context, hits: &mut Hits, label: &str, action: &str, active: bool| {
-            let bw = markhor_appkit::button_width(ctx, label, &m);
-            bx -= bw;
-            markhor_appkit::button(ctx, hits, bx, 12, bw, label, active, action, &m, &t);
-            bx -= m.spacing_sm;
-        };
+        macro_rules! toolbar {
+            ($label:expr, $action:expr, $active:expr, $disabled:expr) => {{
+                let bw = markhor_appkit::button_width(&ctx, $label, &m);
+                bx -= bw;
+                let state = markhor_appkit::ControlState {
+                    disabled: $disabled, ..Default::default() };
+                markhor_appkit::button_state(&ctx, &mut self.hits, bx, 12,
+                    bw, $label, $active, $action, state, &m, &t);
+                bx -= m.spacing_sm;
+            }};
+        }
         match self.page {
             Page::Inbox => {
-                toolbar(&ctx, &mut self.hits, "Compose", "compose", true);
-                toolbar(&ctx, &mut self.hits, "Refresh", "refresh", false);
-                toolbar(&ctx, &mut self.hits, "Account", "account", false);
+                toolbar!("Account", "account", false, false);
+                bx -= m.spacing_md;
+                toolbar!("Delete", "delete", false, !has_sel);
+                toolbar!("Forward", "forward", false, !has_sel);
+                toolbar!("Reply", "reply", false, !has_sel);
+                bx -= m.spacing_md;
+                toolbar!("Compose", "compose", true, false);
+                toolbar!("Get Mail", "refresh", false, false);
             }
             Page::Account => {
-                toolbar(&ctx, &mut self.hits, "Save & Fetch", "savefetch", true);
-                toolbar(&ctx, &mut self.hits, "Inbox", "inbox", false);
+                toolbar!("Save & Fetch", "savefetch", true, false);
+                toolbar!("Inbox", "inbox", false, false);
             }
             Page::Compose => {
-                toolbar(&ctx, &mut self.hits, "Send", "send", true);
-                toolbar(&ctx, &mut self.hits, "Save Draft", "draft", false);
-                toolbar(&ctx, &mut self.hits, "Inbox", "inbox", false);
+                toolbar!("Send", "send", true, false);
+                toolbar!("Save Draft", "draft", false, false);
+                toolbar!("Inbox", "inbox", false, false);
             }
         }
         let top = 56;
@@ -556,27 +611,93 @@ impl App {
     }
 
     fn draw_inbox(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pad: i32, top: i32, w: i32, h: i32) {
-        let list_w = (w / 3).clamp(240, 380).min(w - pad * 2 - 200).max(180);
-        markhor_appkit::text_field(ctx, &mut self.hits, pad, top, list_w,
-            &self.search, self.search_c, self.focus == Some(100), "Search mail", "field:search", m, t);
+        // r100fix1 three-pane (macOS Mail shape): mailbox
+        // sidebar | message list | reading pane, spacing
+        // tokens between panes, dividers, counts, unread
+        // dots, date + snippet rows.
+        let side_w = 180.min((w / 4).max(140));
+        let list_w = (w / 3).clamp(260, 380)
+            .min((w - side_w - pad * 2 - 240).max(200));
+        // Sidebar.
+        markhor_render::draw_text_box(ctx, pad as f64, top as f64,
+            side_w as f64, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Semibold,
+            t.colors.c(&t.colors.text_secondary), "FAVOURITES", false);
+        let mut sy = top + 24;
+        for name in ["Inbox", "Drafts", "Sent", "Trash"] {
+            let count = self.messages.iter()
+                .filter(|msg| msg.mailbox == name).count();
+            let unread = self.messages.iter()
+                .filter(|msg| msg.mailbox == name && !msg.read).count();
+            if self.mailbox == name {
+                let (fill, _) = t.colors.accent_pair();
+                markhor_render::fill_rounded(ctx, (pad - 6) as f64,
+                    sy as f64, (side_w + 6) as f64, 28.0,
+                    m.selection_radius, fill.with_alpha(0.22));
+            }
+            markhor_render::draw_text_box_vcenter(ctx, pad as f64,
+                sy as f64, (side_w - 44) as f64, 28.0,
+                &m.font_family, m.font_size,
+                if unread > 0 { markhor_render::Weight::Semibold }
+                else { markhor_render::Weight::Normal },
+                t.colors.c(&t.colors.text), name, false);
+            if count > 0 {
+                markhor_render::draw_text_box_vcenter(ctx,
+                    (pad + side_w - 40) as f64, sy as f64, 34.0, 28.0,
+                    &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    &count.to_string(), false);
+            }
+            self.hits.push(pad - 6, sy, side_w + 6, 28,
+                           &format!("mailbox:{}", name));
+            sy += 28 + m.spacing_xs;
+        }
+        sy += m.spacing_md;
+        markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
+            side_w as f64, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Semibold,
+            t.colors.c(&t.colors.text_secondary), "ACCOUNT", false);
+        sy += 24;
+        markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
+            side_w as f64, &m.font_family, m.font_size,
+            markhor_render::Weight::Normal,
+            t.colors.c(&t.colors.text),
+            if self.acct.email.is_empty() { "Local mail" }
+            else { &self.acct.email }, false);
+        // Divider.
+        let div_x = pad + side_w + m.spacing_md;
+        markhor_render::set(ctx,
+            t.colors.c(&t.colors.border).with_alpha(0.6));
+        ctx.rectangle(div_x as f64, top as f64, 1.0,
+                      (h - top - 36) as f64);
+        let _ = ctx.fill();
+        // Message list.
+        let lx = div_x + m.spacing_md;
+        markhor_appkit::text_field(ctx, &mut self.hits, lx, top, list_w,
+            &self.search, self.search_c, self.focus == Some(100),
+            "Search mail", "field:search", m, t);
         let q = self.search.to_lowercase();
         let visible: Vec<usize> = self.messages.iter().enumerate()
+            .filter(|(_, msg)| msg.mailbox == self.mailbox)
             .filter(|(_, msg)| q.is_empty()
                 || msg.from.to_lowercase().contains(&q)
                 || msg.subject.to_lowercase().contains(&q)
                 || msg.body.to_lowercase().contains(&q))
             .map(|(i, _)| i).collect();
-        let row_h = 52;
+        let row_h = 64;
         let list_top = top + m.field_height + m.spacing_sm;
         let rows = ((h - list_top - 36) / row_h).max(1) as usize;
         self.list_scroll = self.list_scroll.min(visible.len().saturating_sub(1));
         if visible.is_empty() {
-            markhor_render::draw_text_multiline(ctx, pad as f64, list_top as f64, list_w as f64,
-                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+            markhor_render::draw_text_multiline(ctx, lx as f64,
+                list_top as f64, list_w as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
                 if self.messages.is_empty() {
                     "No mail yet.\n\nAdd your account (Account button) to fetch IMAP mail, or local Maildir/mbox mail will appear here."
-                } else { "No messages match your search." },
+                } else { "No messages here." },
                 6, false);
         }
         for (vi, &i) in visible.iter().skip(self.list_scroll).take(rows).enumerate() {
@@ -584,34 +705,91 @@ impl App {
             let msg = &self.messages[i];
             if i == self.selected {
                 let (fill, _) = t.colors.accent_pair();
-                markhor_render::fill_rounded(ctx, pad as f64, y as f64, list_w as f64, (row_h - 4) as f64, m.selection_radius, fill.with_alpha(0.25));
+                markhor_render::fill_rounded(ctx, lx as f64, y as f64,
+                    list_w as f64, (row_h - m.spacing_xs) as f64,
+                    m.selection_radius, fill.with_alpha(0.25));
             }
-            markhor_render::draw_text_box(ctx, (pad + 10) as f64, (y + 4) as f64, (list_w - 20) as f64,
-                &m.font_family, m.font_size, markhor_render::Weight::Semibold,
+            if !msg.read {
+                ctx.new_path();
+                ctx.arc((lx + 10) as f64, (y + 16) as f64, 4.0,
+                        0.0, std::f64::consts::TAU);
+                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+                let _ = ctx.fill();
+            }
+            markhor_render::draw_text_box(ctx, (lx + 22) as f64,
+                (y + 4) as f64, (list_w - 110) as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text), &msg.from, false);
-            markhor_render::draw_text_box(ctx, (pad + 10) as f64, (y + 24) as f64, (list_w - 20) as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary), &msg.subject, false);
-            self.hits.push(pad, y, list_w, row_h - 4, &format!("msg:{}", i));
+            markhor_render::draw_text_box(ctx,
+                (lx + list_w - 86) as f64, (y + 6) as f64, 76.0,
+                &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                &short_date(&msg.date), false);
+            markhor_render::draw_text_box(ctx, (lx + 22) as f64,
+                (y + 24) as f64, (list_w - 32) as f64,
+                &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), &msg.subject, false);
+            let snippet: String = msg.body.split_whitespace()
+                .take(14).collect::<Vec<_>>().join(" ");
+            markhor_render::draw_text_box(ctx, (lx + 22) as f64,
+                (y + 42) as f64, (list_w - 32) as f64,
+                &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text_secondary),
+                &snippet, false);
+            self.hits.push(lx, y, list_w, row_h - m.spacing_xs,
+                           &format!("msg:{}", i));
         }
         // Reading pane.
-        let px = pad + list_w + m.spacing_lg;
+        let px = lx + list_w + m.spacing_lg;
         let pw = (w - px - pad).max(120);
-        if let Some(msg) = self.messages.get(self.selected) {
-            markhor_render::draw_text_box(ctx, px as f64, top as f64, pw as f64,
-                &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold,
+        markhor_render::set(ctx,
+            t.colors.c(&t.colors.border).with_alpha(0.6));
+        ctx.rectangle((px - m.spacing_sm) as f64, top as f64, 1.0,
+                      (h - top - 36) as f64);
+        let _ = ctx.fill();
+        if let Some(msg) = self.messages.get(self.selected)
+            .filter(|msg| msg.mailbox == self.mailbox)
+        {
+            markhor_render::draw_text_box(ctx, px as f64, top as f64,
+                pw as f64, &m.font_family, m.heading_font_size,
+                markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text), &msg.subject, false);
-            markhor_render::draw_text_box(ctx, px as f64, (top + 30) as f64, pw as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary),
-                &format!("From: {}   {}   ({})", msg.from, msg.date, msg.source), false);
-            let body_lines = ((h - top - 110) / 18).max(1);
-            markhor_render::draw_text_multiline(ctx, px as f64, (top + 58) as f64, pw as f64,
-                &m.font_family, m.font_size, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text), &msg.body, body_lines, false);
+            let mut hy = top + 32;
+            for (label, value) in [("From", &msg.from),
+                                   ("To", &msg.to),
+                                   ("Date", &msg.date)] {
+                if value.is_empty() { continue; }
+                markhor_render::draw_text_box(ctx, px as f64,
+                    hy as f64, 44.0, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Semibold,
+                    t.colors.c(&t.colors.text_secondary), label, false);
+                markhor_render::draw_text_box(ctx, (px + 48) as f64,
+                    hy as f64, (pw - 48) as f64, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), value, false);
+                hy += 18;
+            }
+            hy += m.spacing_sm;
+            markhor_render::set(ctx,
+                t.colors.c(&t.colors.border).with_alpha(0.6));
+            ctx.rectangle(px as f64, hy as f64, pw as f64, 1.0);
+            let _ = ctx.fill();
+            let body_lines = ((h - hy - 48) / 18).max(1);
+            markhor_render::draw_text_multiline(ctx, px as f64,
+                (hy + m.spacing_md) as f64, pw as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
+                t.colors.c(&t.colors.text), &msg.body,
+                body_lines, false);
         } else {
-            markhor_render::draw_text_multiline(ctx, px as f64, (top + 40) as f64, pw as f64,
-                &m.font_family, m.font_size, markhor_render::Weight::Normal,
+            markhor_render::draw_text_multiline(ctx, px as f64,
+                (top + 40) as f64, pw as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
                 "Select a message to read it here.", 2, false);
         }
@@ -632,9 +810,19 @@ impl App {
             y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
             let (val, cur) = self.fields.get(i).cloned().unwrap_or_default();
             let shown = if i == 5 { "•".repeat(val.chars().count()) } else { val };
-            markhor_appkit::text_field(ctx, &mut self.hits, pad, y, col_w,
+            // r100fix1: port fields get preset dropdowns
+            // (993/143 IMAP, 465/587/25 SMTP) beside the
+            // typed field.
+            let fw = if i == 3 || i == 7 { col_w - 84 } else { col_w };
+            markhor_appkit::text_field(ctx, &mut self.hits, pad, y, fw,
                 &shown, cur.min(shown.len()), self.focus == Some(i), label,
                 &format!("field:{}", i), m, t);
+            if i == 3 || i == 7 {
+                markhor_appkit::button(ctx, &mut self.hits,
+                    pad + fw + m.spacing_sm, y, 76,
+                    "Presets \u{25be}", false,
+                    &format!("port-preset:{}", i), m, t);
+            }
             y += m.field_height + m.spacing_sm;
         }
     }
@@ -702,9 +890,118 @@ impl App {
                     self.compose[0].0.clone(), self.compose[1].0.clone(),
                     self.compose[2].0.clone(), tx);
             }
+            a if a.starts_with("mailbox:") => {
+                self.mailbox = a["mailbox:".len()..].to_string();
+                self.list_scroll = 0;
+                if let Some(i) = self.messages.iter()
+                    .position(|msg| msg.mailbox == self.mailbox)
+                {
+                    self.selected = i;
+                }
+                println!("MAIL_MAILBOX {}", self.mailbox);
+            }
+            "reply" | "forward" => {
+                if let Some(msg) = self.messages.get(self.selected).cloned() {
+                    let reply = action == "reply";
+                    let to = if reply { msg.from.clone() } else { String::new() };
+                    let subject = if reply {
+                        if msg.subject.starts_with("Re:") {
+                            msg.subject.clone()
+                        } else {
+                            format!("Re: {}", msg.subject)
+                        }
+                    } else {
+                        format!("Fwd: {}", msg.subject)
+                    };
+                    let quoted = msg.body.lines()
+                        .map(|l| format!("> {}", l))
+                        .collect::<Vec<_>>().join("\n");
+                    let body = format!(
+                        "\n\nOn {} {} wrote:\n{}",
+                        msg.date, msg.from, quoted);
+                    self.compose = vec![
+                        (to.clone(), to.len()),
+                        (subject.clone(), subject.len()),
+                        (body.clone(), 0),
+                    ];
+                    self.page = Page::Compose;
+                    self.focus = Some(if reply { 202 } else { 200 });
+                    println!("MAIL_{} subject={:?}",
+                        if reply { "REPLY" } else { "FORWARD" }, subject);
+                }
+            }
+            "delete" => {
+                if let Some(msg) = self.messages.get(self.selected).cloned() {
+                    match &msg.path {
+                        Some(path) if msg.mailbox != "Trash" => {
+                            let trash = markhor_core::home_dir()
+                                .join(".local/share/markhor/mail/trash");
+                            let _ = std::fs::create_dir_all(&trash);
+                            let name = path.file_name()
+                                .map(|n| n.to_os_string())
+                                .unwrap_or_default();
+                            match std::fs::rename(path, trash.join(&name)) {
+                                Ok(()) => {
+                                    self.messages[self.selected].mailbox =
+                                        "Trash".into();
+                                    self.messages[self.selected].path =
+                                        Some(trash.join(&name));
+                                    self.status =
+                                        "Moved to Trash.".into();
+                                    println!("MAIL_DELETE trash {:?}", name);
+                                }
+                                Err(e) => {
+                                    self.status = format!(
+                                        "Could not move to Trash: {}", e);
+                                }
+                            }
+                        }
+                        Some(path) => {
+                            match std::fs::remove_file(path) {
+                                Ok(()) => {
+                                    self.messages.remove(self.selected);
+                                    self.selected = self.selected
+                                        .min(self.messages.len()
+                                            .saturating_sub(1));
+                                    self.status = "Deleted.".into();
+                                    println!("MAIL_DELETE permanent");
+                                }
+                                Err(e) => {
+                                    self.status = format!(
+                                        "Could not delete: {}", e);
+                                }
+                            }
+                        }
+                        None => {
+                            self.status = "IMAP delete is not supported yet — delete it in your provider's webmail.".into();
+                            println!("MAIL_DELETE imap-unsupported");
+                        }
+                    }
+                }
+            }
             a if a.starts_with("msg:") => {
                 if let Ok(i) = a[4..].parse::<usize>() {
                     self.selected = i;
+                    if let Some(msg) = self.messages.get_mut(i) {
+                        msg.read = true;
+                    }
+                }
+            }
+            a if a.starts_with("port-preset:") => {
+                if let Ok(i) = a["port-preset:".len()..].parse::<usize>() {
+                    let presets: &[&str] = if i == 3 {
+                        &["993", "143"]
+                    } else {
+                        &["465", "587", "25"]
+                    };
+                    if let Some(f) = self.fields.get_mut(i) {
+                        let cur = presets.iter()
+                            .position(|p| *p == f.0).unwrap_or(usize::MAX);
+                        let next = presets[(cur.wrapping_add(1)) % presets.len()];
+                        f.0 = next.to_string();
+                        f.1 = f.0.len();
+                        self.status = format!("Port preset: {}", next);
+                    }
                 }
             }
             a if a.starts_with("field:") => {
@@ -778,7 +1075,7 @@ fn main() {
     let mut app = App {
         conn, win, w, h, theme, hits: Hits::default(),
         tracker: markhor_appkit::HoverTracker::new(),
-        page: Page::Inbox, messages: Vec::new(), selected: 0, list_scroll: 0,
+        page: Page::Inbox, mailbox: "Inbox".into(), messages: Vec::new(), selected: 0, list_scroll: 0,
         status: String::new(), acct, password: String::new(),
         fields: Vec::new(), focus: None,
         compose: vec![(String::new(), 0), (String::new(), 0), (String::new(), 0)],
@@ -801,7 +1098,10 @@ fn main() {
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![
             ("New Message".into(), "compose".into()),
-            ("Refresh".into(), "refresh".into()),
+            ("Reply".into(), "reply".into()),
+            ("Forward".into(), "forward".into()),
+            ("Delete".into(), "delete".into()),
+            ("Get Mail".into(), "refresh".into()),
             ("Account Settings".into(), "account".into()),
         ]),
         ("View".into(), vec![("Inbox".into(), "inbox".into())]),

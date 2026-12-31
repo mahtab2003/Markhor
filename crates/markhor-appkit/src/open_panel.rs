@@ -127,6 +127,16 @@ struct Entry {
     selectable: bool,
 }
 
+/// r100fix1 sidebar place: label + real path (shown
+/// under the label) + section ("Favourites" /
+/// "Locations" for Computer + mounted storage).
+#[derive(Debug, Clone)]
+struct Place {
+    label: String,
+    path: PathBuf,
+    section: &'static str,
+}
+
 pub struct OpenPanel {
     spec: PanelSpec,
     dir: PathBuf,
@@ -139,7 +149,17 @@ pub struct OpenPanel {
     focus: Focus,
     view: View,
     scroll: i32,
-    places: Vec<(String, PathBuf)>,
+    places: Vec<Place>,
+    /// r100fix1 async scan: entries stream in from a
+    /// worker; the UI never blocks on a folder read
+    /// (owner: opening a media folder hung the player).
+    scan_rx: Option<std::sync::mpsc::Receiver<(u64, Vec<Entry>, bool)>>,
+    scan_gen: u64,
+    scanning: bool,
+    /// Async image thumbnails (decode off the paint path).
+    thumb_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<(i32, i32, i32, Vec<u8>)>)>>,
+    thumb_tx: Option<std::sync::mpsc::Sender<PathBuf>>,
+    thumb_pending: std::collections::HashSet<PathBuf>,
     last_click: Option<(PathBuf, Instant)>,
     thumbs: std::collections::HashMap<PathBuf, Option<cairo::ImageSurface>>,
     pub status: String,
@@ -292,24 +312,97 @@ fn home() -> PathBuf {
     markhor_core::home_dir()
 }
 
-fn default_places(extra: &Option<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+fn default_places(extra: &Option<(String, PathBuf)>) -> Vec<Place> {
     let h = home();
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut out: Vec<Place> = Vec::new();
+    let push = |out: &mut Vec<Place>, label: &str, path: PathBuf,
+                    section: &'static str| {
+        if !out.iter().any(|q| q.path == path) {
+            out.push(Place {
+                label: label.to_string(),
+                path,
+                section,
+            });
+        }
+    };
     if let Some((label, path)) = extra {
-        out.push((label.clone(), path.clone()));
+        push(&mut out, label, path.clone(), "Favourites");
     }
+    // r100fix1: Music/Videos were missing (owner: media
+    // open modal had no way to reach media folders).
     for (label, sub) in [
         ("Home", ""),
         ("Desktop", "Desktop"),
         ("Documents", "Documents"),
         ("Downloads", "Downloads"),
         ("Pictures", "Pictures"),
+        ("Music", "Music"),
+        ("Videos", "Videos"),
     ] {
         let p = if sub.is_empty() { h.clone() } else { h.join(sub) };
-        if p.is_dir() && !out.iter().any(|(_, q)| q == &p) {
-            out.push((label.to_string(), p));
+        if p.is_dir() {
+            push(&mut out, label, p, "Favourites");
         }
     }
+    // Locations: the whole computer + mounted/external
+    // storage (owner: no external folders / additional
+    // storage selection at all).
+    push(&mut out, "Computer", PathBuf::from("/"), "Locations");
+    let mounts = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default();
+    for (label, path) in mount_places(&mounts) {
+        if path.is_dir() {
+            push(&mut out, &label, path, "Locations");
+        }
+    }
+    out
+}
+
+/// Mounted-storage places from /proc/mounts text: user
+/// mounts (/media, /run/media, /mnt) and other real
+/// filesystems, never pseudo/system mounts. Pure.
+fn mount_places(mounts: &str) -> Vec<(String, PathBuf)> {
+    const REAL_FS: &[&str] = &[
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat",
+        "exfat", "ntfs", "ntfs3", "iso9660", "udf", "zfs",
+    ];
+    const SKIP: &[&str] = &[
+        "/", "/boot", "/boot/efi", "/efi", "/home",
+    ];
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (_dev, mount, fstype) =
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(d), Some(m), Some(f)) => (d, m, f),
+                _ => continue,
+            };
+        // /proc/mounts octal-escapes spaces etc.
+        let mount = mount.replace("\\040", " ")
+            .replace("\\011", "\t").replace("\\134", "\\");
+        let user_mount = mount.starts_with("/media/")
+            || mount.starts_with("/run/media/")
+            || mount.starts_with("/mnt/");
+        if !user_mount && !REAL_FS.contains(&fstype) {
+            continue;
+        }
+        if SKIP.contains(&mount.as_str())
+            || mount.starts_with("/snap/")
+            || mount.starts_with("/var/lib/")
+        {
+            continue;
+        }
+        let path = PathBuf::from(&mount);
+        if out.iter().any(|(_, q)| q == &path) {
+            continue;
+        }
+        let label = path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| mount.clone());
+        out.push((label, path));
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
     out
 }
 
@@ -341,6 +434,12 @@ impl OpenPanel {
             view: View::Grid,
             scroll: 0,
             places,
+            scan_rx: None,
+            scan_gen: 0,
+            scanning: false,
+            thumb_rx: None,
+            thumb_tx: None,
+            thumb_pending: std::collections::HashSet::new(),
             last_click: None,
             thumbs: std::collections::HashMap::new(),
             status: String::new(),
@@ -400,105 +499,203 @@ impl OpenPanel {
         self.rescan();
     }
 
-    fn selectable(&self, path: &Path, is_dir: bool) -> bool {
-        if is_dir {
-            return true;
-        }
-        match self.spec.kind {
-            PanelKind::OpenFolder => false,
-            _ => {
-                if self.spec.extensions.is_empty() {
+    /// r100fix1: folder scan on a worker thread,
+    /// entries streaming in chunks. The old rescan
+    /// stat'ed every entry on the UI thread (following
+    /// symlinks) — a big media folder or a slow
+    /// external drive froze the host app, then the
+    /// grid painted thousands of cells. Now the panel
+    /// paints immediately ("Reading folder…"), entries
+    /// appear as they arrive, and selection/playback
+    /// work as soon as the first chunk lands.
+    fn rescan(&mut self) {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let gen = self.scan_gen;
+        self.entries.clear();
+        self.scroll = 0;
+        self.sel = None;
+        self.scanning = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.scan_rx = Some(rx);
+        let dir = self.dir.clone();
+        let q = self.search.trim().to_lowercase();
+        let show_hidden = self.show_hidden;
+        let kind = self.spec.kind;
+        let extensions = self.spec.extensions.clone();
+        std::thread::spawn(move || {
+            let selectable = |path: &Path, is_dir: bool| -> bool {
+                if is_dir {
                     return true;
                 }
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                self.spec.extensions.iter().any(|e| e == &ext)
-            }
-        }
-    }
-
-    fn make_entry(&self, path: PathBuf) -> Option<Entry> {
-        let meta = std::fs::metadata(&path).ok()?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if name.starts_with('.') && !self.show_hidden {
-            return None;
-        }
-        let is_dir = meta.is_dir();
-        Some(Entry {
-            selectable: self.selectable(&path, is_dir),
-            path,
-            name,
-            is_dir,
-            size: meta.len(),
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64),
-        })
-    }
-
-    fn rescan(&mut self) {
-        let q = self.search.trim().to_lowercase();
-        let mut out: Vec<Entry> = Vec::new();
-        if q.is_empty() {
-            if let Ok(rd) = std::fs::read_dir(&self.dir) {
-                for e in rd.flatten() {
-                    if let Some(entry) = self.make_entry(e.path()) {
-                        out.push(entry);
+                match kind {
+                    PanelKind::OpenFolder => false,
+                    _ => {
+                        if extensions.is_empty() {
+                            return true;
+                        }
+                        let ext = path.extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        extensions.iter().any(|e| e == &ext)
                     }
                 }
-            }
-        } else {
-            // Search this folder and subfolders (depth
-            // cap, entry cap — a home-wide walk must
-            // never hang the panel).
-            fn walk(
-                panel: &OpenPanel,
-                dir: &Path,
-                q: &str,
-                depth: i32,
-                out: &mut Vec<Entry>,
-            ) {
-                if depth < 0 || out.len() >= 500 {
-                    return;
+            };
+            let make = |path: PathBuf| -> Option<Entry> {
+                // symlink_metadata first: never block on a
+                // dead symlink target / slow mount stat.
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                let name = path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if name.starts_with('.') && !show_hidden {
+                    return None;
                 }
-                if let Ok(rd) = std::fs::read_dir(dir) {
+                let is_dir = if meta.file_type().is_symlink() {
+                    path.is_dir()
+                } else {
+                    meta.is_dir()
+                };
+                Some(Entry {
+                    selectable: selectable(&path, is_dir),
+                    path,
+                    name,
+                    is_dir,
+                    size: meta.len(),
+                    modified: meta.modified().ok()
+                        .and_then(|t| t.duration_since(
+                            std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64),
+                })
+            };
+            let mut chunk: Vec<Entry> = Vec::new();
+            let mut sent = 0usize;
+            if q.is_empty() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
                     for e in rd.flatten() {
-                        let p = e.path();
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') && !panel.show_hidden {
-                            continue;
-                        }
-                        if name.to_lowercase().contains(q) {
-                            if let Some(entry) = panel.make_entry(p.clone()) {
-                                out.push(entry);
+                        if let Some(entry) = make(e.path()) {
+                            chunk.push(entry);
+                            if chunk.len() >= 128 {
+                                sent += chunk.len();
+                                let _ = tx.send((gen,
+                                    std::mem::take(&mut chunk), false));
                             }
                         }
-                        if p.is_dir() {
-                            walk(panel, &p, q, depth - 1, out);
-                        }
-                        if out.len() >= 500 {
-                            return;
+                    }
+                }
+            } else {
+                fn walk(
+                    dir: &Path, q: &str, depth: i32,
+                    show_hidden: bool,
+                    make: &dyn Fn(PathBuf) -> Option<Entry>,
+                    chunk: &mut Vec<Entry>,
+                    tx: &std::sync::mpsc::Sender<(u64, Vec<Entry>, bool)>,
+                    gen: u64, sent: &mut usize,
+                ) {
+                    if depth < 0 || *sent + chunk.len() >= 500 {
+                        return;
+                    }
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            let name = e.file_name()
+                                .to_string_lossy().to_string();
+                            if name.starts_with('.') && !show_hidden {
+                                continue;
+                            }
+                            if name.to_lowercase().contains(q) {
+                                if let Some(entry) = make(p.clone()) {
+                                    chunk.push(entry);
+                                    if chunk.len() >= 128 {
+                                        *sent += chunk.len();
+                                        let _ = tx.send((gen,
+                                            std::mem::take(chunk),
+                                            false));
+                                    }
+                                }
+                            }
+                            if p.is_dir() {
+                                walk(&p, q, depth - 1, show_hidden,
+                                     make, chunk, tx, gen, sent);
+                            }
+                            if *sent + chunk.len() >= 500 {
+                                return;
+                            }
                         }
                     }
                 }
+                walk(&dir, &q, 3, show_hidden, &make, &mut chunk,
+                     &tx, gen, &mut sent);
             }
-            walk(self, &self.dir.clone(), &q, 3, &mut out);
-        }
-        out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            let _ = tx.send((gen, chunk, true));
         });
-        self.entries = out;
-        self.scroll = 0;
-        self.sel = self.entries.iter().position(|e| e.selectable);
+        // First chunk usually lands within a frame for a
+        // local folder; drain without blocking so small
+        // folders behave exactly as before.
+        self.poll_scan();
+    }
+
+    /// Drain streamed scan chunks + decoded thumbs.
+    /// Returns true when anything changed (host should
+    /// repaint). Called from paint/press/key; hosts
+    /// with a tick loop may also call it directly.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = self.poll_scan();
+        if let Some(rx) = &self.thumb_rx {
+            while let Ok((path, pixels)) = rx.try_recv() {
+                self.thumb_pending.remove(&path);
+                // Rebuild the surface on this thread
+                // (cairo surfaces are not Send).
+                let surf = pixels.and_then(|(w, h, stride, data)| {
+                    cairo::ImageSurface::create_for_data(
+                        data, cairo::Format::ARgb32, w, h, stride)
+                        .ok()
+                });
+                self.thumbs.insert(path, surf);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// True while a scan or thumbnail decode is in
+    /// flight — hosts tick/repaint while this holds.
+    pub fn needs_tick(&self) -> bool {
+        self.scanning || !self.thumb_pending.is_empty()
+    }
+
+    fn poll_scan(&mut self) -> bool {
+        let mut changed = false;
+        let mut done = false;
+        if let Some(rx) = &self.scan_rx {
+            while let Ok((gen, mut chunk, is_done)) = rx.try_recv() {
+                if gen != self.scan_gen {
+                    continue;
+                }
+                self.entries.append(&mut chunk);
+                changed = true;
+                if is_done {
+                    done = true;
+                }
+            }
+        }
+        if changed {
+            self.entries.sort_by(|a, b| {
+                b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    a.name.to_lowercase()
+                        .cmp(&b.name.to_lowercase())
+                })
+            });
+            if self.sel.is_none() {
+                self.sel = self.entries.iter()
+                    .position(|e| e.selectable);
+            }
+        }
+        if done {
+            self.scanning = false;
+            self.scan_rx = None;
+            changed = true;
+        }
+        changed
     }
 
     fn navigate(&mut self, dir: PathBuf) {
@@ -650,6 +847,7 @@ impl OpenPanel {
         win_h: i32,
         m: &Metrics,
     ) -> Option<Outcome> {
+        self.poll();
         let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         if detail == 4 || detail == 5 {
             if in_rect(geom.main, x, y) {
@@ -720,20 +918,15 @@ impl OpenPanel {
             self.toggle_hidden();
             return None;
         }
-        // Sidebar places (below the Favourites
-        // heading — same offset paint uses).
-        let row_h = m.sidebar_row_height.max(24);
-        let places_top = self.places_top(&geom, m);
-        for (i, (_, path)) in self.places.clone().iter().enumerate() {
-            let r = (
-                geom.sidebar.0,
-                places_top + i as i32 * row_h,
-                geom.sidebar.2,
-                row_h - 2,
-            );
-            if in_rect(r, x, y) {
-                self.navigate(path.clone());
-                return None;
+        // Sidebar places (section headings + two-line
+        // rows; paint uses the same layout).
+        for (r, idx) in self.place_rows(&geom, m) {
+            if let Some(i) = idx {
+                if in_rect(r, x, y) {
+                    let path = self.places[i].path.clone();
+                    self.navigate(path);
+                    return None;
+                }
             }
         }
         // Breadcrumb segments.
@@ -905,6 +1098,15 @@ impl OpenPanel {
             if let Key::Char(c) = key {
                 match c.to_ascii_lowercase() {
                     'h' => { self.toggle_hidden(); return None; }
+                    'l' => {
+                        // Go to folder: type a path in the
+                        // search field, Enter navigates.
+                        self.focus = Focus::Search;
+                        self.search = self.dir.to_string_lossy()
+                            .to_string();
+                        self.search_c = self.search.len();
+                        return None;
+                    }
                     'a' if self.spec.multiple => {
                         self.marked = self.entries.iter()
                             .filter(|e| e.selectable
@@ -919,6 +1121,20 @@ impl OpenPanel {
         match key {
             Key::Escape => return Some(Outcome::Cancelled),
             Key::Enter => {
+                if self.focus == Focus::Search
+                    && self.search.trim_start().starts_with('/')
+                {
+                    let target = PathBuf::from(
+                        self.search.trim().to_string());
+                    if target.is_dir() {
+                        self.focus = Focus::List;
+                        self.navigate(target);
+                        return None;
+                    }
+                    self.status = format!(
+                        "No such folder: {}", self.search.trim());
+                    return None;
+                }
                 if self.focus == Focus::SaveName || !self.marked.is_empty() {
                     return self.choose();
                 }
@@ -1038,16 +1254,15 @@ impl OpenPanel {
             entry_rect(&geom, self.view, 0, self.scroll, m)
         };
         let places: Vec<String> = self
-            .places
+            .place_rows(&geom, m)
             .iter()
-            .enumerate()
-            .map(|(i, (label, _))| {
+            .filter_map(|(r, idx)| idx.map(|i| (r, i)))
+            .map(|(r, i)| {
                 format!(
                     "{}@{},{}",
-                    label.replace(' ', "_"),
-                    geom.sidebar.0 + geom.sidebar.2 / 2,
-                    self.places_top(&geom, m) + i as i32 * m.sidebar_row_height.max(24)
-                        + m.sidebar_row_height.max(24) / 2
+                    self.places[i].label.replace(' ', "_"),
+                    r.0 + r.2 / 2,
+                    r.1 + r.3 / 2
                 )
             })
             .collect();
@@ -1083,13 +1298,43 @@ impl OpenPanel {
         if let Some(hit) = self.thumbs.get(path) {
             return hit.clone();
         }
-        let loaded = crate::load_image_cached(path, 192);
-        self.thumbs.insert(path.to_path_buf(), loaded.clone());
-        loaded
+        // r100fix1: decode on a worker, never on the
+        // paint path (a folder of large photos froze
+        // the panel). Placeholder icon paints meanwhile;
+        // the thumb swaps in when poll() drains it.
+        if self.thumb_pending.insert(path.to_path_buf()) {
+            if self.thumb_tx.is_none() {
+                let (req_tx, req_rx) =
+                    std::sync::mpsc::channel::<PathBuf>();
+                let (res_tx, res_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    while let Ok(p) = req_rx.recv() {
+                        let pixels = crate::load_image_cached(&p, 192)
+                            .and_then(|mut surf| {
+                                surf.flush();
+                                let (w, h, stride) = (surf.width(),
+                                    surf.height(), surf.stride());
+                                surf.data().ok()
+                                    .map(|d| (w, h, stride, d.to_vec()))
+                            });
+                        if res_tx.send((p, pixels)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.thumb_tx = Some(req_tx);
+                self.thumb_rx = Some(res_rx);
+            }
+            if let Some(tx) = &self.thumb_tx {
+                let _ = tx.send(path.to_path_buf());
+            }
+        }
+        None
     }
 
     /// Paint the overlay over the whole host window.
     pub fn paint(&mut self, ctx: &cairo::Context, win_w: i32, win_h: i32, m: &Metrics, t: &Theme) {
+        self.poll();
         let geom = geometry_in(win_w, win_h, m, self.spec.kind == PanelKind::SaveFile, self.standalone);
         let pad = m.card_padding.max(8);
         // Scrim + card (standalone: surface only). Shared
@@ -1165,52 +1410,81 @@ impl OpenPanel {
             m.radius_md,
             t.colors.c(&t.colors.background),
         );
-        let row_h = m.sidebar_row_height.max(24);
-        markhor_render::draw_text_box(
-            ctx,
-            (geom.sidebar.0 + m.spacing_md) as f64,
-            (geom.sidebar.1 + m.spacing_xs) as f64,
-            (geom.sidebar.2 - 2 * m.spacing_md) as f64,
-            &m.font_family,
-            m.small_font_size,
-            markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text_secondary),
-            "Favourites",
-            false,
-        );
-        // Places start below the heading; press() uses
-        // the same offset via places_top().
-        let places_top = self.places_top(&geom, m);
-        for (i, (label, path)) in self.places.clone().iter().enumerate() {
-            let ry = places_top + i as i32 * row_h;
-            if ry + row_h > geom.sidebar.1 + geom.sidebar.3 {
+        // r100fix1: Favourites + Locations sections,
+        // each place two-line (label + path).
+        for (r, idx) in self.place_rows(&geom, m) {
+            if r.1 + r.3 > geom.sidebar.1 + geom.sidebar.3 {
                 break;
             }
-            let active = &self.dir == path;
-            if active {
-                markhor_render::fill_rounded(
+            if let Some(i) = idx {
+                let place = self.places[i].clone();
+                let active = self.dir == place.path;
+                if active {
+                    markhor_render::fill_rounded(
+                        ctx,
+                        (geom.sidebar.0 + m.spacing_xs) as f64,
+                        r.1 as f64,
+                        (geom.sidebar.2 - 2 * m.spacing_xs) as f64,
+                        r.3 as f64,
+                        m.selection_radius,
+                        t.colors.c(&t.colors.selection)
+                            .with_alpha(0.35),
+                    );
+                }
+                markhor_render::draw_text_box(
                     ctx,
-                    (geom.sidebar.0 + m.spacing_xs) as f64,
-                    ry as f64,
-                    (geom.sidebar.2 - 2 * m.spacing_xs) as f64,
-                    (row_h - 2) as f64,
-                    m.selection_radius,
-                    t.colors.c(&t.colors.selection).with_alpha(0.35),
+                    (geom.sidebar.0 + m.spacing_md) as f64,
+                    (r.1 + 3) as f64,
+                    (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                    &m.font_family,
+                    m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text),
+                    &place.label,
+                    false,
+                );
+                markhor_render::draw_text_box(
+                    ctx,
+                    (geom.sidebar.0 + m.spacing_md) as f64,
+                    (r.1 + 3 + m.list_row_height.max(18)) as f64,
+                    (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                    &m.font_family,
+                    m.small_font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    &place.path.to_string_lossy(),
+                    false,
                 );
             }
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                (geom.sidebar.0 + m.spacing_md) as f64,
-                ry as f64,
-                (geom.sidebar.2 - 2 * m.spacing_md) as f64,
-                (row_h - 2) as f64,
-                &m.font_family,
-                m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text),
-                label,
-                false,
-            );
+        }
+        // Section headings (painted from the same rows).
+        {
+            let mut section = "";
+            let rows = self.place_rows(&geom, m);
+            for (j, (r, idx)) in rows.iter().enumerate() {
+                if idx.is_none() {
+                    // Next place row names the section.
+                    let name = rows[j + 1..].iter()
+                        .find_map(|(_, i)| *i)
+                        .map(|i| self.places[i].section)
+                        .unwrap_or("");
+                    if name != section {
+                        section = name;
+                        markhor_render::draw_text_box(
+                            ctx,
+                            (geom.sidebar.0 + m.spacing_md) as f64,
+                            (r.1 + m.spacing_xs) as f64,
+                            (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                            &m.font_family,
+                            m.small_font_size,
+                            markhor_render::Weight::Semibold,
+                            t.colors.c(&t.colors.text_secondary),
+                            name,
+                            false,
+                        );
+                    }
+                }
+            }
         }
         // Breadcrumbs + view toggle.
         for (r, path) in self.crumb_rects(&geom, m) {
@@ -1269,7 +1543,9 @@ impl OpenPanel {
                 m.font_size,
                 markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text_secondary),
-                if self.search.is_empty() {
+                if self.scanning {
+                    "Reading folder\u{2026}"
+                } else if self.search.is_empty() {
                     "This folder is empty."
                 } else {
                     "No matches in this folder or its subfolders."
@@ -1428,8 +1704,34 @@ impl OpenPanel {
         }
     }
 
-    fn places_top(&self, geom: &Geom, m: &Metrics) -> i32 {
-        geom.sidebar.1 + m.spacing_xs + m.list_row_height.max(20)
+    /// Sidebar layout shared by paint/press/log:
+    /// (rect, Some(place index)) for place rows,
+    /// (rect, None) for section headings. Rows are
+    /// two-line: label + real path (r100fix1 — the
+    /// owner could not see where a place pointed).
+    fn place_rows(&self, geom: &Geom, m: &Metrics)
+        -> Vec<(Rect, Option<usize>)>
+    {
+        let head_h = m.list_row_height.max(20);
+        let row_h = m.sidebar_row_height.max(24) + 14;
+        let mut out = Vec::new();
+        let mut y = geom.sidebar.1 + m.spacing_xs;
+        let mut section = "";
+        for (i, place) in self.places.iter().enumerate() {
+            if place.section != section {
+                section = place.section;
+                out.push(((geom.sidebar.0, y, geom.sidebar.2, head_h),
+                          None));
+                y += head_h;
+            }
+            out.push(((geom.sidebar.0, y, geom.sidebar.2, row_h - 2),
+                      Some(i)));
+            y += row_h;
+            if y > geom.sidebar.1 + geom.sidebar.3 {
+                break;
+            }
+        }
+        out
     }
 
     fn paint_entry(
@@ -1727,6 +2029,9 @@ impl OpenPanel {
         };
         line(ctx, y, &entry.name, true);
         y += m.list_row_height;
+        // r100fix1: where this actually lives.
+        line(ctx, y, &entry.path.to_string_lossy(), false);
+        y += m.list_row_height;
         if entry.is_dir {
             line(ctx, y, "Folder", false);
             y += m.list_row_height;
@@ -1781,6 +2086,34 @@ mod tests {
         base
     }
 
+    fn drain(panel: &mut OpenPanel) {
+        for _ in 0..200 {
+            panel.poll();
+            if !panel.scanning {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panel.poll();
+    }
+
+    #[test]
+    fn mount_places_filters_system_mounts() {
+        let mounts = "proc /proc proc rw 0 0\n\
+            /dev/sda1 / ext4 rw 0 0\n\
+            /dev/sdb1 /media/alex/USB\\040DISK vfat rw 0 0\n\
+            /dev/sdc1 /mnt/data ext4 rw 0 0\n\
+            tmpfs /run/user/1000 tmpfs rw 0 0\n\
+            /dev/sdd1 /home ext4 rw 0 0\n\
+            /dev/sde1 /srv/media ntfs3 rw 0 0\n";
+        let places = mount_places(mounts);
+        let paths: Vec<String> = places.iter()
+            .map(|(_, p)| p.to_string_lossy().to_string()).collect();
+        assert_eq!(paths, vec![
+            "/media/alex/USB DISK", "/mnt/data", "/srv/media"]);
+        assert_eq!(places[0].0, "USB DISK");
+    }
+
     #[test]
     fn panel_filter_search_and_choose() {
         let base = fixture("filter");
@@ -1788,6 +2121,7 @@ mod tests {
         let mut spec = PanelSpec::open_file("Choose", base.clone());
         spec.extensions = vec!["jpg".into(), "png".into()];
         let mut panel = OpenPanel::new(spec);
+        drain(&mut panel);
         // Folder first, then images; txt greyed.
         assert_eq!(panel.entries.len(), 4);
         assert!(panel.entries[0].is_dir);
@@ -1795,12 +2129,14 @@ mod tests {
         assert!(!txt.selectable);
         // Search recurses into subfolders.
         panel.key(&Key::Char('g'), false, 980, 620, &m);
+        drain(&mut panel);
         assert!(panel.entries.iter().any(|e| e.name == "gamma.jpg"));
         panel.key(&Key::Escape, false, 980, 620, &m);
         // Fresh panel: keyboard down + enter chooses a file.
         let mut spec = PanelSpec::open_file("Choose", base.clone());
         spec.extensions = vec!["jpg".into(), "png".into()];
         let mut panel = OpenPanel::new(spec);
+        drain(&mut panel);
         panel.key(&Key::Right, false, 980, 620, &m);
         let out = panel.key(&Key::Enter, false, 980, 620, &m);
         assert!(matches!(out, Some(Outcome::Chosen(_))));
@@ -1841,9 +2177,11 @@ mod tests {
         let mut spec = PanelSpec::open_file("Open", base.clone());
         spec.multiple = true;
         let mut panel = OpenPanel::new(spec);
+        drain(&mut panel);
         assert!(!panel.entries.iter().any(|e| e.name.starts_with('.')));
         panel.set_modifiers(true, false);
         panel.key(&Key::Char('h'), false, 980, 620, &m);
+        drain(&mut panel);
         assert!(panel.show_hidden());
         assert!(panel.entries.iter().any(|e| e.name == ".secret.txt"));
         assert!(panel.search.is_empty(), "Ctrl+H must not type");
@@ -1868,6 +2206,7 @@ mod tests {
         let mut spec = PanelSpec::open_file("Folder", base.clone());
         spec.kind = PanelKind::OpenFolder;
         let mut panel = OpenPanel::new(spec);
+        drain(&mut panel);
         match panel.choose() {
             Some(Outcome::Chosen(q)) => assert!(q.is_dir()),
             other => panic!("{:?}", other),

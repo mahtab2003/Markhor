@@ -399,6 +399,7 @@ struct Clock {
     hits: Hits,
     prev_hits: Hits,
     tracker: HoverTracker,
+    picker: Option<markhor_appkit::Picker>,
     last_caret_draw: std::time::Instant,
     tab: u8, // 0 world, 1 alarms, 2 stopwatch, 3 timer
     cities: Vec<City>,
@@ -1583,6 +1584,13 @@ impl Clock {
                 }
             }
         }
+        if let Some(picker) = &self.picker {
+            let b = Bounds::new(0, 0, w, h);
+            let fp = picker.fingerprint();
+            specs.push(base(50, b, &move |v: &mut VersionBuilder| {
+                v.u64(fp);
+            }));
+        }
         self.hits_painted = false;
         let bounds: std::collections::HashMap<u64, Bounds> =
             specs.iter().map(|s| (s.id, s.bounds)).collect();
@@ -1699,6 +1707,9 @@ impl Clock {
                     self.status_log.push(status_log);
                 }
                 markhor_render::draw_text_box(&ctx, 24.0, (h - 24) as f64, status_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+            }
+            if let Some(picker) = &self.picker {
+                picker.paint(&ctx, w, h, &m, &t);
             }
         }
     }
@@ -1992,8 +2003,12 @@ impl Clock {
         // label field takes the slack, Add stays at 370.
         let time_hint = alarm_time_text(7, 30);
         let time_field_w = if markhor_core::clock_24h() { 90 } else { 118 };
-        let label_x = 24 + time_field_w + m.spacing_sm;
+        let label_x = 24 + time_field_w + 36 + m.spacing_sm;
         field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, fy + 24, time_field_w, &self.f_alarm_time, self.f_alarm_time_c, self.focus == 2, &time_hint, "field:atime", m, t);
+        // r100fix1: time picker beside the alarm field.
+        btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx,
+            24 + time_field_w + m.spacing_xs, fy + 24, 32,
+            "\u{25be}", false, "pick:atime", m, t);
         field(&self.tracker, &self.prev_hits, &mut self.hits, ctx, label_x, fy + 24, (370 - m.spacing_sm - label_x).max(60), &self.f_alarm_label, self.f_alarm_label_c, self.focus == 3, "Label", "field:alabel", m, t);
         btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 370, fy + 24, 90, if self.editing_alarm.is_some() { "Update" } else { "Add" }, true, "alarm:add", m, t);
         // v0.0.142: day/Sound widths derive from the
@@ -2251,6 +2266,16 @@ impl Clock {
     }
 
     fn act(&mut self, action: &str) {
+        if action == "pick:atime" {
+            let (hh, mi) = parse_alarm_time(self.f_alarm_time.trim())
+                .unwrap_or((7, 30));
+            let picker = markhor_appkit::Picker::time("Alarm time", hh, mi);
+            println!("CLOCK_PICKER {}",
+                picker.log_line(self.w, self.h, &self.theme.metrics));
+            self.picker = Some(picker);
+            self.draw();
+            return;
+        }
         if action == "about" {
             markhor_core::apps::launch(&["markhor-settings".into(), "--about-app".into(), "markhor-clock".into()]);
             return;
@@ -2465,7 +2490,31 @@ impl Clock {
         self.draw();
     }
 
+    fn picker_outcome(&mut self,
+                      outcome: Option<markhor_appkit::PickerOutcome>) {
+        use markhor_appkit::PickerOutcome as O;
+        match outcome {
+            Some(O::Time(hh, mi)) => {
+                self.picker = None;
+                self.f_alarm_time = alarm_time_text(hh, mi);
+                self.f_alarm_time_c = self.f_alarm_time.len();
+                println!("CLOCK_PICKED {:02}:{:02}", hh, mi);
+            }
+            Some(_) => self.picker = None,
+            None => {}
+        }
+        self.draw();
+    }
+
     fn key(&mut self, detail: u8, state: u16) {
+        if self.picker.is_some() {
+            if let Some(key) = decode_key(detail, state) {
+                let outcome = self.picker.as_mut()
+                    .and_then(|p| p.key(&key));
+                self.picker_outcome(outcome);
+            }
+            return;
+        }
         if state & (64 | 4) != 0 {
             match decode_key(detail, 0) {
                 Some(Key::Char('1')) => self.act("tab:0"),
@@ -2629,6 +2678,7 @@ fn main() {
         theme,
         hits: Hits::default(),
         prev_hits: Hits::default(),
+        picker: None,
         tracker: HoverTracker::new(),
         last_caret_draw: std::time::Instant::now(),
         tab: 0,
@@ -2828,6 +2878,15 @@ println!("CLOCK_READY cities={} alarms={}", app.cities.len(), app.alarms.len());
                         println!("CLOCK_LAP_SCROLL offset={} max={}", app.lap_scroll, max_off);
                         app.draw();
                     }
+                } else if e.detail == 1 && app.picker.is_some() {
+                    let outcome = {
+                        let m = app.theme.metrics.clone();
+                        app.picker.as_mut().and_then(|p| {
+                            p.press(e.event_x as i32, e.event_y as i32,
+                                    app.w, app.h, &m)
+                        })
+                    };
+                    app.picker_outcome(outcome);
                 } else if e.detail == 1
                     && (app.suggest_scrollbar_press(e.event_x as i32, e.event_y as i32)
                         || app.alarm_scrollbar_press(e.event_x as i32, e.event_y as i32)

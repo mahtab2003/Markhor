@@ -336,7 +336,7 @@ fn spot_paint_card(
         ctx.restore().unwrap();
         markhor_render::fill_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(m.effective_translucency_alpha()));
     } else {
-        markhor_render::fill_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(0.97));
+        markhor_render::fill_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.surface).with_alpha(m.popup_card_alpha(false)));
     }
     markhor_render::stroke_rounded(ctx, 6.0, 6.0, (pw - 12) as f64, (ph - 12) as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
 }
@@ -2179,6 +2179,11 @@ fn main() {
     let _ = launcher.conn.change_window_attributes(launcher.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
     launcher.icons.set_mac_remap(launcher.theme.metrics.mac_style_icons);
     launcher.refilter();
+    // r100fix1: `markhor-launcher spotlight` starts with
+    // Moonlight open (panel fallback when IPC is down).
+    if std::env::args().nth(1).map(|a| a == "spotlight").unwrap_or(false) {
+        launcher.spot_show();
+    }
     println!("LAUNCHER_READY apps={}", launcher.apps.len());
     markhor_core::log("markhor-launcher", "LAUNCHER_READY");
 

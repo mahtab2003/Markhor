@@ -1208,7 +1208,7 @@ impl Metrics {
         cf!(0.0, 0.5, 0.04, window_open_scale_delta);
         cf!(0.5, 1.5, 0.98, popover_entrance_scale);
         cf!(0.25, 4.0, 1.0, scroll_speed, pointer_speed);
-        cf!(0.05, 1.0, 0.65, remote_motion_scale);
+        cf!(0.05, 1.0, 1.0, remote_motion_scale); // r100fix1: full-length motion, frame cap controls cost
         cf!(1.0, 2.5, 1.35, line_height_factor);
         // Durations: 0 = instant is legitimate; a minute
         // of menu animation is not.
@@ -1227,6 +1227,17 @@ impl Metrics {
             spotlight_animation_ms, control_center_animation_ms,
             dock_label_delay_ms, caret_blink_ms,
             spring_tab_delay_ms, compositor_settle_ms);
+        // r100fix1 (owner: "shadow still big black box"):
+        // theme presets shipped shadow 28/0.38/10 long after
+        // the R60 defaults softened to 16/0.22/5, and applying
+        // a preset persisted the big values into metrics.toml.
+        // Heal persisted values into the soft band on load;
+        // the Settings sliders use the same ranges.
+        self.shadow_radius = self.shadow_radius.clamp(0, 20);
+        self.shadow_alpha = if self.shadow_alpha.is_finite() {
+            self.shadow_alpha.clamp(0.0, 0.30)
+        } else { 0.22 };
+        self.shadow_offset_y = self.shadow_offset_y.clamp(-2, 8);
         self.frame_fps = self.frame_fps.clamp(1, 240);
         self.remote_frame_fps = self.remote_frame_fps.clamp(1, 240);
         self.double_click_ms = self.double_click_ms.clamp(1, 2000);
@@ -1603,6 +1614,21 @@ impl Metrics {
         } else { 0.72 }
     }
 
+    /// r100fix1: ONE popup-card alpha for every menu,
+    /// dropdown, dialog, sheet and popover. Comp-off (or
+    /// Reduce Transparency) is solid with the same layout;
+    /// comp-on is mac-like translucent, floored so text
+    /// keeps contrast over busy content (dark card at
+    /// 0.80 over white: white ink still >7:1; light card
+    /// at 0.80 over black: dark ink >9:1).
+    pub fn popup_card_alpha(&self, comp_off: bool) -> f64 {
+        if comp_off || self.reduce_transparency {
+            1.0
+        } else {
+            self.effective_translucency_alpha().clamp(0.80, 0.90)
+        }
+    }
+
     /// Markpad veil alpha honouring Reduce Transparency.
     pub fn effective_veil_alpha(&self) -> f64 {
         if self.reduce_transparency { 1.0 }
@@ -1846,7 +1872,7 @@ impl Default for Metrics {
             // keeps visible motion (menu 120->78 ms = 2-3
             // frames, window 240->156 ms) with a third fewer
             // remote frames. Still a Settings token.
-            remote_motion_scale: 0.65,
+            remote_motion_scale: 1.0,
             repaint_block_px: 32,
             line_height_factor: 1.35,
             row_padding_x: 10,
@@ -3243,10 +3269,10 @@ mod tests {
         assert_eq!(Metrics::default().compositor_settle_ms, 300);
         assert_eq!(Theme::builtin("light").colors.surface_pixel(), 0xfcfcfd);
         assert_eq!(Theme::builtin("dark").colors.surface_pixel(), 0x2c2c2e);
-        // 2026-12-24 perf round: reduced/remote durations
-        // scale by remote_motion_scale (default 0.65);
-        // full profile keeps the designed duration.
-        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 273);
+        // Reduced/remote durations scale by
+        // remote_motion_scale (default 1.0 since r100fix1:
+        // full-length motion, frame cap controls cost).
+        assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 420);
         assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, false), 420);
         m.remote_motion_scale = 0.5;
         assert_eq!(m.motion_ms_perf(MotionKind::Moonlight, true), 210);

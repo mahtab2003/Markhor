@@ -764,6 +764,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "markhor-activity"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-appkit"
 version = "0.1.4"
 dependencies = [
@@ -1050,6 +1064,7 @@ dependencies = [
  "markhor-x11",
  "serde_json",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]
@@ -1296,6 +1311,20 @@ version = "0.1.4"
 dependencies = [
  "cairo-rs",
  "libc",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "markhor-textedit"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
  "markhor-appkit",
  "markhor-core",
  "markhor-render",

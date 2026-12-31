@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TextEdit
+Comment=Plain text editor
+Exec=markhor-textedit %f
+Icon=markhor-textedit
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/plain;text/markdown;text/x-log;text/csv;application/json;text/x-shellscript;
+StartupWMClass=markhor-textedit

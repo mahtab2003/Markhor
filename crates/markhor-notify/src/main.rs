@@ -972,7 +972,7 @@ impl Daemon {
             fo.set_antialias(cairo::Antialias::Gray);
             ctx.set_font_options(&fo);
             let (ix, iy, iw, ih) = if mg == 0 { (0.0, 0.0, w as f64, h as f64) } else { (4.0, 2.0, (w - 8) as f64, (h - 8) as f64) };
-            markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.banner_radius, t.colors.c(&t.colors.menu_background).with_alpha(if mg == 0 { 1.0 } else { 0.92 }));
+            markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.banner_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(mg == 0)));
             markhor_render::stroke_rounded(ctx, ix, iy, iw, ih, m.banner_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
             icons.draw_icon_app(ctx, &n.icon, &n.app, "", 16.0, 16.0, 36.0);
             let text_x = 62.0;
@@ -1684,6 +1684,11 @@ fn main() {
         });
     }
 
+    // r100fix1: `markhor-notify center` starts the daemon
+    // with the Notice Center open (panel clock fallback
+    // when the daemon was not running).
+    let open_center_on_start =
+        args.get(1).map(|s| s.as_str()) == Some("center");
     let epoch_atom = markhor_x11::popup_epoch_atom(&conn);
     let mut daemon = Daemon {
         conn,
@@ -1711,6 +1716,9 @@ fn main() {
     };
     let _ = daemon.conn.change_window_attributes(daemon.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
 
+    if open_center_on_start {
+        daemon.toggle_center();
+    }
     loop {
         // Drain messages.
         while let Ok(msg) = rx.try_recv() {

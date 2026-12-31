@@ -2450,8 +2450,12 @@ impl Pods {
                                 let _ = ctx.save();
                                 markhor_render::rounded_rect(ctx, ax, ay, art as f64, art as f64, m.radius_md);
                                 ctx.clip();
-                                ctx.translate(ax, ay);
-                                ctx.scale(art as f64 / iw, art as f64 / ih);
+                                // r100fix1: cover-crop, never stretch.
+                                let sc = (art as f64 / iw)
+                                    .max(art as f64 / ih);
+                                ctx.translate(ax + (art as f64 - iw * sc) / 2.0,
+                                              ay + (art as f64 - ih * sc) / 2.0);
+                                ctx.scale(sc, sc);
                                 let _ = ctx.set_source_surface(&img, 0.0, 0.0);
                                 let _ = ctx.paint();
                                 let _ = ctx.restore();

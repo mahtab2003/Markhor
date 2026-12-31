@@ -20,12 +20,14 @@ pub mod controls;
 pub mod image_edit;
 pub mod menu;
 pub mod open_panel;
+pub mod picker;
 pub mod sheets;
 pub mod xdnd;
 pub use controls::{apply_cursor_name, caret_visible, monotonic_ms, ControlState, slide_window, Entrance, FocusKey, HitKind, HoverTracker};
 pub use markhor_theme::MotionKind;
 pub use clipboard::{Clipboard, TextEdit};
 pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
+pub use picker::{parse_hhmm, parse_iso_date, Picker, PickerOutcome};
 pub use sheets::{AlertButton, AlertSheet, ColourPanel, PrintSheet, SheetOutcome};
 pub use menu::{menu_item_at, menu_reveal, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
 

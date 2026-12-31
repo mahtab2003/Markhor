@@ -567,7 +567,7 @@ fn load_cfg(metrics_default_icon: i32) -> DockCfg {
                 "files".into(),
                 "launchpad".into(),
                 "terminal".into(),
-                "firefox".into(),
+                "browser".into(),
                 "settings".into(),
             ]
         });
@@ -665,12 +665,59 @@ fn pin_spec(id: &str) -> Option<DockItem> {
             Some(item("Firefox", "firefox", Some(vec![bin]), None))
         }
         "settings" => Some(item("Settings", "markhor-settings", Some(vec!["markhor-settings".into()]), None)),
-        _ => {
-            // Any other id is treated as a .desktop id.
-            markhor_core::apps::scan()
-                .into_iter()
-                .find(|a| a.id == id)
+        "browser" => {
+            // r100fix1: the default browser pin resolves
+            // whichever browser is installed, Chrome first
+            // (owner: Chrome not showing in the Dock — the
+            // old default pin was Firefox-only and vanished
+            // when Firefox was absent).
+            let apps = markhor_core::apps::scan();
+            ["google-chrome", "chromium", "chromium-browser",
+             "brave-browser", "firefox", "firefox-esr"]
+                .iter()
+                .find_map(|want| apps.iter().find(|a| {
+                    a.id == *want
+                        || a.exec.first().map(|e| {
+                            e.rsplit('/').next().unwrap_or(e) == *want
+                        }).unwrap_or(false)
+                }))
                 .map(|a| DockItem {
+                    id: a.id.clone(),
+                    label: a.name.clone(),
+                    icon: a.icon.clone(),
+                    categories: a.categories.clone(),
+                    exec: Some(a.exec.clone()),
+                    entry: Some(a.clone()),
+                    action: None,
+                    file: None,
+                    running_win: None,
+                    running: false,
+                    separator: false,
+                })
+        }
+        _ => {
+            // Any other id is a .desktop id, matched
+            // robustly: exact id, then normalised id /
+            // name / exec basename / StartupWMClass, so a
+            // pin saved as "chrome" or "Google Chrome"
+            // still resolves instead of silently vanishing.
+            let apps = markhor_core::apps::scan();
+            let want = norm_identity(id);
+            let found = apps.iter().find(|a| a.id == id)
+                .or_else(|| apps.iter().find(|a| {
+                    norm_identity(&a.id) == want
+                        || norm_identity(&a.name) == want
+                        || a.exec.first().map(|e| {
+                            norm_identity(e.rsplit('/').next().unwrap_or(e)) == want
+                        }).unwrap_or(false)
+                        || a.startup_wm_class.as_deref()
+                            .map(|c| norm_identity(c) == want)
+                            .unwrap_or(false)
+                }));
+            if found.is_none() {
+                println!("DOCK_PIN_UNRESOLVED id={}", id);
+            }
+            found.cloned().map(|a| DockItem {
                     id: a.id.clone(),
                     label: a.name.clone(),
                     icon: a.icon.clone(),
@@ -1011,6 +1058,7 @@ fn norm_identity(s: &str) -> String {
 /// "chrome-<host>-Default" / instance "crx_<appid>", Firefox
 /// PWAs "FFPWA-<id>"; grouping them under the browser family
 /// is what stops PWA + browser showing two dots/tiles.
+#[cfg(test)]
 fn browser_family(s: &str) -> Option<&'static str> {
     let toks = identity_tokens(s);
     let joined = toks.concat();
@@ -1160,17 +1208,32 @@ fn dock_window_hidden(
     nodisplay
 }
 
-/// Group key for running-window dedupe: browser-family
-/// windows (browser + its PWAs) share one key, everything
-/// else groups by normalised identity.
+/// Group key for running-window dedupe. r100fix1 (owner:
+/// Chrome + Claude PWA grouped under one Dock icon): a PWA
+/// is its OWN Dock entry, separate from its browser — the
+/// 2026-12-28 browser-family grouping is reversed. Exact
+/// identity only: PWA windows group by their crx_/app-id
+/// identity, browser windows by theirs, everything else by
+/// normalised class (instance fallback).
 fn running_group_key(instance: &str, class: &str) -> String {
-    for cand in [class, instance] {
-        if let Some(fam) = browser_family(cand) {
-            return format!("browser:{fam}");
+    for cand in [instance, class] {
+        if is_pwa_identity(cand) {
+            return format!("pwa:{}", norm_identity(cand));
         }
     }
     let key = if !class.is_empty() { class } else { instance };
     format!("app:{}", norm_identity(key))
+}
+
+/// Is this Dock item itself a PWA entry (pinned PWA desktop
+/// id / StartupWMClass), as opposed to the browser?
+fn item_is_pwa(it: &DockItem) -> bool {
+    is_pwa_identity(&it.id)
+        || it.entry.as_ref().map(|e| {
+            is_pwa_identity(&e.id)
+                || e.startup_wm_class.as_deref()
+                    .map(is_pwa_identity).unwrap_or(false)
+        }).unwrap_or(false)
 }
 
 /// Exact window<->item identity: class or instance against
@@ -1179,6 +1242,15 @@ fn running_group_key(instance: &str, class: &str) -> String {
 /// pinned PWA (chrome-<id>-Default) makes; family grouping
 /// is only the fallback when no exact item exists.
 fn item_matches_window(it: &DockItem, instance: &str, class: &str) -> bool {
+    // r100fix1: PWA and browser never match each other's
+    // tile. A pinned PWA's exec basename is the browser
+    // binary (google-chrome), which item_matches would
+    // otherwise light for every Chrome window, and vice
+    // versa a PWA window must not light the Chrome pin.
+    let win_pwa = is_pwa_identity(class) || is_pwa_identity(instance);
+    if win_pwa != item_is_pwa(it) {
+        return false;
+    }
     if item_matches(it, class) || item_matches(it, instance) {
         return true;
     }
@@ -1196,17 +1268,6 @@ fn item_matches_window(it: &DockItem, instance: &str, class: &str) -> bool {
     cands.iter().any(|c| !c.is_empty() && keys.contains(c))
 }
 
-fn item_browser_family(it: &DockItem) -> Option<&'static str> {
-    if let Some(f) = browser_family(&it.id) {
-        return Some(f);
-    }
-    if let Some(exec) = it.exec.as_ref().and_then(|e| e.first()) {
-        if let Some(f) = browser_family(exec.rsplit('/').next().unwrap_or(exec)) {
-            return Some(f);
-        }
-    }
-    it.entry.as_ref().and_then(|e| browser_family(&e.id))
-}
 
 /// Visible .desktop entry for a window identity:
 /// StartupWMClass first, then id / exec basename, normalised
@@ -1341,12 +1402,6 @@ impl Dock {
                 .first().map(|t| *t != 0 && *t != w && *t != self.root).unwrap_or(false);
             WinInfo { w, instance, class, types, role, skip_taskbar, transient }
         }).collect();
-        // Browser windows before their PWAs (stable), so an
-        // unpinned family tile is the browser, with PWA
-        // windows merging into it — one tile, one dot.
-        wins.sort_by_key(|wi| {
-            is_pwa_identity(&wi.class) || is_pwa_identity(&wi.instance)
-        });
         let normal_groups: Vec<String> = wins.iter()
             .filter(|wi| !wi.types.contains(&"DIALOG") && !wi.types.contains(&"UTILITY"))
             .map(|wi| running_group_key(&wi.instance, &wi.class))
@@ -1368,13 +1423,13 @@ impl Dock {
             if shell_type {
                 continue;
             }
+            let group = running_group_key(instance, class);
             if pinned_exact.is_none() {
                 let visible_app = apps.iter().any(|a| {
                     app_matches_identity(a, instance, class)
                 });
                 let nodisplay = !visible_app && [instance.as_str(), class.as_str()]
                     .iter().any(|id| hidden_ids.contains(&norm_identity(id)));
-                let group = running_group_key(instance, class);
                 if dock_window_hidden(
                     instance, class, &wi.role, &wi.types, wi.skip_taskbar,
                     wi.transient, normal_groups.contains(&group), nodisplay,
@@ -1386,7 +1441,7 @@ impl Dock {
             }
             if let Some(idx) = pinned_exact {
                 items[idx].running = true;
-                // Prefer a non-PWA window as the click target.
+                // Exact-identity window is the click target.
                 if items[idx].running_win.is_none()
                     || !(is_pwa_identity(class) || is_pwa_identity(instance))
                 {
@@ -1394,25 +1449,6 @@ impl Dock {
                 }
                 seen_groups.push(running_group_key(instance, class));
                 continue;
-            }
-            // Browser-family grouping: a PWA window lights the
-            // pinned/running browser tile instead of adding a
-            // second tile + dot (and vice versa).
-            let group = running_group_key(instance, class);
-            if let Some(fam) = browser_family(class).or_else(|| browser_family(instance)) {
-                if let Some(it) = items.iter_mut().find(|i| {
-                    !i.separator && !is_pwa_identity(&i.id)
-                        && item_browser_family(i) == Some(fam)
-                }) {
-                    it.running = true;
-                    if it.running_win.is_none()
-                        || !(is_pwa_identity(class) || is_pwa_identity(instance))
-                    {
-                        it.running_win = Some(w);
-                    }
-                    seen_groups.push(group);
-                    continue;
-                }
             }
             if seen_groups.contains(&group) {
                 continue;
@@ -1450,11 +1486,21 @@ impl Dock {
                 // screenshot). Match id, label, or exec basename,
                 // the same identity rule as running windows.
                 let app_exec = app.exec.first().map(|e| e.rsplit('/').next().unwrap_or(e).to_string()).unwrap_or_default();
+                // r100fix1: a PWA recent (exec = browser binary)
+                // is not a duplicate of the pinned browser, and
+                // a browser recent is not a duplicate of a
+                // pinned PWA — exec-basename dedupe only within
+                // the same PWA/browser kind.
+                let app_pwa = is_pwa_identity(&app.id)
+                    || app.startup_wm_class.as_deref()
+                        .map(is_pwa_identity).unwrap_or(false);
                 let dup = items.iter().chain(recents.iter()).any(|i| {
                     i.id == app.id
                         || item_matches(i, &app.id)
-                        || item_matches(i, &app.name)
-                        || (!app_exec.is_empty() && item_matches(i, &app_exec))
+                        || (app_pwa == item_is_pwa(i)
+                            && (item_matches(i, &app.name)
+                                || (!app_exec.is_empty()
+                                    && item_matches(i, &app_exec))))
                 });
                 if dup {
                     continue;
@@ -3013,7 +3059,7 @@ impl Dock {
                 }
             }
             2 => {
-                markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.menu_background).with_alpha(if comp_off { 1.0 } else { 0.92 }));
+                markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(comp_off)));
                 markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
             }
             _ => {
@@ -5174,20 +5220,23 @@ mod tests {
     }
 
     #[test]
-    fn pwa_and_browser_share_one_running_group() {
-        // Chromium PWA class + Chrome, Firefox PWA + Firefox:
-        // one group key each, distinct across families/apps.
-        assert_eq!(
+    fn pwa_and_browser_are_separate_running_groups() {
+        // r100fix1 (owner: Chrome + Claude PWA under one
+        // icon): PWA and browser are separate Dock entries.
+        assert_ne!(
             running_group_key("crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"),
             running_group_key("google-chrome", "Google-chrome"));
-        assert_eq!(
+        assert_ne!(
             running_group_key("FFPWA-01ABC", "FFPWA-01ABC"),
             running_group_key("firefox", "Firefox"));
+        // Two windows of the same PWA still share one tile.
+        assert_eq!(
+            running_group_key("crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"),
+            running_group_key("crx_abcdefghijklmnop", "chrome-abcdefghijklmnop-Default"));
         assert_ne!(
             running_group_key("firefox", "Firefox"),
             running_group_key("google-chrome", "Google-chrome"));
         assert_eq!(browser_family("org.mozilla.firefox"), Some("firefox"));
-        assert_eq!(browser_family("brave-browser"), Some("chromium"));
         assert!(is_pwa_identity("chrome-examplecom-Default"));
         assert!(!is_pwa_identity("Google-chrome"));
         assert_eq!(running_group_key("xfce4-terminal", "Xfce4-terminal"),

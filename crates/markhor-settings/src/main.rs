@@ -307,6 +307,12 @@ struct Settings {
     disp_confirm_secs: i64,
     /// v0.0.231 HostSnap + async dispatch state.
     host_snap: Option<HostSnap>,
+    /// r100fix1 per-page snap cache: revisiting a page
+    /// paints instantly from cache while it refreshes
+    /// (was one slot — every visit re-read).
+    snap_cache: std::collections::HashMap<String, HostSnap>,
+    snap_prewarm: Vec<&'static str>,
+    snap_prewarm_at: Option<std::time::Instant>,
     snap_loading: Option<String>,
     snap_gen: u64,
     snap_started: Option<std::time::Instant>,
@@ -608,8 +614,8 @@ const VIS_STEPS: &[(&str, &str, f64, f64, f64, &str)] = &[
     ("dock_radius", "Dock corner radius", 0.0, 36.0, 2.0, "px"),
     ("menu_radius", "Menu corner radius", 0.0, 24.0, 1.0, "px"),
     ("traffic_diameter", "Window button size", 10.0, 20.0, 1.0, "px"),
-    ("shadow_radius", "Shadow size", 0.0, 48.0, 4.0, "px"),
-    ("shadow_alpha", "Shadow opacity", 0.0, 0.8, 0.05, "%"),
+    ("shadow_radius", "Shadow size", 0.0, 20.0, 2.0, "px"),
+    ("shadow_alpha", "Shadow opacity", 0.0, 0.3, 0.05, "%"),
     ("launcher_columns", "Markpad columns", 4.0, 10.0, 1.0, ""),
     ("banner_radius", "Notification corner radius", 0.0, 28.0, 2.0, "px"),
     ("widget_radius", "Desktop widget radius", 0.0, 32.0, 2.0, "px"),
@@ -1913,14 +1919,36 @@ fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
     // overflows), and the card SCALES with the window
     // — the old 760 cap centred in a maximised window
     // left hundreds of px of dead margin each side.
-    // Cap only at ultra-wide (1180) for readability.
+    // r100fix1 (owner: previews cluttered, grids
+    // stretched): cap the card at 920 — macOS
+    // Settings panes run ~480-620pt of content and
+    // read as a document window past ~700 (see
+    // docs/macos-settings-reference.md); 1180 made
+    // every grid/row stretch instead of regrouping.
+    // 920 keeps R51's use-the-window feel on a
+    // maximised pane while tiles keep their size
+    // and columns multiply (grid_columns).
     let pad = m.grouped_card_inset.max(0);
     let pane = (w - swd).max(0);
     let edge = if pane < 560 { m.spacing_sm } else { m.spacing_lg };
     let margin = edge.max(0) + pad;
     let avail = (pane - 2 * margin).max(0);
-    let cw = avail.min((1180 - 2 * pad).max(0));
+    let cw = avail.min((920 - 2 * pad).max(0));
     (swd + margin + (avail - cw) / 2, cw)
+}
+/// r100fix1 responsive grid: columns multiply with
+/// width around a target tile width; the tile never
+/// stretches past target+40 (owner: "3-col area
+/// stretched where 2 or 4 proper"). Returns
+/// (cols, tile_w); leftover width is the caller's
+/// to centre or leave as margin. Pure.
+fn grid_columns(cw: i32, gap: i32, target: i32,
+                min_cols: i32, max_cols: i32) -> (i32, i32) {
+    let cols = ((cw + gap) / (target + gap).max(1))
+        .clamp(min_cols.max(1), max_cols.max(1));
+    let tile = ((cw - (cols - 1) * gap) / cols)
+        .min(target + 40).max(60);
+    (cols, tile)
 }
 /// v0.0.227 status sanitiser: collapse every run of
 /// whitespace (incl. the blank line in pkexec stderr
@@ -5005,6 +5033,10 @@ struct HostSnap {
     udisks_present: bool,
     fstrim_present: bool,
     storage_measuring: bool,
+    /// r100fix1: fast-phase snap (power switches only,
+    /// lists still reading) — painters must not claim
+    /// "none found" from a partial snap.
+    partial: bool,
     cups_error: String,
     accel_profile_present: bool,
     accel_profile: String,
@@ -5550,6 +5582,49 @@ fn collect_storage_disks(s: &mut HostSnap) {
         &std::fs::read_to_string("/proc/mounts").unwrap_or_default())
     {
         s.mount_opts.insert(mp, opts);
+    }
+}
+
+/// r100fix1 fast phase for the two pages the owner
+/// named slow: the power switch state only (one quick
+/// command), so controls paint immediately while the
+/// full collection (network scan / device list) runs.
+fn collect_fast_snap(page: &str) -> Option<HostSnap> {
+    let mut s = HostSnap {
+        page: page.to_string(),
+        at: Some(std::time::Instant::now()),
+        partial: true,
+        ..Default::default()
+    };
+    match page {
+        "network" => {
+            s.wifi_on = with_cmd_timeout(5, || {
+                run_cmd("nmcli", &["radio", "wifi"]).ok()
+                    .map(|o| o.contains("enabled"))
+                    .or_else(|| run_cmd("rfkill", &["list", "wifi"]).ok()
+                        .map(|o| !o.contains("Soft blocked: yes")))
+            });
+            Some(s)
+        }
+        "bluetooth" => {
+            with_cmd_timeout(5, || {
+                if let Ok(show) = run_cmd("bluetoothctl", &["show"]) {
+                    let (p, d, pa, alias) =
+                        markhor_core::parse_bt_adapter(&show);
+                    s.bt_powered = p;
+                    s.bt_discoverable = d;
+                    s.bt_pairable = pa;
+                    s.bt_alias = alias;
+                }
+                s.bt_present =
+                    std::fs::read_dir("/sys/class/bluetooth")
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+                        || cmd_exists("bluetoothctl");
+            });
+            Some(s)
+        }
+        _ => None,
     }
 }
 
@@ -8244,15 +8319,24 @@ impl Settings {
     /// modal used. Returns height consumed.
     fn mode_tiles(&mut self, ctx: &cairo::Context, x: i32, y: i32,
                   cw: i32, m: &markhor_theme::Metrics, t: &Theme) -> i32 {
-        let gap = 12;
-        let tile_w = ((cw - 2 * gap) / 3).max(80);
+        let gap = m.spacing_md;
+        // r100fix1: 3 across at the default width,
+        // 2+1 wrapped on a narrow pane, tile capped
+        // (was fixed 3 cols stretching to ~374 wide).
+        let (cols, tile_w) = grid_columns(cw, gap, 204, 1, 3);
         let tile_h = 116;
-        self.note_row(y, tile_h);
+        let rows = (3 + cols - 1) / cols;
+        let grid_w = cols * tile_w + (cols - 1) * gap;
+        let gx = x + ((cw - grid_w) / 2).max(0);
+        for r in 0..rows {
+            self.note_row(y + r * (tile_h + gap), tile_h);
+        }
         for (i, (mode, label)) in
             [("light", "Light"), ("dark", "Dark"), ("auto", "Auto")]
                 .iter().enumerate()
         {
-            let tx = x + i as i32 * (tile_w + gap);
+            let tx = gx + (i as i32 % cols) * (tile_w + gap);
+            let y = y + (i as i32 / cols) * (tile_h + gap);
             let selected = t.mode == *mode;
             if self.row_visible(y, tile_h) {
                 // Mock desktop: wallpaper wash, menu bar,
@@ -8349,7 +8433,7 @@ impl Settings {
             self.hits.push(Hit { x: tx, y, w: tile_w, h: tile_h,
                 action: format!("mode:{}", mode) });
         }
-        tile_h
+        rows * tile_h + (rows - 1) * gap
     }
 
     /// Measured buttons flowing left-to-right, wrapping
@@ -8717,7 +8801,7 @@ impl Settings {
         let readout_w = (markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, readout)
             .0.ceil() as i32 + 12).max(70);
-        let tw = (cw - lines.slider_track_off - readout_w).max(40);
+        let tw = (cw - lines.slider_track_off - readout_w).clamp(40, 360); // r100fix1: mac-like track, readout follows
         let frac = ((value - lo) / (hi - lo).max(f64::EPSILON)).clamp(0.0, 1.0);
         let ch = m.settings_control_height;
         let cy = y + ch / 2;
@@ -9214,7 +9298,7 @@ let mut bx = x;
             w >= 128 && w - text_off - m.selection_padding_x
                 >= themes_need
         }).unwrap_or(1);
-        let card_w = ((cw - (cols - 1) * card_gap) / cols).max(0);
+        let card_w = ((cw - (cols - 1) * card_gap) / cols).min(280).max(0); // r100fix1 cap
         let card_h = m.form_row_height;
         let mut gx = x;
         let mut gy = y;
@@ -10662,8 +10746,10 @@ let mut bx = x;
         // Thumbnail grid sections.
         let tiles = wp_tiles(&store);
         let gap = m.spacing_md;
-        let cols = (cw / 150).clamp(2, 4);
-        let tile_w = ((cw - (cols - 1) * gap) / cols).max(80);
+        // r100fix1: columns by width around a 150
+        // target tile (was clamp 2..4, tiles stretched
+        // to ~277 on a wide pane).
+        let (cols, tile_w) = grid_columns(cw, gap, 150, 2, 6);
         let tile_h = (tile_w * rh / rw).clamp(48, 140);
         let label_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32 + m.spacing_xs;
         let mut tile_xy: Vec<String> = Vec::new();
@@ -12431,8 +12517,11 @@ let mut bx = x;
                 page));
         }
         if !force {
-            if let Some(s) = &self.host_snap {
-                if s.page == page {
+            let cached = self.host_snap.as_ref()
+                .filter(|s| s.page == page)
+                .or_else(|| self.snap_cache.get(page));
+            if let Some(s) = cached {
+                if !s.partial {
                     if let Some(at) = s.at {
                         let ttl = if page == "storage" { 30 } else { 15 };
                         if at.elapsed().as_secs() < ttl {
@@ -12460,6 +12549,10 @@ let mut bx = x;
                 collect_storage_disks(&mut fast);
                 let _ = tx.send((gen, fast));
             }
+            // r100fix1: power switches first, lists after.
+            if let Some(fast) = collect_fast_snap(&page) {
+                let _ = tx.send((gen, fast));
+            }
             let snap = collect_host_snap(&page);
             let _ = tx.send((gen, snap));
         });
@@ -12471,10 +12564,20 @@ let mut bx = x;
     fn snap_for(&mut self, page: &str) -> Option<HostSnap> {
         self.snap_request(page, false);
         let page = if page == "wifi" { "network" } else { page };
-        match &self.host_snap {
-            Some(s) if s.page == page => Some(s.clone()),
-            _ => None,
+        if let Some(s) = &self.host_snap {
+            if s.page == page {
+                return Some(s.clone());
+            }
         }
+        // r100fix1: instant paint from the per-page
+        // cache; the refresh snap_request started
+        // replaces it when it lands.
+        if let Some(s) = self.snap_cache.get(page).cloned() {
+            println!("SETTINGS_SNAP_TIMING page={} source=cache ms=0", page);
+            self.host_snap = Some(s.clone());
+            return Some(s);
+        }
+        None
     }
 
     /// v0.0.231 async dispatch: run `job` on a worker
@@ -12561,10 +12664,27 @@ let mut bx = x;
                 continue; // abandoned wedged collection
             }
             let page = snap.page.clone();
-            if !snap.storage_measuring
+            if let Some(t0) = self.snap_started {
+                println!("SETTINGS_SNAP_TIMING page={} source={} ms={}",
+                         page,
+                         if snap.partial { "fast" } else { "full" },
+                         t0.elapsed().as_millis());
+            }
+            if !snap.storage_measuring && !snap.partial
                 && self.snap_loading.as_deref() == Some(page.as_str()) {
                 self.snap_loading = None;
                 self.snap_started = None;
+            }
+            // A partial never replaces a fuller snap.
+            if snap.partial {
+                let fuller = self.host_snap.as_ref()
+                    .map(|s| s.page == page && !s.partial)
+                    .unwrap_or(false)
+                    || self.snap_cache.get(&page)
+                        .map(|s| !s.partial).unwrap_or(false);
+                if fuller {
+                    continue;
+                }
             }
             // Seed the stale-only list caches from the snap
             // so dispatch fallbacks never fork on the UI.
@@ -12615,6 +12735,9 @@ let mut bx = x;
                     self.net_dns = snap.dns.join(", ");
                     self.net_dns_c = self.net_dns.len();
                 }
+            }
+            if !snap.partial {
+                self.snap_cache.insert(page.clone(), snap.clone());
             }
             self.host_snap = Some(snap);
             self.host_epoch = self.host_epoch.wrapping_add(1);
@@ -13097,8 +13220,12 @@ let mut bx = x;
         let nets = &snap.wifi_nets;
         if nets.is_empty() {
             y = self.info_lines(ctx, x, y, &[
-                "No Wi-Fi networks found (nmcli/iw returned none — radio off, \
-                 no adapter, or no networks in range).".into(),
+                if snap.partial {
+                    "Looking for networks…".into()
+                } else {
+                    "No Wi-Fi networks found (nmcli/iw returned none — radio off, \
+                     no adapter, or no networks in range).".into()
+                },
             ], m, t) + m.section_gap;
         } else {
             for net in nets.iter().take(8) {
@@ -13147,7 +13274,11 @@ let mut bx = x;
         y += m.sidebar_row_height;
         if saved.is_empty() {
             y = self.info_lines(ctx, x, y, &[
-                "  No saved connections (NetworkManager reported none).".into(),
+                if snap.partial {
+                    "  Reading saved connections…".into()
+                } else {
+                    "  No saved connections (NetworkManager reported none).".into()
+                },
             ], m, t) + m.spacing_sm;
         } else {
             for c in saved.iter().take(10) {
@@ -13431,7 +13562,11 @@ let mut bx = x;
         }
         let devs = &snap.bt_devs;
         if devs.is_empty() {
-            if snap.bt_powered == Some(true) {
+            if snap.partial {
+                self.info_lines(ctx, x, y, &[
+                    "Reading devices…".into(),
+                ], m, t);
+            } else if snap.bt_powered == Some(true) {
                 self.info_lines(ctx, x, y, &[
                     "No Bluetooth devices known yet. Put a device in \
                      pairing mode, then Scan for Devices — found \
@@ -21435,8 +21570,8 @@ const TE_METRICS: &[(&str, &str, f64, f64, f64, bool)] = &[
     ("auth_sheet_width", "Authentication sheet width", 320.0, 560.0, 4.0, false),
     ("auth_icon_size", "Authentication icon size", 32.0, 72.0, 2.0, false),
     ("translucency_alpha", "Frosted tint opacity", 0.3, 1.0, 0.01, true),
-    ("shadow_alpha", "Shadow opacity", 0.0, 0.8, 0.01, true),
-    ("shadow_radius", "Shadow radius", 0.0, 48.0, 2.0, false),
+    ("shadow_alpha", "Shadow opacity", 0.0, 0.3, 0.01, true),
+    ("shadow_radius", "Shadow radius", 0.0, 20.0, 2.0, false),
 ];
 
 fn metric_group(key: &str) -> &'static str {
@@ -21985,7 +22120,8 @@ fn main() {
         host_focus: None, host_drag: None,
         confirm_action: None, confirm_seen: None, confirm_label: String::new(),
         disp_confirm: None, disp_confirm_secs: 0,
-        host_snap: None, snap_loading: None,
+        host_snap: None, snap_cache: std::collections::HashMap::new(),
+        snap_prewarm: vec!["network", "bluetooth", "sound"], snap_prewarm_at: None, snap_loading: None,
         snap_gen: 0, snap_started: None,
         snap_tx, snap_rx, job_tx, job_rx,
         host_busy: None, job_gen: 0, job_started: None,
@@ -22040,6 +22176,11 @@ fn main() {
     markhor_core::log("markhor-settings", "SETTINGS_READY");
     settings.prewarm_at = Some(std::time::Instant::now()
         + std::time::Duration::from_millis(8000));
+    // r100fix1: network/bluetooth/sound snaps prewarm
+    // sequentially from 1.5 s after READY so the first
+    // visit paints from cache (owner: reading slow).
+    settings.snap_prewarm_at = Some(std::time::Instant::now()
+        + std::time::Duration::from_millis(1500));
 
     let mut queued_event: Option<Event> = None;
     loop {
@@ -22060,6 +22201,14 @@ fn main() {
             let _ = settings.font_list();
             let _ = settings.icon_list("");
             let _ = settings.cursor_list();
+        }
+        if settings.snap_loading.is_none()
+            && !settings.snap_prewarm.is_empty()
+            && settings.snap_prewarm_at
+                .map(|at| std::time::Instant::now() >= at)
+                .unwrap_or(false) {
+            let page = settings.snap_prewarm.remove(0);
+            settings.snap_request(page, false);
         }
         if settings.geom_pending
             && settings.last_content_scroll.elapsed().as_millis() >= 150 {
@@ -23047,8 +23196,16 @@ mod tests {
         assert_eq!(vp.card_y, TOOLBAR_H + 4);
         // Grouped-card column: 20 pane margin + 16
         // card padding, card capped 760 centred.
-        assert_eq!(content_column(1280, 232, &m), (264, 984)); // R51 scales
-        assert_eq!((vp.card_x, vp.card_w), (248, 1016));
+        assert_eq!(content_column(1280, 232, &m), (312, 888)); // r100fix1 cap 920
+        // r100fix1 responsive grids: columns multiply,
+        // tiles never stretch past target+40.
+        assert_eq!(grid_columns(636, 12, 204, 1, 3), (3, 204));
+        assert_eq!(grid_columns(888, 12, 204, 1, 3), (3, 244));
+        assert_eq!(grid_columns(496, 12, 204, 1, 3), (2, 242));
+        assert_eq!(grid_columns(636, 12, 150, 2, 6), (4, 150));
+        assert_eq!(grid_columns(888, 12, 150, 2, 6), (5, 168));
+        assert_eq!(grid_columns(400, 12, 150, 2, 6), (2, 190));
+        assert_eq!((vp.card_x, vp.card_w), (296, 920)); // r100fix1 cap
         assert_eq!(18 + vp.offset - vp.card_y, 10);
         // Card bottom above the 40 px status band.
         assert!(vp.card_y + vp.card_h <= 720 - 40);

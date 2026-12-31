@@ -564,9 +564,10 @@ mod tests {
 
     #[test]
     fn entrance_reduced_profile_keeps_full_motion() {
-        // comp-off/XRDP must animate too (v0.1.4 stage 2),
-        // at 0.65x duration since the 2026-12-24 perf round
-        // (owner: slow/glitchy on RDP at full durations);
+        // comp-off/XRDP must animate too (v0.1.4 stage 2)
+        // at FULL duration (r100fix1 owner: animations not
+        // as intended — the 0.65x shortening made them
+        // read as broken; the frame cap controls cost);
         // off/reduce stay instant; slow speed lengthens.
         let mut m = Metrics::default();
         for k in [MotionKind::Menu, MotionKind::Markpad,
@@ -575,10 +576,10 @@ mod tests {
             assert_eq!(Entrance::new_perf(&m, k, true).duration_ms(),
                        m.motion_ms_perf(k, true), "{k:?}");
             assert!(m.motion_ms_perf(k, true) > 0);
-            assert!(m.motion_ms_perf(k, true) < m.motion_ms(k));
+            assert_eq!(m.motion_ms_perf(k, true), m.motion_ms(k));
         }
         m.animation_scale = 2.0; // half speed
-        assert_eq!(Entrance::new_perf(&m, MotionKind::Menu, true).duration_ms(), 208);
+        assert_eq!(Entrance::new_perf(&m, MotionKind::Menu, true).duration_ms(), 320);
         m.animation_scale = 1.0;
         m.animations_enabled = false;
         let e = Entrance::new_perf(&m, MotionKind::Markpad, true);
