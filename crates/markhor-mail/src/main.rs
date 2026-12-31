@@ -74,7 +74,11 @@ fn save_account(a: &Account) {
     }));
 }
 
-fn decode_qp(s: &str) -> String {
+/// `header_q`: RFC 2047 Q-encoding turns '_' into space;
+/// body quoted-printable must NOT (hello_world stayed
+/// hello world before R132).
+fn decode_qp(s: &str) -> String { decode_qp_mode(s, false) }
+fn decode_qp_mode(s: &str, header_q: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -87,7 +91,7 @@ fn decode_qp(s: &str) -> String {
                 continue;
             }
         }
-        if bytes[i] == b'_' { out.push(b' '); } else { out.push(bytes[i]); }
+        if header_q && bytes[i] == b'_' { out.push(b' '); } else { out.push(bytes[i]); }
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
@@ -144,7 +148,7 @@ fn decode_header(s: &str) -> String {
             if parts[1].eq_ignore_ascii_case("B") {
                 String::from_utf8_lossy(&decode_b64(parts[2])).to_string()
             } else {
-                decode_qp(parts[2])
+                decode_qp_mode(parts[2], true)
             }
         } else {
             word.clone()
@@ -179,14 +183,24 @@ fn parse_message(raw: &str, source: &str) -> Message {
         }
         String::new()
     };
-    let encoding = get("Content-Transfer-Encoding").to_lowercase();
+    let mut encoding = get("Content-Transfer-Encoding").to_lowercase();
     let ctype = get("Content-Type").to_lowercase();
     let mut text = body;
     if ctype.contains("multipart/") {
         // First text/plain part, crudely but honestly.
+        // R132: the PART's own Content-Transfer-Encoding
+        // decides decoding (top-level is usually 7bit, so
+        // a base64/QP part showed as raw gibberish).
         if let Some(pos) = text.to_lowercase().find("text/plain") {
             let rest = &text[pos..];
-            if let Some((_, part)) = rest.split_once("\n\n").or_else(|| rest.split_once("\r\n\r\n")) {
+            if let Some((part_head, part)) = rest.split_once("\n\n").or_else(|| rest.split_once("\r\n\r\n")) {
+                for line in part_head.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("Content-Transfer-Encoding") {
+                            encoding = v.trim().to_lowercase();
+                        }
+                    }
+                }
                 text = part.lines()
                     .take_while(|l| !l.starts_with("--"))
                     .collect::<Vec<_>>().join("\n");
@@ -357,6 +371,14 @@ fn imap_fetch(acct: Account, password: String, tx: Sender<Result<Vec<Message>, S
     });
 }
 
+/// RFC 5321 transparency: every line starting with '.'
+/// gets one extra dot, including the first body line
+/// (a lone "." first line ended DATA early before R132).
+fn smtp_dot_stuff(body: &str) -> String {
+    let stuffed = body.replace("\n.", "\n..");
+    if stuffed.starts_with('.') { format!(".{}", stuffed) } else { stuffed }
+}
+
 fn smtp_send(acct: Account, password: String, to: String, subject: String, body: String,
              tx: Sender<Result<String, String>>) {
     std::thread::spawn(move || {
@@ -381,7 +403,7 @@ fn smtp_send(acct: Account, password: String, to: String, subject: String, body:
             let cmds = format!(
                 "EHLO markhor\r\nAUTH LOGIN\r\n{}\r\n{}\r\nMAIL FROM:<{}>\r\nRCPT TO:<{}>\r\nDATA\r\nFrom: {}\r\nTo: {}\r\nSubject: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\nQUIT\r\n",
                 encode_b64(acct.imap_user.as_bytes()), encode_b64(password.as_bytes()),
-                from, to, from, to, subject, body.replace("\n.", "\n.."));
+                from, to, from, to, subject, smtp_dot_stuff(&body));
             let writer = std::thread::spawn(move || {
                 let _ = stdin.write_all(cmds.as_bytes());
                 std::thread::sleep(std::time::Duration::from_secs(15));
@@ -1181,6 +1203,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r132_qp_underscore_multipart_encoding_dotstuff() {
+        assert_eq!(decode_qp("hello_world caf=C3=A9"), "hello_world café");
+        assert_eq!(decode_header("=?UTF-8?Q?hello_world?="), "hello world");
+        let raw = "From: a@b.c\nSubject: s\nContent-Type: multipart/alternative; boundary=BB\nContent-Transfer-Encoding: 7bit\n\n--BB\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\nSGVsbG8sIG11bHRpcGFydCE=\n--BB--\n";
+        assert_eq!(parse_message(raw, "IMAP").body, "Hello, multipart!");
+        assert_eq!(smtp_dot_stuff(".\n.next\nplain"), "..\n..next\nplain");
+    }
 
     #[test]
     fn parse_plain_message() {
