@@ -2398,7 +2398,7 @@ impl Panel {
         // v0.1.4 stage 2: comp-off the opaque menu window
         // drops into place; comp-on fades in the margin.
         let (alpha, dy) = match &self.menu_entrance {
-            Some(e) if m.animations_on() => {
+            Some(e) if m.fade_on() => {
                 e.note_frame();
                 if mg > 0 { (e.alpha(), -e.offset(&m)) } else {
                     markhor_appkit::slide_window(&self.conn, win,

@@ -27,13 +27,13 @@ use markhor_appkit::Entrance;
 /// theme reload) settles the surface instantly.
 fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
     match e {
-        Some(e) if m.animations_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
+        Some(e) if m.fade_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
         _ => (1.0, 0.0),
     }
 }
 
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
-    m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
+    m.fade_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
 
 /// v0.0.67 Notice Center scrollbar geometry, shared by
@@ -921,7 +921,7 @@ impl Daemon {
             // window must re-present in full, every frame.
             self.banners[idx].scene.invalidate_present();
         }
-        if !entrance.active() || !m.animations_on() {
+        if !entrance.active() || !m.fade_on() {
             self.banners[idx].slide_done = true;
         }
         let dx_i = dx.round() as i32;
@@ -1808,7 +1808,7 @@ fn main() {
             .banners
             .iter()
             .filter(|b| !b.slide_done && (entrance_active(Some(&b.entrance), &daemon.theme.metrics)
-                || !b.entrance.active() || !daemon.theme.metrics.animations_on()))
+                || !b.entrance.active() || !daemon.theme.metrics.fade_on()))
             .map(|b| b.id)
             .collect();
         for id in &animating {

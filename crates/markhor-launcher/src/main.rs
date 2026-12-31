@@ -26,7 +26,7 @@ use markhor_appkit::Entrance;
 /// theme reload) settles the surface instantly.
 fn entrance_frame(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> (f64, f64) {
     match e {
-        Some(e) if m.animations_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
+        Some(e) if m.fade_on() => { e.note_frame(); (e.alpha(), e.offset(m)) }
         _ => (1.0, 0.0),
     }
 }
@@ -297,7 +297,7 @@ fn spot_follow(sel: i32, off: i32, total: usize) -> i32 {
 }
 
 fn entrance_active(e: Option<&Entrance>, m: &markhor_theme::Metrics) -> bool {
-    m.animations_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
+    m.fade_on() && e.map(|e| e.active() && e.due(m.frame_interval_ms(false))).unwrap_or(false)
 }
 
 /// A Moonlight row's resolved icon (v0.0.36): resolved once per

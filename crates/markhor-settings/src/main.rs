@@ -7012,11 +7012,11 @@ impl Settings {
             }
             if !(prev.modal_open || prev.panel_open) && (self.modal.is_some() || self.panel.is_some()) {
                 self.modal_anim = Some(markhor_appkit::Entrance::named(
-                    m.motion_ms(MotionKind::Popover), "settings-modal"));
+                    m.entrance_ms(MotionKind::Popover), "settings-modal"));
             }
         }
         let (page_alpha, page_dy) = match &self.page_anim {
-            Some(e) if m.animations_on() => {
+            Some(e) if m.fade_on() => {
                 e.note_frame();
                 (e.alpha(), e.offset(&m).round() as i32)
             }
@@ -7026,7 +7026,7 @@ impl Settings {
             self.page_anim = None;
         }
         let modal_alpha = match &self.modal_anim {
-            Some(e) if m.animations_on() => { e.note_frame(); e.alpha() }
+            Some(e) if m.fade_on() => { e.note_frame(); e.alpha() }
             _ => 1.0,
         };
         if self.modal_anim.as_ref().map(|e| !e.active()).unwrap_or(false) {
@@ -22420,7 +22420,7 @@ fn main() {
         settings.host_tick();
         // v0.1.4 stage 2 animation tick: paced frames while
         // a page/modal/switch run is owed, nothing at idle.
-        let animating = settings.theme.metrics.animations_on() && (
+        let animating = settings.theme.metrics.fade_on() && (
             settings.page_anim.as_ref().map(|e| e.active()).unwrap_or(false)
             || settings.modal_anim.as_ref().map(|e| e.active()).unwrap_or(false)
             || settings.switch_anim.as_ref().map(|a| a.2.active()).unwrap_or(false));

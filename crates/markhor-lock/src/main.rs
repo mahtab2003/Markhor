@@ -517,7 +517,7 @@ impl Lock {
                 (a, 0)
             } else {
                 match &self.entrance {
-                    Some(e) if m.animations_on() => {
+                    Some(e) if m.fade_on() => {
                         e.note_frame();
                         (e.alpha(), e.offset(&m).round() as i32)
                     }
