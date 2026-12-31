@@ -242,6 +242,13 @@ fn sidebar_scrollbar(sw: i32, h: i32, extra: i32, total: usize, off: usize, m: &
 /// queue reveals the new tail and Play Next reveals
 /// the front (the app never opens mid-scroll), and the
 /// retained-scene fingerprint carries the offset.
+/// R126: shuffle candidates = tracks not yet played in
+/// this shuffle cycle (macOS plays each once, then stops
+/// when Repeat is Off). Empty means the cycle is done.
+fn shuffle_candidates(tracks: &[PathBuf], played: &std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
+    tracks.iter().filter(|t| !played.contains(*t)).cloned().collect()
+}
+
 fn queue_pitch(m: &markhor_theme::Metrics) -> i32 { m.sidebar_row_height }
 const QUEUE_HEADER_H: i32 = 34; // 10 gap + 24 header
 
@@ -1550,6 +1557,8 @@ struct Music {
     menu_track: Option<PathBuf>,
     menu_playlist: Option<usize>,
     up_next: Vec<PathBuf>,
+    /// R126: tracks already played in this shuffle cycle.
+    shuffle_played: std::collections::HashSet<PathBuf>,
     scene: markhor_render::scene::Scene,
     hits_painted: bool,
     // v0.0.146 painted volume-slider x (derived
@@ -2208,6 +2217,7 @@ impl Music {
 
     fn play_path(&mut self, path: &PathBuf) {
         self.selected = Some(path.clone());
+        self.shuffle_played.insert(path.clone());
         // S13-156: never hand ffplay a file with no audio
         // stream and then auto-advance in silence -- stop,
         // name the problem, and stay on the track.
@@ -2586,14 +2596,33 @@ impl Music {
             return;
         }
         if self.shuffle && delta == 1 && tracks.len() > 1 {
-            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
-            let cur = self.player.current.as_ref().and_then(|c| tracks.iter().position(|t| t == c));
-            let mut idx = seed % tracks.len();
-            if Some(idx) == cur {
-                idx = (idx + 1) % tracks.len();
+            // R126: was a fresh random pick every advance,
+            // so shuffle+Repeat Off never ended and tracks
+            // repeated while others never played. Pick from
+            // the unplayed remainder; an exhausted cycle
+            // stops on auto-advance with Repeat Off (same
+            // clean end state as sequential), and wraps on
+            // Repeat All or a manual Next.
+            let mut cands = shuffle_candidates(&tracks, &self.shuffle_played);
+            if cands.is_empty() {
+                if auto && self.repeat != 1 {
+                    self.player.current = None;
+                    self.player.paused = false;
+                    *self.player.state.lock().unwrap() = (0.0, 0.0);
+                    self.shuffle_played.clear();
+                    self.status = "Finished \u{2014} press play to replay".into();
+                    println!("MUSIC_FINISHED shuffle_cycle_done=1");
+                    return;
+                }
+                self.shuffle_played.clear();
+                if let Some(c) = &self.player.current {
+                    self.shuffle_played.insert(c.clone());
+                }
+                cands = shuffle_candidates(&tracks, &self.shuffle_played);
             }
-            let p = tracks[idx].clone();
-            println!("MUSIC_SHUFFLE_NEXT path={}", p.to_string_lossy());
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
+            let p = cands[seed % cands.len()].clone();
+            println!("MUSIC_SHUFFLE_NEXT path={} remaining={}", p.to_string_lossy(), cands.len());
             self.play_path(&p);
             return;
         }
@@ -4217,6 +4246,7 @@ fn main() {
         menu_track: None,
         menu_playlist: None,
         up_next: store.queue,
+        shuffle_played: std::collections::HashSet::new(),
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
         vol_slider_x: 0,
@@ -4624,6 +4654,16 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r126_shuffle_cycle_excludes_played() {
+        let tracks: Vec<PathBuf> = ["a.mp3", "b.mp3", "c.mp3"].iter().map(PathBuf::from).collect();
+        let played: std::collections::HashSet<PathBuf> =
+            [PathBuf::from("a.mp3"), PathBuf::from("c.mp3")].into_iter().collect();
+        assert_eq!(shuffle_candidates(&tracks, &played), vec![PathBuf::from("b.mp3")]);
+        let all: std::collections::HashSet<PathBuf> = tracks.iter().cloned().collect();
+        assert!(shuffle_candidates(&tracks, &all).is_empty(), "exhausted cycle must be empty so Repeat Off can stop");
+    }
 
     #[test]
     fn r15_scan_does_not_follow_symlinked_folders() {
