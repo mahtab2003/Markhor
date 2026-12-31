@@ -2007,6 +2007,13 @@ impl Store {
         markhor_appkit::empty_state_w(ctx, &mut self.icons,
             "application-software", title, hint,
             g.cx as f64, cy, g.w as f64, m, t);
+        // R80: obvious recovery primary in the empty
+        // state itself (was text only; Refresh hid in
+        // the toolbar).
+        let bw = markhor_appkit::button_width(ctx, "Refresh Catalogue", m).max(160);
+        markhor_appkit::button(ctx, &mut self.hits,
+            g.cx - bw / 2, (cy + 92.0) as i32, bw,
+            "Refresh Catalogue", true, "refresh-cache", m, t);
     }
 
     fn draw_body(&mut self, ctx: cairo::Context, m: Metrics, t: Theme) {

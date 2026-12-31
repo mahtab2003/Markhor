@@ -2780,7 +2780,8 @@ pub mod apps {
     pub fn report_launch_failure(component: &str, name: &str, err: &str) {
         crate::log(component, &format!("LAUNCH_FAIL app={} error={}", name, err));
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Markhor", &format!("Could not open {}", name), err])
+            .args(["-a", "Markhor", &format!("Could not open {}", name),
+                   &format!("It may not be installed, or it stopped while starting. Details: {}", err)])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
