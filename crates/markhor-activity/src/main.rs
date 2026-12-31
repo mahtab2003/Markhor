@@ -425,6 +425,8 @@ impl App {
             self.hits
                 .push(pad, y, w - pad * 2, row_h - 2, &format!("proc:{}", p.pid));
         }
+        // R123: Tab focus ring (keyboard traversal below).
+        markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         markhor_render::draw_text_box(
             &ctx,
             pad as f64,
@@ -552,21 +554,56 @@ fn main() {
                     }
                 }
                 Event::KeyPress(e) => {
-                    if let Some(key) =
+                    // R123: keyboard drive — Tab/Shift-Tab over
+                    // toolbar+search, Enter/Space activates,
+                    // Up/Down moves process selection (scroll
+                    // follows), Escape blurs search. Before:
+                    // search focus was mouse-only and no
+                    // control was keyboard-reachable at all.
+                    if let Some(fk) = app.tracker.focus_key(&app.hits, e.detail, u16::from(e.state)) {
+                        match fk {
+                            markhor_appkit::FocusKey::Moved(a, kind) => {
+                                app.search_focus = kind == markhor_appkit::HitKind::TextField;
+                                println!("ACTIVITY_FOCUS {}", a);
+                            }
+                            markhor_appkit::FocusKey::Activate(a) => app.act(&a),
+                        }
+                        app.dirty = true;
+                    } else if let Some(key) =
                         markhor_appkit::decode_key(e.detail, u16::from(e.state))
                     {
-                        if app.search_focus {
-                            if key == Key::Escape {
+                        match key {
+                            Key::Down | Key::Up => {
+                                let vis = app.visible();
+                                if !vis.is_empty() {
+                                    let cur = app.selected
+                                        .and_then(|pid| vis.iter().position(|p| p.pid == pid));
+                                    let idx = match (cur, key) {
+                                        (None, _) => 0,
+                                        (Some(i), Key::Down) => (i + 1).min(vis.len() - 1),
+                                        (Some(i), _) => i.saturating_sub(1),
+                                    };
+                                    app.selected = Some(vis[idx].pid);
+                                    app.confirm_kill = None;
+                                    if idx < app.scroll { app.scroll = idx; }
+                                    if idx >= app.scroll + 12 { app.scroll = idx - 11; }
+                                }
+                                app.dirty = true;
+                            }
+                            Key::Escape => {
                                 app.search_focus = false;
-                            } else {
+                                app.dirty = true;
+                            }
+                            _ if app.search_focus => {
                                 markhor_appkit::edit_line(
                                     &mut app.search,
                                     &mut app.search_c,
                                     &key,
                                 );
                                 app.scroll = 0;
+                                app.dirty = true;
                             }
-                            app.dirty = true;
+                            _ => {}
                         }
                     }
                 }
