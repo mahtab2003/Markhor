@@ -642,6 +642,8 @@ struct Player {
     current: Option<String>,       // episode url
     paused: bool,
     backend: bool,
+    last_exit_ok: bool,
+    started_at: Option<std::time::Instant>,
     speed: f64,
     volume: i32,
 }
@@ -653,16 +655,21 @@ impl Player {
             state: Arc::new(Mutex::new((0.0, 0.0))),
             current: None,
             paused: false,
+            last_exit_ok: true,
+            started_at: None,
             speed: 1.0,
             volume: 80,
             backend: markhor_core::which("ffplay"), // PATH lookup, not an execution probe (perf 2026-12-23)
         }
     }
 
-    fn play(&mut self, url: &str, seek: f64) {
+    /// R127: false when ffplay could not start at all;
+    /// the caller must not claim playback (was: current
+    /// set anyway, Pause live, finished never fired).
+    fn play(&mut self, url: &str, seek: f64) -> bool {
         self.stop();
         if !self.backend {
-            return;
+            return false;
         }
         let mut cmd = Command::new("ffplay");
         cmd.arg("-nodisp").arg("-autoexit").arg("-loglevel").arg("info");
@@ -716,8 +723,13 @@ impl Player {
             self.child = Some(child);
             self.current = Some(url.to_string());
             self.paused = false;
+            self.started_at = Some(std::time::Instant::now());
             let dur = self.state.lock().unwrap().1;
             *self.state.lock().unwrap() = (seek, dur);
+            true
+        } else {
+            self.last_exit_ok = false;
+            false
         }
     }
 
@@ -740,7 +752,8 @@ impl Player {
 
     fn finished(&mut self) -> bool {
         if let Some(c) = &mut self.child {
-            if let Ok(Some(_)) = c.try_wait() {
+            if let Ok(Some(status)) = c.try_wait() {
+                self.last_exit_ok = status.success();
                 self.child = None;
                 self.current = None;
                 self.paused = false;
@@ -758,6 +771,14 @@ impl Player {
 /// v0.0.63 seek drag math (mirrors markhor-music v0.0.62): x
 /// within the seek track maps to a 0..1 fraction, clamped
 /// past either end.
+/// R127: a player that dies at once (no audio device,
+/// undecodable codec) is a failure, not a finished
+/// episode — progress must survive and the queue must
+/// not advance in silence (mirrors Music R53 guard).
+fn playback_failed(exit_ok: bool, ran_s: f64, pos: f64, dur: f64) -> bool {
+    !exit_ok || (ran_s < 1.5 && dur > 3.0 && pos < 1.0)
+}
+
 fn seek_frac_at_x(x: i32, px: i32, pw: i32) -> f64 {
     ((x - px) as f64 / pw.max(1) as f64).clamp(0.0, 1.0)
 }
@@ -1418,7 +1439,11 @@ impl Pods {
             .filter(|p| std::path::Path::new(p).exists())
             .cloned()
             .unwrap_or_else(|| ep.url.clone());
-        self.player.play(&src, seek);
+        if !self.player.play(&src, seek) {
+            self.status = "Playback unavailable \u{2014} install ffmpeg (ffplay) to play episodes".into();
+            println!("PODCASTS_PLAYBACK_UNAVAILABLE url={}", ep.url);
+            return;
+        }
         // player.current keys progress by episode URL, not path.
         self.player.current = Some(ep.url.clone());
         self.last_saved_pos = seek;
@@ -3130,6 +3155,15 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
         if app.player.current.is_some() {
             let cur = app.player.current.clone();
             if app.player.finished() {
+                let ran = app.player.started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(99.0);
+                let (pos, dur) = app.player.position();
+                if playback_failed(app.player.last_exit_ok, ran, pos, dur) {
+                    // R127: keep progress, do not mark played,
+                    // do not advance the queue.
+                    app.status = "Playback failed \u{2014} no audio output or unsupported codec".into();
+                    println!("PODCASTS_PLAYBACK_FAILED ran={:.2} pos={:.1} dur={:.1} ok={}", ran, pos, dur, app.player.last_exit_ok);
+                    app.draw();
+                } else {
                 // Episode played to the end: clear its progress so
                 // it restarts next time, and persist that.
                 if let Some(url) = cur {
@@ -3154,6 +3188,7 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
                     app.play_episode(&next, 0.0);
                 }
                 app.draw();
+                }
             } else {
                 let (pos, _) = app.player.position();
                 if (pos - app.last_saved_pos).abs() >= 5.0 {
@@ -3398,6 +3433,14 @@ println!("PODCASTS_READY feeds={} vol_x={}", count, app.vol_slider_x);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r127_playback_failure_is_not_finished() {
+        assert!(playback_failed(false, 30.0, 30.0, 30.0), "non-zero exit");
+        assert!(playback_failed(true, 0.4, 0.0, 1800.0), "dies at once on a long episode");
+        assert!(!playback_failed(true, 1800.0, 1799.0, 1800.0), "played to the end");
+        assert!(!playback_failed(true, 0.4, 0.0, 2.0), "genuinely short episode");
+    }
 
     #[test]
     fn r15_feed_amp_url_and_download_names() {
