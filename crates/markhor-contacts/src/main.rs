@@ -862,29 +862,55 @@ fn split_vcard_structured(val: &str) -> Vec<String> {
     parts.iter().map(|s| vunesc(s)).collect()
 }
 
+/// R194: RFC 2426 line folding for every vCard line
+/// (only PHOTO was folded): physical lines <=75 octets,
+/// continuation starts with one space, never split a
+/// UTF-8 char. Long NOTE/FN truncated in strict parsers.
+fn fold_vcard_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    let mut first = true;
+    loop {
+        let budget = if first { 75 } else { 74 };
+        if rest.len() <= budget {
+            if !first { out.push(' '); }
+            out.push_str(rest);
+            out.push_str("\r\n");
+            return out;
+        }
+        let mut cut = budget;
+        while !rest.is_char_boundary(cut) { cut -= 1; }
+        if !first { out.push(' '); }
+        out.push_str(&rest[..cut]);
+        out.push_str("\r\n");
+        rest = &rest[cut..];
+        first = false;
+    }
+}
+
 fn to_vcard(contacts: &[Contact], groups: &[Group]) -> String {
     let mut out = String::new();
     for c in contacts {
         out.push_str("BEGIN:VCARD\r\nVERSION:3.0\r\n");
-        out.push_str(&format!("FN:{}\r\n", vesc(&c.full_name())));
-        out.push_str(&format!("N:{};{};;;\r\n", vesc(&c.last), vesc(&c.first)));
+        out.push_str(&fold_vcard_line(&format!("FN:{}", vesc(&c.full_name()))));
+        out.push_str(&fold_vcard_line(&format!("N:{};{};;;", vesc(&c.last), vesc(&c.first))));
         for p in &c.phones {
-            out.push_str(&format!("TEL:{}\r\n", vesc(p)));
+            out.push_str(&fold_vcard_line(&format!("TEL:{}", vesc(p))));
         }
         for e in &c.emails {
-            out.push_str(&format!("EMAIL:{}\r\n", vesc(e)));
+            out.push_str(&fold_vcard_line(&format!("EMAIL:{}", vesc(e))));
         }
         if !c.org.is_empty() {
-            out.push_str(&format!("ORG:{}\r\n", vesc(&c.org)));
+            out.push_str(&fold_vcard_line(&format!("ORG:{}", vesc(&c.org))));
         }
         if !c.address.is_empty() {
-            out.push_str(&format!("ADR:;;{};;;;\r\n", vesc(&c.address)));
+            out.push_str(&fold_vcard_line(&format!("ADR:;;{};;;;", vesc(&c.address))));
         }
         if !c.birthday.is_empty() {
             out.push_str(&format!("BDAY:{}\r\n", vesc(&c.birthday)));
         }
         if !c.notes.is_empty() {
-            out.push_str(&format!("NOTE:{}\r\n", vesc(&c.notes)));
+            out.push_str(&fold_vcard_line(&format!("NOTE:{}", vesc(&c.notes))));
         }
         if let Some(photo) = &c.photo {
             // RFC 6350/2426 folding: physical lines <= 75
@@ -921,7 +947,7 @@ fn to_vcard(contacts: &[Contact], groups: &[Group]) -> String {
             .map(|g| vesc(&g.name))
             .collect();
         if !cats.is_empty() {
-            out.push_str(&format!("CATEGORIES:{}\r\n", cats.join(",")));
+            out.push_str(&fold_vcard_line(&format!("CATEGORIES:{}", cats.join(","))));
         }
         out.push_str("END:VCARD\r\n");
     }
@@ -4941,6 +4967,19 @@ mod tests {
         let back = from_vcard(&text, &mut groups);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].photo, Some(photo));
+    }
+
+    #[test]
+    fn vcard_long_note_folded_and_roundtrips() {
+        let mut c = person("c1", "Ada", "Lovelace");
+        c.notes = "é".repeat(80); // 160 bytes, multibyte fold
+        let text = to_vcard(&[c], &[]);
+        for line in text.split("\r\n") {
+            assert!(line.len() <= 75, "line {} bytes", line.len());
+        }
+        let mut groups = Vec::new();
+        let back = from_vcard(&text, &mut groups);
+        assert_eq!(back[0].notes, "é".repeat(80));
     }
 
     #[test]
