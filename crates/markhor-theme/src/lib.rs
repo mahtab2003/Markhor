@@ -1610,7 +1610,11 @@ impl Metrics {
     pub fn effective_translucency_alpha(&self) -> f64 {
         if self.reduce_transparency { 1.0 }
         else if self.translucency_alpha.is_finite() {
-            self.translucency_alpha.clamp(0.0, 1.0)
+            // R108 contrast floor: frosted popups (Control
+            // Hub, Moonlight, Notice Center) paint text over
+            // this tint; at the old 0.30 slider floor a dark
+            // card over a bright blur left white ink ~2:1.
+            self.translucency_alpha.clamp(0.55, 1.0)
         } else { 0.72 }
     }
 
@@ -3465,6 +3469,9 @@ mod tests {
         assert!(!m.reduce_transparency && !m.increase_contrast
             && !m.differentiate_without_colour);
         assert_eq!(m.effective_translucency_alpha(), 0.72);
+        m.translucency_alpha = 0.30;
+        assert_eq!(m.effective_translucency_alpha(), 0.55); // R108 floor
+        m.translucency_alpha = 0.72;
         assert_eq!(m.effective_veil_alpha(), 0.55);
         m.reduce_transparency = true;
         assert_eq!(m.effective_translucency_alpha(), 1.0);
