@@ -278,8 +278,16 @@ fn parse_autostart_file(path: &std::path::Path, file: &str, user_copy: bool)
     if exec.is_empty() {
         return None;
     }
-    let enabled = !text.contains("Hidden=true")
-        && !text.contains("X-GNOME-Autostart-enabled=false");
+    // R195: key-anchored parse — substring matched a
+    // Comment/Name mentioning Hidden=true and missed
+    // "Hidden = true" spacing entirely.
+    let key_is = |key: &str, val: &str| text.lines().any(|l| {
+        l.split_once('=').map(|(k, v)| {
+            k.trim() == key && v.trim().eq_ignore_ascii_case(val)
+        }).unwrap_or(false)
+    });
+    let enabled = !key_is("Hidden", "true")
+        && !key_is("X-GNOME-Autostart-enabled", "false");
     let hidden_reason = autostart_hidden_reason(
         file, &exec, only_show_in.as_deref(),
         not_show_in.as_deref(), "Markhor");
@@ -341,14 +349,23 @@ pub fn set_autostart_enabled(
 ) -> std::io::Result<()> {
     let dir = home.join(".config/autostart");
     std::fs::create_dir_all(&dir)?;
+    // R195: quote Exec tokens with spaces/quotes so the
+    // toggle rewrite does not split one argument in two.
+    let exec_line = entry.exec.iter().map(|t| {
+        if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c == '"') {
+            format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            t.clone()
+        }
+    }).collect::<Vec<_>>().join(" ");
     let text = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden={}\nX-GNOME-Autostart-enabled={}\n",
         entry.label,
-        entry.exec.join(" "),
+        exec_line,
         if enabled { "false" } else { "true" },
         if enabled { "true" } else { "false" },
     );
-    std::fs::write(dir.join(&entry.file), text)
+    markhor_core::write_atomic(&dir.join(&entry.file), &text)
 }
 
 /// Parse XDG autostart .desktop files (~/.config/autostart and
@@ -1027,6 +1044,32 @@ mod tests {
         set_autostart_enabled(&home, chat, true).unwrap();
         let entries = autostart_entries_in(Some(&user_dir), &sys);
         assert!(entries.iter().find(|e| e.file == "chat.desktop").unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn autostart_hidden_key_parse_and_exec_quoting() {
+        let root = std::env::temp_dir().join(format!("markhor-autostart-r195-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("sys");
+        let home = root.join("home");
+        std::fs::create_dir_all(&sys).unwrap();
+        // Comment mentioning Hidden=true must not disable;
+        // spaced Hidden = true must.
+        std::fs::write(sys.join("a.desktop"),
+            "[Desktop Entry]\nType=Application\nName=A\nComment=not Hidden=true here\nExec=run \"two words\"\n").unwrap();
+        std::fs::write(sys.join("b.desktop"),
+            "[Desktop Entry]\nType=Application\nName=B\nExec=run\nHidden = true\n").unwrap();
+        let user_dir = home.join(".config/autostart");
+        let entries = autostart_entries_in(Some(&user_dir), &sys);
+        let a = entries.iter().find(|e| e.file == "a.desktop").unwrap();
+        assert!(a.enabled);
+        assert_eq!(a.exec, vec!["run", "two words"]);
+        assert!(!entries.iter().find(|e| e.file == "b.desktop").unwrap().enabled);
+        set_autostart_enabled(&home, a, false).unwrap();
+        let entries = autostart_entries_in(Some(&user_dir), &sys);
+        let a = entries.iter().find(|e| e.file == "a.desktop").unwrap();
+        assert_eq!(a.exec, vec!["run", "two words"], "quoted arg survives toggle");
         let _ = std::fs::remove_dir_all(&root);
     }
 
