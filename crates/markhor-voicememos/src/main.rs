@@ -1156,7 +1156,12 @@ impl Memos {
             // bottom edge. Trim mode keeps its taller header.
             let list_y = self.list_top(&m);
             if self.memos.is_empty() && self.device.is_none() && self.device_rx.is_none() {
-                markhor_appkit::empty_state_w(&ctx, &mut self.icons, "audio-input-microphone", "No microphone found", "Connect a microphone and reopen Voice Notes to record.", eg.cx as f64, h as f64 / 2.0 + 30.0, eg.w as f64, &m, &t);
+                let bottom = markhor_appkit::empty_state_w(&ctx, &mut self.icons, "audio-input-microphone", "No microphone found", "Connect a microphone, then check again — or review the input in Sound settings.", eg.cx as f64, h as f64 / 2.0 + 10.0, eg.w as f64, &m, &t);
+                let bw = markhor_appkit::button_width(&ctx, "Sound Settings", &m)
+                    .max(markhor_appkit::button_width(&ctx, "Check Again", &m)).max(140);
+                let by = (bottom as i32 + m.spacing_md).min(h - 60);
+                markhor_appkit::button(&ctx, &mut self.hits, eg.cx - bw - 6, by, bw, "Check Again", true, "mic:retry", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, eg.cx + 6, by, bw, "Sound Settings", false, "settings:sound", &m, &t);
             } else if self.memos.is_empty() {
                 markhor_appkit::empty_state_w(&ctx, &mut self.icons, "audio-input-microphone", "No Recordings Yet", "Press Record to capture your first voice memo.", eg.cx as f64, h as f64 / 2.0 + 30.0, eg.w as f64, &m, &t);
             } else {
@@ -1404,6 +1409,26 @@ impl Memos {
     }
 
     fn act(&mut self, action: &str) {
+        // R70 obvious next click: no-mic was a dead end
+        // ("reopen Voice Notes"). Re-probe in place, or
+        // jump to Sound settings to fix the input.
+        if action == "mic:retry" {
+            if self.device_rx.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(probe_device());
+                });
+                self.device_rx = Some(rx);
+                self.status = "Looking for a microphone…".into();
+            }
+            self.draw();
+            return;
+        }
+        if action == "settings:sound" {
+            let _ = Command::new("markhor-settings")
+                .args(["--page", "sound"]).spawn();
+            return;
+        }
         if action == "record:pause" {
             if let Some(c) = &self.recording {
                 if self.rec_paused {
