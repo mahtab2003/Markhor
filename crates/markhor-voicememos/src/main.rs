@@ -1097,12 +1097,15 @@ impl Memos {
                 println!("VOICEMEMOS_LINES {}", lines_log);
                 self.lines_log.push(lines_log);
             }
-            markhor_appkit::text_field(&ctx, &mut self.hits, hg.search_x, 12, hg.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search memos", "field:search", &m, &t);
+            // R74: no search field until there are memos to search.
+            if !self.memos.is_empty() {
+                markhor_appkit::text_field(&ctx, &mut self.hits, hg.search_x, 12, hg.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search memos", "field:search", &m, &t);
+            }
             if self.recording.is_some() {
                 let el = rec_elapsed(self.rec_base, self.rec_started,
                     self.rec_paused, std::time::Instant::now());
                 markhor_render::draw_text_box(&ctx, 24.0, 64.0, line_max, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), &format!("{} {}", if self.rec_paused { "❚❚ Paused" } else { "● Recording" }, fmt_dur(el)), false);
-                markhor_appkit::button(&ctx, &mut self.hits, 24, 100, hg.stop_w, "Stop", false, "stop", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, 24, 100, hg.stop_w, "Stop", true, "stop", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, 24 + hg.stop_w + 8, 100, 110,
                     if self.rec_paused { "Resume" } else { "Pause" }, self.rec_paused,
                     "record:pause", &m, &t);
