@@ -1,0 +1,35 @@
+CORRUPT_SESSION_STARTED
+CORRUPT_OK markhor-settings alive
+CORRUPT_OK markhor-notes alive
+CORRUPT_OK markhor-music alive
+CORRUPT_OK markhor-calendar alive
+CORRUPT_OK markhor-contacts alive
+CORRUPT_DEAD markhor-control
+{
+  "backlight": {
+    "name": "backlight",
+    "reason": "no backlight device in /sys/class/backlight",
+    "state": "unavailable"
+  },
+  "battery": {
+    "name": "battery",
+    "reason": "no battery device in /sys/class/power_supply",
+    "state": "unavailable"
+  },
+  "bluetooth": {
+    "name": "bluetooth",
+    "reason": "no Bluetooth controller present",
+    "state": "unavailable"
+  },
+  "sound": {
+    "name": "sound",
+    "reason": "pactl present but audio server not responding",
+    "state": "unavailable"
+  },
+  "wifi": {
+    "name": "wifi",
+    "reason": "no wireless interface in /proc/net/wireless or /sys/class/net",
+    "state": "unavailable"
+  }
+}
+CORRUPT_NO_PANICS
