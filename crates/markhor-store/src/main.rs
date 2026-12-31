@@ -2035,7 +2035,10 @@ impl Store {
                 let tab_action = match tab { Tab::Browse => "tab:browse", Tab::Installed => "tab:installed", Tab::Updates => "tab:updates" };
                 let st = self.tracker.state(&self.prev_hits, tab_action);
                 if self.tab == *tab {
-                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    // R111 hierarchy: tab (primary) selection
+                    // stronger than category (secondary) —
+                    // both at 0.4 read as two selections.
+                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.62));
                 } else if st.hovered || st.pressed {
                     markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
                 }
@@ -2091,7 +2094,7 @@ impl Store {
                 };
                 let st = self.tracker.state(&self.prev_hits, &format!("cat:{}", cat));
                 if self.category == cat {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
                 } else if st.hovered || st.pressed {
                     markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
                 }
