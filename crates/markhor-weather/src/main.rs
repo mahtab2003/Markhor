@@ -2195,7 +2195,7 @@ impl Weather {
                     lines.sidebar_max, &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary),
-                    "No locations yet. Add your city below.", 2, false);
+                    "No locations yet. Search for your city.", 2, false);
             }
             // v0.0.87: only the visible rows paint/hit (never
             // over the Add location block below); indices stay
@@ -2229,15 +2229,19 @@ impl Weather {
                 y += places_pitch(&m);
             }
             self.paint_places_scrollbar(&ctx, &m, &t);
+            // R66: with no places the search lives in the
+            // main pane (below), not duplicated here.
+            if !self.places.is_empty() {
             let fy = h - lines.addloc_block_h;
             markhor_render::draw_text_box(&ctx, 16.0, fy as f64, lines.sidebar_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Add location", false);
             markhor_appkit::text_field(&ctx, &mut self.hits, 12, fy + lines.addloc_off, pane_text_w(sw, 24), &self.f_add, self.f_add_c, self.focus_add, "City name", "field:add", &m, &t);
-            markhor_appkit::button_state(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", false, "place:add",
+            markhor_appkit::button_state(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", !self.f_add.trim().is_empty(), "place:add",
                 markhor_appkit::ControlState { disabled: self.f_add.trim().is_empty(), ..Default::default() }, &m, &t);
             for (i, r) in self.results.iter().enumerate() {
                 let ry = fy - 36 - i as i32 * 32;
                 if ry < 60 { break; }
                 markhor_appkit::button(&ctx, &mut self.hits, 12, ry, pane_text_w(sw, 24), &r.name, false, &format!("result:{}", i), &m, &t);
+            }
             }
             // Main.
             let px = sw + 28;
@@ -2255,19 +2259,31 @@ impl Weather {
                 }
                 let hint_bottom = markhor_appkit::empty_state_w(&ctx, &mut self.icons, "markhor-weather",
                     "No location yet",
-                    "Search for your city under Add location and click a result. Markhor does not guess where you live.",
-                    g.cx as f64, h as f64 / 2.0 - 20.0, g.w as f64, &m, &t);
-                // The empty state carries its own next step:
-                // focus the city field (round-2 audit: the only
-                // control was at the far bottom-left).
-                let cta_w = markhor_appkit::button_width(&ctx, "Add a location", &m).max(160);
-                // Below the measured hint, not h/2+94: at
-                // font_size 20 the fixed offset painted the
-                // button over the hint's second line.
-                markhor_appkit::button(&ctx, &mut self.hits,
-                    g.cx - cta_w / 2,
-                    hint_bottom as i32 + m.spacing_md, cta_w,
-                    "Add a location", true, "field:add", &m, &t);
+                    "Search for your city and click a result. Markhor does not guess where you live.",
+                    g.cx as f64, h as f64 / 2.0 - 70.0, g.w as f64, &m, &t);
+                // R66 redesign: the search itself is the
+                // empty state's primary action, centred in
+                // the main pane with results under it —
+                // was a CTA that only focused a distant
+                // sidebar-bottom field.
+                let form_w = g.w.clamp(240, 420).min(pw.max(0));
+                let form_x = g.cx - form_w / 2;
+                let form_y = hint_bottom as i32 + m.spacing_lg;
+                let search_w = markhor_appkit::button_width(&ctx, "Search", &m).max(84);
+                markhor_appkit::text_field(&ctx, &mut self.hits, form_x, form_y,
+                    (form_w - search_w - m.spacing_sm).max(80),
+                    &self.f_add, self.f_add_c, self.focus_add,
+                    "City name", "field:add", &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits,
+                    form_x + form_w - search_w, form_y + 1, search_w,
+                    "Search", !self.f_add.trim().is_empty(), "place:add",
+                    markhor_appkit::ControlState { disabled: self.f_add.trim().is_empty(), ..Default::default() }, &m, &t);
+                for (i, r) in self.results.iter().enumerate() {
+                    let ry = form_y + m.field_height + m.spacing_sm + i as i32 * 36;
+                    if ry + 32 > h - m.spacing_lg { break; }
+                    markhor_appkit::button(&ctx, &mut self.hits, form_x, ry,
+                        form_w, &r.name, false, &format!("result:{}", i), &m, &t);
+                }
                 if !self.status.is_empty() {
                     markhor_render::draw_text_box_vcenter(&ctx, px as f64, status_band_top(h, &m) as f64, status_max_w(w, px, m.spacing_lg), m.weather_status_band_height.clamp(0, h.max(0)) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
                 }
@@ -2927,6 +2943,7 @@ fn main() {
     let (rtx, rrx) = std::sync::mpsc::channel();
     let (menu, clip) = markhor_appkit::menu_and_clipboard(&conn);
     let (places, fahrenheit) = load_places();
+    let no_places = places.is_empty();
     let mut app = Weather {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         conn,
@@ -2960,7 +2977,7 @@ fn main() {
         tx,
         f_add: String::new(),
         f_add_c: 0,
-        focus_add: false,
+        focus_add: no_places, // R66 type immediately
         status: String::new(),
         status_log: Vec::new(),
         alerts_log: Vec::new(),
