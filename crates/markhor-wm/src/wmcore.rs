@@ -410,6 +410,30 @@ pub fn fallback_dock_rect_edge(
 /// which a buggy/hostile client can declare freely since
 /// transient_for is client-supplied. A cycle resolves to the
 /// first repeated window instead of recursing.
+/// R151 ICCCM focus delivery. WM_HINTS input=False means
+/// the client does not want keyboard focus set on it:
+/// with WM_TAKE_FOCUS it takes focus itself (to a
+/// subwindow), without it the window is raise-only and
+/// keys must stay where they were. Forcing
+/// set_input_focus on such windows (some Java/palette
+/// apps) breaks their internal focus model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusDelivery { SetFocus, TakeFocusMsg, RaiseOnly }
+
+pub fn focus_delivery(input_hint: bool, take_focus: bool) -> FocusDelivery {
+    if input_hint { FocusDelivery::SetFocus }
+    else if take_focus { FocusDelivery::TakeFocusMsg }
+    else { FocusDelivery::RaiseOnly }
+}
+
+/// Parse WM_HINTS input flag: flags bit 0 (InputHint)
+/// gates the second 32-bit field. Absent/short property
+/// or flag clear = input wanted (the common case).
+pub fn wm_hints_input(vals: &[u32]) -> bool {
+    if vals.len() < 2 || vals[0] & 1 == 0 { return true; }
+    vals[1] != 0
+}
+
 pub fn modal_chain_target<F: Fn(u32) -> Option<u32>>(start: u32, child_of: F) -> u32 {
     let mut seen: Vec<u32> = vec![start];
     let mut cur = start;
@@ -1433,5 +1457,17 @@ mod phase3_tests {
                           u32::MAX, u32::MAX, (12, 12, 12, 12));
         assert_eq!(c.0 + 12 + (c.2 as i32 - 24), 1024);
         assert_eq!(c.1 + 12, 28);
+    }
+
+    #[test]
+    fn focus_delivery_honours_input_hint() {
+        assert_eq!(focus_delivery(true, false), FocusDelivery::SetFocus);
+        assert_eq!(focus_delivery(true, true), FocusDelivery::SetFocus);
+        assert_eq!(focus_delivery(false, true), FocusDelivery::TakeFocusMsg);
+        assert_eq!(focus_delivery(false, false), FocusDelivery::RaiseOnly);
+        assert!(wm_hints_input(&[]));
+        assert!(wm_hints_input(&[0, 0])); // flag clear: field meaningless
+        assert!(wm_hints_input(&[1, 1]));
+        assert!(!wm_hints_input(&[1, 0]));
     }
 }

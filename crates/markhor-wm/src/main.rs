@@ -112,6 +112,10 @@ struct Client {
     /// sent, when it was sent, and whether a resize
     /// configure is deferred waiting for the client's
     /// paint ack (50 ms timeout, never a wedge).
+    /// R151 WM_HINTS input flag + WM_TAKE_FOCUS protocol:
+    /// input=False clients must not be force-focused.
+    input_hint: bool,
+    take_focus: bool,
     sync_counter: u32,
     sync_value: u64,
     sync_sent_at: Option<std::time::Instant>,
@@ -2600,8 +2604,16 @@ impl Wm {
             .first().copied().filter(|w| *w != 0 && *w != win && *w != self.root);
         let modal = init_states.contains(&self.atoms.net_wm_state_modal);
         // R85: sync-request counter for resize pacing.
+        let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
+        let take_focus = protocols.contains(&self.atoms.wm_take_focus);
+        let input_hint = {
+            let atom = self.conn.intern_atom(true, b"WM_HINTS").ok()
+                .and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
+            if atom != 0 {
+                wmcore::wm_hints_input(&markhor_x11::get_cardinals(&self.conn, win, atom))
+            } else { true }
+        };
         let sync_counter = {
-            let protocols = markhor_x11::get_cardinals(&self.conn, win, self.atoms.wm_protocols);
             if protocols.contains(&self.atoms.net_wm_sync_request) {
                 markhor_x11::get_cardinals(&self.conn, win, self.atoms.net_wm_sync_request_counter)
                     .first().copied().unwrap_or(0)
@@ -2640,6 +2652,7 @@ impl Wm {
             csd, gtk_extents, above: init_above, transient_for, modal, tiled: None,
             background,
             indicator,
+            input_hint, take_focus,
             sync_counter, sync_value: 0, sync_sent_at: None, sync_deferred: false,
         };
         self.set_wm_state(&client);
@@ -2981,7 +2994,24 @@ impl Wm {
             }
             comp.dirty = true;
         }
-        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+        match wmcore::focus_delivery(c.input_hint, c.take_focus) {
+            wmcore::FocusDelivery::SetFocus => {
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, win, Time::CURRENT_TIME);
+            }
+            wmcore::FocusDelivery::TakeFocusMsg => {
+                let ev = ClientMessageEvent::new(32, win, self.atoms.wm_protocols,
+                    [self.atoms.wm_take_focus, 0, 0, 0, 0]);
+                let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, ev);
+            }
+            wmcore::FocusDelivery::RaiseOnly => {
+                // Keys stay where they were; only reclaim a
+                // dead None focus so passive grabs keep working.
+                let dead = self.conn.get_input_focus().ok()
+                    .and_then(|ck| ck.reply().ok())
+                    .map(|r| r.focus == 0).unwrap_or(false);
+                if dead { self.focus_desktop("raise-only-active"); }
+            }
+        }
         // Redraw old + new frames only (the comment always
         // said this; the code redrew EVERY frame on every
         // focus change).
