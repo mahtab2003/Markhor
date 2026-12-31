@@ -1474,9 +1474,11 @@ impl Pods {
             let (_, dur) = self.player.position();
             if dur > 0.0 {
                 let ep = Episode { url, ..Default::default() };
-                self.play_episode_preserving_pause(&ep, frac * dur);
+                // R190: clamp off EOF (R184 class).
+                let target = (frac * dur).min((dur - 0.5).max(0.0));
+                self.play_episode_preserving_pause(&ep, target);
                 println!("PODCASTS_SEEK frac={:.3} position={:.1} duration={:.1} paused={}",
-                    frac, frac * dur, dur, self.player.paused);
+                    frac, target, dur, self.player.paused);
             }
         }
         self.draw();

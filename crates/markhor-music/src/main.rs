@@ -3840,8 +3840,12 @@ impl Music {
             let dur = self.player.state.lock().unwrap().1;
             if dur > 0.0 {
                 let was_paused = self.player.paused;
-                println!("MUSIC_SEEK frac={:.3} position={:.1} duration={:.1}", frac, frac * dur, dur);
-                if self.player.play(&cur, frac * dur) {
+                // R190: far-right scrubber clamped off EOF
+                // (R184 Player class): frac 1.0 restarted
+                // ffplay at exactly dur and auto-advanced.
+                let target = (frac * dur).min((dur - 0.5).max(0.0));
+                println!("MUSIC_SEEK frac={:.3} position={:.1} duration={:.1}", frac, target, dur);
+                if self.player.play(&cur, target) {
                     if was_paused {
                         self.player.toggle_pause();
                     }
