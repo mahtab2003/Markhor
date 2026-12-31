@@ -2370,10 +2370,10 @@ impl Wm {
             }
         }
         if x == 0 && y == 0 {
-            // Cascade new windows a little so they don't land under the panel.
+            // R168: cascade around the work-area centre
+            // (fixed top-left stranded windows on ultrawide).
             let n = self.clients.len() as i32;
-            x = 60 + (n % 6) * 28;
-            y = self.theme.metrics.panel_height + 36 + (n % 6) * 28;
+            (x, y) = wmcore::cascade_pos(self.workarea(), w, h, tb, n);
         }
         // Clamp the whole frame inside the workarea.  The cascade
         // walks down-right without bound, so a large window

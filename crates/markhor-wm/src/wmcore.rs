@@ -72,6 +72,20 @@ pub fn clamp_rect(
     (x, y, w, h)
 }
 
+/// R168: cascade position for a window that mapped at
+/// 0,0 — centred in the work area with a small cascade
+/// offset, instead of fixed top-left (60, panel+36)
+/// which stranded windows in the corner on ultrawide.
+/// Returns client (x, y); clamp_rect still bounds it.
+pub fn cascade_pos(work: (i32, i32, u32, u32), w: u32, h: u32,
+                   tb: i32, n: i32) -> (i32, i32) {
+    let off = (n.rem_euclid(6)) * 28;
+    let x = work.0 + ((work.2 as i32 - w as i32) / 2).max(0) + off - 70;
+    let y = work.1 + tb
+        + ((work.3 as i32 - tb - h as i32) / 3).max(0) + off;
+    (x, y)
+}
+
 /// R5 tile geometry (left/right/top/bottom): the VISIBLE
 /// rect is exactly half the work area — odd widths give the
 /// extra pixel to the right/bottom half instead of leaving
@@ -1516,5 +1530,18 @@ mod phase3_tests {
         r.enter_fullscreen(normal);
         assert_eq!(r.exit_fullscreen(), Some(normal));
         assert_eq!(r.exit_normal_state(), None);
+    }
+
+    #[test]
+    fn cascade_centres_on_ultrawide() {
+        // 2560x1080 work area, 920x640 window: near centre,
+        // not the old fixed (60, 61) corner.
+        let (x, y) = cascade_pos((0, 25, 2560, 1055), 920, 640, 28, 0);
+        assert!((700..900).contains(&x), "x={x}");
+        assert!((100..300).contains(&y), "y={y}");
+        // Window bigger than work area: origin-ish, clamp
+        // rect handles the rest.
+        let (x, y) = cascade_pos((0, 25, 800, 455), 920, 640, 28, 0);
+        assert!(x <= 0 && y >= 53);
     }
 }
