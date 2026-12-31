@@ -2426,11 +2426,22 @@ fn modal_has_search(option_count: usize) -> bool {
 /// Filtered option indices (label or value contains
 /// the query, case-insensitive). Pure.
 fn modal_filter_indices(options: &[ModalOption], filter: &str) -> Vec<usize> {
-    let q = filter.trim().to_lowercase();
+    // R142: multi-term, like the sidebar search — the
+    // whole-phrase contains() meant "asia karachi"
+    // found no time zone (value Asia/Karachi, label
+    // "Karachi, Pakistan") and detail text (printer
+    // location, layout sample, exec line) was
+    // unsearchable. Separators normalise to spaces.
+    let norm = |t: &str| t.to_lowercase()
+        .replace(['_', '/', '-'], " ");
+    let terms: Vec<String> = norm(filter)
+        .split_whitespace().map(|t| t.to_string()).collect();
     options.iter().enumerate()
-        .filter(|(_, o)| q.is_empty()
-            || o.label.to_lowercase().contains(&q)
-            || o.value.to_lowercase().contains(&q))
+        .filter(|(_, o)| {
+            if terms.is_empty() { return true; }
+            let hay = norm(&format!("{} {} {}", o.label, o.value, o.detail));
+            terms.iter().all(|t| hay.contains(t.as_str()))
+        })
         .map(|(i, _)| i)
         .collect()
 }
@@ -23634,6 +23645,19 @@ mod tests {
         assert_eq!(modal_filter_indices(&options, "sans"), vec![1, 3]);
         assert_eq!(modal_filter_indices(&options, "  SANS "), vec![1, 3]);
         assert_eq!(modal_filter_indices(&options, "zzz"), Vec::<usize>::new());
+        // R142 multi-term + separator normalisation.
+        let zones = vec![
+            ModalOption { value: "Asia/Karachi".into(),
+                label: "Karachi, Pakistan".into(),
+                detail: "Administrator authentication is asked.".into(),
+                icon: String::new() },
+            ModalOption { value: "Asia/Kolkata".into(),
+                label: "Kolkata, India".into(),
+                detail: String::new(), icon: String::new() },
+        ];
+        assert_eq!(modal_filter_indices(&zones, "asia karachi"), vec![0]);
+        assert_eq!(modal_filter_indices(&zones, "pakistan authentication"), vec![0]);
+        assert_eq!(modal_filter_indices(&zones, "asia zzz"), Vec::<usize>::new());
         // Clamp: inside, past the end, empty list.
         assert_eq!(modal_clamp_sel(2, 4), 2);
         assert_eq!(modal_clamp_sel(9, 4), 3);
