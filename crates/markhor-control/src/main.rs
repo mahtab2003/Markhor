@@ -1248,7 +1248,7 @@ impl Control {
                         ctx.restore().unwrap();
                         markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.popover_card_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.effective_translucency_alpha()));
                         } else {
-                            markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.popover_card_radius, t.colors.c(&t.colors.menu_background).with_alpha(0.92));
+                            markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.popover_card_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(false)));
                         }
                     } else {
                         markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.popover_card_radius, t.colors.c(&t.colors.menu_background).with_alpha(1.0));

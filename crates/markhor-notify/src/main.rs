@@ -1288,6 +1288,9 @@ impl Daemon {
         let w = CENTER_W.min(mon.w);
         let h = mon.h - m.panel_height;
         let _ = mon;
+        // R145: one popup alpha for the center card.
+        let center_alpha = m.popup_card_alpha(
+            markhor_x11::comp_off(&self.conn, self.root));
         let total = self.history.len();
         // Real measured cards (owner screenshot round): the
         // scroll range, the rows on screen and each node
@@ -1397,11 +1400,11 @@ impl Daemon {
                         let cx = markhor_x11::primary_monitor(conn, self.screen).right() - w;
                         let _ = ctx.set_source_surface(bg, -(cx as f64), -(m.panel_height as f64));
                         let _ = ctx.paint();
-                        markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(m.effective_translucency_alpha()));
+                        markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(center_alpha));
                         ctx.rectangle(0.0, 0.0, w as f64, h as f64);
                         let _ = ctx.fill();
                     } else {
-                        markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(0.94));
+                        markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(center_alpha));
                         ctx.rectangle(0.0, 0.0, w as f64, h as f64);
                         let _ = ctx.fill();
                     }
