@@ -199,6 +199,30 @@ fn sound_tile_state(volume: i32, muted: bool) -> (bool, String) {
     }
 }
 
+
+/// R143: Dark Mode tile (on, state) from stored mode +
+/// resolved palette. In Auto at night the desktop IS
+/// dark, but the tile read Off (stored mode != "dark")
+/// and a click set explicit dark — no visible change,
+/// Auto silently lost. On follows the resolved mode;
+/// Auto is named in the state.
+fn dark_tile_state(mode: &str, resolved: &str) -> (bool, String) {
+    let on = resolved == "dark";
+    let state = match (mode, on) {
+        ("auto", true) => "Auto \u{b7} On",
+        ("auto", false) => "Auto \u{b7} Off",
+        (_, true) => "On",
+        (_, false) => "Off",
+    };
+    (on, state.into())
+}
+
+/// R143: toggling Dark Mode flips the RESOLVED
+/// appearance (Auto-dark -> Light, Auto-light -> Dark).
+fn dark_next_mode(resolved: &str) -> &'static str {
+    if resolved == "dark" { "light" } else { "dark" }
+}
+
 /// Night Mode persistence (v0.0.213): the flag lives in
 /// control.toml — Theme::save rewrites theme.toml from the
 /// Theme struct, which has no night_mode field, so storing
@@ -543,7 +567,8 @@ fn build_tiles() -> Vec<Tile> {
     let bt = markhor_core::probe::bluetooth();
     let sound = markhor_core::probe::sound();
     let bright = markhor_core::probe::backlight();
-    let dark = markhor_theme::Theme::load().mode == "dark";
+    let theme_now = markhor_theme::Theme::load();
+    let (dark, dark_state) = dark_tile_state(&theme_now.mode, theme_now.resolved_mode());
     let focus = focus_mode();
     let dnd = !focus.is_empty();
     let stage = markhor_core::read_toml_json(&markhor_core::config_file("wm.toml"))
@@ -612,7 +637,7 @@ fn build_tiles() -> Vec<Tile> {
         bt_tile,
         sound_tile,
         bright_tile,
-        mk("dark", "Dark Mode", if dark { "On".into() } else { "Off".into() }, dark, true, "dark", "weather-clear-night", Rgba::rgb("#3a3a3c")),
+        mk("dark", "Dark Mode", dark_state, dark, true, "dark", "weather-clear-night", Rgba::rgb("#3a3a3c")),
         mk(
             "focus",
             // v0.0.16: macOS calls this tile "Focus"; the long
@@ -2156,8 +2181,8 @@ impl Control {
     fn dispatch(&mut self, action: &str) {
         match action {
             "dark" => {
-                let cur = markhor_theme::Theme::load().mode;
-                let next = if cur == "dark" { "light" } else { "dark" };
+                let cur_theme = markhor_theme::Theme::load();
+                let next = dark_next_mode(cur_theme.resolved_mode());
                 let _ = markhor_theme::Theme::set_mode(next);
                 let got = markhor_theme::Theme::load().mode;
                 cc_log("dark-mode", &format!("on={} readback={}", next == "dark", got));
@@ -2781,6 +2806,14 @@ mod tests {
         assert_eq!(sound_tile_state(42, true).0, false);
         assert!(sound_tile_state(42, true).1.contains("42%"));
         assert_eq!(sound_tile_state(0, false), (false, "0%".to_string()));
+        // R143: Auto resolved dark reads On and toggles to Light.
+        assert_eq!(dark_tile_state("auto", "dark").0, true);
+        assert!(dark_tile_state("auto", "dark").1.contains("Auto"));
+        assert_eq!(dark_tile_state("auto", "light").0, false);
+        assert_eq!(dark_tile_state("dark", "dark"), (true, "On".to_string()));
+        assert_eq!(dark_tile_state("light", "light"), (false, "Off".to_string()));
+        assert_eq!(dark_next_mode("dark"), "light");
+        assert_eq!(dark_next_mode("light"), "dark");
     }
 
     #[test]
