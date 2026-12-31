@@ -4085,6 +4085,14 @@ fn main() {
     };
     dock.icons.set_mac_remap(dock.theme.metrics.mac_style_icons);
     dock.rebuild_items();
+    // R101: decode pinned icons in parallel before first
+    // paint (serial in-draw rasterise measured 548 ms debug).
+    {
+        let names: Vec<&str> = dock.items.iter().map(|i| i.icon.as_str()).collect();
+        let t0 = std::time::Instant::now();
+        let n = dock.icons.prewarm(&names);
+        println!("DOCK_PREWARM icons={n} ms={}", t0.elapsed().as_millis());
+    }
     dock.draw(); // configure + shape while unmapped (0.1.1)
     let _ = dock.conn.map_window(dock.win);
     dock.scene.invalidate_present();

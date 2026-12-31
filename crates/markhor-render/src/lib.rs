@@ -3605,6 +3605,59 @@ pub fn load_xpm_surface(path: &std::path::Path) -> Option<ImageSurface> {
     Some(surface)
 }
 
+
+/// Decode one icon file; free function so prewarm threads can
+/// run it without sharing the cache (R101).
+fn load_icon_file_free(path: &std::path::Path, theme: &str, name: &str) -> Option<ImageSurface> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("svg") => {
+            // In-process first (2026-12-24 perf round): no
+            // rsvg-convert fork per icon before first paint.
+            if let Ok(data) = std::fs::read(path) {
+                if let Some(s) = rasterize_svg_bytes(&data, ICON_RASTER_PX) {
+                    return Some(s);
+                }
+            }
+            let png = rasterize_svg(path, theme, name)?;
+            load_png_surface(&png)
+        }
+        Some("xpm") => load_xpm_surface(path),
+        _ => load_png_surface(path),
+    }
+}
+
+
+/// Alpha-trim boxes from raw ARGB32 pixels (any paint alpha>8,
+/// solid body alpha>160). Free fn so prewarm workers compute
+/// it off the draw path (R101: trim scan was in first draw).
+fn trim_from_pixels(w: i32, h: i32, stride: usize, data: &[u8])
+    -> ((f64, f64, f64, f64), (f64, f64, f64, f64))
+{
+    let mut any = (w, h, -1i32, -1i32);
+    let mut solid = (w, h, -1i32, -1i32);
+    for y in 0..h {
+        for x in 0..w {
+            // ARGB32 in memory is BGRA on little-endian.
+            let a = data[y as usize * stride + x as usize * 4 + 3];
+            if a > 8 {
+                any.0 = any.0.min(x); any.1 = any.1.min(y);
+                any.2 = any.2.max(x); any.3 = any.3.max(y);
+            }
+            if a > 160 {
+                solid.0 = solid.0.min(x); solid.1 = solid.1.min(y);
+                solid.2 = solid.2.max(x); solid.3 = solid.3.max(y);
+            }
+        }
+    }
+    let full = (0.0, 0.0, w as f64, h as f64);
+    let boxed = |b: (i32, i32, i32, i32)| {
+        if b.2 < 0 { full }
+        else { (b.0 as f64, b.1 as f64,
+                (b.2 - b.0 + 1) as f64, (b.3 - b.1 + 1) as f64) }
+    };
+    (boxed(any), boxed(solid))
+}
+
 impl IconCache {
     pub fn new(theme: &str) -> IconCache {
         Self::with_roots(theme, IconRoots::discover())
@@ -3687,34 +3740,7 @@ impl IconCache {
         surf.flush();
         let stride = surf.stride() as usize;
         let data = surf.data().ok()?;
-        let alpha = |x: usize, y: usize| -> u8 {
-            // ARGB32 in memory is BGRA on little-endian: alpha at +3.
-            data[y * stride + x * 4 + 3]
-        };
-        // (x0, y0, x1, y1) for any paint (alpha > 8, shadow
-        // included) and for the solid body (alpha > 160).
-        let mut any = (w, h, -1i32, -1i32);
-        let mut solid = (w, h, -1i32, -1i32);
-        for y in 0..h {
-            for x in 0..w {
-                let a = alpha(x as usize, y as usize);
-                if a > 8 {
-                    any.0 = any.0.min(x); any.1 = any.1.min(y);
-                    any.2 = any.2.max(x); any.3 = any.3.max(y);
-                }
-                if a > 160 {
-                    solid.0 = solid.0.min(x); solid.1 = solid.1.min(y);
-                    solid.2 = solid.2.max(x); solid.3 = solid.3.max(y);
-                }
-            }
-        }
-        let full = (0.0, 0.0, w as f64, h as f64);
-        let boxed = |b: (i32, i32, i32, i32)| {
-            if b.2 < 0 { full }
-            else { (b.0 as f64, b.1 as f64,
-                    (b.2 - b.0 + 1) as f64, (b.3 - b.1 + 1) as f64) }
-        };
-        let t = (boxed(any), boxed(solid));
+        let t = trim_from_pixels(w, h, stride, &data);
         self.trims.insert(name.to_string(), t);
         Some(t)
     }
@@ -4102,21 +4128,7 @@ impl IconCache {
 
     /// Load one candidate file into a surface (rasterising SVGs).
     fn load_icon_file(&self, path: &std::path::Path, name: &str) -> Option<ImageSurface> {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("svg") => {
-                // In-process first (2026-12-24 perf round): no
-                // rsvg-convert fork per icon before first paint.
-                if let Ok(data) = std::fs::read(path) {
-                    if let Some(s) = rasterize_svg_bytes(&data, ICON_RASTER_PX) {
-                        return Some(s);
-                    }
-                }
-                let png = rasterize_svg(path, &self.theme, name)?;
-                load_png_surface(&png)
-            }
-            Some("xpm") => load_xpm_surface(path),
-            _ => load_png_surface(path),
-        }
+        load_icon_file_free(path, &self.theme, name)
     }
 
     /// Names tried for one icon, in order: the name, its alias,
@@ -4257,6 +4269,83 @@ impl IconCache {
             }
         }
         self.cache.get(name).and_then(|o| o.as_ref())
+    }
+
+    /// R101: decode a known icon set in parallel before first
+    /// paint. The Dock's first frame paid every pinned icon's
+    /// SVG rasterise serially inside draw (548 ms debug,
+    /// measured dock-perf r101) — the bar appeared late and
+    /// the first magnification frames inherited the backlog.
+    /// Resolution (candidate order, mac remap) stays on this
+    /// thread; only file decode fans out (<=4 workers).
+    /// Returns how many icons were decoded into the cache.
+    pub fn prewarm(&mut self, names: &[&str]) -> usize {
+        let mut jobs: Vec<(String, Vec<(std::path::PathBuf, String)>)> = Vec::new();
+        for name in names {
+            let key = self.mac_remap(name).unwrap_or(name).to_string();
+            if self.cache.contains_key(&key)
+                || is_calendar_icon_name(&key)
+                || jobs.iter().any(|(k, _)| k == &key)
+            {
+                continue;
+            }
+            let mut cands = Vec::new();
+            for cand in Self::name_chain(&key) {
+                for (p, origin) in self.candidate_paths_tagged(&cand) {
+                    if origin != IconOrigin::Symbolic && self.icon_exists(&p) {
+                        cands.push((p, cand.clone()));
+                    }
+                }
+            }
+            if !cands.is_empty() {
+                jobs.push((key, cands));
+            }
+        }
+        if jobs.is_empty() {
+            return 0;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get()).unwrap_or(1).clamp(1, 4).min(jobs.len());
+        let theme = self.theme.clone();
+        let chunk = jobs.len().div_ceil(workers);
+        let mut done: Vec<(String, Option<(i32, i32, i32, Vec<u8>, ((f64,f64,f64,f64),(f64,f64,f64,f64)))>)> = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for part in jobs.chunks(chunk) {
+                let theme = &theme;
+                handles.push(scope.spawn(move || {
+                    part.iter().map(|(key, cands)| {
+                        // Cairo surfaces are not Send: decode
+                        // here, ship pixels, rebuild on caller.
+                        let px = cands.iter()
+                            .find_map(|(p, cand)| load_icon_file_free(p, theme, cand))
+                            .and_then(|mut surf| {
+                                surf.flush();
+                                let (w, h, stride) = (surf.width(), surf.height(), surf.stride());
+                                surf.data().ok().map(|d| { let t = trim_from_pixels(w, h, stride as usize, &d); (w, h, stride, d.to_vec(), t) })
+                            });
+                        (key.clone(), px)
+                    }).collect::<Vec<_>>()
+                }));
+            }
+            for h in handles {
+                if let Ok(v) = h.join() { done.extend(v); }
+            }
+        });
+        let mut n = 0;
+        for (key, px) in done {
+            // A failed decode is NOT negative-cached here:
+            // lookup() owns the cooldown/retry policy.
+            if let Some((w, h, stride, data, trim)) = px {
+                if let Ok(surf) = ImageSurface::create_for_data(
+                    data, cairo::Format::ARgb32, w, h, stride) {
+                    n += 1;
+                    self.trims.insert(key.clone(), trim);
+                    self.cache.insert(key, Some(surf));
+                }
+            }
+        }
+        n
     }
 
     /// Freedesktop main category → the category glyph both vendored
@@ -5391,6 +5480,20 @@ mod tests {
         // Zoom's brand tile, not the 32px action glyph.
         assert_eq!(c.mac_remap("zoom"), Some("Zoom"));
         assert_eq!(c.mac_remap("org.signal.Signal"), Some("signal-desktop"));
+    }
+
+    #[test]
+    fn prewarm_decodes_into_cache_and_skips_unknown() {
+        // R101: parallel prewarm lands real surfaces in the
+        // cache (lookup then hits), unknown names are not
+        // negative-cached by prewarm, repeats are no-ops.
+        let mut c = IconCache::new("WhiteSur");
+        let n = c.prewarm(&["firefox", "markhor-calculator", "no-such-icon-r101"]);
+        assert!(n >= 2, "prewarmed {n}");
+        assert!(c.lookup("firefox").is_some());
+        assert!(c.lookup("markhor-calculator").is_some());
+        assert!(!c.cache.contains_key("no-such-icon-r101"));
+        assert_eq!(c.prewarm(&["firefox"]), 0);
     }
 
     #[test]
