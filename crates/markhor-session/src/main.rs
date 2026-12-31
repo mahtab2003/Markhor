@@ -1490,18 +1490,33 @@ fn lock_now(why: &str) {
 /// no welcome marker. Existing users (config present, no
 /// marker) get the marker written silently — no surprise
 /// setup window on upgrade.
+#[derive(Debug, PartialEq)]
+enum WelcomeDecision { Show, SkipDone, SkipExisting }
+
+fn welcome_decision(marker_exists: bool, has_config: bool) -> WelcomeDecision {
+    if marker_exists {
+        WelcomeDecision::SkipDone
+    } else if has_config {
+        WelcomeDecision::SkipExisting
+    } else {
+        WelcomeDecision::Show
+    }
+}
+
 fn first_run_welcome_needed() -> bool {
     let marker = markhor_core::config_file("welcome-done");
-    if marker.exists() { return false; }
     let known = ["theme.toml", "dock.toml", "session.toml",
         "lock.toml", "notify.toml", "metrics.toml"];
     let has_config = known.iter()
         .any(|f| markhor_core::config_file(f).exists());
-    if has_config {
-        let _ = markhor_core::write_atomic(&marker, "existing profile\n");
-        return false;
+    match welcome_decision(marker.exists(), has_config) {
+        WelcomeDecision::Show => true,
+        WelcomeDecision::SkipDone => false,
+        WelcomeDecision::SkipExisting => {
+            let _ = markhor_core::write_atomic(&marker, "existing profile\n");
+            false
+        }
     }
-    true
 }
 
 /// R26: one session per runtime dir. A second
@@ -1778,8 +1793,17 @@ fn main() {
             Ok(mut child) => {
                 std::thread::spawn(move || { let _ = child.wait(); });
             }
-            Err(e) => markhor_core::log("markhor-session",
-                &format!("welcome spawn failed: {e}")),
+            Err(e) => {
+                // R164: a missing/broken welcome binary must
+                // not retry every login — ensure_user_dirs
+                // above would recreate folders the user
+                // deleted, forever. Mark done, log plainly.
+                markhor_core::log("markhor-session",
+                    &format!("welcome spawn failed: {e} (marking first-run done)"));
+                let _ = markhor_core::write_atomic(
+                    &markhor_core::config_file("welcome-done"),
+                    "welcome spawn failed\n");
+            }
         }
     }
 
@@ -2198,5 +2222,17 @@ fn main() {
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::{welcome_decision, WelcomeDecision};
+    #[test]
+    fn decision_table() {
+        assert_eq!(welcome_decision(false, false), WelcomeDecision::Show);
+        assert_eq!(welcome_decision(true, false), WelcomeDecision::SkipDone);
+        assert_eq!(welcome_decision(false, true), WelcomeDecision::SkipExisting);
+        assert_eq!(welcome_decision(true, true), WelcomeDecision::SkipDone);
     }
 }
