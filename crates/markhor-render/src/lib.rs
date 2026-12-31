@@ -181,6 +181,14 @@ pub fn paint_scrim(ctx: &Context, x: f64, y: f64, w: f64, h: f64) {
 ///     hit-testing; a click inside the margin is a click
 ///     OUTSIDE the card.
 pub fn popup_margin(m: &markhor_theme::Metrics) -> i32 {
+    // R186: shadow size 0 (slider minimum = off) or
+    // alpha 0 means NO shadow and no margin — the old
+    // formula kept a 7px transparent margin and
+    // draw_shadow forced radius>=1, so the shadow
+    // could never actually be turned off.
+    if m.shadow_radius <= 0 || m.shadow_alpha <= 0.0 {
+        return 0;
+    }
     m.shadow_radius * 2 + m.shadow_offset_y.abs() + 2
 }
 
@@ -368,6 +376,9 @@ pub fn clear_window_shape(conn: &markhor_x11::Conn, win: Window) {
 }
 
 pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    if m.shadow_radius <= 0 || m.shadow_alpha <= 0.0 {
+        return; // R186 shadow off means off
+    }
     let radius = m.shadow_radius.max(1);
     let pad = (radius as f64 * 2.0).ceil();
     // R83: the blurred silhouette depends only on geometry +
@@ -5050,6 +5061,18 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_off_means_no_margin() {
+        let mut m = markhor_theme::Metrics::default();
+        assert!(popup_margin(&m) > 0);
+        assert_eq!(popup_margin_live(&m, true), 0);
+        m.shadow_radius = 0;
+        assert_eq!(popup_margin(&m), 0);
+        m.shadow_radius = 16;
+        m.shadow_alpha = 0.0;
+        assert_eq!(popup_margin(&m), 0);
+    }
 
     #[test]
     fn r136_exif_orientation_parse() {
