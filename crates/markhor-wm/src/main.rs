@@ -38,7 +38,9 @@ struct Client {
     y: i32, // client position (frame is at y - titlebar)
     w: u32,
     h: u32,
-    saved: Option<(i32, i32, u32, u32)>,
+    /// R152 separate pre-maximise/tile and pre-fullscreen
+    /// restore rects (see wmcore::RestoreStack).
+    restore: wmcore::RestoreStack,
     maximised: bool,
     fullscreen: bool,
     minimised: bool,
@@ -2636,7 +2638,7 @@ impl Wm {
             y,
             w,
             h,
-            saved: None,
+            restore: wmcore::RestoreStack::default(),
             maximised: false,
             fullscreen: false,
             minimised: false,
@@ -3761,12 +3763,15 @@ impl Wm {
     fn set_maximised(&mut self, win: Window, on: bool) {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
         let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
+        if c.fullscreen {
+            return; // fullscreen wins; maximise request is a no-op
+        }
         if on && !c.maximised {
-            c.saved = Some((c.x, c.y, c.w, c.h));
+            c.restore.enter_normal_state((c.x, c.y, c.w, c.h));
             (c.x, c.y, c.w, c.h) = self.maximised_rect(&c);
             c.maximised = true; c.tiled = None;
         } else if !on && c.maximised {
-            if let Some((x, y, w, h)) = c.saved.take() {
+            if let Some((x, y, w, h)) = c.restore.exit_normal_state() {
                 c.x = x;
                 c.y = y;
                 c.w = w;
@@ -3810,7 +3815,7 @@ impl Wm {
         let Some(mut c) = self.clients.get(&win).cloned() else { return };
         let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.fullscreen {
-            c.saved = Some((c.x, c.y, c.w, c.h));
+            c.restore.enter_fullscreen((c.x, c.y, c.w, c.h));
             // r100fix1: fullscreen below the panel (owner:
             // fullscreen overriding the top panel). CSD
             // shadow margin offset so the visible window
@@ -3824,7 +3829,7 @@ impl Wm {
                      win, fx, fy, fw, fh);
             c.fullscreen = true;
         } else if !on && c.fullscreen {
-            if let Some((x, y, w, h)) = c.saved.take() {
+            if let Some((x, y, w, h)) = c.restore.exit_fullscreen() {
                 c.x = x;
                 c.y = y;
                 c.w = w;
@@ -4951,7 +4956,7 @@ impl Wm {
                     if c.tiled.is_some() && (root_x - start_x).abs() > 8 {
                         // S2-015: dragging a tiled window untiles it
                         // at its saved size under the pointer.
-                        if let Some((_, _, ww, hh)) = c.saved.take() { c.w = ww; c.h = hh; }
+                        if let Some((_, _, ww, hh)) = c.restore.exit_normal_state() { c.w = ww; c.h = hh; }
                         c.tiled = None;
                         let ndx = (c.w as i32 / 2).min(root_x.max(0));
                         self.drag = Drag::Move { win, dx: ndx, dy, was_max: false, start_x: root_x };
@@ -6486,14 +6491,21 @@ impl Wm {
                         // S2-015: same side again / "none" untiles to
                         // the pre-tile rect; tiling never overwrites it.
                         if side == "none" || c.tiled.as_deref() == Some(side) {
-                            if let Some((x, y, ww, hh)) = c.saved.take() { (c.x, c.y, c.w, c.h) = (x, y, ww, hh); }
+                            if let Some((x, y, ww, hh)) = c.restore.exit_normal_state() { (c.x, c.y, c.w, c.h) = (x, y, ww, hh); }
                             c.tiled = None; self.clients.insert(w, c); self.layout(w);
                             return serde_json::json!({"ok": true, "tiled": false});
                         }
-                        if c.tiled.is_none() && !c.maximised && !c.fullscreen {
-                            c.saved = Some((c.x, c.y, c.w, c.h));
+                        if c.fullscreen {
+                            // Exit fullscreen properly first
+                            // (restores pre-fs rect + state),
+                            // then tile from there.
+                            self.set_fullscreen(w, false);
+                            if let Some(nc) = self.clients.get(&w).cloned() { c = nc; }
                         }
-                        c.tiled = Some(side.to_string()); c.fullscreen = false;
+                        if c.tiled.is_none() && !c.maximised {
+                            c.restore.enter_normal_state((c.x, c.y, c.w, c.h));
+                        }
+                        c.tiled = Some(side.to_string());
                         // R5: one pure geometry for all four
                         // sides (odd-width seam, min>half,
                         // CSD extents) — see wmcore::tile_rect.

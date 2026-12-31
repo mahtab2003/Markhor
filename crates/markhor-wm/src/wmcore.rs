@@ -434,6 +434,36 @@ pub fn wm_hints_input(vals: &[u32]) -> bool {
     vals[1] != 0
 }
 
+/// R152 restore-geometry stack. Maximise/tile and
+/// fullscreen each remember the rect they replaced, in
+/// SEPARATE slots: one shared slot meant maximise ->
+/// fullscreen -> exit fullscreen -> unmaximise restored
+/// nothing (fullscreen overwrote the pre-maximise rect,
+/// exit consumed it) and the window stayed maximised-
+/// sized with maximised=false.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RestoreStack {
+    /// Pre-maximise / pre-tile normal rect.
+    pub normal: Option<(i32, i32, u32, u32)>,
+    /// Rect fullscreen replaced (may be the maximised rect).
+    pub pre_fs: Option<(i32, i32, u32, u32)>,
+}
+
+impl RestoreStack {
+    pub fn enter_normal_state(&mut self, cur: (i32, i32, u32, u32)) {
+        if self.normal.is_none() { self.normal = Some(cur); }
+    }
+    pub fn exit_normal_state(&mut self) -> Option<(i32, i32, u32, u32)> {
+        self.normal.take()
+    }
+    pub fn enter_fullscreen(&mut self, cur: (i32, i32, u32, u32)) {
+        self.pre_fs = Some(cur);
+    }
+    pub fn exit_fullscreen(&mut self) -> Option<(i32, i32, u32, u32)> {
+        self.pre_fs.take()
+    }
+}
+
 pub fn modal_chain_target<F: Fn(u32) -> Option<u32>>(start: u32, child_of: F) -> u32 {
     let mut seen: Vec<u32> = vec![start];
     let mut cur = start;
@@ -1469,5 +1499,22 @@ mod phase3_tests {
         assert!(wm_hints_input(&[0, 0])); // flag clear: field meaningless
         assert!(wm_hints_input(&[1, 1]));
         assert!(!wm_hints_input(&[1, 0]));
+    }
+
+    #[test]
+    fn restore_stack_max_fs_sequence() {
+        let normal = (100, 100, 800, 600);
+        let maxed = (0, 28, 1280, 772);
+        let mut r = RestoreStack::default();
+        r.enter_normal_state(normal);          // maximise
+        r.enter_fullscreen(maxed);             // fullscreen from maximised
+        assert_eq!(r.exit_fullscreen(), Some(maxed));
+        assert_eq!(r.exit_normal_state(), Some(normal)); // unmaximise still works
+        // Fullscreen from normal, then maximise is refused
+        // by the caller; stack stays consistent either way.
+        let mut r = RestoreStack::default();
+        r.enter_fullscreen(normal);
+        assert_eq!(r.exit_fullscreen(), Some(normal));
+        assert_eq!(r.exit_normal_state(), None);
     }
 }
