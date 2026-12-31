@@ -296,6 +296,12 @@ struct Wm {
     /// v0.0.131: frame title geometries already logged
     /// (FRAME_TITLE, once per distinct geometry).
     frame_title_log: HashSet<String>,
+    /// R124: cached frame-title text width per window
+    /// (title + theme generation). draw_frame_inner runs
+    /// per resize-drag step and was allocating a cairo
+    /// surface + Pango measure every call for a title
+    /// that had not changed.
+    frame_title_w: HashMap<Window, (String, u64, i32)>,
     frame_of: HashMap<Window, Window>,
     /// Corner grip window -> (client window, corner zone).
     grip_of: HashMap<Window, (Window, Zone)>,
@@ -3121,13 +3127,18 @@ impl Wm {
         // was clamped only to the frame width, so a long
         // title's ink ran under the traffic lights).
         let cluster_w = traffic_cluster_w(&m).clamp(1, w);
-        let text_w = {
-            let surf = markhor_render::new_surface(4, 4);
-            let ctx = cairo::Context::new(&surf).unwrap();
-            let (tw, _) = markhor_render::text_size(
-                &ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, &c.title,
-            );
-            tw.ceil() as i32
+        let text_w = match self.frame_title_w.get(&win) {
+            Some((title, g, tw)) if *title == c.title && *g == gen => *tw,
+            _ => {
+                let surf = markhor_render::new_surface(4, 4);
+                let ctx = cairo::Context::new(&surf).unwrap();
+                let (tw, _) = markhor_render::text_size(
+                    &ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, &c.title,
+                );
+                let tw = tw.ceil() as i32;
+                self.frame_title_w.insert(win, (c.title.clone(), gen, tw));
+                tw
+            }
         };
         let (title_x, title_w) =
             frame_title_geometry(w, text_w, cluster_w, m.spacing_md);
@@ -6725,6 +6736,7 @@ fn main() {
         frame_forced_at: HashMap::new(),
         frame_last_size: HashMap::new(),
         frame_title_log: HashSet::new(),
+        frame_title_w: HashMap::new(),
         frame_of: HashMap::new(),
         grip_of: HashMap::new(),
         stacking: Vec::new(),
