@@ -145,6 +145,7 @@ pub struct Metrics {
     pub dock_gap: i32,
     pub dock_radius: f64,
     pub dock_magnification: f64, // extra scale fraction at pointer (0.35 = +35%)
+    pub dock_magnification_speed: f64, // R52 spring speed multiplier
     pub dock_bottom_margin: i32,
     pub dock_dot_row_height: i32,
     /// v0.0.211: auto-hide reveal zone height at screen bottom.
@@ -1203,6 +1204,7 @@ impl Metrics {
         cf!(0.25, 4.0, 1.0, animation_scale);
         cf!(0.0, 1.5, 1.0, animation_intensity);
         cf!(0.0, 1.5, 0.6, dock_magnification);
+        cf!(0.25, 3.0, 1.0, dock_magnification_speed);
         cf!(0.0, 0.5, 0.04, window_open_scale_delta);
         cf!(0.5, 1.5, 0.98, popover_entrance_scale);
         cf!(0.25, 4.0, 1.0, scroll_speed, pointer_speed);
@@ -1630,6 +1632,7 @@ impl Default for Metrics {
             dock_gap: 4,
             dock_radius: 18.0,
             dock_magnification: 0.6,
+            dock_magnification_speed: 1.0,
             dock_bottom_margin: 6,
             dock_dot_row_height: 10,
             dock_reveal_zone_px: 16,
@@ -3298,7 +3301,7 @@ mod tests {
                     m11.menu_slider_min_width,
                     m11.settings_page_top,
                     m11.settings_heading_gap,
-                    m11.cc_gap), (14, 9, 280, 64, 46, 12));
+                    m11.cc_gap), (14, 9, 280, 80, 62, 12));
         assert_eq!(m11.small_font_size, 10.0);
         assert_eq!(m11.caption_font_size, 10.0);
         // An explicit user pin wins over derivation.

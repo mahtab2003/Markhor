@@ -130,7 +130,7 @@ fn dock_headroom(base: i32, magnification: bool, dock_magnification: f64, spacin
     if !magnification {
         return 0;
     }
-    ((base as f64 * dock_magnification).ceil() as i32).max(0) + spacing_sm.max(0)
+    ((base as f64 * dock_magnification.clamp(0.0,0.6)).ceil() as i32).max(0) + spacing_sm.max(0) + 4 // R52 shadow room
 }
 
 /// Bar-relative rects of the icons that protrude above the
@@ -1684,8 +1684,15 @@ impl Dock {
             let (v, vel, settled) = if snap {
                 (target, 0.0, true)
             } else {
-                spring_step(self.anim_sizes[i], self.anim_vel[i], target, dt_ms)
+                // R52: magnification speed token scales spring time.
+                spring_step(self.anim_sizes[i], self.anim_vel[i], target,
+                    dt_ms * m.dock_magnification_speed.clamp(0.25, 3.0))
             };
+            // R52 containment: spring overshoot must never
+            // exceed the headroom the window reserved —
+            // that overshoot was the clipped icon top.
+            let max_sz = base as f64 * (1.0 + m.dock_magnification.clamp(0.0, 0.6));
+            let (v, vel) = if v > max_sz { (max_sz, vel.min(0.0)) } else { (v, vel) };
             self.anim_sizes[i] = v;
             self.anim_vel[i] = vel;
             moving |= !settled;
@@ -2477,9 +2484,7 @@ impl Dock {
                     let (qx, qy, qw, qh) = local(cx as f64, iy as f64, sz as f64, sz as f64);
                     markhor_render::fill_rounded(ctx, qx, qy, qw, qh,
                         icon_shape_radius(sz) as f64, card_fill.with_alpha(1.0));
-                    markhor_render::stroke_rounded(ctx, qx, qy, qw, qh,
-                        icon_shape_radius(sz) as f64,
-                        t.colors.c(&t.colors.border).with_alpha(0.45), 1.0);
+                    // R52: no border stroke — the stroked full-icon box read as a black shadow box.
                     ctx.restore().unwrap();
                 }
                 // Press feedback: icon dips to 90% under the
@@ -2505,11 +2510,11 @@ impl Dock {
                 if launching || (item.running && show_indicators) {
                     let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
                     let (dx, dy, _, _) = local(cx as f64 + sz as f64 / 2.0, dot_y, 0.0, 0.0);
-                    ctx.arc(dx, dy, 2.5, 0.0, std::f64::consts::TAU);
+                    ctx.arc(dx, dy, 2.25, 0.0, std::f64::consts::TAU); // R52 subtle dot only
                     if launching && !item.running {
                         markhor_render::set(ctx, t.colors.c(&t.colors.accent).with_alpha(0.95));
                     } else {
-                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.85));
+                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.55));
                     }
                     let _ = ctx.fill();
                 }
@@ -4995,10 +5000,10 @@ mod tests {
         // resting bottom 63 -> 65), bottom pinned at
         // the resting bottom — never clipped at the
         // card/screen bottom.
-        assert_eq!(dock_headroom(54, true, 0.5, 8), 35);
+        assert_eq!(dock_headroom(54, true, 0.5, 8), 39); // R52 +4 shadow room
         assert_eq!(dock_headroom(54, false, 0.5, 8), 0);
-        assert_eq!(dock_headroom(48, true, 0.5, 8), 32);
-        assert_eq!(dock_headroom(55, true, 0.5, 8), 36); // ceil
+        assert_eq!(dock_headroom(48, true, 0.5, 8), 36);
+        assert_eq!(dock_headroom(55, true, 0.5, 8), 40); // ceil
         let (height, base, dot) = (80, 54, 10);
         assert_eq!(dock_icon_top(height, 0, base, base, dot), 11);
         let mag_top = dock_icon_top(height, 0, base, 81, dot);

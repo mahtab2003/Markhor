@@ -11302,7 +11302,7 @@ let mut bx = x;
                 let pitch = m.form_row_height;
                 let mut shift = pitch - 44;
                 let mut extra = 0;
-                let e = self.switch_row(ctx, x, 108 + shift, "Magnification", magn, "dock:magnification", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 44 + shift, "Magnification", magn, "dock:magnification", m, t);
                 extra += e; shift += pitch - 44 + e;
                 // v0.1.4 (owner: Dock "too slow and shuttering
                 // and no option to set its transparency and
@@ -11318,7 +11318,7 @@ let mut bx = x;
                 // opacity blends the card toward the wallpaper
                 // colour there — said plainly in the status.
                 {
-                    let mut sy = 152 + shift;
+                    let mut sy = page_top(m) + 88 + shift;
                     let alpha = m.effective_dock_alpha(t.colors.surface_alpha);
                     self.te_slider(ctx, x, sy, cw, "Dock opacity", alpha * 100.0,
                         35.0, 100.0, &format!("{:.0}%", alpha * 100.0), "hslider:dock-opacity", m, t);
@@ -11328,6 +11328,11 @@ let mut bx = x;
                     // dead range that changed nothing on screen.
                     self.te_slider_enabled(ctx, x, sy, cw, "Magnification size", m.dock_magnification * 100.0,
                         10.0, 60.0, &format!("+{:.0}%", m.dock_magnification * 100.0), "hslider:dock-mag", magn, m, t);
+                    sy += pitch;
+                    // R52 (owner: magnification speed setting
+                    // missing): wired token, Dock spring reads it live.
+                    self.te_slider_enabled(ctx, x, sy, cw, "Magnification speed", m.dock_magnification_speed,
+                        0.25, 3.0, &format!("{:.2}\u{d7}", m.dock_magnification_speed), "hslider:dock-mag-speed", magn, m, t);
                     sy += pitch;
                     let ds = 120.0 / m.dock_animation_ms.max(1) as f64;
                     self.te_slider(ctx, x, sy, cw, "Dock motion speed", ds,
@@ -11342,7 +11347,7 @@ let mut bx = x;
                     let bs = 600.0 / m.dock_bounce_ms.max(1) as f64;
                     self.te_slider_enabled(ctx, x, sy, cw, "Bounce speed", bs,
                         0.25, 3.0, &format!("{:.2}\u{d7}", bs), "hslider:dock-bounce-speed", m.dock_bounce, m, t);
-                    shift += 6 * pitch + e;
+                    shift += 7 * pitch + e; // R52 +mag speed row
                     let log = format!("SETTINGS_DOCK_MOTION alpha={:.2} mag={:.2} dock_ms={} hide_ms={} bounce={} bounce_ms={}",
                         alpha, m.dock_magnification, m.dock_animation_ms,
                         m.dock_autohide_animation_ms, m.dock_bounce, m.dock_bounce_ms);
@@ -11351,9 +11356,9 @@ let mut bx = x;
                         self.lines_log.push(log);
                     }
                 }
-                let e = self.switch_row(ctx, x, 152 + shift, "Show running apps", showr, "dock:show_running", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 88 + shift, "Show running apps", showr, "dock:show_running", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 196 + shift, "Automatically hide", hide, "dock:autohide", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 132 + shift, "Automatically hide", hide, "dock:autohide", m, t);
                 extra += e; shift += pitch - 44 + e;
                 // v0.0.246 (owner order): the Dock is a
                 // floating OVERLAY by default — windows use
@@ -11362,21 +11367,21 @@ let mut bx = x;
                 // the reserved band; markhor-wm polls dock.toml
                 // and re-lays maximised windows live.
                 let reserve = dv.get("reserve_space").and_then(|v| v.as_bool()).unwrap_or(false);
-                let e = self.switch_row(ctx, x, 240 + shift, "Reserve space for Dock", reserve, "dock:reserve_space", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 176 + shift, "Reserve space for Dock", reserve, "dock:reserve_space", m, t);
                 extra += e; shift += pitch + e;
                 // S4-003/S2-030 cross-batch: tokens existed
                 // (dock.toml show_indicators, wm.toml
                 // desktop_icons) with no Settings control.
                 let indicators = dv.get("show_indicators").and_then(|v| v.as_bool()).unwrap_or(true);
-                let e = self.switch_row(ctx, x, 240 + shift, "Show indicators for open applications", indicators, "dock:show_indicators", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 176 + shift, "Show indicators for open applications", indicators, "dock:show_indicators", m, t);
                 extra += e; shift += pitch + e;
                 let desk_icons = cached_toml(&markhor_core::config_file("wm.toml"))
                     .get("desktop_icons").and_then(|v| v.as_bool()).unwrap_or(true);
-                let e = self.switch_row(ctx, x, 240 + shift, "Show icons on the desktop", desk_icons, "desktop-icons", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 176 + shift, "Show icons on the desktop", desk_icons, "desktop-icons", m, t);
                 extra += e; shift += pitch + e;
                 let dpos = dv.get("position").and_then(|v| v.as_str())
                     .unwrap_or("bottom").to_string();
-                let pos_extra = self.segmented_row(ctx, x, 240 + shift, cw,
+                let pos_extra = self.segmented_row(ctx, x, page_top(m) + 176 + shift, cw,
                     "Dock position", &[
                         ("Bottom", dpos == "bottom", "dock-pos:bottom", 76),
                         ("Left", dpos == "left", "dock-pos:left", 64),
@@ -11571,15 +11576,15 @@ let mut bx = x;
                 let mut extra = 0;
                 let e = self.switch_row(ctx, x, page_top(m), "Applications", on("apps"), "spot:apps", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 108 + shift, "Files & Notes", on("files"), "spot:files", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 44 + shift, "Files & Notes", on("files"), "spot:files", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 152 + shift, "Calculator & Conversions", on("calculator"), "spot:calc", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 88 + shift, "Calculator & Conversions", on("calculator"), "spot:calc", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 196 + shift, "Dictionary", on("dictionary"), "spot:dictionary", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 132 + shift, "Dictionary", on("dictionary"), "spot:dictionary", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 240 + shift, "System Actions", on("actions"), "spot:actions", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 176 + shift, "System Actions", on("actions"), "spot:actions", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 284 + shift, "Clipboard History", on("clipboard"), "spot:clipboard", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 220 + shift, "Clipboard History", on("clipboard"), "spot:clipboard", m, t);
                 extra += e; shift += pitch - 44 + e;
                 // Batch 10 local clipboard history privacy
                 // controls (clipboard.toml, read live by
@@ -11587,11 +11592,11 @@ let mut bx = x;
                 // no companion app, pairing or transport.
                 let clip_cfg = markhor_core::clipboard::Config::load();
                 let clip_count = markhor_core::clipboard::History::load().entries.len();
-                let e = self.switch_row(ctx, x, 328 + shift, "Record Clipboard History", clip_cfg.enabled, "clip-history", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 264 + shift, "Record Clipboard History", clip_cfg.enabled, "clip-history", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 372 + shift, "Pause Clipboard History", clip_cfg.paused, "clip-pause", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 308 + shift, "Pause Clipboard History", clip_cfg.paused, "clip-pause", m, t);
                 extra += e; shift += pitch - 44 + e;
-                self.button(ctx, x, 416 + shift, 260,
+                self.button(ctx, x, page_top(m) + 352 + shift, 260,
                     &format!("Clear Clipboard History ({})", clip_count),
                     false, "clip-clear", m, t);
                 self.info_lines(ctx, x, 468 + shift, &[
@@ -11636,42 +11641,42 @@ let mut bx = x;
                 let mut extra = pos_extra + e;
                 let e = self.switch_row(ctx, x, page_top(m) + shift, "Battery", getb("show_battery", true), "panelitem:show_battery", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 108 + shift, "Wi-Fi", getb("show_wifi", true), "panelitem:show_wifi", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 44 + shift, "Wi-Fi", getb("show_wifi", true), "panelitem:show_wifi", m, t);
                 extra += e; shift += pitch - 44 + e;
                 // S5-030: the panel always honoured
                 // show_bluetooth; Settings never offered it.
-                let e = self.switch_row(ctx, x, 152 + shift, "Bluetooth", getb("show_bluetooth", true), "panelitem:show_bluetooth", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 88 + shift, "Bluetooth", getb("show_bluetooth", true), "panelitem:show_bluetooth", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 196 + shift, "Sound", getb("show_sound", true), "panelitem:show_sound", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 132 + shift, "Sound", getb("show_sound", true), "panelitem:show_sound", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 240 + shift, "Moonlight button", getb("show_spotlight", true), "panelitem:show_spotlight", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 176 + shift, "Moonlight button", getb("show_spotlight", true), "panelitem:show_spotlight", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 284 + shift, "Control Hub button", getb("show_control_center", true), "panelitem:show_control_center", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 220 + shift, "Control Hub button", getb("show_control_center", true), "panelitem:show_control_center", m, t);
                 extra += e; shift += pitch - 44 + e;
-                let e = self.switch_row(ctx, x, 328 + shift, "Clock seconds", getb("clock_seconds", false), "panelitem:clock_seconds", m, t);
+                let e = self.switch_row(ctx, x, page_top(m) + 264 + shift, "Clock seconds", getb("clock_seconds", false), "panelitem:clock_seconds", m, t);
                 extra += e; shift += pitch - 44 + e;
-                self.row_label(ctx, x, 372 + shift, m, t, "Clock format");
+                self.row_label(ctx, x, page_top(m) + 308 + shift, m, t, "Clock format");
                 let is24 = getb("clock_24h", true);
                 let poff = control_col_off(ctx,
                     &["Clock format", "Menu bar opacity"], 300, m)
                     .min((cw - 240).max(160));
-                self.button_flow(ctx, x + poff, 372 + shift,
+                self.button_flow(ctx, x + poff, page_top(m) + 308 + shift,
                     (cw - poff).max(80), &[
                         ("24-hour", "panelclock:24", is24),
                         ("12-hour", "panelclock:12", !is24),
                     ], m, t);
                 // Item P4: menu-bar opacity (metrics panel_alpha;
                 // 0 = the theme's own translucency).
-                self.row_label(ctx, x, 416 + shift, m, t, "Menu bar opacity");
+                self.row_label(ctx, x, page_top(m) + 352 + shift, m, t, "Menu bar opacity");
                 let pa = if m.panel_alpha > 0.0 { format!("{}%", (m.panel_alpha * 100.0).round() as i32) } else { "Theme".to_string() };
-                let sw = self.stepper_at(ctx, x + poff, 416 + shift, &pa,
+                let sw = self.stepper_at(ctx, x + poff, page_top(m) + 352 + shift, &pa,
                     "panelalpha:-", "panelalpha:+", m, t);
                 if m.panel_alpha > 0.0 {
                     self.button_flow(ctx, x + poff + sw + m.spacing_sm,
-                        416 + shift, (cw - poff - sw).max(80),
+                        page_top(m) + 352 + shift, (cw - poff - sw).max(80),
                         &[("Use Theme", "panelalpha:theme", false)], m, t);
                 }
-                self.info_lines(ctx, x, 416 + shift + pitch, &[
+                self.info_lines(ctx, x, page_top(m) + 352 + shift + pitch, &[
                     "  Without a compositor (for example over RDP) \
                      the menu bar blends toward the wallpaper colour.".into(),
                 ], m, t);
@@ -18841,6 +18846,11 @@ let mut bx = x;
                 let v = round2(lerp(0.10, 0.60)); // R13: Dock cap 1.6x
                 ("dock_magnification", serde_json::json!(v),
                  format!("Magnification size +{:.0}% (live)", v * 100.0))
+            }
+            "hslider:dock-mag-speed" => {
+                let v = round2(lerp(0.25, 3.0));
+                ("dock_magnification_speed", serde_json::json!(v),
+                 format!("Magnification speed {:.2}\u{d7} (live)", v))
             }
             "hslider:dock-speed" => {
                 let speed = lerp(0.25, 3.0);
