@@ -7489,6 +7489,11 @@ impl Files {
                 (sibling("markhor-music"), "FILES_MUSIC")
             } else if preview_exts.contains(&ext.as_str()) {
                 (sibling("markhor-preview"), "FILES_PREVIEW")
+            } else if ["txt","md","log","json","toml","rs","py","sh","c","h","css","js","ts","xml","csv","ini","cfg"].contains(&ext.as_str()) {
+                // R188: own TextEdit before xdg-open (text
+                // fell through to whatever xdg chose,
+                // browser included — owner xdg class).
+                (sibling("markhor-textedit"), "FILES_TEXTEDIT")
             } else if ext == "deb" {
                 (sibling("markhor-store"), "FILES_STORE_DEB")
             } else if ext == "appimage" || is_elf {
