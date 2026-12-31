@@ -1,0 +1,9 @@
+R95 performance final (release, Xvfb, this VM load ~1.3-4.0; NOT owner hardware)
+Dock glide comp-on magnification 120Hz sweep: 59.2fps, frame med 16.65ms p90 18.38 p99 25.33, draw med 1.90 p90 2.62 p99 11.53 (budget 16.6), presented med 115824px/frame 19.3MB/s, idle 0 jiffies/3s.
+  R83 release: 59.4fps draw med 1.78 p90 2.55 p99 10.09. R79 debug: 59.2fps draw med 2.55 p99 12.24. r50: no frame measurement existed (owner verdict: stutter).
+Settings scroll release warm p95: appearance 1.80ms max 4.5, general 0.17ms max 3.1 (budget 16.6). First-paint batch p95 3.9-4.8ms, one 182-329ms first rasterise frame.
+  R84 release warm p95 appearance 1.78 general 0.20. Same class, no regression.
+Drag (debug script, comp-on): move 6 jiffies/4s, resize 70/4s. R85: move 5-6, resize 66 comp-on / 30 comp-off.
+Launch-to-window release: 26-60ms sampled 10 apps (Files 28, Settings 31, Terminal 26, Podcasts 60). R79 debug 38-270ms.
+Idle: dock 0 jiffies/3s; wm/panel/dock TIME 0s in launch session sample.
+Gaps: owner hardware/RDP unproven; p99 frame interval >16.6 under VM load; first Settings rasterise spike remains.

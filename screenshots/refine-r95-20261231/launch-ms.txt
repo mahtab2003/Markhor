@@ -1,0 +1,16 @@
+LAUNCH markhor-files 28ms
+LAUNCH markhor-settings 31ms (name search; class differs)
+LAUNCH markhor-notes 45ms
+LAUNCH markhor-music 50ms
+LAUNCH markhor-player 43ms
+LAUNCH markhor-terminal 26ms
+LAUNCH markhor-mail 49ms
+LAUNCH markhor-podcasts 60ms
+LAUNCH markhor-voicememos 43ms
+LAUNCH markhor-maps 42ms
+IDLE session jiffies sample:
+COMMAND             TIME
+markhor-wm             0
+markhor-panel          0
+markhor-dock           0
+LAUNCH_OK
