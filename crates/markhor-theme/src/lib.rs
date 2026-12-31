@@ -1548,6 +1548,15 @@ impl Metrics {
         self.animations_enabled && !self.reduce_motion
     }
 
+    /// R174: entrance cross-fade runs under Reduce
+    /// Motion (150 ms, travel zeroed) — only the
+    /// global animations switch kills it. Callers
+    /// gating fades on animations_on() made the
+    /// designed Reduce Motion cross-fade dead code.
+    pub fn fade_on(&self) -> bool {
+        self.animations_enabled
+    }
+
     /// Animation SPEED as the user reads it (2.0 = twice as
     /// fast): the reciprocal of the animation_scale duration
     /// multiplier, clamped to the Settings slider range.

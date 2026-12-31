@@ -650,7 +650,12 @@ impl ContextMenu {
             // Instant, opaque card; shape carries the corners.
             // v0.1.4 stage 2: comp-off slide the opaque
             // shaped window down into place (was instant).
-            let (alpha, dy) = if !m.animations_on() {
+            // R174: Reduce Motion cross-fades comp-on
+            // (offset zero via effective_intensity);
+            // comp-off stays instant opaque (no slide,
+            // no translucent-over-bare-server).
+            let (alpha, dy) = if !m.fade_on()
+                || (level.mg == 0 && !m.animations_on()) {
                 (1.0, 0.0)
             } else {
                 level.entrance.note_frame();
