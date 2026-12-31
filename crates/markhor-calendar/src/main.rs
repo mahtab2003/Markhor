@@ -2872,6 +2872,17 @@ impl Cal {
                 );
                 nav_x += hg.nav_widths[i] + m.spacing_sm.max(0);
             }
+            // R71: obvious primary in the header (was
+            // only at the sidebar foot); shown only
+            // when it fits whole inside the pane.
+            let new_w = markhor_appkit::button_width(&ctx, "+ New Event", &m);
+            if nav_x + m.spacing_lg.max(0) + new_w <= px + pw {
+                markhor_appkit::button(
+                    &ctx, &mut self.hits,
+                    nav_x + m.spacing_lg.max(0), 52,
+                    new_w, "+ New Event", true, "new", &m, &t,
+                );
+            }
 
             let gy = 96;
             if !self.query.text.is_empty() {

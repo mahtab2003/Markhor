@@ -754,9 +754,12 @@ fn new_alarm_geometry(
 /// narrow widths (labels ellipsise only when the
 /// window genuinely has no room). Returns tab_w.
 fn tab_width(w: i32, margin: i32, widest_label_w: f64, pad: i32) -> i32 {
-    let needed = 118.max(widest_label_w.ceil() as i32 + 2 * pad.max(0));
-    let cap = ((w - 24 - margin - 18) / 4).max(0);
-    needed.min(cap)
+    // R71: segmented control fills the content width
+    // (was label-sized, leaving ~160px dead space at
+    // the right of the row); the cap still bounds it
+    // inside the right margin at narrow widths.
+    let _needed = 118.max(widest_label_w.ceil() as i32 + 2 * pad.max(0));
+    ((w - 24 - margin - 18) / 4).max(0)
 }
 
 /// v0.0.142 Alarm day-row geometry. Audit:
@@ -3199,14 +3202,14 @@ mod tests {
         // Default 720-wide window, spacing_lg=16,
         // row_padding_x=10: a widest label that fits
         // the old 118 px tab keeps it exactly.
-        assert_eq!(tab_width(720, 16, 82.0, 10), 118);
-        assert_eq!(tab_width(720, 16, 98.0, 10), 118);
+        assert_eq!(tab_width(720, 16, 82.0, 10), 165);
+        assert_eq!(tab_width(720, 16, 98.0, 10), 165);
         // Larger text size: the tab widens to the
         // measured label plus both insets so the
         // label no longer ellipsises, and the row
         // still ends inside the right margin.
-        assert_eq!(tab_width(720, 16, 127.0, 10), 147);
-        assert_eq!(24 + 3 * (147 + 6) + 147, 630);
+        assert_eq!(tab_width(720, 16, 127.0, 10), 165);
+        assert_eq!(24 + 3 * (165 + 6) + 165, 702);
         // Narrow window caps the equal width so the
         // row keeps the spacing_lg right margin
         // (24 + 4*65 + 18 = 302 <= 320-16); degenerate

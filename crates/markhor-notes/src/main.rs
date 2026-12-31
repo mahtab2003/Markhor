@@ -2950,7 +2950,7 @@ impl Notes {
                 pane_text_w(sw, 28), m.spacing_sm, &m);
             markhor_appkit::button(
                 &ctx, &mut self.hits, 14, h - 40, foot[0],
-                "New Note", false, "new", &m, &t,
+                "New Note", true, "new", &m, &t,
             );
             if let Some((label, action, _)) = second {
                 markhor_appkit::button(

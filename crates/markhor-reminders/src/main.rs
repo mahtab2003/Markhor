@@ -2990,7 +2990,9 @@ impl Rem {
                 &m,
                 &t,
             );
-            markhor_appkit::button(
+            // R71: subtask needs a selected reminder;
+            // disabled (not live-looking) until then.
+            markhor_appkit::button_state(
                 &ctx,
                 &mut self.hits,
                 px + lay.subtask_btn_x,
@@ -2999,6 +3001,10 @@ impl Rem {
                 "Add Subtask",
                 false,
                 "subtask:add",
+                markhor_appkit::ControlState {
+                    disabled: self.selected.is_none(),
+                    ..Default::default()
+                },
                 &m,
                 &t,
             );
