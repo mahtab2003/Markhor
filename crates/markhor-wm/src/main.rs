@@ -2573,7 +2573,14 @@ impl Wm {
                     .unwrap_or_default()
             } else { String::new() }
         };
-        let indicator = wmcore::is_indicator_identity(&class, &instance, &role);
+        let tray_embed = {
+            let atom = type_atom(b"_KDE_NET_WM_SYSTEM_TRAY_WINDOW_FOR");
+            atom != 0 && self.conn.get_property(false, win, atom, AtomEnum::ANY, 0, 1)
+                .ok().and_then(|c| c.reply().ok())
+                .map(|r| r.type_ != 0).unwrap_or(false)
+        };
+        let indicator = wmcore::is_tray_embed_window(tray_embed)
+            || wmcore::is_indicator_identity(&class, &instance, &role);
         let background = indicator || wmcore::is_background_window(
             splash != 0 && types.contains(&splash),
             utility != 0 && types.contains(&utility),
@@ -2669,7 +2676,10 @@ impl Wm {
                 self.focus(win);
             }
         }
-        if indicator && on_current {
+        // R115: hide on ANY Place — an indicator preset to
+        // another desktop appeared as a task window when
+        // the user switched there.
+        if indicator {
             // Tray-only: never a visible task window on
             // login. It stays running (tray Activate /
             // _NET_ACTIVE_WINDOW restores via focus()).

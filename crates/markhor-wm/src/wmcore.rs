@@ -579,6 +579,9 @@ pub fn is_indicator_identity(class: &str, instance: &str, role: &str) -> bool {
             "ibus", "fcitx", "fcitx5", "indicator", "ayatana",
             "appindicator", "kdeconnect", "blueman", "pasystray",
             "systray", "statusicon", "udiskie", "solaar",
+            // R115: tray families the Dock already hid but
+            // the WM still framed as task windows.
+            "tray", "caffeine", "redshift", "gammastep", "openrgb",
         ];
         if toks.iter().any(|t| TOKENS.contains(&t.as_str())) {
             return true;
@@ -600,6 +603,16 @@ pub fn is_indicator_identity(class: &str, instance: &str, role: &str) -> bool {
         }
     }
     false
+}
+
+/// R115: an XEmbed tray icon window carries
+/// _KDE_NET_WM_SYSTEM_TRAY_WINDOW_FOR naming its owner.
+/// Without an XEmbed tray host such windows mapped as tiny
+/// framed task windows. Presence of the property (any
+/// value) is tray-only identity, whatever the class says.
+/// Pure over the property-presence flag the WM read.
+pub fn is_tray_embed_window(has_tray_for_property: bool) -> bool {
+    has_tray_for_property
 }
 
 /// r100fix1 (owner: fullscreen apps override the top
@@ -666,6 +679,11 @@ mod tests {
         assert!(!is_indicator_identity("Blueman-manager", "blueman-manager", ""));
         assert!(!is_indicator_identity("Firefox", "firefox", ""));
         assert!(!is_indicator_identity("Google-chrome", "google-chrome", ""));
+        // R115 tray families + XEmbed property.
+        assert!(is_indicator_identity("Caffeine", "caffeine", ""));
+        assert!(is_indicator_identity("Redshift-gtk", "redshift-gtk", ""));
+        assert!(is_tray_embed_window(true));
+        assert!(!is_tray_embed_window(false));
     }
 
     #[test]
