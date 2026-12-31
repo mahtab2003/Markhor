@@ -13518,10 +13518,18 @@ let mut bx = x;
                 self.switch_row(ctx, x, y, "Mute microphone",
                     snap.in_muted, "host:input-mute-toggle", m, t);
                 y += pitch;
+                // R57 mic test (owner: mic not working, no
+                // control): record 3s from default source and
+                // play it back — real parecord/paplay path.
+                self.button(ctx, x, y, 260, "Test Microphone (3s)",
+                    false, "host:mic-test", m, t);
+                y += pitch;
             }
             None => {
                 y = self.info_lines(ctx, x, y, &[
-                    "Input level: no microphone service reported.".into(),
+                    "Microphone: no input service reported. Check \
+                     the mic is connected and not muted in \
+                     hardware, then reopen this page.".into(),
                 ], m, t) + m.spacing_sm;
             }
         }
@@ -17072,6 +17080,22 @@ let mut bx = x;
                     if on { "Unmute microphone" } else { "Mute microphone" },
                     Some("sound"), None,
                     move || run_cmd_long("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if !on { "1" } else { "0" }], 10));
+            }
+            "mic-test" => {
+                self.host_async(action, "Microphone test",
+                    Some("sound"), None, move || {
+                        let tmp = std::env::temp_dir().join("markhor-mic-test.wav");
+                        let tmp_s = tmp.to_string_lossy().to_string();
+                        // timeout(1) bounds the record to 3s;
+                        // its 124 exit is success here.
+                        let _ = run_cmd_long("timeout",
+                            &["3", "parecord", "--file-format=wav", &tmp_s], 6);
+                        if !tmp.exists() {
+                            return Err("microphone recording failed (no input device?)".into());
+                        }
+                        run_cmd_long("paplay", &[&tmp_s], 8)
+                            .map(|_| "mic test played back".into())
+                    });
             }
             "alert-play" => {
                 let alert = cached_toml(
