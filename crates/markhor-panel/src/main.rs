@@ -3326,9 +3326,15 @@ fn main() {
         }
         // v0.0.19 entrance tick: redraw the dropdown each loop
         // pass while its entrance is unsettled.
+        // R121: entrance tick pacing honours the reduced
+        // profile comp-off (was frame_interval_ms(false):
+        // full 60fps redraws of an opaque dropdown on the
+        // RDP pipe, while the wait below already reduced).
+        let menu_reduced = panel.theme.metrics.reduced_performance(
+            markhor_x11::comp_off(&panel.conn, panel.root));
         let menu_animating = panel.menu_win.is_some()
             && panel.theme.metrics.animations_on()
-            && panel.menu_entrance.as_ref().map(|e| e.active() && e.due(panel.theme.metrics.frame_interval_ms(false))).unwrap_or(false);
+            && panel.menu_entrance.as_ref().map(|e| e.active() && e.due(panel.theme.metrics.frame_interval_ms(menu_reduced))).unwrap_or(false);
         if menu_animating {
             panel.draw_dropdown();
         }
@@ -3339,7 +3345,7 @@ fn main() {
                 // menu clicks wake instantly; idle timeout
                 // 100 ms still lands clock/config changes
                 // imperceptibly (was a 30 ms sleep loop).
-                let wait = if menu_animating { panel.theme.metrics.frame_interval_ms(panel.theme.metrics.reduced_performance(markhor_x11::comp_off(&panel.conn, panel.root))) } else { 100 };
+                let wait = if menu_animating { panel.theme.metrics.frame_interval_ms(menu_reduced) } else { 100 };
                 let extra: Vec<i32> = wake_pipe.as_ref().map(|p| vec![p.read_fd()]).unwrap_or_default();
                 markhor_x11::wait_readable_fds(&panel.conn, &extra, wait);
                 continue;
