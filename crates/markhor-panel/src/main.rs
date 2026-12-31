@@ -2486,7 +2486,7 @@ impl Panel {
                         markhor_render::fill_rounded(ctx, m.menu_padding_y as f64, iy as f64, (w - 2 * m.menu_padding_y.max(0)) as f64, ih as f64, m.selection_radius, hot_fill);
                     }
                     let col = if !item.enabled {
-                        t.colors.c(&t.colors.text_secondary).with_alpha(0.5)
+                        t.colors.c(&t.colors.text_secondary).with_alpha(m.disabled_alpha)
                     } else if hover == i as i32 {
                         hot_ink
                     } else {

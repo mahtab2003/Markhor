@@ -795,14 +795,18 @@ impl ContextMenu {
                         markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, hot_fill);
                     }
                     let col = if !item.enabled {
-                        t.colors.c(&t.colors.text_secondary).with_alpha(0.5)
+                        // R112: token, not a literal — disabled
+                        // distinctness is user-tunable.
+                        t.colors.c(&t.colors.text_secondary).with_alpha(m.disabled_alpha)
                     } else if hot {
                         hot_ink
                     } else {
                         t.colors.c(&t.colors.text)
                     };
                     if item.checked {
-                        let check_fg = if hot { hot_ink } else { t.colors.c(&t.colors.text) };
+                        let check_fg = if !item.enabled { col }
+                            else if hot { hot_ink }
+                            else { t.colors.c(&t.colors.text) };
                         markhor_render::draw_text_vcenter(ctx, row.icon_x, row.bubble_y, row.bubble_h, &m.font_family, m.menu_font_size, markhor_render::Weight::Semibold, check_fg, "\u{2713}");
                     }
                     let chevron_room = if item.submenu.is_empty() { 0.0 } else { m.spacing_md as f64 + check_col(&m) };
