@@ -1978,6 +1978,19 @@ fn grid_columns(cw: i32, gap: i32, target: i32,
         .min(target + 40).min(cw.max(1)).max(1);
     (cols, tile)
 }
+/// R177 Theme Editor hex row layout: (field_w, apply_off,
+/// apply_wraps). Field 140 + gap + Apply 90 beside it only
+/// when the pane fits; otherwise Apply wraps below the
+/// field instead of overflowing the card (teoff floors at
+/// 140, so a ~320 pane clipped Apply by ~60px). Pure.
+fn te_hex_layout(cw: i32, teoff: i32) -> (i32, i32, bool) {
+    let field_w = 140.min((cw - teoff).max(60));
+    if teoff + field_w + 12 + 90 <= cw {
+        (field_w, teoff + field_w + 12, false)
+    } else {
+        (field_w, teoff, true)
+    }
+}
 /// v0.0.227 status sanitiser: collapse every run of
 /// whitespace (incl. the blank line in pkexec stderr
 /// "...Not authorized\n\nThis incident has been
@@ -9049,14 +9062,18 @@ let mut bx = x;
         let sel_label = TE_COLORS.iter().find(|(k, _)| *k == self.te_selected).map(|(_, l)| *l).unwrap_or("Accent");
         self.row_label(ctx, x, y, m, t, &format!("Editing: {}", sel_label));
         let hex = self.te_hex.clone();
-        self.te_field(ctx, x + teoff, y, 140, &hex, self.te_hex_c, "hex", "#rrggbb", m, t);
-        self.button(ctx, x + teoff + 152, y, 90, "Apply hex", false, "te-hex-apply", m, t);
+        let (hex_w2, apply_off, apply_wraps) = te_hex_layout(cw, teoff);
+        self.te_field(ctx, x + teoff, y, hex_w2, &hex, self.te_hex_c, "hex", "#rrggbb", m, t);
+        if apply_wraps {
+            y += m.comfortable_row_height;
+        }
+        self.button(ctx, x + apply_off, y, 90.min(cw.max(40)), "Apply hex", false, "te-hex-apply", m, t);
         y += m.comfortable_row_height;
-        let mut sx = x + teoff;
+        let mut sx = x + teoff.min((cw - 24).max(0));
         let mut sy = y;
         for sw in TE_SWATCHES {
             if sx + 24 > x + cw {
-                sx = x + teoff;
+                sx = x + teoff.min((cw - 24).max(0));
                 sy += m.sidebar_row_height;
             }
             markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 24.0, 24.0, m.radius_sm, Rgba::rgb(sw));
@@ -23379,6 +23396,16 @@ mod tests {
         assert_eq!(grid_columns(636, 12, 150, 2, 6), (4, 150));
         assert_eq!(grid_columns(888, 12, 150, 2, 6), (5, 168));
         assert_eq!(grid_columns(400, 12, 150, 2, 6), (2, 190));
+        // R177: Theme Editor hex row never overflows.
+        for cw in 240..=920 {
+            for teoff in [140, 180, 220] {
+                let (fw, ao, wraps) = te_hex_layout(cw, teoff);
+                assert!(teoff + fw <= cw.max(teoff + 60), "cw={cw}");
+                if !wraps { assert!(ao + 90 <= cw, "cw={cw}"); }
+            }
+        }
+        assert_eq!(te_hex_layout(888, 180), (140, 332, false));
+        assert!(te_hex_layout(320, 140).2);
         // R105: narrow panes never overflow (cols*tile+gaps<=cw).
         for cw in [80, 100, 140, 200, 260, 333] {
             let (cols, tile) = grid_columns(cw, 12, 150, 2, 6);
