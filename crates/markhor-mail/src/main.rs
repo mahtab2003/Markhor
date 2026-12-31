@@ -795,38 +795,50 @@ impl App {
         }
     }
 
-    fn draw_account(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pad: i32, top: i32, w: i32, _h: i32) {
-        let col_w = (w - pad * 2).min(560);
-        // R118: centre the capped form column — left-aligned
-        // at 560 in a ~980 window left the right half dead.
-        let col_x = pad + ((w - pad * 2 - col_w) / 2).max(0);
-        markhor_render::draw_text_multiline(ctx, col_x as f64, top as f64, col_w as f64,
+    fn draw_account(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, pad: i32, top: i32, w: i32, h: i32) {
+        // R122 large-text: intro height follows wrapped lines
+        // (fixed 64 overlapped "Your name" at 17pt), Presets
+        // button is measured (fixed 76 ellipsised to
+        // "Pres..."), and when eight stacked rows cannot fit
+        // above the status line the form pairs into two
+        // columns instead of running under it.
+        let label_h = (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
+        let row_h = label_h + m.field_height + m.spacing_sm;
+        let intro = "IMAP over TLS (usually port 993). Your password is kept only for this session and never written to disk. Gmail/iCloud need an app password.";
+        let single_w = (w - pad * 2).min(560);
+        let cpl = ((single_w as f64) / (m.font_size * 0.48)).max(20.0);
+        let intro_lines = ((intro.len() as f64) / cpl).ceil().clamp(1.0, 5.0) as i32;
+        let intro_h = intro_lines * (m.font_size * m.line_height_factor).ceil() as i32 + m.spacing_md;
+        let two_col = top + intro_h + row_h * 8 > h - 36 && w >= 760;
+        let total_w = if two_col { (w - pad * 2).min(760) } else { single_w };
+        let col_x = pad + ((w - pad * 2 - total_w) / 2).max(0);
+        let gap = m.spacing_lg;
+        let field_w = if two_col { (total_w - gap) / 2 } else { total_w };
+        markhor_render::draw_text_multiline(ctx, col_x as f64, top as f64, total_w as f64,
             &m.font_family, m.font_size, markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text_secondary),
-            "IMAP over TLS (usually port 993). Your password is kept only for this session and never written to disk. Gmail/iCloud need an app password.",
-            3, false);
-        let mut y = top + 64;
+            t.colors.c(&t.colors.text_secondary), intro, intro_lines, false);
+        let preset_w = markhor_appkit::button_width(ctx, "Presets \u{25be}", m);
         for (i, label) in ACCOUNT_LABELS.iter().enumerate() {
-            markhor_render::draw_text_box(ctx, col_x as f64, y as f64, col_w as f64,
+            let (cx, row) = if two_col {
+                (col_x + (i % 2) as i32 * (field_w + gap), (i / 2) as i32)
+            } else { (col_x, i as i32) };
+            let mut y = top + intro_h + row * row_h;
+            markhor_render::draw_text_box(ctx, cx as f64, y as f64, field_w as f64,
                 &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text_secondary), label, false);
-            y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
+            y += label_h;
             let (val, cur) = self.fields.get(i).cloned().unwrap_or_default();
-            let shown = if i == 5 { "•".repeat(val.chars().count()) } else { val };
-            // r100fix1: port fields get preset dropdowns
-            // (993/143 IMAP, 465/587/25 SMTP) beside the
-            // typed field.
-            let fw = if i == 3 || i == 7 { col_w - 84 } else { col_w };
-            markhor_appkit::text_field(ctx, &mut self.hits, col_x, y, fw,
+            let shown = if i == 5 { "\u{2022}".repeat(val.chars().count()) } else { val };
+            let fw = if i == 3 || i == 7 { field_w - preset_w - m.spacing_sm } else { field_w };
+            markhor_appkit::text_field(ctx, &mut self.hits, cx, y, fw,
                 &shown, cur.min(shown.len()), self.focus == Some(i), label,
                 &format!("field:{}", i), m, t);
             if i == 3 || i == 7 {
                 markhor_appkit::button(ctx, &mut self.hits,
-                    col_x + fw + m.spacing_sm, y, 76,
+                    cx + fw + m.spacing_sm, y, preset_w,
                     "Presets \u{25be}", false,
                     &format!("port-preset:{}", i), m, t);
             }
-            y += m.field_height + m.spacing_sm;
         }
     }
 
