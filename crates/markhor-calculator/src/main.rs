@@ -32,7 +32,7 @@ impl P {
     fn ws(&mut self){ while self.i<self.c.len() && self.c[self.i]==' ' {self.i+=1;} }
     fn peek(&mut self)->Option<char>{ self.ws(); self.c.get(self.i).copied() }
     fn expr(&mut self)->Option<f64>{ let mut v=self.term()?; loop{ match self.peek(){ Some('+')=>{self.i+=1;v+=self.term()?;} Some('-')=>{self.i+=1;v-=self.term()?;} _=>return Some(v) } } }
-    fn term(&mut self)->Option<f64>{ let mut v=self.factor()?; loop{ match self.peek(){ Some('*')=>{self.i+=1;v*=self.factor()?;} Some('/')=>{self.i+=1;let d=self.factor()?; if d==0.0{return None;} v/=d;} Some('%')=>{self.i+=1;let d=self.factor()?; if d==0.0{return None;} v%=d;} _=>return Some(v) } } }
+    fn term(&mut self)->Option<f64>{ let mut v=self.factor()?; loop{ match self.peek(){ Some('*')=>{self.i+=1;v*=self.factor()?;} Some('/')=>{self.i+=1;let d=self.factor()?; if d==0.0{return None;} v/=d;} Some('%')=>{self.i+=1;let d=self.factor()?; if d==0.0{return None;} v%=d;} Some('(')=>{v*=self.factor()?;} Some(c) if c.is_ascii_alphabetic()=>{v*=self.factor()?;} _=>return Some(v) } } } // R138 implicit multiplication: 2pi, 2(3+1), (1+1)(2+2), 3sin(30)
     fn factor(&mut self)->Option<f64>{ let b=self.postfix()?; if self.peek()==Some('^'){ self.i+=1; Some(b.powf(self.factor()?)) } else { Some(b) } }
     fn postfix(&mut self)->Option<f64>{ let mut v=self.unary()?; while self.peek()==Some('!'){ self.i+=1; if v<0.0||v.fract()!=0.0||v>170.0{return None;} v=(1..=(v as u64)).fold(1.0,|a,n|a*n as f64); } Some(v) }
     fn unary(&mut self)->Option<f64>{
@@ -69,6 +69,17 @@ impl P {
                     if self.c[self.i]=='.'{ if dot{break;} dot=true; } self.i+=1;
                 }
                 if st==self.i{return None;}
+                // R138: exponent notation 1.5e-3 (but a
+                // bare trailing e stays Euler's number via
+                // implicit multiplication: 2e = 2*e).
+                if self.i<self.c.len() && (self.c[self.i]=='e'||self.c[self.i]=='E') {
+                    let mut j=self.i+1;
+                    if j<self.c.len() && (self.c[j]=='+'||self.c[j]=='-') { j+=1; }
+                    if j<self.c.len() && self.c[j].is_ascii_digit() {
+                        self.i=j;
+                        while self.i<self.c.len() && self.c[self.i].is_ascii_digit() { self.i+=1; }
+                    }
+                }
                 self.c[st..self.i].iter().collect::<String>().parse().ok()
             }
         }
@@ -2138,6 +2149,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r138_implicit_multiplication_and_exponent() {
+        assert!((eval("2pi", true).unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
+        assert_eq!(eval("2(3+1)", true), Some(8.0));
+        assert_eq!(eval("(1+1)(2+2)", true), Some(8.0));
+        assert!((eval("3sin(30)", true).unwrap() - 1.5).abs() < 1e-12);
+        assert_eq!(eval("1.5e3", true), Some(1500.0));
+        assert_eq!(eval("1.5e-3", true), Some(0.0015));
+        assert!((eval("2e", true).unwrap() - 2.0 * std::f64::consts::E).abs() < 1e-12);
+        assert_eq!(eval("2+", true), None);
+    }
 
     #[test]
     fn hist_scrollbar_geometry_and_drag_math() {
