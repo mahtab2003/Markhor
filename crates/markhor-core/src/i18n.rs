@@ -195,7 +195,10 @@ pub fn text_direction(text: &str) -> Option<Direction> {
             | 0x08A0..=0x08FF // Arabic Extended-A
             | 0xFB1D..=0xFDFF // Hebrew/Arabic presentation forms
             | 0xFE70..=0xFEFF);
-        if rtl {
+        // R170: digits/punctuation inside RTL ranges are
+        // weak (UAX #9) — Arabic-Indic digits alone must
+        // not force RTL; only letters are strong.
+        if rtl && ch.is_alphabetic() {
             return Some(Direction::Rtl);
         }
         if ch.is_alphabetic() {
@@ -370,6 +373,9 @@ mod tests {
         // Weak prefix (digits/punct) is skipped.
         assert_eq!(text_direction("123 \u{627}"), Some(Direction::Rtl));
         assert_eq!(text_direction("123 ..."), None);
+        // Arabic-Indic digits are weak, not strong RTL.
+        assert_eq!(text_direction("\u{661}\u{662}\u{663}"), None);
+        assert_eq!(text_direction("\u{661} \u{627}"), Some(Direction::Rtl));
         assert_eq!(text_direction(""), None);
     }
 
