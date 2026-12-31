@@ -404,7 +404,7 @@ fn write_photo_files(dir: &std::path::Path, contacts: &[Contact]) -> Vec<String>
             let current = std::fs::read(&path).ok();
             if current.as_deref() != Some(photo.bytes.as_slice()) {
                 let _ = std::fs::create_dir_all(dir);
-                let _ = std::fs::write(&path, &photo.bytes);
+                let _ = markhor_core::write_atomic_bytes(&path, &photo.bytes);
             }
         }
     }
@@ -3668,7 +3668,7 @@ impl Contacts {
                 let dir = markhor_core::home_dir().join("Documents");
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join("contacts.vcf");
-                match std::fs::write(&path, to_vcard(&self.store.contacts, &self.store.groups)) {
+                match markhor_core::write_atomic(&path, &to_vcard(&self.store.contacts, &self.store.groups)) {
                     Ok(_) => {
                         self.status = format!(
                             "Exported {} to ~/Documents/contacts.vcf",
@@ -3685,7 +3685,7 @@ impl Contacts {
                         let dir = markhor_core::home_dir().join("Documents");
                         let _ = std::fs::create_dir_all(&dir);
                         let path = dir.join(format!("{}.vcf", common::slug(&c.full_name())));
-                        match std::fs::write(&path, to_vcard(&[c], &self.store.groups)) {
+                        match markhor_core::write_atomic(&path, &to_vcard(&[c], &self.store.groups)) {
                             Ok(_) => {
                                 self.status = format!("Exported vCard to {}", path.display());
                                 println!("CONTACTS_EXPORT_ONE path={}", path.display());
@@ -4123,7 +4123,7 @@ fn main() {
     }
     if args.len() == 3 && args[1] == "--export" {
         let store = load_store();
-        match std::fs::write(&args[2], to_vcard(&store.contacts, &store.groups)) {
+        match markhor_core::write_atomic(std::path::Path::new(&args[2]), &to_vcard(&store.contacts, &store.groups)) {
             Ok(_) => println!("CONTACTS_EXPORT_OK count={}", store.contacts.len()),
             Err(e) => println!("CONTACTS_EXPORT_FAIL {}", e),
         }
@@ -4138,7 +4138,7 @@ fn main() {
             .find(|c| c.full_name().to_lowercase().contains(&substr))
         {
             Some(c) => {
-                match std::fs::write(&args[3], to_vcard(std::slice::from_ref(c), &store.groups)) {
+                match markhor_core::write_atomic(std::path::Path::new(&args[3]), &to_vcard(std::slice::from_ref(c), &store.groups)) {
                     Ok(_) => println!("CONTACTS_EXPORT_ONE_OK name={}", c.full_name()),
                     Err(e) => println!("CONTACTS_EXPORT_FAIL {}", e),
                 }

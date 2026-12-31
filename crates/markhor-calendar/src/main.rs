@@ -4656,7 +4656,7 @@ impl Cal {
             }
             "export" => {
                 let path = Self::ics_path();
-                match std::fs::write(&path, export_ics(&self.calendars, &self.events)) {
+                match markhor_core::write_atomic(&path, &export_ics(&self.calendars, &self.events)) {
                     Ok(_) => {
                         self.status = format!(
                             "Exported {} to {}",
@@ -5197,7 +5197,7 @@ fn main() {
     }
     if args.len() == 3 && args[1] == "--export" {
         let (calendars, events) = load_store();
-        match std::fs::write(&args[2], export_ics(&calendars, &events)) {
+        match markhor_core::write_atomic(std::path::Path::new(&args[2]), &export_ics(&calendars, &events)) {
             Ok(_) => println!(
                 "CALENDAR_EXPORT_OK events={} all_day={}",
                 events.len(),
