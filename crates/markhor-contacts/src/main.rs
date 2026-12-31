@@ -5107,11 +5107,11 @@ mod tests {
         // heading x 388, max width 484, right edge 872
         // = 900 - pad (28). A long name ellipsises
         // inside that instead of leaving the window.
-        assert_eq!(editor_heading_geom(900, &m), (388, 484));
-        assert_eq!(388 + 484, 900 - 28);
+        assert_eq!(editor_heading_geom(900, &m), (356, 516)); // R110 sidebar 260
+        assert_eq!(356 + 516, 900 - 28);
         // Default 980 wide: right edge still w - pad.
         let (hx, max_w) = editor_heading_geom(980, &m);
-        assert_eq!((hx, max_w, hx + max_w), (388, 564, 980 - 28));
+        assert_eq!((hx, max_w, hx + max_w), (356, 596, 980 - 28));
         // Narrow 500 (v0.0.209 reserve): sidebar
         // shrinks to 140 so ew stays 304, heading
         // x 236, max_w 236 (was x 388, max_w 84
@@ -5185,7 +5185,7 @@ mod tests {
             assert!(g.ex + widths.iter().sum::<i32>() + 3 * gap
                 <= g.ex + g.ew, "w={w}");
         }
-        assert_eq!(sidebar_w(980, &m), 292);
+        assert_eq!(sidebar_w(980, &m), 260); // R110
         assert_eq!(sidebar_w(100, &m), 100);
         assert_eq!(pane_text_w(292, 32), 260);
         assert_eq!(pane_text_w(10, 32), 0);
@@ -5201,14 +5201,14 @@ mod tests {
         // reached exactly at narrow 480
         // (ex=148, ew=304; was sw=292, ew=132,
         // label col=0). Wide 980 exact.
-        assert_eq!(sidebar_w(652, &m), 292);
-        assert_eq!(sidebar_w(651, &m), 291);
+        assert_eq!(sidebar_w(620, &m), 260); // R110: exact at w>=620
+        assert_eq!(sidebar_w(619, &m), 259);
         assert_eq!(sidebar_w(560, &m), 200);
         assert_eq!(sidebar_w(480, &m), 120);
         let g = contacts_empty_geom(480, sidebar_w(480, &m), &m);
         assert_eq!((g.ex, g.ew), (148, 304));
         let g = contacts_empty_geom(980, sidebar_w(980, &m), &m);
-        assert_eq!((g.ex, g.ew), (320, 632));
+        assert_eq!((g.ex, g.ew), (288, 664)); // R110 sidebar 260
         // Degenerate widths clamp; an explicit
         // sidebar floor above the reserve wins;
         // editor_min 0 restores the fixed 292.
@@ -5216,10 +5216,10 @@ mod tests {
         assert_eq!(sidebar_w(0, &m), 0);
         let mut m2 = m.clone();
         m2.contacts_sidebar_min_width = 400;
-        assert_eq!(sidebar_w(480, &m2), 292);
+        assert_eq!(sidebar_w(480, &m2), 260); // R110
         let mut m3 = m.clone();
         m3.contacts_editor_min_width = 0;
-        assert_eq!(sidebar_w(480, &m3), 292);
+        assert_eq!(sidebar_w(480, &m3), 260); // R110
     }
 
     #[test]

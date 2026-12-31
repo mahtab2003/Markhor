@@ -54,3 +54,13 @@ PearOS-close names, no Apple art, icons, or fonts.
   (cap, targets) are Markhor's, informed by the ranges.
 - Markhor text size is a user token (up to 17+); at large text
   the same grids wrap earlier, which is the intended behaviour.
+
+## R110 re-check (2027-01-01)
+
+Panel 25, titlebar 28, traffic 12/8/20, Dock icon 48, menu
+item 26 — all inside macOS reference ranges, unchanged.
+App sidebars audited: most 200–252, Notes 300 and Contacts
+292 were outliers past the 200–260 macOS sidebar range;
+defaults aligned to 264/260 (still user tokens, editor range
+unchanged). Body font default 11 is a user token (macOS 13);
+not changed — owner text-size choice, reflow risk.

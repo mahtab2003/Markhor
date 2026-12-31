@@ -5520,18 +5520,18 @@ mod tests {
         let floors = [34, 34, 94, 104, 78, 70, 58, 82];
         // Wide 980 exact: sw=300, ew=624,
         // toolbar natural total 610.
-        assert_eq!(notes_sidebar_w(980, &m), 300);
+        assert_eq!(notes_sidebar_w(980, &m), 264); // R110
         let ew = 980 - notes_sidebar_w(980, &m) - 56;
-        assert_eq!(ew, 624);
+        assert_eq!(ew, 660);
         let exact = markhor_appkit::bounded_button_row_gap(
             &floors, ew, m.spacing_sm, &m);
         assert_eq!(exact, floors.to_vec());
         assert_eq!(exact.iter().sum::<i32>() + 8 * 7, 610);
         // Reserve boundary: 660 still exact,
         // 659 shrinks by 1, ew held at 304.
-        assert_eq!(notes_sidebar_w(660, &m), 300);
-        assert_eq!(notes_sidebar_w(659, &m), 299);
-        assert_eq!(659 - notes_sidebar_w(659, &m) - 56, 304);
+        assert_eq!(notes_sidebar_w(624, &m), 264); // R110 boundary
+        assert_eq!(notes_sidebar_w(623, &m), 263);
+        assert_eq!(623 - notes_sidebar_w(623, &m) - 56, 304);
         // Narrow 480: sidebar floor 120,
         // ew=304 (was 124), default toolbar
         // bounded exact, every button a real
@@ -5570,18 +5570,18 @@ mod tests {
         assert_eq!(notes_sidebar_w(0, &m), 0);
         let mut m2 = m.clone();
         m2.notes_sidebar_min_width = 400;
-        assert_eq!(notes_sidebar_w(480, &m2), 300);
-        assert_eq!(notes_sidebar_w(980, &m2), 300);
+        assert_eq!(notes_sidebar_w(480, &m2), 264); // R110
+        assert_eq!(notes_sidebar_w(980, &m2), 264); // R110
         let mut m3 = m.clone();
         m3.notes_editor_min_width = 0;
-        assert_eq!(notes_sidebar_w(480, &m3), 300);
+        assert_eq!(notes_sidebar_w(480, &m3), 264); // R110
         // Sweep: sidebar inside the window,
         // ew never below the reserve while
         // the sidebar can still shrink.
         for w in (0..=1100).step_by(7) {
             let sw = notes_sidebar_w(w, &m);
-            assert!(sw >= 0 && sw <= w.max(0) && sw <= 300);
-            if (480..=660).contains(&w) {
+            assert!(sw >= 0 && sw <= w.max(0) && sw <= 264);
+            if (480..=624).contains(&w) {
                 assert_eq!(w - sw - 56, 304);
             }
         }

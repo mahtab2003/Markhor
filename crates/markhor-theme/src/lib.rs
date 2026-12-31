@@ -1778,7 +1778,7 @@ impl Default for Metrics {
             store_sidebar_width: 200,
             store_empty_max_width: 600,
             store_detail_card_max_width: 300,
-            notes_sidebar_width: 300,
+            notes_sidebar_width: 264, // R110 macOS sidebar range (was 300, widest of all apps)
             notes_sidebar_min_width: 120,
             notes_editor_min_width: 304,
             calculator_pad_width: 320,
@@ -1786,7 +1786,7 @@ impl Default for Metrics {
             notes_empty_max_width: 600,
             calendar_sidebar_width: 236,
             reminders_sidebar_width: 252,
-            contacts_sidebar_width: 292,
+            contacts_sidebar_width: 260, // R110 macOS sidebar range (was 292)
             contacts_sidebar_min_width: 120,
             contacts_editor_min_width: 304,
             contacts_empty_max_width: 600,
