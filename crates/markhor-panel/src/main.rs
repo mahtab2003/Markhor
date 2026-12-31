@@ -198,6 +198,18 @@ fn panel_primary_click(detail: u8) -> bool {
     detail == 1
 }
 
+/// R185: SNI status kind carries service AND object
+/// path. Service alone collided when one app registers
+/// two indicators (different paths): both tiles shared
+/// a kind and every click activated the first item.
+/// Bus names contain no '|', paths start with '/'. Pure.
+fn sni_kind(service: &str, path: &str) -> String {
+    format!("sni:{}|{}", service, path)
+}
+fn parse_sni_kind(kind: &str) -> Option<(&str, &str)> {
+    kind.strip_prefix("sni:")?.split_once('|')
+}
+
 fn is_status_menu_kind(kind: &str) -> bool {
     matches!(kind, "wifi" | "bluetooth" | "sound" | "battery")
 }
@@ -1099,7 +1111,7 @@ impl Panel {
         let mut items = self.status_cache.get().cloned().unwrap_or_default();
         for sni in self.sni_items.lock().unwrap().iter() {
             items.push(StatusItem {
-                kind: format!("sni:{}", sni.service),
+                kind: sni_kind(&sni.service, &sni.path),
                 label: if sni.title.is_empty() {
                     sni.id.clone()
                 } else {
@@ -3532,12 +3544,12 @@ fn main() {
                         .find(|(rx, w, k)| k.starts_with("sni:")
                             && x >= *rx && x < rx + w)
                         .map(|(_, _, k)| k.clone());
-                    if let Some(svc) = sni_kind.as_deref()
-                        .and_then(|k| k.strip_prefix("sni:"))
+                    if let Some((svc, path)) = sni_kind.as_deref()
+                        .and_then(parse_sni_kind)
                     {
                         panel.close_dropdown();
                         if let Some(item) = panel.sni_items.lock().unwrap()
-                            .iter().find(|i| i.service == svc).cloned()
+                            .iter().find(|i| i.service == svc && i.path == path).cloned()
                         {
                             sni::activate(&item,
                                 e.root_x as i32, e.root_y as i32, true);
@@ -3556,11 +3568,11 @@ fn main() {
                         .find(|(rx, w, _)| x >= *rx && x < rx + w)
                         .map(|(_, _, k)| k.clone())
                     {
-                        if let Some(svc) = kind.strip_prefix("sni:") {
+                        if let Some((svc, path)) = parse_sni_kind(&kind) {
                             // Indicator item: Activate it.
                             panel.close_dropdown();
                             if let Some(item) = panel.sni_items.lock().unwrap()
-                                .iter().find(|i| i.service == svc).cloned()
+                                .iter().find(|i| i.service == svc && i.path == path).cloned()
                             {
                                 sni::activate(&item,
                                     e.root_x as i32, e.root_y as i32, false);
@@ -4087,6 +4099,16 @@ mod tests {
         for d in [2, 3, 4, 5, 6, 7, 8, 9] {
             assert!(!panel_primary_click(d), "detail {d}");
         }
+    }
+
+    #[test]
+    fn sni_kind_distinguishes_paths() {
+        let a = sni_kind(":1.42", "/StatusNotifierItem");
+        let b = sni_kind(":1.42", "/org/kdeconnect");
+        assert_ne!(a, b);
+        assert_eq!(parse_sni_kind(&a), Some((":1.42", "/StatusNotifierItem")));
+        assert_eq!(parse_sni_kind("wifi"), None);
+        assert!(!is_status_menu_kind(&a));
     }
 
     #[test]
