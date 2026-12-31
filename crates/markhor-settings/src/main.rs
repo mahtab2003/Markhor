@@ -366,6 +366,11 @@ struct Settings {
     /// Phase 2 scroll evidence: recent draw durations
     /// (microseconds), p95 logged every 120 frames.
     frame_us: Vec<u32>,
+    /// R84: painted/presented px accumulated beside
+    /// frame_us so scroll cost is attributable.
+    frame_painted_px: i64,
+    frame_presented_px: i64,
+    frame_nodes_painted: usize,
     /// Phase1 network edit: DNS servers field for
     /// the active connection (nmcli ipv4.dns).
     net_dns: String,
@@ -6979,13 +6984,19 @@ impl Settings {
             // (round-2 audit); fade rows into the sidebar
             // surface at whichever edge hides more, like the
             // content card fade. Painted under the scrollbar.
-            let (off, max_off) = (self.sidebar_scroll, max_scroll);
+            // R84: version is the two edge booleans only.
+            // Hashing the raw offset repainted + damaged
+            // the whole sidebar-sized fade node on every
+            // wheel tick, though its pixels only change
+            // when an edge starts/stops hiding rows.
+            let (top_fade, bot_fade) = (self.sidebar_scroll > 0,
+                self.sidebar_scroll < max_scroll);
             let top = sidebar_list_top(&m);
             specs.push(NodeSpec::new(
                 16,
                 Bounds::new(0, top, swd, (h - top).max(0)),
                 common(&move |v: &mut VersionBuilder| {
-                    v.i32(off).i32(max_off);
+                    v.bool(top_fade).bool(bot_fade);
                 }),
             ));
         }
@@ -7096,12 +7107,16 @@ impl Settings {
         // content bands, under scrollbar/status/modal;
         // only the edge(s) with hidden content fade.
         {
-            let (scroll, cmax) = (self.content_scroll, content_max);
+            // R84: same class as node 16 — boolean edge
+            // state, not raw scroll (whole-card damage
+            // per wheel tick before).
+            let (top_fade, bot_fade) = (self.content_scroll > 0,
+                self.content_scroll < content_max);
             specs.push(NodeSpec::new(
                 14,
                 Bounds::new(vp.card_x, vp.card_y, vp.card_w, vp.card_h),
                 common(&move |v: &mut VersionBuilder| {
-                    v.i32(scroll).i32(cmax);
+                    v.bool(top_fade).bool(bot_fade);
                 }),
             ));
         }
@@ -7229,13 +7244,22 @@ impl Settings {
         // (throttled to 1/s) so scroll cost is
         // measurable on real hardware, not guessed.
         self.frame_us.push(draw_started.elapsed().as_micros() as u32);
+        self.frame_painted_px += stats.painted_px;
+        self.frame_presented_px += stats.presented_px;
+        self.frame_nodes_painted += stats.nodes_painted;
         if self.frame_us.len() >= 120 {
             let mut sorted = self.frame_us.clone();
             sorted.sort_unstable();
             let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
             let max = *sorted.last().unwrap_or(&0);
-            println!("SETTINGS_FRAME_P95 page={} frames={} p95_us={} max_us={}",
-                self.page, sorted.len(), p95, max);
+            println!("SETTINGS_FRAME_P95 page={} frames={} p95_us={} max_us={} painted_px_frame={} presented_px_frame={} nodes_painted_frame={:.1}",
+                self.page, sorted.len(), p95, max,
+                self.frame_painted_px / sorted.len() as i64,
+                self.frame_presented_px / sorted.len() as i64,
+                self.frame_nodes_painted as f64 / sorted.len() as f64);
+            self.frame_painted_px = 0;
+            self.frame_presented_px = 0;
+            self.frame_nodes_painted = 0;
             use std::io::Write;
             let _ = std::io::stdout().flush();
             self.frame_us.clear();
@@ -21991,7 +22015,7 @@ fn main() {
         sample_cache: std::collections::HashMap::new(),
         host_last_tick: std::time::Instant::now(),
         cfg_write_error: None, fp_cache: None,
-        lines_key: String::new(), draw_log_at: None, frame_us: Vec::new(),
+        lines_key: String::new(), draw_log_at: None, frame_us: Vec::new(), frame_painted_px: 0, frame_presented_px: 0, frame_nodes_painted: 0,
         net_dns: String::new(), net_dns_c: 0,
         thumb_cache: std::collections::HashMap::new(),
         wp_sources: Vec::new(), paint_band: None,
