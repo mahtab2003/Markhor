@@ -159,6 +159,15 @@ fn type_ahead(items: &[Item], buf: &str, from: i32) -> i32 {
 }
 
 /// S5-017: neighbouring menu index, wrapping both ends.
+/// R104: only these kinds own a status dropdown. SNI
+/// indicator items (sni:<svc>) activate their owner app;
+/// hover/keyboard menu-walk used to pass them to
+/// open_status_menu, whose default arm built the BATTERY
+/// menu under an indicator icon.
+fn is_status_menu_kind(kind: &str) -> bool {
+    matches!(kind, "wifi" | "bluetooth" | "sound" | "battery")
+}
+
 fn neighbour_menu(cur: usize, n: usize, delta: i32) -> usize {
     if n == 0 { return 0; }
     (cur as i32 + delta).rem_euclid(n as i32) as usize
@@ -1894,6 +1903,9 @@ impl Panel {
     /// v0.0.213: left-click on a status item opens its
     /// working dropdown (Wi-Fi/Bluetooth/Sound/Battery).
     fn open_status_menu(&mut self, kind: &str) {
+        if !is_status_menu_kind(kind) {
+            return;
+        }
         // Owner #14: from prewarmed SWR cache; timing logged
         // click-to-painted, not just show_dropdown's share.
         let started = std::time::Instant::now();
@@ -2647,7 +2659,7 @@ impl Panel {
     /// R10: status kinds in visual (left-to-right) order.
     /// status_rects is built right-to-left, so reverse it.
     fn status_kinds_visual(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.status_rects.iter().map(|(_, _, k)| k.clone()).collect();
+        let mut v: Vec<String> = self.status_rects.iter().map(|(_, _, k)| k.clone()).filter(|k| is_status_menu_kind(k)).collect();
         v.reverse();
         v.dedup();
         v
@@ -3982,6 +3994,16 @@ mod tests {
         }
         for a in ["page:sound", "settings", "quit-app", "slider:sound:10"] {
             assert!(!stay_open_action(a), "{}", a);
+        }
+    }
+
+    #[test]
+    fn sni_items_have_no_status_dropdown() {
+        for k in ["wifi", "bluetooth", "sound", "battery"] {
+            assert!(is_status_menu_kind(k), "{k}");
+        }
+        for k in ["sni:org.kde.StatusNotifierItem-1", "clock", ""] {
+            assert!(!is_status_menu_kind(k), "{k}");
         }
     }
 
