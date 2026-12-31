@@ -14,6 +14,29 @@ use x11rb::protocol::Event;
 use markhor_appkit::{Hits, Key};
 use markhor_theme::LiveTheme;
 
+/// R161: clamp a byte column to a char boundary
+/// (floor). Up/Down kept the byte column from a longer
+/// line, landing inside a multibyte char on the new
+/// line — the next insert/backspace panicked on a
+/// non-boundary slice.
+fn clamp_col(line: &str, col: usize) -> usize {
+    let mut c = col.min(line.len());
+    while c > 0 && !line.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+/// Next char boundary strictly after `col` (find-next
+/// start offset; col+1 split multibyte chars).
+fn next_boundary(line: &str, col: usize) -> usize {
+    let mut c = (col + 1).min(line.len());
+    while c < line.len() && !line.is_char_boundary(c) {
+        c += 1;
+    }
+    c
+}
+
 struct App {
     conn: markhor_x11::Conn,
     win: u32,
@@ -36,6 +59,9 @@ struct App {
     find_c: usize,
     panel: Option<markhor_appkit::OpenPanel>,
     panel_save: bool,
+    /// R161: New/Open with unsaved changes arms this;
+    /// repeating the same action discards.
+    pending_discard: Option<String>,
     dirty: bool,
 }
 
@@ -135,8 +161,9 @@ impl App {
     }
 
     fn insert_char(&mut self, c: char) {
+        self.pending_discard = None;
         let line = &mut self.lines[self.cur_line];
-        let col = self.cur_col.min(line.len());
+        let col = clamp_col(line, self.cur_col);
         line.insert(col, c);
         self.cur_col = col + c.len_utf8();
         self.dirty_doc = true;
@@ -152,13 +179,13 @@ impl App {
             let li = (self.cur_line + step) % total;
             let hay = self.lines[li].to_lowercase();
             let from = if step == 0 {
-                (self.cur_col + 1).min(hay.len())
+                next_boundary(&hay, self.cur_col)
             } else {
                 0
             };
             if let Some(pos) = hay[from..].find(&needle) {
                 self.cur_line = li;
-                self.cur_col = from + pos;
+                self.cur_col = clamp_col(&self.lines[li], from + pos);
                 self.status = format!("Found on line {}", li + 1);
                 self.dirty = true;
                 return;
@@ -169,6 +196,17 @@ impl App {
     }
 
     fn act(&mut self, action: &str) {
+        // R161: never silently discard unsaved work.
+        if matches!(action, "new" | "open") && self.dirty_doc
+            && self.pending_discard.as_deref() != Some(action) {
+            self.pending_discard = Some(action.to_string());
+            self.status = "Unsaved changes — repeat to discard, or Ctrl+S to save".into();
+            self.dirty = true;
+            return;
+        }
+        if matches!(action, "new" | "open") {
+            self.pending_discard = None;
+        }
         match action {
             "new" => {
                 self.lines = vec![String::new()];
@@ -195,7 +233,7 @@ impl App {
             a if a.starts_with("line:") => {
                 if let Ok(i) = a[5..].parse::<usize>() {
                     self.cur_line = i.min(self.lines.len() - 1);
-                    self.cur_col = self.cur_col.min(self.lines[self.cur_line].len());
+                    self.cur_col = clamp_col(&self.lines[self.cur_line], self.cur_col);
                 }
             }
             _ => {}
@@ -207,7 +245,7 @@ impl App {
         if ctrl {
             match key {
                 Key::Char('s') => self.save(),
-                Key::Char('o') => self.open_panel(false),
+                Key::Char('o') => self.act("open"),
                 Key::Char('n') => self.act("new"),
                 Key::Char('f') => {
                     self.find_open = true;
@@ -307,13 +345,13 @@ impl App {
             }
             Key::Up => {
                 self.cur_line = self.cur_line.saturating_sub(1);
-                self.cur_col = self.cur_col.min(self.lines[self.cur_line].len());
+                self.cur_col = clamp_col(&self.lines[self.cur_line], self.cur_col);
             }
             Key::Down => {
                 if self.cur_line + 1 < self.lines.len() {
                     self.cur_line += 1;
                 }
-                self.cur_col = self.cur_col.min(self.lines[self.cur_line].len());
+                self.cur_col = clamp_col(&self.lines[self.cur_line], self.cur_col);
             }
             Key::Home => self.cur_col = 0,
             Key::End => self.cur_col = self.lines[self.cur_line].len(),
@@ -582,6 +620,7 @@ fn main() {
         find_c: 0,
         panel: None,
         panel_save: false,
+        pending_discard: None,
         dirty: true,
     };
     if let Some(file) = args.get(1) {
@@ -716,5 +755,14 @@ mod tests {
         let lines = ["hello world", "hello again"];
         let words: usize = lines.iter().map(|l| l.split_whitespace().count()).sum();
         assert_eq!(words, 4);
+    }
+
+    #[test]
+    fn col_clamps_to_char_boundary() {
+        // "aé b": é is bytes 1..3.
+        assert_eq!(super::clamp_col("a\u{e9} b", 2), 1);
+        assert_eq!(super::clamp_col("a\u{e9} b", 99), 5);
+        assert_eq!(super::next_boundary("a\u{e9} b", 1), 3);
+        assert_eq!(super::next_boundary("abc", 2), 3);
     }
 }
