@@ -2285,7 +2285,7 @@ impl Weather {
                 meas("Loading…"), meas("°F"), 0, 0);
             markhor_render::draw_text_box(&ctx, px as f64, 16.0, (header.forecast_x - m.spacing_md - px).max(0) as f64, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &place.name, false);
             markhor_appkit::button(&ctx, &mut self.hits, header.refresh_x, 16, header.refresh_w, if self.loading { "Loading…" } else { "Refresh" }, false, "refresh", &m, &t);
-            markhor_appkit::button(&ctx, &mut self.hits, header.units_x, 16, header.units_w, if self.fahrenheit { "°F" } else { "°C" }, true, "units:toggle", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, header.units_x, 16, header.units_w, if self.fahrenheit { "°F" } else { "°C" }, false, "units:toggle" // R59 not a primary, &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, header.forecast_x, 16, header.forecast_w, "Forecast", !self.view_radar, "view:forecast", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, header.radar_x, 16, header.radar_w, "Radar", self.view_radar, "view:radar", &m, &t);
             if self.view_radar {

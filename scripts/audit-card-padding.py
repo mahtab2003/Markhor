@@ -209,4 +209,4 @@ if fails:
     sys.exit(1)
 print('CARD_PADDING_AUDIT_OK pad_floor=8 sizes=11,17 '
       'status_band=40/46 card_padding=16/19 modal_ctrl=24/30 '
-      'menu_inset=14 cc_gap=12 page_top=64')
+      'menu_inset=14 cc_gap=12 page_top=80')
