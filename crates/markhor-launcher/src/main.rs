@@ -216,6 +216,15 @@ fn spot_row_layout(pw: i32, m: &markhor_theme::Metrics) -> SpotRow {
 }
 
 /// Panel height for `n` result rows (content-sized, as before).
+/// R167: one Moonlight card width everywhere. Window
+/// sizing clamped the token to screen width while draw/
+/// scrollbar/wheel clamped to 4096, so on a small screen
+/// with a wide token the card drew wider than its
+/// window and the scrollbar sat off-card unreachable.
+fn spot_width(token: i32, screen_w: i32) -> i32 {
+    token.clamp(320, screen_w.max(320).min(4096))
+}
+
 fn spot_panel_height(n: i32, empty_note: bool, m: &markhor_theme::Metrics) -> i32 {
     if n > 0 {
         spot_first_row_y(m) + (n - 1) * spot_row_pitch(m)
@@ -1452,7 +1461,8 @@ impl Launcher {
         if !self.spot_scrollbar_shown(&m) {
             return false;
         }
-        let pw = m.spotlight_width.clamp(320, 4096);
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let pw = spot_width(m.spotlight_width, sw as i32);
         let Some(sb) = spot_scrollbar(pw, self.spot_results.len(), self.spot_scroll, &self.theme.metrics)
         else {
             return false;
@@ -1532,7 +1542,7 @@ impl Launcher {
         };
         self.spot_bg_gen = self.spot_bg_gen.wrapping_add(1);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let pw = self.theme.metrics.spotlight_width.clamp(320, sw as i32);
+        let pw = spot_width(self.theme.metrics.spotlight_width, sw as i32);
         self.spot_x = (sw as i32 - pw) / 2;
         self.spot_y = (sh as i32 - self.spot_h) / 3;
         // Item K1: spot_x/spot_y are the CARD's screen position;
@@ -1608,7 +1618,8 @@ impl Launcher {
         }
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
-        let pw = m.spotlight_width.clamp(320, 4096);
+        let (sw, _) = markhor_x11::screen_size(&self.conn, self.screen);
+        let pw = spot_width(m.spotlight_width, sw as i32);
         // Content-sized height (v0.0.7): macOS Moonlight hugs its
         // results instead of leaving a mostly-empty 460px panel.
         // v0.0.92: clamp here so a shorter result list
@@ -2068,7 +2079,7 @@ fn main() {
         AtomEnum::ATOM,
         &[atoms.net_wm_state_above],
     );
-    let spot_w = theme.metrics.spotlight_width.clamp(320, sw as i32);
+    let spot_w = spot_width(theme.metrics.spotlight_width, sw as i32);
     let mg0 = markhor_render::popup_margin(&theme.metrics);
     let spot_win = markhor_x11::create_argb_window(
         &conn,
@@ -2357,7 +2368,8 @@ fn main() {
                     // scroll_factor, clamped at both ends;
                     // wheel over the header/outside scrolls
                     // nothing (and never activates a row).
-                    let pw = launcher.theme.metrics.spotlight_width.clamp(320, 4096);
+                    let (sw, _) = markhor_x11::screen_size(&launcher.conn, launcher.screen);
+                    let pw = spot_width(launcher.theme.metrics.spotlight_width, sw as i32);
                     let track_h = (SPOT_VISIBLE - 1) * spot_row_pitch(&launcher.theme.metrics) + spot_row_h(&launcher.theme.metrics);
                     let over_results = x >= 0 && x < pw
                         && y >= spot_first_row_y(&launcher.theme.metrics)
@@ -3094,5 +3106,13 @@ mod tests {
         assert!((LP_CELL_W - LP_ICON) / 2 >= 24);
         assert!(LP_LABEL_GAP >= 8);
         assert!(LP_ICON_SLOT + LP_LABEL_GAP + 2 * 16 <= LP_CELL_H);
+    }
+
+    #[test]
+    fn spot_width_fits_small_screen() {
+        assert_eq!(super::spot_width(640, 1280), 640);
+        assert_eq!(super::spot_width(1000, 800), 800);
+        assert_eq!(super::spot_width(100, 800), 320);
+        assert_eq!(super::spot_width(1000, 300), 320);
     }
 }
