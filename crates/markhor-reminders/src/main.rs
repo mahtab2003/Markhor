@@ -97,6 +97,10 @@ impl RepeatUnit {
 struct Repeat {
     every: u32,
     unit: RepeatUnit,
+    /// R140: anchored day-of-month for month/year steps
+    /// (Jan 31 -> Feb 28 -> Mar 31, not Mar 28).
+    /// 0 = unset (old stores), falls back to due day.
+    anchor_day: u32,
 }
 
 /// "none" / "daily" / "weekly" / "monthly" / "yearly" /
@@ -115,12 +119,12 @@ fn repeat_label(repeat: Option<Repeat>) -> String {
 }
 
 /// One repeat step from `due`, keeping the time of day. Month
-/// and year steps clamp the day to the target month's length
-/// (Jan 31 -> Feb 28; Feb 29 -> Feb 28 next year). Clamping is
-/// not anchored, so a clamped date stays clamped on later
-/// steps (Feb 28 -> Mar 28).
+/// and year steps clamp the ANCHORED day to the target
+/// month's length (Jan 31 -> Feb 28 -> Mar 31; Feb 29 ->
+/// Feb 28 -> Feb 29 in the next leap year).
 fn advance_once(due: DateTime, repeat: Repeat) -> DateTime {
     let every = repeat.every.clamp(1, 999) as i64;
+    let anchor = if repeat.anchor_day > 0 { repeat.anchor_day } else { due.date.d };
     let date = match repeat.unit {
         RepeatUnit::Day | RepeatUnit::Week => {
             let days = if repeat.unit == RepeatUnit::Week {
@@ -141,7 +145,7 @@ fn advance_once(due: DateTime, repeat: Repeat) -> DateTime {
             markhor_appkit::Date {
                 y,
                 m,
-                d: due.date.d.min(markhor_appkit::days_in_month(y, m)),
+                d: anchor.min(markhor_appkit::days_in_month(y, m)),
             }
         }
         RepeatUnit::Year => {
@@ -149,7 +153,7 @@ fn advance_once(due: DateTime, repeat: Repeat) -> DateTime {
             markhor_appkit::Date {
                 y,
                 m: due.date.m,
-                d: due.date.d.min(markhor_appkit::days_in_month(y, due.date.m)),
+                d: anchor.min(markhor_appkit::days_in_month(y, due.date.m)),
             }
         }
     };
@@ -423,6 +427,8 @@ fn reminder_from_json(e: &serde_json::Value) -> Reminder {
             // step (panic in debug, wrap in release).
             every: every.clamp(1, 999) as u32,
             unit,
+            anchor_day: v.get("anchor_day").and_then(|n| n.as_u64())
+                .map(|n| n.clamp(0, 31) as u32).unwrap_or(0),
         })
     });
     Reminder {
@@ -471,6 +477,7 @@ fn reminder_to_json(r: &Reminder) -> serde_json::Value {
         "tags": r.tags,
         "repeat": r.repeat.map(|rep| serde_json::json!({
             "every": rep.every, "unit": rep.unit.as_str(),
+            "anchor_day": rep.anchor_day,
         })),
         "expanded": r.expanded,
     })
@@ -1555,6 +1562,7 @@ impl Rem {
         RepeatUnit::from_cycle_index(self.f_repeat_unit).map(|unit| Repeat {
             every: self.f_repeat_every.max(1),
             unit,
+            anchor_day: 0, // set from the due date in commit
         })
     }
 
@@ -1591,7 +1599,19 @@ impl Rem {
             }
         };
         let tags = parse_tags(&self.f_tags.text);
-        let repeat = self.form_repeat();
+        let mut repeat = self.form_repeat();
+        if let (Some(rep), Some(d)) = (&mut repeat, due) {
+            // Preserve an existing anchor when the due date
+            // is unchanged (editing a clamped Feb 28 must
+            // not re-anchor a Jan-31 monthly to the 28th).
+            let existing = self.selected.as_ref()
+                .and_then(|id| self.items.iter().find(|r| &r.id == id));
+            rep.anchor_day = match existing {
+                Some(r) if r.due == due && r.repeat.map(|x| x.anchor_day).unwrap_or(0) > 0 =>
+                    r.repeat.unwrap().anchor_day,
+                _ => d.date.d,
+            };
+        }
         if repeat.is_some() && due.is_none() {
             self.status = "Repeat needs a due date".into();
             return;
@@ -3634,6 +3654,9 @@ impl Rem {
                                 // Keep a custom interval when switching unit.
                                 every: r.repeat.map(|rep| rep.every).unwrap_or(1),
                                 unit: u,
+                                anchor_day: r.repeat.map(|rep| rep.anchor_day)
+                                    .filter(|a| *a > 0)
+                                    .unwrap_or_else(|| r.due.map(|d| d.date.d).unwrap_or(0)),
                             });
                             println!(
                                 "REMINDERS_REPEAT id={} repeat={}",
@@ -4201,7 +4224,7 @@ mod tests {
     }
 
     fn rep(every: u32, unit: RepeatUnit) -> Repeat {
-        Repeat { every, unit }
+        Repeat { every, unit, anchor_day: 0 }
     }
 
     fn sample() -> Reminder {
@@ -4276,6 +4299,20 @@ mod tests {
         assert_eq!(parse_tags("#Work #work,HOME"), vec!["work", "home"]);
         assert_eq!(parse_tags(""), Vec::<String>::new());
         assert_eq!(format_tags(&parse_tags("#a b")), "#a #b");
+    }
+
+    #[test]
+    fn r140_monthly_anchor_no_drift() {
+        let monthly31 = Repeat { every: 1, unit: RepeatUnit::Month, anchor_day: 31 };
+        let feb = advance_once(dt(2026, 1, 31, 9, 0), monthly31);
+        assert_eq!(feb, dt(2026, 2, 28, 9, 0));
+        assert_eq!(advance_once(feb, monthly31), dt(2026, 3, 31, 9, 0),
+            "anchored: back to the 31st, not stuck on the 28th");
+        let yearly29 = Repeat { every: 1, unit: RepeatUnit::Year, anchor_day: 29 };
+        let y25 = advance_once(dt(2024, 2, 29, 9, 0), yearly29);
+        assert_eq!(y25, dt(2025, 2, 28, 9, 0));
+        assert_eq!(advance_once(advance_once(advance_once(y25, yearly29), yearly29), yearly29),
+            dt(2028, 2, 29, 9, 0), "leap day returns");
     }
 
     #[test]
