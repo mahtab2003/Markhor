@@ -65,7 +65,7 @@ pub fn mime_icon_candidates(ext: &str) -> &'static [&'static str] {
         "pdf" => &["application-pdf"],
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" =>
             &["image-x-generic", "image", "photos"],
-        "mp3" | "flac" | "ogg" | "wav" | "m4a" => &["audio-x-generic", "audio"],
+        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" | "aac" => &["audio-x-generic", "application-audio", "audio", "music"],
         "mp4" | "mkv" | "webm" | "mov" | "avi" => &["video-x-generic", "video"],
         "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "deb" | "iso" =>
             &["application-zip", "package-x-generic", "archive"],
@@ -76,6 +76,7 @@ pub fn mime_icon_candidates(ext: &str) -> &'static [&'static str] {
             &["application-vnd.oasis.opendocument.text", "text"],
         "xls" | "xlsx" | "ods" | "csv" =>
             &["application-vnd.oasis.opendocument.spreadsheet", "text"],
+        "appimage" | "deb" | "rpm" | "" => &["application-x-executable", "package-x-generic", "text-x-generic"],
         _ => &["text-x-generic", "text"],
     }
 }
@@ -1525,7 +1526,29 @@ impl OpenPanel {
         t: &Theme,
     ) {
         if entry.is_dir {
-            // Folder glyph: tab + body, accent-tinted.
+            // R53: proper pack folder icon first (owner:
+            // file-open modal icons ugly — hand-drawn glyph).
+            {
+                let icons = self.icons.get_or_insert_with(||
+                    markhor_render::IconCache::new(&t.icon_theme));
+                for cand in ["folder", "inode-directory", "folder-open"] {
+                    if icons.lookup(cand).is_some() {
+                        let size = (r.2.min(r.3)) as f64;
+                        let _ = ctx.save();
+                        if dim < 1.0 { ctx.push_group(); }
+                        icons.draw_icon(ctx, cand, "",
+                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
+                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
+                        if dim < 1.0 {
+                            let _ = ctx.pop_group_to_source();
+                            let _ = ctx.paint_with_alpha(dim);
+                        }
+                        let _ = ctx.restore();
+                        return;
+                    }
+                }
+            }
+            // Folder glyph fallback: tab + body, accent-tinted.
             let col = t.colors.c(&t.colors.accent).with_alpha(0.75 * dim);
             let tab_w = (r.2 as f64 * 0.45).min(36.0);
             markhor_render::fill_rounded(

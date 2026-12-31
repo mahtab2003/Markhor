@@ -2593,7 +2593,16 @@ impl Music {
             .unwrap_or(0);
         let raw = cur as i32 + delta;
         if auto && raw >= tracks.len() as i32 && self.repeat != 1 {
-            self.status = "Finished".into();
+            // R53 end-state reset (owner: end-of-song play
+            // button stuck, can't interact): current was
+            // restored for the advance decision and never
+            // cleared, so the bar showed pause forever and
+            // toggle_pause had no child to signal. Clear to
+            // a clean stopped state; play replays selection.
+            self.player.current = None;
+            self.player.paused = false;
+            *self.player.state.lock().unwrap() = (0.0, 0.0);
+            self.status = "Finished \u{2014} press play to replay".into();
             println!("MUSIC_FINISHED");
             return;
         }
@@ -3297,7 +3306,7 @@ impl Music {
             let idle = markhor_appkit::ControlState {
                 disabled: self.player.current.is_none(), ..Default::default() };
             markhor_appkit::button_state(&ctx, &mut self.hits, bx, ty, lines.prev_w, "|‹", false, "prev", idle, &m, &t);
-            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" }, self.player.current.is_some(), "playpause", idle, &m, &t);
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" }, self.player.current.is_some() || self.selected.is_some() || !self.library.is_empty(), "playpause", idle, &m, &t); // R53 replayable
             markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + 2 * m.spacing_sm, ty, lines.next_w, "›|", false, "next", idle, &m, &t);
             markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + lines.next_w + 3 * m.spacing_sm, ty, lines.stop_w, "Stop", false, "stop", idle, &m, &t);
             // v0.0.146: the row follows the derived
@@ -4239,6 +4248,7 @@ println!("MUSIC_READY tracks={} backend={}", app.library.len(), if app.player.ba
                 let ran = app.player.started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(99.0);
                 let (pos, dur) = *app.player.state.lock().unwrap();
                 if !app.player.last_exit_ok || (ran < 1.5 && dur > 3.0 && pos < 1.0) {
+                    *app.player.state.lock().unwrap() = (0.0, 0.0);
                     app.status = "Playback failed \u{2014} no audio output or unsupported codec".into();
                     println!("MUSIC_PLAYBACK_FAILED ran={:.2} pos={:.1} dur={:.1} ok={}", ran, pos, dur, app.player.last_exit_ok);
                     app.draw();
