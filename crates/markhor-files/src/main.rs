@@ -2454,10 +2454,7 @@ impl TabState {
         } else if self.in_trash {
             TRASH_PLACE.to_string()
         } else {
-            self.dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| self.dir.to_string_lossy().to_string())
+            display_name(&self.dir)
         }
     }
     fn display_path(&self) -> String {
@@ -3066,6 +3063,20 @@ fn fill_rect(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64, c: Rgba) {
     markhor_render::set(ctx, c);
     ctx.rectangle(x, y, w, h);
     let _ = ctx.fill();
+}
+
+/// R67: human display name for a folder — the home
+/// directory is "Home", never its raw basename
+/// (screenshot: title/tab/breadcrumb/search all showed
+/// the capture-home temp name; a real home showed the
+/// bare username with no context).
+fn display_name(path: &std::path::Path) -> String {
+    if path == home() {
+        return "Home".to_string();
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
 fn home() -> PathBuf {
@@ -5575,14 +5586,8 @@ impl Files {
             "Trash".to_string()
         } else if let Some(name) = &self.smart_active {
             name.clone()
-        } else if self.dir == home() {
-            // Minder shows the account name at home.
-            self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Home".into())
         } else {
-            self.dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| self.dir.to_string_lossy().to_string())
+            display_name(&self.dir)
         };
         if title != self.last_title {
             self.last_title = title.clone();
@@ -7188,7 +7193,12 @@ impl Files {
                     if i + 1 < comps.len() && !acc.ends_with('/') {
                         acc.push('/');
                     }
-                    let label = if comp.is_empty() { "/" } else { comp.as_str() };
+                    let home_label;
+                    let label = if comp.is_empty() { "/" }
+                        else if std::path::Path::new(acc.trim_end_matches('/')) == home() {
+                            home_label = "Home".to_string();
+                            home_label.as_str()
+                        } else { comp.as_str() };
                     let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, label);
                     // v0.0.149: a long final component
                     // ellipsises before the view
@@ -7322,7 +7332,7 @@ impl Files {
                     markhor_render::fill_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::stroke_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, if self.search_focus { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) }, 1.0);
                     if self.search_text.is_empty() && !self.search_focus {
-                        let folder = self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".into());
+                        let folder = display_name(&self.dir);
                         let placeholder = if self.search_everywhere { "Search Everywhere".to_string() } else { format!("Search {}", folder) };
                         markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &placeholder, false);
                     } else {

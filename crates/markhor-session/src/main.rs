@@ -1601,20 +1601,42 @@ fn main() {
     {
         let dir = markhor_core::config_dir().join("session-config");
         let _ = std::fs::create_dir_all(&dir);
+        // R67: kept identical to packaging/markhor-mimeapps.list
+        // (session copy had drifted: no wav/quicktime/executable,
+        // no text/image/video long tail — those fell through to
+        // foreign defaults, e.g. Chrome search).
         let _ = std::fs::write(dir.join("mimeapps.list"),
             "[Default Applications]\n\
              inode/directory=markhor-files.desktop\n\
              audio/mpeg=markhor-music.desktop\n\
              audio/flac=markhor-music.desktop\n\
              audio/ogg=markhor-music.desktop\n\
+             audio/wav=markhor-music.desktop\n\
+             audio/mp4=markhor-music.desktop\n\
+             audio/x-m4a=markhor-music.desktop\n\
+             audio/aac=markhor-music.desktop\n\
+             audio/opus=markhor-music.desktop\n\
              video/mp4=markhor-player.desktop\n\
              video/x-matroska=markhor-player.desktop\n\
              video/webm=markhor-player.desktop\n\
+             video/quicktime=markhor-player.desktop\n\
+             video/x-msvideo=markhor-player.desktop\n\
+             video/mpeg=markhor-player.desktop\n\
+             video/x-m4v=markhor-player.desktop\n\
              image/png=markhor-preview.desktop\n\
              image/jpeg=markhor-preview.desktop\n\
+             image/gif=markhor-preview.desktop\n\
+             image/webp=markhor-preview.desktop\n\
+             image/svg+xml=markhor-preview.desktop\n\
+             image/tiff=markhor-preview.desktop\n\
+             image/bmp=markhor-preview.desktop\n\
              application/pdf=markhor-preview.desktop\n\
+             text/plain=markhor-preview.desktop\n\
              application/vnd.debian.binary-package=markhor-store.desktop\n\
-             application/x-deb=markhor-store.desktop\n");
+             application/x-deb=markhor-store.desktop\n\
+             application/x-executable=markhor-files.desktop\n\
+             application/vnd.appimage=markhor-files.desktop\n\
+             ");
         let prev = std::env::var("XDG_CONFIG_DIRS")
             .unwrap_or_else(|_| "/etc/xdg".into());
         std::env::set_var("XDG_CONFIG_DIRS",
