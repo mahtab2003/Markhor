@@ -1726,6 +1726,80 @@ fn draw_logo_file(ctx: &Context, x: f64, y: f64, size: f64, name: &str, tint: Op
 /// JPEG needed ImageMagick `convert` on Apply (and a
 /// Photos-set JPEG never rendered at all). Returns a
 /// premultiplied ARgb32 surface like load_png_surface.
+/// R136: EXIF orientation (JPEG APP1) — phone portrait
+/// photos store landscape pixels + orientation 6/8 and
+/// displayed sideways everywhere (Photos, Preview,
+/// wallpaper, thumbnails). Parse tag 0x0112 from IFD0.
+/// Pure over the file head for tests.
+pub fn exif_orientation(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return None; // SOS/EOI: metadata is over
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > bytes.len() {
+            return None;
+        }
+        let seg = &bytes[i + 4..i + 2 + len];
+        if marker == 0xE1 && seg.starts_with(b"Exif\0\0") {
+            return tiff_orientation(&seg[6..]);
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+fn tiff_orientation(t: &[u8]) -> Option<u16> {
+    if t.len() < 8 {
+        return None;
+    }
+    let le = match &t[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16at = |o: usize| -> Option<u16> {
+        let b = t.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32at = |o: usize| -> Option<u32> {
+        let b = t.get(o..o + 4)?;
+        Some(if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    if u16at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32at(4)? as usize;
+    let count = u16at(ifd)? as usize;
+    for n in 0..count.min(512) {
+        let e = ifd + 2 + n * 12;
+        if u16at(e)? == 0x0112 {
+            // SHORT, count 1: value sits in the first
+            // two bytes of the 4-byte value field.
+            let v = u16at(e + 8)?;
+            return (1..=8).contains(&v).then_some(v);
+        }
+    }
+    None
+}
+
+fn exif_orientation_of(path: &std::path::Path) -> Option<u16> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 262_144];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    exif_orientation(&buf)
+}
+
 pub fn load_image_surface(path: &std::path::Path) -> Option<ImageSurface> {
     let ext = path
         .extension()
@@ -1743,6 +1817,18 @@ pub fn load_image_surface(path: &std::path::Path) -> Option<ImageSurface> {
         }
     }
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    // R136: apply EXIF orientation so the surface is
+    // the photo as taken, not as stored.
+    let img = match exif_orientation_of(path) {
+        Some(2) => img.fliph(),
+        Some(3) => img.rotate180(),
+        Some(4) => img.flipv(),
+        Some(5) => img.rotate90().fliph(),
+        Some(6) => img.rotate90(),
+        Some(7) => img.rotate270().fliph(),
+        Some(8) => img.rotate270(),
+        _ => img,
+    };
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as i32, rgba.height() as i32);
     if w < 1 || h < 1 || w > 16384 || h > 16384 {
@@ -1774,6 +1860,15 @@ pub fn load_image_surface(path: &std::path::Path) -> Option<ImageSurface> {
 /// falls back to the same path). For preview captions
 /// and the open panel's preview pane.
 pub fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    let dims = image_dimensions_stored(path)?;
+    // R136: report displayed dimensions (EXIF 5-8 transpose).
+    Some(match exif_orientation_of(path) {
+        Some(5..=8) => (dims.1, dims.0),
+        _ => dims,
+    })
+}
+
+fn image_dimensions_stored(path: &std::path::Path) -> Option<(u32, u32)> {
     image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -4955,6 +5050,31 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r136_exif_orientation_parse() {
+        // Minimal JPEG: SOI, APP1 Exif (little-endian TIFF,
+        // IFD0 with one Orientation=6 entry), SOS.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22];
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(b"II*\0\x08\0\0\0"); // LE, magic, IFD at 8
+        jpg.extend_from_slice(&[0x01, 0x00]); // 1 entry
+        jpg.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]);
+        jpg.extend_from_slice(&[0, 0, 0, 0]);
+        jpg.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(exif_orientation(&jpg), Some(6));
+        // Big-endian variant, orientation 3.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22];
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(b"MM\0*\0\0\0\x08");
+        jpg.extend_from_slice(&[0x00, 0x01]);
+        jpg.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00]);
+        jpg.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(exif_orientation(&jpg), Some(3));
+        assert_eq!(exif_orientation(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(exif_orientation(&[0xFF, 0xD8, 0xFF, 0xDA]), None);
+        assert_eq!(exif_orientation(&[]), None);
+    }
 
     #[test]
     fn contain_rect_preserves_aspect_never_stretches() {
