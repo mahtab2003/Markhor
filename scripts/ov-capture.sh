@@ -15,11 +15,11 @@
 set -e
 OUT=$1; W=${2:-1280}; H=${3:-800}
 cd "$(dirname "$0")/.."
-OV=$(xprop -root _MARKHOR_COMPOSITOR_OVERLAY | grep -o "0x[0-9a-f]*" | head -1)
-[ -n "$OV" ] || { echo "OV_CAPTURE_FAIL: no compositor overlay"; exit 1; }
 RAW=$(mktemp "${TMPDIR:-/tmp}/ov-capture.XXXXXX.rgb")
 trap 'rm -f "$RAW"' EXIT
-OV_ID="$OV" OV_W=$W OV_H=$H OV_OUT="$RAW" \
+# R81: ovdump resolves _MARKHOR_COMPOSITOR_OVERLAY itself;
+# no xprop dependency in minimal proof environments.
+OV_W=$W OV_H=$H OV_OUT="$RAW" \
     target/debug/examples/ovdump >/dev/null
 python3 -c "
 from PIL import Image

@@ -112,11 +112,11 @@ for b in markhor markhor-session markhor-wm markhor-panel markhor-dock markhor-l
          markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot \
          markhor-contacts markhor-stickies markhor-maps markhor-podcasts markhor-voicememos \
          markhor-fonts markhor-player markhor-polkit-agent markhor-portal \
-         markhor-secrets markhor-greeter markhor-clipboard markhor-welcome; do
+         markhor-secrets markhor-greeter markhor-clipboard markhor-welcome markhor-terminal; do
     install -m 0755 "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 # Multi-arch guard: every staged ELF must really be $ARCH.
-# (markhor-terminal below is a shell script, checked by eye.)
+# R81: markhor-terminal is an own binary in the list above.
 if command -v readelf >/dev/null; then
     for f in "$STAGE"/usr/bin/markhor*; do
         machine=$(readelf -h "$f" 2>/dev/null | sed -n 's/.*Machine:[[:space:]]*//p')
@@ -155,7 +155,6 @@ install -m 0644 assets/sounds/*.wav "$STAGE/usr/share/markhor/sounds/"
 mkdir -p "$STAGE/usr/share/markhor/terminal" "$STAGE/usr/share/markhor/shell"
 install -m 0644 assets/terminal/pro.terminalrc assets/terminal/basic.terminalrc assets/terminal/markhor.tmux.conf "$STAGE/usr/share/markhor/terminal/"
 install -m 0644 assets/shell/markhor.bashrc assets/shell/.zshrc "$STAGE/usr/share/markhor/shell/"
-install -m 0755 assets/terminal/markhor-terminal "$STAGE/usr/bin/markhor-terminal"
 cp -r assets/icons/WhiteSur "$STAGE/usr/share/markhor/icons/WhiteSur"
 cp -r assets/icons/MacTahoe "$STAGE/usr/share/markhor/icons/MacTahoe"
 # Original Markhor-drawn brand tiles (v0.0.37): resolver searches

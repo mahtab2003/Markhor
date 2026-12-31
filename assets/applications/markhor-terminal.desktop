@@ -1,19 +1,19 @@
 [Desktop Entry]
 Type=Application
 Name=Terminal
-Comment=Mac-styled terminal (xfce4-terminal)
+Comment=Markhor Terminal
 Exec=markhor-terminal %f
 Icon=markhor-terminal
 Terminal=false
 Categories=System;TerminalEmulator;
 MimeType=inode/directory;
-StartupWMClass=xfce4-terminal
+StartupWMClass=markhor-terminal
 Actions=SplitHorizontal;SplitVertical;
 
 [Desktop Action SplitHorizontal]
-Name=New Split Pane (Side by Side)
+Name=New Tab
 Exec=markhor-terminal --split
 
 [Desktop Action SplitVertical]
-Name=New Split Pane (Stacked)
+Name=New Tab (Stacked)
 Exec=markhor-terminal --split-vertical

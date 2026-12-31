@@ -1277,6 +1277,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-terminal"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "libc",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-theme"
 version = "0.1.4"
 dependencies = [
