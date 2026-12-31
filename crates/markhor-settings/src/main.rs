@@ -13214,7 +13214,11 @@ let mut bx = x;
             Some(on) => {
                 self.switch_row(ctx, x, y, "Wi-Fi", on,
                     "host:wifi-toggle", m, t);
-                self.button(ctx, x + cw - 110, y, 110, "Rescan",
+                // R106: Rescan sat at cw-110..cw, painting
+                // OVER the switch (switch column is cw-38) —
+                // the Wi-Fi power toggle was invisible and
+                // unclickable. Rescan goes left of the switch.
+                self.button(ctx, x + cw - 38 - m.spacing_sm - 110, y, 110, "Rescan",
                     false, "host:wifi-rescan", m, t);
                 y += pitch;
             }
