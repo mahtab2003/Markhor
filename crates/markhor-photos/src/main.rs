@@ -1601,7 +1601,15 @@ fn grid_header_layout(gx: i32, search_x: i32, title_w: f64, items_w: f64, gap: i
     // label would leave the title no readable box,
     // the label yields (bound 0 at the field) and
     // the title ellipsises into the whole span.
-    let reserve = if ((search_x - gx) as f64 - items_w - 2.0 * gap as f64) < 60.0 {
+    // R146: at large text the title itself ("Photos"
+    // at font 17) ellipsised to "Phot..." while the
+    // items label kept its reserve. If the title fits
+    // the whole span but not span-minus-items, the
+    // label yields and the title paints whole.
+    let span = (search_x - gap - gx) as f64;
+    let reserve = if ((search_x - gx) as f64 - items_w - 2.0 * gap as f64) < 60.0
+        || (title_w > span - items_w - gap as f64 && title_w <= span)
+    {
         0.0
     } else { items_w + gap as f64 };
     let title_max = ((search_x - gap) as f64 - reserve - gx as f64).max(0.0);
@@ -6113,6 +6121,10 @@ mod tests {
         // Very long title: ellipsised into the width
         // left after reserving label + gaps, label
         // ends a gap before the search field.
+        // R146: title fits span, not span-minus-items:
+        // items yields, title whole.
+        let (max, _x) = grid_header_layout(292, 512, 200.0, 70.0, 12);
+        assert!(max >= 200.0, "title_max {max}");
         let (max, x) = grid_header_layout(232, 624, 900.0, 48.0, 12);
         assert_eq!(max, 624.0 - 12.0 - 48.0 - 12.0 - 232.0);
         assert_eq!(x, 232.0 + max + 12.0);
