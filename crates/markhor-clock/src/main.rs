@@ -302,7 +302,35 @@ fn parse_alarm_time(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Fire any alarm due this minute. Returns how many fired.
+/// R139: an alarm is due in its minute and for a
+/// 60-minute grace after it (machine asleep / check
+/// ran late) — before, missing the exact minute meant
+/// no alarm that day. Pure for tests.
+fn alarm_due(a: &Alarm, now_h: u32, now_mi: u32, today: &str, wd: u32) -> bool {
+    if !a.enabled || a.fired_date == today {
+        return false;
+    }
+    if !(a.repeat.is_empty() || a.repeat.contains(&wd)) {
+        return false;
+    }
+    let alarm_min = (a.time.0 * 60 + a.time.1) as i64;
+    let now_min = (now_h * 60 + now_mi) as i64;
+    (0..=60).contains(&(now_min - alarm_min))
+}
+
+/// fired_date to store on create/edit: an alarm set for
+/// a time already past today must not fire at once
+/// inside the grace window; it starts tomorrow.
+fn initial_fired_date(time: (u32, u32)) -> String {
+    let now = markhor_appkit::now_local();
+    if (time.0 * 60 + time.1) <= (now.h * 60 + now.mi) {
+        fmt_date(&now.date)
+    } else {
+        String::new()
+    }
+}
+
+/// Fire any alarm due (with grace). Returns how many fired.
 fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
     let now = markhor_appkit::now_local();
     let today = fmt_date(&now.date);
@@ -313,8 +341,7 @@ fn fire_due_alarms(alarms: &mut Vec<Alarm>) -> usize {
         let snoozed_due = a.enabled
             && a.snooze_until > 0
             && markhor_appkit::now_unix() >= a.snooze_until;
-        let due = a.enabled && a.time == (now.h, now.mi) && a.fired_date != today
-            && (a.repeat.is_empty() || a.repeat.contains(&wd));
+        let due = alarm_due(a, now.h, now.mi, &today, wd);
         if due || snoozed_due {
             if markhor_appkit::notify("markhor-clock", &a.label, &format!("Alarm — {} (Snooze/Dismiss in Clock)", alarm_time_text(a.time.0, a.time.1)), "preferences-system-time") {
                 play_sound(&a.sound.clone());
@@ -2381,7 +2408,7 @@ impl Clock {
                                 a.label = label;
                                 a.repeat = self.form_repeat.clone();
                                 a.sound = self.form_sound.clone();
-                                a.fired_date = String::new();
+                                a.fired_date = initial_fired_date(time);
                             }
                             save_state(&self.cities, &self.alarms, self.timer_total.as_secs());
                             self.status = "Alarm updated".into();
@@ -2392,7 +2419,7 @@ impl Clock {
                                 time,
                                 label,
                                 enabled: true,
-                                fired_date: String::new(),
+                                fired_date: initial_fired_date(time),
                                 repeat: self.form_repeat.clone(),
                                 sound: self.form_sound.clone(),
                                 snooze_until: 0,
@@ -3021,6 +3048,22 @@ println!("CLOCK_READY cities={} alarms={}", app.cities.len(), app.alarms.len());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r139_alarm_grace_window() {
+        let mk = |repeat: Vec<u32>| Alarm {
+            id: "a".into(), time: (7, 30), label: "Alarm".into(), enabled: true,
+            fired_date: String::new(), repeat, sound: "Default".into(), snooze_until: 0,
+        };
+        assert!(alarm_due(&mk(vec![]), 7, 30, "2027-01-01", 4), "exact minute");
+        assert!(alarm_due(&mk(vec![]), 8, 15, "2027-01-01", 4), "45 min late still fires");
+        assert!(!alarm_due(&mk(vec![]), 8, 31, "2027-01-01", 4), "past grace");
+        assert!(!alarm_due(&mk(vec![]), 7, 29, "2027-01-01", 4), "not yet");
+        assert!(!alarm_due(&mk(vec![0]), 7, 30, "2027-01-01", 4), "wrong weekday");
+        let mut fired = mk(vec![]);
+        fired.fired_date = "2027-01-01".into();
+        assert!(!alarm_due(&fired, 7, 45, "2027-01-01", 4), "already fired today");
+    }
 
     #[test]
     fn tz_offset_math() {
