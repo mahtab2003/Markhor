@@ -2191,7 +2191,7 @@ struct Files {
     focused: Option<String>,
     last_click: (u64, i32, i32),
     hits: Vec<Hit>,
-    thumb_cache: std::collections::HashMap<(PathBuf, i32), Option<cairo::ImageSurface>>,
+    thumb_cache: std::collections::HashMap<(PathBuf, i32, u128, u64), Option<cairo::ImageSurface>>, // R113 key incl. mtime+size
     /// Icon-grid scroll state (v0.0.8 scroll tokens): current and
     /// target pixel offsets (smooth scrolling eases between them),
     /// when the last wheel step happened (for the "when-scrolling"
@@ -5530,7 +5530,16 @@ impl Files {
     /// covers grid (<=96) and gallery strip at 2x+ for
     /// crispness; Quick Peek/gallery preview ask for 1024.
     fn thumbnail_sized(&mut self, path: &Path, px: i32) -> Option<cairo::ImageSurface> {
-        let key = (path.to_path_buf(), px);
+        // R113: key includes mtime+size — an edited image
+        // (rotate/crop changes aspect too) served the stale
+        // thumbnail until restart. One stat per visible row
+        // on draw; scene caching bounds redraws.
+        let meta = std::fs::metadata(path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos()).unwrap_or(0);
+        let size = meta.map(|m| m.len()).unwrap_or(0);
+        let key = (path.to_path_buf(), px, mtime, size);
         if let Some(c) = self.thumb_cache.get(&key) {
             return c.clone();
         }
@@ -5539,9 +5548,10 @@ impl Files {
         } else {
             None
         };
-        if self.thumb_cache.len() < 200 {
-            self.thumb_cache.insert(key, result.clone());
+        if self.thumb_cache.len() >= 200 {
+            self.thumb_cache.clear();
         }
+        self.thumb_cache.insert(key, result.clone());
         result
     }
 
