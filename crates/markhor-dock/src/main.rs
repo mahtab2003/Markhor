@@ -631,6 +631,16 @@ fn theme_cursor_name(dock: &Dock) -> String {
     dock.theme.theme.cursor_theme.clone()
 }
 
+/// R153: resolve a Dock menu's target by identity, not
+/// index. Items rebuild while a menu is open (client-list
+/// change, trash poll, config reload), so a stored index
+/// could point at a different app by the time Quit /
+/// unpin / Open is clicked.
+fn resolve_menu_index(items: &[(String, Option<String>)],
+                      key: &(String, Option<String>)) -> Option<usize> {
+    items.iter().position(|(id, file)| id == &key.0 && file == &key.1)
+}
+
 fn pin_spec(id: &str) -> Option<DockItem> {
     let item = |label: &str, icon: &str, exec: Option<Vec<String>>, action: Option<&str>| DockItem {
         id: id.to_string(),
@@ -754,9 +764,10 @@ struct Dock {
     icons: markhor_render::IconCache,
     cursors: markhor_x11::CursorTheme,
     items: Vec<DockItem>,
-    /// Item I1: shared context menu + the dock item it belongs to.
+    /// Item I1: shared context menu + the dock item it
+    /// belongs to, by identity (id, file) — R153.
     menu: markhor_appkit::ContextMenu,
-    menu_item: Option<usize>,
+    menu_item: Option<(String, Option<String>)>,
     hits: Vec<(i32, i32, usize)>, // x, width, item index (from last draw)
     pointer_x: i32,               // -1 when outside
     hover: i32,                   // item index or -1
@@ -3199,7 +3210,7 @@ impl Dock {
         }
         if let Some(path) = &item.file {
             let _ = path;
-            self.menu_item = Some(idx);
+            self.menu_item = Some((item.id.clone(), item.file.clone()));
             self.open_menu_above(Some(idx), root_x, vec![
                 markhor_appkit::MenuItem::new("Open", "open"),
                 markhor_appkit::MenuItem::new("Remove from Dock", "remove-file"),
@@ -3249,7 +3260,7 @@ impl Dock {
             // polite Quit (which stays WM_DELETE-only).
             items.push(markhor_appkit::MenuItem::new("Force Quit", "force-quit"));
         }
-        self.menu_item = Some(idx);
+        self.menu_item = Some((item.id.clone(), item.file.clone()));
         // Anchored directly above the icon (2026-12-19: the
         // fixed click_y-190 estimate floated short menus
         // ~100 px above the Dock, owner screenshot).
@@ -3288,10 +3299,18 @@ impl Dock {
         }
         items.push(markhor_appkit::MenuItem::separator());
         items.push(markhor_appkit::MenuItem::new("Open Downloads Folder", "stack-folder"));
-        self.menu_item = Some(idx);
+        self.menu_item = self.items.get(idx)
+            .map(|it| (it.id.clone(), it.file.clone()));
         let cx = self.item_center_root(idx);
         self.open_menu_above(Some(idx), cx, items);
         println!("DOCK_STACK_OPEN entries={}", entries.len());
+    }
+
+    fn menu_item_index(&self) -> Option<usize> {
+        let key = self.menu_item.as_ref()?;
+        let keys: Vec<(String, Option<String>)> = self.items.iter()
+            .map(|it| (it.id.clone(), it.file.clone())).collect();
+        resolve_menu_index(&keys, key)
     }
 
     fn menu_action(&mut self, action: &str) {
@@ -3351,7 +3370,7 @@ impl Dock {
                 return;
             }
             "app-expose" => {
-                if let Some(idx) = self.menu_item {
+                if let Some(idx) = self.menu_item_index() {
                     if let Some(item) = self.items.get(idx).cloned() {
                         if let Some(w) = self.app_windows(&item).first().copied() {
                             let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "app-expose", "window": w}));
@@ -3362,7 +3381,7 @@ impl Dock {
                 return;
             }
             "remove-file" => {
-                if let Some(idx) = self.menu_item {
+                if let Some(idx) = self.menu_item_index() {
                     if let Some(item) = self.items.get(idx).cloned() {
                         if let Some(path) = &item.file {
                             self.cfg.files.retain(|f| f != path);
@@ -3377,7 +3396,7 @@ impl Dock {
             }
             _ => {}
         }
-        let Some(idx) = self.menu_item else { return };
+        let Some(idx) = self.menu_item_index() else { return };
         let Some(item) = self.items.get(idx).cloned() else { return };
         match action {
             "open" => self.activate_or_launch(idx, false),
@@ -5379,5 +5398,21 @@ mod tests {
         assert_eq!(force_quit_pgid(100, 100, 100, 100), None, "never self");
         assert_eq!(force_quit_pgid(500, 100, 100, 100), None, "never own group");
         assert_eq!(force_quit_pgid(0, -1, 100, 100), None, "no pid, no kill");
+    }
+
+    #[test]
+    fn menu_target_resolves_by_identity_not_index() {
+        let items = vec![
+            ("files".to_string(), None),
+            ("notes".to_string(), None),
+            ("file".to_string(), Some("/home/alex/a.txt".to_string())),
+        ];
+        assert_eq!(resolve_menu_index(&items, &("notes".into(), None)), Some(1));
+        // After a rebuild drops "files", notes shifts to 0;
+        // identity still finds notes, never the neighbour.
+        assert_eq!(resolve_menu_index(&items[1..], &("notes".into(), None)), Some(0));
+        assert_eq!(resolve_menu_index(&items, &("gone".into(), None)), None);
+        assert_eq!(resolve_menu_index(&items,
+            &("file".into(), Some("/home/alex/b.txt".into()))), None);
     }
 }
