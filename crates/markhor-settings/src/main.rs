@@ -20166,7 +20166,7 @@ let mut bx = x;
         } else if action.starts_with("vis:translucency:") {
             let cur = Theme::load().metrics().translucency_alpha;
             let next = ((cur + if action.ends_with('+') { 0.05 } else { -0.05 })
-                .clamp(0.55, 1.0) * 100.0).round() / 100.0; // R108 contrast floor
+                .clamp(0.80, 1.0) * 100.0).round() / 100.0; // R120 contrast floor
             self.metrics_override_set("translucency_alpha", serde_json::json!(next));
             self.status = if Theme::load().metrics().reduce_transparency {
                 format!("Translucency {}% — Reduce Transparency is on,                          so surfaces stay opaque until it is off",
@@ -21604,7 +21604,7 @@ const TE_METRICS: &[(&str, &str, f64, f64, f64, bool)] = &[
     ("banner_width", "Banner width", 260.0, 520.0, 10.0, false),
     ("auth_sheet_width", "Authentication sheet width", 320.0, 560.0, 4.0, false),
     ("auth_icon_size", "Authentication icon size", 32.0, 72.0, 2.0, false),
-    ("translucency_alpha", "Frosted tint opacity", 0.55, 1.0, 0.01, true),
+    ("translucency_alpha", "Frosted tint opacity", 0.80, 1.0, 0.01, true),
     ("shadow_alpha", "Shadow opacity", 0.0, 0.3, 0.01, true),
     ("shadow_radius", "Shadow radius", 0.0, 20.0, 2.0, false),
 ];

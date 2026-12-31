@@ -1610,11 +1610,13 @@ impl Metrics {
     pub fn effective_translucency_alpha(&self) -> f64 {
         if self.reduce_transparency { 1.0 }
         else if self.translucency_alpha.is_finite() {
-            // R108 contrast floor: frosted popups (Control
-            // Hub, Moonlight, Notice Center) paint text over
-            // this tint; at the old 0.30 slider floor a dark
-            // card over a bright blur left white ink ~2:1.
-            self.translucency_alpha.clamp(0.55, 1.0)
+            // R108/R120 contrast floor: frosted popups
+            // (Control Hub, Moonlight, Notice Center) paint
+            // secondary text over this tint; dark sweep
+            // measured the bright moon blur washing Sound
+            // tile secondary ink at 0.72. Floor 0.80, same
+            // bound popup_card_alpha already proved.
+            self.translucency_alpha.clamp(0.80, 1.0)
         } else { 0.72 }
     }
 
@@ -3468,9 +3470,9 @@ mod tests {
         let mut m = Metrics::default();
         assert!(!m.reduce_transparency && !m.increase_contrast
             && !m.differentiate_without_colour);
-        assert_eq!(m.effective_translucency_alpha(), 0.72);
+        assert_eq!(m.effective_translucency_alpha(), 0.80); // default 0.72 floored
         m.translucency_alpha = 0.30;
-        assert_eq!(m.effective_translucency_alpha(), 0.55); // R108 floor
+        assert_eq!(m.effective_translucency_alpha(), 0.80); // R120 floor
         m.translucency_alpha = 0.72;
         assert_eq!(m.effective_veil_alpha(), 0.55);
         m.reduce_transparency = true;
