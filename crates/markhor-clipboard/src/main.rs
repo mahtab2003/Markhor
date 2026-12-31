@@ -40,6 +40,18 @@ fn is_sensitive_owner(class: &str, instance: &str) -> bool {
     })
 }
 
+/// R165: owner cache validity. XIDs are reused: a
+/// password manager window can inherit the XID of a
+/// closed ordinary app (or vice versa), so the cached
+/// sensitive verdict is only valid for the same
+/// (owner, instance, class) triple, re-read each poll
+/// (one get_property per 750 ms).
+fn owner_cache_valid(cached: Option<&(u32, String, String)>,
+                     owner: u32, instance: &str, class: &str) -> bool {
+    matches!(cached, Some((o, i, c))
+        if *o == owner && i == instance && c == class)
+}
+
 /// R27: config cached by (mtime, len) — Config::load read
 /// + parsed clipboard.toml on every 750 ms poll.
 fn config_cached(
@@ -180,7 +192,7 @@ fn main() {
     // same-owner re-copy is only visible that way), config
     // by mtime.
     let mut cfg_cache = None;
-    let mut owner_cache: Option<(u32, bool, Option<Vec<u32>>)> = None;
+    let mut owner_cache: Option<((u32, String, String), bool, Option<Vec<u32>>)> = None;
     loop {
         // Drain our own selection events so requests aimed
         // at the helper window never pile up.
@@ -210,15 +222,16 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(750));
             continue;
         }
-        if owner_cache.as_ref().map(|(o, _, _)| *o) != Some(owner) {
-            let (instance, class) = markhor_x11::window_class(&conn, owner);
+        let (instance, class) = markhor_x11::window_class(&conn, owner);
+        if !owner_cache_valid(
+            owner_cache.as_ref().map(|(k, _, _)| k), owner, &instance, &class) {
             let sensitive = is_sensitive_owner(&class, &instance);
             let targets = if owner == clip.window() {
                 None // our own preserved text: plain text
             } else {
                 clip.targets(&conn)
             };
-            owner_cache = Some((owner, sensitive, targets));
+            owner_cache = Some(((owner, instance, class), sensitive, targets));
         }
         let (_, sensitive, targets) = owner_cache.clone().unwrap();
         // R7: a file/image copy also offers a text target
@@ -272,7 +285,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_sensitive_owner;
+    use super::{is_sensitive_owner, owner_cache_valid};
 
     #[test]
     fn password_managers_excluded_others_recorded() {
@@ -283,5 +296,14 @@ mod tests {
         assert!(!is_sensitive_owner("Markpad", "markhor-notes"));
         assert!(!is_sensitive_owner("Firefox", "Navigator"));
         assert!(!is_sensitive_owner("", ""));
+    }
+
+    #[test]
+    fn owner_cache_rejects_xid_reuse() {
+        let cached = (42u32, "navigator".to_string(), "Firefox".to_string());
+        assert!(owner_cache_valid(Some(&cached), 42, "navigator", "Firefox"));
+        // Same XID, new owner app: verdict must not carry.
+        assert!(!owner_cache_valid(Some(&cached), 42, "keepassxc", "KeePassXC"));
+        assert!(!owner_cache_valid(None, 42, "navigator", "Firefox"));
     }
 }
