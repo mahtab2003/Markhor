@@ -1195,6 +1195,35 @@ fn load_meta() -> (Vec<PathBuf>, std::collections::BTreeMap<String, Vec<String>>
     (favourites, tags)
 }
 
+/// R135: Finder-style natural name order — digit runs
+/// compare numerically (file2 before file10), case
+/// folded first by the caller keys. Inputs are already
+/// lowercased.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() { i += 1; }
+            while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+            let na = std::str::from_utf8(&a[si..i]).unwrap_or("").trim_start_matches('0');
+            let nb = std::str::from_utf8(&b[sj..j]).unwrap_or("").trim_start_matches('0');
+            // Longer digit run (after zeros) is the bigger number.
+            match na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)) {
+                Equal => continue,
+                ord => return ord,
+            }
+        }
+        match a[i].cmp(&b[j]) {
+            Equal => { i += 1; j += 1; }
+            ord => return ord,
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
 fn read_entries_for(dir: &Path, show_hidden: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1209,7 +1238,7 @@ fn read_entries_for(dir: &Path, show_hidden: bool) -> Vec<Entry> {
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        _ => natural_cmp(&a.name.to_lowercase(), &b.name.to_lowercase()),
     });
     entries
 }
@@ -5111,11 +5140,11 @@ impl Files {
                 _ => {}
             }
             let ord = match sort {
-                SortKey::Name => keys[ai].0.cmp(&keys[bi].0),
+                SortKey::Name => natural_cmp(&keys[ai].0, &keys[bi].0),
                 SortKey::Date => a.mtime.cmp(&b.mtime),
                 SortKey::Size => a.size.cmp(&b.size),
                 SortKey::Kind => keys[ai].1.cmp(&keys[bi].1)
-                    .then(keys[ai].0.cmp(&keys[bi].0)),
+                    .then_with(|| natural_cmp(&keys[ai].0, &keys[bi].0)),
             };
             if asc { ord } else { ord.reverse() }
         });
@@ -12818,6 +12847,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r135_natural_name_sort() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("file2", "file10"), Less);
+        assert_eq!(natural_cmp("file10", "file2"), Greater);
+        assert_eq!(natural_cmp("a01b2", "a1b10"), Less);
+        assert_eq!(natural_cmp("img_2026_9", "img_2026_10"), Less);
+        assert_eq!(natural_cmp("same", "same"), Equal);
+        let mut names = vec!["file10", "file1", "file2", "file20"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["file1", "file2", "file10", "file20"]);
+    }
 
     #[test]
     fn r14_trash_codec_unique_and_move() {
