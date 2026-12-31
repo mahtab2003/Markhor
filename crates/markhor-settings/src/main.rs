@@ -1899,10 +1899,19 @@ fn content_column(w: i32, swd: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
     // (sidebar 220) the card is 660 wide with a 628
     // inner column: no giant outer card, no half-
     // empty pane, no excessive margins.
+    // R51 (owner: middle content too much L/R margin,
+    // does not scale): pane margin is the spacing_lg
+    // token (spacing_sm on a narrow pane so nothing
+    // overflows), and the card SCALES with the window
+    // — the old 760 cap centred in a maximised window
+    // left hundreds of px of dead margin each side.
+    // Cap only at ultra-wide (1180) for readability.
     let pad = m.grouped_card_inset.max(0);
-    let margin = 20 + pad;
-    let avail = (w - swd - 2 * margin).max(0);
-    let cw = avail.min(760 - 2 * pad);
+    let pane = (w - swd).max(0);
+    let edge = if pane < 560 { m.spacing_sm } else { m.spacing_lg };
+    let margin = edge.max(0) + pad;
+    let avail = (pane - 2 * margin).max(0);
+    let cw = avail.min((1180 - 2 * pad).max(0));
     (swd + margin + (avail - cw) / 2, cw)
 }
 /// v0.0.227 status sanitiser: collapse every run of
@@ -8465,7 +8474,7 @@ impl Settings {
     }
 
     fn te_slider_apply(&mut self, action: &str, track_x: i32, track_w: i32, px: i32) {
-        let frac = ((px - track_x) as f64 / track_w.max(1) as f64).clamp(0.0, 1.0);
+        let frac = ((px - track_x - 9) as f64 / (track_w - 18).max(1) as f64).clamp(0.0, 1.0); // R51 knob-inset track
         if let Some(key) = action.strip_prefix("te-slider:") {
             if let Some((_, _, lo, hi, _, _)) = TE_METRICS.iter().find(|s| s.0 == key) {
                 let v = lo + frac * (hi - lo);
@@ -8653,8 +8662,12 @@ impl Settings {
         let cy = y + ch / 2;
         let dim = if enabled { 1.0 } else { m.disabled_alpha };
         markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, tw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(dim));
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (tw as f64 * frac).max(6.0), 6.0, 3.0, t.colors.c(&t.colors.accent).with_alpha(dim));
-        let kx = tx as f64 + tw as f64 * frac;
+        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (9.0 + (tw as f64 - 18.0).max(0.0) * frac).max(6.0), 6.0, 3.0, t.colors.c(&t.colors.accent).with_alpha(dim));
+        // R51: knob (r=9) stays INSIDE the track bounds
+        // — at frac 0/1 it used to overflow 9px into the
+        // label/readout (owner: slider stuck against
+        // detail). Fill follows the knob centre.
+        let kx = tx as f64 + 9.0 + (tw as f64 - 18.0).max(0.0) * frac;
         ctx.arc(kx, cy as f64, 9.0, 0.0, std::f64::consts::TAU);
         markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, dim));
         let _ = ctx.fill();
@@ -18860,7 +18873,7 @@ let mut bx = x;
         // (silent completion, error surfaces) and
         // update the snap optimistically so the knob
         // tracks the pointer without subprocess paint.
-        let frac = ((px - track_x) as f64 / track_w.max(1) as f64).clamp(0.0, 1.0);
+        let frac = ((px - track_x - 9) as f64 / (track_w - 18).max(1) as f64).clamp(0.0, 1.0); // R51 knob-inset track
         // v0.1.4 animation/Dock sliders: shared metrics tokens,
         // written live (the Dock and every shell component poll
         // metrics.toml), no subprocess. Speeds invert into the
@@ -22884,8 +22897,8 @@ mod tests {
         assert_eq!(vp.card_y, TOOLBAR_H + 4);
         // Grouped-card column: 20 pane margin + 16
         // card padding, card capped 760 centred.
-        assert_eq!(content_column(1280, 232, &m), (392, 728));
-        assert_eq!((vp.card_x, vp.card_w), (376, 760));
+        assert_eq!(content_column(1280, 232, &m), (264, 984)); // R51 scales
+        assert_eq!((vp.card_x, vp.card_w), (248, 1016));
         assert_eq!(18 + vp.offset - vp.card_y, 10);
         // Card bottom above the 40 px status band.
         assert!(vp.card_y + vp.card_h <= 720 - 40);
@@ -22978,8 +22991,8 @@ mod tests {
         assert_eq!(responsive_sidebar_w(700, 340, need, &m), (300, false));
         assert_eq!(responsive_sidebar_w(800, 340, need, &m), (340, false));
         // Content column at the proof widths.
-        for (w, eff, cw) in [(640, 232, 336), (560, 56, 432),
-                             (480, 56, 352), (400, 56, 272)] {
+        for (w, eff, cw) in [(640, 232, 360), (560, 56, 456),
+                             (480, 56, 376), (400, 56, 296)] {
             assert_eq!(responsive_sidebar_w(w, 232, need, &m).0, eff);
             assert_eq!(content_column(w, eff, &m).1, cw);
         }
@@ -23010,10 +23023,10 @@ mod tests {
         // card_padding inside the card (default exact:
         // sidebar 232 -> content x 256, cw 520 at 800).
         let m = markhor_theme::Metrics::default();
-        assert_eq!((page_top(&m), heading_y(&m)), (64, 18));
-        assert_eq!(content_column(800, 232, &m), (268, 496));
+        assert_eq!((page_top(&m), heading_y(&m)), (80, 18)); // R51 heading gap
+        assert_eq!(content_column(800, 232, &m), (264, 504));
         let vp = content_viewport(800, 620, 232, &m);
-        assert_eq!((vp.card_x, vp.card_w), (252, 528));
+        assert_eq!((vp.card_x, vp.card_w), (248, 536));
         assert_eq!(heading_y(&m) + vp.offset - vp.card_y, 10);
         assert_eq!(vp.card_y + vp.card_h,
                    620 - m.status_band_height - 4);
@@ -23957,8 +23970,8 @@ mod tests {
         assert_eq!(sx + sw, 920 - m.spacing_lg);
         // Grouped cards fill the pane (20 margin +
         // 16 padding); at 920 the inner column is 628.
-        assert_eq!(content_column(920, 220, &m).1, 628);
-        assert_eq!(content_column(800, 220, &m), (256, 508));
+        assert_eq!(content_column(920, 220, &m).1, 636);
+        assert_eq!(content_column(800, 220, &m), (252, 516));
         // Group header gaps.
         assert_eq!(sidebar_group_gap("general", ""), 28);
         assert_eq!(sidebar_group_gap("wifi", ""), 0);
