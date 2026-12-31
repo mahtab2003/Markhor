@@ -139,11 +139,12 @@ fn slider_pct_at(x: i32, track_x: i32, track_w: i32) -> i32 {
     if track_w <= 0 {
         return 0;
     }
-    (((x - track_x) as f64 / track_w as f64) * 100.0).round().clamp(0.0, 100.0) as i32
+    (((x - track_x - 8) as f64 / (track_w - 16).max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as i32
 }
 
 fn slider_knob_x(pct: i32, track_x: i32, track_w: i32) -> i32 {
-    track_x + (pct.clamp(0, 100) as f64 / 100.0 * track_w.max(0) as f64).round() as i32
+    // R55 knob (r=8) contained inside track bounds.
+    track_x + 8 + (pct.clamp(0, 100) as f64 / 100.0 * (track_w - 16).max(0) as f64).round() as i32
 }
 
 /// An open network needs no password prompt. nmcli reports
@@ -1865,7 +1866,12 @@ impl Control {
 
     fn handle_tile_click(&mut self, tile: &Tile, x: i32) {
         if !tile.available {
+            // R55: never a silent dead click (owner: can't
+            // control there) — say why + where to fix it.
             cc_log("tile", &format!("id={} unavailable", tile.id));
+            self.set_status(Some(format!("{}: {} \u{2014} see Settings > {}",
+                tile.name, tile.state, tile.name)));
+            self.draw();
             return;
         }
         // The disc zone toggles the radio/power; the rest of
@@ -2740,10 +2746,10 @@ mod tests {
         assert_eq!(slider_pct_at(-50, 28, 145), 0);
         assert_eq!(slider_pct_at(999, 28, 145), 100);
         assert_eq!(slider_pct_at(10, 28, 0), 0);
-        assert_eq!(slider_knob_x(0, 28, 145), 28);
-        assert_eq!(slider_knob_x(100, 28, 145), 173);
+        assert_eq!(slider_knob_x(0, 28, 145), 36); // R55 contained
+        assert_eq!(slider_knob_x(100, 28, 145), 165);
         assert_eq!(slider_knob_x(50, 28, 145), 101);
-        assert_eq!(slider_knob_x(150, 28, 145), 173);
+        assert_eq!(slider_knob_x(150, 28, 145), 165);
         // Round trip is stable within one percent.
         for pct in [0, 10, 33, 50, 77, 100] {
             let back = slider_pct_at(slider_knob_x(pct, 28, 145), 28, 145);
