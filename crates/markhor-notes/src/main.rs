@@ -992,7 +992,7 @@ fn export_note(rel: &str, dest: &PathBuf) -> Result<String, String> {
     if std::fs::symlink_metadata(dest).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("export destination is a symlink; refusing to write through it".into());
     }
-    std::fs::write(dest, body).map_err(|e| e.to_string())?;
+    markhor_core::write_atomic(dest, &body).map_err(|e| e.to_string())?; // R189 atomic export
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -1732,7 +1732,7 @@ impl Notes {
             return;
         };
         let dest_rel = duplicate_rel(rel, |c| path_taken(&notes_dir().join(c)));
-        if std::fs::write(notes_dir().join(&dest_rel), &text).is_err() {
+        if markhor_core::write_atomic(&notes_dir().join(&dest_rel), &text).is_err() { // R189
             self.status = "Could not duplicate that note".into();
             return;
         }

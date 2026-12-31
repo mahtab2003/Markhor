@@ -92,7 +92,7 @@ fn export(path: &str) -> i32 {
         return 1;
     };
     match msg.encode().and_then(|wire| {
-        std::fs::write(path, wire).map_err(|e| e.to_string())
+        markhor_core::write_atomic(std::path::Path::new(path), &wire).map_err(|e| e.to_string())
     }) {
         Ok(()) => {
             println!("CLIPBOARD_EXPORT_OK path={} bytes={}", path, entry.text.len());
