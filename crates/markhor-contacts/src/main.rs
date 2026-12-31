@@ -87,10 +87,10 @@ impl Contact {
     fn initials(&self) -> String {
         let mut s = String::new();
         if let Some(c) = self.first.chars().next() {
-            s.push(c.to_ascii_uppercase());
+            s.extend(c.to_uppercase());
         }
         if let Some(c) = self.last.chars().next() {
-            s.push(c.to_ascii_uppercase());
+            s.extend(c.to_uppercase());
         }
         if s.is_empty() {
             "?".into()
@@ -982,7 +982,15 @@ fn from_vcard(text: &str, groups: &mut Vec<Group>) -> Vec<Contact> {
                 if c.id.is_empty() {
                     c.id = format!("vcf-{}-{}", markhor_appkit::now_unix(), out.len());
                 }
-                if !c.full_name().is_empty() && c.full_name() != "(no name)" {
+                // R129: an org-only business card (ORG+TEL,
+                // no FN/N) was silently dropped on import.
+                // The company is its display name (macOS
+                // does the same); a card with only a phone
+                // or email is still a contact.
+                if c.first.trim().is_empty() && c.last.trim().is_empty() && !c.org.trim().is_empty() {
+                    c.first = c.org.trim().to_string();
+                }
+                if c.full_name() != "(no name)" || !c.phones.is_empty() || !c.emails.is_empty() {
                     for cat in &cur_cats {
                         if let Some(g) = groups.iter_mut().find(|g| &g.name == cat) {
                             if !g.members.contains(&c.id) {
@@ -4584,6 +4592,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r129_org_only_card_imports() {
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nORG:Acme Studio\r\nTEL:+1 555 0100\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nEMAIL:only@example.com\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nEND:VCARD\r\n";
+        let mut groups = Vec::new();
+        let out = from_vcard(vcf, &mut groups);
+        assert_eq!(out.len(), 2, "org-only and email-only cards kept, empty card dropped");
+        assert_eq!(out[0].full_name(), "Acme Studio");
+        assert_eq!(out[0].phones.len(), 1);
+        let mut c = Contact::default();
+        c.first = "émile".into();
+        assert_eq!(c.initials(), "É", "non-ASCII initials uppercase properly");
+    }
 
     #[test]
     fn vcard_escapes_grouped_props_and_empty_n() {
