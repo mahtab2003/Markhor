@@ -689,6 +689,16 @@ fn dir_has_files(dir: &std::path::Path) -> bool {
     false
 }
 
+/// R157: multi-term note search — every term must
+/// appear in title or body (whole-phrase contains meant
+/// "shopping friday" missed a note titled "Friday"
+/// listing shopping, and a spaces-only query matched
+/// almost everything). Inputs pre-lowercased. Pure.
+fn note_search_match(title_lower: &str, body_lower: &str, query_lower: &str) -> bool {
+    query_lower.split_whitespace()
+        .all(|t| title_lower.contains(t) || body_lower.contains(t))
+}
+
 fn notes_dir() -> PathBuf {
     let d = markhor_core::data_dir().join("notes");
     let _ = std::fs::create_dir_all(&d);
@@ -1561,7 +1571,7 @@ impl Notes {
         };
         // Search is global (title + body) except in Recently
         // Deleted, where it searches the trash.
-        let pool = if q.is_empty() {
+        let pool = if q.trim().is_empty() {
             base
         } else if self.filter == Filter::Trash {
             self.trash.clone()
@@ -1569,9 +1579,8 @@ impl Notes {
             self.notes.clone()
         };
         pool.into_iter()
-            .filter(|n| {
-                q.is_empty() || n.title.to_lowercase().contains(&q) || n.body_lower.contains(&q)
-            })
+            .filter(|n| note_search_match(
+                &n.title.to_lowercase(), &n.body_lower, &q))
             .collect()
     }
 
@@ -5673,5 +5682,12 @@ mod tests {
         assert!(!smart_match("checklists", &mk(false, "plain", 0), now));
         assert!(smart_match("recent", &mk(false, "", now - 3600), now));
         assert!(!smart_match("recent", &mk(false, "", now - 8 * 24 * 3600), now));
+    }
+
+    #[test]
+    fn note_search_multi_term() {
+        assert!(note_search_match("friday", "shopping list", "shopping friday"));
+        assert!(note_search_match("friday", "shopping list", "  "));
+        assert!(!note_search_match("friday", "shopping list", "shopping monday"));
     }
 }
