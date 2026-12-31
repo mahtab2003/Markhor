@@ -1472,7 +1472,6 @@ impl Control {
                     // Name/state boxes from line heights,
                     // not fixed 26px halves (round-6).
                     let name_line = (m.font_size * m.line_height_factor).ceil();
-                    let state_line = (m.small_font_size * m.line_height_factor).ceil();
                     markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64 - name_line - 2.0, text_w as f64, name_line + 2.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, fg, &tile.name, false);
                     if tile.available {
                         // R62: long states (SSID, focus name)

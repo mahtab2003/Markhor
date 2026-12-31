@@ -807,6 +807,10 @@ struct Tags {
     /// MP3 and Play silently skipped it). True when ffprobe
     /// itself is missing -- unknown is not condemned.
     playable: bool,
+    /// R63: track length seconds (ffprobe format.duration),
+    /// 0 = unknown. Rows showed only the file extension
+    /// ("WAV") — useless beside a song title.
+    duration: f64,
 }
 
 /// R48: tag cache on disk. The in-memory cache died with
@@ -845,6 +849,7 @@ fn load_tags_cache() -> std::collections::HashMap<PathBuf, Tags> {
             out.insert(p, Tags {
                 title: get("title"), artist: get("artist"), album: get("album"),
                 playable: e.get("playable").and_then(|x| x.as_bool()).unwrap_or(false),
+                duration: e.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0),
             });
         }
     }
@@ -857,7 +862,7 @@ fn save_tags_cache(tags: &std::collections::HashMap<PathBuf, Tags>) {
         if let Some((size, mtime)) = file_stamp(p) {
             obj.insert(p.to_string_lossy().to_string(), serde_json::json!({
                 "size": size, "mtime": mtime, "title": t.title,
-                "artist": t.artist, "album": t.album, "playable": t.playable,
+                "artist": t.artist, "album": t.album, "playable": t.playable, "duration": t.duration,
             }));
         }
     }
@@ -881,8 +886,11 @@ fn probe_tags(path: &PathBuf) -> Tags {
     };
     let playable = v.get("streams").and_then(|s| s.as_array())
         .map(|a| !a.is_empty()).unwrap_or(false);
+    let duration = v.get("format").and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str()).and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or(0.0);
     let Some(tags) = v.get("format").and_then(|f| f.get("tags")) else {
-        return Tags { playable, ..Tags::default() };
+        return Tags { playable, duration, ..Tags::default() };
     };
     let get = |k: &str| {
         tags.as_object()
@@ -895,7 +903,7 @@ fn probe_tags(path: &PathBuf) -> Tags {
             .trim()
             .to_string()
     };
-    Tags { title: get("title"), artist: get("artist"), album: get("album"), playable }
+    Tags { title: get("title"), artist: get("artist"), album: get("album"), playable, duration }
 }
 
 /// Honest refusal for a track that cannot play, or None
@@ -3141,9 +3149,21 @@ impl Music {
                     markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4) as f64, pane_text_w(pw, 170) as f64, th as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &name, false);
                     markhor_render::draw_text_box_vcenter(&ctx, (px + 54) as f64, (row_top + 4 + th) as f64, pane_text_w(pw, 170) as f64, m.small_font_size * m.line_height_factor, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
                 }
-                if self.tags_for(p).playable {
-                    let ext = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 82 - (m.font_size-11.0).max(0.0) as i32*5) as f64, row_top as f64, (44 + (m.font_size-11.0).max(0.0) as i32*5) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &ext, true);
+                let row_tags = self.tags_for(p);
+                if row_tags.playable {
+                    // R63: duration (was bare "WAV" ext) +
+                    // obvious play affordance on the
+                    // selected/playing row.
+                    if row_tags.duration > 0.0 {
+                        markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 82 - (m.font_size-11.0).max(0.0) as i32*5) as f64, row_top as f64, (44 + (m.font_size-11.0).max(0.0) as i32*5) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_clock(row_tags.duration), true);
+                    }
+                    if sel || playing {
+                        let (fill, ink) = t.colors.accent_pair();
+                        ctx.arc((px + pw - 104) as f64, (row_top + 26) as f64, 13.0, 0.0, std::f64::consts::TAU);
+                        markhor_render::set(&ctx, fill);
+                        let _ = ctx.fill();
+                        markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 117) as f64, (row_top + 13) as f64, 26.0, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Bold, ink, if playing && !self.player.paused { "\u{275a}\u{275a}" } else { "\u{25b6}" }, true);
+                    }
                 } else {
                     markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 128 - (m.font_size-11.0).max(0.0) as i32*9) as f64, row_top as f64, (90 + (m.font_size-11.0).max(0.0) as i32*9) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), "Cannot play", true);
                 }
@@ -3152,6 +3172,10 @@ impl Music {
                     self.hits.push(px + pw - 32, row_top, 28, 52, &format!("plremove:{}", p.to_string_lossy()));
                 }
                 self.hits.push(px - 8, row_top, pane_text_w(pw, 30), 52, &format!("track:{}", p.to_string_lossy()));
+                // R63 row separator (inset past artwork).
+                markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.45));
+                ctx.rectangle((px + 54) as f64, (row_top + 51) as f64, (pw - 54).max(0) as f64, 1.0);
+                let _ = ctx.fill();
                 iy += list_row_pitch(&m);
                 if iy > h - self.layout.bar_h - 54 {
                     break;
@@ -3292,7 +3316,7 @@ impl Music {
             let bottom_y = by + 78 + lay.player_extra + if lay.two_row {
                 m.button_height + 2 * m.spacing_sm
             } else { 0 };
-            markhor_render::draw_text_box(&ctx, px as f64, (bottom_y + 8) as f64, lines.elapsed_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} / -{}", fmt_clock(shown_pos), fmt_clock((dur - shown_pos).max(0.0))), false);
+            markhor_render::draw_text_box(&ctx, px as f64, (bottom_y + 8) as f64, lines.elapsed_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &if dur > 0.0 { format!("{} / -{}", fmt_clock(shown_pos), fmt_clock((dur - shown_pos).max(0.0))) } else { fmt_clock(shown_pos) }, false);
             // Transport (v0.0.200: own row under the
             // title at narrow, widths bounded inside
             // the pane; exact beside the title
