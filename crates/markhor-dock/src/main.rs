@@ -832,6 +832,9 @@ struct Dock {
     /// icon follows external trashing without a client change.
     trash_n: usize,
     trash_check_at: std::time::Instant,
+    /// R86: trash count on a worker (read_dir of a huge
+    /// Trash must not stall the Dock frame).
+    trash_rx: Option<std::sync::mpsc::Receiver<usize>>,
     /// S4-017/018 XDND drop target state.
     xdnd: markhor_appkit::xdnd::Atoms,
     xdnd_hover: Option<(Window, u32, Vec<Atom>)>, // source, version, types
@@ -4025,6 +4028,7 @@ fn main() {
         press: None,
         trash_n: trash_counts().0,
         trash_check_at: std::time::Instant::now(),
+        trash_rx: None,
         xdnd: xdnd_atoms,
         xdnd_hover: None,
         xdnd_pending: None,
@@ -4243,9 +4247,15 @@ fn main() {
         }
         // S4-023: Trash full/empty follows the real store
         // (1 s poll; trashing in Minder changes no client list).
-        if dock.trash_check_at.elapsed() >= std::time::Duration::from_secs(1) {
+        if dock.trash_rx.is_none() && dock.trash_check_at.elapsed() >= std::time::Duration::from_secs(1) {
             dock.trash_check_at = std::time::Instant::now();
-            let n = trash_counts().0;
+            let (tx, rx) = std::sync::mpsc::channel();
+            dock.trash_rx = Some(rx);
+            std::thread::spawn(move || { let _ = tx.send(trash_counts().0); });
+        }
+        if let Some(rx) = &dock.trash_rx {
+            if let Ok(n) = rx.try_recv() {
+            dock.trash_rx = None;
             if (n > 0) != (dock.trash_n > 0) {
                 dock.trash_n = n;
                 println!("DOCK_TRASH_STATE items={}", n);
@@ -4253,6 +4263,7 @@ fn main() {
                 dock.dirty = true;
             } else {
                 dock.trash_n = n;
+            }
             }
             if dock.xdnd_pending.as_ref().map(|p| std::time::Instant::now() > p.3).unwrap_or(false) {
                 dock.xdnd_pending = None; // source never answered

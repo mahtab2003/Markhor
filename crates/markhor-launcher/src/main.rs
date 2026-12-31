@@ -594,6 +594,13 @@ struct Launcher {
     /// not invalidate (full re-present) for it.
     spot_self_expose: bool,
     spot_cache: std::collections::HashMap<String, (std::time::Instant, Vec<markhor_search::ResultItem>)>,
+    /// R86: Moonlight search + .desktop rescan run on
+    /// worker threads; results arrive on these channels
+    /// and are applied by poll_workers (stale query
+    /// results dropped). The UI thread never walks $HOME
+    /// or parses .desktop files on a keystroke/open.
+    spot_rx: Option<std::sync::mpsc::Receiver<(String, Vec<markhor_search::ResultItem>, bool, u128)>>,
+    apps_rx: Option<std::sync::mpsc::Receiver<(u64, Vec<markhor_core::apps::AppEntry>)>>,
     /// v0.0.224 server keymap snapshot, refreshed on
     /// every show (RDP layout is not evdev: hardcoded
     /// 111/116 made Moonlight arrows dead there).
@@ -1180,13 +1187,47 @@ impl Launcher {
     }
 
     fn rescan_apps(&mut self) {
-        let stamp = markhor_core::apps::scan_stamp();
-        if self.apps.is_empty() || stamp != self.apps_stamp {
-            self.apps = markhor_core::apps::scan();
-            self.apps_stamp = stamp;
-            self.spot_cache.clear();
-            self.prewarm_idx = 0; // new/changed apps warm again
-            println!("APPS_RESCAN count={}", self.apps.len());
+        // R86: stamp+scan on a worker (scan_stamp stats
+        // every .desktop; scan parses them). poll_workers
+        // swaps in only when the stamp actually changed.
+        if self.apps_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.apps_rx = Some(rx);
+        std::thread::spawn(move || {
+            let stamp = markhor_core::apps::scan_stamp();
+            let apps = markhor_core::apps::scan();
+            let _ = tx.send((stamp, apps));
+        });
+    }
+
+    /// R86: apply worker results (search + app scan).
+    fn poll_workers(&mut self) {
+        if let Some(rx) = &self.apps_rx {
+            if let Ok((stamp, apps)) = rx.try_recv() {
+                self.apps_rx = None;
+                if self.apps.is_empty() || stamp != self.apps_stamp {
+                    self.apps = apps;
+                    self.apps_stamp = stamp;
+                    self.spot_cache.clear();
+                    self.prewarm_idx = 0;
+                    println!("APPS_RESCAN count={}", self.apps.len());
+                    if self.visible { self.refilter(); self.draw(); }
+                }
+            }
+        }
+        if let Some(rx) = &self.spot_rx {
+            if let Ok((key, results, truncated, ms)) = rx.try_recv() {
+                self.spot_rx = None;
+                println!("SPOTLIGHT_SEARCH_MS ms={} results={} truncated={} async=1",
+                         ms, results.len(), truncated);
+                self.spot_cache.insert(key.clone(), (std::time::Instant::now(), results.clone()));
+                if key == spot_cache_key(&self.spot_query) {
+                    self.spot_results = results;
+                    if self.spot_visible { self.spot_draw(); }
+                }
+            }
         }
     }
 
@@ -1373,18 +1414,23 @@ impl Launcher {
                 return;
             }
         }
+        // R86: search on a worker thread — the file walk
+        // (deadline 45 ms) no longer blocks the UI thread
+        // for up to 3 frames per keystroke. Previous
+        // results stay until the worker lands; stale
+        // results are dropped in poll_workers.
         let home = std::env::var("HOME").unwrap_or_default();
-        // Phase 3: first results < 50 ms — the file walk is
-        // deadline-bounded, cheap providers always answer,
-        // and the measured time is logged per query.
-        let started = std::time::Instant::now();
-        let (results, truncated) = markhor_search::search_deadline(
-            &self.spot_query, &self.apps, std::path::Path::new(&home),
-            Some(started + std::time::Duration::from_millis(45)));
-        println!("SPOTLIGHT_SEARCH_MS ms={} results={} truncated={}",
-                 started.elapsed().as_millis(), results.len(), truncated);
-        self.spot_results = results;
-        self.spot_cache.insert(key, (std::time::Instant::now(), self.spot_results.clone()));
+        let query = self.spot_query.clone();
+        let apps = self.apps.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spot_rx = Some(rx);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let (results, truncated) = markhor_search::search_deadline(
+                &query, &apps, std::path::Path::new(&home),
+                Some(started + std::time::Duration::from_millis(45)));
+            let _ = tx.send((key, results, truncated, started.elapsed().as_millis()));
+        });
     }
 
     fn spot_scrollbar_shown(&self, m: &markhor_theme::Metrics) -> bool {
@@ -2117,6 +2163,7 @@ fn main() {
         spot_exposes: 0,
         spot_self_expose: false,
         spot_cache: std::collections::HashMap::new(),
+        spot_rx: None, apps_rx: None,
         keymap: None,
         lp_size: (sw as i32, sh as i32),
         wp_veil: None,
@@ -2197,6 +2244,7 @@ fn main() {
         if spot_animating {
             launcher.spot_draw();
         }
+        launcher.poll_workers();
         let event = match launcher.conn.poll_for_event() {
             Ok(Some(e)) => e,
             Ok(None) => {
@@ -2211,7 +2259,9 @@ fn main() {
                 // progressing keeps the old 25 ms tick.
                 let prewarming = !launcher.visible && !launcher.spot_visible
                     && launcher.prewarm_idx < launcher.apps.len();
-                let wait = if launcher.slide.is_some() || lp_animating || spot_animating {
+                let wait = if launcher.spot_rx.is_some() || launcher.apps_rx.is_some() {
+                    8
+                } else if launcher.slide.is_some() || lp_animating || spot_animating {
                     frame
                 } else if prewarming {
                     25
