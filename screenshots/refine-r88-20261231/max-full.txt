@@ -1,0 +1,50 @@
+WMSTATE markhor-settings max win=0x1400000
+WMSTATE markhor-settings full win=0x1400000
+MAXFULL_OK markhor-settings
+WMSTATE markhor-files max win=0x1400000
+WMSTATE markhor-files full win=0x1400000
+MAXFULL_OK markhor-files
+WMSTATE markhor-notes max win=0x1400000
+WMSTATE markhor-notes full win=0x1400000
+MAXFULL_OK markhor-notes
+WMSTATE markhor-calendar max win=0x1400000
+WMSTATE markhor-calendar full win=0x1400000
+MAXFULL_OK markhor-calendar
+WMSTATE markhor-mail max win=0x1400000
+WMSTATE markhor-mail full win=0x1400000
+MAXFULL_OK markhor-mail
+WMSTATE markhor-terminal max win=0x1400000
+WMSTATE markhor-terminal full win=0x1400000
+MAXFULL_OK markhor-terminal
+WMSTATE markhor-music max win=0x1400000
+WMSTATE markhor-music full win=0x1400000
+MAXFULL_OK markhor-music
+WMSTATE markhor-player max win=0x1400000
+WMSTATE markhor-player full win=0x1400000
+MAXFULL_OK markhor-player
+WMSTATE markhor-photos max win=0x1400000
+WMSTATE markhor-photos full win=0x1400000
+MAXFULL_OK markhor-photos
+WMSTATE markhor-clock max win=0x1400000
+WMSTATE markhor-clock full win=0x1400000
+MAXFULL_OK markhor-clock
+WMSTATE markhor-calculator max win=0x1400000
+WMSTATE markhor-calculator full win=0x1400000
+MAXFULL_OK markhor-calculator
+WMSTATE markhor-weather max win=0x1400000
+WMSTATE markhor-weather full win=0x1400000
+MAXFULL_OK markhor-weather
+WMSTATE markhor-store max win=0x1400000
+WMSTATE markhor-store full win=0x1400000
+MAXFULL_OK markhor-store
+WMSTATE markhor-reminders max win=0x1600000
+WMSTATE markhor-reminders full win=0x1600000
+MAXFULL_OK markhor-reminders
+WMSTATE markhor-contacts max win=0x1400000
+WMSTATE markhor-contacts full win=0x1400000
+MAXFULL_OK markhor-contacts
+WMSTATE markhor-maps max win=0x1400000
+WMSTATE markhor-maps full win=0x1400000
+MAXFULL_OK markhor-maps
+MAXFULL_NO_PANICS
+MAX_FULL_OK
