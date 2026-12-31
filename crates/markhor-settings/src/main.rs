@@ -4990,6 +4990,36 @@ fn month_name(month: u32) -> &'static str {
     }
 }
 
+/// R156: real calendar validation for the manual
+/// date-time field. The old check (digits/-/:/space,
+/// len>=16) passed "9999-99-99 99:99" through to
+/// timedatectl, whose raw error was the only feedback.
+/// Accepts YYYY-MM-DD HH:MM with optional :SS. Pure.
+fn valid_manual_time(v: &str) -> bool {
+    let v = v.trim();
+    let (date, time) = match v.split_once(' ') {
+        Some((d, t)) => (d, t),
+        None => return false,
+    };
+    let dp: Vec<&str> = date.split('-').collect();
+    let tp: Vec<&str> = time.split(':').collect();
+    if dp.len() != 3 || !(2..=3).contains(&tp.len()) { return false; }
+    let num = |s: &str, w: usize| -> Option<u32> {
+        if s.len() == w && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok()
+        } else { None }
+    };
+    let (Some(y), Some(mo), Some(d)) =
+        (num(dp[0], 4), num(dp[1], 2), num(dp[2], 2)) else { return false };
+    let (Some(h), Some(mi)) = (num(tp[0], 2), num(tp[1], 2)) else { return false };
+    let sec = if tp.len() == 3 { num(tp[2], 2) } else { Some(0) };
+    let Some(sec) = sec else { return false };
+    (1970..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && d >= 1 && d <= days_in_month(y as i32, mo)
+        && h < 24 && mi < 60 && sec < 60
+}
+
 /// timedatectl set-time argument from picker parts. Pure.
 fn dt_arg(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:00", y, mo, d, h, mi)
@@ -17457,9 +17487,7 @@ let mut bx = x;
             }
             "set-time" => {
                 let v = self.manual_time.trim().to_string();
-                let valid = v.len() >= 16 && v.chars()
-                    .all(|c| c.is_ascii_digit()
-                        || matches!(c, '-' | ':' | ' '));
+                let valid = valid_manual_time(&v);
                 if !valid {
                     self.status =
                         "Enter a date and time, e.g. 2026-12-16 21:30".into();
@@ -24235,6 +24263,13 @@ mod tests {
         assert_eq!(weekday_mon0(1970, 1, 1), 3);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
+        assert!(valid_manual_time("2026-12-16 21:30"));
+        assert!(valid_manual_time("2024-02-29 23:59:59"));
+        assert!(!valid_manual_time("2026-02-29 21:30"));
+        assert!(!valid_manual_time("9999-99-99 99:99"));
+        assert!(!valid_manual_time("2026-12-16 24:00"));
+        assert!(!valid_manual_time("16-12-2026 21:30"));
+        assert!(!valid_manual_time("2026-12-16"));
         assert_eq!(dt_arg(2026, 12, 17, 9, 5), "2026-12-17 09:05:00");
         assert!(valid_full_name("Alex Rivers"));
         assert!(!valid_full_name("Bad:Name"));
