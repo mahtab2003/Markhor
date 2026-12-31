@@ -280,7 +280,7 @@ fn ensure_backup(path: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = backup.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::copy(path, &backup).map_err(|e| e.to_string())?;
+    copy_clean(path, &backup).map_err(|e| e.to_string())?;
     Ok(backup)
 }
 
@@ -289,7 +289,7 @@ fn revert_file(path: &Path) -> Result<(), String> {
     let Some(backup) = existing_backup(path) else {
         return Err("no original backup for this photo".into());
     };
-    std::fs::copy(&backup, path).map_err(|e| e.to_string())?;
+    replace_with_copy(&backup, path).map_err(|e| e.to_string())?;
     std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1826,7 +1826,7 @@ fn take_snapshot(snap_dir: &Path, path: &Path) -> Result<String, String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let id = identity_key(path).unwrap_or_else(|| history_key(path));
     let name = format!("{:016x}-{}-{}", fnv1a64(id.as_bytes()), nanos, std::process::id());
-    std::fs::copy(path, snap_dir.join(&name)).map_err(|e| e.to_string())?;
+    copy_clean(path, &snap_dir.join(&name)).map_err(|e| e.to_string())?;
     Ok(name)
 }
 
@@ -1844,7 +1844,7 @@ fn undo_last_edit(file: &Path, snap_dir: &Path, path: &Path) -> Result<HistoryEn
     if !snap_path.exists() {
         return Err("undo snapshot is missing".to_string());
     }
-    std::fs::copy(&snap_path, path).map_err(|e| e.to_string())?;
+    replace_with_copy(&snap_path, path).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&snap_path);
     entries.pop();
     // The restored bytes are the new current content: alias
@@ -2048,6 +2048,24 @@ fn copy_clean(src: &Path, dst: &Path) -> std::io::Result<u64> {
         Ok(n) => Ok(n),
         Err(e) => {
             let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
+/// R191: replace an EXISTING photo with a copy of `src`
+/// atomically (temp sibling + rename). Revert/undo used
+/// fs::copy over the original: a mid-copy failure
+/// (disk full) truncated the photo itself, and the
+/// backup was the only copy left.
+fn replace_with_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let tmp = dst.with_extension(format!(
+        "markhor-tmp-{}", std::process::id()));
+    copy_clean(src, &tmp)?;
+    match std::fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
     }
