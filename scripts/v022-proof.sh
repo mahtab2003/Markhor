@@ -86,7 +86,7 @@ SLOG="$TMPDIR/session.log"
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-files markhor-calendar markhor-reminders; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -243,7 +243,7 @@ grep -q "Editor AllDay.*all_day=true" "$TMPDIR/cal-list.log" \
 grep -q "AllDay Proof Day.*all_day=true" "$TMPDIR/cal-list.log" \
     || fail "seeded all-day event missing from --list"
 echo "CALENDAR_ALLDAY_EDITOR_OK"
-pkill -x markhor-calendar 2>/dev/null || true; sleep 0.7
+pkill -x markhor-calenda 2>/dev/null || true; sleep 0.7
 
 # ICS round-trip on disk: export has VALUE=DATE exclusive DTEND;
 # import of a VALUE=DATE span stores inclusive end_date.
@@ -315,7 +315,7 @@ xdotool mousemove 397 139 click 1; sleep 1
 wait_log "$TMPDIR/reminders.log" "REMINDERS_RESCHEDULE" "repeat reschedule" 10
 grep "REMINDERS_RESCHEDULE" "$TMPDIR/reminders.log" | tail -1
 cap light-reminders-repeat-rescheduled
-pkill -x markhor-reminders 2>/dev/null || true; sleep 0.7
+pkill -x markhor-reminde 2>/dev/null || true; sleep 0.7
 markhor-reminders --list > "$TMPDIR/rem-list.log" 2>&1
 cat "$TMPDIR/rem-list.log"
 python3 - "$TMPDIR/rem-list.log" <<'PYEOF'
@@ -349,8 +349,8 @@ DWID=$(xdotool search --name '^Calendar$' | head -1)
 xdotool windowactivate "$DWID" 2>/dev/null || true; sleep 0.5
 xdotool key super+4; sleep 0.8
 cap dark-calendar-year-reminders
-pkill -x markhor-calendar 2>/dev/null || true
-pkill -x markhor-reminders 2>/dev/null || true
+pkill -x markhor-calenda 2>/dev/null || true
+pkill -x markhor-reminde 2>/dev/null || true
 sleep 0.7
 setsid env MARKHOR_FILES_GEOMETRY=200,80,900,620 markhor-files "$HOME/colsrc" \
     >"$TMPDIR/files-dark.log" 2>&1 &

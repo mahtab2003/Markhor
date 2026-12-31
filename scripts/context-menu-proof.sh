@@ -40,7 +40,7 @@ printf 'hello markhor\n' > "$HOME/ctxfix/alpha.txt"
 mkdir -p "$HOME/.local/share/markhor/notes"
 printf '# Test\nHello world\n' > "$HOME/.local/share/markhor/notes/Test.md"
 
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-files markhor-notes markhor-settings; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-files markhor-notes markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 # ---------- Part A: session, comp OFF by decision ----------
@@ -113,7 +113,7 @@ d = open('/tmp/ctx-' + _os.environ['RUN_ID'] + '-panel.rgb', 'rb').read()
 Image.frombytes('RGB', (1280, 800), d, 'raw', 'BGRX').save('docs/screenshots/v0.0.11/menu-panel-settings.png')
 "
 rm -f "/tmp/ctx-$RUN_ID-panel.rgb"
-pkill -x markhor-settings 2>/dev/null || true
+pkill -x markhor-setting 2>/dev/null || true
 sleep 1
 echo "PANEL_MENU_OK"
 # Dock icon right-click: unpin Files via Options ▸ Keep in Dock.
@@ -145,7 +145,7 @@ sleep 1.5
 grep -q "DOCK_UNPINNED id=files" /tmp/markhor-ctx-$RUN_ID-session.log || { echo "CTX_FAIL: Files was not unpinned"; grep DOCK /tmp/markhor-ctx-$RUN_ID-session.log | tail -5; exit 1; }
 grep -q '"files"' "$HOME/.config/markhor/dock.toml" && { echo "CTX_FAIL: dock.toml still pins files"; exit 1; } || true
 echo "DOCK_MENU_OK"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 kill $_XV 2>/dev/null || true
 sleep 1
 

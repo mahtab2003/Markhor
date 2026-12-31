@@ -59,7 +59,7 @@ PY
 Xvfb $DISP -screen 0 1400x900x24 >/dev/null 2>&1 &
 XV=$!
 cleanup() {
-  for p in markhor-store markhor-calculator markhor-clock markhor-weather markhor-maps markhor-settings; do pkill -x $p 2>/dev/null || true; done
+  for p in markhor-store markhor-calculator markhor-clock markhor-weather markhor-maps markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
   kill $XV 2>/dev/null || true
   rm -rf "$LOCKDIR" 2>/dev/null || true
 }
@@ -72,7 +72,7 @@ wait_log() { # file pattern secs
   i=0; while [ $i -lt "$3" ]; do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 1; i=$((i+1)); done
   fail "timeout waiting $2 in $1: $(tail -3 "$1" 2>/dev/null)"
 }
-stop_app() { pkill -x "$1" 2>/dev/null || true; sleep 0.5; }
+stop_app() { pkill -x "$(printf %.15s "$1")" 2>/dev/null || true; sleep 0.5; }
 
 # --- Calculator: scientific sin(90)=1, history + memory persisted ---
 markhor-calculator >/tmp/v017c-calc-$RUN_ID.log 2>&1 &

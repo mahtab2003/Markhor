@@ -77,7 +77,7 @@ for k, v in cfg.items():
         lines.append(f"{k} = {str(v).lower()}")
 open(os.environ["HOME"] + "/.config/markhor/dock.toml", "w").write("\n".join(lines) + "\n")
 PYEOF
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 Xvfb $DISP -screen 0 1280x800x24 >/dev/null 2>&1 &
@@ -85,7 +85,7 @@ _XV=$!
 # A failed run must not leave its session behind: orphans inherit
 # the proof lock (FD 9) and would block every later run.
 cleanup() {
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     [ -n "$DBUS_PID" ] && kill $DBUS_PID 2>/dev/null || true
     kill $_XV 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -432,7 +432,7 @@ PYEOF
 
 printf 'font_size = 13.0\n' > "$HOME/.config/markhor/metrics.toml"
 sleep 2
-pkill -x markhor-settings 2>/dev/null || true
+pkill -x markhor-setting 2>/dev/null || true
 
 # ---------- P4: cursor picker really changes the cursor ----------
 # Open Settings on the Mouse & Trackpad page and screenshot the
@@ -541,7 +541,7 @@ CUR_C=$(target/debug/examples/cursorprobe 2>/dev/null)
 echo "P4 cursor back: $CUR_C"
 [ "$CUR_A" = "$CUR_C" ] || { echo "V014_FAIL: cursor image did not restore after switching back"; exit 1; }
 echo "P4_CURSOR_OK before=$CUR_A adwaita=$CUR_B back=$CUR_C"
-pkill -x markhor-settings 2>/dev/null || true
+pkill -x markhor-setting 2>/dev/null || true
 sleep 1
 
 # ---------- P7: panel clock menu + Dock empty-area menu ----------
@@ -553,7 +553,7 @@ cp /tmp/v014-$RUN_ID-p7-panel-menu.png docs/screenshots/v0.0.14/p7-panel-clock-m
 xdotool mousemove 1240 38 click 1
 sleep 2
 grep -q "PANEL_MENU_PAGE panel-items" /tmp/markhor-v014-session-$RUN_ID.log || { echo "V014_FAIL: clock menu did not open Menu Bar settings"; exit 1; }
-pkill -x markhor-settings 2>/dev/null || true
+pkill -x markhor-setting 2>/dev/null || true
 sleep 1
 echo "P7_PANEL_MENU_OK"
 DWIN=$(xwininfo -root -tree | grep "markhor-dock" | awk '{print $1}' | head -1)
@@ -812,7 +812,7 @@ echo "P7_DOCK_PIN_OK item=$PIN_ITEM dir=$PIN_DIR"
 printf 'font_size = 13.0\n' > "$HOME/.config/markhor/metrics.toml"
 sleep 1
 
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-notes markhor-files markhor-settings markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 kill $_XV 2>/dev/null || true
 
 

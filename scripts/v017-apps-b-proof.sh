@@ -31,7 +31,7 @@ printf 'mode = "light"\n' > "$HOME/.config/markhor/theme.toml"
 cleanup() {
     for p in markhor-music markhor-photos markhor-podcasts markhor-voicememos markhor-player \
              markhor-preview markhor-screenshot markhor-fonts ffplay; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -265,7 +265,7 @@ shot_app() { # $1 app $2 title $3 mode $4.. args
     import -window "$_wid" "docs/screenshots/v0.0.17/${_app#markhor-}-$_mode.png" \
         || fail "$_app screenshot ($_mode)"
     echo "SHOT_OK $_app $_mode"
-    pkill -x "$_app" 2>/dev/null || true
+    pkill -x "$(printf %.15s "$_app")" 2>/dev/null || true
     sleep 0.5
 }
 

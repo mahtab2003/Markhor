@@ -40,7 +40,7 @@ cp assets/applications/*.desktop "$PROOF_HOME/.local/share/applications/" 2>/dev
 export HOME="$PROOF_HOME"
 export XDG_RUNTIME_DIR="$PROOF_TMP/run"
 cleanup() {
-    for p in markhor-lock markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-lock markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     [ -n "${_XV:-}" ] && kill "$_XV" 2>/dev/null || true
     [ -n "${DBUS_PID:-}" ] && kill "$DBUS_PID" 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -48,7 +48,7 @@ cleanup() {
     true
 }
 trap cleanup EXIT
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb $DISP -screen 0 ${SW}x${SH}x24 >/dev/null 2>&1 &
 _XV=$!; sleep 1; export DISPLAY=$DISP

@@ -95,7 +95,7 @@ cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null 
 
 # --- Session shots on :92 ---
 printf 'magnification = true\nminimise_effect = "genie"\n' > "$HOME/.config/markhor/dock.toml"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb :92 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
@@ -157,7 +157,7 @@ sleep 1
 # Magic Lamp shots come from the dedicated script (own session on
 # :93, markhorctl-triggered, burst-picked mid frame).
 rm -f "$HOME/.config/markhor/metrics.toml"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator xfce4-terminal; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator xfce4-terminal; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 kill $_XV 2>/dev/null || true
 sh scripts/genie-shot.sh
 echo "COLLECT10_DONE"

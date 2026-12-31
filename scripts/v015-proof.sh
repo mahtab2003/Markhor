@@ -54,12 +54,12 @@ Categories=$cats
 EOF
 done
 
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb $DISP -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
 cleanup() {
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     [ -n "$DBUS_PID" ] && kill $DBUS_PID 2>/dev/null || true
     kill $_XV 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true

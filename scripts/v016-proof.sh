@@ -31,7 +31,7 @@ export DBUS_SESSION_BUS_ADDRESS DBUS_PID
 
 killall_nx() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets \
-             markhor-store markhor-files markhor-contacts markhor-control; do pkill -x $p 2>/dev/null || true; done
+             markhor-store markhor-files markhor-contacts markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     sleep 1
 }
 cleanup() {
@@ -238,6 +238,6 @@ setsid markhor-contacts >/tmp/v016p-$RUN_ID-contacts.log 2>&1 &
 sleep 3
 cap contacts-dark 1920 1080
 cp /tmp/v016p-$RUN_ID-contacts-dark.png docs/screenshots/v0.0.16/contacts-empty-dark.png
-pkill -x markhor-contacts 2>/dev/null || true
+pkill -x markhor-contact 2>/dev/null || true
 
 echo "V016_PROOF_OK"

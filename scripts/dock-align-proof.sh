@@ -27,12 +27,12 @@ export HOME=/tmp/markhor-dock-home
 rm -rf "$HOME"
 mkdir -p "$HOME/.config/markhor" "$HOME/.local/share/applications"
 cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null || true
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 Xvfb :97 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
-trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x $p 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
+trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
 sleep 1
 export DISPLAY=:97
 export XDG_RUNTIME_DIR=/tmp/markhor-dock-run

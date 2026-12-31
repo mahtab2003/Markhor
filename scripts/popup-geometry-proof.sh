@@ -36,7 +36,7 @@ from PIL import Image
 Image.new('RGB', (1280, 800), (216, 221, 227)).save('/tmp/markhor-solid-wall.png')
 "
 printf '0 = "/tmp/markhor-solid-wall.png"\n' > "$HOME/.config/markhor/wallpapers.toml"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-store; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator markhor-store; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb $DISP -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
@@ -171,7 +171,7 @@ crop = crop.resize((crop.width * 2, crop.height * 2), Image.NEAREST)
 crop.save('docs/screenshots/v0.0.10/zoom-menu-shadow.png')
 PYEOF
 timeout 5 xdotool key Escape 2>/dev/null || true
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-stickies markhor-calculator; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 kill $_XV 2>/dev/null || true
 sleep 1
 

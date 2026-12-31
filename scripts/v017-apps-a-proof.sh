@@ -134,7 +134,7 @@ Xvfb $DISP -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
 cleanup() {
     for p in markhor-notes markhor-calendar markhor-reminders markhor-contacts markhor-stickies; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     kill $_XV 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -155,7 +155,7 @@ shot() {
 click() { xdotool mousemove "$1" "$2" click 1; sleep "${3:-0.7}"; }
 dark() { printf 'mode = "dark"\n' > "$HOME/.config/markhor/theme.toml"; sleep 2; }
 light() { printf 'mode = "light"\n' > "$HOME/.config/markhor/theme.toml"; sleep 2; }
-stop_app() { pkill -x "$1" 2>/dev/null || true; sleep 0.8; }
+stop_app() { pkill -x "$(printf %.15s "$1")" 2>/dev/null || true; sleep 0.8; }
 
 # ================= Notes =================
 MARKHOR_NOTES_GEOMETRY=60,50,980,600 markhor-notes >/tmp/v017-notes-$RUN_ID.log 2>&1 &

@@ -64,7 +64,7 @@ SLOG="$TMPDIR/session.log"
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-files markhor-photos markhor-screenshot; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -255,7 +255,7 @@ assert found > 20, f"highlight pixels not found ({found})"
 print("ANNOTATE_PIXELS_OK highlight_samples=", found)
 PYEOF
 echo "SCREENSHOT_ANNOTATE_OK"
-pkill -x markhor-screenshot 2>/dev/null || true; sleep 0.5
+pkill -x markhor-screens 2>/dev/null || true; sleep 0.5
 
 # --- (3) Photos free crop + slider + history/undo ---
 setsid env MARKHOR_PHOTOS_GEOMETRY=80,60,980,620 markhor-photos \
@@ -329,7 +329,7 @@ setsid markhor-screenshot --annotate "$HOME/Pictures/shot.png" \
     >"$TMPDIR/shot-dark.log" 2>&1 &
 sleep 2
 cap dark-annotate
-pkill -x markhor-screenshot 2>/dev/null || true; sleep 0.5
+pkill -x markhor-screens 2>/dev/null || true; sleep 0.5
 setsid env MARKHOR_PHOTOS_GEOMETRY=80,60,980,620 markhor-photos \
     >"$TMPDIR/photos-dark.log" 2>&1 &
 sleep 2.5

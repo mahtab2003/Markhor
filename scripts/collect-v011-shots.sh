@@ -16,7 +16,7 @@ rm -rf "$HOME"
 export XDG_RUNTIME_DIR=/tmp/markhor-v011-run
 mkdir -p "$HOME/.config/markhor" "$HOME/.local/share/applications" "$XDG_RUNTIME_DIR"
 cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null || true
-for p in markhor-store markhor-settings; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-store markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 Xvfb :94 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
 sleep 1
@@ -48,7 +48,7 @@ for page in network bluetooth sound battery; do
     setsid target/debug/markhor-settings --page $page >/tmp/v011-settings-$page.log 2>&1 &
     sleep 3
     cap settings-$page
-    pkill -x markhor-settings 2>/dev/null || true
+    pkill -x markhor-setting 2>/dev/null || true
     sleep 1
 done
 kill $_XV 2>/dev/null || true

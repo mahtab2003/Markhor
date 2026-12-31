@@ -42,7 +42,7 @@ frames = b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * 440 * i / 
 w.writeframes(frames); w.close()
 PYEOF
 
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-lock; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-lock; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb $DISP -screen 0 ${W}x${H}x24 >/dev/null 2>&1 &
 _XV=$!
@@ -50,7 +50,7 @@ cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-lock \
              markhor-calculator markhor-calendar markhor-clock markhor-contacts markhor-files markhor-fonts markhor-maps markhor-music \
              markhor-notes markhor-photos markhor-player markhor-podcasts markhor-preview markhor-reminders markhor-settings \
-             markhor-stickies markhor-store markhor-voicememos markhor-weather markhor-control; do pkill -x $p 2>/dev/null || true; done
+             markhor-stickies markhor-store markhor-voicememos markhor-weather markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     kill $_XV 2>/dev/null || true
     rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -138,14 +138,14 @@ run_mode() {
     setsid markhor-notes >/dev/null 2>&1 &
     sleep 3
     ipc wm '{"cmd":"mission-control"}' >/dev/null; sleep 2; cap mission-control; esc
-    pkill -x markhor-calculator 2>/dev/null; pkill -x markhor-notes 2>/dev/null; sleep 1
+    pkill -x markhor-calcula 2>/dev/null; pkill -x markhor-notes 2>/dev/null; sleep 1
     # Settings: every page.
     for page in appearance motion desktop-dock panel-items network bluetooth sound \
                 displays keyboard mouse scrolling battery privacy lockscreen \
                 notifications spotlight users about; do
         setsid markhor-settings --page $page >/tmp/v016-$RUN_ID-settings.log 2>&1 &
         sleep 2.2; cap "settings-$page"
-        pkill -x markhor-settings 2>/dev/null; sleep 0.7
+        pkill -x markhor-setting 2>/dev/null; sleep 0.7
     done
     # Files: default view + context menu.
     setsid env MARKHOR_FILES_GEOMETRY=240,90,1440,880 markhor-files >/tmp/v016-$RUN_ID-files.log 2>&1 &
@@ -161,7 +161,7 @@ run_mode() {
             setsid markhor-$app >/tmp/v016-$RUN_ID-$app.log 2>&1 &
         fi
         sleep 3; cap "app-$app"
-        pkill -x markhor-$app 2>/dev/null; sleep 0.8
+        pkill -x "$(printf %.15s "markhor-$app")" 2>/dev/null; sleep 0.8
     done
     # Preview with a real image, screenshot tool UI if it has one.
     IMG=$(ls "$HOME"/Pictures/*.png 2>/dev/null | head -1)

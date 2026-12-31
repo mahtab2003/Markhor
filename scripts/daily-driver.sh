@@ -74,9 +74,9 @@ cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null 
 cp target/apt-tools/root/usr/share/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null || true
 printf 'comp_mode = "on"\n' > "$HOME/.config/markhor/wm.toml"  # item I5: this proof exercises the compositor; the comp-off default is asserted by context-menu-proof.sh
 chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings; do pkill -x $p 2>/dev/null || true; done
-    for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x $p 2>/dev/null || true; done
-for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
+    for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
+for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 pkill -x firefox 2>/dev/null || true
 pkill -x firefox-bin 2>/dev/null || true
 pkill -x mousepad 2>/dev/null || true
@@ -112,8 +112,8 @@ cleanup() {
     # process is named `firefox-bin`.  The supervisor's death
     # does not kill its children, so list them explicitly.
     [ -n "$DD_KEEP" ] && return
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings; do pkill -x $p 2>/dev/null || true; done
-    for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
+    for p in markhor-notes markhor-calendar markhor-reminders markhor-photos markhor-music markhor-store markhor-calculator markhor-clock markhor-weather markhor-preview markhor-screenshot ffplay; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     pkill -x firefox 2>/dev/null || true
     pkill -x firefox-bin 2>/dev/null || true
     pkill -x mousepad 2>/dev/null || true
@@ -729,7 +729,7 @@ done
 [ "$_fired" = "1" ] || fail "reminder notification never reached markhor-notify"
 shot eco-reminder-banner.png
 echo "DD_ECO_REMINDER_OK"
-xdotool windowclose "$RWID" 2>/dev/null || pkill -x markhor-reminders || true
+xdotool windowclose "$RWID" 2>/dev/null || pkill -x markhor-reminde || true
 sleep 0.5
 
 # 10c. Photo opens in markhor-photos AND markhor-preview.
@@ -809,7 +809,7 @@ xdotool type "23:55"
 eco_click "$CWID" 592 548   # Save
 sleep 1
 grep -q "DD Widget Event" "$HOME/.local/share/markhor/calendar.json" || fail "calendar event was not saved by the app"
-pkill -x markhor-calendar || true
+pkill -x markhor-calenda || true
 # The widget redraws on the minute flip; poll the session log for
 # its Up Next state line.
 _upnext=0; _i=0
@@ -836,7 +836,7 @@ markhor-contacts --list | grep -q "DD Contact Person" || fail "contacts list mis
 MARKHOR_CONTACTS_GEOMETRY=200,110,860,560 markhor-contacts >/tmp/markhor-dd-$RUN_ID-contacts-gui.log 2>&1 &
 sleep 2
 grep -q "CONTACTS_READY" /tmp/markhor-dd-$RUN_ID-contacts-gui.log || fail "markhor-contacts GUI did not start"
-pkill -x markhor-contacts || true
+pkill -x markhor-contact || true
 sleep 0.5
 echo "DD_ECO_CONTACTS_OK"
 
@@ -865,7 +865,7 @@ echo "DD_ECO_STICKIES_OK"
 # stickies exited at startup on the empty store), so the gate
 # stops it; the logout orphan check below covers the
 # session-supervised components.
-pkill -x markhor-stickies || true
+pkill -x markhor-stickie || true
 sleep 0.5
 echo "DD_ECOSYSTEM_OK"
 

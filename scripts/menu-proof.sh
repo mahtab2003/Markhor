@@ -26,12 +26,12 @@ rm -rf "$HOME"
 mkdir -p "$HOME/.config/markhor" "$HOME/.local/share/applications" "$HOME/.local/share/markhor/notes"
 cp assets/applications/*.desktop "$HOME/.local/share/applications/" 2>/dev/null || true
 printf '# Existing\nHello\n' > "$HOME/.local/share/markhor/notes/Existing.md"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-notes firefox; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-notes firefox; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 Xvfb :95 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
-trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-notes firefox; do pkill -x $p 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
+trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-notes firefox; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
 sleep 1
 export DISPLAY=:95
 export XDG_RUNTIME_DIR=/tmp/markhor-menu-run

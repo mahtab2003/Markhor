@@ -98,7 +98,7 @@ SLOG="$TMPDIR/session.log"
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-preview markhor-photos markhor-weather; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true

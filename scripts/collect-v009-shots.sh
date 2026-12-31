@@ -120,7 +120,7 @@ Icon=no-such-icon-anywhere
 Terminal=false
 Categories=Science;
 EOF
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb :92 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
@@ -148,7 +148,7 @@ for page in appearance displays desktop-dock notifications spotlight lockscreen;
     setsid target/debug/markhor-settings --page "$page" >/dev/null 2>&1 &
     sleep 3
     sshot "settings-$page"
-    pkill -x markhor-settings 2>/dev/null || true
+    pkill -x markhor-setting 2>/dev/null || true
     sleep 1
 done
 markhorctl launcher launchpad >/dev/null
@@ -171,7 +171,7 @@ menu = Image.open('docs/screenshots/v0.0.9/shadow-menu-full.png')
 menu.crop((0, 24, 300, 300)).resize((600, 552), Image.LANCZOS).save('docs/screenshots/v0.0.9/shadow-menu.png')
 PYEOF
 echo "shadow zooms done"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings markhor-calculator; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings markhor-calculator; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 kill $_XV 2>/dev/null || true
 rm -f "$HOME/.local/share/applications/nxlong1.desktop" "$HOME/.local/share/applications/nxlong2.desktop" "$HOME/.local/share/applications/nxlong3.desktop"
 echo "COLLECT_DONE"

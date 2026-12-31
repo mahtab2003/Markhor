@@ -17,7 +17,7 @@ export XDG_RUNTIME_DIR=/tmp/markhor-shot-run
 mkdir -p docs/screenshots/v0.0.6
 
 clean_procs() {
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings markhor-control; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-files markhor-settings markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     pkill -x xfce4-terminal 2>/dev/null || true
     sleep 1
 }

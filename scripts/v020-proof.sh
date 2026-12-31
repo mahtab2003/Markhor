@@ -40,7 +40,7 @@ SLOG=/tmp/markhor-v020p-session-$RUN_ID.log
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-notes markhor-settings markhor-files markhor-maps markhor-store; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -156,7 +156,7 @@ done
 grep -q "sidebar_width" "$HOME/.config/markhor/settings-ui.toml" \
     || fail "divider drag did not persist sidebar width"
 echo "DIVIDER_DRAG_OK app=settings"
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.7
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.7
 rm -f "$HOME/.config/markhor/settings-ui.toml"
 
 # --- Notes: Tab to button, ring, Enter activates, sidebar token ---
@@ -272,17 +272,17 @@ sleep 2.5
 setsid markhor-settings --page appearance >/dev/null 2>&1 &
 sleep 2.5
 cap dark-settings-grouped
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.7
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.7
 setsid markhor-settings --page motion >/dev/null 2>&1 &
 sleep 2.5
 cap dark-settings-motion-grouped
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.7
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.7
 printf 'mode = "light"\n' > "$HOME/.config/markhor/theme.toml"
 sleep 1.5
 setsid markhor-settings --page battery >/dev/null 2>&1 &
 sleep 2.5
 cap light-settings-battery-grouped
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.6
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.6
 
 # --- Audit census + pixel assertions ---
 sh scripts/audit-hardcoded.sh > /tmp/v020p-$RUN_ID-audit.txt 2>&1 \

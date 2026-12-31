@@ -38,7 +38,7 @@ DISPLAY=:91; export DISPLAY
 Xvfb :91 -screen 0 1920x1080x24 >/tmp/markhor-v7-xvfb.log 2>&1 &
 XPID=$!
 sleep 2
-cleanup() { kill $XPID 2>/dev/null; for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-widgets markhor-settings markhor-control markhor-files markhor-lock markhor-theme; do pkill -x $p 2>/dev/null; done; pkill -x xfce4-terminal 2>/dev/null; pkill -x mousepad 2>/dev/null; pkill -f "tools/firefox" 2>/dev/null; true; }
+cleanup() { kill $XPID 2>/dev/null; for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-widgets markhor-settings markhor-control markhor-files markhor-lock markhor-theme; do pkill -x "$(printf %.15s "$p")" 2>/dev/null; done; pkill -x xfce4-terminal 2>/dev/null; pkill -x mousepad 2>/dev/null; pkill -f "tools/firefox" 2>/dev/null; true; }
 trap cleanup EXIT
 dbus-daemon --session --fork --print-address=1 > "$HOME/dbus.addr" 2>/dev/null || true
 DBUS_SESSION_BUS_ADDRESS=$(cat "$HOME/dbus.addr"); export DBUS_SESSION_BUS_ADDRESS
@@ -106,7 +106,7 @@ stop_session() {
     # and the old WM keeps the root redirect into the next session
     # (proven: session-2 MC saw wins=1 — the stacked-WM bug).
     sleep 1
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-widgets markhor-settings markhor-control markhor-files markhor-lock markhor-search markhor-theme; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-widgets markhor-settings markhor-control markhor-files markhor-lock markhor-search markhor-theme; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     pkill -x xfce4-terminal 2>/dev/null || true
     pkill -x mousepad 2>/dev/null || true
     pkill -f "tools/firefox" 2>/dev/null || true

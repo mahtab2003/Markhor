@@ -39,7 +39,7 @@ SLOG=/tmp/markhor-v019p-session-$RUN_ID.log
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-calculator markhor-store markhor-settings markhor-maps markhor-control; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -215,7 +215,7 @@ echo "DOCK_LABEL_ELAPSED_MS=$ELAPSED"
 grep "DOCK_LABEL" "$SLOG" | tail -1
 cap light-dock-label
 xdotool mousemove 960 400; sleep 0.6
-pkill -x markhor-calculator 2>/dev/null || true; sleep 0.6
+pkill -x markhor-calcula 2>/dev/null || true; sleep 0.6
 
 # --- Mission Deck entrance ---
 setsid env MARKHOR_CALCULATOR_GEOMETRY=200,120,700,560 markhor-calculator >/dev/null 2>&1 &
@@ -223,7 +223,7 @@ sleep 2.5
 ipc wm '{"cmd":"mission-control"}' >/dev/null; sleep 1.2; cap light-mission-control
 entrance mission-control 300
 esc; sleep 0.6
-pkill -x markhor-calculator 2>/dev/null || true; sleep 0.6
+pkill -x markhor-calcula 2>/dev/null || true; sleep 0.6
 
 # --- Store: I-beam cursor + caret blink ---
 setsid env MARKHOR_STORE_GEOMETRY=110,70,980,620 markhor-store \
@@ -254,10 +254,10 @@ echo "MAPS_VEIL_OK"
 pkill -x markhor-maps 2>/dev/null || true; sleep 0.6
 setsid markhor-settings --page battery >/tmp/v019p-$RUN_ID-settings.log 2>&1 &
 sleep 2.5; cap light-settings-battery
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.7
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.7
 setsid markhor-settings --page motion >/dev/null 2>&1 &
 sleep 2.5; cap light-settings-motion
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.7
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.7
 
 # --- Reduce Motion: entrances instant (dur_ms=0) ---
 printf 'reduce_motion = true\n' > "$HOME/.config/markhor/metrics.toml"
@@ -281,10 +281,10 @@ pkill -x markhor-control 2>/dev/null || true; sleep 0.6
 setsid env MARKHOR_CALCULATOR_GEOMETRY=200,120,700,560 markhor-calculator >/dev/null 2>&1 &
 sleep 2.5
 xdotool mousemove $((200 + 294)) $((120 + 127)); sleep 0.7; cap dark-calc-hover
-pkill -x markhor-calculator 2>/dev/null || true; sleep 0.6
+pkill -x markhor-calcula 2>/dev/null || true; sleep 0.6
 setsid markhor-settings --page battery >/dev/null 2>&1 &
 sleep 2.5; cap dark-settings-battery
-pkill -x markhor-settings 2>/dev/null || true; sleep 0.6
+pkill -x markhor-setting 2>/dev/null || true; sleep 0.6
 printf 'mode = "light"\n' > "$HOME/.config/markhor/theme.toml"
 sleep 2
 

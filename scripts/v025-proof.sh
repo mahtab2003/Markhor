@@ -69,7 +69,7 @@ SLOG="$TMPDIR/session.log"
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-files markhor-contacts markhor-fonts; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -166,7 +166,7 @@ xdotool type --delay 30 "Family"; sleep 0.4
 xdotool key Return; sleep 0.8
 wait_log "$TMPDIR/contacts.log" "CONTACTS_GROUP_NEW name=Family" "GUI group create" 10
 cap light-contacts-group-created
-pkill -x markhor-contacts 2>/dev/null || true; sleep 0.7
+pkill -x markhor-contact 2>/dev/null || true; sleep 0.7
 markhor-contacts --group-add Family Ada >"$TMPDIR/g1.log" 2>&1 \
     || fail "group-add Ada: $(cat "$TMPDIR/g1.log")"
 grep -q "CONTACTS_GROUP_ADD_OK" "$TMPDIR/g1.log" || fail "group-add marker"
@@ -195,7 +195,7 @@ wait_log "$TMPDIR/contacts2.log" "CONTACTS_READY count=2 groups=1" "contacts rel
 # Click Kin group row: client (146,79) -> root (226,139).
 xdotool mousemove 226 139 click 1; sleep 0.8
 cap light-contacts-group-filter
-pkill -x markhor-contacts 2>/dev/null || true; sleep 0.7
+pkill -x markhor-contact 2>/dev/null || true; sleep 0.7
 
 # --- (3) Font Book validate / install / remove ---
 setsid env MARKHOR_FONTS_GEOMETRY=80,60,940,600 markhor-fonts \
@@ -265,7 +265,7 @@ setsid env MARKHOR_CONTACTS_GEOMETRY=80,60,980,620 markhor-contacts \
 sleep 2.5
 xdotool mousemove 226 139 click 1; sleep 0.8
 cap dark-contacts-group
-pkill -x markhor-contacts 2>/dev/null || true; sleep 0.7
+pkill -x markhor-contact 2>/dev/null || true; sleep 0.7
 setsid env MARKHOR_FONTS_GEOMETRY=80,60,940,600 markhor-fonts \
     >"$TMPDIR/fonts-dark.log" 2>&1 &
 sleep 3

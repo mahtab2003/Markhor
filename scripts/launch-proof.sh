@@ -62,12 +62,12 @@ Icon=markhor-terminal
 Terminal=false
 Categories=Utility;
 EOF
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets xfce4-terminal firefox htop; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets xfce4-terminal firefox htop; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 Xvfb :96 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
-trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets xfce4-terminal firefox htop; do pkill -x $p 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
+trap 'for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets xfce4-terminal firefox htop; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done; kill $_XV 2>/dev/null || true' EXIT
 sleep 1
 export DISPLAY=:96
 export XDG_RUNTIME_DIR=/tmp/markhor-launch-run

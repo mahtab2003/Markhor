@@ -33,7 +33,7 @@ python3 -c "from PIL import Image; Image.new('RGB', (400, 300), (70, 130, 200)).
 # menu shape is deterministic: Pause / Stop / Copy File Path).
 ffmpeg -y -loglevel error -f lavfi -i "testsrc=duration=30:size=320x240:rate=10" -pix_fmt yuv420p "$HOME/menu-proof/clip.mp4"
 
-for p in markhor-calculator markhor-clock markhor-calendar markhor-preview markhor-maps markhor-fonts markhor-player markhor-voicememos markhor-weather; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-calculator markhor-clock markhor-calendar markhor-preview markhor-maps markhor-fonts markhor-player markhor-voicememos markhor-weather; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 Xvfb :97 -screen 0 1280x800x24 >/dev/null 2>&1 &
 _XV=$!
@@ -71,7 +71,7 @@ xdotool mousemove 300 168 click 1   # Copy Result (row 0)
 sleep 0.7
 grep -q "CALCULATOR_COPY kind=result value=4" /tmp/menus-calc.log || { echo "MENUS_FAIL: calculator copy"; cat /tmp/menus-calc.log; exit 1; }
 echo "MENUS_CALCULATOR_OK"
-pkill -x markhor-calculator 2>/dev/null || true
+pkill -x markhor-calcula 2>/dev/null || true
 sleep 0.5
 
 # ---------- Clock: city row -> Copy Time ----------
@@ -101,7 +101,7 @@ xdotool mousemove 660 204 click 1   # Copy Title (row 1)
 sleep 0.7
 grep -q "CALENDAR_COPY kind=title" /tmp/menus-cal.log || { echo "MENUS_FAIL: calendar copy"; cat /tmp/menus-cal.log; exit 1; }
 echo "MENUS_CALENDAR_OK"
-pkill -x markhor-calendar 2>/dev/null || true
+pkill -x markhor-calenda 2>/dev/null || true
 sleep 0.5
 
 # ---------- Preview: canvas -> Copy File Path ----------
@@ -181,7 +181,7 @@ xdotool mousemove 310 326 click 1   # Copy File Path (row 1)
 sleep 0.7
 grep -q "VOICEMEMOS_COPY kind=path" /tmp/menus-memos.log || { echo "MENUS_FAIL: voicememos copy"; cat /tmp/menus-memos.log; exit 1; }
 echo "MENUS_VOICEMEMOS_OK"
-pkill -x markhor-voicememos 2>/dev/null || true
+pkill -x markhor-voiceme 2>/dev/null || true
 sleep 0.5
 
 # ---------- Weather: place row -> Refresh ----------

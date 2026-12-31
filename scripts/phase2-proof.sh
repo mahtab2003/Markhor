@@ -15,7 +15,7 @@ printf 'comp_mode = "on"\n' > "$HOME/.config/markhor/wm.toml"  # item I5: this p
 printf 'components = ["markhor-theme", "markhor-wm", "markhor-panel", "markhor-dock", "markhor-launcher", "markhor-notify"]\n' > "$HOME/.config/markhor/session.toml"
 
 # Clean any leftovers from a previous proof run.
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-control; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-control; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 pkill -9 -f "markhor-lock-test" 2>/dev/null || true
 pkill -9 -f "Xvfb :98" 2>/dev/null || true
 sleep 1
@@ -28,7 +28,7 @@ cleanup() {
     # leaving Xvfb + components orphaned (proven by daily-driver
     # runs 1-2).  The supervisor's death does not kill its
     # children, so list them explicitly.
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-lock; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-lock; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     pkill -x xfce4-terminal 2>/dev/null || true
     pkill -9 -f "markhor-lock-test" 2>/dev/null || true
     [ -n "$DBUS_PID" ] && kill $DBUS_PID 2>/dev/null || true

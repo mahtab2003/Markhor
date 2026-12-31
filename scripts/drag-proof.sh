@@ -17,7 +17,7 @@ rm -rf "$HOME" "$XDG_RUNTIME_DIR"
 mkdir -p "$HOME/.config/markhor" "$XDG_RUNTIME_DIR" "$HOME/Documents"
 printf 'comp_mode = "on"\n' > "$HOME/.config/markhor/wm.toml"  # item I5: this proof exercises the compositor; the comp-off default is asserted by context-menu-proof.sh
 printf 'components = ["markhor-theme", "markhor-wm", "markhor-panel", "markhor-dock", "markhor-launcher"]\n' > "$HOME/.config/markhor/session.toml"
-for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-theme markhor-settings markhor-files; do pkill -x $p 2>/dev/null || true; done
+for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-theme markhor-settings markhor-files; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
 sleep 1
 
 DISP=:93
@@ -29,7 +29,7 @@ cleanup() {
     # leaving Xvfb + components orphaned (proven by daily-driver
     # runs 1-2).  The supervisor's death does not kill its
     # children, so list them explicitly.
-    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings markhor-files; do pkill -x $p 2>/dev/null || true; done
+    for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme markhor-widgets markhor-settings markhor-files; do pkill -x "$(printf %.15s "$p")" 2>/dev/null || true; done
     pkill -x xfce4-terminal 2>/dev/null || true
     kill $XVFB_PID 2>/dev/null || true
     true

@@ -81,7 +81,7 @@ SLOG="$TMPDIR/session.log"
 cleanup() {
     for p in markhor-session markhor-wm markhor-panel markhor-dock markhor-launcher markhor-notify markhor-theme \
              markhor-widgets markhor-notes markhor-calendar markhor-calculator; do
-        pkill -x $p 2>/dev/null || true
+        pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
     done
     [ -n "${DBUS_PID:-}" ] && kill $DBUS_PID 2>/dev/null || true
     [ -n "${_XV:-}" ] && kill $_XV 2>/dev/null || true
@@ -260,7 +260,7 @@ cap light-calculator-convert-data
 xdotool key Return; sleep 0.8
 wait_log "$TMPDIR/calc.log" "CALCULATOR_CONVERT_EVAL 1 GB = 0.9313" "data conversion" 10
 echo "CALC_CONVERT_DATA_OK"
-pkill -x markhor-calculator 2>/dev/null || true; sleep 0.7
+pkill -x markhor-calcula 2>/dev/null || true; sleep 0.7
 
 # --- Dark captures ---
 printf 'mode = "dark"\n' > "$HOME/.config/markhor/theme.toml"
@@ -272,13 +272,13 @@ setsid env MARKHOR_CALCULATOR_GEOMETRY=1150,120,700,560 markhor-calculator \
 sleep 2.5
 cap dark-notes-calculator-convert
 pkill -x markhor-notes 2>/dev/null || true
-pkill -x markhor-calculator 2>/dev/null || true
+pkill -x markhor-calcula 2>/dev/null || true
 sleep 0.7
 setsid env MARKHOR_CALENDAR_GEOMETRY=200,60,1100,760 markhor-calendar \
     >"$TMPDIR/calendar-dark.log" 2>&1 &
 sleep 2.5
 cap dark-calendar-alarm-event
-pkill -x markhor-calendar 2>/dev/null || true; sleep 0.5
+pkill -x markhor-calenda 2>/dev/null || true; sleep 0.5
 printf 'mode = "light"\n' > "$HOME/.config/markhor/theme.toml"
 
 python3 - <<'PYEOF'

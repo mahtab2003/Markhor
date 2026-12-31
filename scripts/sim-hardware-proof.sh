@@ -29,7 +29,7 @@ nxenv() {
 }
 shot() { DISPLAY=$DISP xwd -root -silent 2>/dev/null | xwdtopnm 2>/dev/null | pnmtopng > "$OUTDIR/$1" 2>/dev/null; }
 page() { # page <settings-page> <png>
-    sudo -n -u $TRIAL pkill -x markhor-settings 2>/dev/null || true
+    sudo -n -u $TRIAL pkill -x markhor-setting 2>/dev/null || true
     sleep 1
     nxenv sh -c "setsid markhor-settings --page $1 >/dev/null 2>&1 &"
     sleep 3
@@ -125,7 +125,7 @@ sudo -n -u $TRIAL markhor-sim-battery 50 discharging
 sudo -n -u $TRIAL markhor-sim-brightness 70
 for p in markhor-settings markhor-control markhor-session markhor-wm markhor-panel markhor-dock \
          markhor-launcher markhor-notify markhor-widgets markhor-search markhor-theme; do
-    sudo -n -u $TRIAL pkill -x $p 2>/dev/null || true
+    sudo -n -u $TRIAL pkill -x "$(printf %.15s "$p")" 2>/dev/null || true
 done
 sleep 2
 sudo -n -u $TRIAL sh -c 'pulseaudio -k' 2>/dev/null || true

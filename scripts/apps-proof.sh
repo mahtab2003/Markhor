@@ -91,7 +91,7 @@ grep -q "STICKIES_READY notes=1" /tmp/apps-stickies1.log || fail "stickies first
 WID1=$(xdotool search --name "Sticky Note" 2>/dev/null | head -1)
 [ -n "$WID1" ] || fail "sticky window missing on first start"
 GEO1=$(xdotool getwindowgeometry "$WID1" 2>/dev/null | grep -o "Position: [0-9,]*" || true)
-pkill -x markhor-stickies; sleep 1
+pkill -x markhor-stickie; sleep 1
 markhor-stickies >/tmp/apps-stickies2.log 2>&1 &
 sleep 2
 grep -q "STICKIES_READY notes=1" /tmp/apps-stickies2.log || fail "stickies restart"
@@ -100,7 +100,7 @@ WID2=$(xdotool search --name "Sticky Note" 2>/dev/null | head -1)
 GEO2=$(xdotool getwindowgeometry "$WID2" 2>/dev/null | grep -o "Position: [0-9,]*" || true)
 [ "$GEO1" = "$GEO2" ] || fail "sticky position changed across restart ($GEO1 vs $GEO2)"
 grep -q "restore me please" "$HOME/.local/share/markhor/stickies.json" || fail "sticky text lost"
-pkill -x markhor-stickies; sleep 0.5
+pkill -x markhor-stickie; sleep 0.5
 echo "APPS_STICKIES_RESTORE_OK pos='$GEO2'"
 kill $XVFB_PID 2>/dev/null || true
 echo "APPS_PROOF_OK"
