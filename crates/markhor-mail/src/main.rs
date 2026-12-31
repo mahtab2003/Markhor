@@ -629,7 +629,7 @@ impl App {
             markhor_render::draw_text_box(ctx, pad as f64, y as f64, col_w as f64,
                 &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text_secondary), label, false);
-            y += 18;
+            y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
             let (val, cur) = self.fields.get(i).cloned().unwrap_or_default();
             let shown = if i == 5 { "•".repeat(val.chars().count()) } else { val };
             markhor_appkit::text_field(ctx, &mut self.hits, pad, y, col_w,
@@ -647,7 +647,7 @@ impl App {
             markhor_render::draw_text_box(ctx, pad as f64, y as f64, col_w as f64,
                 &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text_secondary), labels[i], false);
-            y += 18;
+            y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
             let (val, cur) = self.compose.get(i).cloned().unwrap_or_default();
             if i < 2 {
                 markhor_appkit::text_field(ctx, &mut self.hits, pad, y, col_w,

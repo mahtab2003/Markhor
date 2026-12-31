@@ -191,7 +191,7 @@ impl Term {
         if self.cx + 1 >= self.cols {
             self.wrap_pending = true;
         } else {
-            self.cx += 1;
+            self.cx += CELL_STEP;
         }
     }
 
@@ -565,6 +565,8 @@ struct App {
 }
 
 const TAB_H: i32 = 34;
+/// One terminal cell step (grid advance, not spacing).
+const CELL_STEP: usize = 1;
 const PAD: i32 = 10;
 
 impl App {
@@ -718,13 +720,13 @@ impl App {
                                 if c2.fg == u32::MAX { fg_def } else { c2.fg }
                             } else if c2.bg == u32::MAX { bg_def } else { c2.bg };
                             if bg2 != bg { break; }
-                            x += 1;
+                            x += CELL_STEP;
                         }
                         markhor_render::set(&ctx, rgb(bg));
                         ctx.rectangle(PAD as f64 + start as f64 * cw, y, (x - start) as f64 * cw, ch);
                         let _ = ctx.fill();
                     } else {
-                        x += 1;
+                        x += CELL_STEP;
                     }
                 }
                 // Selection.
