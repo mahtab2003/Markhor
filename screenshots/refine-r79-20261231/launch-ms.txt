@@ -1,0 +1,22 @@
+LAUNCH markhor-files 270ms
+LAUNCH markhor-settings 44ms
+LAUNCH markhor-notes 76ms
+LAUNCH markhor-calendar 39ms
+LAUNCH markhor-reminders 46ms
+LAUNCH markhor-photos 47ms
+LAUNCH markhor-music 41ms
+LAUNCH markhor-store 46ms
+LAUNCH markhor-calculator 41ms
+LAUNCH markhor-clock 42ms
+LAUNCH markhor-weather 44ms
+LAUNCH markhor-contacts 38ms
+LAUNCH markhor-maps 80ms
+LAUNCH markhor-podcasts 163ms
+LAUNCH markhor-voicememos 169ms
+LAUNCH markhor-fonts 71ms
+LAUNCH markhor-player 75ms
+LAUNCH markhor-preview 46ms
+LAUNCH markhor-screenshot 44ms
+LAUNCH markhor-stickies 67ms
+LAUNCH markhor-control 40ms
+PERF_OK

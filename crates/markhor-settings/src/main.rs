@@ -1948,10 +1948,18 @@ fn collapse_status(text: &str) -> String {
 /// Scroll direction/speed tokens still apply via
 /// the sign/scale the caller folds in. Pure.
 fn content_wheel_step(m: &markhor_theme::Metrics) -> i32 {
-    2 * m.form_row_height.max(1)
+    // R79: honour scroll_speed (was a dead control on
+    // content/sidebar wheel; only Notifications applied
+    // scroll_factor). Stay a pitch multiple so rows
+    // still land whole at rest.
+    let pitch = m.form_row_height.max(1);
+    let rows = (2.0 * m.scroll_factor().abs()).round().max(1.0) as i32;
+    rows * pitch
 }
 fn sidebar_wheel_step(m: &markhor_theme::Metrics) -> i32 {
-    2 * sidebar_row_pitch(m).max(1)
+    let pitch = sidebar_row_pitch(m).max(1);
+    let rows = (2.0 * m.scroll_factor().abs()).round().max(1.0) as i32;
+    rows * pitch
 }
 
 #[derive(Clone, Copy)]

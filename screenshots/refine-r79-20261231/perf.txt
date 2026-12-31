@@ -1,0 +1,9 @@
+R79 measured (Xvfb 1280x800, debug binaries, this VM load ~2; NOT owner hardware, NOT release)
+Dock glide (scripts/dock-perf.sh r79-on on debug, 120Hz pointer sweep, magnification on):
+  59.2 fps active; frame interval med 16.64ms p90 18.34 p99 25.22 max 327.5 (warm-up spike)
+  draw med 2.55ms p90 3.49 p99 12.24 max 36.5; presented med 115824 px/frame, 19.5 MB/s PutImage
+  Budget 16.6ms: median at budget, p90 over. Method: in-app MARKHOR_DOCK_PERF log (no flamegraph/perf in VM path used)
+Launch to visible window: see launch-ms.txt (38-270ms; Files 270 first, Podcasts 163, Voice 169, most <80)
+Settings scroll: wheel coalesced + cached raster (R9), SETTINGS_FRAME_P95/DRAW_MS instrumentation exists;
+  found scroll_speed dead on content/sidebar wheel (only Notifications applied it) -> fixed R79.
+Release profile: opt-level 3 in Cargo.toml (checked); measurements above are debug, stated.
