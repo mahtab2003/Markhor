@@ -2,7 +2,8 @@
 Type=Application
 Name=Markhor Store
 Comment=Browse, install and remove software
-Exec=markhor-store
+Exec=markhor-store %F
 Icon=markhor-store
 Terminal=false
 Categories=System;PackageManager;
+MimeType=application/vnd.debian.binary-package;application/x-deb;

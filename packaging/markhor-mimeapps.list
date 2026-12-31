@@ -1,0 +1,18 @@
+[Default Applications]
+inode/directory=markhor-files.desktop
+audio/mpeg=markhor-music.desktop
+audio/flac=markhor-music.desktop
+audio/ogg=markhor-music.desktop
+audio/wav=markhor-music.desktop
+audio/mp4=markhor-music.desktop
+video/mp4=markhor-player.desktop
+video/x-matroska=markhor-player.desktop
+video/webm=markhor-player.desktop
+video/quicktime=markhor-player.desktop
+image/png=markhor-preview.desktop
+image/jpeg=markhor-preview.desktop
+application/pdf=markhor-preview.desktop
+application/vnd.debian.binary-package=markhor-store.desktop
+application/x-deb=markhor-store.desktop
+application/x-executable=markhor-files.desktop
+application/vnd.appimage=markhor-files.desktop

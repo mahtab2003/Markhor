@@ -7417,10 +7417,36 @@ impl Files {
                     .filter(|p| p.exists())
                     .unwrap_or_else(|| PathBuf::from(name))
             };
+            // R58: Markhor handlers first — an x86_64 binary /
+            // AppImage / .deb must never fall through to
+            // xdg-open (owner: it opened a Chrome search).
+            let audio_exts = ["mp3","flac","ogg","wav","m4a","opus","aac"];
+            let is_elf = std::fs::File::open(&e.path)
+                .and_then(|mut f| { use std::io::Read; let mut b=[0u8;4];
+                    f.read_exact(&mut b).map(|_| b) })
+                .map(|b| &b == b"\x7fELF").unwrap_or(false);
             let (program, tag) = if video_exts.contains(&ext.as_str()) {
                 (sibling("markhor-player"), "FILES_PLAYER")
+            } else if audio_exts.contains(&ext.as_str()) {
+                (sibling("markhor-music"), "FILES_MUSIC")
             } else if preview_exts.contains(&ext.as_str()) {
                 (sibling("markhor-preview"), "FILES_PREVIEW")
+            } else if ext == "deb" {
+                (sibling("markhor-store"), "FILES_STORE_DEB")
+            } else if ext == "appimage" || is_elf {
+                // Run it (double-click intent); add +x if missing.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(md) = std::fs::metadata(&e.path) {
+                        let mut perm = md.permissions();
+                        if perm.mode() & 0o111 == 0 {
+                            perm.set_mode(perm.mode() | 0o755);
+                            let _ = std::fs::set_permissions(&e.path, perm);
+                        }
+                    }
+                }
+                (e.path.clone(), "FILES_EXEC")
             } else {
                 (PathBuf::from("xdg-open"), "FILES_XDG_OPEN")
             };

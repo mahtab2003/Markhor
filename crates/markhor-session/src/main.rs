@@ -1594,6 +1594,32 @@ fn main() {
             std::env::set_var("GTK_THEME", "Markhor");
         }
     }
+    // R58 session-scoped file defaults: our mimeapps.list
+    // lives in Markhor's own config dir, prepended to
+    // XDG_CONFIG_DIRS for this session only — the user's
+    // ~/.config/mimeapps.list (Xfce) is never touched.
+    {
+        let dir = markhor_core::config_dir().join("session-config");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("mimeapps.list"),
+            "[Default Applications]\n\
+             inode/directory=markhor-files.desktop\n\
+             audio/mpeg=markhor-music.desktop\n\
+             audio/flac=markhor-music.desktop\n\
+             audio/ogg=markhor-music.desktop\n\
+             video/mp4=markhor-player.desktop\n\
+             video/x-matroska=markhor-player.desktop\n\
+             video/webm=markhor-player.desktop\n\
+             image/png=markhor-preview.desktop\n\
+             image/jpeg=markhor-preview.desktop\n\
+             application/pdf=markhor-preview.desktop\n\
+             application/vnd.debian.binary-package=markhor-store.desktop\n\
+             application/x-deb=markhor-store.desktop\n");
+        let prev = std::env::var("XDG_CONFIG_DIRS")
+            .unwrap_or_else(|_| "/etc/xdg".into());
+        std::env::set_var("XDG_CONFIG_DIRS",
+            format!("{}:{}", dir.display(), prev));
+    }
     markhor_core::log("markhor-session",
         "SESSION_ENV XDG_CURRENT_DESKTOP=Markhor GTK_USE_PORTAL=1");
     // v0.0.216: saved language first (env, inherited by every
