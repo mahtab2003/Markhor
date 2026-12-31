@@ -131,7 +131,11 @@ fn panel_width(m: &markhor_theme::Metrics) -> i32 {
     // ellipsised ("Blu...", "Bri...", round-6 capture).
     // Grow the floor with the text size: 522 at 20pt,
     // text_w=157, "Brightness" whole.
-    let floor = 360 + ((m.font_size - 11.0).max(0.0) * 18.0) as i32;
+    // R62: 360 left text_w=86 and the Focus state
+    // "Do Not Disturb" ellipsised to "Do Not Dist…"
+    // (screenshot-confirmed). 396 -> tile 176,
+    // text_w 104, longest state whole.
+    let floor = 396 + ((m.font_size - 11.0).max(0.0) * 18.0) as i32;
     m.control_panel_width.clamp(floor.min(640), 640)
 }
 
@@ -1401,19 +1405,24 @@ impl Control {
                     // colour glyph — same >= 4.6:1 both ways;
                     // raw orange glyph on white was 2.06:1).
                     let (tile_fill, tile_ink) = tile_pair(tile.color);
+                    // R62: Off really is a grey disc now
+                    // (comment promised it; code painted
+                    // the identity colour, so Dark/Stage/
+                    // Night Off read as On beside the grey
+                    // unavailable discs).
                     let disc_col = if !tile.available {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.25)
                     } else if tile.on {
                         tile_ink
                     } else {
-                        tile_fill
+                        t.colors.c(&t.colors.text_secondary).with_alpha(0.55)
                     };
                     let glyph_col = if !tile.available {
                         t.colors.c(&t.colors.text_secondary).with_alpha(0.6)
                     } else if tile.on {
                         tile_fill
                     } else {
-                        tile_ink
+                        Rgba(1.0, 1.0, 1.0, 1.0)
                     };
                     ctx.arc((x + geo.disc_cx) as f64, cy as f64, 16.0, 0.0, std::f64::consts::TAU);
                     markhor_render::set(ctx, disc_col);
@@ -1466,7 +1475,10 @@ impl Control {
                     let state_line = (m.small_font_size * m.line_height_factor).ceil();
                     markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64 - name_line - 2.0, text_w as f64, name_line + 2.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, fg, &tile.name, false);
                     if tile.available {
-                        markhor_render::draw_text_box_vcenter(ctx, (x + geo.text_x) as f64, cy as f64, text_w as f64, state_line + 2.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, false);
+                        // R62: long states (SSID, focus name)
+                        // wrap to the second line tile_h
+                        // already reserves, never ellipsis.
+                        markhor_render::draw_text_multiline(ctx, (x + geo.text_x) as f64, cy as f64 + 1.0, text_w as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sub, &tile.state, 2, false);
                     } else {
                         // S7-001: the reason wraps over two lines
                         // instead of ellipsising mid-word.
@@ -2718,8 +2730,8 @@ mod tests {
         // 2026-12-30: effective width floors at 360 so tile
         // labels fit (text_w 86 >= "Bluetooth" at tile font);
         // a wider user token still wins.
-        assert_eq!(panel_width(&m), 360);
-        assert_eq!(cc_geometry(&m, panel_width(&m), 8).text_w, 86);
+        assert_eq!(panel_width(&m), 396); // R62
+        assert_eq!(cc_geometry(&m, panel_width(&m), 8).text_w, 104);
         let mut wide = m.clone();
         wide.control_panel_width = 420;
         assert_eq!(panel_width(&wide), 420);
@@ -2729,7 +2741,7 @@ mod tests {
         big.font_size = 20.0;
         big.small_font_size = 18.0;
         big.card_padding = 21;
-        assert_eq!(panel_width(&big), 522);
+        assert_eq!(panel_width(&big), 558); // R62 floor+36
         let g = cc_geometry(&big, panel_width(&big), 8);
         assert!(g.text_w >= 150, "text_w {}", g.text_w);
         let need = (20.0f64 * big.line_height_factor).ceil() as i32
