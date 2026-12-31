@@ -37,6 +37,64 @@ struct Pkg {
 /// is uncapped. Now: every package whose name OR short
 /// description contains the query (the GUI's match rule),
 /// no cap, in catalogue order.
+/// R134: Debian version comparison (dpkg verrevcmp):
+/// epoch, then upstream, then revision; '~' sorts
+/// before everything, letters before non-letters.
+fn deb_verrevcmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let order = |c: Option<u8>| -> i32 {
+        match c {
+            None => 0,
+            Some(b'~') => -1,
+            Some(c) if c.is_ascii_digit() => 0,
+            Some(c) if c.is_ascii_alphabetic() => c as i32,
+            Some(c) => c as i32 + 256,
+        }
+    };
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let mut first_diff = Equal;
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let (oa, ob) = (order(a.get(i).copied()), order(b.get(j).copied()));
+            if oa != ob { return oa.cmp(&ob); }
+            i += 1; j += 1;
+        }
+        while i < a.len() && a[i] == b'0' { i += 1; }
+        while j < b.len() && b[j] == b'0' { j += 1; }
+        while i < a.len() && j < b.len() && a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            if first_diff == Equal { first_diff = a[i].cmp(&b[j]); }
+            i += 1; j += 1;
+        }
+        if i < a.len() && a[i].is_ascii_digit() { return Greater; }
+        if j < b.len() && b[j].is_ascii_digit() { return Less; }
+        if first_diff != Equal { return first_diff; }
+    }
+    Equal
+}
+
+fn deb_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let split = |v: &str| {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) if e.bytes().all(|c| c.is_ascii_digit()) && !e.is_empty() =>
+                (e.parse::<u64>().unwrap_or(0), r),
+            _ => (0, v),
+        };
+        let (up, rev) = match rest.rsplit_once('-') {
+            Some((u, r)) => (u, r),
+            None => (rest, "0"),
+        };
+        (epoch, up.to_string(), rev.to_string())
+    };
+    let (ea, ua, ra) = split(a);
+    let (eb, ub, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| deb_verrevcmp(&ua, &ub))
+        .then_with(|| deb_verrevcmp(&ra, &rb))
+        .then(Equal)
+}
+
 fn search_catalogue<'a>(catalogue: &'a [Pkg], query: &str) -> Vec<&'a Pkg> {
     let q = query.to_lowercase();
     catalogue.iter()
@@ -94,9 +152,25 @@ fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
             pkgs.push(p);
         }
     }
-    // dumpavail can repeat a package across archives; keep the first.
-    let mut seen = HashSet::new();
-    pkgs.retain(|p| seen.insert(p.name.clone()));
+    // dumpavail repeats a package across archives/suites;
+    // keep the NEWEST version (R134: keeping the first
+    // showed an older suite's version/size/description).
+    let mut best: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut deduped: Vec<Pkg> = Vec::new();
+    for p in pkgs {
+        match best.get(&p.name) {
+            Some(&i) => {
+                if deb_version_cmp(&p.version, &deduped[i].version) == std::cmp::Ordering::Greater {
+                    deduped[i] = p;
+                }
+            }
+            None => {
+                best.insert(p.name.clone(), deduped.len());
+                deduped.push(p);
+            }
+        }
+    }
+    let mut pkgs = deduped;
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
     pkgs
 }
@@ -3541,11 +3615,11 @@ mod tests {
 
     #[test]
     fn catalogue_parse_and_stamp_cache_roundtrip() {
-        let dump = "Package: beta\nVersion: 2.0\nSection: net\nSize: 2048\nDescription: Beta tool\n long text that must not be kept\n .\n more\n\nPackage: alpha\nVersion: 1.0\nSection: utils\nSize: 1024\nDescription: Alpha\ttabbed\n\nPackage: beta\nVersion: 9.9\nDescription: duplicate archive\n";
+        let dump = "Package: beta\nVersion: 2.0\nSection: net\nSize: 2048\nDescription: Beta tool\n long text that must not be kept\n .\n more\n\nPackage: alpha\nVersion: 1.0\nSection: utils\nSize: 1024\nDescription: Alpha\ttabbed\n\nPackage: beta\nVersion: 9.9\nSection: net\nSize: 4096\nDescription: duplicate archive\n";
         let pkgs = parse_catalogue(dump.lines().map(|l| l.to_string()));
         assert_eq!(pkgs.len(), 2, "duplicate archive stanza dropped");
         assert_eq!(pkgs[0].name, "alpha");
-        assert_eq!((pkgs[1].version.as_str(), pkgs[1].size), ("2.0", 2048));
+        assert_eq!((pkgs[1].version.as_str(), pkgs[1].size), ("9.9", 4096), "R134 newest stanza wins");
         let tsv = catalogue_to_tsv(&pkgs, "abc123");
         let back = catalogue_from_tsv(&tsv, "abc123").unwrap();
         assert_eq!(back.len(), 2);
@@ -3659,6 +3733,27 @@ mod tests {
         assert_eq!(hits[24].name, "firefox-addon-25");
         assert_eq!(hits[27].name, "desc-hit-3");
         assert!(search_catalogue(&catalogue, "no-such-thing").is_empty());
+    }
+
+    #[test]
+    fn r134_debian_version_cmp_and_newest_dedup() {
+        use std::cmp::Ordering::*;
+        // Each pair verified against dpkg --compare-versions.
+        assert_eq!(deb_version_cmp("1.0~beta1", "1.0"), Less);
+        assert_eq!(deb_version_cmp("1:0.5", "2.0"), Greater);
+        assert_eq!(deb_version_cmp("1.0-1", "1.0-2"), Less);
+        assert_eq!(deb_version_cmp("1.0a", "1.0.1"), Less);
+        assert_eq!(deb_version_cmp("1.09", "1.1"), Greater);
+        assert_eq!(deb_version_cmp("2.7.2+dfsg-1", "2.7.2-1"), Greater);
+        assert_eq!(deb_version_cmp("1.0", "1.0-0"), Equal);
+        let lines = ["Package: foo", "Version: 1.0", "Description: old", "",
+                     "Package: foo", "Version: 2.0", "Description: new", "",
+                     "Package: foo", "Version: 1.5", "Description: mid", ""]
+            .iter().map(|s| s.to_string());
+        let pkgs = parse_catalogue(lines);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].version, "2.0");
+        assert_eq!(pkgs[0].desc, "new");
     }
 
     #[test]
