@@ -1437,6 +1437,17 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R240 global window minimum scaling: one formula.
+/// Thirteen apps each copied the same window_min body
+/// (font 11->20 lerps the min size between a compact
+/// and a large-text pair). One scaled_window_min; each
+/// app keeps only its two size pairs.
+pub fn scaled_window_min(font_size: f64, w: (i32, i32), h: (i32, i32)) -> (i32, i32) {
+    let t = ((font_size - 11.0) / 9.0).clamp(0.0, 1.0);
+    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
+    (mix(w.0, w.1), mix(h.0, h.1))
+}
+
 /// R239 global drop-target ring: one drag feedback.
 /// Files painted its drop ring as a 2px accent stroke
 /// ON the target rect at six sites (half the stroke
@@ -3174,6 +3185,14 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn scaled_window_min_endpoints() {
+        assert_eq!(scaled_window_min(11.0, (680, 1120), (520, 650)), (680, 520));
+        assert_eq!(scaled_window_min(20.0, (680, 1120), (520, 650)), (1120, 650));
+        assert_eq!(scaled_window_min(9.0, (680, 1120), (520, 650)), (680, 520));
+        assert_eq!(scaled_window_min(30.0, (680, 1120), (520, 650)), (1120, 650));
     }
 
     #[test]

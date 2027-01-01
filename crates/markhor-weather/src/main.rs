@@ -2928,9 +2928,7 @@ fn cli(args: &[String]) -> bool {
 /// change re-publishes them and grows the window.
 fn window_min() -> (i32, i32) {
     let f = markhor_theme::Theme::load().metrics().font_size;
-    let t = ((f - 11.0) / 9.0).clamp(0.0, 1.0);
-    let mix = |a: i32, b: i32| a + ((b - a) as f64 * t).round() as i32;
-    (mix(680, 1120), mix(540, 660))
+    markhor_appkit::scaled_window_min(f, (680, 1120), (540, 660))
 }
 
 fn window_size() -> markhor_appkit::WindowSize {
