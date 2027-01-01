@@ -2504,7 +2504,7 @@ impl Pods {
             }
             if d.episodes > 0 {
                 if !sub.is_empty() { sub += " · "; }
-                sub += &format!("{} episodes", d.episodes);
+                sub += &markhor_core::count_noun(d.episodes, "episode", "episodes");
             }
             if d.updated.len() >= 10 {
                 if !sub.is_empty() { sub += " · "; }

@@ -1023,7 +1023,7 @@ fn drag_is_mark(dx: f64, dy: f64, scale: f64, m: &markhor_theme::Metrics) -> boo
 }
 
 fn status_line(tool: Tool, ink: Ink, count: usize, dirty: bool, scale: f64) -> String {
-    let marks = if count == 1 { "1 mark".to_string() } else { format!("{} marks", count) };
+    let marks = markhor_core::count_noun(count, "mark", "marks");
     let saved = if dirty { "Unsaved changes" } else { "Saved" };
     let zoom = if scale < 0.999 {
         format!(" · {}%", (scale * 100.0).round() as i32)

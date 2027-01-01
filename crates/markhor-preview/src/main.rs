@@ -626,13 +626,7 @@ fn info_line(idx: usize, total: usize, is_pdf: bool, dims: Option<(i32, i32)>, s
         parts.push(format!("{:.0}%{}", scale * 100.0, mode));
     }
     if bytes > 0 {
-        parts.push(if bytes >= 1_000_000 {
-            format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-        } else if bytes >= 1_000 {
-            format!("{:.1} KB", bytes as f64 / 1_000.0)
-        } else {
-            format!("{} bytes", bytes)
-        });
+        parts.push(markhor_core::names::fmt_storage_bytes(bytes)); // R252/R255
     }
     parts.join(" \u{00b7} ")
 }
@@ -952,8 +946,7 @@ impl Preview {
             let size = std::fs::metadata(&self.source).map(|md| md.len()).unwrap_or(0);
             if size > 0 && self.kind != DocKind::Folder {
                 format!("{} \u{00b7} {}", label,
-                    if size >= 1_000 { format!("{:.1} KB", size as f64 / 1_000.0) }
-                    else { format!("{} bytes", size) })
+                    markhor_core::names::fmt_storage_bytes(size))
             } else {
                 label.to_string()
             }
@@ -3352,7 +3345,7 @@ mod tests {
         );
         assert_eq!(
             info_line(0, 1, false, Some((800, 600)), 1.0, 1.0, 45_000),
-            "Image \u{00b7} 800 \u{00d7} 600 px \u{00b7} 100% (Actual Size) \u{00b7} 45.0 KB"
+            "Image \u{00b7} 800 \u{00d7} 600 px \u{00b7} 100% (Actual Size) \u{00b7} 45 KB"
         );
         assert_eq!(
             info_line(1, 5, false, None, 2.5, 2.5, 0),

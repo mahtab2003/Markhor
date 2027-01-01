@@ -2180,7 +2180,7 @@ impl Store {
             // at the widest plausible catalogue size so the
             // row does not jump as the filter changes.
             let result_count = self.visible().len();
-            let count_label = if self.loading { "Loading\u{2026}".to_string() } else { format!("{} results", result_count) };
+            let count_label = if self.loading { "Loading\u{2026}".to_string() } else { markhor_core::count_noun(result_count, "result", "results") };
             let (count_tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &format!("{} results", self.catalogue.len().max(result_count).max(88888)));
             let count_w = count_tw.ceil() as i32 + m.spacing_xs;
             let refresh_w = markhor_appkit::button_width(&ctx, "Refresh", &m);

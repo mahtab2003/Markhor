@@ -148,9 +148,27 @@ pub fn multi_term_match(fields: &[&str], query: &str) -> bool {
     })
 }
 
+/// R255 global number grouping: thousands separators
+/// everywhere a count is shown (Finder/Photos show
+/// "5,000 items", never "5000 items"). One helper;
+/// count_noun — already the shared count spelling in
+/// Files, Music, Photos, Contacts, Calendar — uses it,
+/// so every count surface groups at once.
+pub fn fmt_grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn count_noun(n: impl TryInto<u64>, singular: &str, plural: &str) -> String {
     let n = n.try_into().unwrap_or(u64::MAX);
-    format!("{} {}", n, if n == 1 { singular } else { plural })
+    format!("{} {}", fmt_grouped(n), if n == 1 { singular } else { plural })
 }
 
 /// Standard user folders a fresh profile expects (R47:
@@ -4161,6 +4179,9 @@ mod tests {
         assert!(apps::scan_dirs_from(home, Some("rel"), None)
             .iter().all(|d| d.is_absolute()));
         assert_eq!(crate::count_noun(0, "song", "songs"), "0 songs");
+        assert_eq!(crate::count_noun(5000, "item", "items"), "5,000 items");
+        assert_eq!(crate::fmt_grouped(1_234_567), "1,234,567");
+        assert_eq!(crate::fmt_grouped(999), "999");
         assert_eq!(crate::count_noun(1, "song", "songs"), "1 song");
         assert_eq!(crate::count_noun(2, "item", "items"), "2 items");
     }
