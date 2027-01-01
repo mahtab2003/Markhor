@@ -1796,7 +1796,7 @@ impl Clock {
         // the time ink at larger text sizes and the
         // longest date ran past narrow edges).
         let hero_time = markhor_core::fmt_clock(now.h, now.mi, Some(now.s)); // S14-243
-        let hero_date = format!("{} {} {}", markhor_appkit::WEEKDAYS[markhor_appkit::weekday(now.date.y, now.date.m, now.date.d)], now.date.d, markhor_appkit::MONTHS[(now.date.m - 1) as usize]);
+        let hero_date = markhor_appkit::fmt_date_long_short(&now.date);
         let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, "Local Time");
         let (time_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, &hero_time);
         let (date_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &hero_date);

@@ -94,11 +94,10 @@ fn weekday(y: i32, m: u32, d: u32) -> usize {
     (((days + 3) % 7 + 7) % 7) as usize
 }
 
-const MONTHS: &[&str] = &[
-    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
-];
-
-const WEEKDAYS: &[&str] = &["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+// R277: month/weekday names come from appkit (private
+// copies here spelled the long date with a comma and a
+// padded day, unlike Calendar/Clock).
+use markhor_appkit::{MONTHS, WEEKDAYS};
 
 /// The four formats the widgets ask for, formatted
 /// in-process (perf 2026-12-23: was a `date` subprocess per
@@ -113,10 +112,8 @@ fn date_cmd(fmt: &str) -> String {
             let h12 = match p.h % 12 { 0 => 12, h => h };
             format!("{}:{:02} {}", h12, p.mi, if p.h < 12 { "AM" } else { "PM" })
         }
-        "+%A, %e %B" => format!(
-            "{}, {:2} {}",
-            WEEKDAYS[p.wday], p.d, MONTHS[(p.m - 1) as usize]
-        ),
+        "+%A, %e %B" => markhor_appkit::fmt_date_long_short(
+            &markhor_appkit::Date { y: p.y, m: p.m, d: p.d }),
         _ => String::new(),
     }
 }

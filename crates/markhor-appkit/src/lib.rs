@@ -1011,6 +1011,28 @@ pub fn fmt_date(d: &Date) -> String {
     format!("{:04}-{:02}-{:02}", d.y, d.m, d.d)
 }
 
+/// R277 global long date: one spelling "Friday 1 January
+/// 2027" (no comma, no padded day). Calendar Day title
+/// had no comma, Widgets had "Friday,  1 January", Clock
+/// hero dropped the year, Settings kept a private
+/// month_name table. Invalid month clamps, never panics.
+pub fn fmt_date_long(d: &Date) -> String {
+    format!("{} {} {} {}", WEEKDAYS[weekday(d.y, d.m, d.d)],
+        d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize], d.y)
+}
+
+/// R277: same spelling without the year (Clock hero,
+/// Widgets clock card).
+pub fn fmt_date_long_short(d: &Date) -> String {
+    format!("{} {} {}", WEEKDAYS[weekday(d.y, d.m, d.d)],
+        d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
+}
+
+/// R277: "January 2027" month title, one spelling.
+pub fn fmt_month_year(y: i32, m: u32) -> String {
+    format!("{} {}", MONTHS[(m.clamp(1, 12) - 1) as usize], y)
+}
+
 /// R253 global relative day: one spelling for "when" —
 /// Today / Yesterday / Tomorrow, weekday name within the
 /// coming week (macOS Reminders/Calendar), ISO date
@@ -3561,6 +3583,15 @@ mod tests {
     }
 
             #[test]
+    fn r277_fmt_date_long_one_spelling() {
+        let d = Date { y: 2027, m: 1, d: 1 };
+        assert_eq!(fmt_date_long(&d), "Friday 1 January 2027");
+        assert_eq!(fmt_date_long_short(&d), "Friday 1 January");
+        assert_eq!(fmt_month_year(2027, 1), "January 2027");
+        assert_eq!(fmt_month_year(2027, 13), "December 2027");
+    }
+
+    #[test]
     fn r254_fmt_duration_one_spelling() {
         assert_eq!(fmt_duration(0.0), "0:00");
         assert_eq!(fmt_duration(65.4), "1:05");

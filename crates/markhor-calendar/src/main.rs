@@ -2478,16 +2478,14 @@ impl Cal {
             let ctl = self.ctl_fp(b);
             let title = match self.view {
                 View::Year => format!("{}", self.selected.y),
-                View::Month => format!("{} {}", markhor_appkit::MONTHS[(self.selected.m - 1) as usize], self.selected.y),
+                View::Month => markhor_appkit::fmt_month_year(self.selected.y, self.selected.m),
                 View::Week => {
                     let ws = self.week_start();
                     let we = add_days(ws, 6);
                     format!("{} {} \u{2013} {} {} {}", ws.d, markhor_appkit::MONTHS[(ws.m - 1) as usize],
                         we.d, markhor_appkit::MONTHS[(we.m - 1) as usize], we.y)
                 }
-                View::Day => format!("{} {} {} {}",
-                    markhor_appkit::WEEKDAYS[markhor_appkit::weekday(self.selected.y, self.selected.m, self.selected.d)],
-                    self.selected.d, markhor_appkit::MONTHS[(self.selected.m - 1) as usize], self.selected.y),
+                View::Day => markhor_appkit::fmt_date_long(&self.selected),
             };
             let view = self.view.name();
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
@@ -2859,11 +2857,7 @@ impl Cal {
             let pw = w - px - m.spacing_xl;
             let title = match self.view {
                 View::Year => format!("{}", self.selected.y),
-                View::Month => format!(
-                    "{} {}",
-                    markhor_appkit::MONTHS[(self.selected.m - 1) as usize],
-                    self.selected.y
-                ),
+                View::Month => markhor_appkit::fmt_month_year(self.selected.y, self.selected.m),
                 View::Week => {
                     let ws = self.week_start();
                     let we = add_days(ws, 6);
@@ -2876,14 +2870,7 @@ impl Cal {
                         we.y
                     )
                 }
-                View::Day => format!(
-                    "{} {} {} {}",
-                    markhor_appkit::WEEKDAYS
-                        [markhor_appkit::weekday(self.selected.y, self.selected.m, self.selected.d)],
-                    self.selected.d,
-                    markhor_appkit::MONTHS[(self.selected.m - 1) as usize],
-                    self.selected.y
-                ),
+                View::Day => markhor_appkit::fmt_date_long(&self.selected),
             };
             // Segmented view control + nav, right-aligned.
             // v0.0.49: segment width measured from the widest

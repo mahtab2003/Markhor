@@ -5012,12 +5012,8 @@ fn weekday_mon0(year: i32, month: u32, day: u32) -> u32 {
 }
 
 fn month_name(month: u32) -> &'static str {
-    match month {
-        1 => "January", 2 => "February", 3 => "March",
-        4 => "April", 5 => "May", 6 => "June",
-        7 => "July", 8 => "August", 9 => "September",
-        10 => "October", 11 => "November", _ => "December",
-    }
+    // R277: one month table (appkit), clamped.
+    markhor_appkit::MONTHS[(month.clamp(1, 12) - 1) as usize]
 }
 
 /// R156: real calendar validation for the manual
