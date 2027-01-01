@@ -2611,6 +2611,10 @@ impl Dock {
                     };
                     markhor_appkit::draw_dot(ctx, dx, dy,
                         markhor_appkit::DOT_R_SMALL, dot_col);
+                    if launching && !item.running {
+                        markhor_appkit::draw_state_cue_ring(ctx, dx, dy,
+                            markhor_appkit::DOT_R_SMALL, dot_col, &m);
+                    }
                 }
             },
         );

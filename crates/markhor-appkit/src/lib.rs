@@ -1437,6 +1437,36 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R248 global Differentiate Without Colour cue: one
+/// shape cue. Only Control tiles honoured the token
+/// (checkmark on on-tiles); Dock launching vs running
+/// was colour/alpha only, Files tag identity was the
+/// dot colour only. One draw_state_cue_ring: when the
+/// token is on, a ring around the indicator so state
+/// reads by shape, adopted Dock launching dot and
+/// Files tag dots (initial letter in the dot).
+pub fn draw_dot_label(ctx: &cairo::Context, cx: f64, cy: f64, r: f64,
+                      colour: markhor_theme::Rgba, label: &str, m: &Metrics) {
+    draw_dot(ctx, cx, cy, r, colour);
+    if !m.differentiate_without_colour || label.is_empty() { return; }
+    let lum = 0.2126 * colour.0 + 0.7152 * colour.1 + 0.0722 * colour.2;
+    let ink = if lum > 0.6 { markhor_theme::Rgba(0.0, 0.0, 0.0, 1.0) }
+        else { markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0) };
+    let initial: String = label.chars().take(1).collect();
+    markhor_render::draw_text_box_vcenter(ctx, cx - r, cy - r, r * 2.0, r * 2.0,
+        &m.font_family, r * 1.1, markhor_render::Weight::Bold, ink,
+        &initial, true);
+}
+pub fn draw_state_cue_ring(ctx: &cairo::Context, cx: f64, cy: f64, r: f64,
+                           colour: markhor_theme::Rgba, m: &Metrics) {
+    if !m.differentiate_without_colour { return; }
+    ctx.new_path();
+    ctx.arc(cx, cy, r + 2.5, 0.0, std::f64::consts::TAU);
+    markhor_render::set(ctx, colour);
+    ctx.set_line_width(1.5);
+    let _ = ctx.stroke();
+}
+
 /// R247 global divider grab zone: one hit test. Files
 /// repeated (x - sidebar_w).abs() <= divider_grab_half_
 /// width for press and cursor; Settings derived the

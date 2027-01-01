@@ -6611,9 +6611,9 @@ impl Files {
                 markhor_render::draw_text_box_vcenter(ctx, (x + col_w - 36) as f64, y as f64, 16.0, rg.bubble_h as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", true);
             }
             if let Some(tag) = self.tags_for(&entry.path).first() {
-                markhor_appkit::draw_dot(ctx, (x + col_w - 14) as f64,
+                markhor_appkit::draw_dot_label(ctx, (x + col_w - 14) as f64,
                     (y + rg.bubble_h / 2) as f64,
-                    markhor_appkit::DOT_R_LARGE, tag_color(tag));
+                    markhor_appkit::DOT_R_LARGE, tag_color(tag), tag, m);
             }
             let action = if is_final {
                 format!("colentry:{}", entry_idx)
@@ -6763,9 +6763,9 @@ impl Files {
                     }
                     for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
                         let dot_x = cell_x + cell_w - m.spacing_md - tag_idx as i32 * 13;
-                        markhor_appkit::draw_dot(ctx, dot_x as f64,
+                        markhor_appkit::draw_dot_label(ctx, dot_x as f64,
                             (y + m.spacing_md) as f64,
-                            markhor_appkit::DOT_R_LARGE, tag_color(tag));
+                            markhor_appkit::DOT_R_LARGE, tag_color(tag), tag, m);
                     }
                     self.draw_entry_visual(ctx, &e, icon_x, icon_y, icon_px);
                     let label_y = icon_y + icon_px + m.spacing_sm.max(0) as f64;
@@ -6824,10 +6824,10 @@ impl Files {
                     markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
                     markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
                     for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
-                        markhor_appkit::draw_dot(ctx,
+                        markhor_appkit::draw_dot_label(ctx,
                             (gx0 + name_w - 14 - tag_idx as i32 * 13) as f64,
                             (y + rg.bubble_h / 2) as f64,
-                            markhor_appkit::DOT_R_LARGE, tag_color(tag));
+                            markhor_appkit::DOT_R_LARGE, tag_color(tag), tag, m);
                     }
                     self.hits.push(Hit { x: gx0, y, w: content_w, h: rg.bubble_h, action: format!("entry:{}", i) });
                 }
@@ -10699,10 +10699,10 @@ impl Files {
                 markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
                 markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
                 for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
-                    markhor_appkit::draw_dot(ctx,
+                    markhor_appkit::draw_dot_label(ctx,
                         (gx0 + name_w - 14 - tag_idx as i32 * 13) as f64,
                         (y + rg.bubble_h / 2) as f64,
-                        markhor_appkit::DOT_R_LARGE, tag_color(tag));
+                        markhor_appkit::DOT_R_LARGE, tag_color(tag), tag, m);
                 }
                 self.hits.push(Hit { x: gx0, y, w: content_w, h: rg.bubble_h, action: format!("entry:{}", i) });
             }
