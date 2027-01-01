@@ -202,6 +202,7 @@ struct App {
     scroll: usize,
     confirm_kill: Option<(i32, u64)>,
     status: String,
+    uptime: String, // R294
     dirty: bool,
 }
 
@@ -211,6 +212,11 @@ impl App {
         self.procs = read_procs(&self.prev_ticks, elapsed.max(0.1));
         self.prev_ticks = self.procs.iter().map(|p| ((p.pid, p.start), p.ticks)).collect();
         self.last_sample = std::time::Instant::now();
+        // R294: shared uptime spelling in the status line.
+        let secs = std::fs::read_to_string("/proc/uptime").ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|n| n.parse::<f64>().ok()))
+            .map(|f| f as u64).unwrap_or(0);
+        self.uptime = markhor_core::names::fmt_uptime(secs);
         self.dirty = true;
     }
 
@@ -457,14 +463,11 @@ impl App {
         }
         // R123: Tab focus ring (keyboard traversal below).
         markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
+        let status_default = format!("Up {} · Sorted by % CPU. Select a process to quit it.", self.uptime);
         markhor_appkit::draw_status_line(&ctx, pad as f64,
             (h - markhor_appkit::STATUS_LINE_BOTTOM) as f64,
             (w - pad * 2) as f64,
-            if self.status.is_empty() {
-                "Sorted by % CPU. Select a process to quit it."
-            } else {
-                &self.status
-            }, &m, &t);
+            if self.status.is_empty() { &status_default } else { &self.status }, &m, &t);
         drop(ctx);
         let mut surf = surf;
         markhor_render::present(&self.conn, self.win, &mut surf, 0, 0);
@@ -504,6 +507,7 @@ fn main() {
         scroll: 0,
         confirm_kill: None,
         status: String::new(),
+        uptime: String::new(),
         dirty: true,
     };
     app.sample();

@@ -999,6 +999,21 @@ pub fn fmt_storage_bytes(n: u64) -> String {
     }
 }
 
+/// R294 global uptime spelling: "2 days, 3 h 20 min" /
+/// "Less than a minute" one helper (Settings About had
+/// a private copy with hand-rolled day plural; Activity
+/// Monitor now shows it too, macOS-style).
+pub fn fmt_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rest = duration_friendly(((secs % 86_400) / 60) as i64);
+    if days > 0 {
+        let d = crate::count_noun(days, "day", "days");
+        if rest.is_empty() { d } else { format!("{d}, {rest}") }
+    } else if rest.is_empty() {
+        "Less than a minute".into()
+    } else { rest }
+}
+
 /// R293 global storage line: "80 GB of 256 GB used ·
 /// 176 GB free" one spelling. Settings About had two:
 /// the line formatted, the detail raw byte counts
@@ -1337,6 +1352,9 @@ mod tests {
         assert_eq!(storage_pct(1, 4), 25);
         assert_eq!(storage_pct(9, 4), 100);
         assert_eq!(storage_pct(1, 0), 0);
+        assert_eq!(fmt_uptime(2 * 86400 + 3 * 3600 + 20 * 60), "2 days, 3 h 20 min");
+        assert_eq!(fmt_uptime(30), "Less than a minute");
+        assert_eq!(fmt_uptime(86400), "1 day");
         assert_eq!(fmt_speed_mbps(100), "100 Mb/s");
     }
 

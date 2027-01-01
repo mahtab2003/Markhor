@@ -4243,21 +4243,7 @@ fn parse_df(text: &str) -> Option<(u64, u64, u64)> {
 
 /// Seconds -> "2 days, 3 h 20 min" / "3 h 20 min". Pure.
 fn fmt_uptime(secs: u64) -> String {
-    let days = secs / 86_400;
-    let rest = markhor_core::names::duration_friendly(
-        ((secs % 86_400) / 60) as i64);
-    if days > 0 {
-        if rest.is_empty() {
-            format!("{} day{}", days, if days == 1 { "" } else { "s" })
-        } else {
-            format!("{} day{}, {}", days,
-                if days == 1 { "" } else { "s" }, rest)
-        }
-    } else if rest.is_empty() {
-        "Less than a minute".into()
-    } else {
-        rest
-    }
+    markhor_core::names::fmt_uptime(secs) // R294
 }
 
 /// 0.1.1: human chip name — drop vendor noise that pushed
