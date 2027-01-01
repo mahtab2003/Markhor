@@ -2438,12 +2438,22 @@ fn main() {
                     // Up/Down move the selection, clamped
                     // at both ends (no wrap past the list
                     // being read); scroll follows.
-                    Some(markhor_appkit::Key::Up | markhor_appkit::Key::Down) => {
+                    Some(markhor_appkit::Key::Up | markhor_appkit::Key::Down
+                        | markhor_appkit::Key::PageUp | markhor_appkit::Key::PageDown
+                        | markhor_appkit::Key::Home | markhor_appkit::Key::End) => {
                         let total = launcher.spot_results.len();
                         if total > 0 {
-                            let step: i32 = if key == Some(markhor_appkit::Key::Down) { 1 } else { -1 };
-                            launcher.spot_sel = (launcher.spot_sel + step)
-                                .clamp(0, total as i32 - 1);
+                            // R267: Page/Home/End jump too.
+                            let step: i32 = match key {
+                                Some(markhor_appkit::Key::Down) => 1,
+                                Some(markhor_appkit::Key::Up) => -1,
+                                Some(markhor_appkit::Key::PageDown) => SPOT_VISIBLE,
+                                Some(markhor_appkit::Key::PageUp) => -SPOT_VISIBLE,
+                                Some(markhor_appkit::Key::Home) => i32::MIN,
+                                _ => i32::MAX,
+                            };
+                            launcher.spot_sel = markhor_appkit::list_jump(
+                                launcher.spot_sel, total, step);
                             launcher.spot_scroll = spot_follow(
                                 launcher.spot_sel, launcher.spot_scroll, total);
                             launcher.last_spot_scroll = std::time::Instant::now();

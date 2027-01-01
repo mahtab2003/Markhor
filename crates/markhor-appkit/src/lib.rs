@@ -1532,6 +1532,17 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// fallback vs token geometry in the window, and the
 /// count badge printed the raw count — "1000" bursting
 /// its disc). Returns (width, height, pointer offset).
+/// R267 global list jump: selection after a Page/Home/
+/// End jump, clamped (Spotlight results had Up/Down
+/// only — paging 40 results took 40 presses). delta is
+/// in rows; Home/End pass i32::MIN/MAX.
+pub fn list_jump(sel: i32, total: usize, delta: i32) -> i32 {
+    if total == 0 {
+        return 0;
+    }
+    sel.saturating_add(delta).clamp(0, total as i32 - 1)
+}
+
 pub fn drag_ghost_geom(label_w: i32, count: usize, m: &Metrics) -> (i32, i32, i32) {
     let icon = m.spacing_xl;
     let badge = m.spacing_lg;
@@ -3491,7 +3502,16 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                    #[test]
+                        #[test]
+    fn r267_list_jump_clamps() {
+        assert_eq!(list_jump(0, 40, 8), 8);
+        assert_eq!(list_jump(35, 40, 8), 39);
+        assert_eq!(list_jump(3, 40, i32::MIN), 0);
+        assert_eq!(list_jump(3, 40, i32::MAX), 39);
+        assert_eq!(list_jump(0, 0, 8), 0);
+    }
+
+    #[test]
     fn r263_drag_ghost_geom_and_badge() {
         let m = Metrics::default();
         let (w1, h, off) = drag_ghost_geom(60, 1, &m);
