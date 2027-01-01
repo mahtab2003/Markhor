@@ -53,6 +53,17 @@ pub fn normalize_shortcut_label(label: &str) -> String {
         .replace("Shift+Ctrl+", "Ctrl+Shift+")
 }
 
+/// R257 global menu check label for the flat appmenu
+/// protocol (label/action pairs, no checked flag):
+/// one " ✓" suffix spelling. Context menus use
+/// MenuItem::checked's real checkmark column instead.
+/// Files hand-wrote the suffix six times and left the
+/// current view mode + No Grouping unmarked entirely;
+/// Stickies had its own copy of the closure.
+pub fn checked_label(label: &str, on: bool) -> String {
+    if on { format!("{label} \u{2713}") } else { label.to_string() }
+}
+
 impl MenuItem {
     pub fn new(label: &str, action: &str) -> Self {
         MenuItem { label: normalize_shortcut_label(label), action: action.into(), enabled: true, checked: false, submenu: Vec::new() }
@@ -1277,6 +1288,12 @@ impl ContextMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r257_checked_label_suffix() {
+        assert_eq!(checked_label("as Icons", true), "as Icons \u{2713}");
+        assert_eq!(checked_label("as List", false), "as List");
+    }
 
     #[test]
     fn menu_type_ahead_wraps_and_skips() {

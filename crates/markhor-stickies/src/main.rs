@@ -1003,13 +1003,7 @@ fn draw_wrapped(
 /// menu carries the real checked items + Opacity submenu.
 /// Item order/count is constant regardless of check state.
 fn stickies_menus(note: Option<&Note>) -> markhor_appkit::appmenu::Menus {
-    let check = |label: &str, on: bool| {
-        if on {
-            format!("{} ✓", label)
-        } else {
-            label.to_string()
-        }
-    };
+    let check = markhor_appkit::checked_label; // R257
     let mut format = vec![
         (
             check("Bold", note.map(|n| n.bold).unwrap_or(false)),

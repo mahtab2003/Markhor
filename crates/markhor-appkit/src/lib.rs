@@ -29,7 +29,7 @@ pub use clipboard::{Clipboard, TextEdit};
 pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
 pub use picker::{parse_hhmm, parse_iso_date, Picker, PickerOutcome};
 pub use sheets::{AlertButton, AlertSheet, ColourPanel, PrintSheet, SheetOutcome};
-pub use menu::{menu_item_at, menu_label_extra_w, menu_reveal, menu_row_layout, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, normalize_shortcut_label, ContextMenu, MenuItem, MenuView};
+pub use menu::{checked_label, menu_item_at, menu_label_extra_w, menu_reveal, menu_row_layout, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, normalize_shortcut_label, ContextMenu, MenuItem, MenuView};
 
 /// Build a shared context menu bound to this app's connection
 /// (item I1): resolves the root window and the ARGB

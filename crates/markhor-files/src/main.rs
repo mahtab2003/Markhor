@@ -10203,27 +10203,28 @@ impl Files {
             ("Paste".into(), "ctx:paste".into()),
             ("Select All".into(), "select-all".into()),
         ];
+        let chk = markhor_appkit::checked_label;
         let mut view: Vec<(String, String)> = vec![
-            ("as Icons".into(), "view:icon".into()),
-            ("as List".into(), "view:list".into()),
-            ("as Columns".into(), "view:column".into()),
-            ("as Gallery".into(), "view:gallery".into()),
+            (chk("as Icons", self.view == FilesView::Icon), "view:icon".into()),
+            (chk("as List", self.view == FilesView::List), "view:list".into()),
+            (chk("as Columns", self.view == FilesView::Column), "view:column".into()),
+            (chk("as Gallery", self.view == FilesView::Gallery), "view:gallery".into()),
             ("-".into(), "".into()),
         ];
         for k in [SortKey::Name, SortKey::Date, SortKey::Size, SortKey::Kind] {
-            view.push((format!("Sort by {}{}", k.label(), if self.sort == k { " ✓" } else { "" }), format!("ctx:sort:{}", k.name())));
+            view.push((chk(&format!("Sort by {}", k.label()), self.sort == k), format!("ctx:sort:{}", k.name())));
         }
-        view.push((format!("Ascending{}", if self.sort_asc { " ✓" } else { "" }), "ctx:sort-asc".into()));
+        view.push((chk("Ascending", self.sort_asc), "ctx:sort-asc".into()));
         view.push(("-".into(), "".into()));
-        view.push((format!("Group by Kind{}", if self.group == Some(GroupKey::Kind) { " ✓" } else { "" }), "group:kind".into()));
-        view.push((format!("Group by Date{}", if self.group == Some(GroupKey::Date) { " ✓" } else { "" }), "group:date".into()));
-        view.push(("No Grouping".into(), "group:none".into()));
+        view.push((chk("Group by Kind", self.group == Some(GroupKey::Kind)), "group:kind".into()));
+        view.push((chk("Group by Date", self.group == Some(GroupKey::Date)), "group:date".into()));
+        view.push((chk("No Grouping", self.group.is_none()), "group:none".into()));
         view.push(("-".into(), "".into()));
         for s in [32, 48, 64, 96] {
-            view.push((format!("Icon Size {} px{}", s, if self.icon_size == s { " ✓" } else { "" }), format!("ctx:iconsize:{}", s)));
+            view.push((chk(&format!("Icon Size {} px", s), self.icon_size == s), format!("ctx:iconsize:{}", s)));
         }
         view.push(("-".into(), "".into()));
-        view.push((format!("Show Hidden Files{}", if self.show_hidden { " ✓" } else { "" }), "toggle-hidden".into()));
+        view.push((chk("Show Hidden Files", self.show_hidden), "toggle-hidden".into()));
         let mut go: Vec<(String, String)> = vec![
             ("Back".into(), "back".into()),
             ("Forward".into(), "forward".into()),
