@@ -341,6 +341,8 @@ impl Picker {
             }
             let ink = if selected {
                 t.colors.accent_pair().1
+            } else if crate::is_weekend_col(idx % 7) && !is_today {
+                t.colors.c(&t.colors.text_secondary)
             } else {
                 t.colors.c(&t.colors.text)
             };

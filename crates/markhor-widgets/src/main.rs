@@ -73,8 +73,13 @@ fn now_ms() -> i64 {
 }
 
 fn today() -> Date {
-    let days = now_ms() / 86400000;
-    civil_from_days(days)
+    // R268: local date, not UTC — the UTC day rolled
+    // over at 05:00 PKT, so the widget showed yesterday
+    // every morning until 5am.
+    match markhor_core::local_time_parts() {
+        Some(p) => Date { y: p.y, m: p.m, d: p.d },
+        None => civil_from_days(now_ms() / 86400000),
+    }
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
@@ -1760,6 +1765,8 @@ impl Widgets {
                 }
                 let col = if day == today.d {
                     today_ink
+                } else if markhor_appkit::is_weekend_col(x as i32) {
+                    t.colors.c(&t.colors.text_secondary)
                 } else {
                     t.colors.c(&t.colors.text)
                 };

@@ -1536,6 +1536,14 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// End jump, clamped (Spotlight results had Up/Down
 /// only — paging 40 results took 40 presses). delta is
 /// in rows; Home/End pass i32::MIN/MAX.
+/// R268 global calendar-grid weekend column (Monday-
+/// first grids: Sat=5, Sun=6). Weekend day numbers read
+/// secondary in every month grid (Calendar, widget,
+/// date picker) unless today/selected.
+pub fn is_weekend_col(col: i32) -> bool {
+    col == 5 || col == 6
+}
+
 pub fn list_jump(sel: i32, total: usize, delta: i32) -> i32 {
     if total == 0 {
         return 0;
@@ -3502,7 +3510,14 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                        #[test]
+                            #[test]
+    fn r268_weekend_cols() {
+        assert!(!is_weekend_col(0) && !is_weekend_col(4));
+        assert!(is_weekend_col(5) && is_weekend_col(6));
+        assert!(!is_weekend_col(7));
+    }
+
+    #[test]
     fn r267_list_jump_clamps() {
         assert_eq!(list_jump(0, 40, 8), 8);
         assert_eq!(list_jump(35, 40, 8), 39);

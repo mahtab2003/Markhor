@@ -3228,7 +3228,7 @@ impl Cal {
             }
             let num_col = if date == today {
                 today_ink
-            } else if in_month {
+            } else if in_month && !markhor_appkit::is_weekend_col((i % 7) as i32) {
                 t.colors.c(&t.colors.text)
             } else {
                 t.colors.c(&t.colors.text_secondary)
