@@ -1394,6 +1394,49 @@ pub fn form_label_column(
 /// sum(widths) + spacing_sm * (n - 1) <= avail_w
 /// whenever avail_w >= 0, every width >= 0, and a
 /// fitting row is returned unchanged. Pure.
+/// R220 global loading paint: one spinner, one
+/// skeleton row. Loading was bespoke per app — Maps
+/// hand-drew its spinner arc, Store hand-drew skeleton
+/// rows, Podcasts/Preview showed a static empty-state
+/// icon with "Loading" text. One spinner (border track
+/// + accent arc, caller supplies phase so reduce-motion
+/// freezes it) and one skeleton row (icon block + two
+/// text bars + action pill, border-alpha fills).
+pub fn draw_spinner(ctx: &cairo::Context, cx: f64, cy: f64, r: f64,
+                    phase: f64, t: &Theme) {
+    ctx.set_line_width(2.5);
+    ctx.set_line_cap(cairo::LineCap::Round);
+    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
+    ctx.new_path();
+    ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    let _ = ctx.stroke();
+    markhor_render::set(ctx, t.colors.c(&t.colors.accent));
+    ctx.new_path();
+    ctx.arc(cx, cy, r, phase, phase + std::f64::consts::TAU * 0.3);
+    let _ = ctx.stroke();
+}
+
+/// Skeleton list row at (x, y) width w: icon block,
+/// title/subtitle bars, action pill. Bars clamp inside
+/// w so narrow panes never paint past the edge.
+pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
+                         t: &Theme) {
+    let skel = t.colors.c(&t.colors.border).with_alpha(0.45);
+    let w = w.max(0.0);
+    markhor_render::fill_rounded(ctx, x, y + 6.0, 34.0_f64.min(w), 34.0, 8.0, skel);
+    let bar_x = x + 46.0;
+    let bar_room = (w - 46.0).max(0.0);
+    markhor_render::fill_rounded(ctx, bar_x, y + 10.0,
+        (w * 0.42).min(280.0).min(bar_room), 12.0, 6.0, skel);
+    markhor_render::fill_rounded(ctx, bar_x, y + 28.0,
+        (w * 0.62).min(420.0).min(bar_room), 10.0, 5.0,
+        skel.with_alpha(0.3));
+    if w > 160.0 {
+        markhor_render::fill_rounded(ctx, x + w - 96.0, y + 8.0,
+            96.0, 28.0, 14.0, skel.with_alpha(0.35));
+    }
+}
+
 /// R217 global card paint: one fill, border and radius
 /// for floating cards. Cards were hand-painted per app:
 /// surface fill with full border (sheets, picker, Music,

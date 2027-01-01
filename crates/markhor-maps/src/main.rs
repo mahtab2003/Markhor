@@ -1165,16 +1165,7 @@ impl Maps {
             // small loading pill, loaded tiles stay visible.
             let spinner_phase = self.spinner_phase;
             let draw_spinner = |ctx: &cairo::Context, cx: f64, cy: f64, r: f64| {
-                ctx.set_line_width(2.5);
-                ctx.set_line_cap(cairo::LineCap::Round);
-                markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
-                ctx.new_path();
-                ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-                let _ = ctx.stroke();
-                markhor_render::set(ctx, t.colors.c(&t.colors.accent));
-                ctx.new_path();
-                ctx.arc(cx, cy, r, spinner_phase, spinner_phase + std::f64::consts::TAU * 0.3);
-                let _ = ctx.stroke();
+                markhor_appkit::draw_spinner(ctx, cx, cy, r, spinner_phase, &t);
             };
             if !any_tile {
                 markhor_render::set(&ctx, t.colors.c(&t.colors.surface));

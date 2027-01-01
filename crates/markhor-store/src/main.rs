@@ -2236,14 +2236,10 @@ impl Store {
                     // page; spacing on the 12/16/20 scale.
                     markhor_render::draw_text_box(&ctx, px as f64, (list_y + 4) as f64, pw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Loading catalogue\u{2026}", false);
                     markhor_render::draw_text_box(&ctx, px as f64, (list_y + 32) as f64, pw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Reading the system package lists.", false);
-                    let skel = t.colors.c(&t.colors.border).with_alpha(0.45);
                     for i in 0..6 {
                         let ry = list_y + 72 + i * (row_h + 4);
                         if ry + row_h > h - 48 { break; }
-                        markhor_render::fill_rounded(&ctx, px as f64, ry as f64 + 6.0, 34.0, 34.0, 8.0, skel);
-                        markhor_render::fill_rounded(&ctx, (px + 46) as f64, ry as f64 + 10.0, (pw as f64 * 0.42).min(280.0), 12.0, 6.0, skel);
-                        markhor_render::fill_rounded(&ctx, (px + 46) as f64, ry as f64 + 28.0, (pw as f64 * 0.62).min(420.0), 10.0, 5.0, skel.with_alpha(0.3));
-                        markhor_render::fill_rounded(&ctx, (px + pw - 96) as f64, ry as f64 + 8.0, 96.0, 28.0, 14.0, skel.with_alpha(0.35));
+                        markhor_appkit::draw_skeleton_row(&ctx, px as f64, ry as f64, pw as f64, &t);
                     }
                 } else {
                     self.draw_empty(&ctx, "browse", "No packages found", "Try a different search or category.", px, pw, (h / 2 - 40) as f64, &m, &t);

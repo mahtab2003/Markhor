@@ -2202,7 +2202,14 @@ impl Pods {
                     // v0.0.164 honest loading state: the
                     // shell is painted, the fetch is in
                     // flight, no episodes are invented.
-                    markhor_appkit::empty_state_w(&ctx, &mut self.icons, "podcasts", "Loading Episodes", "Fetching the feed — episodes appear here when it arrives.", eg.cx as f64, h as f64 / 2.0 - 30.0, eg.w as f64, &m, &t);
+                    // R220: skeleton rows read as a list
+                    // arriving (shared loading paint).
+                    markhor_render::draw_text_box(&ctx, ex as f64, (LIST_TOP + 4) as f64, eg.w as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Loading Episodes\u{2026}", false);
+                    for i in 0..6 {
+                        let ry = LIST_TOP + 40 + i * 56;
+                        if ry + 52 > h - 48 { break; }
+                        markhor_appkit::draw_skeleton_row(&ctx, ex as f64, ry as f64, eg.w as f64, &t);
+                    }
                 } else if episodes.is_empty() {
                     if let Some(err) = self.selected_feed.and_then(|i| self.subs.get(i)).and_then(|s| self.feed_errors.get(&s.url)).cloned() {
                         markhor_appkit::empty_state_w(&ctx, &mut self.icons, "podcasts", "Couldn't Load Feed", &err, eg.cx as f64, h as f64 / 2.0 - 30.0, eg.w as f64, &m, &t);
