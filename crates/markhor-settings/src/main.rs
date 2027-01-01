@@ -5267,7 +5267,7 @@ fn collect_battery(s: &mut HostSnap) {
             if pct < 0 {
                 lines.push("Charge: unknown".to_string());
             } else {
-                lines.push(format!("Charge: {}%", pct.min(100)));
+                lines.push(format!("Charge: {}", markhor_appkit::fmt_percent(pct as i64)));
             }
             let status_owned = std::fs::read_to_string(
                 base.join("status")).unwrap_or_default();

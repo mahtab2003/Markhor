@@ -296,7 +296,7 @@ fn wifi_menu_items_state(on: bool, nets: &[markhor_core::WifiNetwork], data: Men
                 label.push_str(&format!(" \u{b7} {}", markhor_core::names::wifi_security_friendly(&n.security)));
             }
             if n.signal > 0 {
-                label.push_str(&format!(" \u{b7} {}%", n.signal.min(100)));
+                label.push_str(&format!(" \u{b7} {}", markhor_appkit::fmt_percent(n.signal as i64)));
             } else if n.signal < 0 {
                 label.push_str(&format!(" \u{b7} {} dBm", n.signal));
             }
@@ -836,7 +836,7 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
             if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
                 if p >= 0 {
-                    items.push(StatusItem { kind: "battery".into(), label: format!("{}%", p), dim: false, sni: None });
+                    items.push(StatusItem { kind: "battery".into(), label: markhor_appkit::fmt_percent(p as i64), dim: false, sni: None });
                 }
             }
         }

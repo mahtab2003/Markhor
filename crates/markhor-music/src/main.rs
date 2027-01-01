@@ -2557,7 +2557,7 @@ impl Music {
         self.player.volume = v.clamp(0, 100);
         self.save();
         println!("MUSIC_VOLUME volume={} paused={}", self.player.volume, self.player.paused);
-        self.status = format!("Volume {}%", self.player.volume);
+        self.status = format!("Volume {}", markhor_appkit::fmt_percent(self.player.volume as i64));
         if let Some(cur) = self.player.current.clone() {
             let pos = self.player.state.lock().unwrap().0;
             let was_paused = self.player.paused;

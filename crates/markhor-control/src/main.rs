@@ -193,9 +193,9 @@ fn bt_tile_state(powered: Option<bool>, connected: Option<&str>, n_devices: usiz
 /// the real percentage.
 fn sound_tile_state(volume: i32, muted: bool) -> (bool, String) {
     if muted {
-        (false, format!("Muted \u{b7} {}%", volume))
+        (false, format!("Muted \u{b7} {}", markhor_appkit::fmt_percent(volume as i64)))
     } else {
-        (volume > 0, format!("{}%", volume))
+        (volume > 0, markhor_appkit::fmt_percent(volume as i64))
     }
 }
 
@@ -264,7 +264,7 @@ fn wifi_subtitle(active: bool, security: &str, signal: i32) -> String {
     if signal < 0 {
         parts.push(format!("{} dBm", signal));
     } else if signal > 0 {
-        parts.push(format!("{}%", signal.min(100)));
+        parts.push(markhor_appkit::fmt_percent(signal as i64));
     }
     if parts.is_empty() {
         "Open network".into()

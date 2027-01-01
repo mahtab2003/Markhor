@@ -1028,6 +1028,15 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R280 global percent: one spelling, clamped 0-100.
+/// Signal/battery/charge sites clamped by hand
+/// (min(100), clamp(0,100)) while volume/brightness
+/// printed raw — a backend reporting 101 or -1 read
+/// literally in one place and clamped in another.
+pub fn fmt_percent(p: i64) -> String {
+    format!("{}%", p.clamp(0, 100))
+}
+
 /// R279 global password mask: one dot per character,
 /// capped at 32 so a long passphrase cannot overflow
 /// the field (Lock capped, Greeter/Portal did not).
@@ -3591,6 +3600,13 @@ mod tests {
     }
 
             #[test]
+    fn r280_fmt_percent_clamped() {
+        assert_eq!(fmt_percent(42), "42%");
+        assert_eq!(fmt_percent(101), "100%");
+        assert_eq!(fmt_percent(-1), "0%");
+    }
+
+    #[test]
     fn r279_password_mask_capped() {
         assert_eq!(password_mask("abc").chars().count(), 3);
         assert_eq!(password_mask(&"x".repeat(80)).chars().count(), 32);
