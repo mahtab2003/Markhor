@@ -1553,6 +1553,24 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// or comma list of N / N-M (1-based, M>=N). Invalid
 /// ranges were passed straight to lp, which failed
 /// opaquely after Print was pressed.
+/// R274 global map-pin paint: disc + tip + hole, tip
+/// anchored at (x, y). Maps drew it twice with different
+/// geometry (map pins tip +4, loading veil +13).
+pub fn draw_map_pin(ctx: &cairo::Context, x: f64, y: f64,
+                    fill: markhor_theme::Rgba, hole: markhor_theme::Rgba) {
+    markhor_render::set(ctx, fill);
+    ctx.arc(x, y - 14.0, 8.0, 0.0, std::f64::consts::TAU);
+    let _ = ctx.fill();
+    ctx.move_to(x - 6.0, y - 9.0);
+    ctx.line_to(x + 6.0, y - 9.0);
+    ctx.line_to(x, y);
+    ctx.close_path();
+    let _ = ctx.fill();
+    markhor_render::set(ctx, hole);
+    ctx.arc(x, y - 14.0, 3.2, 0.0, std::f64::consts::TAU);
+    let _ = ctx.fill();
+}
+
 pub fn valid_page_range(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("all") {

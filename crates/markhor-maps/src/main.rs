@@ -1133,17 +1133,9 @@ impl Maps {
                 let px = lon_to_world_x(pin.lon, self.zoom) - cx + w as f64 / 2.0;
                 let py = lat_to_world_y(pin.lat, self.zoom) - cy + map_h as f64 / 2.0 + map_y as f64;
                 if px >= -20.0 && px <= w as f64 + 20.0 && py >= map_y as f64 - 30.0 && py <= h as f64 + 10.0 {
-                    markhor_render::set(&ctx, markhor_theme::Rgba::rgb("#ff3b30"));
-                    ctx.arc(px, py - 10.0, 8.0, 0.0, std::f64::consts::TAU);
-                    let _ = ctx.fill();
-                    ctx.move_to(px - 6.0, py - 5.0);
-                    ctx.line_to(px + 6.0, py - 5.0);
-                    ctx.line_to(px, py + 4.0);
-                    ctx.close_path();
-                    let _ = ctx.fill();
-                    markhor_render::set(&ctx, markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
-                    ctx.arc(px, py - 10.0, 3.2, 0.0, std::f64::consts::TAU);
-                    let _ = ctx.fill();
+                    markhor_appkit::draw_map_pin(&ctx, px, py + 4.0,
+                        markhor_theme::Rgba::rgb("#ff3b30"),
+                        markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
                 }
             }
             // OSRM route line.
@@ -1184,17 +1176,9 @@ impl Maps {
                 ctx.arc(px, py, 22.0, 0.0, std::f64::consts::TAU);
                 markhor_render::set(&ctx, t.colors.c(&t.colors.accent).with_alpha(0.16));
                 let _ = ctx.fill();
-                markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
-                ctx.arc(px, py - 3.0, 8.0, 0.0, std::f64::consts::TAU);
-                let _ = ctx.fill();
-                ctx.move_to(px - 6.0, py + 2.0);
-                ctx.line_to(px + 6.0, py + 2.0);
-                ctx.line_to(px, py + 13.0);
-                ctx.close_path();
-                let _ = ctx.fill();
-                markhor_render::set(&ctx, t.colors.c(&t.colors.background));
-                ctx.arc(px, py - 3.0, 3.2, 0.0, std::f64::consts::TAU);
-                let _ = ctx.fill();
+                markhor_appkit::draw_map_pin(&ctx, px, py + 13.0,
+                    t.colors.c(&t.colors.accent),
+                    t.colors.c(&t.colors.background));
                 let loading = tiles_loading > 0;
                 let title = if loading { "Loading map tiles" } else { "No map tiles for this area yet" };
                 markhor_render::draw_text_box(&ctx, card_x + m.spacing_lg as f64, py + 34.0, (card_w - 2.0 * m.spacing_lg as f64).max(0.0), &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, true);
