@@ -1423,7 +1423,7 @@ impl Dock {
             skip_taskbar: bool,
             transient: bool,
         }
-        let mut wins: Vec<WinInfo> = clients.iter().map(|&w| {
+        let wins: Vec<WinInfo> = clients.iter().map(|&w| {
             let (instance, class) = markhor_x11::window_class(&self.conn, w);
             let type_atoms = markhor_x11::get_cardinals(
                 &self.conn, w, self.atoms.net_wm_window_type);
@@ -2991,19 +2991,26 @@ impl Dock {
         let _ = &mut surf0;
         // R207: shared tooltip geometry (was small+1pt
         // with 12px pads, its own size family).
+        // R223: cap at screen width less margins and
+        // ellipsise — a long app name painted off-screen.
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let max_tw = (sw as f64 - 2.0 * m.spacing_xs.max(0) as f64
+            - 2.0 * m.spacing_md.max(0) as f64).max(0.0);
+        let tw = tw.min(max_tw);
         let (tw2, th2) = markhor_appkit::tooltip_geom(tw, &m);
         let (w, h) = (tw2.ceil() as i32, th2.ceil() as i32);
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let thick = self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height;
+        let edge = m.spacing_xs.max(0);
+        let gap = m.spacing_sm.max(0);
         let (label_x, y) = match self.pos() {
-            "top" => ((center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4)),
-                      thick + m.dock_bottom_margin + 8),
-            "left" => (thick + m.dock_bottom_margin + 8,
-                       (center_x_root - h / 2).clamp(4, (sh as i32 - h - 4).max(4))),
-            "right" => (sw as i32 - thick - m.dock_bottom_margin - w - 8,
-                        (center_x_root - h / 2).clamp(4, (sh as i32 - h - 4).max(4))),
-            _ => ((center_x_root - w / 2).clamp(4, (sw as i32 - w - 4).max(4)),
-                  sh as i32 - thick - m.dock_bottom_margin - h - 8),
+            "top" => ((center_x_root - w / 2).clamp(edge, (sw as i32 - w - edge).max(edge)),
+                      thick + m.dock_bottom_margin + gap),
+            "left" => (thick + m.dock_bottom_margin + gap,
+                       (center_x_root - h / 2).clamp(edge, (sh as i32 - h - edge).max(edge))),
+            "right" => (sw as i32 - thick - m.dock_bottom_margin - w - gap,
+                        (center_x_root - h / 2).clamp(edge, (sh as i32 - h - edge).max(edge))),
+            _ => ((center_x_root - w / 2).clamp(edge, (sw as i32 - w - edge).max(edge)),
+                  sh as i32 - thick - m.dock_bottom_margin - h - gap),
         };
         let win = match self.label_win {
             Some(win) => win,
@@ -3105,7 +3112,7 @@ impl Dock {
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
-                markhor_render::draw_text_vcenter(ctx, (text_w as f64 - tw) / 2.0, 0.0, h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &text);
+                markhor_render::draw_text_box_vcenter(ctx, m.spacing_md.max(0) as f64, 0.0, tw, h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &text, true);
             }
         };
         self.label_scene.frame(&self.conn, win, w, h, &specs, painter);
