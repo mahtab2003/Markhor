@@ -1787,6 +1787,16 @@ pub fn stepper_button_width(m: &Metrics) -> i32 {
 /// sites, so changing the icon-size token overlapped or
 /// stranded the label. One sidebar_label_x: icon edge +
 /// icon size + spacing_sm gap.
+/// R291 global card radius: floating cards (switcher,
+/// Mission Control tiles) round at window_radius + 6,
+/// one token instead of the magic +6.0 repeated at six
+/// WM shape/fill/stroke sites — a drift there leaves
+/// corner crescents (2026-12-21 grey-slab audit).
+pub const CARD_RADIUS_EXTRA: f64 = 6.0;
+pub fn card_radius(m: &Metrics) -> f64 {
+    (m.window_radius + CARD_RADIUS_EXTRA).max(0.0)
+}
+
 /// R290 global icon-to-label gap: spacing_sm everywhere.
 /// Sidebar rows used it via sidebar_label_x; Files tab
 /// pills hand-placed the label 4px after a 16px icon
@@ -3708,6 +3718,12 @@ mod tests {
     }
 
             #[test]
+    fn r291_card_radius_token() {
+        let m = Metrics::default();
+        assert_eq!(card_radius(&m), m.window_radius + 6.0);
+    }
+
+    #[test]
     fn r290_icon_label_gap_one_token() {
         let m = Metrics::default();
         assert_eq!(icon_label_x(8.0, 16.0, &m), 8.0 + 16.0 + m.spacing_sm as f64);

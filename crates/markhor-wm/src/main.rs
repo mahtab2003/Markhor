@@ -6063,7 +6063,7 @@ impl Wm {
         // (2026-12-21 grey-slab audit).
         if self.comp.is_none() {
             markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w, h,
-                self.theme.metrics.window_radius + 6.0);
+                markhor_appkit::card_radius(&self.theme.metrics));
         }
         let _ = self.conn.map_window(win);
         let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -6117,7 +6117,7 @@ impl Wm {
         ) else { return };
         if self.comp.is_none() {
             markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w as i32, h as i32,
-                self.theme.metrics.window_radius + 6.0);
+                markhor_appkit::card_radius(&self.theme.metrics));
         }
         {
             use x11rb::protocol::shape::{self, SK, SO};
@@ -6133,9 +6133,9 @@ impl Wm {
             let ctx = cairo::Context::new(&surf).unwrap();
             let base = t.colors.c(&t.colors.surface);
             markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
-                m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base });
+                markhor_appkit::card_radius(&m), if self.comp.is_some() { base.with_alpha(0.94) } else { base });
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
-                m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
+                markhor_appkit::card_radius(&m), t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
             markhor_render::draw_text_box_vcenter(&ctx, 0.0, 8.0, w as f64, 20.0,
                 &m.font_family, m.font_size, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text), label, true);
@@ -6215,9 +6215,9 @@ impl Wm {
             let ctx = cairo::Context::new(&surf).unwrap();
             let base = t.colors.c(&t.colors.surface);
             markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
-                m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base.with_alpha(1.0) });
+                markhor_appkit::card_radius(&m), if self.comp.is_some() { base.with_alpha(0.94) } else { base.with_alpha(1.0) });
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
-                m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
+                markhor_appkit::card_radius(&m), t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
             let cell = cell_w;
             let cols = ((w - 24) / cell).max(1);
             // Icon/label metrics scale with the shrunk cell.
