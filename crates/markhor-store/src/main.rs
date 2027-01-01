@@ -2210,7 +2210,7 @@ impl Store {
             field(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px, 14, search_w, &self.query, self.query_c, self.focus_search, "Search packages", "field:search", &m, &t);
             if self.query_all_selected && !self.query.is_empty() {
                 let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &self.query);
-                markhor_render::fill_rounded(&ctx, (px + 8) as f64, 18.0, (tw + 6.0).min((search_w - 16).max(0) as f64), 20.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.45));
+                markhor_render::fill_rounded(&ctx, (px + 8) as f64, 18.0, (tw + 6.0).min((search_w - 16).max(0) as f64), 20.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::TEXT_SELECTION_ALPHA));
             }
             if !self.query.is_empty() {
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + search_w + gap, 15, clear_w, "×", false, "search:clear", &m, &t);

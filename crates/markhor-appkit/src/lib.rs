@@ -1642,6 +1642,12 @@ pub const PRESSED_WASH_ALPHA: f64 = 0.35;
 /// keeps its own value.
 pub const SELECTED_WASH_ALPHA: f64 = 0.40;
 
+/// R225: text-selection band alpha (editors + Store
+/// search field) — deliberately above the selected-row
+/// wash so selected text reads stronger than a selected
+/// row; was a literal 0.45 in six places.
+pub const TEXT_SELECTION_ALPHA: f64 = 0.45;
+
 /// R215 global sidebar row geometry: one bubble inset
 /// and label inset for every sidebar. Selected bubbles
 /// were hand-placed per app (x=8 / width sidebar-16 /

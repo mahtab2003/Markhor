@@ -423,7 +423,7 @@ pub fn draw_field(
         ctx.save().unwrap();
         ctx.rectangle(x as f64, y as f64, w as f64, m.field_height as f64);
         ctx.clip();
-        markhor_render::set(ctx, t.colors.c(&t.colors.selection).with_alpha(0.45));
+        markhor_render::set(ctx, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::TEXT_SELECTION_ALPHA));
         ctx.rectangle(band_x, band_y, band_w, band_h);
         let _ = ctx.fill();
         ctx.restore().unwrap();
