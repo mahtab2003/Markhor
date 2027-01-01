@@ -1485,7 +1485,7 @@ impl Control {
                         glyphs.draw(ctx, "lucide:check", check_x as f64, (y + 6) as f64, 16.0, fg);
                     }
                     if tile.chevron && tile.available {
-                        glyphs.draw(ctx, "lucide:chevron-right", (x + tw - m.spacing_md - 16) as f64, (cy - 8) as f64, 16.0, sub);
+                        glyphs.draw(ctx, "lucide:chevron-right", (x + tw - m.spacing_md - markhor_appkit::DISCLOSURE_CHEVRON as i32) as f64, cy as f64 - markhor_appkit::DISCLOSURE_CHEVRON / 2.0, markhor_appkit::DISCLOSURE_CHEVRON, sub);
                     }
                     let text_w = if tile.chevron {
                         (geo.text_w - m.spacing_md).max(1)

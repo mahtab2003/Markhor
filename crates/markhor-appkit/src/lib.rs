@@ -1437,6 +1437,17 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R243 global disclosure chevron: one size and ink.
+/// Settings rows painted lucide chevron-right 16px in
+/// secondary at 0.7 (two sites, x offsets -20/-18);
+/// Control tiles 16px in the tile sub ink. One
+/// DISCLOSURE_CHEVRON size and disclosure_ink for
+/// plain rows; filled tiles keep their contrast ink.
+pub const DISCLOSURE_CHEVRON: f64 = 16.0;
+pub fn disclosure_ink(t: &Theme) -> markhor_theme::Rgba {
+    t.colors.c(&t.colors.text_secondary).with_alpha(0.7)
+}
+
 /// R242 global check disc: one filled check. Notes
 /// (15px disc, check 10 Bold), Reminders (20px disc,
 /// check caption Bold) and Settings wallpaper live-tile

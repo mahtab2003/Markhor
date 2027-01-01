@@ -7867,7 +7867,8 @@ impl Settings {
                             t.colors.c(&t.colors.border)
                                 .with_alpha(m.grouped_separator_alpha), 1.0);
                         markhor_render::set(ctx,
-                            t.colors.c(&t.colors.border).with_alpha(0.45));
+                            t.colors.c(&t.colors.border)
+                                .with_alpha(m.grouped_separator_alpha));
                         for sep in seps {
                             ctx.rectangle(cx as f64, sep as f64,
                                 cw as f64, 1.0);
@@ -8272,14 +8273,13 @@ impl Settings {
                         t.colors.c(&t.colors.text_secondary), sub, false);
                 }
                 let _ = self.glyphs.draw(ctx, "lucide:chevron-right",
-                    (x + cw - 20) as f64, ry as f64 + (row_h as f64 - 16.0) / 2.0,
-                    16.0, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+                    (x + cw - 20) as f64,
+                    ry as f64 + (row_h as f64 - markhor_appkit::DISCLOSURE_CHEVRON) / 2.0,
+                    markhor_appkit::DISCLOSURE_CHEVRON,
+                    markhor_appkit::disclosure_ink(t));
                 if i + 1 < rows.len() {
-                    markhor_render::set(ctx,
-                        t.colors.c(&t.colors.border).with_alpha(0.45));
-                    ctx.rectangle(tx as f64, (ry + row_h) as f64,
-                        (cw - 44) as f64, 1.0);
-                    let _ = ctx.fill();
+                    markhor_appkit::draw_hairline_h(ctx, tx as f64,
+                        (ry + row_h) as f64, (cw - 44) as f64, t);
                 }
             }
             self.hits.push(Hit { x: x - pad, y: ry, w: cw + 2 * pad,
@@ -9310,8 +9310,9 @@ let mut bx = x;
                 t.colors.c(&t.colors.border), 1.0);
         }
         let _ = self.glyphs.draw(ctx, "lucide:chevron-right",
-            (x + cw - 18) as f64, (y + 19) as f64, 16.0,
-            t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
+            (x + cw - 18) as f64, (y + 19) as f64,
+            markhor_appkit::DISCLOSURE_CHEVRON,
+            markhor_appkit::disclosure_ink(t));
         self.hits.push(Hit { x, y, w: cw, h: 54,
             action: "page:wallpaper".into() });
         let (wp_w, wp_stacked, wp_need) = (cw, 0, 0);
