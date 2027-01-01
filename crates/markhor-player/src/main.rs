@@ -1254,14 +1254,15 @@ struct RowGeom { xs: Vec<i32>, ws: Vec<i32> }
 /// shrink proportionally below their natural
 /// total (exact while they fit).
 fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
-               m: &markhor_theme::Metrics) -> RowGeom {
+               gap: i32, m: &markhor_theme::Metrics) -> RowGeom {
     let w = w.max(0);
     let start = start.clamp(0, w);
     let right = right_cap.min(pane_w(w, 24)).max(start);
-    let ws = markhor_appkit::bounded_button_row_gap(natural, right - start, 8, m);
+    let gap = gap.max(0);
+    let ws = markhor_appkit::bounded_button_row_gap(natural, right - start, gap, m);
     let mut xs = Vec::with_capacity(natural.len());
     let mut x = start;
-    for &bw in &ws { xs.push(x.min(w)); x += bw + 8; }
+    for &bw in &ws { xs.push(x.min(w)); x += bw + gap; }
     RowGeom { xs, ws }
 }
 
@@ -1297,8 +1298,10 @@ fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
 fn header_actions_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
     let d = player_d(m);
     let natural = [104 + d * 4, 96 + d * 4, 84 + d * 4, 64 + d * 4, 168 + d * 8];
-    let total: i32 = natural.iter().sum::<i32>() + 32;
-    bounded_row(w, (w - 24 - total).max(24), w - 24, &natural, m)
+    // R216: shared toolbar gap (was hard-coded 8).
+    let total = markhor_appkit::toolbar_row_total(&natural, m);
+    bounded_row(w, (w - 24 - total).max(24), w - 24, &natural,
+        markhor_appkit::toolbar_gap(m), m)
 }
 
 /// One transport icon button on the dark control bar:
@@ -3014,7 +3017,7 @@ impl Player {
                 icon_button_enabled(&ctx, &mut self.hits, bg.xs[12], ty, bg.ws[12], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, &m);
                 if self.trim_mode {
                     let row = bounded_row(w, l.bar_x + 12, l.bar_x + l.bar_w - 12,
-                        &[76, 76, 120, 76, 220], &m);
+                        &[76, 76, 120, 76, 220], m.spacing_sm, &m);
                     let tty = l.trim_y;
                     markhor_appkit::button(&ctx, &mut self.hits, row.xs[0], tty, row.ws[0],
                         &format!("In {}", self.trim_in.map(fmt_t).unwrap_or_else(|| "--:--".into())), self.trim_in.is_some(), "trim:in", &m, &t);

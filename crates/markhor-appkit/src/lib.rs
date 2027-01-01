@@ -1394,6 +1394,37 @@ pub fn form_label_column(
 /// sum(widths) + spacing_sm * (n - 1) <= avail_w
 /// whenever avail_w >= 0, every width >= 0, and a
 /// fitting row is returned unchanged. Pure.
+/// R216 global toolbar button row geometry: one gap,
+/// top and total for header toolbars. The toolbar_gap
+/// (12) / toolbar_padding (16) tokens existed but only
+/// Files used them — Music header buttons sat 8px apart
+/// at literal y=12, Preview tool row used spacing_sm
+/// gaps ending 10px from the edge, Player header row
+/// hard-coded 8px gaps — so the same toolbar rhythm
+/// changed per app and ignored the Settings toolbar
+/// sliders. One geometry from the tokens; compact icon
+/// toolbars (Photos viewer, Player transport bar) keep
+/// their denser spacing_sm rhythm by design.
+pub fn toolbar_gap(m: &Metrics) -> i32 { m.toolbar_gap.max(0) }
+pub fn toolbar_top(m: &Metrics) -> i32 { m.spacing_md.max(0) }
+pub fn toolbar_padding(m: &Metrics) -> i32 { m.toolbar_padding.max(0) }
+
+pub fn toolbar_row_total(widths: &[i32], m: &Metrics) -> i32 {
+    let sum: i32 = widths.iter().map(|w| (*w).max(0)).sum();
+    sum + toolbar_gap(m) * (widths.len() as i32 - 1).max(0)
+}
+
+/// Left edges for a toolbar row ending at `right_edge`.
+pub fn toolbar_row_xs(widths: &[i32], right_edge: i32, m: &Metrics) -> Vec<i32> {
+    let mut x = right_edge - toolbar_row_total(widths, m);
+    let mut xs = Vec::with_capacity(widths.len());
+    for w in widths {
+        xs.push(x);
+        x += (*w).max(0) + toolbar_gap(m);
+    }
+    xs
+}
+
 pub fn bounded_button_row(widths: &[i32], avail_w: i32, m: &Metrics) -> Vec<i32> {
     bounded_button_row_gap(widths, avail_w, m.spacing_sm, m)
 }
@@ -2714,6 +2745,16 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn toolbar_row_one_gap_top_and_total() {
+        let m = Metrics::default();
+        assert_eq!(toolbar_gap(&m), 12);
+        assert_eq!(toolbar_top(&m), m.spacing_md);
+        assert_eq!(toolbar_row_total(&[104, 104], &m), 220);
+        assert_eq!(toolbar_row_xs(&[104, 104], 500, &m), vec![280, 396]);
+        assert_eq!(toolbar_row_total(&[], &m), 0);
     }
 
     #[test]

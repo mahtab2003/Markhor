@@ -512,6 +512,9 @@ fn slider_value_at(px: f64, track_x: f64, track_w: f64) -> i32 {
 }
 
 /// Knob centre x for a value over the track.
+/// Paint uses appkit draw_slider since R212; kept
+/// for the round-trip test against slider_value_at.
+#[cfg(test)]
 fn slider_x_for_value(value: i32, track_x: f64, track_w: f64) -> f64 {
     track_x + (value.clamp(-100, 100) + 100) as f64 / 200.0 * track_w
 }

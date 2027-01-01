@@ -3128,14 +3128,15 @@ impl Music {
             // ("Add Mu…/Open Fi…", large-text sweep).
             let add_w = markhor_appkit::button_width(&ctx, "Add Music…", &m).max(104);
             let open_w = markhor_appkit::button_width(&ctx, "Open File…", &m).max(104);
-            let toolbar_w = add_w + 8 + open_w;
+            let toolbar_w = markhor_appkit::toolbar_row_total(&[add_w, open_w], &m);
             let toolbar = hdr.heading_max_w >= toolbar_w + 120 && self.group.is_none();
-            let heading_max = if toolbar { hdr.heading_max_w - toolbar_w - 8 } else { hdr.heading_max_w };
+            let heading_max = if toolbar { hdr.heading_max_w - toolbar_w - markhor_appkit::toolbar_gap(&m) } else { hdr.heading_max_w };
             markhor_appkit::heading_box(&ctx, px, 16, heading_max, &m, &t, &view_title);
             if toolbar {
                 let bx = px + hdr.search_off - toolbar_w;
-                markhor_appkit::button(&ctx, &mut self.hits, bx, 12, add_w, "Add Music…", false, "add:music", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, bx + add_w + 8, 12, open_w, "Open File…", false, "open:file", &m, &t);
+                let top = markhor_appkit::toolbar_top(&m);
+                markhor_appkit::button(&ctx, &mut self.hits, bx, top, add_w, "Add Music…", false, "add:music", &m, &t);
+                markhor_appkit::button(&ctx, &mut self.hits, bx + add_w + markhor_appkit::toolbar_gap(&m), top, open_w, "Open File…", false, "open:file", &m, &t);
             }
             markhor_appkit::search_field(&ctx, &mut self.hits, px + hdr.search_off, 12, hdr.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search", "field:search", Some("field:search:clear"), &m, &t);
             if self.group.is_some() {

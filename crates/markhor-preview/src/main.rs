@@ -724,17 +724,21 @@ fn row2_geom(w: i32, natural: &[i32], m: &Metrics) -> Row2Geom {
     let search_x = (16 + field_w + 8).min(w);
     let search_w = (76 + d * 7).min(pane_w(w, search_x + 10));
     let left_end = (search_x + search_w + m.spacing_sm).min(w);
-    let gaps = m.spacing_sm.max(0) * (natural.len().saturating_sub(1) as i32);
-    let avail = pane_w(w, 10 + left_end);
+    // R216: shared toolbar gap, right edge at the
+    // toolbar_padding token (was spacing_sm / w-10).
+    let gap = markhor_appkit::toolbar_gap(m);
+    let pad = markhor_appkit::toolbar_padding(m);
+    let gaps = gap * (natural.len().saturating_sub(1) as i32);
+    let avail = pane_w(w, pad + left_end);
     let ws = markhor_appkit::bounded_button_row_gap(
         natural, (avail - gaps).max(0), 0, m);
     let total: i32 = ws.iter().sum::<i32>() + gaps;
-    let start = (w - 10 - total).max(left_end).min(w);
+    let start = (w - pad - total).max(left_end).min(w);
     let mut xs = Vec::with_capacity(natural.len());
     let mut x = start;
     for i in 0..natural.len() {
         xs.push(x.min(w));
-        x += ws[i] + m.spacing_sm.max(0);
+        x += ws[i] + gap;
     }
     Row2Geom { field_w, search_x, search_w, xs, ws }
 }
@@ -3238,10 +3242,10 @@ mod tests {
         let r = row2_geom(860, &natural, &m);
         assert_eq!(r.xs.len(), 7);
         assert!(r.xs[0] >= 328, "{r:?}");
-        assert_eq!(r.xs[6] + r.ws[6], 850);
+        assert_eq!(r.xs[6] + r.ws[6], 844);
         assert_eq!((r.field_w, r.search_x, r.search_w), (220, 244, 76));
         let r = row2_geom(700, &natural, &m);
-        assert_eq!(r.xs[6] + r.ws[6], 690);
+        assert_eq!(r.xs[6] + r.ws[6], 684);
         assert!(r.ws.iter().all(|&x| x > 0));
         // Invariant sweep: empty box inside the
         // canvas, toolbar rows inside the window
@@ -3264,7 +3268,7 @@ mod tests {
             assert!(r.ws.iter().all(|&x| x >= 0), "{w} {r:?}");
             if w >= 500 {
                 assert!(r.xs[0] >= r.search_x + r.search_w, "{w} {r:?}");
-                assert_eq!(r.xs[6] + r.ws[6], w - 10, "{w} {r:?}");
+                assert_eq!(r.xs[6] + r.ws[6], w - 16, "{w} {r:?}");
             }
             assert_eq!(pane_w(w, 32), (w - 32).max(0));
         }
