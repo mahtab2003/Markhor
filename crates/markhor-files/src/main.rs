@@ -6866,7 +6866,7 @@ impl Files {
                     markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                 }
                 self.icons.draw_icon(&ctx, folder_icon_for_path(&path), &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
-                markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 self.hits.push(Hit { x: 8, y, w: sw - 16, h: row_h, action: format!("place:{}", label) });
                 y += pitch;
             }
@@ -6913,7 +6913,7 @@ impl Files {
                             markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                         }
                         self.icons.draw_icon(&ctx, if path.is_dir() { folder_icon_for_path(&path) } else { "file" }, &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
-                        markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                        markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                         side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("favgo:{}", path.to_string_lossy()));
                     }
                     y += pitch;
@@ -6935,7 +6935,7 @@ impl Files {
                 // it; the empty row says "None yet"
                 // and fits whole.
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
-                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "None yet", false);
+                    markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "None yet", false);
                     side_hit(&mut self.hits, 8, y, sw - 16, row_h, "smart-new".into());
                 }
                 y += pitch;
@@ -6947,7 +6947,7 @@ impl Files {
                             markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                         }
                         self.icons.draw_icon(&ctx, "folder", &def.name, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
-                        markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
+                        markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
                         side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("smart:{}", idx));
                     }
                     y += pitch;
@@ -6966,7 +6966,7 @@ impl Files {
                         markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                     }
                     self.icons.draw_icon(&ctx, "trash", TRASH_PLACE, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
-                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), TRASH_PLACE, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), TRASH_PLACE, false);
                     side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("place:{}", TRASH_PLACE));
                 }
                 y += pitch;
@@ -6981,7 +6981,7 @@ impl Files {
                         markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                     }
                     self.icons.draw_icon(&ctx, "drive-removable-media", &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
-                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 86) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, (sw - 86) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                     side_hit(&mut self.hits, 8, y, sw - 44, row_h, format!("favgo:{}", mp.to_string_lossy()));
                     markhor_render::draw_text_box_vcenter(&ctx, (sw - 34) as f64, y as f64, 22.0, row_h as f64, &m.font_family, 13.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "⏏", true);
                     side_hit(&mut self.hits, sw - 36, y, 26, row_h, format!("eject:{}", mp.to_string_lossy()));
@@ -7002,7 +7002,7 @@ impl Files {
                     markhor_render::set(&ctx, tag_color(tag));
                     ctx.arc(28.0, (y + 14) as f64, 6.0, 0.0, std::f64::consts::TAU);
                     let _ = ctx.fill();
-                    markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), tag, false);
+                    markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, ft.sidebar_row_max_w, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), tag, false);
                     side_hit(&mut self.hits, 8, y, sw - 16, 28, format!("tagfilter:{}", tag));
                 }
                 y += sidebar_tag_pitch(m);

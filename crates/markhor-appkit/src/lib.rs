@@ -1437,6 +1437,16 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R249 global sidebar icon+label alignment: one label
+/// edge. Files sidebar labels sat at a literal x=48
+/// (icon 16 + file_sidebar_icon_size 24 + 8) at seven
+/// sites, so changing the icon-size token overlapped or
+/// stranded the label. One sidebar_label_x: icon edge +
+/// icon size + spacing_sm gap.
+pub fn sidebar_label_x(icon_x: f64, icon_size: f64, m: &Metrics) -> f64 {
+    icon_x + icon_size + m.spacing_sm.max(0) as f64
+}
+
 /// R248 global Differentiate Without Colour cue: one
 /// shape cue. Only Control tiles honoured the token
 /// (checkmark on on-tiles); Dock launching vs running
@@ -3330,6 +3340,14 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn sidebar_label_follows_icon_size() {
+        let m = Theme::builtin("light").metrics();
+        assert_eq!(sidebar_label_x(16.0, 24.0, &m),
+            16.0 + 24.0 + m.spacing_sm.max(0) as f64);
+        assert!(sidebar_label_x(16.0, 28.0, &m) > sidebar_label_x(16.0, 20.0, &m));
     }
 
     #[test]
