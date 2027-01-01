@@ -2217,6 +2217,20 @@ pub fn draw_section_header(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
 /// HAIRLINE_ALPHA, horizontal and vertical painters;
 /// negative lengths paint nothing.
 pub const HAIRLINE_ALPHA: f64 = 0.6;
+/// R289 global inset separator geometry: (x, w) for a
+/// hairline inset from both edges, clamped so a narrow
+/// card/menu never inverts the line (menu, Settings card
+/// rows and Activity table each did x+inset / w-2*inset
+/// by hand, Settings with a magic cw-44).
+pub fn separator_geom(x: f64, w: f64, inset: f64) -> (f64, f64) {
+    let inset = inset.clamp(0.0, (w / 2.0).max(0.0));
+    (x + inset, (w - 2.0 * inset).max(0.0))
+}
+pub fn draw_separator_inset(ctx: &cairo::Context, x: f64, y: f64, w: f64, inset: f64, t: &Theme) {
+    let (sx, sw) = separator_geom(x, w, inset);
+    draw_hairline_h(ctx, sx, y, sw, t);
+}
+
 pub fn draw_hairline_h(ctx: &cairo::Context, x: f64, y: f64, w: f64, t: &Theme) {
     if w <= 0.0 { return; }
     markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(HAIRLINE_ALPHA));
@@ -3687,6 +3701,13 @@ mod tests {
     }
 
             #[test]
+    fn r289_separator_geom_clamped() {
+        assert_eq!(separator_geom(0.0, 200.0, 14.0), (14.0, 172.0));
+        assert_eq!(separator_geom(10.0, 20.0, 14.0), (20.0, 0.0));
+        assert_eq!(separator_geom(0.0, 100.0, -5.0), (0.0, 100.0));
+    }
+
+    #[test]
     fn r288_table_row_fill_pair() {
         let t = Theme::builtin("light");
         assert!(table_row_fill(true, true, &t).is_some());

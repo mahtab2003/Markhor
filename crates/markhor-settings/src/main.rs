@@ -8274,8 +8274,9 @@ impl Settings {
                     markhor_appkit::DISCLOSURE_CHEVRON,
                     markhor_appkit::disclosure_ink(t));
                 if i + 1 < rows.len() {
-                    markhor_appkit::draw_hairline_h(ctx, tx as f64,
-                        (ry + row_h) as f64, (cw - 44) as f64, t);
+                    // R289: inset separator (was magic cw-44)
+                    markhor_appkit::draw_separator_inset(ctx, (tx - 22) as f64,
+                        (ry + row_h) as f64, cw as f64, 22.0, t);
                 }
             }
             self.hits.push(Hit { x: x - pad, y: ry, w: cw + 2 * pad,

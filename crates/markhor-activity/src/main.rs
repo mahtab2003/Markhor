@@ -401,8 +401,8 @@ impl App {
             markhor_appkit::draw_column_header(&ctx, x as f64,
                 (table_top - 2) as f64, 120.0, label, sorted, &m, &t);
         }
-        markhor_appkit::draw_hairline_h(&ctx, pad as f64,
-            (table_top + 20) as f64, (w - pad * 2) as f64, &t);
+        markhor_appkit::draw_separator_inset(&ctx, 0.0,
+            (table_top + 20) as f64, w as f64, pad as f64, &t); // R289
 
         let visible = self.visible();
         let row_h = 26;

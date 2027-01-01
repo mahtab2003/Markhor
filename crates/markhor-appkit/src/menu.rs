@@ -831,9 +831,9 @@ impl ContextMenu {
                         // 14, same as panel dropdowns; was
                         // row.icon_x 12), line centred in
                         // menu_separator_height.
-                        crate::draw_hairline_h(ctx, m.menu_padding_x as f64,
+                        crate::draw_separator_inset(ctx, 0.0,
                             iy + (m.menu_separator_height / 2) as f64,
-                            w as f64 - 2.0 * m.menu_padding_x as f64, &t);
+                            w as f64, m.menu_padding_x as f64, &t); // R289
                         return;
                     }
                     let hot = hover == i as i32 && item.enabled;
