@@ -7606,19 +7606,11 @@ impl Settings {
                     .unwrap_or('U').to_uppercase().to_string();
                 if self.sidebar_rail(m) {
                     let ax = (nw as f64 - 40.0) / 2.0;
-                    ctx.arc(ax + 20.0, 32.0, 20.0, 0.0, std::f64::consts::TAU);
-                    markhor_render::set(ctx, fill);
-                    let _ = ctx.fill();
-                    markhor_render::draw_text_box_vcenter(ctx, ax, 12.0, 40.0, 40.0,
-                        &m.font_family, m.heading_font_size + 4.0, markhor_render::Weight::Bold,
-                        ink, &initial, true);
+                    markhor_appkit::draw_initials_disc(ctx, ax + 20.0, 32.0, 40.0,
+                        &initial, fill, ink, m);
                 } else {
-                    ctx.arc(32.0, 32.0, 20.0, 0.0, std::f64::consts::TAU);
-                    markhor_render::set(ctx, fill);
-                    let _ = ctx.fill();
-                    markhor_render::draw_text_box_vcenter(ctx, 12.0, 12.0, 40.0, 40.0,
-                        &m.font_family, m.heading_font_size + 4.0, markhor_render::Weight::Bold,
-                        ink, &initial, true);
+                    markhor_appkit::draw_initials_disc(ctx, 32.0, 32.0, 40.0,
+                        &initial, fill, ink, m);
                     let tx = 64.0;
                     let tw = (nw as f64 - tx - 12.0).max(0.0);
                     // Round-1: fixed 16/36 line tops collided
@@ -14929,14 +14921,8 @@ let mut bx = x;
                     .filter_map(|w| w.chars().next()).take(2)
                     .collect::<String>().to_uppercase();
                 let (fill, ink) = t.colors.accent_pair();
-                ctx.arc(x as f64 + 24.0, y as f64 + 24.0, 24.0,
-                    0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, fill);
-                let _ = ctx.fill();
-                markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
-                    48.0, 48.0, &m.font_family, m.font_size,
-                    markhor_render::Weight::Semibold, ink,
-                    &initials, true);
+                markhor_appkit::draw_initials_disc(ctx, x as f64 + 24.0,
+                    y as f64 + 24.0, 48.0, &initials, fill, ink, m);
             }
         }
         markhor_render::draw_text_box_vcenter(ctx, (x + 60) as f64, y as f64,

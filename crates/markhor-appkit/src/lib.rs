@@ -1437,6 +1437,31 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R230 global avatar initials disc: one type scale.
+/// Initials sizing drifted per surface — Contacts list
+/// caption (10) on a 32px disc, detail title (18) on
+/// 56px, Settings sidebar heading+4 (17) bold on 40px,
+/// Settings Users body (13) semibold on 48px, login
+/// 0.40x size semibold. One disc painter: font is
+/// 0.40 of diameter for one initial (matching login),
+/// 0.34 for two, semibold, centred in the disc.
+pub fn avatar_initials_font(diameter: f64, initials: &str) -> f64 {
+    let n = initials.chars().count();
+    diameter.max(0.0) * if n >= 2 { 0.34 } else { 0.40 }
+}
+pub fn draw_initials_disc(ctx: &cairo::Context, cx: f64, cy: f64,
+                          diameter: f64, initials: &str,
+                          fill: Rgba, ink: Rgba, m: &Metrics) {
+    let d = diameter.max(0.0);
+    ctx.new_path();
+    ctx.arc(cx, cy, d / 2.0, 0.0, std::f64::consts::TAU);
+    markhor_render::set(ctx, fill);
+    let _ = ctx.fill();
+    markhor_render::draw_text_box_vcenter(ctx, cx - d / 2.0, cy - d / 2.0,
+        d, d, &m.font_family, avatar_initials_font(d, initials),
+        markhor_render::Weight::Semibold, ink, initials, true);
+}
+
 /// R229 global error ink: one red that reads on both
 /// themes. Error text hard-coded the dark-mode red
 /// #ff453a (Music "Cannot play" + no-backend, Podcasts
@@ -2946,6 +2971,15 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn avatar_initials_font_scales_with_disc() {
+        assert_eq!(avatar_initials_font(40.0, "A"), 16.0);
+        assert!((avatar_initials_font(48.0, "AH") - 16.32).abs() < 0.01);
+        assert_eq!(avatar_initials_font(0.0, "AH"), 0.0);
+        // Two initials never larger than one at same disc.
+        assert!(avatar_initials_font(56.0, "AH") < avatar_initials_font(56.0, "A"));
     }
 
     #[test]

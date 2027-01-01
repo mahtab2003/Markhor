@@ -2433,23 +2433,9 @@ impl Contacts {
                 // so `active` no longer dims the disc.
                 let (disc_fill, disc_ink) =
                     markhor_theme::filled_pair(swatch_hex(hue));
-                ctx.new_path();
-                ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, disc_fill);
-                let _ = ctx.fill();
-                markhor_render::draw_text_box_vcenter(
-                    ctx,
-                    cx - r,
-                    cy - r,
-                    d as f64,
-                    d as f64,
-                    &m.font_family,
-                    font_size,
-                    markhor_render::Weight::Bold,
-                    disc_ink,
-                    &c.initials(),
-                    true,
-                );
+                let _ = font_size;
+                markhor_appkit::draw_initials_disc(ctx, cx, cy, d as f64,
+                    &c.initials(), disc_fill, disc_ink, m);
             }
         }
     }
