@@ -2641,8 +2641,8 @@ impl Weather {
                 let hi = dmax.get(i).and_then(|v| v.as_f64()).unwrap_or(week_hi);
                 let bx = bar_x as f64 + (lo - week_lo) / week_span * bar_w as f64;
                 let bw = (((hi - lo) / week_span) * bar_w as f64).max(6.0);
-                markhor_render::fill_rounded(ctx, bar_x as f64, (y + 7) as f64, bar_w as f64, 5.0, 2.5, t.colors.c(&t.colors.text_secondary).with_alpha(0.18));
-                markhor_render::fill_rounded(ctx, bx, (y + 7) as f64, bw, 5.0, 2.5, t.colors.c(&t.colors.accent).with_alpha(0.75));
+                markhor_render::fill_rounded(ctx, bar_x as f64, (y + 7) as f64, bar_w as f64, 5.0, markhor_appkit::pill_radius(5.0), t.colors.c(&t.colors.text_secondary).with_alpha(0.18));
+                markhor_render::fill_rounded(ctx, bx, (y + 7) as f64, bw, 5.0, markhor_appkit::pill_radius(5.0), t.colors.c(&t.colors.accent).with_alpha(0.75));
             }
             markhor_render::draw_text_box(ctx, (px + daily.daily_temps_off - inset) as f64, y as f64, daily.daily_temps_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} / {}", self.temp_opt(dmin.get(i).and_then(|v| v.as_f64())), self.temp_opt(dmax.get(i).and_then(|v| v.as_f64()))), false);
             if i + 1 < daily_last {

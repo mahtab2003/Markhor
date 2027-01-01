@@ -1437,6 +1437,13 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R250 global pill radius: one capsule rule. Meter/
+/// progress bars hand-wrote radius as half their height
+/// (6px bar r3, 10px r5, 5px r2.5, 4px r2) across
+/// Music, Photos, Preview, Player, Podcasts, Voice
+/// Memos and Weather. One pill_radius(h).
+pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
+
 /// R249 global sidebar icon+label alignment: one label
 /// edge. Files sidebar labels sat at a literal x=48
 /// (icon 16 + file_sidebar_icon_size 24 + 8) at seven
@@ -3340,6 +3347,13 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn pill_radius_is_half_height() {
+        assert_eq!(pill_radius(6.0), 3.0);
+        assert_eq!(pill_radius(5.0), 2.5);
+        assert_eq!(pill_radius(0.0), 0.0);
     }
 
     #[test]

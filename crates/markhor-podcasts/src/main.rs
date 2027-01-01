@@ -2254,10 +2254,10 @@ impl Pods {
                         let frac = (played / ep.duration).clamp(0.0, 1.0);
                         let bar_y = ey - 2 + title_h + sub_h + 2;
                         markhor_render::fill_rounded(&ctx, ex as f64, bar_y as f64,
-                            row_text_w as f64, 4.0, 2.0,
+                            row_text_w as f64, 4.0, markhor_appkit::pill_radius(4.0),
                             t.colors.c(&t.colors.border).with_alpha(0.5));
                         markhor_render::fill_rounded(&ctx, ex as f64, bar_y as f64,
-                            row_text_w as f64 * frac, 4.0, 2.0,
+                            row_text_w as f64 * frac, 4.0, markhor_appkit::pill_radius(4.0),
                             t.colors.c(&t.colors.accent));
                     }
                     self.hits.push(ex - 8, ey - 4, pane_text_w(w - ex, 12), m.card_row_height - 16, &format!("eprow:{}", i));

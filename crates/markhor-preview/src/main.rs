@@ -1680,9 +1680,9 @@ impl Preview {
                                 let bw = 340.min(pane_w(canvas_w, 80));
                                 let bx = eg.cx - bw / 2;
                                 markhor_render::fill_rounded(&ctx, bx as f64, (by + 48) as f64,
-                                    bw as f64, 6.0, 3.0, t.colors.c(&t.colors.border));
+                                    bw as f64, 6.0, markhor_appkit::pill_radius(6.0), t.colors.c(&t.colors.border));
                                 markhor_render::fill_rounded(&ctx, bx as f64, (by + 48) as f64,
-                                    bw as f64 * (pos / dur).clamp(0.0, 1.0), 6.0, 3.0,
+                                    bw as f64 * (pos / dur).clamp(0.0, 1.0), 6.0, markhor_appkit::pill_radius(6.0),
                                     t.colors.c(&t.colors.accent));
                                 markhor_render::draw_text_box(&ctx, bx as f64, (by + 60) as f64,
                                     bw as f64, &m.font_family, m.small_font_size,

@@ -1146,7 +1146,7 @@ impl Memos {
                 let meter_x = 24 + hg.stop_w + 146;
                 let meter_w = (w - meter_x - 24).clamp(60, 260);
                 markhor_render::fill_rounded(&ctx, meter_x as f64, 108.0,
-                    meter_w as f64, 10.0, 5.0, t.colors.c(&t.colors.border));
+                    meter_w as f64, 10.0, markhor_appkit::pill_radius(10.0), t.colors.c(&t.colors.border));
                 let lvl = if self.rec_paused { 0.0 } else { self.rec_level };
                 let colour = if lvl > 0.85 {
                     markhor_theme::Rgba::rgb("#ff453a")
@@ -1156,7 +1156,7 @@ impl Memos {
                     t.colors.c(&t.colors.accent)
                 };
                 markhor_render::fill_rounded(&ctx, meter_x as f64, 108.0,
-                    meter_w as f64 * lvl, 10.0, 5.0, colour);
+                    meter_w as f64 * lvl, 10.0, markhor_appkit::pill_radius(10.0), colour);
                 markhor_render::draw_text_box(&ctx, meter_x as f64, 122.0, meter_w as f64,
                     &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary), "Input level", false);

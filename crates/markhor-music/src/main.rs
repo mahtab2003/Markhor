@@ -3582,10 +3582,10 @@ impl Music {
         let bar_y = (ty + 84.0) as i32;
         let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
         markhor_render::fill_rounded(ctx, bar_x as f64, bar_y as f64, bar_w as f64, 6.0,
-            3.0, t.colors.c(&t.colors.border).with_alpha(0.5));
+            markhor_appkit::pill_radius(6.0), t.colors.c(&t.colors.border).with_alpha(0.5));
         if frac > 0.0 {
             markhor_render::fill_rounded(ctx, bar_x as f64, bar_y as f64,
-                bar_w as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+                bar_w as f64 * frac, 6.0, markhor_appkit::pill_radius(6.0), t.colors.c(&t.colors.accent));
         }
         markhor_render::draw_text_box(ctx, bar_x as f64, (bar_y + 12) as f64, 90.0,
             &m.font_family, m.small_font_size, markhor_render::Weight::Normal,

@@ -3691,9 +3691,9 @@ impl Photos {
                 &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text), &format!("Importing {} of {}…", done, total), false);
             markhor_render::fill_rounded(ctx, 12.0, (py + 20) as f64,
-                pane_text_w(sw, 24) as f64, 6.0, 3.0, t.colors.c(&t.colors.border));
+                pane_text_w(sw, 24) as f64, 6.0, markhor_appkit::pill_radius(6.0), t.colors.c(&t.colors.border));
             markhor_render::fill_rounded(ctx, 12.0, (py + 20) as f64,
-                pane_text_w(sw, 24) as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+                pane_text_w(sw, 24) as f64 * frac, 6.0, markhor_appkit::pill_radius(6.0), t.colors.c(&t.colors.accent));
             markhor_appkit::button(ctx, &mut self.hits, 12, py + 32,
                 pane_text_w(sw, 24), "Cancel Import", false, "import:cancel", m, t);
         }
