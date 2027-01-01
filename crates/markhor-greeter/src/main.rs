@@ -490,7 +490,7 @@ impl Ui {
             "Markhor", true);
         y += m.spacing_4xl.max(0) + m.spacing_sm.max(0);
         let now = markhor_appkit::now_local();
-        let clock = format!("{:02}:{:02}", now.h, now.mi);
+        let clock = markhor_core::fmt_clock(now.h, now.mi, None); // R278
         markhor_render::draw_text_box(&ctx, inner_x as f64, y as f64,
             inner_w as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal,

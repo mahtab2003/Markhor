@@ -246,12 +246,13 @@ fn center_time_label(n: &Notif, now: Option<&markhor_core::LocalParts>) -> Strin
     let same_day = now.map(|q| q.y == p.y && q.m == p.m && q.d == p.d)
         .unwrap_or(false);
     if same_day {
-        format!("{:02}:{:02}", p.h, p.mi)
+        markhor_core::fmt_clock(p.h, p.mi, None) // R278
     } else {
         const MON: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun",
             "Jul","Aug","Sep","Oct","Nov","Dec"];
-        format!("{} {} {:02}:{:02}",
-            MON[(p.m.saturating_sub(1) % 12) as usize], p.d, p.h, p.mi)
+        format!("{} {} {}",
+            MON[(p.m.saturating_sub(1) % 12) as usize], p.d,
+            markhor_core::fmt_clock(p.h, p.mi, None))
     }
 }
 
@@ -2364,7 +2365,7 @@ mod tests {
             urgency: 1, actions: vec![], epoch, transient: false,
             suppress_sound: false };
         assert_eq!(center_time_label(&n, Some(&now)),
-            format!("{:02}:{:02}", now.h, now.mi));
+            markhor_core::fmt_clock(now.h, now.mi, None));
         n.epoch = epoch - 3 * 86400;
         let old = center_time_label(&n, Some(&now));
         assert!(old.len() > 5 && old.contains(' '), "dated: {old}");
