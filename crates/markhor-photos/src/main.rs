@@ -4195,19 +4195,17 @@ impl Photos {
             self.brightness_slider_rect = Some(hit);
         }
         self.hits.push(hit.0, hit.1, hit.2, hit.3, action);
-        let (track_x, track_w, centre_y, knob_r) = slider_track(hit, bh);
-        let track_h = (bh as f64 / 6.0).max(4.0);
-        markhor_render::fill_rounded(ctx, track_x, centre_y - track_h / 2.0, track_w, track_h, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
-        let knob_x = slider_x_for_value(value, track_x, track_w);
-        let zero_x = slider_x_for_value(0, track_x, track_w);
-        // Filled span from the centre (0) to the knob.
-        let (fx, fw) = if knob_x >= zero_x { (zero_x, knob_x - zero_x) } else { (knob_x, zero_x - knob_x) };
-        if fw > 0.0 {
-            markhor_render::fill_rounded(ctx, fx, centre_y - track_h / 2.0, fw, track_h, m.radius_xs, t.colors.c(&t.colors.accent));
-        }
-        markhor_render::fill_rounded(ctx, zero_x - 1.0, centre_y - track_h, 2.0, track_h * 2.0, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
-        markhor_render::fill_rounded(ctx, knob_x - knob_r, centre_y - knob_r, knob_r * 2.0, knob_r * 2.0, knob_r, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, knob_x - knob_r, centre_y - knob_r, knob_r * 2.0, knob_r * 2.0, knob_r, t.colors.c(&t.colors.accent), m.focus_ring_width);
+        // R212: shared centred slider over the hit rect;
+        // zero tick stays as the centre detent mark.
+        let centre_y = hit.1 as f64 + bh as f64 / 2.0;
+        let frac = (value.clamp(-100, 100) + 100) as f64 / 200.0;
+        markhor_appkit::draw_slider(ctx, hit.0 as f64, centre_y, hit.2 as f64,
+            frac, 0.5, markhor_appkit::ControlState::default(), m, t);
+        let zero_x = hit.0 as f64 + hit.2 as f64 / 2.0;
+        markhor_render::fill_rounded(ctx, zero_x - 1.0,
+            centre_y - markhor_appkit::SLIDER_TRACK_H, 2.0,
+            markhor_appkit::SLIDER_TRACK_H * 2.0, 1.0,
+            t.colors.c(&t.colors.text_secondary).with_alpha(0.7));
     }
 
     /// Edit panel (260px, right of the image; Info sits between

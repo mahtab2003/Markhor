@@ -1811,6 +1811,59 @@ pub fn draw_switch(ctx: &cairo::Context, x: f64, y: f64, frac: f64, state: Contr
         knob_d / 2.0, knob);
 }
 
+/// R212 global slider: one track + knob. Sliders had
+/// drifted: volume track 6 border 0.5 with an accent
+/// donut knob (r8 + surface centre); Settings track 6
+/// border full, white knob r9 border stroke; Control/
+/// panel track 6 ink 0.35, white knob r8; Photos track
+/// button_height/6 border 0.6, surface knob with accent
+/// stroke. One 6px track (radius 3), border track,
+/// accent fill, white knob r9 with border stroke;
+/// disabled dims by disabled_alpha and fill goes
+/// secondary (Settings' honest disabled read).
+pub const SLIDER_TRACK_H: f64 = 6.0;
+pub const SLIDER_KNOB_R: f64 = 9.0;
+
+/// Knob centre x for `frac` over a track at x..x+w,
+/// contained so the knob never leaves the track.
+pub fn slider_knob_cx(x: f64, w: f64, frac: f64) -> f64 {
+    let r = SLIDER_KNOB_R;
+    x + r + (w - 2.0 * r).max(0.0) * frac.clamp(0.0, 1.0)
+}
+
+pub fn draw_slider_knob(ctx: &cairo::Context, kx: f64, cy: f64, state: ControlState, m: &Metrics, t: &Theme) {
+    let dim = if state.disabled { m.disabled_alpha } else { 1.0 };
+    ctx.arc(kx, cy, SLIDER_KNOB_R, 0.0, std::f64::consts::TAU);
+    markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, dim));
+    let _ = ctx.fill();
+    markhor_render::stroke_rounded(ctx, kx - SLIDER_KNOB_R, cy - SLIDER_KNOB_R,
+        SLIDER_KNOB_R * 2.0, SLIDER_KNOB_R * 2.0, SLIDER_KNOB_R,
+        t.colors.c(&t.colors.border).with_alpha(dim), 1.0);
+}
+
+/// Track + fill + knob for a 0..1 slider. Fill runs
+/// from `fill_from` (0.0 normally, 0.5 for centred
+/// sliders like Photos brightness) to `frac`.
+pub fn draw_slider(ctx: &cairo::Context, x: f64, cy: f64, w: f64, frac: f64, fill_from: f64, state: ControlState, m: &Metrics, t: &Theme) {
+    let dim = if state.disabled { m.disabled_alpha } else { 1.0 };
+    let y = cy - SLIDER_TRACK_H / 2.0;
+    markhor_render::fill_rounded(ctx, x, y, w.max(0.0), SLIDER_TRACK_H,
+        SLIDER_TRACK_H / 2.0, t.colors.c(&t.colors.border).with_alpha(dim));
+    let kx = slider_knob_cx(x, w, frac);
+    let fx = slider_knob_cx(x, w, fill_from);
+    let (fx, fw) = if kx >= fx { (fx, kx - fx) } else { (kx, fx - kx) };
+    if fw > 0.0 {
+        let fill = if state.disabled {
+            t.colors.c(&t.colors.text_secondary).with_alpha(dim)
+        } else {
+            t.colors.c(&t.colors.accent)
+        };
+        markhor_render::fill_rounded(ctx, fx, y, fw, SLIDER_TRACK_H,
+            SLIDER_TRACK_H / 2.0, fill);
+    }
+    draw_slider_knob(ctx, kx, cy, state, m, t);
+}
+
 pub fn volume_slider(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, volume: i32, m: &Metrics, t: &Theme) {
     volume_slider_w(ctx, hits, x, y, volume, m.volume_slider_width, m, t);
 }
@@ -1823,19 +1876,8 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
     let w = width.max(0);
     let cy = y as f64 + m.button_height as f64 / 2.0;
     let frac = volume.clamp(0, 100) as f64 / 100.0;
-    markhor_render::fill_rounded(ctx, x as f64, cy - 3.0, w as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.5));
-    if frac > 0.0 {
-        markhor_render::fill_rounded(ctx, x as f64, cy - 3.0, w as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
-    }
-    let kx = x as f64 + w as f64 * frac;
-    markhor_render::set(ctx, t.colors.c(&t.colors.accent));
-    // Knob radius on the shared spacing scale (SM), matching
-    // the panel/Control Hub sliders (was 7 here, 8 there).
-    ctx.arc(kx, cy, crate::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
-    let _ = ctx.fill();
-    markhor_render::set(ctx, t.colors.c(&t.colors.surface));
-    ctx.arc(kx, cy, 3.0, 0.0, std::f64::consts::TAU);
-    let _ = ctx.fill();
+    draw_slider(ctx, x as f64, cy, w as f64, frac, 0.0,
+        ControlState::default(), m, t);
     hits.push_kind(x, y, w, m.button_height, "volume", HitKind::DividerV);
 }
 
@@ -2474,6 +2516,16 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn slider_knob_contained_in_track() {
+        assert_eq!(slider_knob_cx(100.0, 200.0, 0.0), 100.0 + SLIDER_KNOB_R);
+        assert_eq!(slider_knob_cx(100.0, 200.0, 1.0), 300.0 - SLIDER_KNOB_R);
+        assert_eq!(slider_knob_cx(100.0, 200.0, 0.5), 200.0);
+        assert_eq!(slider_knob_cx(100.0, 200.0, 2.0), 300.0 - SLIDER_KNOB_R);
+        // Narrow track: knob centred, never negative travel.
+        assert_eq!(slider_knob_cx(0.0, 10.0, 1.0), SLIDER_KNOB_R);
     }
 
     #[test]

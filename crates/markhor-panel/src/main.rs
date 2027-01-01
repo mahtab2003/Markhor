@@ -2595,7 +2595,7 @@ impl Panel {
                         markhor_render::draw_text_vcenter(ctx, m.menu_padding_x as f64, iy as f64, m.menu_item_height as f64, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, col, &item.label);
                         let (track_x, track_w) = slider_track(w, &m);
                         let track_y = iy + m.menu_item_height + m.spacing_sm;
-                        markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, 6.0, m.radius_xs, col.with_alpha(0.35));
+                        markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, markhor_appkit::SLIDER_TRACK_H, markhor_appkit::SLIDER_TRACK_H / 2.0, col.with_alpha(0.35));
                         let knob_x = slider_knob_x(pct, track_x, track_w);
                         if knob_x > track_x {
                             // On the highlight the slider fill is
@@ -2607,15 +2607,11 @@ impl Panel {
                             } else {
                                 t.colors.c(&t.colors.accent)
                             };
-                            markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, (knob_x - track_x) as f64, 6.0, m.radius_xs, fill);
+                            markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, (knob_x - track_x) as f64, markhor_appkit::SLIDER_TRACK_H, markhor_appkit::SLIDER_TRACK_H / 2.0, fill);
                         }
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, markhor_appkit::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
-                        markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
-                        let _ = ctx.fill();
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, markhor_appkit::hw_async::spacing::SM as f64, 0.0, std::f64::consts::TAU);
-                        markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
-                        ctx.set_line_width(1.0);
-                        let _ = ctx.stroke();
+                        markhor_appkit::draw_slider_knob(ctx, knob_x as f64,
+                            (track_y + 3) as f64,
+                            markhor_appkit::ControlState::default(), &m, &t);
                     } else {
                         markhor_render::draw_text_box_vcenter(ctx, row.text_x, row.bubble_y, row.text_max_w, row.bubble_h, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, col, &item.label, false);
                     }

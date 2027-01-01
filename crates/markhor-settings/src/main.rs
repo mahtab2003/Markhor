@@ -8967,17 +8967,11 @@ impl Settings {
         let ch = m.settings_control_height;
         let cy = y + ch / 2;
         let dim = if enabled { 1.0 } else { m.disabled_alpha };
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, tw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(dim));
-        markhor_render::fill_rounded(ctx, tx as f64, (cy - 3) as f64, (9.0 + (tw as f64 - 18.0).max(0.0) * frac).max(6.0), 6.0, 3.0, if enabled { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.text_secondary).with_alpha(dim) });
-        // R51: knob (r=9) stays INSIDE the track bounds
-        // — at frac 0/1 it used to overflow 9px into the
-        // label/readout (owner: slider stuck against
-        // detail). Fill follows the knob centre.
-        let kx = tx as f64 + 9.0 + (tw as f64 - 18.0).max(0.0) * frac;
-        ctx.arc(kx, cy as f64, 9.0, 0.0, std::f64::consts::TAU);
-        markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, dim));
-        let _ = ctx.fill();
-        markhor_render::stroke_rounded(ctx, kx - 9.0, cy as f64 - 9.0, 18.0, 18.0, 9.0, t.colors.c(&t.colors.border).with_alpha(dim), 1.0);
+        // R212: shared slider (knob contained, R51).
+        markhor_appkit::draw_slider(ctx, tx as f64, cy as f64, tw as f64,
+            frac, 0.0,
+            markhor_appkit::ControlState { disabled: !enabled, ..Default::default() },
+            m, t);
         markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(dim), readout, false);
         self.note_row(y, ch);
         if enabled {

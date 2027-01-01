@@ -1512,7 +1512,7 @@ impl Control {
                         let track_x = x + m.spacing_md;
                         let track_w = tw - 2 * m.spacing_md;
                         let track_y = y + th - m.spacing_md - 6;
-                        markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, 6.0, m.radius_xs, fg.with_alpha(0.35));
+                        markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, track_w as f64, markhor_appkit::SLIDER_TRACK_H, markhor_appkit::SLIDER_TRACK_H / 2.0, fg.with_alpha(0.35));
                         let knob_x = slider_knob_x(pct, track_x, track_w);
                         if knob_x > track_x {
                             // Pair ink on the filled tile
@@ -1522,15 +1522,11 @@ impl Control {
                             } else {
                                 t.colors.c(&t.colors.accent)
                             };
-                            markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, (knob_x - track_x) as f64, 6.0, m.radius_xs, fill);
+                            markhor_render::fill_rounded(ctx, track_x as f64, track_y as f64, (knob_x - track_x) as f64, markhor_appkit::SLIDER_TRACK_H, markhor_appkit::SLIDER_TRACK_H / 2.0, fill);
                         }
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, 8.0, 0.0, std::f64::consts::TAU);
-                        markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
-                        let _ = ctx.fill();
-                        ctx.arc(knob_x as f64, (track_y + 3) as f64, 8.0, 0.0, std::f64::consts::TAU);
-                        markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
-                        ctx.set_line_width(1.0);
-                        let _ = ctx.stroke();
+                        markhor_appkit::draw_slider_knob(ctx, knob_x as f64,
+                            (track_y + 3) as f64,
+                            markhor_appkit::ControlState::default(), &m, &t);
                     }
                 }
             }
