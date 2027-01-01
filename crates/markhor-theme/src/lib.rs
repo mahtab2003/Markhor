@@ -833,6 +833,10 @@ pub struct Metrics {
     /// Dock hover-label delay, text caret blink half-period
     /// (0 = steady caret), shared control geometry/state tokens.
     pub dock_label_delay_ms: u64,
+    /// R261: hover-tooltip delay, one value desktop-wide
+    /// (Photos toolbar showed instantly, Dock waited
+    /// dock_label_delay_ms). 0 = instant.
+    pub tooltip_delay_ms: u64,
     pub caret_blink_ms: u64,
     /// v0.0.27: hover-spring delay — dragging files over an
     /// inactive Files tab for this long switches to it
@@ -1225,7 +1229,7 @@ impl Metrics {
             popover_animation_ms, menu_animation_ms,
             banner_animation_ms, mission_control_animation_ms,
             spotlight_animation_ms, control_center_animation_ms,
-            dock_label_delay_ms, caret_blink_ms,
+            dock_label_delay_ms, tooltip_delay_ms, caret_blink_ms,
             spring_tab_delay_ms, compositor_settle_ms);
         // r100fix1 (owner: "shadow still big black box"):
         // theme presets shipped shadow 28/0.38/10 long after
@@ -1879,6 +1883,7 @@ impl Default for Metrics {
             grouped_card_top: 16,
             grouped_separator_alpha: 0.5,
             dock_label_delay_ms: 500,
+            tooltip_delay_ms: 500,
             caret_blink_ms: 530,
             spring_tab_delay_ms: 600,
             button_height: 26,

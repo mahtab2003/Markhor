@@ -1501,6 +1501,12 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// Files list/gallery and Photos grid. Was literal
 /// 12pt in Files, font_size in Photos, colour spelled
 /// at each site. Centred in (x, box_y, w, box_h).
+/// R261: is a hover tooltip due? One delay token for
+/// Dock labels and in-app tooltips alike.
+pub fn tooltip_due(hover_elapsed_ms: u64, m: &Metrics) -> bool {
+    hover_elapsed_ms >= m.tooltip_delay_ms
+}
+
 pub fn draw_favourite_star(ctx: &cairo::Context, x: f64, box_y: f64, w: f64, box_h: f64, m: &Metrics) {
     markhor_render::draw_text_box_vcenter(ctx, x, box_y, w, box_h,
         &m.font_family, m.small_font_size, markhor_render::Weight::Bold,
@@ -3441,7 +3447,15 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-        #[test]
+            #[test]
+    fn r261_tooltip_due_delay() {
+        let m = Metrics::default();
+        assert!(!tooltip_due(0, &m));
+        assert!(tooltip_due(m.tooltip_delay_ms, &m));
+        assert_eq!(m.tooltip_delay_ms, m.dock_label_delay_ms);
+    }
+
+    #[test]
     fn r258_stepper_width_one() {
         let m = Metrics::default();
         assert_eq!(stepper_button_width(&m), 30);

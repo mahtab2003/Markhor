@@ -2448,6 +2448,10 @@ struct Photos {
     tracker: markhor_appkit::HoverTracker,
     /// Viewer-toolbar action under the pointer (tooltip, T11).
     hover_tip: Option<String>,
+    /// R261: when the current hover_tip started + whether
+    /// its tooltip has been painted (delay gate).
+    hover_tip_since: Option<std::time::Instant>,
+    hover_tip_shown: bool,
     folders: Vec<PathBuf>,
     filter: Option<PathBuf>, // None = whole library
     albums: Vec<Album>,
@@ -4165,7 +4169,11 @@ impl Photos {
         // Hover tooltip for the icon toolbar (v0.0.31 T11),
         // drawn last so the image/panels never cover it. Only
         // while the pointer is actually over that button.
-        if let (Some(tip_action), Some((px, py))) = (self.hover_tip.clone(), self.tracker.pointer) {
+        let tip_due = self.hover_tip_since
+            .map(|since| markhor_appkit::tooltip_due(since.elapsed().as_millis() as u64, m))
+            .unwrap_or(false);
+        if tip_due {
+            if let (Some(tip_action), Some((px, py))) = (self.hover_tip.clone(), self.tracker.pointer) {
             for (bx, _icon, action, tip, _active) in viewer_toolbar(w, lines.tb_btn, lines.tb_gap, fav, self.edit_open, self.show_info, self.slideshow) {
                 if action == tip_action && px >= bx && px < bx + lines.tb_btn && py >= TB_Y && py < TB_Y + TB_BTN {
                     let (tip_w, _tip_h) = markhor_appkit::tooltip_size(ctx, &tip, m);
@@ -4173,6 +4181,7 @@ impl Photos {
                     let tip_y = TB_Y as f64 + TB_BTN as f64 + 8.0;
                     markhor_appkit::draw_tooltip(ctx, tip_x, tip_y, &tip, m, t);
                 }
+            }
             }
         }
     }
@@ -5344,6 +5353,8 @@ fn main() {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
         glyphs: markhor_render::GlyphCache::new(),
         hover_tip: None,
+        hover_tip_since: None,
+        hover_tip_shown: false,
         conn,
         win,
         w,
@@ -5535,6 +5546,16 @@ println!("PHOTOS_READY photos={}", app.photos.len());
             }
             app.draw();
         }
+        // R261: repaint once when the hover tooltip
+        // becomes due (it no longer shows instantly).
+        if !app.hover_tip_shown {
+            if let Some(since) = app.hover_tip_since {
+                if markhor_appkit::tooltip_due(since.elapsed().as_millis() as u64, &app.theme.metrics) {
+                    app.hover_tip_shown = true;
+                    app.draw();
+                }
+            }
+        }
         if app.slideshow && app.slide_at.elapsed().as_secs() >= 3 {
             app.slide_at = std::time::Instant::now();
             if let Some(i) = app.viewing {
@@ -5681,6 +5702,8 @@ println!("PHOTOS_READY photos={}", app.photos.len());
                     };
                     if hov != app.hover_tip {
                         app.hover_tip = hov;
+                        app.hover_tip_since = app.hover_tip.as_ref().map(|_| std::time::Instant::now());
+                        app.hover_tip_shown = false;
                         app.draw();
                     }
                 }
