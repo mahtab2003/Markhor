@@ -396,7 +396,7 @@ fn gray_aa(ctx: &cairo::Context) {
 /// this call site bypassed it.
 fn paint_center_header(ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, held_label: &str, total: usize) {
     gray_aa(ctx);
-    markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
+    markhor_render::draw_text(ctx, 18.0, 14.0, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Notice Center");
     // Clear All only when there is something to clear;
     // otherwise the header carries the count/hint instead.
     if total > 0 {

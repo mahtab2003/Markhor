@@ -1802,10 +1802,10 @@ impl Clock {
         // longest date ran past narrow edges).
         let hero_time = markhor_core::fmt_clock(now.h, now.mi, Some(now.s)); // S14-243
         let hero_date = format!("{} {} {}", markhor_appkit::WEEKDAYS[markhor_appkit::weekday(now.date.y, now.date.m, now.date.d)], now.date.d, markhor_appkit::MONTHS[(now.date.m - 1) as usize]);
-        let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, "Local Time");
+        let (title_w, _) = markhor_render::text_size(ctx, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, "Local Time");
         let (time_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, &hero_time);
         let (date_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &hero_date);
-        let (_, title_ink_y, _, title_ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, "Local Time");
+        let (_, title_ink_y, _, title_ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, "Local Time");
         let (_, time_ink_y, _, time_ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, &hero_time);
         let (_, date_ink_y, _, date_ink_h, _, _, _) = markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &hero_date);
         let title_ink_bottom = (title_ink_y + title_ink_h).ceil() as i32;
@@ -1830,7 +1830,7 @@ impl Clock {
                 time_w.round() as i32, date_w.round() as i32);
             self.hero_log.push(hero_key);
         }
-        markhor_render::draw_text_box(ctx, 176.0, 96.0, hero_max, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Local Time", false);
+        markhor_render::draw_text_box(ctx, 176.0, 96.0, hero_max, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Local Time", false);
         markhor_render::draw_text_box(ctx, 176.0, time_y as f64, hero_max, &m.font_family, m.font_size * 2.3, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &hero_time, false);
         markhor_render::draw_text_box(ctx, 176.0, date_y as f64, hero_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &hero_date, false);
         // City rows. v0.0.82: clamp here too so a removal

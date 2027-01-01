@@ -7624,9 +7624,9 @@ impl Settings {
                     // Round-1: fixed 16/36 line tops collided
                     // at 16pt text (screenshot 67); the
                     // subtitle sits one name line below.
-                    let name_lh = markhor_render::line_height(m, m.font_size + 2.0);
+                    let name_lh = markhor_render::line_height(m, m.heading_font_size);
                     markhor_render::draw_text_box(ctx, tx, 14.0, tw,
-                        &m.font_family, m.font_size + 2.0,
+                        &m.font_family, m.heading_font_size,
                         markhor_render::Weight::Semibold,
                         t.colors.c(&t.colors.text), &self.profile_name, false);
                     markhor_render::draw_text_box(ctx, tx, 14.0 + name_lh, tw,

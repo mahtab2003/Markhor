@@ -1130,7 +1130,7 @@ impl Launcher {
                     let mut fo = cairo::FontOptions::new().unwrap();
                     fo.set_antialias(cairo::Antialias::Gray);
                     ctx.set_font_options(&fo);
-                    markhor_render::draw_text_box(ctx, 0.0, 0.0, sw as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Normal, markhor_theme::Rgba(1.0, 1.0, 1.0, 0.85), "No results", true);
+                    markhor_render::draw_text_box(ctx, 0.0, 0.0, sw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba(1.0, 1.0, 1.0, 0.85), "No results", true);
                 }
                 4 => {
                     // Page dots, node-local origin ((sw-dots_w)/2-8, sh-40).

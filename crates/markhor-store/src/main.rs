@@ -1455,7 +1455,7 @@ fn updates_header_geom(pw: i32, refresh_w: i32,
 /// ink at large text (the fixed y=38 overlapped
 /// the font_size 17 heading), exact 38 at default.
 fn heading_sub_y(m: &markhor_theme::Metrics) -> i32 {
-    let ink = markhor_render::line_height(m, m.font_size + 2.0);
+    let ink = markhor_render::line_height(m, m.heading_font_size);
     ((16.0 + ink + 2.0).ceil() as i32).max(38)
 }
 
@@ -2447,7 +2447,7 @@ impl Store {
     /// Remove actions.
     fn draw_installed(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
         let (px, pw) = content_pane(store_sw(m), w, m);
-        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Installed", false);
+        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Installed", false);
         markhor_render::draw_text_box_vcenter(ctx, px as f64, heading_sub_y(m) as f64, pane_text_w(pw, 0) as f64, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} applications · from the system .desktop set ∩ installed packages (dpkg)", self.installed_apps.len()), false);
         let row_h = list_row_h(&m);
         let (list_y, view_rows) = list_geometry(Tab::Installed, h, m, false);
@@ -2504,7 +2504,7 @@ impl Store {
     /// All + per-package update.
     fn draw_updates(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, w: i32, h: i32) {
         let (px, pw) = content_pane(store_sw(m), w, m);
-        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Updates", false);
+        markhor_render::draw_text_box(ctx, px as f64, 16.0, pane_text_w(pw, 0) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), "Updates", false);
         let state = match self.updates_state {
             1 => "Refreshing via PackageKit…".to_string(),
             2 if self.updates.is_empty() => format!("Up to date · checked via {}", self.updates_source),
@@ -3817,6 +3817,9 @@ mod tests {
         assert_eq!(heading_sub_y(&m), 38);
         let mut big = m.clone();
         big.font_size = 17.0;
+        // R218: heading token drives the heading;
+        // text scaling sets it to font_size + 2.
+        big.heading_font_size = 19.0;
         assert!(heading_sub_y(&big) > 38);
         // Invariant sweep: empty box inside the pane,
         // centred on it, capped at the token, never

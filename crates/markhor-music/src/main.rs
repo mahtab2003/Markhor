@@ -3451,7 +3451,7 @@ impl Music {
                 let cx = (w - cw) / 2;
                 let cy = (h - ch) / 2;
                 markhor_appkit::draw_card(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, &m, &t);
-                markhor_render::draw_text_box(&ctx, (cx + 20) as f64, (cy + 16) as f64, (cw - 40) as f64, &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), if rename { "Rename Playlist" } else { "New Playlist" }, false);
+                markhor_render::draw_text_box(&ctx, (cx + 20) as f64, (cy + 16) as f64, (cw - 40) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), if rename { "Rename Playlist" } else { "New Playlist" }, false);
                 markhor_appkit::text_field(&ctx, &mut self.hits, cx + 20, cy + 56, cw - 40, &self.f_new, self.f_new_c, self.focus == 1, "Playlist name", "field:newpl", &m, &t);
                 let bw = (cw - 48) / 2;
                 markhor_appkit::button_state(&ctx, &mut self.hits, cx + 20, cy + ch - 52, bw, "Cancel", false, "plmodal:cancel",

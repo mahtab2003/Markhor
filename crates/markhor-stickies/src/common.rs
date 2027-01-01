@@ -627,7 +627,7 @@ pub fn dialog_geometry(
     let ink = |size: f64, weight: markhor_render::Weight, s: &str| {
         markhor_render::text_size(ctx, &m.font_family, size, weight, s)
     };
-    let title_w = ink(m.font_size + 2.0, markhor_render::Weight::Semibold, &dlg.title)
+    let title_w = ink(m.heading_font_size, markhor_render::Weight::Semibold, &dlg.title)
         .0
         .ceil() as i32;
     let (msg_wf, _) = ink(m.font_size, markhor_render::Weight::Normal, &dlg.message);
@@ -717,7 +717,7 @@ pub fn draw_dialog(
         (dy + DLG_TITLE_Y) as f64,
         g.inner_w as f64,
         &m.font_family,
-        m.font_size + 2.0,
+        m.heading_font_size,
         markhor_render::Weight::Semibold,
         t.colors.c(&t.colors.text),
         &dlg.title,
