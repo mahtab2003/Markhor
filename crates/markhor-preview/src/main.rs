@@ -618,7 +618,7 @@ fn info_line(idx: usize, total: usize, is_pdf: bool, dims: Option<(i32, i32)>, s
     }
     if let Some((w, h)) = dims {
         if w > 0 && h > 0 {
-            parts.push(format!("{} \u{00d7} {} px", w, h));
+            parts.push(format!("{} px", markhor_core::fmt_dimensions(w as u64, h as u64)));
         }
     }
     if scale > 0.0 {
@@ -3341,7 +3341,7 @@ mod tests {
     fn document_info_line() {
         assert_eq!(
             info_line(2, 12, true, Some((2480, 3508)), 0.87, 0.0, 1_234_567),
-            "Page 3 of 12 \u{00b7} 2480 \u{00d7} 3508 px \u{00b7} 87% (Fit) \u{00b7} 1.2 MB"
+            "Page 3 of 12 \u{00b7} 2,480 \u{00d7} 3,508 px \u{00b7} 87% (Fit) \u{00b7} 1.2 MB"
         );
         assert_eq!(
             info_line(0, 1, false, Some((800, 600)), 1.0, 1.0, 45_000),

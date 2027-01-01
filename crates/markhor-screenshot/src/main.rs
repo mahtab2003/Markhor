@@ -1723,7 +1723,7 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
                 ctx.rectangle(rx as f64, ry as f64, rw as f64, rh as f64);
                 let _ = ctx.stroke();
                 if !window_mode {
-                    markhor_render::draw_text(&ctx, rx as f64, (ry - 8).max(12) as f64, &theme.metrics.font_family, theme.metrics.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ffffff"), &format!("{} × {}", rw, rh));
+                    markhor_render::draw_text(&ctx, rx as f64, (ry - 8).max(12) as f64, &theme.metrics.font_family, theme.metrics.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ffffff"), &markhor_core::fmt_dimensions(rw.max(0) as u64, rh.max(0) as u64));
                 }
             }
         }

@@ -4088,7 +4088,7 @@ impl Photos {
             markhor_render::draw_text_box(ctx, ix as f64, (area_y + 14) as f64, lines.info_max, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Info", false);
             let lines = [
                 format!("Name: {}", name),
-                format!("Dimensions: {} × {}", iw, ih),
+                format!("Dimensions: {}", markhor_core::fmt_dimensions(iw.max(0) as u64, ih.max(0) as u64)),
                 format!("Size: {}", markhor_core::names::fmt_storage_bytes(size)),
                 format!("Modified: {}", date),
                 format!("Favourite: {}", if fav { "yes" } else { "no" }),

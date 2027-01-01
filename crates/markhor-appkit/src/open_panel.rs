@@ -2027,7 +2027,7 @@ impl OpenPanel {
             y += m.list_row_height;
         } else {
             if let Some((w, h)) = markhor_render::image_dimensions(&entry.path) {
-                line(ctx, y, &format!("{} × {} pixels", w, h), false);
+                line(ctx, y, &format!("{} pixels", markhor_core::fmt_dimensions(w.max(0) as u64, h.max(0) as u64)), false);
                 y += m.list_row_height;
             }
             line(

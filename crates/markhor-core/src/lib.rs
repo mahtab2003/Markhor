@@ -166,6 +166,14 @@ pub fn fmt_grouped(n: u64) -> String {
     out
 }
 
+/// R264 global dimensions: one "W \u{00d7} H" spelling,
+/// grouped (screenshot selection, Photos/Preview info,
+/// open panel, Settings wallpaper caption each
+/// hand-wrote it; "2480" ungrouped beside R255 counts).
+pub fn fmt_dimensions(w: u64, h: u64) -> String {
+    format!("{} \u{00d7} {}", fmt_grouped(w), fmt_grouped(h))
+}
+
 pub fn count_noun(n: impl TryInto<u64>, singular: &str, plural: &str) -> String {
     let n = n.try_into().unwrap_or(u64::MAX);
     format!("{} {}", fmt_grouped(n), if n == 1 { singular } else { plural })
@@ -4182,6 +4190,7 @@ mod tests {
         assert_eq!(crate::count_noun(5000, "item", "items"), "5,000 items");
         assert_eq!(crate::fmt_grouped(1_234_567), "1,234,567");
         assert_eq!(crate::fmt_grouped(999), "999");
+        assert_eq!(crate::fmt_dimensions(2480, 3508), "2,480 \u{00d7} 3,508");
         assert_eq!(crate::count_noun(1, "song", "songs"), "1 song");
         assert_eq!(crate::count_noun(2, "item", "items"), "2 items");
     }

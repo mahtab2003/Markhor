@@ -10725,7 +10725,7 @@ let mut bx = x;
         let dims = match &resolved.source {
             Source::Image { file } => markhor_theme::wallpaper_path(file)
                 .and_then(|p| markhor_render::image_dimensions(&p))
-                .map(|(w, h)| format!("{} × {}", w, h))
+                .map(|(w, h)| markhor_core::fmt_dimensions(w as u64, h as u64))
                 .unwrap_or_default(),
             Source::Solid { .. } => "Solid colour".to_string(),
             Source::Gradient { .. } => "Gradient".to_string(),
