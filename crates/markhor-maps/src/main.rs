@@ -1187,8 +1187,7 @@ impl Maps {
                 let card_x = (w as f64 - card_w) / 2.0;
                 let card_y = map_y as f64 + (map_h as f64 - card_h) / 2.0;
                 markhor_render::draw_shadow(&ctx, &m, card_x, card_y, card_w, card_h, m.card_radius);
-                markhor_render::fill_rounded(&ctx, card_x, card_y, card_w, card_h, m.card_radius, t.colors.c(&t.colors.background));
-                markhor_render::stroke_rounded(&ctx, card_x, card_y, card_w, card_h, m.card_radius, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                markhor_appkit::draw_card(&ctx, card_x, card_y, card_w, card_h, &m, &t);
                 // Map-pin glyph in an accent disc (vector, no assets).
                 let (px, py) = (w as f64 / 2.0, card_y + m.spacing_xl as f64 + 22.0);
                 ctx.arc(px, py, 22.0, 0.0, std::f64::consts::TAU);

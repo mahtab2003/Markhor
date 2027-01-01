@@ -257,15 +257,11 @@ impl Picker {
         let g = geometry(win_w, win_h, m, self.kind);
         markhor_render::paint_scrim(ctx, 0.0, 0.0,
                                     win_w as f64, win_h as f64);
-        markhor_render::fill_rounded(
+        crate::draw_card_fill(
             ctx, g.card.0 as f64, g.card.1 as f64,
-            g.card.2 as f64, g.card.3 as f64, m.card_radius,
+            g.card.2 as f64, g.card.3 as f64,
             t.colors.c(&t.colors.surface)
-                .with_alpha(m.popup_card_alpha(false)));
-        markhor_render::stroke_rounded(
-            ctx, g.card.0 as f64, g.card.1 as f64,
-            g.card.2 as f64, g.card.3 as f64, m.card_radius,
-            t.colors.c(&t.colors.border), 1.0);
+                .with_alpha(m.popup_card_alpha(false)), m, t);
         let pad = m.card_padding.max(12);
         markhor_render::draw_text_box(
             ctx, (g.card.0 + pad) as f64, (g.card.1 + pad) as f64,

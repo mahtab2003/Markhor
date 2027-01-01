@@ -1793,10 +1793,7 @@ impl Store {
         let (px, py, pw, ph) = preview_panel(sw, self.w, self.h, &self.theme.metrics);
         let max_off = (changes.len() as i32 - PREVIEW_ROWS).max(0);
         self.preview_scroll = self.preview_scroll.clamp(0, max_off);
-        markhor_render::fill_rounded(ctx, px as f64, py as f64, pw as f64, ph as f64,
-            m.radius_lg, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, px as f64, py as f64, pw as f64, ph as f64,
-            m.radius_lg, t.colors.c(&t.colors.border), 1.0);
+        markhor_appkit::draw_card(ctx, px as f64, py as f64, pw as f64, ph as f64, m, t);
         let head = if changes.is_empty() {
             format!("Preview {}: no changes (or simulation unavailable)", name)
         } else {

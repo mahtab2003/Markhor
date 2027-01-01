@@ -48,12 +48,10 @@ fn scrim_card_in(ctx: &cairo::Context, r: (i32, i32, i32, i32),
     // dark mode, the 2026-12-21 grey-slab defect).
     markhor_render::paint_scrim(ctx, r.0 as f64, r.1 as f64,
         r.2 as f64, r.3 as f64);
-    markhor_render::fill_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
-        c.3 as f64, m.card_radius,
+    crate::draw_card_fill(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
+        c.3 as f64,
         t.colors.c(&t.colors.surface)
-            .with_alpha(m.popup_card_alpha(false)));
-    markhor_render::stroke_rounded(ctx, c.0 as f64, c.1 as f64, c.2 as f64,
-        c.3 as f64, m.card_radius, t.colors.c(&t.colors.border), 1.0);
+            .with_alpha(m.popup_card_alpha(false)), m, t);
 }
 
 /// S12-007..010: a sheet hosted in its OWN window

@@ -1394,6 +1394,29 @@ pub fn form_label_column(
 /// sum(widths) + spacing_sm * (n - 1) <= avail_w
 /// whenever avail_w >= 0, every width >= 0, and a
 /// fitting row is returned unchanged. Pure.
+/// R217 global card paint: one fill, border and radius
+/// for floating cards. Cards were hand-painted per app:
+/// surface fill with full border (sheets, picker, Music,
+/// Player), background fill with 0.6 border (Maps veil),
+/// radius_lg instead of card_radius (Store preview) —
+/// and every stroke sat ON the card rect, so half the
+/// 1px border painted outside the fill edge. One card:
+/// surface fill at card_radius, border stroke inset
+/// 0.5px so it lands inside the card. Translucent
+/// popup cards pass their alpha fill via draw_card_fill.
+pub fn draw_card(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                 m: &Metrics, t: &Theme) {
+    draw_card_fill(ctx, x, y, w, h, t.colors.c(&t.colors.surface), m, t);
+}
+
+pub fn draw_card_fill(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                      fill: Rgba, m: &Metrics, t: &Theme) {
+    markhor_render::fill_rounded(ctx, x, y, w, h, m.card_radius, fill);
+    markhor_render::stroke_rounded(ctx, x + 0.5, y + 0.5,
+        (w - 1.0).max(0.0), (h - 1.0).max(0.0), m.card_radius,
+        t.colors.c(&t.colors.border), 1.0);
+}
+
 /// R216 global toolbar button row geometry: one gap,
 /// top and total for header toolbars. The toolbar_gap
 /// (12) / toolbar_padding (16) tokens existed but only
