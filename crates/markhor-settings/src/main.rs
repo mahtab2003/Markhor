@@ -7749,9 +7749,9 @@ impl Settings {
                 if sw2 > 0 {
                     let mut hits_tmp = markhor_appkit::Hits::default();
                     let search = self.search.clone();
-                    markhor_appkit::text_field(ctx, &mut hits_tmp,
+                    markhor_appkit::search_field(ctx, &mut hits_tmp,
                         sx - swd, sy, sw2, &search, self.search_c,
-                        self.focus_search, "Search", "field:search", m, t);
+                        self.focus_search, "Search", "field:search", None, m, t);
                 }
             }
             20 => {
@@ -16362,9 +16362,9 @@ let mut bx = x;
         // Search filter (long lists).
         if let Some(r) = geom.search {
             let mut hits_tmp = markhor_appkit::Hits::default();
-            markhor_appkit::text_field(ctx, &mut hits_tmp, r.0, r.1, r.2,
+            markhor_appkit::search_field(ctx, &mut hits_tmp, r.0, r.1, r.2,
                 &modal.filter, modal.filter_c, true,
-                "Search", "modal:filter", m, t);
+                "Search", "modal:filter", None, m, t);
         }
         // Option list.
         let (lx, ly, lw, lh) = geom.list;

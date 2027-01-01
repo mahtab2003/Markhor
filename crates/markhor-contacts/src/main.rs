@@ -2591,19 +2591,12 @@ impl Contacts {
                     t.colors.c(&t.colors.text_secondary).with_alpha(0.7),
                 );
             }
-            draw_field(
-                &ctx,
-                &mut self.hits,
-                12.min(sw),
-                gg.search_y,
+            markhor_appkit::search_field(
+                &ctx, &mut self.hits, 12.min(sw), gg.search_y,
                 pane_text_w(sw, 24),
-                &self.query,
-                self.focus == Some(99),
-                "Search",
-                "field:search",
-                &m,
-                &t,
-            );
+                &self.query.text, self.query.cursor,
+                self.focus == Some(99), "Search",
+                "field:search", Some("field:search:clear"), &m, &t);
             let mut y = gg.list_top;
             let vis = self.visible();
             if vis.is_empty() {
@@ -3516,6 +3509,12 @@ impl Contacts {
                         "Select a group in the sidebar first — All Contacts is not a group".into()
                 }
             },
+            "field:search:clear" => {
+                self.query.text.clear();
+                self.query.cursor = 0;
+                self.query.anchor = None;
+                self.focus = Some(99);
+            }
             "find" | "field:search" => {
                 self.focus = Some(99);
                 if action == "find" {

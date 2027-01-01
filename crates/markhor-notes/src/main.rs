@@ -32,7 +32,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 
-use common::{draw_dialog, draw_field, shortcut_letter, Dialog, Field};
+use common::{draw_dialog, shortcut_letter, Dialog, Field};
 use markhor_appkit::{decode_key, Hits, Key};
 use markhor_theme::LiveTheme;
 
@@ -2576,19 +2576,11 @@ impl Notes {
             markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
             ctx.rectangle((sw - 1) as f64, 0.0, 1.0, h as f64);
             let _ = ctx.fill();
-            draw_field(
-                &ctx,
-                &mut self.hits,
-                14,
-                14,
-                pane_text_w(sw, 28),
-                &self.query,
-                !self.focus_editor,
-                "Search notes",
-                "field:search",
-                &m,
-                &t,
-            );
+            markhor_appkit::search_field(
+                &ctx, &mut self.hits, 14, 14, pane_text_w(sw, 28),
+                &self.query.text, self.query.cursor,
+                !self.focus_editor, "Search notes",
+                "field:search", Some("field:search:clear"), &m, &t);
             // Folders.
             let mut y = folder_header_y(&m);
             // v0.0.187: New Folder grows to its
@@ -3977,6 +3969,12 @@ impl Notes {
                         "folder:new-sub",
                     ));
                 }
+            }
+            "field:search:clear" => {
+                self.query.text.clear();
+                self.query.cursor = 0;
+                self.query.anchor = None;
+                self.focus_editor = false;
             }
             "find" | "field:search" => self.focus_editor = false,
             "editor" => self.focus_editor = true,

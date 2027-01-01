@@ -2601,19 +2601,11 @@ impl Cal {
             markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
             ctx.rectangle((sw - 1) as f64, 0.0, 1.0, h as f64);
             let _ = ctx.fill();
-            draw_field(
-                &ctx,
-                &mut self.hits,
-                14,
-                14,
-                sw - 28,
-                &self.query,
-                self.search_focus,
-                "Search events",
-                "field:search",
-                &m,
-                &t,
-            );
+            markhor_appkit::search_field(
+                &ctx, &mut self.hits, 14, 14, sw - 28,
+                &self.query.text, self.query.cursor,
+                self.search_focus, "Search events",
+                "field:search", Some("field:search:clear"), &m, &t);
             markhor_render::draw_text(
                 &ctx,
                 16.0,
@@ -4574,6 +4566,12 @@ impl Cal {
                     }
                     println!("CALENDAR_ALLDAY_TOGGLE all_day={}", ed.all_day);
                 }
+            }
+            "field:search:clear" => {
+                self.query.text.clear();
+                self.query.cursor = 0;
+                self.query.anchor = None;
+                self.search_focus = true;
             }
             "find" | "field:search" => {
                 self.search_focus = true;

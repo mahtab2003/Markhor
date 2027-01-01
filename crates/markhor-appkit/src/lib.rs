@@ -2179,6 +2179,28 @@ pub fn text_field_state(
     m: &Metrics,
     t: &Theme,
 ) {
+    text_field_state_inset(ctx, hits, x, y, w, text, cursor, focused,
+        placeholder, action, state, 0.0, m, t);
+}
+
+/// text_field_state with extra left inset (search icon).
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_state_inset(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    action: &str,
+    state: ControlState,
+    extra_left: f64,
+    m: &Metrics,
+    t: &Theme,
+) {
     let h = m.field_height as f64;
     let mut bg = t.colors.c(&t.colors.surface);
     if state.hovered && !state.disabled && !focused {
@@ -2212,7 +2234,7 @@ pub fn text_field_state(
     };
     // v0.0.31: text inset is the row_padding_x token (was a
     // literal 10), text at the base size, ink-centred.
-    let pad = m.row_padding_x.max(0) as f64;
+    let pad = m.row_padding_x.max(0) as f64 + extra_left.max(0.0);
     if text.is_empty() {
         // v0.0.161: placeholder ellipsises inside the
         // field (was unbounded: "/path or album name"
@@ -2241,7 +2263,7 @@ pub fn text_field_state(
         // R29: bidi-aware caret (prefix width put the caret
         // at the wrong end of Urdu text).
         let bw = markhor_render::caret_x(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, text, cur);
-        let avail = w as f64 - 2.0 * pad - 4.0;
+        let avail = w as f64 - pad - m.row_padding_x.max(0) as f64 - 4.0;
         // v0.0.58: an UNFOCUSED field whose text overflows
         // middle-ellipsises (macOS path-field behaviour)
         // instead of scrolling to the caret and hard-clipping
@@ -2280,6 +2302,66 @@ pub fn text_field_state(
         }
     } else {
         hits.push_kind(x, y, w, m.field_height, action, HitKind::TextField);
+    }
+}
+
+/// R214 global search field: magnifier + clear, one
+/// geometry. Every search box was a plain text_field
+/// with a "Search" placeholder — nothing said search
+/// except the word, and clearing meant select-all +
+/// delete (Store/Preview bolted on separate clear
+/// buttons). One field: vector magnifier at the left
+/// inset, text shifted past it, and when text is
+/// present a clear disc at the right registering
+/// `clear_action` (None = paint only, for hosts whose
+/// hits are throwaway). Clear hit registers after the
+/// field hit so it wins hit-testing.
+pub const SEARCH_ICON_INSET: f64 = 24.0;
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_field(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    action: &str,
+    clear_action: Option<&str>,
+    m: &Metrics,
+    t: &Theme,
+) {
+    text_field_state_inset(ctx, hits, x, y, w, text, cursor, focused,
+        placeholder, action,
+        ControlState { focused, ..Default::default() },
+        SEARCH_ICON_INSET, m, t);
+    let h = m.field_height as f64;
+    let cy = y as f64 + h / 2.0;
+    let ink = t.colors.c(&t.colors.text_secondary);
+    // Magnifier: lens + handle.
+    let cx = x as f64 + m.row_padding_x.max(0) as f64 + 6.0;
+    markhor_render::set(ctx, ink);
+    ctx.set_line_width(1.6);
+    ctx.arc(cx, cy - 1.0, 5.0, 0.0, std::f64::consts::TAU);
+    let _ = ctx.stroke();
+    ctx.move_to(cx + 3.5, cy + 2.5);
+    ctx.line_to(cx + 7.5, cy + 6.5);
+    let _ = ctx.stroke();
+    if !text.is_empty() {
+        let clear_cx = x as f64 + w as f64 - 14.0;
+        ctx.arc(clear_cx, cy, 7.0, 0.0, std::f64::consts::TAU);
+        markhor_render::set(ctx, ink.with_alpha(0.35));
+        let _ = ctx.fill();
+        markhor_render::draw_text_box_vcenter(ctx, clear_cx - 7.0, cy - 7.0,
+            14.0, 14.0, &m.font_family, m.small_font_size,
+            markhor_render::Weight::Bold,
+            t.colors.c(&t.colors.surface), "\u{d7}", true);
+        if let Some(clear) = clear_action {
+            hits.push((clear_cx - 10.0) as i32, y, 20, m.field_height, clear);
+        }
     }
 }
 

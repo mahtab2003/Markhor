@@ -3135,7 +3135,7 @@ impl Music {
                 markhor_appkit::button(&ctx, &mut self.hits, bx, 12, add_w, "Add Music…", false, "add:music", &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, bx + add_w + 8, 12, open_w, "Open File…", false, "open:file", &m, &t);
             }
-            markhor_appkit::text_field(&ctx, &mut self.hits, px + hdr.search_off, 12, hdr.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search", "field:search", &m, &t);
+            markhor_appkit::search_field(&ctx, &mut self.hits, px + hdr.search_off, 12, hdr.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search", "field:search", Some("field:search:clear"), &m, &t);
             if self.group.is_some() {
                 markhor_appkit::button(&ctx, &mut self.hits, px + hdr.back_off, 12, hdr.back_w, "‹ All", false, "group:back", &m, &t);
             }
@@ -3723,6 +3723,11 @@ impl Music {
                 "plmodal:cancel" => {
                     self.pl_modal = None;
                     self.focus = 0;
+                }
+                "field:search:clear" => {
+                    self.f_search.clear();
+                    self.f_search_c = 0;
+                    self.focus = 2;
                 }
                 "field:search" => self.focus = 2,
                 "rescan" => self.rescan(),
