@@ -1532,6 +1532,19 @@ pub fn stroke_focus_ring(
 pub const HOVER_WASH_ALPHA: f64 = 0.20;
 pub const PRESSED_WASH_ALPHA: f64 = 0.35;
 
+/// R206: the one selected-row wash. Selected sidebar/row/
+/// tile fills had drifted 0.30 (open-panel sidebar) /
+/// 0.35 (Store rows, Files grid+strip, Launcher, sheets,
+/// Calendar date, Reminders row) / 0.40 (most sidebars) /
+/// 0.45 (Fonts, Preview, Reminders tiles, Weather hourly,
+/// VoiceMemos, Files chips) — selection strength changed
+/// per app, and 0.35 sat ON the pressed wash (R203), so a
+/// pressed unselected row matched a selected one. One
+/// strength, above pressed, below filled accent. Text
+/// selection (0.45 in editors) is a different surface and
+/// keeps its own value.
+pub const SELECTED_WASH_ALPHA: f64 = 0.40;
+
 pub fn hover_wash_alpha(state: ControlState) -> Option<f64> {
     if state.disabled {
         None
@@ -2306,7 +2319,7 @@ mod tests {
 
     #[test]
     fn hover_wash_below_selection_pressed_between() {
-        let sel = 0.40; // selected sidebar row wash
+        let sel = SELECTED_WASH_ALPHA;
         assert!(HOVER_WASH_ALPHA < PRESSED_WASH_ALPHA);
         assert!(PRESSED_WASH_ALPHA < sel);
         let st = |h, p, d| ControlState { hovered: h, pressed: p, disabled: d, focused: false };

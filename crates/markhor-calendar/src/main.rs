@@ -3957,7 +3957,7 @@ impl Cal {
                         (cell_w - 2) as f64,
                         (cell_h - 2) as f64,
                         m.radius_sm,
-                        t.colors.c(&t.colors.selection).with_alpha(0.35),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 if date == today {

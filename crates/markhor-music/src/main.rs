@@ -3006,7 +3006,7 @@ impl Music {
             let visible_songs = self.library.iter().filter(|p| !self.hidden.contains(p)).count();
             for (browse, label) in [(0u8, format!("Songs ({})", visible_songs)), (1, "Albums".to_string()), (2, "Artists".to_string())] {
                 if self.view.is_none() && self.browse == browse {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 markhor_render::draw_text_box_vcenter(&ctx, 20.0, y as f64, side.browse_max_w, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 self.hits.push(8, y, pane_text_w(sw, 16), 32, &format!("browse:{}", browse));
@@ -3026,7 +3026,7 @@ impl Music {
             let sub_visible = layout.pl_visible;
             for (i, p) in self.playlists.iter().enumerate().skip(sub_off).take(sub_visible) {
                 if self.view == Some(i) {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 markhor_render::draw_text_box_vcenter(&ctx, 20.0, y as f64, pane_text_w(sw, 72) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", p.name, p.tracks.len()), false);
                 self.hits.push(8, y, pane_text_w(sw, 60), 32, &format!("view:pl:{}", i));

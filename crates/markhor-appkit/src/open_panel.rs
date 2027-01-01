@@ -1498,7 +1498,7 @@ impl OpenPanel {
                 r.3 as f64,
                 m.control_radius,
                 if active {
-                    t.colors.c(&t.colors.selection).with_alpha(0.3)
+                    t.colors.c(&t.colors.selection).with_alpha(crate::SELECTED_WASH_ALPHA)
                 } else {
                     t.colors.c(&t.colors.background)
                 },
@@ -1756,7 +1756,7 @@ impl OpenPanel {
                 r.2 as f64,
                 r.3 as f64,
                 m.selection_radius,
-                t.colors.c(&t.colors.selection).with_alpha(0.35),
+                t.colors.c(&t.colors.selection).with_alpha(crate::SELECTED_WASH_ALPHA),
             );
         }
         let text_col = t.colors.c(&t.colors.text).with_alpha(dim);

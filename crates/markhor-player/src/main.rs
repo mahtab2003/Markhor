@@ -3104,7 +3104,7 @@ impl Player {
                 let item = &self.playlist[i];
                 let y = g.top + 3 + (i - range.start) as i32 * g.step;
                 if self.current == Some(i) {
-                    markhor_render::fill_rounded(&ctx, 16.0, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 16.0, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 let name = item.rsplit('/').next().unwrap_or(item);
                 markhor_render::draw_text_box_vcenter(&ctx, 24.0, (y - 3) as f64, (col_w - 40) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), name, false);
@@ -3142,7 +3142,7 @@ impl Player {
                     let c = &self.chapters[i];
                     let y = g.top + 3 + (i - range.start) as i32 * g.step;
                     if cur == Some(i) {
-                        markhor_render::fill_rounded(&ctx, (col3_x - 8) as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(&ctx, (col3_x - 8) as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     let label = format!("{}  {}", fmt_t(c.start), c.title);
                     markhor_render::draw_text_box_vcenter(&ctx, col3_x as f64, (y - 3) as f64, (col_w - 16) as f64, row_h as f64, &m.font_family, m.font_size, if cur == Some(i) { markhor_render::Weight::Semibold } else { markhor_render::Weight::Normal }, t.colors.c(&t.colors.text), &label, false);

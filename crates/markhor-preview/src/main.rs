@@ -1502,7 +1502,7 @@ impl Preview {
                     }
                     let thumb_st = self.tracker.state(&self.prev_hits, &format!("goto:{}", i));
                     if i == self.idx {
-                        markhor_render::fill_rounded(&ctx, 8.0, sy as f64 - 4.0, pane_w(side_w, 16) as f64, 104.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.45));
+                        markhor_render::fill_rounded(&ctx, 8.0, sy as f64 - 4.0, pane_w(side_w, 16) as f64, 104.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     } else if thumb_st.hovered || thumb_st.pressed {
                         markhor_render::fill_rounded(&ctx, 8.0, sy as f64 - 4.0, pane_w(side_w, 16) as f64, 104.0, m.selection_radius, markhor_appkit::hover_wash(thumb_st, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));
                     }

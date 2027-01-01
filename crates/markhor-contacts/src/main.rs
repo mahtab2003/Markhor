@@ -2535,7 +2535,7 @@ impl Contacts {
                         pane_text_w(sw, 16) as f64,
                         m.button_height as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection).with_alpha(0.4),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 markhor_render::draw_text_box_vcenter(

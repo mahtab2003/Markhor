@@ -698,7 +698,7 @@ impl PrintSheet {
                     y as f64, (cw - 140) as f64,
                     (m.sidebar_row_height - 2) as f64,
                     m.selection_radius,
-                    t.colors.c(&t.colors.selection).with_alpha(0.35));
+                    t.colors.c(&t.colors.selection).with_alpha(crate::SELECTED_WASH_ALPHA));
             }
             markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
                 (cw - 148) as f64, m.sidebar_row_height as f64,

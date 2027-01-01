@@ -2276,7 +2276,7 @@ impl Store {
                 let is_inst = self.installed.contains(&p.name);
                 let sel = self.selected.as_deref() == Some(p.name.as_str());
                 if sel {
-                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 } else if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).hovered {
                     markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
                 }

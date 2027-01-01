@@ -2077,7 +2077,7 @@ impl Rem {
                 let ty = y + (i / 2) as i32 * 74;
                 let active = &self.filter == filter;
                 let bg = if active {
-                    t.colors.c(&t.colors.selection).with_alpha(0.45)
+                    t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA)
                 } else {
                     t.colors.c(&t.colors.surface)
                 };
@@ -2189,7 +2189,7 @@ impl Rem {
                         (sw - 16) as f64,
                         row_h as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection).with_alpha(0.4),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 // List disc carries the ≡ glyph: the
@@ -2302,7 +2302,7 @@ impl Rem {
                             (sw - 16) as f64,
                             row_h as f64,
                             m.selection_radius,
-                            t.colors.c(&t.colors.selection).with_alpha(0.4),
+                            t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                         );
                     }
                     let count_w = 34.max(
@@ -2486,7 +2486,7 @@ impl Rem {
                         (pw + 16) as f64,
                         52.0,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection).with_alpha(0.35),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 // Checkbox circle in the list colour. Done

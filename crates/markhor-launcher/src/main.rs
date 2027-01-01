@@ -425,7 +425,7 @@ fn spot_paint_row(
     icon: &SpotRowIcon,
 ) {
     if selected {
-        markhor_render::draw_selection_bubble(ctx, row.bubble_x, y as f64, row.bubble_w, row.row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+        markhor_render::draw_selection_bubble(ctx, row.bubble_x, y as f64, row.bubble_w, row.row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
     }
     let icon_y = y as f64 + (row.row_h as f64 - row.icon_size) / 2.0;
     match icon {

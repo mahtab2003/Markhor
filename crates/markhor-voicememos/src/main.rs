@@ -1211,7 +1211,7 @@ impl Memos {
                     .take(list_visible_rows(h, list_y, &m).max(0) as usize) {
                     let memo = &self.memos[i];
                     self.hits.push(24, y, rg.row_w, list_row_h(&m), &format!("memo:{}", i));
-                    let bg = if self.selected == Some(i) { t.colors.c(&t.colors.selection).with_alpha(0.45) } else { t.colors.c(&t.colors.surface) };
+                    let bg = if self.selected == Some(i) { t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA) } else { t.colors.c(&t.colors.surface) };
                     markhor_render::fill_rounded(&ctx, 24.0, y as f64, rg.row_w as f64, list_row_h(&m) as f64, m.selection_radius, bg);
                     markhor_render::draw_text_box(&ctx, 40.0, y as f64 + m.spacing_sm as f64, rg.name_max as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &memo.name, false);
                     markhor_render::draw_text_box(&ctx, 40.0, y as f64 + dur_dy(&m) as f64, rg.dur_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_dur(memo.dur), false);

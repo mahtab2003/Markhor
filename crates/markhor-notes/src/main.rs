@@ -2699,7 +2699,7 @@ impl Notes {
                         pane_text_w(sw, 16) as f64,
                         m.list_row_height as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection).with_alpha(0.4),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 // Indent subfolders by one spacing step per level,
@@ -2834,7 +2834,7 @@ impl Notes {
                         pane_text_w(sw, 16) as f64,
                         (m.card_row_height - 8) as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.selection).with_alpha(0.4),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 if note.pinned {
@@ -3178,7 +3178,7 @@ impl Notes {
                                 if sel_hit {
                                     markhor_render::set(
                                         &ctx,
-                                        t.colors.c(&t.colors.selection).with_alpha(0.4),
+                                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                                     );
                                     ctx.rectangle(
                                         ex as f64,
@@ -3409,7 +3409,7 @@ impl Notes {
                                 weight,
                                 &display_text(seg),
                             );
-                            markhor_render::set(&ctx, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                            markhor_render::set(&ctx, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                             ctx.rectangle(
                                 (ex + indent) as f64 + bw2,
                                 ly + 1.0,

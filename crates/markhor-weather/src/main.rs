@@ -2222,7 +2222,7 @@ impl Weather {
                 // line is ink-centred in it.
                 let rh = places_row_h(&m);
                 if i == self.selected {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, rh as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, rh as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 markhor_render::draw_text_box_vcenter(&ctx, 18.0, y as f64, row.name_w as f64, rh as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &p.name, false);
                 markhor_render::draw_text_box_vcenter(&ctx, (row.up_x + 2) as f64, y as f64, (row.ctl_w - 2).max(0) as f64, rh as f64, &m.font_family, m.caption_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "↑", true);
@@ -2540,7 +2540,7 @@ impl Weather {
                 let e = &entries[i];
                 let cx = px + 32.min(pw.max(0)) + k as i32 * (cell_w + m.spacing_md);
                 let cell_fill = if i == self.hourly_selected {
-                    t.colors.c(&t.colors.selection).with_alpha(0.45)
+                    t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA)
                 } else {
                     t.colors.c(&t.colors.surface).with_alpha(0.7)
                 };

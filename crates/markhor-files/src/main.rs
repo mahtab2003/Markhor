@@ -4576,7 +4576,7 @@ impl Files {
                 for (i, app) in apps.iter().enumerate().skip(off).take(INFO_OW_VISIBLE as usize) {
                     let is_default = current.as_deref().map(|c| c.trim_end_matches(".desktop")) == Some(app.id.trim_end_matches(".desktop"));
                     if is_default {
-                        markhor_render::fill_rounded(&ctx, 120.0, y, 300.0, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.45));
+                        markhor_render::fill_rounded(&ctx, 120.0, y, 300.0, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     // v0.0.112: boxed app name (was unbounded
                     // draw_text_vcenter; a long .desktop Name
@@ -6620,7 +6620,7 @@ impl Files {
             let y = top + visible_idx as i32 * rg.pitch;
             let is_selected = selected_row == Some(visible_idx) || (is_final && self.selection.contains(&entry_idx));
             if is_selected {
-                markhor_render::fill_rounded(ctx, x as f64, y as f64, col_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                markhor_render::fill_rounded(ctx, x as f64, y as f64, col_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
             }
             let entry = entry.clone();
             self.draw_entry_visual(ctx, &entry, (x + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
@@ -6688,7 +6688,7 @@ impl Files {
         let Some(entry) = self.entries.get(entry_idx).cloned() else { return };
         let selected = self.selected.filter(|i| *i < self.entries.len()).unwrap_or(0);
         if entry_idx == selected || self.selection.contains(&entry_idx) {
-            markhor_render::fill_rounded(ctx, x as f64, strip_y as f64, item_w as f64, item_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+            markhor_render::fill_rounded(ctx, x as f64, strip_y as f64, item_w as f64, item_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
         }
         // 64 px visual (was 52 in a 104-wide item),
         // spacing_sm from the top, label spacing_sm below.
@@ -6773,7 +6773,7 @@ impl Files {
                 for &(i, cell_x) in cells {
                     let Some(e) = self.entries.get(i).cloned() else { continue };
                     if self.selection.contains(&i) {
-                        markhor_render::fill_rounded(ctx, (cell_x + inset) as f64, (y + inset) as f64, (cell_w - 2 * inset) as f64, (cell_h - 2 * inset) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
+                        markhor_render::fill_rounded(ctx, (cell_x + inset) as f64, (y + inset) as f64, (cell_w - 2 * inset) as f64, (cell_h - 2 * inset) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     // Full chosen size, centred in the cell,
                     // spacing_md from the top (grid_cell).
@@ -6820,7 +6820,7 @@ impl Files {
                     let name_w = list_name_w(content_w, date_w);
                     let rg = file_row_geom(m);
                     if self.selection.contains(&i) {
-                        markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
@@ -6881,7 +6881,7 @@ impl Files {
                 }
                 let active = !self.in_trash && self.tag_filter.is_none() && self.smart_active.is_none() && path == self.dir;
                 if active {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", label)).unwrap_or(false)).unwrap_or(false) {
                     markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6928,7 +6928,7 @@ impl Files {
                         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
                         let active = !self.in_trash && path == self.dir;
                         if active {
-                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                         }
                         if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", path.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                             markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6965,7 +6965,7 @@ impl Files {
                     if y + pitch > sg.top && y < sg.top + sg.view_h {
                         let active = self.smart_active.as_deref() == Some(def.name.as_str());
                         if active {
-                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                         }
                         self.icons.draw_icon(&ctx, "folder", &def.name, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                         markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
@@ -6981,7 +6981,7 @@ impl Files {
             {
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
                     if self.in_trash {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", TRASH_PLACE)).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6996,7 +6996,7 @@ impl Files {
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
                     let active = !self.in_trash && mp == self.dir;
                     if active {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", mp.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -7018,7 +7018,7 @@ impl Files {
                 if y + sidebar_tag_pitch(m) > sg.top && y < sg.top + sg.view_h {
                     let active = self.tag_filter.as_deref() == Some(tag);
                     if active {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                     }
                     markhor_render::set(&ctx, tag_color(tag));
                     ctx.arc(28.0, (y + 14) as f64, 6.0, 0.0, std::f64::consts::TAU);
@@ -7327,7 +7327,7 @@ impl Files {
                     if let Some(entry) = self.entries.get(i).cloned() {
                         let is_favourite = self.favourites.contains(&entry.path);
                         let bx = tx + tb.new_folder_w + tgap;
-                        markhor_render::fill_rounded(&ctx, bx as f64, ay as f64, tb.favourite_w as f64, 26.0, m.control_radius, if is_favourite { t.colors.c(&t.colors.selection).with_alpha(0.45) } else { t.colors.c(&t.colors.surface) });
+                        markhor_render::fill_rounded(&ctx, bx as f64, ay as f64, tb.favourite_w as f64, 26.0, m.control_radius, if is_favourite { t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA) } else { t.colors.c(&t.colors.surface) });
                         markhor_render::draw_text_box_vcenter(&ctx, bx as f64, ay as f64, tb.favourite_w as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), if is_favourite { "Favourited" } else { "Favourite" }, true);
                         self.hits.push(Hit { x: bx, y: ay, w: tb.favourite_w, h: 26, action: "fav-selected".into() });
 
@@ -7373,7 +7373,7 @@ impl Files {
                     if tb.chip_shown || overlay {
                         let chip_w = tb.chip_w;
                         let chip_x = fx - chip_w - tgap;
-                        markhor_render::fill_rounded(&ctx, chip_x as f64, ay as f64, chip_w as f64, 26.0, m.control_radius, if self.search_everywhere { t.colors.c(&t.colors.selection).with_alpha(0.45) } else { t.colors.c(&t.colors.surface) });
+                        markhor_render::fill_rounded(&ctx, chip_x as f64, ay as f64, chip_w as f64, 26.0, m.control_radius, if self.search_everywhere { t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA) } else { t.colors.c(&t.colors.surface) });
                         markhor_render::draw_text_box_vcenter(&ctx, chip_x as f64, ay as f64, chip_w as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), if self.search_everywhere { "Everywhere" } else { "This Folder" }, true);
                         self.hits.push(Hit { x: chip_x, y: ay, w: chip_w, h: 26, action: "search-scope".into() });
                     }
@@ -10726,7 +10726,7 @@ impl Files {
             }
             if y + row_h > top + 24 && y < h - 36 {
                 if self.selection.contains(&i) {
-                    markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                    markhor_render::fill_rounded(ctx, gx0 as f64, y as f64, content_w as f64, rg.bubble_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
                 }
                 self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                 if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {

@@ -3565,19 +3565,19 @@ impl Photos {
         let mut y = 44;
         let lib_active = self.filter.is_none() && self.album_view.is_none() && !self.fav_view && !self.trash_view;
         if lib_active {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
         }
         markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "All Photos", false);
         self.hits.push(8, y, pane_text_w(sw, 16), 32, "filter:all");
         y += m.comfortable_row_height;
         if self.fav_view {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
         }
         markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("★ Favourites ({})", self.favourites.len()), false);
         self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:favourites");
         y += m.comfortable_row_height;
         if self.trash_view {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
         }
         markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
         self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:trash");
@@ -3624,7 +3624,7 @@ impl Photos {
                 continue;
             }
             if self.album_view == Some(i) {
-                markhor_render::fill_rounded(ctx, 8.0, ry as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                markhor_render::fill_rounded(ctx, 8.0, ry as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
             }
             markhor_render::draw_text_box_vcenter(ctx, 20.0, ry as f64, pane_text_w(sw, 38) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", a.name, a.photos.len()), false);
             // Partially visible row hits clamp to the
@@ -3648,7 +3648,7 @@ impl Photos {
         for f in &self.folders {
             let active = self.filter.as_ref() == Some(f) && self.album_view.is_none() && !self.fav_view;
             if active {
-                markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.4));
+                markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
             }
             let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.to_string_lossy().to_string());
             markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, pane_text_w(sw, 38) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &name, false);
