@@ -6862,7 +6862,7 @@ impl Files {
                     markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                 }
                 if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", label)).unwrap_or(false)).unwrap_or(false) {
-                    markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                    markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                 }
                 self.icons.draw_icon(&ctx, folder_icon_for_path(&path), &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                 markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
@@ -6909,7 +6909,7 @@ impl Files {
                             markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                         }
                         if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", path.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
-                            markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                            markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                         }
                         self.icons.draw_icon(&ctx, if path.is_dir() { folder_icon_for_path(&path) } else { "file" }, &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                         markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
@@ -6962,7 +6962,7 @@ impl Files {
                         markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", TRASH_PLACE)).unwrap_or(false)).unwrap_or(false) {
-                        markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                        markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                     }
                     self.icons.draw_icon(&ctx, "trash", TRASH_PLACE, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                     markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, ft.sidebar_row_max_w, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), TRASH_PLACE, false);
@@ -6977,7 +6977,7 @@ impl Files {
                         markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", mp.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
-                        markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                        markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                     }
                     self.icons.draw_icon(&ctx, "drive-removable-media", &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                     markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 86) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
@@ -10374,7 +10374,7 @@ impl Files {
             if let Some((tx, ty, tw, th)) = hover.rect {
                 if hover.accept {
                     markhor_render::fill_rounded(ctx, tx as f64, ty as f64, tw as f64, th as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
-                    markhor_render::stroke_rounded(ctx, tx as f64, ty as f64, tw as f64, th as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                    markhor_appkit::draw_drop_ring(ctx, tx as f64, ty as f64, tw as f64, th as f64, m.selection_radius, t);
                 } else {
                     markhor_render::stroke_rounded(ctx, tx as f64, ty as f64, tw as f64, th as f64, m.selection_radius, t.colors.c(&t.colors.traffic_close), 2.0);
                 }
@@ -10387,7 +10387,7 @@ impl Files {
         if let Some(d) = &self.drag {
             if d.active {
                 if let Some((tx, ty, tw, th, _)) = &d.target {
-                    markhor_render::stroke_rounded(ctx, *tx as f64, *ty as f64, *tw as f64, *th as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
+                    markhor_appkit::draw_drop_ring(ctx, *tx as f64, *ty as f64, *tw as f64, *th as f64, m.selection_radius, t);
                 }
                 if self.ghost.is_none() {
                     let label = if d.paths.len() == 1 {

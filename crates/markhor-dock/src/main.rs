@@ -2516,7 +2516,7 @@ impl Dock {
                     markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, fill);
                     if drop_hover {
                         // S4-017/018: an XDND drag is over the Dock.
-                        markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, m.dock_radius, t.colors.c(&t.colors.accent), 2.0);
+                        markhor_appkit::draw_drop_ring(ctx, cx0, cy0, cw0, ch0, m.dock_radius, &t);
                     } else {
                         markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
                         // Top inner highlight: the glass edge

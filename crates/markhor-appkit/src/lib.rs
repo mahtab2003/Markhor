@@ -1437,6 +1437,19 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R239 global drop-target ring: one drag feedback.
+/// Files painted its drop ring as a 2px accent stroke
+/// ON the target rect at six sites (half the stroke
+/// outside, clipped where the target meets a pane
+/// edge); the Dock inset its ring 1px. One
+/// draw_drop_ring, stroke fully inside the target.
+pub fn draw_drop_ring(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                      radius: f64, t: &Theme) {
+    markhor_render::stroke_rounded(ctx, x + 1.0, y + 1.0,
+        (w - 2.0).max(0.0), (h - 2.0).max(0.0), radius,
+        t.colors.c(&t.colors.accent), 2.0);
+}
+
 /// R238 global menu/popup card paint: one fill and
 /// border. Context menus (appkit), panel dropdowns and
 /// the Dock label card each hand-painted menu_background
