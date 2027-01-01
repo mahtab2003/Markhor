@@ -361,6 +361,25 @@ pub fn home_dir() -> PathBuf {
     }
 }
 
+/// R283 global path display: home-relative paths read
+/// "~/Documents" in status lines (macOS Finder style),
+/// never the full "/home/<user>/Documents" that Files,
+/// Calendar, Contacts and TextEdit each printed raw.
+/// Outside home (or home itself edge) stays absolute;
+/// a sibling sharing the home prefix string
+/// ("/home/alex2") is NOT shortened.
+pub fn display_path(path: &std::path::Path) -> String {
+    display_path_in(path, &home_dir())
+}
+pub fn display_path_in(path: &std::path::Path, home: &std::path::Path) -> String {
+    if path == home { return "~".into(); }
+    match path.strip_prefix(home) {
+        Ok(rest) if !rest.as_os_str().is_empty() =>
+            format!("~/{}", rest.to_string_lossy()),
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
 pub fn log(component: &str, msg: &str) {
     eprintln!("[{}] {}", component, msg);
 }
@@ -4187,6 +4206,12 @@ mod tests {
         assert!(apps::scan_dirs_from(home, Some("rel"), None)
             .iter().all(|d| d.is_absolute()));
         assert_eq!(crate::count_noun(0, "song", "songs"), "0 songs");
+        // R283 display_path
+        let home = std::path::Path::new("/home/alex");
+        assert_eq!(crate::display_path_in(std::path::Path::new("/home/alex/Documents/a.txt"), home), "~/Documents/a.txt");
+        assert_eq!(crate::display_path_in(home, home), "~");
+        assert_eq!(crate::display_path_in(std::path::Path::new("/home/alex2/x"), home), "/home/alex2/x");
+        assert_eq!(crate::display_path_in(std::path::Path::new("/etc/hosts"), home), "/etc/hosts");
         assert_eq!(crate::count_noun(5000, "item", "items"), "5,000 items");
         assert_eq!(crate::fmt_grouped(1_234_567), "1,234,567");
         assert_eq!(crate::fmt_grouped(999), "999");

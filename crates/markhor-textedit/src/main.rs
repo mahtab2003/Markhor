@@ -79,7 +79,7 @@ impl App {
                 if self.lines.is_empty() {
                     self.lines.push(String::new());
                 }
-                self.status = format!("Opened {}", path.display());
+                self.status = format!("Opened {}", markhor_core::display_path(&path));
                 println!("TEXTEDIT_OPEN {}", path.display());
                 self.path = Some(path);
                 self.cur_line = 0;
@@ -102,7 +102,7 @@ impl App {
         match std::fs::write(&path, self.text()) {
             Ok(()) => {
                 self.dirty_doc = false;
-                self.status = format!("Saved {}", path.display());
+                self.status = format!("Saved {}", markhor_core::display_path(&path));
                 println!("TEXTEDIT_SAVE {}", path.display());
             }
             Err(e) => self.status = format!("Could not save: {}", e),

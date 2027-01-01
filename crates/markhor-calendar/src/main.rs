@@ -4642,7 +4642,7 @@ impl Cal {
                         }
                         self.events.sort_by_key(|e| (e.date, e.start));
                         self.save();
-                        self.status = format!("Imported {} from {}", markhor_core::count_noun(added, "event", "events"), path.display());
+                        self.status = format!("Imported {} from {}", markhor_core::count_noun(added, "event", "events"), markhor_core::display_path(&path));
                         println!(
                             "CALENDAR_IMPORT added={} all_day={}",
                             added,

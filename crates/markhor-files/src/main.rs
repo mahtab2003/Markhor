@@ -4259,7 +4259,7 @@ impl Files {
                 )
             }
         } else {
-            format!("{} — {}", markhor_core::count_noun(self.entries.len(), "item", "items"), self.dir.to_string_lossy())
+            format!("{} — {}", markhor_core::count_noun(self.entries.len(), "item", "items"), markhor_core::display_path(&self.dir))
         };
         let base = if !self.selection.is_empty() {
             format!("{} of {} selected", self.selection.len(), self.entries.len())

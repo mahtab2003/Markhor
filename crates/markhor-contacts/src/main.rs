@@ -3677,7 +3677,7 @@ impl Contacts {
                         let path = dir.join(format!("{}.vcf", common::slug(&c.full_name())));
                         match markhor_core::write_atomic(&path, &to_vcard(&[c], &self.store.groups)) {
                             Ok(_) => {
-                                self.status = format!("Exported vCard to {}", path.display());
+                                self.status = format!("Exported vCard to {}", markhor_core::display_path(&path));
                                 println!("CONTACTS_EXPORT_ONE path={}", path.display());
                             }
                             Err(e) => self.status = format!("Export failed: {}", e),
