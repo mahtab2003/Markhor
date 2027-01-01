@@ -10426,7 +10426,7 @@ impl Files {
         if let Some(p) = &self.progress {
             let (bw, bh) = (420, 130);
             let (bx, by) = ((w - bw) / 2, (h - bh) / 2);
-            fill_rect(ctx, 0.0, 0.0, w as f64, h as f64, Rgba(0.0, 0.0, 0.0, 0.35));
+            markhor_render::paint_scrim(ctx, 0.0, 0.0, w as f64, h as f64);
             markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.background));
             markhor_render::draw_text_box(ctx, (bx + 24) as f64, (by + 20) as f64, (bw - 48) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &p.label, false);
             let done = p.done.load(std::sync::atomic::Ordering::Relaxed);
@@ -10533,7 +10533,7 @@ impl Files {
             let log = format!("bw={} hint_w={} font_size_x10={}", bw, hint_w, (m.font_size * 10.0).round() as i32);
             if log != self.dialog_log { println!("FILES_DIALOG {}", log); self.dialog_log = log; }
             let (bx, by) = ((w - bw) / 2, if smart_dialog || info_dialog { ((h - bh) / 2).max(8) } else { (h - bh) / 2 - 30 });
-            fill_rect(ctx, 0.0, 0.0, w as f64, h as f64, Rgba(0.0, 0.0, 0.0, 0.35));
+            markhor_render::paint_scrim(ctx, 0.0, 0.0, w as f64, h as f64);
             markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.background));
             markhor_render::stroke_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.border).with_alpha(0.7), 1.0);
             match dialog {

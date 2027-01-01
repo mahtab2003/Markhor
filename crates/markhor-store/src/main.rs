@@ -2606,9 +2606,7 @@ impl Store {
     fn draw_confirm(&mut self, ctx: &cairo::Context, m: &Metrics, t: &Theme) {
         let Some(c) = self.confirm.clone() else { return };
         let (w, h) = (self.w, self.h);
-        markhor_render::set(ctx, markhor_theme::Rgba(0.0, 0.0, 0.0, 0.35));
-        ctx.rectangle(0.0, 0.0, w as f64, h as f64);
-        let _ = ctx.fill();
+        markhor_render::paint_scrim(ctx, 0.0, 0.0, w as f64, h as f64);
         let bw = 560.min((w - 32).max(300));
         let pitch = (m.dense_row_height.max(20)) as f64;
         let bh = (120.0 + c.lines.len() as f64 * pitch) as i32;

@@ -3204,13 +3204,9 @@ impl Player {
             }
             if self.url_modal {
                 self.hits.clear();
-                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-                ctx.rectangle(0.0, 0.0, w as f64, h as f64);
-                let _ = ctx.fill();
-                let cw = 460.min(w - 32).max(280);
-                let ch = 176;
-                let cx = (w - cw) / 2;
-                let cy = (h - ch) / 2;
+                markhor_render::paint_scrim(&ctx, 0.0, 0.0, w as f64, h as f64);
+                let g = markhor_appkit::modal_geom(w, h, 460, 280, 176);
+                let (cx, cy, cw, ch) = (g.cx, g.cy, g.cw, g.ch);
                 markhor_appkit::draw_card(&ctx, cx as f64, cy as f64, cw as f64, ch as f64, &m, &t);
                 markhor_render::draw_text_box(&ctx, (cx + 20) as f64, (cy + 16) as f64, (cw - 40) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "Open Path or URL", false);
                 markhor_appkit::text_field(&ctx, &mut self.hits, cx + 20, cy + 56, cw - 40, &self.path_text, self.path_c, self.focus_path, "Path or URL (https://\u{2026})", "field:path", &m, &t);

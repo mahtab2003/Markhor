@@ -1437,6 +1437,28 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R234 global modal card geometry + scrim. Music
+/// playlist and Player URL modals duplicated the same
+/// card maths (pad 20, title +16, field +56, footer
+/// ch-52, scrim literal black 0.35) while render's
+/// SCRIM token (0.32) sat unused by every modal —
+/// Files progress/dialog and Store confirm also
+/// painted literal 0.35. One modal_geom for the card,
+/// paint_scrim for the dim.
+pub const MODAL_PAD: i32 = 20;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModalGeom {
+    pub cx: i32, pub cy: i32, pub cw: i32, pub ch: i32,
+    pub title_y: i32, pub field_y: i32, pub footer_y: i32,
+}
+pub fn modal_geom(w: i32, h: i32, want_w: i32, min_w: i32, ch: i32) -> ModalGeom {
+    let cw = want_w.min(w - 32).max(min_w.min(w.max(0)));
+    let cx = ((w - cw) / 2).max(0);
+    let cy = ((h - ch) / 2).max(0);
+    ModalGeom { cx, cy, cw, ch, title_y: cy + 16, field_y: cy + 56,
+                footer_y: cy + ch - 52 }
+}
+
 /// R233 global status line: one footer status style.
 /// Footer status was hand-painted small Normal
 /// secondary at h-24 (Calendar, Clock, Calculator),
@@ -3044,6 +3066,15 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn modal_geom_centres_and_clamps() {
+        let g = modal_geom(900, 600, 360, 240, 176);
+        assert_eq!((g.cx, g.cy, g.cw), (270, 212, 360));
+        assert_eq!(g.footer_y, g.cy + 176 - 52);
+        // Narrow window: card never wider than window.
+        assert!(modal_geom(300, 400, 460, 280, 176).cw <= 300);
     }
 
     #[test]
