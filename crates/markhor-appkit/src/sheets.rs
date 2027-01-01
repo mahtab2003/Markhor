@@ -176,8 +176,9 @@ impl AlertSheet {
             &self.title.clone(), &self.body.clone());
         // Buttons right-aligned, measured widths, token gap.
         self.hits = Hits::default();
-        let widths: Vec<i32> = self.buttons.iter()
-            .map(|b| button_width(ctx, &b.label, m).max(84)).collect();
+        let labels: Vec<&str> = self.buttons.iter()
+            .map(|b| b.label.as_str()).collect();
+        let widths = crate::dialog_button_widths(ctx, &labels, m);
         let total: i32 = widths.iter().sum::<i32>()
             + m.spacing_sm * (widths.len() as i32 - 1).max(0);
         let mut bx = c.0 + c.2 - m.card_padding - total;
@@ -340,11 +341,12 @@ impl ColourPanel {
         y += pitch;
         let by = c.1 + c.3 - m.card_padding - m.button_height;
         let _ = y;
+        let bw = crate::dialog_button_widths(ctx, &["Cancel", "Choose"], m)[0];
         bordered_button(ctx, &mut self.hits,
-            c.0 + c.2 - m.card_padding - 196, by, 92, "Cancel", false,
+            c.0 + c.2 - m.card_padding - 2 * bw - m.spacing_sm, by, bw, "Cancel", false,
             "colour:cancel", m, t);
         bordered_button(ctx, &mut self.hits,
-            c.0 + c.2 - m.card_padding - 92, by, 92, "Choose", true,
+            c.0 + c.2 - m.card_padding - bw, by, bw, "Choose", true,
             "colour:choose", m, t);
     }
     pub fn press(&mut self, x: i32, y: i32) -> SheetOutcome<String> {
@@ -750,17 +752,18 @@ impl PrintSheet {
                 &self.status.clone(), false);
         }
         let by = c.1 + c.3 - m.card_padding - m.button_height;
+        let bw = crate::dialog_button_widths(ctx, &["Cancel", "Print"], m)[0];
         bordered_button(ctx, &mut self.hits,
-            c.0 + c.2 - m.card_padding - 196, by, 92, "Cancel", false,
+            c.0 + c.2 - m.card_padding - 2 * bw - m.spacing_sm, by, bw, "Cancel", false,
             "print:cancel", m, t);
         if self.printers.is_empty() {
             crate::button_state(ctx, &mut self.hits,
-                c.0 + c.2 - m.card_padding - 92, by, 92, "Print", true,
+                c.0 + c.2 - m.card_padding - bw, by, bw, "Print", true,
                 "print:go", crate::ControlState { disabled: true,
                     ..Default::default() }, m, t);
         } else {
             bordered_button(ctx, &mut self.hits,
-                c.0 + c.2 - m.card_padding - 92, by, 92, "Print", true,
+                c.0 + c.2 - m.card_padding - bw, by, bw, "Print", true,
                 "print:go", m, t);
         }
     }

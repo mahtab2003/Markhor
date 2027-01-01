@@ -1580,6 +1580,26 @@ fn tint(base: Rgba, over: Rgba, alpha: f64) -> Rgba {
 /// base size is wider than the guesses; sizing from the
 /// measured label keeps every label fully visible at any
 /// font size / text scale, token-driven.
+/// R209 global dialog buttons: one equal width per row,
+/// 92px floor. Rows had drifted: Alert measured unequal
+/// with an 84 floor, Colour/Print sheets fixed 92/92,
+/// picker Cancel 88 / Done 92 / Clear 80, Calendar editor
+/// Save 92 / Cancel+Delete 100 — the default button
+/// changed size per dialog and pairs sat lopsided.
+/// dialog_button_widths returns the SAME width for every
+/// label in the row: max(92, widest measured label), so
+/// large text grows the whole row evenly.
+pub const DIALOG_BUTTON_MIN_W: i32 = 92;
+
+pub fn dialog_button_widths(ctx: &cairo::Context, labels: &[&str], m: &Metrics) -> Vec<i32> {
+    let w = labels.iter()
+        .map(|l| button_width(ctx, l, m))
+        .max()
+        .unwrap_or(0)
+        .max(DIALOG_BUTTON_MIN_W);
+    vec![w; labels.len()]
+}
+
 pub fn button_width(ctx: &cairo::Context, label: &str, m: &Metrics) -> i32 {
     button_width_inset(ctx, label, m, m.row_padding_x)
 }
@@ -2366,6 +2386,21 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn dialog_button_widths_equal_with_floor() {
+        let m = Metrics::default();
+        let surf = markhor_render::new_surface(4, 4);
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let w = dialog_button_widths(&ctx, &["Cancel", "OK"], &m);
+        assert_eq!(w[0], w[1]);
+        assert!(w[0] >= DIALOG_BUTTON_MIN_W);
+        let long = dialog_button_widths(&ctx,
+            &["Cancel", "Replace Everything"], &m);
+        assert_eq!(long[0], long[1]);
+        assert!(long[0] > w[0]);
+        assert!(dialog_button_widths(&ctx, &[], &m).is_empty());
     }
 
     #[test]

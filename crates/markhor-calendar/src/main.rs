@@ -4347,9 +4347,9 @@ impl Cal {
         );
         stroke_btn(ctx, fx, y + 1, fw, m, t);
         let by = dy + dh - m.button_height - 16;
-        let save_w = markhor_appkit::button_width(ctx, "Save", m).max(92);
-        let cancel_w = markhor_appkit::button_width(ctx, "Cancel", m).max(100);
-        let delete_w = markhor_appkit::button_width(ctx, "Delete", m).max(100);
+        let pair = markhor_appkit::dialog_button_widths(ctx, &["Cancel", "Save"], m);
+        let (cancel_w, save_w) = (pair[0], pair[1]);
+        let delete_w = markhor_appkit::dialog_button_widths(ctx, &["Delete"], m)[0];
         if ed.id.is_some() {
             markhor_appkit::button(
                 ctx,
