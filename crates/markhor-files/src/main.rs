@@ -9726,19 +9726,14 @@ impl Files {
         let m = self.theme.metrics.clone();
         let label = self.ghost_label();
         let count = self.drag.as_ref().map(|d| d.paths.len()).unwrap_or(0);
-        let icon = m.spacing_xl;
-        let badge = m.spacing_lg;
-        // Reserve a badge slot for the copy '+' (it can appear
-        // mid-drag when modifiers change) plus one for a count.
-        let badge_slots = 1 + if count > 1 { 1 } else { 0 };
         let text_w = {
             let surf = markhor_render::new_surface(4, 4);
             let ctx = cairo::Context::new(&surf).unwrap();
             markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &label).0 as i32
         };
-        let w = (m.spacing_sm + icon + m.spacing_sm + text_w + badge_slots * (badge + m.spacing_xs) + m.spacing_sm)
-            .clamp(m.spacing_xl * 5, m.menu_min_width + m.spacing_xl * 2);
-        let h = m.button_height + m.spacing_sm;
+        // R263: shared ghost geometry (badge slots for
+        // copy '+' + count reserved inside).
+        let (w, h, _off) = markhor_appkit::drag_ghost_geom(text_w, count, &m);
         // ARGB when composited (rounded corners over anything);
         // depth-24 opaque when the compositor is off, where an
         // ARGB window's transparent corners render black.
@@ -9845,7 +9840,7 @@ impl Files {
                 bx -= badge + m.spacing_xs as f64;
             }
             if count > 1 {
-                draw_badge(&ctx, bx, &count.to_string());
+                draw_badge(&ctx, bx, &markhor_appkit::drag_badge_label(count));
             }
         }
         markhor_render::present(&self.conn, win, &mut surface, 0, 0);
@@ -10360,9 +10355,12 @@ impl Files {
                     } else {
                         markhor_core::count_noun(d.paths.len(), "item", "items")
                     };
-                    markhor_render::fill_rounded(ctx, (d.cur.0 + 14) as f64, (d.cur.1 + 14) as f64, 150.0, 30.0, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.92));
-                    markhor_render::stroke_rounded(ctx, (d.cur.0 + 14) as f64, (d.cur.1 + 14) as f64, 150.0, 30.0, m.radius_md, t.colors.c(&t.colors.accent), 1.0);
-                    markhor_render::draw_text_box_vcenter(ctx, (d.cur.0 + 22) as f64, (d.cur.1 + 14) as f64, 134.0, 30.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &label, false);
+                    let label_w = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &label).0 as i32;
+                    let (gw, gh, goff) = markhor_appkit::drag_ghost_geom(label_w, d.paths.len(), m);
+                    let (gx, gy) = ((d.cur.0 + goff) as f64, (d.cur.1 + goff) as f64);
+                    markhor_render::fill_rounded(ctx, gx, gy, gw as f64, gh as f64, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.92));
+                    markhor_render::stroke_rounded(ctx, gx, gy, gw as f64, gh as f64, m.radius_md, t.colors.c(&t.colors.accent), 1.0);
+                    markhor_render::draw_text_box_vcenter(ctx, gx + (m.spacing_sm + m.spacing_xl + m.spacing_sm) as f64, gy, (gw - m.spacing_sm - m.spacing_xl - m.spacing_sm - m.spacing_sm) as f64, gh as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &label, false);
                 }
             }
         }

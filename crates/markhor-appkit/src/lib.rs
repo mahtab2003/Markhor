@@ -1526,6 +1526,27 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// at each site. Centred in (x, box_y, w, box_h).
 /// R261: is a hover tooltip due? One delay token for
 /// Dock labels and in-app tooltips alike.
+/// R263 global drag ghost: one geometry + badge label
+/// for the override-redirect ghost window and the
+/// in-window fallback (was literal 150x30 at +14 in the
+/// fallback vs token geometry in the window, and the
+/// count badge printed the raw count — "1000" bursting
+/// its disc). Returns (width, height, pointer offset).
+pub fn drag_ghost_geom(label_w: i32, count: usize, m: &Metrics) -> (i32, i32, i32) {
+    let icon = m.spacing_xl;
+    let badge = m.spacing_lg;
+    let badge_slots = 1 + if count > 1 { 1 } else { 0 };
+    let w = (m.spacing_sm + icon + m.spacing_sm + label_w
+        + badge_slots * (badge + m.spacing_xs) + m.spacing_sm)
+        .clamp(m.spacing_xl * 5, m.menu_min_width + m.spacing_xl * 2);
+    (w, m.button_height + m.spacing_sm, m.spacing_md)
+}
+
+/// Count badge text, capped so it fits its disc.
+pub fn drag_badge_label(count: usize) -> String {
+    if count > 99 { "99+".into() } else { count.to_string() }
+}
+
 pub fn tooltip_due(hover_elapsed_ms: u64, m: &Metrics) -> bool {
     hover_elapsed_ms >= m.tooltip_delay_ms
 }
@@ -3470,7 +3491,17 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                #[test]
+                    #[test]
+    fn r263_drag_ghost_geom_and_badge() {
+        let m = Metrics::default();
+        let (w1, h, off) = drag_ghost_geom(60, 1, &m);
+        let (w2, _, _) = drag_ghost_geom(60, 5, &m);
+        assert!(w2 > w1 && h > 0 && off > 0);
+        assert_eq!(drag_badge_label(5), "5");
+        assert_eq!(drag_badge_label(1000), "99+");
+    }
+
+    #[test]
     fn r262_focus_order_reading_order() {
         let mut h = Hits::default();
         // Painted content-first, toolbar last, dialog
