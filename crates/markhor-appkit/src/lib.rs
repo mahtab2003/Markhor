@@ -1787,8 +1787,15 @@ pub fn stepper_button_width(m: &Metrics) -> i32 {
 /// sites, so changing the icon-size token overlapped or
 /// stranded the label. One sidebar_label_x: icon edge +
 /// icon size + spacing_sm gap.
-pub fn sidebar_label_x(icon_x: f64, icon_size: f64, m: &Metrics) -> f64 {
+/// R290 global icon-to-label gap: spacing_sm everywhere.
+/// Sidebar rows used it via sidebar_label_x; Files tab
+/// pills hand-placed the label 4px after a 16px icon
+/// (x+28), half the desktop's gap.
+pub fn icon_label_x(icon_x: f64, icon_size: f64, m: &Metrics) -> f64 {
     icon_x + icon_size + m.spacing_sm.max(0) as f64
+}
+pub fn sidebar_label_x(icon_x: f64, icon_size: f64, m: &Metrics) -> f64 {
+    icon_label_x(icon_x, icon_size, m)
 }
 
 /// R248 global Differentiate Without Colour cue: one
@@ -3701,6 +3708,13 @@ mod tests {
     }
 
             #[test]
+    fn r290_icon_label_gap_one_token() {
+        let m = Metrics::default();
+        assert_eq!(icon_label_x(8.0, 16.0, &m), 8.0 + 16.0 + m.spacing_sm as f64);
+        assert_eq!(sidebar_label_x(8.0, 16.0, &m), icon_label_x(8.0, 16.0, &m));
+    }
+
+    #[test]
     fn r289_separator_geom_clamped() {
         assert_eq!(separator_geom(0.0, 200.0, 14.0), (14.0, 172.0));
         assert_eq!(separator_geom(10.0, 20.0, 14.0), (20.0, 0.0));

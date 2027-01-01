@@ -5457,8 +5457,10 @@ impl Files {
                 );
             }
             self.icons.draw_icon(ctx, if *in_trash { "trash" } else { tab_icon }, label, (x + 8) as f64, (pill_y + 3) as f64, 16.0);
-            markhor_appkit::draw_tab_label(ctx, (x + 28) as f64, pill_y as f64,
-                (tab_w - 56).max(1) as f64, pill_h as f64, label, *active, m, t);
+            // R290: shared icon-label gap (was x+28, 4px)
+            let label_x = markhor_appkit::icon_label_x((x + 8) as f64, 16.0, m);
+            markhor_appkit::draw_tab_label(ctx, label_x, pill_y as f64,
+                (tab_w as f64 - (label_x - x as f64) - 28.0).max(1.0), pill_h as f64, label, *active, m, t);
             markhor_appkit::draw_tab_close(ctx, (x + tab_w - 24) as f64,
                 pill_y as f64, 20.0, pill_h as f64, *active, m, t);
             self.hits.push(Hit { x, y: pill_y, w: tab_w, h: pill_h, action: format!("tab:{}", i) });
