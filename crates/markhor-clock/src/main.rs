@@ -38,12 +38,7 @@ impl ExtraTimer {
 
 /// Remaining-time label for a timer row. Pure for tests.
 fn timer_left_label(left: std::time::Duration) -> String {
-    let secs = left.as_secs();
-    if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
-    } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    }
+    markhor_appkit::fmt_duration(left.as_secs_f64()) // R254
 }
 
 #[derive(Clone)]

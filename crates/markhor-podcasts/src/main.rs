@@ -783,14 +783,7 @@ fn seek_frac_at_x(x: i32, px: i32, pw: i32) -> f64 {
     ((x - px) as f64 / pw.max(1) as f64).clamp(0.0, 1.0)
 }
 
-fn fmt_t(s: f64) -> String {
-    let s = s.max(0.0).round() as i64;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
-}
+fn fmt_t(s: f64) -> String { markhor_appkit::fmt_duration(s) } // R254
 
 struct Pods {
     conn: markhor_appkit::Conn,

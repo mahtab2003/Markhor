@@ -648,13 +648,7 @@ fn file_args(args: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn fmt_clock(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "0:00".into();
-    }
-    let s = secs as i64;
-    format!("{}:{:02}", s / 60, s % 60)
-}
+fn fmt_clock(secs: f64) -> String { markhor_appkit::fmt_duration(secs) } // R254
 
 struct Player {
     child: Option<Child>,

@@ -249,13 +249,7 @@ fn speed_label(speed: f64) -> String {
     }
 }
 
-fn fmt_dur(s: f64) -> String {
-    // R21: corrupt duration (negative/NaN/inf from a
-    // broken ffprobe reply) printed "-1:-30" / huge mins.
-    let s = if s.is_finite() { s.clamp(0.0, 359_999.0) } else { 0.0 };
-    let s = s.round() as i64;
-    format!("{}:{:02}", s / 60, s % 60)
-}
+fn fmt_dur(s: f64) -> String { markhor_appkit::fmt_duration(s) } // R254
 
 
 // --- Waveform trim editing (v0.0.35) -------------------------------

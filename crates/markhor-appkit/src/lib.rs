@@ -1042,6 +1042,22 @@ pub fn relative_age_group(age_secs: i64) -> &'static str {
     }
 }
 
+/// R254 global duration: one m:ss / h:mm:ss spelling for
+/// media + timers. Music truncated and never rolled to
+/// hours ("75:00"), Player rounded but same, Podcasts
+/// rounded with hours, Voice Memos clamped, Clock timer
+/// hand-rolled. Round to nearest second (position labels
+/// must reach the track length), hours from 1:00:00,
+/// corrupt input reads 0:00.
+pub fn fmt_duration(secs: f64) -> String {
+    let s = if secs.is_finite() { secs.clamp(0.0, 359_999.0).round() as i64 } else { 0 };
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
 pub fn fmt_time(h: u32, mi: u32) -> String {
     format!("{:02}:{:02}", h, mi)
 }
@@ -3380,7 +3396,17 @@ mod tests {
         assert_eq!(button_label_style("", &m).0, m.font_size);
     }
 
-        #[test]
+            #[test]
+    fn r254_fmt_duration_one_spelling() {
+        assert_eq!(fmt_duration(0.0), "0:00");
+        assert_eq!(fmt_duration(65.4), "1:05");
+        assert_eq!(fmt_duration(65.6), "1:06");
+        assert_eq!(fmt_duration(4500.0), "1:15:00");
+        assert_eq!(fmt_duration(f64::NAN), "0:00");
+        assert_eq!(fmt_duration(-30.0), "0:00");
+    }
+
+    #[test]
     fn r253_relative_day_and_age_group() {
         let today = Date { y: 2027, m: 1, d: 2 }; // Saturday
         let d = |day| Date { y: 2027, m: 1, d: day };

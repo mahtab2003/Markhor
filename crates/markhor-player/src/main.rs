@@ -3959,10 +3959,7 @@ impl Player {
     }
 }
 
-fn fmt_t(s: f64) -> String {
-    let s = s.max(0.0).round() as i64;
-    format!("{}:{:02}", s / 60, s % 60)
-}
+fn fmt_t(s: f64) -> String { markhor_appkit::fmt_duration(s) } // R254
 
 fn cli(args: &[String]) -> bool {
     let mut st = load_store();
