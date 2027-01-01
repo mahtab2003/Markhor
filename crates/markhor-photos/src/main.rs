@@ -3564,7 +3564,7 @@ impl Photos {
         markhor_render::set(ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
         ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
         let _ = ctx.fill();
-        markhor_render::draw_text_box(ctx, 16.0, 16.0, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Library", false);
+        markhor_appkit::draw_section_header(ctx, 16.0, 16.0, lines.sidebar_head_max, "Library", &m, &t);
         let mut y = 44;
         let lib_active = self.filter.is_none() && self.album_view.is_none() && !self.fav_view && !self.trash_view;
         if lib_active {
@@ -3585,7 +3585,7 @@ impl Photos {
         markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, m).label_x, y as f64, lines.sidebar_row_max, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
         self.hits.push(8, y, pane_text_w(sw, 16), m.sidebar_row_height, "view:trash");
         y += m.spacing_3xl.max(0);
-        markhor_render::draw_text_box(ctx, 16.0, y as f64, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Albums", false);
+        markhor_appkit::draw_section_header(ctx, 16.0, y as f64, lines.sidebar_head_max, "Albums", &m, &t);
         y += m.spacing_xl;
         // v0.0.107: every album in a bounded viewport
         // above the Folders section (was: break past
@@ -3646,7 +3646,7 @@ impl Photos {
             }
         }
         y = list_y + view_h + 6;
-        markhor_render::draw_text_box(ctx, 16.0, y as f64, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Folders", false);
+        markhor_appkit::draw_section_header(ctx, 16.0, y as f64, lines.sidebar_head_max, "Folders", &m, &t);
         y += m.spacing_xl;
         for f in &self.folders {
             let active = self.filter.as_ref() == Some(f) && self.album_view.is_none() && !self.fav_view;

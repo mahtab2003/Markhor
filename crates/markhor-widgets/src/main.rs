@@ -914,7 +914,7 @@ fn upnext_geometry(
     let surf = markhor_render::new_surface(4, 4);
     let ctx = cairo::Context::new(&surf).unwrap();
     let (_, h_ink_y, _, h_ink_h, _, _, _) = markhor_render::text_ink(
-        &ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, "UP NEXT",
+        &ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, "Up Next",
     );
     let header_ink_bottom = 14 + (h_ink_y + h_ink_h).ceil() as i32;
     let Some((title, when)) = event else {

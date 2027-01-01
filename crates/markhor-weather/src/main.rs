@@ -2193,7 +2193,7 @@ impl Weather {
             markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
             ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
             let _ = ctx.fill();
-            markhor_render::draw_text_box(&ctx, 16.0, 16.0, lines.sidebar_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Locations", false);
+            markhor_appkit::draw_section_header(&ctx, 16.0, 16.0, lines.sidebar_max, "Locations", &m, &t);
             if self.places.is_empty() {
                 // Empty sidebar says what belongs here instead
                 // of a blank column (round-2 audit).
@@ -2239,7 +2239,7 @@ impl Weather {
             // main pane (below), not duplicated here.
             if !self.places.is_empty() {
             let fy = h - lines.addloc_block_h;
-            markhor_render::draw_text_box(&ctx, 16.0, fy as f64, lines.sidebar_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Add location", false);
+            markhor_appkit::draw_section_header(&ctx, 16.0, fy as f64, lines.sidebar_max, "Add Location", &m, &t);
             markhor_appkit::text_field(&ctx, &mut self.hits, 12, fy + lines.addloc_off, pane_text_w(sw, 24), &self.f_add, self.f_add_c, self.focus_add, "City name", "field:add", &m, &t);
             markhor_appkit::button_state(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", !self.f_add.trim().is_empty(), "place:add",
                 markhor_appkit::ControlState { disabled: self.f_add.trim().is_empty(), ..Default::default() }, &m, &t);

@@ -1437,6 +1437,22 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R228 global section header: one style, Title Case.
+/// Sidebar/group headers were hand-painted at 33 sites
+/// (small semibold secondary, mostly boxed) and casing
+/// drifted — Podcasts "LIBRARY", Screenshot "OPTIONS" /
+/// "SAVE TO", Widgets "UP NEXT" against Title Case
+/// everywhere else (macOS sidebar style). One painter,
+/// boxed so a long header ellipsises instead of
+/// painting past its pane; all-caps labels normalised
+/// to Title Case at adoption.
+pub fn draw_section_header(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
+                           label: &str, m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box(ctx, x, y, max_w.max(0.0), &m.font_family,
+        m.small_font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text_secondary), label, false);
+}
+
 /// R227 global hairline separator: one alpha for every
 /// 1px divider. Hairlines drifted per surface — Settings
 /// grouped rows border 0.45, panel edge 0.5, Mail header

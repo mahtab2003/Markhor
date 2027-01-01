@@ -2142,7 +2142,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                 x += l.card_w + m.spacing_md.max(4);
             }
             if let Some(y) = l.options_label_y {
-                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "OPTIONS");
+                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Options");
             }
             // Timer label vertically centred on its buttons;
             // buttons measured, laid out after the label —
@@ -2187,7 +2187,7 @@ fn chooser(conn: &markhor_x11::Conn, screen: usize, _theme: &LiveTheme) {
                 markhor_appkit::button(&ctx, hits, l.pad + copy_w + m.spacing_sm, l.toggle_y, thumb_w, "Thumbnail", cfg.show_thumbnail, "opt:thumb", &m, &t);
             }
             if let Some(y) = l.save_label_y {
-                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "SAVE TO");
+                markhor_render::draw_text(&ctx, l.pad as f64, y as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Save To");
             }
             // Save measured; the field takes what remains —
             // neither runs off the right edge at large text.

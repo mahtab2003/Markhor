@@ -6868,7 +6868,7 @@ impl Files {
             let section = |ctx: &cairo::Context, y: i32, label: &str| {
                 // v0.0.149: boxed inside the sidebar,
                 // clear of the Smart Folders + button.
-                markhor_render::draw_text_box(ctx, 16.0, y as f64, ft.sidebar_section_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), label, false);
+                markhor_appkit::draw_section_header(ctx, 16.0, y as f64, ft.sidebar_section_max_w, label, m, t);
             };
             let pitch = sidebar_pitch(m);
             let row_h = m.list_row_height;

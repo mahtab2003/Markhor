@@ -2066,7 +2066,7 @@ impl Pods {
             if self.subs.is_empty() {
                 // 2026-12-30: an empty sidebar says what
                 // belongs here instead of blank space.
-                markhor_render::draw_text_box(&ctx, 16.0, y as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "LIBRARY", false);
+                markhor_appkit::draw_section_header(&ctx, 16.0, y as f64, pane_text_w(sw, 32) as f64, "Library", &m, &t);
                 markhor_render::draw_text_multiline(&ctx, 16.0, (y + 24) as f64, pane_text_w(sw, 32) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No subscriptions yet. Discover a podcast or add a feed below.", 3, false);
             }
             let (row_fill, row_ink) = t.colors.accent_pair();

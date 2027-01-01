@@ -9111,7 +9111,7 @@ let mut bx = x;
             let gname = metric_group(key);
             if gname != group {
                 group = gname;
-                markhor_render::draw_text_box(ctx, x as f64, (y + m.spacing_md) as f64, cw as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), group, false);
+                markhor_appkit::draw_section_header(ctx, x as f64, (y + m.spacing_md) as f64, cw as f64, group, m, t);
                 y += m.comfortable_row_height;
             }
             let v = eff_map.get(key).and_then(|v| v.as_f64()).unwrap_or(*lo);

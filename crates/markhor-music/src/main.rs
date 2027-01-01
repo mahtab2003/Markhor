@@ -3001,7 +3001,7 @@ impl Music {
                 println!("MUSIC_SIDEBAR {}", side_log);
                 self.lines_log.push(side_log);
             }
-            markhor_render::draw_text_box(&ctx, 16.0, 16.0, side.heading_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Library", false);
+            markhor_appkit::draw_section_header(&ctx, 16.0, 16.0, side.heading_max_w, "Library", &m, &t);
             let mut y = 44;
             let visible_songs = self.library.iter().filter(|p| !self.hidden.contains(p)).count();
             for (browse, label) in [(0u8, format!("Songs ({})", visible_songs)), (1, "Albums".to_string()), (2, "Artists".to_string())] {
@@ -3014,7 +3014,7 @@ impl Music {
                 y += m.comfortable_row_height;
             }
             y += 6;
-            markhor_render::draw_text_box(&ctx, 16.0, y as f64, side.heading_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Playlists", false);
+            markhor_appkit::draw_section_header(&ctx, 16.0, y as f64, side.heading_max_w, "Playlists", &m, &t);
             y += m.spacing_xl;
             // v0.0.69: only the scrolled window of playlists
             // paints (was: all of them, over the form below).
@@ -3060,7 +3060,7 @@ impl Music {
             self.queue_max = queue_max(self.up_next.len(), layout.queue_view_h, &self.theme.metrics);
             self.scroll_queue = self.scroll_queue.clamp(0, self.queue_max);
             if !self.up_next.is_empty() {
-                markhor_render::draw_text_box(&ctx, 16.0, layout.queue_header_y as f64, side.heading_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Up Next ({})", self.up_next.len()), false);
+                markhor_appkit::draw_section_header(&ctx, 16.0, layout.queue_header_y as f64, side.heading_max_w, &format!("Up Next ({})", self.up_next.len()), &m, &t);
                 let off = self.scroll_queue;
                 ctx.save().unwrap();
                 ctx.rectangle(0.0, layout.queue_list_y as f64, sw as f64, layout.queue_view_h.max(0) as f64);

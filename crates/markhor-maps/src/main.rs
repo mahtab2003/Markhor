@@ -1297,7 +1297,7 @@ impl Maps {
                 let slot = if self.pins.is_empty() { 1 }
                     else { self.pins.len().min(visible as usize) };
                 markhor_render::fill_rounded(&ctx, 12.0, (map_y + 44) as f64, pw2 as f64, (44 + slot as i32 * 34 + self.route_steps.len().min(STEPS_VISIBLE as usize) as i32 * steps_pitch(&m)) as f64, m.card_radius, t.colors.c(&t.colors.background).with_alpha(0.96));
-                markhor_render::draw_text_box(&ctx, 24.0, (map_y + 52) as f64, (pw2 - 24).max(0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Favourite Places", false);
+                markhor_appkit::draw_section_header(&ctx, 24.0, (map_y + 52) as f64, (pw2 - 24).max(0) as f64, "Favourite Places", &m, &t);
                 if self.pins.is_empty() {
                     markhor_render::draw_text_box(&ctx, 24.0, (map_y + 78) as f64, (pw2 - 24).max(0) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "None yet — ★ Favourite saves the centre.", false);
                 }
