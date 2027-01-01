@@ -1524,7 +1524,7 @@ impl Panel {
                         ctx, 3.0, menu.x as f64 - 4.0,
                         thick as f64 - 6.0, menu.w as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.text).with_alpha(0.12),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 if i == 0 {
@@ -1564,7 +1564,7 @@ impl Panel {
                         ctx, 3.0, *y as f64 + 2.0,
                         thick as f64 - 6.0, (*ih - 4) as f64,
                         m.selection_radius,
-                        t.colors.c(&t.colors.text).with_alpha(0.12),
+                        t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                     );
                 }
                 let glyph = match kind.as_str() {
@@ -1573,7 +1573,7 @@ impl Panel {
                     "sound" => "lucide:volume-2",
                     _ => "lucide:battery-medium",
                 };
-                let col = if *dim { text.with_alpha(0.45) } else { text };
+                let col = if *dim { text.with_alpha(m.disabled_alpha) } else { text };
                 let gx = (thick as f64 - 16.0) / 2.0;
                 if let Some(icon_name) = icon {
                     if !icon_name.is_empty() {
@@ -1816,7 +1816,7 @@ impl Panel {
                                 menu.w as f64,
                                 h as f64 - 6.0,
                                 m.selection_radius,
-                                t.colors.c(&t.colors.text).with_alpha(0.12),
+                                t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                             );
                         }
                         if i == 0 {
@@ -1866,7 +1866,7 @@ impl Panel {
                                 (*w2 - 4) as f64,
                                 h as f64 - 6.0,
                                 m.selection_radius,
-                                t.colors.c(&t.colors.text).with_alpha(0.12),
+                                t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA),
                             );
                         }
                         let glyph = match kind.as_str() {
@@ -1875,7 +1875,7 @@ impl Panel {
                             "sound" => "lucide:volume-2",
                             _ => "lucide:battery-medium",
                         };
-                        let col = if *dim { text.with_alpha(0.45) } else { text };
+                        let col = if *dim { text.with_alpha(m.disabled_alpha) } else { text };
                         let gy = (h as f64 - 16.0) / 2.0;
                         if let Some(icon_name) = icon {
                             if !icon_name.is_empty() {
