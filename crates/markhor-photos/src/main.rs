@@ -4085,7 +4085,7 @@ impl Photos {
             let lines = [
                 format!("Name: {}", name),
                 format!("Dimensions: {} × {}", iw, ih),
-                format!("Size: {:.1} KB", size as f64 / 1024.0),
+                format!("Size: {}", markhor_core::names::fmt_storage_bytes(size)),
                 format!("Modified: {}", date),
                 format!("Favourite: {}", if fav { "yes" } else { "no" }),
             ];

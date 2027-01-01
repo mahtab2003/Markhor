@@ -441,11 +441,10 @@ fn protected_removals(sim: &str) -> Vec<String> {
 }
 
 fn fmt_download(bytes: u64) -> String {
+    // R252: shared fmt_storage_bytes; Store alone used
+    // 0/1/2 decimals by unit.
     if bytes == 0 { "size not in catalogue".into() }
-    else if bytes < 1_000 { format!("{} bytes download", bytes) }
-    else if bytes < 1_000_000 { format!("{:.0} KB download", bytes as f64 / 1_000.0) }
-    else if bytes < 1_000_000_000 { format!("{:.1} MB download", bytes as f64 / 1_000_000.0) }
-    else { format!("{:.2} GB download", bytes as f64 / 1_000_000_000.0) }
+    else { format!("{} download", markhor_core::names::fmt_storage_bytes(bytes)) }
 }
 
 /// Curated category for a raw apt section ("universe/net",

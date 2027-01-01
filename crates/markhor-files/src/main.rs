@@ -1582,16 +1582,12 @@ fn scan_removable() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// R252: one file-size format desktop-wide — core
+/// fmt_storage_bytes (decimal, macOS Finder style), the
+/// same string Settings and the open panel already show.
+/// Files used to force one decimal + "bytes" and cap at GB.
 fn fmt_bytes(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1} GB", n as f64 / 1e9)
-    } else if n >= 1_000_000 {
-        format!("{:.1} MB", n as f64 / 1e6)
-    } else if n >= 1_000 {
-        format!("{:.1} KB", n as f64 / 1e3)
-    } else {
-        format!("{} bytes", n)
-    }
+    markhor_core::names::fmt_storage_bytes(n)
 }
 
 fn fmt_unix_time(secs: i64) -> String {
@@ -6625,13 +6621,7 @@ impl Files {
         } else {
             let size = std::fs::metadata(&entry.path).map(|md| md.len()).unwrap_or(0);
             let ext = entry.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_else(|| "File".into());
-            if size >= 1_000_000 {
-                format!("{} · {:.1} MB", ext, size as f64 / 1_000_000.0)
-            } else if size >= 1_000 {
-                format!("{} · {:.1} KB", ext, size as f64 / 1_000.0)
-            } else {
-                format!("{} · {} bytes", ext, size)
-            }
+            format!("{} · {}", ext, fmt_bytes(size))
         };
         markhor_render::draw_text_box(ctx, gx0 as f64, (meta_y + 24) as f64, content_w as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &detail, true);
         let tags = self.tags_for(&entry.path);

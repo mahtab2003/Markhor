@@ -97,8 +97,8 @@ fn folder_summary(path: &PathBuf) -> Vec<String> {
     }
     names.sort_by(|a, b| natural_cmp(a, b));
     let mut out = vec![
-        format!("{}, {}, {:.1} MB in this folder",
-            markhor_core::count_noun(files, "file", "files"), markhor_core::count_noun(dirs, "folder", "folders"), bytes as f64 / 1_048_576.0),
+        format!("{}, {}, {} in this folder",
+            markhor_core::count_noun(files, "file", "files"), markhor_core::count_noun(dirs, "folder", "folders"), markhor_core::names::fmt_storage_bytes(bytes)),
         String::new(),
     ];
     out.extend(names.into_iter().take(300));
@@ -110,7 +110,7 @@ fn file_summary(path: &PathBuf) -> Vec<String> {
     let meta = std::fs::metadata(path).ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     vec![
-        format!("Size: {:.1} KB", size as f64 / 1024.0),
+        format!("Size: {}", markhor_core::names::fmt_storage_bytes(size)),
         format!("Type: {}", path.extension()
             .map(|e| e.to_string_lossy().to_uppercase())
             .unwrap_or_else(|| "unknown".into())),
@@ -3376,7 +3376,7 @@ mod tests {
         assert!(text_search(&lines, "").is_empty());
         assert!(text_search(&lines, "zzz").is_empty());
         let summary = folder_summary(&std::env::temp_dir());
-        assert!(summary[0].contains("files"), "{summary:?}");
+        assert!(summary[0].contains("file"), "{summary:?}"); // singular "1 file" is valid too
     }
 
 }

@@ -990,7 +990,9 @@ pub fn fmt_storage_bytes(n: u64) -> String {
     }
     if u == 0 {
         format!("{} B", n)
-    } else if v >= 100.0 {
+    } else if v >= 100.0 || (v - v.round()).abs() < 0.05 {
+        // R252: no trailing ".0" (Finder shows "26 KB",
+        // never "26.0 KB").
         format!("{:.0} {}", v, UNITS[u])
     } else {
         format!("{:.1} {}", v, UNITS[u])
@@ -1346,6 +1348,8 @@ mod tests {
     fn sizes_decimal_vs_memory() {
         assert_eq!(fmt_storage_bytes(500_000_000_000), "500 GB");
         assert_eq!(fmt_storage_bytes(1_500_000), "1.5 MB");
+        assert_eq!(fmt_storage_bytes(999), "999 B");
+        assert_eq!(fmt_storage_bytes(2_500_000_000_000), "2.5 TB");
         assert_eq!(fmt_memory_bytes(16_650_000_000), "16 GB");
         assert_eq!(fmt_memory_bytes(8_300_000_000), "8 GB");
     }
