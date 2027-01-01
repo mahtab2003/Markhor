@@ -5479,32 +5479,10 @@ impl Files {
                 );
             }
             self.icons.draw_icon(ctx, if *in_trash { "trash" } else { tab_icon }, label, (x + 8) as f64, (pill_y + 3) as f64, 16.0);
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                (x + 28) as f64,
-                pill_y as f64,
-                (tab_w - 56).max(1) as f64,
-                pill_h as f64,
-                &m.font_family,
-                m.caption_font_size,
-                if *active { markhor_render::Weight::Semibold } else { markhor_render::Weight::Normal },
-                t.colors.c(if *active { &t.colors.text } else { &t.colors.text_secondary }),
-                label,
-                false,
-            );
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                (x + tab_w - 24) as f64,
-                pill_y as f64,
-                20.0,
-                pill_h as f64,
-                &m.font_family,
-                m.caption_font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(if *active { &t.colors.text } else { &t.colors.text_secondary }),
-                "\u{00d7}",
-                true,
-            );
+            markhor_appkit::draw_tab_label(ctx, (x + 28) as f64, pill_y as f64,
+                (tab_w - 56).max(1) as f64, pill_h as f64, label, *active, m, t);
+            markhor_appkit::draw_tab_close(ctx, (x + tab_w - 24) as f64,
+                pill_y as f64, 20.0, pill_h as f64, *active, m, t);
             self.hits.push(Hit { x, y: pill_y, w: tab_w, h: pill_h, action: format!("tab:{}", i) });
             // Pushed after the tab hit so the rev() hit search
             // finds the close x first.
@@ -5512,12 +5490,12 @@ impl Files {
             x += tab_w + gap;
         }
         markhor_render::fill_rounded(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.45));
-        markhor_render::draw_text_box_vcenter(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "+", true);
+        markhor_appkit::draw_tab_new_glyph(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, "+", m, t);
         self.hits.push(Hit { x, y: pill_y, w: plus_w, h: pill_h, action: "tab-new".into() });
         x += plus_w + gap;
         if !hidden.is_empty() {
             markhor_render::fill_rounded(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, m.control_radius, t.colors.c(&t.colors.surface).with_alpha(0.45));
-            markhor_render::draw_text_box_vcenter(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "\u{00bb}", true);
+            markhor_appkit::draw_tab_new_glyph(ctx, x as f64, pill_y as f64, plus_w as f64, pill_h as f64, "\u{00bb}", m, t);
             self.hits.push(Hit { x, y: pill_y, w: plus_w, h: pill_h, action: "tab-overflow".into() });
         }
     }

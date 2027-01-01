@@ -1437,6 +1437,39 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R236 global tab label, close and new-tab glyphs:
+/// one tab type. Files tabs were caption size, active
+/// Semibold primary / inactive Normal secondary, close
+/// caption; Terminal tabs small Normal primary for
+/// every tab (active told only by the pill), close
+/// small secondary, new-tab plus at font+5 primary.
+/// One set: small size, active Semibold primary,
+/// inactive Normal secondary, close follows the label
+/// ink, plus Semibold secondary at body size.
+pub fn draw_tab_label(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
+                      h: f64, label: &str, active: bool,
+                      m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box_vcenter(ctx, x, y, max_w.max(0.0), h,
+        &m.font_family, m.small_font_size,
+        if active { markhor_render::Weight::Semibold }
+        else { markhor_render::Weight::Normal },
+        t.colors.c(if active { &t.colors.text } else { &t.colors.text_secondary }),
+        label, false);
+}
+pub fn draw_tab_close(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                      active: bool, m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box_vcenter(ctx, x, y, w, h, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Normal,
+        t.colors.c(if active { &t.colors.text } else { &t.colors.text_secondary }),
+        "\u{00d7}", true);
+}
+pub fn draw_tab_new_glyph(ctx: &cairo::Context, x: f64, y: f64, w: f64,
+                          h: f64, glyph: &str, m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box_vcenter(ctx, x, y, w, h, &m.font_family,
+        m.font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text_secondary), glyph, true);
+}
+
 /// R235 global breadcrumb label + chevron: one path
 /// hierarchy. Files crumbs were Semibold with ancestor
 /// secondary / current primary ink and a secondary 0.7

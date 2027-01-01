@@ -691,20 +691,18 @@ impl App {
             } else {
                 tab.term.title.clone()
             };
-            markhor_render::draw_text_box_vcenter(&ctx, (x + 10) as f64, 5.0, (tab_w - 34) as f64, (TAB_H - 10) as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text), &label, false);
+            markhor_appkit::draw_tab_label(&ctx, (x + 10) as f64, 5.0,
+                (tab_w - 34) as f64, (TAB_H - 10) as f64, &label,
+                i == self.active, &m, &t);
             self.hits.push(x, 5, tab_w - 30, TAB_H - 10, &format!("tab:{}", i));
-            markhor_render::draw_text_box_vcenter(&ctx, (x + tab_w - 26) as f64, 5.0, 18.0, (TAB_H - 10) as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary), "×", true);
+            markhor_appkit::draw_tab_close(&ctx, (x + tab_w - 26) as f64, 5.0,
+                18.0, (TAB_H - 10) as f64, i == self.active, &m, &t);
             self.hits.push(x + tab_w - 28, 5, 22, TAB_H - 10, &format!("close:{}", i));
         }
         let plus_x = 8 + self.tabs.len() as i32 * tab_w;
         if plus_x + 32 < w {
-            markhor_render::draw_text_box_vcenter(&ctx, plus_x as f64, 5.0, 30.0, (TAB_H - 10) as f64,
-                &m.font_family, m.font_size + 5.0, markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text), "+", true);
+            markhor_appkit::draw_tab_new_glyph(&ctx, plus_x as f64, 5.0, 30.0,
+                (TAB_H - 10) as f64, "+", &m, &t);
             self.hits.push(plus_x, 5, 30, TAB_H - 10, "newtab");
         }
         // Terminal body.
