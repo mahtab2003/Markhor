@@ -6700,7 +6700,7 @@ impl Files {
         self.hits.push(Hit { x, y: strip_y, w: item_w, h: item_h, action: format!("entry:{}", entry_idx) });
     }
 
-    fn paint_scrollbar(&mut self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
+    fn paint_scrollbar(&mut self, ctx: &cairo::Context, _m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         let Some((track_x, track_y, track_h, thumb_y, thumb_h)) = self.layout.sb else { return };
         let (cx, cy, cw, ch) = self.layout.clip;
         ctx.save().unwrap();

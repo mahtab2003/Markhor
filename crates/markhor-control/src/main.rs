@@ -1285,12 +1285,10 @@ impl Control {
                     markhor_render::draw_text_box_vcenter(ctx, (l.back.0 + l.back.2 + m.spacing_sm) as f64, pad as f64, (l.toggle.0 - l.back.0 - l.back.2 - 2 * m.spacing_sm) as f64, l.header_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, text, title, false);
                     // Switch pill: accent + knob right when on,
                     // border grey + knob left when off.
-                    let (tx, ty, tw2, th2) = l.toggle;
-                    markhor_render::fill_rounded(ctx, tx as f64, ty as f64, tw2 as f64, th2 as f64, th2 as f64 / 2.0, if list_on { accent } else { t.colors.c(&t.colors.border).with_alpha(0.7) });
-                    let knob_cx = if list_on { tx + tw2 - th2 / 2 } else { tx + th2 / 2 };
-                    ctx.arc(knob_cx as f64, (ty + th2 / 2) as f64, (th2 / 2 - 2) as f64, 0.0, std::f64::consts::TAU);
-                    markhor_render::set(ctx, Rgba(1.0, 1.0, 1.0, 1.0));
-                    let _ = ctx.fill();
+                    let (tx, ty, _tw2, _th2) = l.toggle;
+                    markhor_appkit::draw_switch(ctx, tx as f64, ty as f64,
+                        if list_on { 1.0 } else { 0.0 },
+                        markhor_appkit::ControlState::default(), &m, &t);
                     // Rows.
                     for vi in 0..l.visible {
                         let idx = list_scroll + vi;

@@ -2001,17 +2001,10 @@ impl Clock {
             // Toggle pill.
             let tx = w - 130;
             let tg = self.tracker.state(&self.prev_hits, &format!("alarm:toggle:{}", i));
-            let mut pill = if a.enabled { markhor_theme::Rgba::rgb("#30d158") } else { t.colors.c(&t.colors.border) };
-            if tg.pressed { pill = tint(pill, t.colors.c(&t.colors.text), m.pressed_tint_alpha); }
-            else if tg.hovered { pill = tint(pill, t.colors.c(&t.colors.text), m.hover_tint_alpha); }
-            // Pill radius is half its height by construction.
-            markhor_render::fill_rounded(ctx, tx as f64, (y + 2) as f64, 46.0, 24.0, 24.0 / 2.0, pill);
-            if tg.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(tx as f64, y as f64, 46.0, 28.0, 28.0 / 2.0, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
-            let knob_x = if a.enabled { tx + 24 } else { tx + 2 };
-            ctx.arc((knob_x + 10) as f64, (y + 14) as f64, 10.0, 0.0, std::f64::consts::TAU);
-            markhor_render::set(ctx, markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
-            let _ = ctx.fill();
-            self.hits.push(tx, y, 46, 28, &format!("alarm:toggle:{}", i));
+            markhor_appkit::draw_switch(ctx, tx as f64, (y + 2) as f64,
+                if a.enabled { 1.0 } else { 0.0 }, tg, &m, &t);
+            if tg.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(tx as f64, y as f64, markhor_appkit::SWITCH_W as f64, 28.0, 28.0 / 2.0, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
+            self.hits.push(tx, y, markhor_appkit::SWITCH_W, 28, &format!("alarm:toggle:{}", i));
             let rm = self.tracker.state(&self.prev_hits, &format!("alarm:remove:{}", i));
             if rm.hovered || rm.pressed {
                 markhor_render::fill_rounded(ctx, (w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, markhor_appkit::hover_wash(rm, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));

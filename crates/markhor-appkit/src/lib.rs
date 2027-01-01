@@ -1757,6 +1757,60 @@ pub fn volume_at_x(x: i32, sx: i32, w: i32) -> i32 {
 /// button_height tall with action "volume" (DividerV cursor).
 /// The caller owns drag state: press/motion preview the
 /// value, release commits once (seek/EQ drag pattern).
+/// R211 global switch: one size, one colour pair.
+/// Switches had drifted: Settings 38x22 knob 18, off =
+/// text_secondary 0.4, on = accent; Clock alarm 46x24
+/// knob 20, off = border, on = hard-coded green
+/// #30d158; Calendar all-day + Control header 44x24,
+/// off = border (0.7 in Control), on = accent. Same
+/// control, three sizes and two on-colours. One
+/// 44x24 pill, knob inset 2, off = border, on =
+/// accent, track colour eased by `frac` (0 off, 1 on)
+/// so Settings' animation keeps working; hover/
+/// pressed tint like other controls, disabled fades
+/// by disabled_alpha.
+pub const SWITCH_W: i32 = 44;
+pub const SWITCH_H: i32 = 24;
+
+pub fn switch_track_color(frac: f64, state: ControlState, m: &Metrics, t: &Theme) -> Rgba {
+    let f = frac.clamp(0.0, 1.0);
+    let off = t.colors.c(&t.colors.border);
+    let on = t.colors.c(&t.colors.accent);
+    let mut col = Rgba(
+        off.0 + (on.0 - off.0) * f,
+        off.1 + (on.1 - off.1) * f,
+        off.2 + (on.2 - off.2) * f,
+        off.3 + (on.3 - off.3) * f);
+    if !state.disabled {
+        if state.pressed {
+            col = tint(col, t.colors.c(&t.colors.text), m.pressed_tint_alpha);
+        } else if state.hovered {
+            col = tint(col, t.colors.c(&t.colors.text), m.hover_tint_alpha);
+        }
+    }
+    if state.disabled {
+        col = col.with_alpha(m.disabled_alpha);
+    }
+    col
+}
+
+/// Paint a switch with top-left at (x, y); `frac` is
+/// the on-ness (animate it, or pass 0.0/1.0).
+pub fn draw_switch(ctx: &cairo::Context, x: f64, y: f64, frac: f64, state: ControlState, m: &Metrics, t: &Theme) {
+    let f = frac.clamp(0.0, 1.0);
+    markhor_render::fill_rounded(ctx, x, y, SWITCH_W as f64, SWITCH_H as f64,
+        SWITCH_H as f64 / 2.0, switch_track_color(f, state, m, t));
+    let knob_d = SWITCH_H as f64 - 4.0;
+    let knob_x = x + 2.0 + (SWITCH_W as f64 - knob_d - 4.0) * f;
+    let knob = if state.disabled {
+        Rgba(1.0, 1.0, 1.0, m.disabled_alpha)
+    } else {
+        Rgba(1.0, 1.0, 1.0, 1.0)
+    };
+    markhor_render::fill_rounded(ctx, knob_x, y + 2.0, knob_d, knob_d,
+        knob_d / 2.0, knob);
+}
+
 pub fn volume_slider(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, volume: i32, m: &Metrics, t: &Theme) {
     volume_slider_w(ctx, hits, x, y, volume, m.volume_slider_width, m, t);
 }
@@ -2420,6 +2474,22 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn switch_track_color_endpoints_and_disabled() {
+        let m = Metrics::default();
+        let t = Theme::builtin("light");
+        let off = switch_track_color(0.0, ControlState::default(), &m, &t);
+        let on = switch_track_color(1.0, ControlState::default(), &m, &t);
+        assert_eq!(off, t.colors.c(&t.colors.border));
+        assert_eq!(on, t.colors.c(&t.colors.accent));
+        assert_ne!(off, on);
+        let dis = switch_track_color(1.0,
+            ControlState { disabled: true, ..Default::default() }, &m, &t);
+        assert_eq!(dis.3, m.disabled_alpha);
+        // Out-of-range frac clamps, never overshoots.
+        assert_eq!(switch_track_color(2.0, ControlState::default(), &m, &t), on);
     }
 
     #[test]

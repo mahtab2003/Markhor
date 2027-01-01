@@ -4203,36 +4203,10 @@ impl Cal {
                     "All-day",
                     false,
                 );
-                let (tw, th) = (44, 24);
-                markhor_render::fill_rounded(
-                    ctx,
-                    fx as f64,
-                    (y + 2) as f64,
-                    tw as f64,
-                    th as f64,
-                    th as f64 / 2.0,
-                    if ed.all_day {
-                        t.colors.c(&t.colors.accent)
-                    } else {
-                        t.colors.c(&t.colors.border)
-                    },
-                );
-                ctx.new_path();
-                let knob_x = if ed.all_day {
-                    fx + tw - th / 2
-                } else {
-                    fx + th / 2
-                };
-                ctx.arc(
-                    knob_x as f64,
-                    (y + 2 + th / 2) as f64,
-                    (th / 2 - 2) as f64,
-                    0.0,
-                    std::f64::consts::TAU,
-                );
-                markhor_render::set(ctx, markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
-                let _ = ctx.fill();
-                self.hits.push(lx, y, fx - lx + tw, 28, "etoggle:allday");
+                markhor_appkit::draw_switch(ctx, fx as f64, (y + 2) as f64,
+                    if ed.all_day { 1.0 } else { 0.0 },
+                    markhor_appkit::ControlState::default(), m, t);
+                self.hits.push(lx, y, fx - lx + markhor_appkit::SWITCH_W, 28, "etoggle:allday");
                 y += pitch;
             }
         }

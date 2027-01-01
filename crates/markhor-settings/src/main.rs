@@ -1246,7 +1246,7 @@ fn settings_lines_geometry(content_w: i32, sidebar_w: i32, spacing_sm: i32, spac
     // floating mid-card on a wide pane. The label
     // gets everything left of it.
     let _ = switch_label_w;
-    let switch_off = (cw - 38).max(0);
+    let switch_off = (cw - markhor_appkit::SWITCH_W).max(0);
     // Track keeps >=110px (readout 90): font20 sliders
     // were stubs beside a full-width label column.
     let slider_cap = cw - 200;
@@ -10402,12 +10402,11 @@ let mut bx = x;
             }
         }
         let sx = x + lines.switch_off;
-        // Phase 2 §3.6: switch glyph 38x22, knob 18,
-        // centred
-        // in the (growing) control span so it stays on the
+        // R211: shared switch size, centred in the
+        // (growing) control span so it stays on the
         // label's visual line at larger text.
         let ch = m.settings_control_height;
-        let sy = y + (ch - 22).max(0) / 2;
+        let sy = y + (ch - markhor_appkit::SWITCH_H).max(0) / 2;
         // v0.1.4 stage 2: knob + track colour ease between
         // states. A state change since the last paint of
         // this action starts the run (any write path counts);
@@ -10426,19 +10425,12 @@ let mut bx = x;
             }
             _ => if on { 1.0 } else { 0.0 },
         };
-        let off_c = t.colors.c(&t.colors.text_secondary).with_alpha(0.4);
-        let on_c = t.colors.c(&t.colors.accent);
-        let col = Rgba(off_c.0 + (on_c.0 - off_c.0) * frac,
-                       off_c.1 + (on_c.1 - off_c.1) * frac,
-                       off_c.2 + (on_c.2 - off_c.2) * frac,
-                       off_c.3 + (on_c.3 - off_c.3) * frac);
         if self.row_visible(y, ch + extra) {
-            markhor_render::fill_rounded(ctx, sx as f64, sy as f64, 38.0, 22.0, 11.0, col);
-            let knob_x = sx as f64 + 2.0 + 16.0 * frac;
-            markhor_render::fill_rounded(ctx, knob_x, (sy + 2) as f64, 18.0, 18.0, 9.0, Rgba(1.0, 1.0, 1.0, 1.0));
+            markhor_appkit::draw_switch(ctx, sx as f64, sy as f64, frac,
+                markhor_appkit::ControlState::default(), m, t);
         }
         self.note_row(y, ch + extra);
-        self.hits.push(Hit { x: sx, y, w: 38, h: ch, action: action.to_string() });
+        self.hits.push(Hit { x: sx, y, w: markhor_appkit::SWITCH_W, h: ch, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
     }
@@ -23210,7 +23202,7 @@ mod tests {
             209, 165, 159, 96, 109, 285, 11.0, 1.35);
         assert_eq!(g.sidebar_max, 200.0);
         assert_eq!(g.content_max, 520.0);
-        assert_eq!((g.switch_off, g.switch_label_max), (482, 470.0));
+        assert_eq!((g.switch_off, g.switch_label_max), (476, 464.0)); // R211 shared 44px switch
         assert_eq!((g.slider_track_off, g.slider_label_max), (180, 168.0));
         assert_eq!((g.shortcut_cols, g.shortcut_col_w), (1, 520));
         assert_eq!((g.shortcut_btn_w, g.shortcut_btn_off), (128, 392));
@@ -23225,7 +23217,7 @@ mod tests {
         // whole, everything inside cw=520.
         let g = settings_lines_geometry(520, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
-        assert_eq!((g.switch_off, g.switch_label_max), (482, 470.0));
+        assert_eq!((g.switch_off, g.switch_label_max), (476, 464.0)); // R211 shared 44px switch
         assert!(g.switch_off + 38 <= 520);
         assert_eq!((g.slider_track_off, g.slider_label_max), (267, 255.0));
         assert_eq!((g.shortcut_cols, g.shortcut_btn_w, g.shortcut_btn_off), (1, 156, 364));
@@ -23246,7 +23238,7 @@ mod tests {
         let g = settings_lines_geometry(360, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
         assert_eq!(g.content_max, 360.0);
-        assert_eq!(g.switch_off, 322);
+        assert_eq!(g.switch_off, 316); // R211 44px switch
         assert_eq!(g.slider_track_off, 160); // track >=110, label yields
         assert_eq!(g.shortcut_btn_off, 204);
         assert!(g.shortcut_label_max < 250.0);
@@ -23256,7 +23248,7 @@ mod tests {
         let g = settings_lines_geometry(352, 240, 8, 16, 24, 12,
             380, 300, 300, 180, 200, 520, 20.0, 1.35);
         assert_eq!(g.content_max, 352.0);
-        assert!(g.switch_off + 38 <= 352, "switch_off={}", g.switch_off);
+        assert!(g.switch_off + markhor_appkit::SWITCH_W <= 352, "switch_off={}", g.switch_off);
         // Degenerate 320 wide: no negative bounds.
         let g = settings_lines_geometry(40, 232, 8, 16, 24, 12,
             323, 255, 250, 156, 168, 440, 17.0, 1.35);
