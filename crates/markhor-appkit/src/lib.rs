@@ -2480,7 +2480,7 @@ pub fn volume_at_x(x: i32, sx: i32, w: i32) -> i32 {
 
 /// v0.0.64 macOS-style volume slider: accent-filled track +
 /// knob, width from the volume_slider_width token, hit rect
-/// button_height tall with action "volume" (DividerV cursor).
+/// button_height tall with action "volume" (Slider cursor).
 /// The caller owns drag state: press/motion preview the
 /// value, release commits once (seek/EQ drag pattern).
 /// R211 global switch: one size, one colour pair.
@@ -2675,7 +2675,7 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
     let frac = volume.clamp(0, 100) as f64 / 100.0;
     draw_slider(ctx, x as f64, cy, w as f64, frac, 0.0,
         ControlState::default(), m, t);
-    hits.push_kind(x, y, w, m.button_height, "volume", HitKind::DividerV);
+    hits.push_kind(x, y, w, m.button_height, "volume", HitKind::Slider);
 }
 
 /// R207 global tooltip: one geometry + card for every

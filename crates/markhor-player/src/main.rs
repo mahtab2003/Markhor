@@ -2992,7 +2992,7 @@ impl Player {
                     }
                 }
                 if self.source.is_some() {
-                    self.hits.push_kind(bx, l.seek_y - 4, bw, 24, "seek", markhor_appkit::HitKind::DividerV);
+                    self.hits.push_kind(bx, l.seek_y - 4, bw, 24, "seek", markhor_appkit::HitKind::Slider);
                 }
                 // Transport row: VLC-style icon buttons
                 // (vector glyphs, not text boxes).

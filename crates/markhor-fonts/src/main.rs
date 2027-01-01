@@ -1140,7 +1140,7 @@ impl Fonts {
                 let knob_x = slider_knob_x(&slider_g, frac);
                 markhor_render::fill_rounded(&ctx, knob_x - 8.0, (slider_y - 7) as f64, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.surface));
                 markhor_render::stroke_rounded(&ctx, knob_x - 8.0, (slider_y - 7) as f64, 16.0, 20.0, m.radius_md, t.colors.c(&t.colors.border), 1.0);
-                self.hits.push_kind(slider_x, slider_y - 10, slider_w, 26, "size-slider", markhor_appkit::HitKind::DividerV);
+                self.hits.push_kind(slider_x, slider_y - 10, slider_w, 26, "size-slider", markhor_appkit::HitKind::Slider);
                 let preview = if self.f_preview.trim().is_empty() { "The quick brown fox jumps over the lazy dog".to_string() } else { self.f_preview.clone() };
                 let _ = ctx.save();
                 ctx.rectangle(px as f64, preview_y as f64, pw as f64,

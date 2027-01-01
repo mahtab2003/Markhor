@@ -19,6 +19,11 @@ pub enum HitKind {
     /// Vertical divider (ew-resize), horizontal (ns-resize).
     DividerV,
     DividerH,
+    /// R260: slider/seek track. These abused DividerV
+    /// for want of a kind, so every volume/seek/size
+    /// slider wore the ew-resize cursor; macOS keeps
+    /// the arrow over sliders.
+    Slider,
     Drag,
     Busy,
     Plain,
@@ -535,6 +540,8 @@ mod tests {
         assert_eq!(tr.cursor_name(&h), "wait");
         let m = Metrics::default();
         assert_eq!(HitKind::DividerV.cursor_token(&m), "ew-resize");
+        assert_eq!(HitKind::Slider.cursor_token(&m), m.cursor_default.as_str());
+        assert_eq!(HitKind::Slider.cursor_name(), "left_ptr");
         assert_eq!(HitKind::Drag.cursor_token(&m), "move");
         assert_eq!(HitKind::Busy.cursor_token(&m), "wait");
     }

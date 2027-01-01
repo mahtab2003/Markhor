@@ -2322,7 +2322,7 @@ impl Pods {
             let swd = pane_text_w(w, 2 * sx);
             markhor_appkit::draw_progress_bar(&ctx, sx as f64, (h - 14) as f64, swd as f64, frac, &t);
             if self.player.current.is_some() {
-                self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
+                self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::Slider);
             }
             // v0.0.49: Speed measured at its widest label
             // ("Speed 1.5×" ellipsised at the guessed 96);

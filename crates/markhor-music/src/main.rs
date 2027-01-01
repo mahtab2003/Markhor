@@ -3351,7 +3351,7 @@ impl Music {
             };
             markhor_appkit::draw_progress_bar(&ctx, px as f64, (by + 60 + lay.player_extra) as f64, pw as f64, frac, &t);
             if self.player.current.is_some() {
-                self.hits.push_kind(px, by + 52 + lay.player_extra, pw, 22, "seek", markhor_appkit::HitKind::DividerV);
+                self.hits.push_kind(px, by + 52 + lay.player_extra, pw, 22, "seek", markhor_appkit::HitKind::Slider);
             }
             // v0.0.147: bottom row (elapsed + volume)
             // sits below the Shuffle row when the bar
