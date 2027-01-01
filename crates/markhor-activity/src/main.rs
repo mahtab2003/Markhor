@@ -411,6 +411,12 @@ impl App {
         self.scroll = self.scroll.min(visible.len().saturating_sub(1));
         for (vi, p) in visible.iter().skip(self.scroll).take(rows).enumerate() {
             let y = list_top + vi as i32 * row_h;
+            // R288: zebra rows like macOS Activity Monitor;
+            // selection wash below paints over it.
+            if let Some(z) = markhor_appkit::table_row_fill(false, vi % 2 == 1, &t) {
+                markhor_render::fill_rounded(&ctx, pad as f64, y as f64,
+                    (w - pad * 2) as f64, (row_h - 2) as f64, m.selection_radius, z);
+            }
             if self.selected == Some(p.pid) {
                 let (fill, _) = t.colors.accent_pair();
                 markhor_render::fill_rounded(

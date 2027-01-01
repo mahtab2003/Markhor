@@ -1028,6 +1028,18 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R288 global table row fill: header selection wash /
+/// zebra surface wash, one pair of alphas. Notes tables
+/// hand-picked 0.28/0.55; Activity Monitor rows had no
+/// zebra at all (macOS alternates). None = plain row.
+pub const TABLE_HEADER_ALPHA: f64 = 0.28;
+pub const TABLE_ZEBRA_ALPHA: f64 = 0.55;
+pub fn table_row_fill(header: bool, zebra: bool, t: &Theme) -> Option<Rgba> {
+    if header { Some(t.colors.c(&t.colors.selection).with_alpha(TABLE_HEADER_ALPHA)) }
+    else if zebra { Some(t.colors.c(&t.colors.surface).with_alpha(TABLE_ZEBRA_ALPHA)) }
+    else { None }
+}
+
 /// R287 global priority marks/label: 0 none, 1 !,
 /// 2 !!, 3 !!! (macOS Reminders). Row and editor each
 /// matched by hand; a corrupt stored 9 sorted as top
@@ -3675,6 +3687,15 @@ mod tests {
     }
 
             #[test]
+    fn r288_table_row_fill_pair() {
+        let t = Theme::builtin("light");
+        assert!(table_row_fill(true, true, &t).is_some());
+        assert!(table_row_fill(false, true, &t).is_some());
+        assert!(table_row_fill(false, false, &t).is_none());
+        assert!(TABLE_HEADER_ALPHA < TABLE_ZEBRA_ALPHA);
+    }
+
+    #[test]
     fn r287_priority_marks_clamped() {
         assert_eq!(priority_marks(3), "!!! ");
         assert_eq!(priority_marks(9), "!!! ");

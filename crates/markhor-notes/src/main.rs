@@ -3578,13 +3578,7 @@ fn draw_table_row(
 ) {
     let row_h = table_row_h(m);
     let total: f64 = widths.iter().sum();
-    let fill = if header {
-        Some(t.colors.c(&t.colors.selection).with_alpha(0.28))
-    } else if zebra {
-        Some(t.colors.c(&t.colors.surface).with_alpha(0.55))
-    } else {
-        None
-    };
+    let fill = markhor_appkit::table_row_fill(header, zebra, t); // R288
     if let Some(c) = fill {
         markhor_render::set(ctx, c);
         ctx.rectangle(x, y, total, row_h);
