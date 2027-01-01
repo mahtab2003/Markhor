@@ -1895,7 +1895,7 @@ impl Clock {
                 if rm.hovered || rm.pressed {
                     markhor_render::fill_rounded(ctx, (w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if rm.pressed { 0.45 } else { 0.3 }));
                 }
-                if rm.focused { markhor_render::stroke_rounded(ctx, (w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                if rm.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
                 markhor_render::draw_text_box_vcenter(ctx, (w - 52) as f64, y as f64, 26.0, 40.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
                 self.hits.push(w - 56, y, 34, 34, &format!("city:remove:{}", i));
             }
@@ -2006,7 +2006,7 @@ impl Clock {
             else if tg.hovered { pill = tint(pill, t.colors.c(&t.colors.text), m.hover_tint_alpha); }
             // Pill radius is half its height by construction.
             markhor_render::fill_rounded(ctx, tx as f64, (y + 2) as f64, 46.0, 24.0, 24.0 / 2.0, pill);
-            if tg.focused { markhor_render::stroke_rounded(ctx, tx as f64, y as f64, 46.0, 28.0, 28.0 / 2.0, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+            if tg.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(tx as f64, y as f64, 46.0, 28.0, 28.0 / 2.0, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
             let knob_x = if a.enabled { tx + 24 } else { tx + 2 };
             ctx.arc((knob_x + 10) as f64, (y + 14) as f64, 10.0, 0.0, std::f64::consts::TAU);
             markhor_render::set(ctx, markhor_theme::Rgba(1.0, 1.0, 1.0, 1.0));
@@ -2016,7 +2016,7 @@ impl Clock {
             if rm.hovered || rm.pressed {
                 markhor_render::fill_rounded(ctx, (w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if rm.pressed { 0.45 } else { 0.3 }));
             }
-            if rm.focused { markhor_render::stroke_rounded(ctx, (w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+            if rm.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
             markhor_render::draw_text_box_vcenter(ctx, (w - 66) as f64, (y + 2) as f64, 26.0, 34.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
             self.hits.push(w - 70, y, 34, 30, &format!("alarm:remove:{}", i));
             y += m.two_line_row_height;

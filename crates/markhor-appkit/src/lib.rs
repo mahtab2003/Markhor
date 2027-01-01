@@ -1464,20 +1464,35 @@ pub fn bounded_button_row_gap(widths: &[i32], avail_w: i32, gap: i32, m: &Metric
 /// focus_ring_inset token at focus_ring_width in the accent.
 /// Lets apps that draw plain button()/rows show traversal focus
 /// without switching every control to button_state.
+/// R202 global focus-ring geometry: ONE ring rect for
+/// every focused control. button_state/text_field_state
+/// used to stroke at the control rect while the
+/// draw_focus_ring overlay stroked focus_ring_inset px
+/// outside it, so Tab focus in apps using both (Music,
+/// Photos, Podcasts, Weather, Contacts, Player,
+/// Reminders, Activity) showed TWO offset rings, and
+/// apps using only one disagreed on where focus sits.
+/// All paths now expand by the same inset; a double
+/// draw coincides exactly and reads as one ring.
+/// Pure: (x, y, w, h, radius) for a control rect.
+pub fn focus_ring_geom(x: f64, y: f64, w: f64, h: f64, m: &Metrics) -> (f64, f64, f64, f64, f64) {
+    focus_ring_geom_r(x, y, w, h, m.control_radius, m)
+}
+
+/// focus_ring_geom for controls whose own corner radius
+/// is not control_radius (Calculator keys radius_xl,
+/// Clock toggle pill, selection-radius rows): the ring
+/// keeps the control's shape, expanded by the inset.
+pub fn focus_ring_geom_r(x: f64, y: f64, w: f64, h: f64, radius: f64, m: &Metrics) -> (f64, f64, f64, f64, f64) {
+    let i = (m.focus_ring_inset.max(0)) as f64;
+    (x - i, y - i, w + 2.0 * i, h + 2.0 * i, radius.max(0.0) + i)
+}
+
 pub fn draw_focus_ring(ctx: &cairo::Context, hits: &Hits, focused: Option<&str>, m: &Metrics, t: &Theme) {
     let Some(action) = focused else { return };
     let Some((x, y, w, h)) = hits.rect(action) else { return };
-    let i = m.focus_ring_inset as f64;
-    stroke_focus_ring(
-        ctx,
-        x as f64 - i,
-        y as f64 - i,
-        w as f64 + 2.0 * i,
-        h as f64 + 2.0 * i,
-        m.control_radius + i,
-        m,
-        t,
-    );
+    let (x, y, w, h, r) = focus_ring_geom(x as f64, y as f64, w as f64, h as f64, m);
+    stroke_focus_ring(ctx, x, y, w, h, r, m, t);
 }
 
 /// Phase 6 §3.4 focus ring: focus_ring_width (3) accent at
@@ -1646,7 +1661,8 @@ pub fn button_state_inset(
             t.colors.c(&t.colors.border).with_alpha(ba), 1.0);
     }
     if state.focused && !state.disabled {
-        stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
+        let (rx, ry, rw, rh, rr) = focus_ring_geom(x as f64, y as f64, w as f64, h, m);
+        stroke_focus_ring(ctx, rx, ry, rw, rh, rr, m, t);
     }
     // v0.0.31: label at the base text size (11 default),
     // ink-centred, ellipsised inside the inset (row_padding_x
@@ -1882,11 +1898,11 @@ pub fn text_field_state(
             t.colors.c(&t.colors.border).with_alpha(ba), 1.0);
     }
     if focused || state.focused {
-        if state.focused {
-            stroke_focus_ring(ctx, x as f64, y as f64, w as f64, h, m.control_radius, m, t);
-        } else {
-            markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
-        }
+        // R202: editing focus and Tab focus are the same
+        // ring (was a 1.5px rect stroke for one, the
+        // offset ring for the other).
+        let (rx, ry, rw, rh, rr) = focus_ring_geom(x as f64, y as f64, w as f64, h, m);
+        stroke_focus_ring(ctx, rx, ry, rw, rh, rr, m, t);
     }
     let text_col = if state.disabled {
         t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha)
@@ -2236,6 +2252,20 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn focus_ring_geom_one_rect_everywhere() {
+        let m = Metrics::default();
+        let (x, y, w, h, r) = focus_ring_geom(10.0, 20.0, 80.0, 24.0, &m);
+        let i = m.focus_ring_inset as f64;
+        assert_eq!((x, y, w, h), (10.0 - i, 20.0 - i, 80.0 + 2.0 * i, 24.0 + 2.0 * i));
+        assert_eq!(r, m.control_radius + i);
+        // Negative hand-edited inset never shrinks inside
+        // the control border.
+        let mut m2 = Metrics::default();
+        m2.focus_ring_inset = -5;
+        assert_eq!(focus_ring_geom(0.0, 0.0, 10.0, 10.0, &m2).2, 10.0);
     }
 
     #[test]

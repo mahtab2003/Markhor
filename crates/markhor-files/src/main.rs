@@ -5613,8 +5613,8 @@ impl Files {
     fn draw_tab_focus(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
         if let Some(fa) = &self.focused {
             if let Some(hit) = self.assemble_hits().iter().rev().find(|hh| &hh.action == fa) {
-                let i = m.focus_ring_inset as f64;
-                markhor_render::stroke_rounded(ctx, hit.x as f64 - i, hit.y as f64 - i, hit.w as f64 + 2.0 * i, hit.h as f64 + 2.0 * i, m.control_radius + i, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom(hit.x as f64, hit.y as f64, hit.w as f64, hit.h as f64, m);
+                markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, m, t);
             }
         }
     }
