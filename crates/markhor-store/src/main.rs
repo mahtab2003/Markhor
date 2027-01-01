@@ -1663,7 +1663,7 @@ impl Store {
         if self.scrollbar_shown(m) {
             if let Some(sb) = list_scrollbar(self.w, self.h, self.tab, total, self.scroll, &self.theme.metrics, self.detail_reserved()) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1727,7 +1727,7 @@ impl Store {
             let sw = store_sw(m).min(self.w);
             if let Some(sb) = cat_scrollbar(sw, self.h, total, self.cat_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1830,7 +1830,7 @@ impl Store {
         if self.preview_scrollbar_shown(m) {
             if let Some(sb) = preview_scrollbar(sw, self.w, self.h, changes.len(), self.preview_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }

@@ -1202,7 +1202,7 @@ impl Clock {
         if self.alarm_scrollbar_shown(m) {
             if let Some(sb) = alarm_scrollbar(self.w, self.h, self.alarms.len(), self.alarm_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1263,7 +1263,7 @@ impl Clock {
         if self.city_scrollbar_shown(m) {
             if let Some(sb) = city_scrollbar(self.w, self.h, self.cities.len(), self.city_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1324,7 +1324,7 @@ impl Clock {
         if self.lap_scrollbar_shown(m) {
             if let Some(sb) = lap_scrollbar(self.w, self.h, self.sw_laps.len(), self.lap_scroll, self.sw_lap_top, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1391,7 +1391,7 @@ impl Clock {
         if self.suggest_scrollbar_shown(m) {
             if let Some(sb) = suggest_scrollbar(self.h, total, self.suggest_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }

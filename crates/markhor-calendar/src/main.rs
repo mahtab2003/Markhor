@@ -3104,7 +3104,7 @@ impl Cal {
                 ctx.restore().unwrap();
                 if self.search_scrollbar_shown(&m) {
                     if let Some(sb) = search_scrollbar(px, pw, list_y, list_h, self.search_max, self.search_scroll) {
-                        markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                        markhor_render::fill_rounded(&ctx, sb.track_x as f64, sb.thumb_y as f64, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
             } else {
@@ -3610,7 +3610,7 @@ impl Cal {
         ctx.restore().unwrap();
         if self.week_scrollbar_shown(m) {
             if let Some(sb) = week_scrollbar(px, pw, timed_y, view_h, self.week_max, self.week_scroll) {
-                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
     }
@@ -3830,7 +3830,7 @@ impl Cal {
         ctx.restore().unwrap();
         if self.day_scrollbar_shown(m) {
             if let Some(sb) = day_scrollbar(px, pw, gy, ph, self.day_max, self.day_scroll) {
-                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
     }

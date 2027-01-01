@@ -1485,7 +1485,7 @@ impl Weather {
         if self.daily_scrollbar_shown(m) {
             if let Some(sb) = daily_scrollbar(self.w, self.h, self.daily_total(), self.daily_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1544,7 +1544,7 @@ impl Weather {
             let sw = weather_sidebar_w(self.w, &m);
             if let Some(sb) = places_scrollbar(sw, self.h, self.places.len(), self.places_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -1607,7 +1607,7 @@ impl Weather {
         if self.alerts_scrollbar_shown(m) {
             if let Some(sb) = alerts_scrollbar(px, pw, self.h, alerts_total(&self.alerts), self.alerts_scroll, &self.theme.metrics) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }

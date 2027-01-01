@@ -724,7 +724,7 @@ impl Maps {
             if let Some(sb) = favs_scrollbar(
                 self.w, self.h, self.pins.len(), self.route_steps.len(), self.favs_scroll, &m) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }
@@ -791,7 +791,7 @@ impl Maps {
             if let Some(sb) = steps_scrollbar(
                 self.w, self.h, self.pins.len(), self.route_steps.len(), self.steps_scroll, &m) {
                 markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64,
-                    6.0, sb.thumb_h as f64, m.radius_xs,
+                    markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                     t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
             }
         }

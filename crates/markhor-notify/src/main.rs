@@ -1434,7 +1434,7 @@ impl Daemon {
                     // shared geometry), node-local origin
                     // (track_x, track_y).
                     if let Some(sb) = &scrollbar {
-                        markhor_render::fill_rounded(ctx, 0.0, (sb.thumb_y - sb.track_y) as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                        markhor_render::fill_rounded(ctx, 0.0, (sb.thumb_y - sb.track_y) as f64, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
                 _ => {

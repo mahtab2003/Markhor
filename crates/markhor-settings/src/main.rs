@@ -7644,7 +7644,7 @@ impl Settings {
                 // geometry with the press hit-test).
                 if self.scrollbar_shown(m) {
                     if let Some(sb) = self.frame_sb {
-                        markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                        markhor_render::fill_rounded(ctx, 0.0, 0.0, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
             }
@@ -11873,7 +11873,7 @@ let mut bx = x;
                     end_y = y;
                     if self.notif_scrollbar_shown(m) {
                         if let Some(sb) = notif_scrollbar(x, cw, self.h, seen.len(), self.notif_scroll, &self.theme.metrics) {
-                            markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 6.0, sb.thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                            markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                         }
                     }
                 }
@@ -16450,9 +16450,8 @@ let mut bx = x;
         // scrollbar_visibility).
         if modal_scrollbar_shown(&modal, m) {
             if let Some(sb) = modal_scrollbar(&geom, filtered.len(), modal.scroll) {
-                markhor_render::fill_rounded(ctx, sb.track_x as f64, sb.thumb_y as f64, 5.0,
-                    sb.thumb_h as f64, m.radius_xs,
-                    t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                markhor_appkit::draw_scrollbar_thumb(ctx, sb.track_x as f64 - 1.0,
+                    sb.thumb_y as f64, sb.thumb_h as f64, t);
             }
         }
         // Preview pane.
@@ -21530,7 +21529,7 @@ fn run_about_app(id: &str) {
                 ctx.restore().unwrap();
                 if lay.comment_scroll_max > 0 {
                     markhor_render::fill_rounded(&ctx, (w - m.spacing_lg - 2) as f64,
-                        thumb_y as f64, 6.0, thumb_h as f64, m.radius_xs,
+                        thumb_y as f64, markhor_appkit::SCROLLBAR_THUMB_W, thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                         t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
             }

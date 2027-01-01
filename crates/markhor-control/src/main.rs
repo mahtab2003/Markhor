@@ -1342,7 +1342,7 @@ impl Control {
                         if let Some((tx, _ty, _th, thumb_y, thumb_h, _, _)) =
                             list_scrollbar(&m, w, l, rows.len(), list_scroll) {
                             markhor_render::fill_rounded(ctx, tx as f64, thumb_y as f64,
-                                6.0, thumb_h as f64, m.radius_xs,
+                                markhor_appkit::SCROLLBAR_THUMB_W, thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                                 secondary.with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                         }
                     }

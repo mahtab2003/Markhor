@@ -2541,7 +2541,7 @@ impl Panel {
                     }
                 }
                 3 => {
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, 6.0, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, markhor_appkit::SCROLLBAR_THUMB_W, thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                 }
                 2 => {
                     // r100fix1: shared popup alpha (mac-like

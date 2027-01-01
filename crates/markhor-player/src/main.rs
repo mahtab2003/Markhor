@@ -3089,8 +3089,8 @@ impl Player {
             let scrollbar = |col: usize, len: usize, offset: usize| {
                 if let Some((thumb_y, thumb_h)) = scrollbar_thumb(g.rows_h(), len, g.visible, offset, m.spacing_xl) {
                     let track_x = scrollbar_track_x(&g, col, w, m.spacing_xs, m.spacing_sm);
-                    markhor_render::fill_rounded(&ctx, track_x as f64, g.top as f64, m.spacing_sm as f64, g.rows_h() as f64, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.35));
-                    markhor_render::fill_rounded(&ctx, track_x as f64, (g.top + thumb_y) as f64, m.spacing_sm as f64, thumb_h as f64, m.radius_xs, t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                    markhor_render::fill_rounded(&ctx, track_x as f64 + 1.0, g.top as f64, markhor_appkit::SCROLLBAR_THUMB_W, g.rows_h() as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.border).with_alpha(0.35));
+                    markhor_appkit::draw_scrollbar_thumb(&ctx, track_x as f64 + 1.0, (g.top + thumb_y) as f64, thumb_h as f64, &t);
                 }
             };
             if self.playlist.is_empty() {

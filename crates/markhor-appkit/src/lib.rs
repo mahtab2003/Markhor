@@ -1761,6 +1761,27 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
 /// every thumb `text_secondary.with_alpha(this)`.
 pub const SCROLLBAR_THUMB_ALPHA: f64 = 0.8;
 
+/// R205: the one scrollbar-thumb width. Painted widths
+/// had drifted: 6px most apps, 8px Files gutter / Photos
+/// grid / Player columns, 5px Settings selection modal —
+/// the same gesture wore three thicknesses. Hit/track
+/// geometry stays wider where it already is (grab area);
+/// only the painted thumb unifies, centred in its track
+/// by the caller where the track is wider.
+pub const SCROLLBAR_THUMB_W: f64 = 6.0;
+
+/// Paint one scrollbar thumb: SCROLLBAR_THUMB_W wide,
+/// pill radius (half the width), shared alpha. Height
+/// <= 0 paints nothing (no overflow, no thumb).
+pub fn draw_scrollbar_thumb(ctx: &cairo::Context, x: f64, y: f64, h: f64, t: &Theme) {
+    if h <= 0.0 {
+        return;
+    }
+    markhor_render::fill_rounded(ctx, x, y, SCROLLBAR_THUMB_W, h,
+        SCROLLBAR_THUMB_W / 2.0,
+        t.colors.c(&t.colors.text_secondary).with_alpha(SCROLLBAR_THUMB_ALPHA));
+}
+
 /// v0.0.65 scrollbar thumb geometry: (thumb_y, thumb_h) for a
 /// track at `track_y`/`track_h`, a `view_h` viewport and
 /// `max_scroll` of hidden content at offset `scroll`. The
