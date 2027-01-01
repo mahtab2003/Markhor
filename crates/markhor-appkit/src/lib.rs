@@ -1544,6 +1544,19 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// for play/pause/resume across Music glyphs, Player
 /// menu, Podcasts and Voice Memos (was Play/Pause/
 /// Resume hand-picked per app).
+/// R271 global capture dimension label placement:
+/// pill above the selection, flipping below when the
+/// selection touches the top edge (was white text at
+/// ry-8 clamped to 12, overlapping the selection, and
+/// window mode showed no dimensions at all).
+pub fn capture_label_y(sel_y: i32, sel_h: i32, screen_h: i32, label_h: i32) -> i32 {
+    if sel_y >= label_h + 6 {
+        sel_y - label_h - 6
+    } else {
+        (sel_y + sel_h + 6).min((screen_h - label_h).max(0))
+    }
+}
+
 pub fn play_pause_label(is_current: bool, paused: bool) -> &'static str {
     if is_current && !paused {
         "Pause"
@@ -3529,7 +3542,14 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                                #[test]
+                                    #[test]
+    fn r271_capture_label_y() {
+        assert_eq!(capture_label_y(100, 200, 800, 20), 74);
+        assert_eq!(capture_label_y(0, 200, 800, 20), 206);
+        assert_eq!(capture_label_y(0, 790, 800, 20), 780);
+    }
+
+    #[test]
     fn r269_transport_labels() {
         assert_eq!(play_pause_label(true, false), "Pause");
         assert_eq!(play_pause_label(true, true), "Resume");

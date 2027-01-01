@@ -1718,12 +1718,20 @@ fn select_and_save(conn: &markhor_x11::Conn, screen: usize, theme: &LiveTheme, c
                 let _ = ctx.set_source_surface(&snap, 0.0, 0.0);
                 let _ = ctx.paint();
                 ctx.restore().unwrap();
-                markhor_render::set(&ctx, markhor_theme::Rgba::rgb("#0a84ff"));
+                // R271: accent outline (was hard-coded
+                // blue) + dimension pill in both modes.
+                let (fill, ink) = theme.theme.colors.accent_pair();
+                markhor_render::set(&ctx, fill);
                 ctx.set_line_width(2.0);
                 ctx.rectangle(rx as f64, ry as f64, rw as f64, rh as f64);
                 let _ = ctx.stroke();
-                if !window_mode {
-                    markhor_render::draw_text(&ctx, rx as f64, (ry - 8).max(12) as f64, &theme.metrics.font_family, theme.metrics.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ffffff"), &markhor_core::fmt_dimensions(rw.max(0) as u64, rh.max(0) as u64));
+                {
+                    let label = markhor_core::fmt_dimensions(rw.max(0) as u64, rh.max(0) as u64);
+                    let label_h = 20;
+                    let ly = markhor_appkit::capture_label_y(ry, rh, sh, label_h);
+                    let lw = markhor_render::text_ink(&ctx, &theme.metrics.font_family, theme.metrics.small_font_size, markhor_render::Weight::Semibold, &label).2 + 16.0;
+                    markhor_render::fill_rounded(&ctx, rx as f64, ly as f64, lw, label_h as f64, 10.0, fill);
+                    markhor_render::draw_text_box_vcenter(&ctx, rx as f64, ly as f64, lw, label_h as f64, &theme.metrics.font_family, theme.metrics.small_font_size, markhor_render::Weight::Semibold, ink, &label, true);
                 }
             }
         }
