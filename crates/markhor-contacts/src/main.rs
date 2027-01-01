@@ -2961,19 +2961,8 @@ impl Contacts {
                     {
                         continue;
                     }
-                    markhor_render::draw_text_box_vcenter(
-                        &ctx,
-                        ex as f64,
-                        fy as f64,
-                        lc.label_max as f64,
-                        m.field_height as f64,
-                        &m.font_family,
-                        m.font_size,
-                        markhor_render::Weight::Normal,
-                        t.colors.c(&t.colors.text_secondary),
-                        label,
-                        false,
-                    );
+                    markhor_appkit::draw_form_label_side(&ctx, ex as f64,
+                        fy as f64, lc.label_max as f64, label, &m, &t);
                     let placeholder = field_placeholder(fi);
                     // Draw into a scratch hit list, then
                     // register only the visible part.

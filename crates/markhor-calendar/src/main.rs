@@ -4121,19 +4121,8 @@ impl Cal {
         rows.push(("Notes", &ed.notes, "Notes", 5));
         rows.push(("Repeat until", &ed.until, "YYYY-MM-DD (optional)", 6));
         for (label, field, placeholder, idx) in rows {
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                lx as f64,
-                y as f64,
-                lc.label_max as f64,
-                28.0,
-                &m.font_family,
-                m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary),
-                label,
-                false,
-            );
+            markhor_appkit::draw_form_label_side(ctx, lx as f64, y as f64,
+                lc.label_max as f64, label, m, t);
             // Start/End share a row visually via narrower fields.
             // R182: date rows reserve the Pick… button inside.
             let width = if idx == 2 || idx == 3 { 110 }
@@ -4163,19 +4152,8 @@ impl Cal {
             y += pitch;
             if idx == 1 {
                 // All-day toggle (macOS switch) under the date.
-                markhor_render::draw_text_box_vcenter(
-                    ctx,
-                    lx as f64,
-                    y as f64,
-                    lc.label_max as f64,
-                    28.0,
-                    &m.font_family,
-                    m.font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    "All-day",
-                    false,
-                );
+                markhor_appkit::draw_form_label_side(ctx, lx as f64, y as f64,
+                    lc.label_max as f64, "All-day", m, t);
                 markhor_appkit::draw_switch(ctx, fx as f64, (y + 2) as f64,
                     if ed.all_day { 1.0 } else { 0.0 },
                     markhor_appkit::ControlState::default(), m, t);

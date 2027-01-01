@@ -1437,6 +1437,27 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R232 global form labels: side and top, one style
+/// each. Side labels (Calendar/Contacts editors) were
+/// hand-painted body Normal secondary vcentred in a
+/// literal 28px box in Calendar but field_height in
+/// Contacts; top labels (Mail account/compose) small
+/// Semibold secondary. One pair of painters: side =
+/// body Normal secondary centred on the field height,
+/// top = small Semibold secondary (section-header
+/// style) boxed to the field width.
+pub fn draw_form_label_side(ctx: &cairo::Context, x: f64, y: f64,
+                            max_w: f64, label: &str, m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box_vcenter(ctx, x, y, max_w.max(0.0),
+        m.field_height as f64, &m.font_family, m.font_size,
+        markhor_render::Weight::Normal,
+        t.colors.c(&t.colors.text_secondary), label, false);
+}
+pub fn draw_form_label_top(ctx: &cairo::Context, x: f64, y: f64,
+                           max_w: f64, label: &str, m: &Metrics, t: &Theme) {
+    draw_section_header(ctx, x, y, max_w, label, m, t);
+}
+
 /// R231 global sidebar count + count badge: one count
 /// system. Sidebar counts were plain small secondary
 /// text centred in drifting 32/34/40px boxes (Calendar,

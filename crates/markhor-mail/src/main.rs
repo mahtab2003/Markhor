@@ -839,9 +839,8 @@ impl App {
                 (col_x + (i % 2) as i32 * (field_w + gap), (i / 2) as i32)
             } else { (col_x, i as i32) };
             let mut y = top + intro_h + row * row_h;
-            markhor_render::draw_text_box(ctx, cx as f64, y as f64, field_w as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text_secondary), label, false);
+            markhor_appkit::draw_form_label_top(ctx, cx as f64, y as f64,
+                field_w as f64, label, m, t);
             y += label_h;
             let (val, cur) = self.fields.get(i).cloned().unwrap_or_default();
             let shown = if i == 5 { "\u{2022}".repeat(val.chars().count()) } else { val };
@@ -863,9 +862,8 @@ impl App {
         let labels = ["To", "Subject", "Message"];
         let mut y = top;
         for i in 0..3 {
-            markhor_render::draw_text_box(ctx, pad as f64, y as f64, col_w as f64,
-                &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text_secondary), labels[i], false);
+            markhor_appkit::draw_form_label_top(ctx, pad as f64, y as f64,
+                col_w as f64, labels[i], m, t);
             y += (m.small_font_size * m.line_height_factor).ceil() as i32 + m.spacing_xs;
             let (val, cur) = self.compose.get(i).cloned().unwrap_or_default();
             if i < 2 {
