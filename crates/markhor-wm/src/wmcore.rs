@@ -233,6 +233,21 @@ pub fn switcher_grid(n: usize, screen_w: i32, screen_h: i32) -> (i32, i32, i32) 
     }
 }
 
+/// R270 volume/brightness OSD geometry: card centred
+/// horizontally, sitting above the work-area bottom
+/// (Dock reserve included in work). Pure.
+pub fn osd_rect(work: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let (ax, ay, aw, ah) = work;
+    let (w, h) = (220u32.min(aw), 64u32.min(ah));
+    (ax + (aw as i32 - w as i32) / 2, ay + ah as i32 - h as i32 - 16, w, h)
+}
+
+/// R270 OSD segmented bar: filled segments of 16
+/// (macOS OSD style), pct clamped.
+pub fn osd_segments(pct: i32) -> usize {
+    ((pct.clamp(0, 100) as usize * 16 + 50) / 100).min(16)
+}
+
 /// R266 switcher grid step: Up/Down move a whole row
 /// (clamped, no wrap — grid navigation), Home/End jump
 /// to first/last. Left/Right/Tab keep wraparound step.
@@ -1177,6 +1192,11 @@ mod stage_tests {
         }
         // Ordinary counts keep the full-size cell.
         assert_eq!(switcher_grid(6, 1920, 1080), (6, 112, 104));
+        assert_eq!(osd_rect((0, 28, 1280, 744)), (530, 692, 220, 64));
+        assert_eq!(osd_segments(0), 0);
+        assert_eq!(osd_segments(50), 8);
+        assert_eq!(osd_segments(100), 16);
+        assert_eq!(osd_segments(140), 16);
         assert_eq!(switch_step_grid(1, 10, 4, 1), 5);
         assert_eq!(switch_step_grid(9, 10, 4, 1), 9);
         assert_eq!(switch_step_grid(1, 10, 4, -1), 0);

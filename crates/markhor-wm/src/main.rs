@@ -448,6 +448,8 @@ struct Wm {
     switcher: Option<Switcher>,
     /// R265 drag-to-edge tiling preview overlay.
     tile_preview: Option<(Window, &'static str)>,
+    /// R270 volume/brightness OSD overlay + shown-at.
+    osd: Option<(Window, std::time::Instant)>,
     /// Real modifier masks from the server's modifier map:
     /// (alt, super, numlock). Hard-coding Mod1/Mod4/Mod2 is
     /// how shortcuts silently die on a guest whose keymap
@@ -6101,6 +6103,69 @@ impl Wm {
         self.draw_switcher();
     }
 
+    /// R270: volume/brightness OSD card (media keys had
+    /// zero visual feedback). Auto-hides in the idle tick.
+    fn show_osd(&mut self, label: &str, pct: i32) {
+        if let Some((win, _)) = self.osd.take() {
+            let _ = self.conn.destroy_window(win);
+        }
+        let (x, y, w, h) = wmcore::osd_rect(self.workarea());
+        let Ok(win) = markhor_x11::create_argb_window_bg(
+            &self.conn, self.screen, self.root, x as i16, y as i16, w as u16, h as u16,
+            self.visual, self.colormap, EventMask::EXPOSURE, true,
+            0xff00_0000 | self.theme.theme.colors.surface_pixel(),
+        ) else { return };
+        if self.comp.is_none() {
+            markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w as i32, h as i32,
+                self.theme.metrics.window_radius + 6.0);
+        }
+        {
+            use x11rb::protocol::shape::{self, SK, SO};
+            let none: [Rectangle; 0] = [];
+            let _ = shape::rectangles(&self.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &none);
+        }
+        let _ = self.conn.map_window(win);
+        let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let mut surf = markhor_render::new_surface(w as i32, h as i32);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let base = t.colors.c(&t.colors.surface);
+            markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
+                m.window_radius + 6.0, if self.comp.is_some() { base.with_alpha(0.94) } else { base });
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
+                m.window_radius + 6.0, t.colors.c(&t.colors.border).with_alpha(0.8), 1.0);
+            markhor_render::draw_text_box_vcenter(&ctx, 0.0, 8.0, w as f64, 20.0,
+                &m.font_family, m.font_size, markhor_render::Weight::Semibold,
+                t.colors.c(&t.colors.text), label, true);
+            // Segmented bar (16 segments, macOS style).
+            let filled = wmcore::osd_segments(pct);
+            let seg_w = (w as f64 - 32.0 - 15.0 * 3.0) / 16.0;
+            for i in 0..16 {
+                let sx = 16.0 + i as f64 * (seg_w + 3.0);
+                let col = if i < filled {
+                    t.colors.c(&t.colors.text)
+                } else {
+                    t.colors.c(&t.colors.text).with_alpha(0.18)
+                };
+                markhor_render::fill_rounded(&ctx, sx, 38.0, seg_w, 8.0, 2.0, col);
+            }
+        }
+        markhor_render::present(&self.conn, win, &mut surf, 0, 0);
+        if let Some(c) = &mut self.comp { c.note_window(win); c.dirty = true; }
+        let _ = self.conn.flush();
+        self.osd = Some((win, std::time::Instant::now()));
+        println!("WM_OSD label={} pct={}", label, pct);
+    }
+
+    fn hide_osd(&mut self) {
+        if let Some((win, _)) = self.osd.take() {
+            let _ = self.conn.destroy_window(win);
+            let _ = self.conn.flush();
+        }
+    }
+
     /// R266: Up/Down/Home/End grid navigation.
     fn step_switcher_grid(&mut self, delta_rows: i32) {
         if let Some(sw) = &mut self.switcher {
@@ -6472,6 +6537,21 @@ impl Wm {
                     _ => Some(format!("playerctl={:?}", std::process::Command::new("playerctl").arg("stop").spawn().map(|_| ()))),
                 };
                 markhor_core::log("markhor-wm", &format!("MEDIA_KEY {} -> {}", a, note.unwrap_or_else(|| "no device".into())));
+                // R270: OSD feedback for volume/brightness.
+                match a {
+                    "media-volume-up" | "media-volume-down" => {
+                        if let Some(v) = hw::sound_volume() { self.show_osd("Volume", v); }
+                    }
+                    "media-mute" => {
+                        let v = hw::sound_volume().unwrap_or(0);
+                        self.show_osd(if hw::sound_muted() { "Muted" } else { "Volume" },
+                            if hw::sound_muted() { 0 } else { v });
+                    }
+                    "media-brightness-up" | "media-brightness-down" => {
+                        if let Some(v) = hw::brightness_pct() { self.show_osd("Brightness", v); }
+                    }
+                    _ => {}
+                }
             }
             // Owner item 25: free-form command bindings
             // ([[binding]] action="command:..."). Run via
@@ -6980,6 +7060,7 @@ fn main() {
         frame_draw_size: None,
         switcher: None,
         tile_preview: None,
+        osd: None,
         mod_masks: (8, 64, 16),
         saved_geo: load_saved_geo(),
         dock_reserve_cache: std::cell::RefCell::new(None),
@@ -7378,6 +7459,10 @@ fn main() {
         // (edge-triggered — the pointer must leave to re-arm).
         if wm.corner_poll.elapsed() >= std::time::Duration::from_millis(150) {
             wm.corner_poll = std::time::Instant::now();
+            // R270: OSD auto-hide after 1.2s.
+            if wm.osd.map(|(_, at)| at.elapsed() >= std::time::Duration::from_millis(1200)).unwrap_or(false) {
+                wm.hide_osd();
+            }
             let actions = {
                 let mut cache = wm.corner_cache.borrow_mut();
                 match &*cache {
