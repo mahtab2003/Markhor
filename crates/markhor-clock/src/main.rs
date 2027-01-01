@@ -1847,7 +1847,7 @@ impl Clock {
                 let _ = ctx.fill();
             }
             if self.tracker.state(&self.prev_hits, &format!("cityrow:{}", i)).hovered {
-                markhor_render::fill_rounded(ctx, 16.0, y as f64, (w - 32) as f64, 44.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
+                markhor_render::fill_rounded(ctx, 16.0, y as f64, (w - 32) as f64, 44.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
             }
             self.hits.push_kind(16, y, w - 32, 48, &format!("cityrow:{}", i), HitKind::Plain);
             let tz = c.tz.clone();
@@ -1893,7 +1893,7 @@ impl Clock {
                 markhor_render::draw_text_box_vcenter(ctx, (w - 190) as f64, y as f64, 140.0, 40.0, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &markhor_core::fmt_clock(ch, cm, None), false);
                 let rm = self.tracker.state(&self.prev_hits, &format!("city:remove:{}", i));
                 if rm.hovered || rm.pressed {
-                    markhor_render::fill_rounded(ctx, (w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if rm.pressed { 0.45 } else { 0.3 }));
+                    markhor_render::fill_rounded(ctx, (w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, markhor_appkit::hover_wash(rm, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));
                 }
                 if rm.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((w - 56) as f64, y as f64, 34.0, 34.0, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
                 markhor_render::draw_text_box_vcenter(ctx, (w - 52) as f64, y as f64, 26.0, 40.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
@@ -1972,7 +1972,7 @@ impl Clock {
         }
         for (i, a) in self.alarms.iter().enumerate().skip(self.alarm_scroll as usize) {
             if self.tracker.state(&self.prev_hits, &format!("alarmrow:{}", i)).hovered {
-                markhor_render::fill_rounded(ctx, 16.0, y as f64, (w - 32) as f64, 42.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
+                markhor_render::fill_rounded(ctx, 16.0, y as f64, (w - 32) as f64, 42.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
             }
             self.hits.push_kind(16, y, w - 32, 46, &format!("alarmrow:{}", i), HitKind::Plain);
             // v0.0.140: label x derives from the measured
@@ -2014,7 +2014,7 @@ impl Clock {
             self.hits.push(tx, y, 46, 28, &format!("alarm:toggle:{}", i));
             let rm = self.tracker.state(&self.prev_hits, &format!("alarm:remove:{}", i));
             if rm.hovered || rm.pressed {
-                markhor_render::fill_rounded(ctx, (w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if rm.pressed { 0.45 } else { 0.3 }));
+                markhor_render::fill_rounded(ctx, (w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, markhor_appkit::hover_wash(rm, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));
             }
             if rm.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((w - 70) as f64, y as f64, 34.0, 30.0, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry, rw, rh, rr, &m, &t); }
             markhor_render::draw_text_box_vcenter(ctx, (w - 66) as f64, (y + 2) as f64, 26.0, 34.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);

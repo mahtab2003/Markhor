@@ -1520,6 +1520,35 @@ pub fn stroke_focus_ring(
     markhor_render::stroke_rounded(ctx, x, y, w, h, radius, accent, 1.0);
 }
 
+/// R203 global hover/pressed wash: one selection-wash
+/// strength for every unselected row / icon button.
+/// Sites had drifted: Store rows 0.18, Store/Preview
+/// sidebar+thumbs 0.20 hover / 0.35 pressed, Clock rows
+/// 0.25, Clock remove + Calculator history 0.30 (0.45
+/// pressed), Photos toolbar hover 0.55 — stronger than
+/// a SELECTED sidebar row (0.40), so hover read as
+/// selection. Hover must stay visibly below selection,
+/// pressed between the two. Pure decision + colour.
+pub const HOVER_WASH_ALPHA: f64 = 0.20;
+pub const PRESSED_WASH_ALPHA: f64 = 0.35;
+
+pub fn hover_wash_alpha(state: ControlState) -> Option<f64> {
+    if state.disabled {
+        None
+    } else if state.pressed {
+        Some(PRESSED_WASH_ALPHA)
+    } else if state.hovered {
+        Some(HOVER_WASH_ALPHA)
+    } else {
+        None
+    }
+}
+
+pub fn hover_wash(state: ControlState, t: &Theme) -> Option<Rgba> {
+    hover_wash_alpha(state)
+        .map(|a| t.colors.c(&t.colors.selection).with_alpha(a))
+}
+
 fn tint(base: Rgba, over: Rgba, alpha: f64) -> Rgba {
     Rgba(
         base.0 + (over.0 - base.0) * alpha,
@@ -2252,6 +2281,18 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn hover_wash_below_selection_pressed_between() {
+        let sel = 0.40; // selected sidebar row wash
+        assert!(HOVER_WASH_ALPHA < PRESSED_WASH_ALPHA);
+        assert!(PRESSED_WASH_ALPHA < sel);
+        let st = |h, p, d| ControlState { hovered: h, pressed: p, disabled: d, focused: false };
+        assert_eq!(hover_wash_alpha(st(false, false, false)), None);
+        assert_eq!(hover_wash_alpha(st(true, false, false)), Some(HOVER_WASH_ALPHA));
+        assert_eq!(hover_wash_alpha(st(true, true, false)), Some(PRESSED_WASH_ALPHA));
+        assert_eq!(hover_wash_alpha(st(true, true, true)), None);
     }
 
     #[test]

@@ -2114,9 +2114,9 @@ impl Store {
                     // both at 0.4 read as two selections.
                     markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.62));
                 } else if st.hovered || st.pressed {
-                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
+                    markhor_render::fill_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, markhor_appkit::hover_wash(st, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));
                 }
-                if st.focused { markhor_render::stroke_rounded(&ctx, 8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                if st.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(8.0, ty as f64, (sw - 16) as f64, tab_h as f64, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(&ctx, rx, ry, rw, rh, rr, &m, &t); }
                 // 2026-12-30 substance pass: real counts as
                 // right-aligned badges (Installed/Updates),
                 // label stays clean instead of "Updates (3)".
@@ -2170,9 +2170,9 @@ impl Store {
                 if self.category == cat {
                     markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.25));
                 } else if st.hovered || st.pressed {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(if st.pressed { 0.35 } else { 0.2 }));
+                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, markhor_appkit::hover_wash(st, &t).unwrap_or_else(|| t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)));
                 }
-                if st.focused { markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width); }
+                if st.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(8.0, y as f64, (sw - 16) as f64, cat_row_h(&m) as f64, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(&ctx, rx, ry, rw, rh, rr, &m, &t); }
                 markhor_render::draw_text_box_vcenter(&ctx, 18.0, y as f64, (sw - 34) as f64, cat_row_h(&m) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 self.hits.push_kind(8, y, sw - 16, cat_row_h(&m), &format!("cat:{}", cat), HitKind::Plain);
                 y += cat_pitch(&m);
@@ -2278,12 +2278,12 @@ impl Store {
                 if sel {
                     markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.35));
                 } else if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).hovered {
-                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+                    markhor_render::fill_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
                 }
                 // R20: keyboard focus ring on the row itself
                 // (Tab/nav landed here invisibly before).
                 if self.tracker.state(&self.prev_hits, &format!("pkg:{}", p.name)).focused {
-                    markhor_render::stroke_rounded(&ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                    { let (rx, ry2, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(&ctx, rx, ry2, rw, rh, rr, &m, &t); }
                 }
                 if vi > skip {
                     markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.45));
@@ -2471,10 +2471,10 @@ impl Store {
                 continue;
             }
             if self.tracker.state(&self.prev_hits, &format!("app:{}", a.entry.id)).focused {
-                markhor_render::stroke_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                { let (rx, ry2, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry2, rw, rh, rr, &m, &t); }
             }
             if self.tracker.state(&self.prev_hits, &format!("app:{}", a.entry.id)).hovered {
-                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
             }
             self.icons.draw_icon_app(ctx, &a.icon, &a.name, "", px as f64, (ry + 6) as f64, 34.0);
             markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, ry as f64 + row_lines(m, row_h).0, pane_text_w(pw, 300) as f64, row_lines(m, row_h).1, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &a.name, false);
@@ -2550,10 +2550,10 @@ impl Store {
                 continue;
             }
             if self.tracker.state(&self.prev_hits, &format!("pkg:{}", u.name)).focused {
-                markhor_render::stroke_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.accent), m.focus_ring_width);
+                { let (rx, ry2, rw, rh, rr) = markhor_appkit::focus_ring_geom_r((px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, &m); markhor_appkit::stroke_focus_ring(ctx, rx, ry2, rw, rh, rr, &m, &t); }
             }
             if self.tracker.state(&self.prev_hits, &format!("pkg:{}", u.name)).hovered {
-                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.18));
+                markhor_render::fill_rounded(ctx, (px - 6) as f64, ry as f64, (pw + 12) as f64, (row_h - 6) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
             }
             self.icons.draw_icon(ctx, "application-software", &u.name, px as f64, (ry + 6) as f64, 34.0);
             markhor_render::draw_text_box_vcenter(ctx, (px + 46) as f64, ry as f64 + row_lines(&m, row_h).0, pane_text_w(pw, 190) as f64, row_lines(&m, row_h).1, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &u.name, false);

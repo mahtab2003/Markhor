@@ -3915,7 +3915,7 @@ impl Photos {
             let bg = if *active {
                 tool_fill
             } else if hovered {
-                t.colors.c(&t.colors.selection).with_alpha(0.55)
+                t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA)
             } else {
                 t.colors.c(&t.colors.surface)
             };

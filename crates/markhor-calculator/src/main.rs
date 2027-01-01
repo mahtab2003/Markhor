@@ -1681,7 +1681,7 @@ impl Calc {
                     .take(hist_visible_rows(h, &m) as usize).enumerate() {
                     let row_action = format!("hist:{}", n - 1 - self.hist_scroll as usize - k);
                     if self.tracker.state(&self.prev_hits, &row_action).hovered {
-                        markhor_render::fill_rounded(&ctx, (hx - 6) as f64, y as f64, (w - hx - 4) as f64, 24.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(0.3));
+                        markhor_render::fill_rounded(&ctx, (hx - 6) as f64, y as f64, (w - hx - 4) as f64, 24.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::HOVER_WASH_ALPHA));
                     }
                     markhor_render::draw_text_box(&ctx, hx as f64, y as f64, (w - hx - 16) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), line, false);
                     self.hits.push_kind(hx, y, w - hx - 16, 24, &row_action, HitKind::Plain);
