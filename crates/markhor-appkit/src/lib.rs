@@ -2114,7 +2114,16 @@ pub fn empty_state_w(
     // v0.0.31: stacked text advances by line_height + spacing
     // tokens, not guessed constants.
     let title_y = cy + 36.0 + m.spacing_md as f64;
-    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), title, true);
+    // R201 global empty-state hierarchy: the title is the
+    // one thing to read first, so it takes primary ink;
+    // only the hint stays secondary. Title+hint both
+    // secondary flattened every empty state (and Maps'
+    // bespoke card already used primary, so the desktop
+    // disagreed with itself). Applies to every
+    // empty_state_w/_fit caller (Calendar, Contacts,
+    // Fonts, Music, Notes, Photos, Player, Podcasts,
+    // Preview, Reminders, Store, VoiceMemos, Weather).
+    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, true);
     if !hint.is_empty() {
         // The hint wraps to two centred lines instead of being
         // ellipsised mid-word (the Voice Notes empty state
@@ -2182,7 +2191,8 @@ pub fn empty_state_fit(
         icons.draw_icon(ctx, icon, "", cx - icon_d / 2.0, y, icon_d);
     }
     let title_y = y + icon_d + m.spacing_md as f64;
-    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), title, true);
+    // R201: primary-ink title, as empty_state_w.
+    markhor_render::draw_text_box(ctx, cx - width / 2.0, title_y, width, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, true);
     if lines > 0 && !hint.is_empty() {
         markhor_render::draw_text_multiline(ctx, cx - width / 2.0, title_y + markhor_render::line_height(m, m.heading_font_size) + m.spacing_xs as f64, width, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, lines as i32, true);
     }
@@ -2226,6 +2236,23 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn empty_state_title_ink_outranks_hint() {
+        // R201: title primary, hint secondary — the
+        // measured gap must stay a real hierarchy in
+        // both themes (light 16.4 vs 5.0, dark 12.8
+        // vs 5.4 against surface at time of writing).
+        for mode in ["light", "dark"] {
+            let t = Theme::builtin(mode);
+            let title = markhor_theme::contrast_ratio(
+                &t.colors.text, &t.colors.surface);
+            let hint = markhor_theme::contrast_ratio(
+                &t.colors.text_secondary, &t.colors.surface);
+            assert!(title > hint * 2.0, "{mode} {title} {hint}");
+            assert!(hint >= 4.5, "{mode} hint {hint}");
+        }
     }
 
     #[test]

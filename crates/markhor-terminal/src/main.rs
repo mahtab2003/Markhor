@@ -712,6 +712,17 @@ impl App {
         ctx.rectangle(0.0, TAB_H as f64, w as f64, (h - TAB_H) as f64);
         let _ = ctx.fill();
         let (cw, ch) = self.cell_size();
+        // R201: glyph origin from measured ink, centred in
+        // the cell. The old fixed y+13 top-left put 13pt
+        // ink ~18px into a 17px cell, so text sat a row
+        // below its background/selection/cursor rects
+        // (cursor block floated above the prompt line).
+        let glyph_dy = {
+            let (_, ink_y, _, ink_h, _, _, _) = markhor_render::text_ink(
+                &ctx, &markhor_core::terminal_font_family(), 13.0,
+                markhor_render::Weight::Normal, "Ag");
+            (ch - ink_h) / 2.0 - ink_y
+        };
         if let Some(tab) = self.tabs.get(self.active) {
             let lines = self.view_lines(tab);
             let font = markhor_core::terminal_font_family();
@@ -761,7 +772,7 @@ impl App {
                     if run.trim().is_empty() { return; }
                     let mut col = rgb(style.0);
                     if style.2 { col = col.with_alpha(0.6); }
-                    markhor_render::draw_text(ctx, PAD as f64 + run_x as f64 * cw, y + 13.0,
+                    markhor_render::draw_text(ctx, PAD as f64 + run_x as f64 * cw, y + glyph_dy,
                         &font, 13.0,
                         if style.1 { markhor_render::Weight::Bold } else { markhor_render::Weight::Normal },
                         col, run);
