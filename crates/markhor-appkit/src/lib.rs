@@ -1771,6 +1771,23 @@ pub fn button_label_pad(w: i32, label_w: f64, inset: i32) -> f64 {
     (inset.max(0) as f64).min(room)
 }
 
+/// R219: label style for a button — glyph-only labels
+/// get the heading size semibold (icon optical size),
+/// text labels body size normal. Pure.
+pub fn button_label_style(label: &str, m: &Metrics)
+    -> (f64, markhor_render::Weight) {
+    let mut chars = label.chars();
+    let glyph = match (chars.next(), chars.next()) {
+        (Some(c), None) => !c.is_alphanumeric(),
+        _ => false,
+    };
+    if glyph {
+        (m.heading_font_size, markhor_render::Weight::Semibold)
+    } else {
+        (m.font_size, markhor_render::Weight::Normal)
+    }
+}
+
 pub fn button_state_inset(
     ctx: &cairo::Context,
     hits: &mut Hits,
@@ -1834,10 +1851,18 @@ pub fn button_state_inset(
     // ellipsised to an ellipsis in a wide-enough
     // button); labels that fit the inset box are
     // untouched.
-    let label_w = markhor_render::text_size(ctx, &m.font_family, m.font_size,
-        markhor_render::Weight::Normal, label).0;
+    // R219 global button icons: glyph-only buttons
+    // (‹ › + − × ⟲ ⟳ steppers/zoom/nav in Maps, Photos,
+    // Preview, Settings, sheets, Store) painted their
+    // glyph at body size/weight, so the icon read as a
+    // stray character in a wide button. One optical
+    // size: heading size, semibold — text labels keep
+    // body size/weight.
+    let (label_size, label_weight) = button_label_style(label, m);
+    let label_w = markhor_render::text_size(ctx, &m.font_family, label_size,
+        label_weight, label).0;
     let pad = button_label_pad(w, label_w, inset);
-    markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, m.font_size, markhor_render::Weight::Normal, fg, label, true);
+    markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, label_size, label_weight, fg, label, true);
     if state.disabled {
         hits.push_disabled(x, y, w, m.button_height, action);
     } else {
@@ -2768,6 +2793,17 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn button_label_style_glyph_vs_text() {
+        let m = Metrics::default();
+        for g in ["‹", "›", "+", "−", "×", "⟲"] {
+            assert_eq!(button_label_style(g, &m).0, m.heading_font_size, "{g}");
+        }
+        assert_eq!(button_label_style("Open", &m).0, m.font_size);
+        assert_eq!(button_label_style("1", &m).0, m.font_size);
+        assert_eq!(button_label_style("", &m).0, m.font_size);
     }
 
     #[test]
