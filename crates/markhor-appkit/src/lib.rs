@@ -1437,6 +1437,29 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R245 global choice button: one selectable button.
+/// Welcome (first-run) painted accent/surface fill with
+/// a full-border stroke ON the rect and Semibold label;
+/// greeter buttons/chips painted accent/background
+/// fill, no border, Normal label. One draw_choice_
+/// button: selected = accent pair, unselected = caller
+/// fill + inset border, Semibold centred label.
+pub fn draw_choice_button(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                          label: &str, selected: bool,
+                          unselected_fill: markhor_theme::Rgba,
+                          m: &Metrics, t: &Theme) {
+    let (fill, ink) = if selected { t.colors.accent_pair() }
+        else { (unselected_fill, t.colors.c(&t.colors.text)) };
+    markhor_render::fill_rounded(ctx, x, y, w, h, m.control_radius, fill);
+    if !selected {
+        markhor_render::stroke_rounded(ctx, x + 0.5, y + 0.5,
+            (w - 1.0).max(0.0), (h - 1.0).max(0.0), m.control_radius,
+            t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+    }
+    markhor_render::draw_text_box_vcenter(ctx, x, y, w, h, &m.font_family,
+        m.font_size, markhor_render::Weight::Semibold, ink, label, true);
+}
+
 /// R244 global login card paint: one card for lock and
 /// greeter. Lock card stroked border 0.7 ON its rect;
 /// greeter card had no border and literal radii (24

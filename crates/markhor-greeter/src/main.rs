@@ -520,16 +520,9 @@ impl Ui {
                 let x = inner_x + col * (chip_w + m.spacing_sm);
                 let y = y + row * (m.field_height + m.spacing_sm);
                 let selected = *selected;
-                markhor_render::fill_rounded(&ctx, x as f64, y as f64,
-                    chip_w as f64, m.field_height as f64, m.control_radius,
-                    if selected { t.colors.accent_pair().0 }
-                    else { t.colors.c(&t.colors.background) });
-                markhor_render::draw_text_box_vcenter(&ctx, x as f64, y as f64,
-                    chip_w as f64, m.field_height as f64, &m.font_family,
-                    m.font_size, markhor_render::Weight::Normal,
-                    if selected { t.colors.accent_pair().1 }
-                    else { t.colors.c(&t.colors.text) },
-                    label, true);
+                markhor_appkit::draw_choice_button(&ctx, x as f64, y as f64,
+                    chip_w as f64, m.field_height as f64, label, selected,
+                    t.colors.c(&t.colors.background), m, t);
                 self.hits.push((x, y, chip_w, m.field_height, action.clone()));
             }
             y += chip_rows as i32 * (m.field_height + m.spacing_sm)
@@ -641,16 +634,9 @@ impl Ui {
               label: &str, primary: bool) {
         // Phase 6: filled_pair, not raw accent + readable_on
         // (dark accent #409cff gave black ink on blue).
-        markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64,
-            m.button_height as f64, m.control_radius,
-            if primary { t.colors.accent_pair().0 }
-            else { t.colors.c(&t.colors.background) });
-        markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
-            w as f64, m.button_height as f64, &m.font_family, m.font_size,
-            markhor_render::Weight::Normal,
-            if primary { t.colors.accent_pair().1 }
-            else { t.colors.c(&t.colors.text) },
-            label, true);
+        markhor_appkit::draw_choice_button(ctx, x as f64, y as f64,
+            w as f64, m.button_height as f64, label, primary,
+            t.colors.c(&t.colors.background), m, t);
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<String> {

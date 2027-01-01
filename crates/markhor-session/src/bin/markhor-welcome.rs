@@ -84,9 +84,8 @@ impl Ui {
             3, true);
         y += if compact { 50 } else { 64 };
         // Appearance
-        markhor_render::draw_text_box(&ctx, pad as f64, y as f64, inner_w as f64,
-            &m.font_family, m.font_size, markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text), "Appearance", false);
+        markhor_appkit::draw_section_header(&ctx, pad as f64, y as f64,
+            inner_w as f64, "Appearance", m, t);
         y += 30;
         let modes = [("Light", "light"), ("Dark", "dark"), ("Auto", "auto")];
         let bw = (inner_w - 2 * m.spacing_sm) / 3;
@@ -98,9 +97,8 @@ impl Ui {
         }
         y += 40 + if compact { 10 } else { m.spacing_lg.max(16) };
         // Lock timing
-        markhor_render::draw_text_box(&ctx, pad as f64, y as f64, inner_w as f64,
-            &m.font_family, m.font_size, markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text), "Lock screen after idle", false);
+        markhor_appkit::draw_section_header(&ctx, pad as f64, y as f64,
+            inner_w as f64, "Lock screen after idle", m, t);
         y += 30;
         let bw4 = (inner_w - 3 * m.spacing_sm) / 4;
         for (i, (label, _)) in LOCK_CHOICES.iter().enumerate() {
@@ -131,19 +129,9 @@ impl Ui {
     fn button(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics,
               t: &markhor_theme::Theme, x: i32, y: i32, w: i32, h: i32,
               label: &str, primary: bool) {
-        markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h as f64,
-            m.control_radius,
-            if primary { t.colors.accent_pair().0 }
-            else { t.colors.c(&t.colors.surface) });
-        if !primary {
-            markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64,
-                h as f64, m.control_radius, t.colors.c(&t.colors.border), 1.0);
-        }
-        markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
-            w as f64, h as f64, &m.font_family, m.font_size,
-            markhor_render::Weight::Semibold,
-            if primary { t.colors.accent_pair().1 }
-            else { t.colors.c(&t.colors.text) }, label, true);
+        markhor_appkit::draw_choice_button(ctx, x as f64, y as f64,
+            w as f64, h as f64, label, primary,
+            t.colors.c(&t.colors.surface), m, t);
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<String> {
