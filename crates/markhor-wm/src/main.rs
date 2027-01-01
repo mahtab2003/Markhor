@@ -3291,7 +3291,9 @@ impl Wm {
                         let col = if active {
                             cols[i]
                         } else {
-                            t.colors.c(&t.colors.text_secondary).with_alpha(0.45)
+                            // R222: inactive dim = disabled token.
+                            t.colors.c(&t.colors.text_secondary)
+                                .with_alpha(m.disabled_alpha)
                         };
                         markhor_render::set(ctx, col);
                         if square_btn {
@@ -4850,7 +4852,11 @@ impl Wm {
         } else { 0 };
         for (slot, &btn) in order.iter().enumerate() {
             let cx = origin + m.traffic_margin + d / 2 + slot as i32 * (d + m.traffic_gap);
-            if (fx - cx).abs() <= d / 2 + 2 && (fy - self.titlebar() / 2).abs() <= d / 2 + 2 {
+            // R222: hit target fills the pitch / titlebar
+            // height (was diameter+4 = 16px): neighbouring
+            // targets meet but never overlap.
+            if (fx - cx).abs() * 2 <= d + m.traffic_gap
+                && (fy - self.titlebar() / 2).abs() * 2 <= self.titlebar() {
                 return Some(btn);
             }
         }

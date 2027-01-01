@@ -9582,14 +9582,21 @@ let mut bx = x;
                 markhor_render::stroke_rounded(ctx, px as f64, vy as f64,
                     pw as f64, 30.0, 8.0,
                     t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                // R222: preview matches the WM titlebar —
+                // custom control colours win, gap is the
+                // traffic_gap token (was literal 8).
+                let pick = |custom: &str, theme: &str| {
+                    if custom.trim().is_empty() { t.colors.c(theme) }
+                    else { t.colors.c(custom.trim()) }
+                };
                 let cols: Vec<(&str, Rgba)> = order.split(',')
                     .map(|id| (id.trim(), match id.trim() {
-                        "close" => t.colors.c(&t.colors.traffic_close),
-                        "minimise" => t.colors.c(&t.colors.traffic_min),
-                        _ => t.colors.c(&t.colors.traffic_max),
+                        "close" => pick(&m.window_control_close_color, &t.colors.traffic_close),
+                        "minimise" => pick(&m.window_control_min_color, &t.colors.traffic_min),
+                        _ => pick(&m.window_control_max_color, &t.colors.traffic_max),
                     })).collect();
                 let d = m.traffic_diameter.max(10) as f64;
-                let gap = 8.0;
+                let gap = m.traffic_gap.max(0) as f64;
                 let total = cols.len() as f64 * d
                     + (cols.len().saturating_sub(1)) as f64 * gap;
                 let mut bx = if side == "right" {
