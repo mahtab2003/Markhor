@@ -727,6 +727,49 @@ pub fn draw_text_box_vcenter(ctx: &Context, x: f64, box_y: f64, w: f64, box_h: f
     pangocairo::functions::show_layout(ctx, &layout);
 }
 
+/// R256 global search highlighting: byte range of the
+/// first case-insensitive `query` match in `text`, or
+/// None. Filtered lists (Notes, Contacts, Fonts) showed
+/// matches with no mark of WHY they matched — Spotlight/
+/// Finder highlight the matched run. Pure.
+pub fn search_match_range(text: &str, query: &str) -> Option<(usize, usize)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let start = lower.find(&q)?;
+    // Byte offsets in the lowercased string match the
+    // original for the scripts these lists carry; guard
+    // char boundaries so a fold-expanding char (İ) can
+    // never slice mid-char.
+    let end = start + q.len();
+    if text.is_char_boundary(start) && text.is_char_boundary(end.min(text.len())) {
+        Some((start, end.min(text.len())))
+    } else {
+        None
+    }
+}
+
+/// draw_text_box_vcenter with the search-match run
+/// highlighted behind the ink (accent wash). No match,
+/// empty query, or text that would ellipsise (match may
+/// be cut) paints exactly as draw_text_box_vcenter.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_box_vcenter_highlighted(ctx: &Context, x: f64, box_y: f64, w: f64, box_h: f64, family: &str, size: f64, weight: Weight, color: Rgba, highlight: Rgba, text: &str, query: &str) {
+    if let Some((a, b)) = search_match_range(text, query) {
+        let (full_w, _) = text_size(ctx, family, size, weight, text);
+        if (full_w as f64) <= w {
+            let (pre_w, _) = text_size(ctx, family, size, weight, &text[..a]);
+            let (match_w, _) = text_size(ctx, family, size, weight, &text[a..b]);
+            let pad = 2.0;
+            fill_rounded(ctx, x + pre_w as f64 - pad, box_y + 2.0,
+                match_w as f64 + pad * 2.0, (box_h - 4.0).max(4.0), 3.0, highlight);
+        }
+    }
+    draw_text_box_vcenter(ctx, x, box_y, w, box_h, family, size, weight, color, text, false);
+}
+
 /// v0.0.31 shared text/row geometry. Every list, sidebar, menu
 /// and control row in the shell lays out through these helpers
 /// (tokens in markhor-theme Metrics) instead of per-app constants —
@@ -5067,6 +5110,15 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+        #[test]
+    fn r256_search_match_range() {
+        assert_eq!(search_match_range("Friday Shopping", "shop"), Some((7, 11)));
+        assert_eq!(search_match_range("Friday", "FRI"), Some((0, 3)));
+        assert_eq!(search_match_range("Friday", ""), None);
+        assert_eq!(search_match_range("Friday", "zzz"), None);
+        assert_eq!(search_match_range("Café", "fé"), Some((2, 5)));
+    }
 
     #[test]
     fn r251_draw_text_box_ellipsises_to_box() {

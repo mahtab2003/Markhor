@@ -2658,7 +2658,7 @@ impl Contacts {
                     t.colors.c(&t.colors.text_secondary)
                 };
                 let tx = (m.spacing_md + av + m.spacing_sm) as f64;
-                markhor_render::draw_text_box_vcenter(
+                markhor_render::draw_text_box_vcenter_highlighted(
                     &ctx,
                     tx,
                     (y + 2) as f64,
@@ -2668,8 +2668,9 @@ impl Contacts {
                     m.font_size,
                     markhor_render::Weight::Semibold,
                     col,
+                    t.colors.c(&t.colors.accent).with_alpha(0.35),
                     &c.display_name(self.store.sort_last),
-                    false,
+                    &self.query.text,
                 );
                 let subline = if !c.org.is_empty() {
                     c.org.clone()

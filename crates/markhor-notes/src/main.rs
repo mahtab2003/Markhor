@@ -2828,7 +2828,7 @@ impl Notes {
                     let _ = ctx.fill();
                 }
                 let tx = if note.pinned { 28 } else { 20 };
-                markhor_render::draw_text_box_vcenter(
+                markhor_render::draw_text_box_vcenter_highlighted(
                     &ctx,
                     tx as f64,
                     (y + m.spacing_sm) as f64,
@@ -2838,8 +2838,9 @@ impl Notes {
                     m.font_size,
                     markhor_render::Weight::Semibold,
                     t.colors.c(&t.colors.text),
+                    t.colors.c(&t.colors.accent).with_alpha(0.35),
                     &note.title,
-                    false,
+                    &self.query.text,
                 );
                 let dt = markhor_appkit::civil_from_days((note.mtime / 86400) as i64);
                 let folder_tag = note

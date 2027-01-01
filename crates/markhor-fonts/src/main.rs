@@ -1041,7 +1041,7 @@ impl Fonts {
                     (false, true, false) => format!("{} (user)", fam.name),
                     (false, false, false) => fam.name.clone(),
                 };
-                markhor_render::draw_text_box_vcenter(&ctx, 16.0, (ry - 4) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &fam.name, m.font_size, markhor_render::Weight::Normal, col, &label, false);
+                markhor_render::draw_text_box_vcenter_highlighted(&ctx, 16.0, (ry - 4) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &fam.name, m.font_size, markhor_render::Weight::Normal, col, t.colors.c(&t.colors.accent).with_alpha(0.35), &label, &self.f_search);
                 self.hits.push(8, ry - 4, pane_text_w(sw, 16), m.list_row_height - 4, &format!("fam:{}", i));
                 ry += row_h;
             }
