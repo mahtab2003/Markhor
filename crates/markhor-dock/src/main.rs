@@ -3105,8 +3105,8 @@ impl Dock {
                 }
             }
             2 => {
-                markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(comp_off)));
-                markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.radius_sm, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+                markhor_appkit::draw_popup_card(ctx, 0.0, 0.0, w as f64,
+                    h as f64, m.radius_sm, m.popup_card_alpha(comp_off), &t);
             }
             _ => {
                 let mut fo = cairo::FontOptions::new().unwrap();

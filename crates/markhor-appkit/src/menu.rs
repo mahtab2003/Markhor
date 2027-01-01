@@ -794,9 +794,8 @@ impl ContextMenu {
                     markhor_render::fill_rounded(ctx, 0.0, 0.0, crate::SCROLLBAR_THUMB_W, thumb_h as f64, crate::SCROLLBAR_THUMB_W / 2.0, t.colors.c(&t.colors.text_secondary).with_alpha(crate::SCROLLBAR_THUMB_ALPHA));
                 }
                 2 => {
-                    let card_alpha = m.popup_card_alpha(mg == 0);
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(card_alpha));
-                    markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+                    crate::draw_popup_card(ctx, 0.0, 0.0, w as f64, h as f64,
+                        m.menu_radius, m.popup_card_alpha(mg == 0), &t);
                 }
                 _ => {
                     let i = (id - 100) as usize;

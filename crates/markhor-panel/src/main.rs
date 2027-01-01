@@ -2545,8 +2545,8 @@ impl Panel {
                     // r100fix1: shared popup alpha (mac-like
                     // translucent comp-on, solid comp-off);
                     // was 0.97, which read as opaque.
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(mg == 0)));
-                    markhor_render::stroke_rounded(ctx, 0.0, 0.0, w as f64, h as f64, m.menu_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+                    markhor_appkit::draw_popup_card(ctx, 0.0, 0.0, w as f64,
+                        h as f64, m.menu_radius, m.popup_card_alpha(mg == 0), &t);
                 }
                 _ => {
                     let i = (id - 100) as usize;
@@ -2556,11 +2556,10 @@ impl Panel {
                     // top; paint in card coords.
                     if item.label == "-" {
                         ctx.translate(0.0, -(item_clip[i] as f64));
-                        markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
-                        ctx.rectangle(m.menu_padding_x as f64,
+                        markhor_appkit::draw_hairline_h(ctx,
+                            m.menu_padding_x as f64,
                             iy as f64 + (m.menu_separator_height / 2) as f64,
-                            (w - 2 * m.menu_padding_x.max(0)) as f64, 1.0);
-                        let _ = ctx.fill();
+                            (w - 2 * m.menu_padding_x.max(0)) as f64, &t);
                         return;
                     }
                     ctx.translate(0.0, -(item_clip[i] as f64));

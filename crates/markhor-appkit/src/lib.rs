@@ -1437,6 +1437,22 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R238 global menu/popup card paint: one fill and
+/// border. Context menus (appkit), panel dropdowns and
+/// the Dock label card each hand-painted menu_background
+/// at popup alpha with a border 0.5 stroke ON the card
+/// rect (half the 1px outside the fill, cf R217 cards).
+/// One draw_popup_card: fill at the caller's radius,
+/// stroke inset 0.5px inside the card.
+pub fn draw_popup_card(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                       radius: f64, alpha: f64, t: &Theme) {
+    markhor_render::fill_rounded(ctx, x, y, w, h, radius,
+        t.colors.c(&t.colors.menu_background).with_alpha(alpha));
+    markhor_render::stroke_rounded(ctx, x + 0.5, y + 0.5,
+        (w - 1.0).max(0.0), (h - 1.0).max(0.0), radius,
+        t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+}
+
 /// R237 global column header + sort indicator: one
 /// table header. Files painted its list header twice
 /// (scene + legacy painters, small Semibold secondary
