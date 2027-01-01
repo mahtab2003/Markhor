@@ -1028,6 +1028,14 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R279 global password mask: one dot per character,
+/// capped at 32 so a long passphrase cannot overflow
+/// the field (Lock capped, Greeter/Portal did not).
+pub const PASSWORD_MASK_MAX: usize = 32;
+pub fn password_mask(text: &str) -> String {
+    "\u{2022}".repeat(text.chars().count().min(PASSWORD_MASK_MAX))
+}
+
 /// R277: "January 2027" month title, one spelling.
 pub fn fmt_month_year(y: i32, m: u32) -> String {
     format!("{} {}", MONTHS[(m.clamp(1, 12) - 1) as usize], y)
@@ -3583,6 +3591,13 @@ mod tests {
     }
 
             #[test]
+    fn r279_password_mask_capped() {
+        assert_eq!(password_mask("abc").chars().count(), 3);
+        assert_eq!(password_mask(&"x".repeat(80)).chars().count(), 32);
+        assert_eq!(password_mask(""), "");
+    }
+
+    #[test]
     fn r277_fmt_date_long_one_spelling() {
         let d = Date { y: 2027, m: 1, d: 1 };
         assert_eq!(fmt_date_long(&d), "Friday 1 January 2027");

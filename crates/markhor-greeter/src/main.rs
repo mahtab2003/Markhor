@@ -542,7 +542,7 @@ impl Ui {
             _ => ("Password".to_string(), true),
         };
         let shown = if secret {
-            "•".repeat(self.state.entry.chars().count())
+            markhor_appkit::password_mask(&self.state.entry)
         } else {
             self.state.entry.clone()
         };

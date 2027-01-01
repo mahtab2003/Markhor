@@ -412,7 +412,7 @@ impl Lock {
         let clock_family = c.clock_family(&m.font_family).to_string();
         let clock_weight = markhor_render::login_weight(&c.clock_weight);
         let initial: String = self.display.chars().next().unwrap_or('?').to_uppercase().collect();
-        let dots = "•".repeat(self.entry.chars().count().min(32));
+        let dots = markhor_appkit::password_mask(&self.entry);
         let shown = if dots.is_empty() { if self.caps { "Password".into() } else { "Enter Password".to_string() } } else { dots };
         let scratch = markhor_render::new_surface(4, 4);
         let sctx = cairo::Context::new(&scratch).unwrap();

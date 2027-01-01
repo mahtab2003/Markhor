@@ -103,7 +103,7 @@ impl PasswordSheet {
         let shown = if self.show {
             self.value.clone()
         } else {
-            "•".repeat(self.value.chars().count())
+            markhor_appkit::password_mask(&self.value)
         };
         // Masked cursor: text_field slices by byte, the
         // bullet is 3 bytes — scale the char count.
@@ -111,7 +111,7 @@ impl PasswordSheet {
             self.cursor
         } else {
             self.value[..self.cursor.min(self.value.len())]
-                .chars().count() * "•".len()
+                .chars().count().min(markhor_appkit::PASSWORD_MASK_MAX) * "•".len()
         };
         markhor_appkit::text_field(ctx, &mut self.hits, x, y, cw - 84,
             &shown, shown_cursor, true, "Password", "pw:field", m, t);
