@@ -3565,22 +3565,22 @@ impl Photos {
         let mut y = 44;
         let lib_active = self.filter.is_none() && self.album_view.is_none() && !self.fav_view && !self.trash_view;
         if lib_active {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+            markhor_appkit::draw_sidebar_row_bubble(ctx, sw, y, m.sidebar_row_height, m, t);
         }
-        markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "All Photos", false);
-        self.hits.push(8, y, pane_text_w(sw, 16), 32, "filter:all");
+        markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, m).label_x, y as f64, lines.sidebar_row_max, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), "All Photos", false);
+        self.hits.push(8, y, pane_text_w(sw, 16), m.sidebar_row_height, "filter:all");
         y += m.comfortable_row_height;
         if self.fav_view {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+            markhor_appkit::draw_sidebar_row_bubble(ctx, sw, y, m.sidebar_row_height, m, t);
         }
-        markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("★ Favourites ({})", self.favourites.len()), false);
-        self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:favourites");
+        markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, m).label_x, y as f64, lines.sidebar_row_max, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("★ Favourites ({})", self.favourites.len()), false);
+        self.hits.push(8, y, pane_text_w(sw, 16), m.sidebar_row_height, "view:favourites");
         y += m.comfortable_row_height;
         if self.trash_view {
-            markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+            markhor_appkit::draw_sidebar_row_bubble(ctx, sw, y, m.sidebar_row_height, m, t);
         }
-        markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, lines.sidebar_row_max, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
-        self.hits.push(8, y, pane_text_w(sw, 16), 32, "view:trash");
+        markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, m).label_x, y as f64, lines.sidebar_row_max, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("Recently Deleted ({})", self.trash_count), false);
+        self.hits.push(8, y, pane_text_w(sw, 16), m.sidebar_row_height, "view:trash");
         y += m.spacing_3xl.max(0);
         markhor_render::draw_text_box(ctx, 16.0, y as f64, lines.sidebar_head_max, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Albums", false);
         y += m.spacing_xl;
@@ -3624,9 +3624,9 @@ impl Photos {
                 continue;
             }
             if self.album_view == Some(i) {
-                markhor_render::fill_rounded(ctx, 8.0, ry as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                markhor_appkit::draw_sidebar_row_bubble(ctx, sw, ry, m.sidebar_row_height, m, t);
             }
-            markhor_render::draw_text_box_vcenter(ctx, 20.0, ry as f64, pane_text_w(sw, 38) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", a.name, a.photos.len()), false);
+            markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, ry, m.sidebar_row_height, m).label_x, ry as f64, pane_text_w(sw, 38) as f64, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", a.name, a.photos.len()), false);
             // Partially visible row hits clamp to the
             // viewport, so a clipped row never steals
             // clicks from the sections above/below.
@@ -3648,10 +3648,10 @@ impl Photos {
         for f in &self.folders {
             let active = self.filter.as_ref() == Some(f) && self.album_view.is_none() && !self.fav_view;
             if active {
-                markhor_render::fill_rounded(ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                markhor_appkit::draw_sidebar_row_bubble(ctx, sw, y, m.sidebar_row_height, m, t);
             }
             let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.to_string_lossy().to_string());
-            markhor_render::draw_text_box_vcenter(ctx, 20.0, y as f64, pane_text_w(sw, 38) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &name, false);
+            markhor_render::draw_text_box_vcenter(ctx, markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, m).label_x, y as f64, pane_text_w(sw, 38) as f64, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &name, false);
             self.hits.push(8, y, pane_text_w(sw, 16), 32, &format!("filter:{}", f.to_string_lossy()));
             y += m.comfortable_row_height;
         }

@@ -3005,11 +3005,12 @@ impl Music {
             let mut y = 44;
             let visible_songs = self.library.iter().filter(|p| !self.hidden.contains(p)).count();
             for (browse, label) in [(0u8, format!("Songs ({})", visible_songs)), (1, "Albums".to_string()), (2, "Artists".to_string())] {
+                let row_g = markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, &m);
                 if self.view.is_none() && self.browse == browse {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                    markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, m.sidebar_row_height, &m, &t);
                 }
-                markhor_render::draw_text_box_vcenter(&ctx, 20.0, y as f64, side.browse_max_w, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
-                self.hits.push(8, y, pane_text_w(sw, 16), 32, &format!("browse:{}", browse));
+                markhor_render::draw_text_box_vcenter(&ctx, row_g.label_x, y as f64, side.browse_max_w, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                self.hits.push(row_g.bubble_x as i32, y, row_g.bubble_w as i32, m.sidebar_row_height, &format!("browse:{}", browse));
                 y += m.comfortable_row_height;
             }
             y += 6;
@@ -3025,11 +3026,12 @@ impl Music {
                 .min(self.playlists.len().saturating_sub(layout.pl_visible));
             let sub_visible = layout.pl_visible;
             for (i, p) in self.playlists.iter().enumerate().skip(sub_off).take(sub_visible) {
+                let row_g = markhor_appkit::sidebar_row_geom(sw, y, m.sidebar_row_height, &m);
                 if self.view == Some(i) {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, pane_text_w(sw, 16) as f64, 32.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                    markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, m.sidebar_row_height, &m, &t);
                 }
-                markhor_render::draw_text_box_vcenter(&ctx, 20.0, y as f64, pane_text_w(sw, 72) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", p.name, p.tracks.len()), false);
-                self.hits.push(8, y, pane_text_w(sw, 60), 32, &format!("view:pl:{}", i));
+                markhor_render::draw_text_box_vcenter(&ctx, row_g.label_x, y as f64, pane_text_w(sw, 72) as f64, m.sidebar_row_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{} ({})", p.name, p.tracks.len()), false);
+                self.hits.push(row_g.bubble_x as i32, y, pane_text_w(sw, 60), m.sidebar_row_height, &format!("view:pl:{}", i));
                 // + adds the selected library track to this playlist.
                 if self.selected.is_some() && self.view.is_none() {
                     markhor_render::draw_text_box_vcenter(&ctx, (sw - 40) as f64, y as f64, 26.0, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.accent), "+", true);

@@ -6881,7 +6881,7 @@ impl Files {
                 }
                 let active = !self.in_trash && self.tag_filter.is_none() && self.smart_active.is_none() && path == self.dir;
                 if active {
-                    markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                    markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                 }
                 if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", label)).unwrap_or(false)).unwrap_or(false) {
                     markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6928,7 +6928,7 @@ impl Files {
                         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
                         let active = !self.in_trash && path == self.dir;
                         if active {
-                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                            markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                         }
                         if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", path.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                             markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6965,7 +6965,7 @@ impl Files {
                     if y + pitch > sg.top && y < sg.top + sg.view_h {
                         let active = self.smart_active.as_deref() == Some(def.name.as_str());
                         if active {
-                            markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                            markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                         }
                         self.icons.draw_icon(&ctx, "folder", &def.name, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                         markhor_render::draw_text_box_vcenter(&ctx, 48.0, y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &def.name, false);
@@ -6981,7 +6981,7 @@ impl Files {
             {
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
                     if self.in_trash {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                        markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("place:{}", TRASH_PLACE)).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -6996,7 +6996,7 @@ impl Files {
                 if y + pitch > sg.top && y < sg.top + sg.view_h {
                     let active = !self.in_trash && mp == self.dir;
                     if active {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                        markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, row_h, m, t);
                     }
                     if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", mp.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                         markhor_render::stroke_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.accent), 2.0);
@@ -7018,7 +7018,7 @@ impl Files {
                 if y + sidebar_tag_pitch(m) > sg.top && y < sg.top + sg.view_h {
                     let active = self.tag_filter.as_deref() == Some(tag);
                     if active {
-                        markhor_render::fill_rounded(&ctx, 8.0, y as f64, (sw - 16) as f64, 28.0, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                        markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y, 28, m, t);
                     }
                     markhor_render::set(&ctx, tag_color(tag));
                     ctx.arc(28.0, (y + 14) as f64, 6.0, 0.0, std::f64::consts::TAU);
@@ -7036,10 +7036,10 @@ impl Files {
                     &ctx,
                     sg.track_x as f64,
                     sg.thumb_y as f64,
-                    6.0,
+                    markhor_appkit::SCROLLBAR_THUMB_W,
                     sg.thumb_h as f64,
-                    m.radius_xs,
-                    t.colors.c(&t.colors.text_secondary).with_alpha(0.7),
+                    markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
+                    t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA),
                 );
             }
     }

@@ -1010,9 +1010,9 @@ impl Fonts {
             let dis_n = self.families.iter().filter(|f| f.disabled).count();
             for (coll, label) in [(0u8, format!("All Fonts ({})", self.families.len())), (1, format!("User Fonts ({})", user_n)), (2, format!("System Fonts ({})", self.families.len() - user_n)), (3, format!("Favourites ({})", fav_n)), (4, format!("Disabled ({})", dis_n))] {
                 if self.collection == coll {
-                    markhor_render::fill_rounded(&ctx, 8.0, (y - COLLECTION_PILL_OFFSET) as f64, pane_text_w(sw, 16) as f64, (m.list_row_height - 4) as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                    markhor_appkit::draw_sidebar_row_bubble(&ctx, sw, y - COLLECTION_PILL_OFFSET, m.list_row_height - 4, &m, &t);
                 }
-                markhor_render::draw_text_box_vcenter(&ctx, 16.0, (y - COLLECTION_PILL_OFFSET) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
+                markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_row_geom(sw, y, m.list_row_height - 4, &m).label_x, (y - COLLECTION_PILL_OFFSET) as f64, pane_text_w(sw, 28) as f64, (m.list_row_height - 4) as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                 self.hits.push(8, y - COLLECTION_PILL_OFFSET, pane_text_w(sw, 16), m.list_row_height - 4, &format!("collection:{}", coll));
                 y += m.list_row_height;
             }

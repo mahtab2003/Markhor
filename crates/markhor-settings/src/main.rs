@@ -7904,7 +7904,7 @@ impl Settings {
                 let (sel_fill, sel_ink) = t.colors.accent_pair();
                 if self.page == pid {
                     // §4.1 selected row radius 6.
-                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.radius_sm, sel_fill);
+                    markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, sel_fill);
                 }
                 // v0.0.235 rail: icon centred, label
                 // hidden (bubble/hit unchanged).

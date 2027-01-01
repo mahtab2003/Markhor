@@ -1545,6 +1545,51 @@ pub const PRESSED_WASH_ALPHA: f64 = 0.35;
 /// keeps its own value.
 pub const SELECTED_WASH_ALPHA: f64 = 0.40;
 
+/// R215 global sidebar row geometry: one bubble inset
+/// and label inset for every sidebar. Selected bubbles
+/// were hand-placed per app (x=8 / width sidebar-16 /
+/// height a literal 32 in Music+Photos, list_row_height
+/// in Files, list_row_height-4 in Fonts) and labels sat
+/// at x=16 (Fonts), 18 (Weather) or 20 (Music/Photos),
+/// so the same sidebar row aligned differently per app
+/// and ignored the sidebar_row_height / spacing tokens
+/// at large text. One geometry: bubble inset spacing_sm,
+/// label inset selection_padding_x inside the bubble
+/// (aligns with the x=16 section headings), selected
+/// wash + selection_radius. Callers keep their row
+/// height/pitch and hit actions; heights that were a
+/// literal 32 now pass m.sidebar_row_height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarRowGeom {
+    pub bubble_x: f64,
+    pub bubble_y: f64,
+    pub bubble_w: f64,
+    pub bubble_h: f64,
+    pub label_x: f64,
+}
+
+pub fn sidebar_row_geom(sidebar_w: i32, y: i32, h: i32, m: &Metrics) -> SidebarRowGeom {
+    let inset = m.spacing_sm.max(0) as f64;
+    SidebarRowGeom {
+        bubble_x: inset,
+        bubble_y: y as f64,
+        bubble_w: (sidebar_w as f64 - 2.0 * inset).max(0.0),
+        bubble_h: h.max(0) as f64,
+        label_x: inset + m.selection_padding_x.max(0) as f64,
+    }
+}
+
+pub fn draw_sidebar_row_bubble(
+    ctx: &cairo::Context, sidebar_w: i32, y: i32, h: i32,
+    m: &Metrics, t: &Theme,
+) -> SidebarRowGeom {
+    let g = sidebar_row_geom(sidebar_w, y, h, m);
+    markhor_render::fill_rounded(ctx, g.bubble_x, g.bubble_y,
+        g.bubble_w, g.bubble_h, m.selection_radius,
+        t.colors.c(&t.colors.selection).with_alpha(SELECTED_WASH_ALPHA));
+    g
+}
+
 pub fn hover_wash_alpha(state: ControlState) -> Option<f64> {
     if state.disabled {
         None
@@ -2669,6 +2714,19 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn sidebar_row_geom_one_inset_and_label() {
+        let m = Metrics::default();
+        let g = sidebar_row_geom(220, 44, m.sidebar_row_height, &m);
+        assert_eq!(g.bubble_x, m.spacing_sm as f64);
+        assert_eq!(g.bubble_w, 220.0 - 2.0 * m.spacing_sm as f64);
+        assert_eq!(g.bubble_h, m.sidebar_row_height as f64);
+        // Label aligns with section headings (x=16 default).
+        assert_eq!(g.label_x, 16.0);
+        // Narrow sidebar never paints negative width.
+        assert_eq!(sidebar_row_geom(10, 0, 32, &m).bubble_w, 0.0);
     }
 
     #[test]
