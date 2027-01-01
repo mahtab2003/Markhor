@@ -1028,6 +1028,15 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R282 global zoom spelling: scale -> "100%". Whole
+/// percent at/above 10%, one decimal below (fit-to-page
+/// on a huge image read "0%" with {:.0} in Preview and
+/// Photos). Corrupt scale reads 0%.
+pub fn fmt_zoom(scale: f64) -> String {
+    let pct = if scale.is_finite() { (scale * 100.0).clamp(0.0, 100_000.0) } else { 0.0 };
+    if pct < 10.0 && pct > 0.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
+}
+
 /// R281 global index-of-total: "Page 3 of 12" one
 /// spelling, grouped numbers, index clamped inside
 /// the total (a stale idx past the end read "13 of 12").
@@ -3612,6 +3621,13 @@ mod tests {
     }
 
             #[test]
+    fn r282_fmt_zoom_spelling() {
+        assert_eq!(fmt_zoom(1.0), "100%");
+        assert_eq!(fmt_zoom(0.004), "0.4%");
+        assert_eq!(fmt_zoom(f64::NAN), "0%");
+    }
+
+    #[test]
     fn r281_fmt_index_of_clamped_grouped() {
         assert_eq!(fmt_index_of("Page", 2, 12), "Page 3 of 12");
         assert_eq!(fmt_index_of("", 0, 1234), "1 of 1,234");

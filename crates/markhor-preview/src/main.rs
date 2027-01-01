@@ -623,7 +623,7 @@ fn info_line(idx: usize, total: usize, is_pdf: bool, dims: Option<(i32, i32)>, s
     }
     if scale > 0.0 {
         let mode = if zoom == 0.0 { " (Fit)" } else if zoom == 1.0 { " (Actual Size)" } else { "" };
-        parts.push(format!("{:.0}%{}", scale * 100.0, mode));
+        parts.push(format!("{}{}", markhor_appkit::fmt_zoom(scale), mode));
     }
     if bytes > 0 {
         parts.push(markhor_core::names::fmt_storage_bytes(bytes)); // R252/R255

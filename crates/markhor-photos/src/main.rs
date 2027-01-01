@@ -3898,7 +3898,7 @@ impl Photos {
         // painting over the title on narrow windows.
         let count = format!("{}{}", markhor_appkit::fmt_index_of("", idx, self.photos.len()), if self.slideshow { " · slideshow" } else { "" });
         let (count_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &count);
-        let zoom_text = format!("Zoom {:.0}%", if self.actual_size { 100.0 } else { self.zoom * 100.0 });
+        let zoom_text = format!("Zoom {}", markhor_appkit::fmt_zoom(if self.actual_size { 1.0 } else { self.zoom }));
         let (zoom_w, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &zoom_text);
         let lines = self.lines_geometry(ctx, m, count_w.ceil() as i32, zoom_w.ceil() as i32);
         markhor_render::fill_rounded(ctx, 16.0, TB_Y as f64, lines.back_w as f64, TB_BTN as f64, m.control_radius, t.colors.c(&t.colors.surface));
