@@ -2981,14 +2981,11 @@ impl Player {
                     // Scrub tooltip: target time above the knob.
                     if self.seek_drag.is_some() {
                         let label = fmt_t(shown_pos);
-                        let tw = 64.0;
+                        let (tw, th) = markhor_appkit::tooltip_size(&ctx, &label, &m);
                         let tx = (kx - tw / 2.0).clamp(l.bar_x as f64 + 4.0,
-                            (l.bar_x + l.bar_w) as f64 - tw - 4.0);
-                        markhor_render::fill_rounded(&ctx, tx, (l.bar_y - 34) as f64, tw, 26.0, 8.0,
-                            markhor_theme::Rgba(0.10, 0.10, 0.12, 0.94));
-                        markhor_render::draw_text_box_vcenter(&ctx, tx, (l.bar_y - 34) as f64,
-                            tw, 26.0, &m.font_family, m.small_font_size,
-                            markhor_render::Weight::Semibold, ink, &label, true);
+                            ((l.bar_x + l.bar_w) as f64 - tw - 4.0).max(l.bar_x as f64 + 4.0));
+                        markhor_appkit::draw_tooltip_on_dark(&ctx, tx,
+                            l.bar_y as f64 - th - 8.0, &label, &m, &t);
                     }
                 }
                 if self.source.is_some() {

@@ -2986,13 +2986,13 @@ impl Dock {
         let gen = self.theme.generation;
         let mut surf0 = markhor_render::new_surface(4, 4);
         let ctx0 = cairo::Context::new(&surf0).unwrap();
-        let (tw, th) = markhor_render::text_size(&ctx0, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, text);
+        let (tw, _th) = markhor_render::text_size(&ctx0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, text);
         drop(ctx0);
         let _ = &mut surf0;
-        // v0.0.31: 12 px padding each side (was 10, and the
-        // text x was hard-coded to 10 so it only centred when
-        // the measured width rounded kindly).
-        let (w, h) = (tw as i32 + 24, th as i32 + 12);
+        // R207: shared tooltip geometry (was small+1pt
+        // with 12px pads, its own size family).
+        let (tw2, th2) = markhor_appkit::tooltip_geom(tw, &m);
+        let (w, h) = (tw2.ceil() as i32, th2.ceil() as i32);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let thick = self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height;
         let (label_x, y) = match self.pos() {
@@ -3056,7 +3056,7 @@ impl Dock {
             markhor_render::clear_window_shape(&self.conn, win);
         }
         let wallpaper: Option<std::path::PathBuf> = None;
-        let text_w = ((tw.ceil() as i32) + 2 * m.spacing_sm).clamp(1, w);
+        let text_w = ((tw.ceil() as i32) + 2 * m.spacing_md).clamp(1, w);
         let text_x = (w - text_w) / 2;
         let ver = |tag: &str, extra: &dyn Fn(&mut VersionBuilder)| -> u64 {
             let mut v = VersionBuilder::new();
@@ -3105,7 +3105,7 @@ impl Dock {
                 let mut fo = cairo::FontOptions::new().unwrap();
                 fo.set_antialias(cairo::Antialias::Gray);
                 ctx.set_font_options(&fo);
-                markhor_render::draw_text_vcenter(ctx, (text_w as f64 - tw) / 2.0, 0.0, h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &text);
+                markhor_render::draw_text_vcenter(ctx, (text_w as f64 - tw) / 2.0, 0.0, h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &text);
             }
         };
         self.label_scene.frame(&self.conn, win, w, h, &specs, painter);

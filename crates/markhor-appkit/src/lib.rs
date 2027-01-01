@@ -1765,6 +1765,57 @@ pub fn volume_slider_w(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, vo
     hits.push_kind(x, y, w, m.button_height, "volume", HitKind::DividerV);
 }
 
+/// R207 global tooltip: one geometry + card for every
+/// hover/scrub label. Sites had drifted: Dock label
+/// small+1pt, 12px pads, menu_background at popup alpha,
+/// radius_sm, border 0.5; Photos toolbar small, 10px
+/// pads, opaque surface, control_radius, border 0.9,
+/// fixed 26px height; Player scrub fixed 64x26,
+/// hard-coded near-black fill, radius 8, semibold.
+/// One measured size (small font, spacing_md side pads,
+/// height from the real line box + spacing_xs top/bottom,
+/// 26px floor at default text) and one card paint;
+/// draw_tooltip_on_dark is the same card inverted for
+/// dark stages (Player), ink pair from theme tokens
+/// instead of a hard-coded colour.
+pub fn tooltip_geom(text_w: f64, m: &Metrics) -> (f64, f64) {
+    let w = text_w.max(0.0) + 2.0 * m.spacing_md.max(0) as f64;
+    let h = (text_line_px(m.small_font_size, m.line_height_factor)
+        + 2 * m.spacing_xs.max(0)) as f64;
+    (w, h.max(26.0))
+}
+
+pub fn tooltip_size(ctx: &cairo::Context, text: &str, m: &Metrics) -> (f64, f64) {
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Normal, text);
+    tooltip_geom(tw, m)
+}
+
+/// Paint a tooltip card with its top-left at (x, y),
+/// sized by tooltip_size. Returns (w, h).
+pub fn draw_tooltip(ctx: &cairo::Context, x: f64, y: f64, text: &str, m: &Metrics, t: &Theme) -> (f64, f64) {
+    let (w, h) = tooltip_size(ctx, text, m);
+    markhor_render::fill_rounded(ctx, x, y, w, h, m.radius_sm,
+        t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(false)));
+    markhor_render::stroke_rounded(ctx, x, y, w, h, m.radius_sm,
+        t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+    markhor_render::draw_text_box_vcenter(ctx, x, y, w, h, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Normal,
+        t.colors.c(&t.colors.text), text, true);
+    (w, h)
+}
+
+/// Same tooltip, inverted pair for dark stages.
+pub fn draw_tooltip_on_dark(ctx: &cairo::Context, x: f64, y: f64, text: &str, m: &Metrics, t: &Theme) -> (f64, f64) {
+    let (w, h) = tooltip_size(ctx, text, m);
+    markhor_render::fill_rounded(ctx, x, y, w, h, m.radius_sm,
+        t.colors.c(&t.colors.text).with_alpha(0.94));
+    markhor_render::draw_text_box_vcenter(ctx, x, y, w, h, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.surface), text, true);
+    (w, h)
+}
+
 /// R36: the one scrollbar-thumb alpha. Sites had drifted
 /// to 0.45 (menus/panel), 0.5, 0.7 (most apps) and 0.75
 /// (gutter family): text_secondary blended at 0.7 over the
@@ -2315,6 +2366,19 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn tooltip_geom_measured_pads_and_floor() {
+        let m = Metrics::default();
+        let (w, h) = tooltip_geom(40.0, &m);
+        assert_eq!(w, 40.0 + 2.0 * m.spacing_md as f64);
+        assert_eq!(h, 26.0);
+        // Large text grows the card, never clips.
+        let mut big = Metrics::default();
+        big.small_font_size = 18.0;
+        assert!(tooltip_geom(40.0, &big).1 > 26.0);
+        assert_eq!(tooltip_geom(-5.0, &m).0, 2.0 * m.spacing_md as f64);
     }
 
     #[test]

@@ -4165,13 +4165,10 @@ impl Photos {
         if let (Some(tip_action), Some((px, py))) = (self.hover_tip.clone(), self.tracker.pointer) {
             for (bx, _icon, action, tip, _active) in viewer_toolbar(w, lines.tb_btn, lines.tb_gap, fav, self.edit_open, self.show_info, self.slideshow) {
                 if action == tip_action && px >= bx && px < bx + lines.tb_btn && py >= TB_Y && py < TB_Y + TB_BTN {
-                    let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &tip);
-                    let tip_w = tw + 20.0;
+                    let (tip_w, _tip_h) = markhor_appkit::tooltip_size(ctx, &tip, m);
                     let tip_x = (bx as f64 + lines.tb_btn as f64 / 2.0 - tip_w / 2.0).clamp(8.0, (w as f64 - tip_w - 8.0).max(8.0));
                     let tip_y = TB_Y as f64 + TB_BTN as f64 + 8.0;
-                    markhor_render::fill_rounded(ctx, tip_x, tip_y, tip_w, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
-                    markhor_render::stroke_rounded(ctx, tip_x, tip_y, tip_w, 26.0, m.control_radius, t.colors.c(&t.colors.border).with_alpha(0.9), 1.0);
-                    markhor_render::draw_text_box_vcenter(ctx, tip_x, tip_y, tip_w, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &tip, true);
+                    markhor_appkit::draw_tooltip(ctx, tip_x, tip_y, &tip, m, t);
                 }
             }
         }
