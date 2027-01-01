@@ -1503,19 +1503,9 @@ impl OpenPanel {
                     t.colors.c(&t.colors.background)
                 },
             );
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                (r.0 + m.spacing_sm) as f64,
-                r.1 as f64,
-                (r.2 - 4 - 2 * m.spacing_sm) as f64,
-                r.3 as f64,
-                &m.font_family,
-                m.font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text),
-                &label,
-                false,
-            );
+            crate::draw_crumb_label(ctx, (r.0 + m.spacing_sm) as f64,
+                r.1 as f64, (r.2 - 4 - 2 * m.spacing_sm) as f64,
+                r.3 as f64, &label, active, m, t);
         }
         for (r, label, active) in [
             (geom.view_grid, "Grid", self.view == View::Grid),

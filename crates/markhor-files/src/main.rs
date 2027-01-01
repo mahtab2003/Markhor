@@ -7257,13 +7257,13 @@ impl Files {
                     let is_last = i + 1 == comps.len();
                     // Ancestor crumbs muted, current folder
                     // full ink (macOS path bar hierarchy).
-                    let ink = if is_last { t.colors.c(&t.colors.text) } else { t.colors.c(&t.colors.text_secondary) };
-                    markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, crumb_max, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, ink, label, false);
+                    markhor_appkit::draw_crumb_label(&ctx, bx as f64, 10.0,
+                        crumb_max, 24.0, label, is_last, &m, &t);
                     self.hits.push(Hit { x: bx, y: 10, w: shown_w + 6, h: 24,
                         action: if is_last { "path-edit".into() } else { format!("crumb:{}", acc) } });
                     bx += shown_w + 4;
                     if !is_last {
-                        markhor_render::draw_text_box_vcenter(&ctx, bx as f64, 10.0, 10.0, 24.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(0.7), "\u{203a}", true);
+                        markhor_appkit::draw_crumb_chevron(&ctx, bx as f64, 10.0, 24.0, &m, &t);
                         bx += m.spacing_md;
                     }
                 }

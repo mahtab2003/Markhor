@@ -1437,6 +1437,31 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R235 global breadcrumb label + chevron: one path
+/// hierarchy. Files crumbs were Semibold with ancestor
+/// secondary / current primary ink and a secondary 0.7
+/// chevron; the open/save panel crumbs were Normal
+/// primary ink for every segment, so the same path read
+/// flat there and hierarchical in Files. One painter
+/// pair: Semibold, current = primary, ancestor =
+/// secondary, chevron secondary.
+pub fn draw_crumb_label(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
+                        h: f64, label: &str, current: bool,
+                        m: &Metrics, t: &Theme) {
+    let ink = if current { t.colors.c(&t.colors.text) }
+              else { t.colors.c(&t.colors.text_secondary) };
+    markhor_render::draw_text_box_vcenter(ctx, x, y, max_w.max(0.0), h,
+        &m.font_family, m.font_size, markhor_render::Weight::Semibold,
+        ink, label, false);
+}
+pub fn draw_crumb_chevron(ctx: &cairo::Context, x: f64, y: f64, h: f64,
+                          m: &Metrics, t: &Theme) {
+    markhor_render::draw_text_box_vcenter(ctx, x, y, 10.0, h,
+        &m.font_family, m.font_size, markhor_render::Weight::Normal,
+        t.colors.c(&t.colors.text_secondary).with_alpha(0.7),
+        "\u{203a}", true);
+}
+
 /// R234 global modal card geometry + scrim. Music
 /// playlist and Player URL modals duplicated the same
 /// card maths (pad 20, title +16, field +56, footer
