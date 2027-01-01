@@ -1211,8 +1211,7 @@ impl Memos {
                     markhor_render::draw_text_box(&ctx, 40.0, y as f64 + dur_dy(&m) as f64, rg.dur_max as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_dur(memo.dur), false);
                     let is_playing = self.playing.is_some() && self.playing_idx == Some(i);
                     markhor_appkit::button(&ctx, &mut self.hits, rg.play_x, y + 9, rg.play_w,
-                        if is_playing && !self.play_paused { "Pause" }
-                        else if is_playing { "Resume" } else { "Play" },
+                        markhor_appkit::play_pause_label(is_playing, self.play_paused),
                         is_playing, &format!("play:{}", i), &m, &t);
                     markhor_appkit::button(&ctx, &mut self.hits, rg.del_x, y + 9, rg.del_w, "Delete", false, &format!("del:{}", i), &m, &t);
                     y += list_row_pitch(&m);

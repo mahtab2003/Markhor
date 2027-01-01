@@ -3373,7 +3373,7 @@ impl Music {
             let idle = markhor_appkit::ControlState {
                 disabled: self.player.current.is_none(), ..Default::default() };
             markhor_appkit::button_state(&ctx, &mut self.hits, bx, ty, lines.prev_w, "|‹", false, "prev", idle, &m, &t);
-            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" }, self.player.current.is_some() || self.selected.is_some() || !self.library.is_empty(), "playpause", idle, &m, &t); // R53 replayable
+            markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + m.spacing_sm, ty, lines.play_w, markhor_appkit::play_pause_glyph(self.player.current.is_some() && !self.player.paused), self.player.current.is_some() || self.selected.is_some() || !self.library.is_empty(), "playpause", idle, &m, &t); // R53 replayable
             markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + 2 * m.spacing_sm, ty, lines.next_w, "›|", false, "next", idle, &m, &t);
             markhor_appkit::button_state(&ctx, &mut self.hits, bx + lines.prev_w + lines.play_w + lines.next_w + 3 * m.spacing_sm, ty, lines.stop_w, "Stop", false, "stop", idle, &m, &t);
             // v0.0.146: the row follows the derived
@@ -3592,7 +3592,7 @@ impl Music {
         let cx = w / 2;
         markhor_appkit::button(ctx, &mut self.hits, cx - 150, cy, 64, "|‹", false, "prev", m, t);
         markhor_appkit::button(ctx, &mut self.hits, cx - 72, cy, 72,
-            if self.player.current.is_some() && !self.player.paused { "❚❚" } else { "▶" },
+            markhor_appkit::play_pause_glyph(self.player.current.is_some() && !self.player.paused),
             true, "playpause", m, t);
         markhor_appkit::button(ctx, &mut self.hits, cx + 14, cy, 64, "›|", false, "next", m, t);
         markhor_appkit::button(ctx, &mut self.hits, cx + 92, cy, 76, "Close", false, "np:full", m, t);

@@ -3746,7 +3746,7 @@ impl Player {
         use markhor_appkit::MenuItem;
         let mut items = Vec::new();
         if self.source.is_some() {
-            items.push(MenuItem::new(if self.paused { "Play" } else { "Pause" }, "ctx:playpause"));
+            items.push(MenuItem::new(markhor_appkit::play_pause_label(true, self.paused), "ctx:playpause"));
             items.push(MenuItem::new("Stop", "ctx:stop"));
             items.push(MenuItem::new("Next", "ctx:next"));
             items.push(MenuItem::new("Previous", "ctx:prev"));

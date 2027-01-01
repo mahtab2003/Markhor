@@ -2254,7 +2254,7 @@ impl Pods {
                             t.colors.c(&t.colors.accent));
                     }
                     self.hits.push(ex - 8, ey - 4, pane_text_w(w - ex, 12), m.card_row_height - 16, &format!("eprow:{}", i));
-                    markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, if is_current && !self.player.paused { "Pause" } else { "Play" }, true, &format!("play:{}", i), &m, &t); // R65 play-first: episode Play is the primary action
+                    markhor_appkit::button(&ctx, &mut self.hits, play_x, ey, play_w, markhor_appkit::play_pause_label(is_current, self.player.paused), true, &format!("play:{}", i), &m, &t); // R65 play-first: episode Play is the primary action
                     ey += list_row_pitch(&m);
                     if ey > h - LIST_BOTTOM_GAP {
                         break;
@@ -2358,7 +2358,7 @@ impl Pods {
             // option) — replay last episode when idle.
             let can_replay = idle && self.last_episode.is_some();
             let dis_play = markhor_appkit::ControlState { disabled: idle && !can_replay, ..Default::default() };
-            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else if self.player.paused { "Resume" } else { "Pause" }, can_replay || !idle, "pause", dis_play, &m, &t); // R65 transport is primary
+            markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else { markhor_appkit::play_pause_label(true, self.player.paused) }, can_replay || !idle, "pause", dis_play, &m, &t); // R65 transport is primary
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", dis, &m, &t);
             if !self.player.backend {
                 markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_appkit::error_ink(&t), "No player backend — install ffmpeg (ffplay) for playback", false);

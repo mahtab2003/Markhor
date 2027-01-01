@@ -1540,6 +1540,25 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// first grids: Sat=5, Sun=6). Weekend day numbers read
 /// secondary in every month grid (Calendar, widget,
 /// date picker) unless today/selected.
+/// R269 global media transport labels: one spelling
+/// for play/pause/resume across Music glyphs, Player
+/// menu, Podcasts and Voice Memos (was Play/Pause/
+/// Resume hand-picked per app).
+pub fn play_pause_label(is_current: bool, paused: bool) -> &'static str {
+    if is_current && !paused {
+        "Pause"
+    } else if is_current {
+        "Resume"
+    } else {
+        "Play"
+    }
+}
+
+/// R269 transport glyph pair (Music buttons).
+pub fn play_pause_glyph(playing: bool) -> &'static str {
+    if playing { "\u{275a}\u{275a}" } else { "\u{25b6}" }
+}
+
 pub fn is_weekend_col(col: i32) -> bool {
     col == 5 || col == 6
 }
@@ -3510,7 +3529,16 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                            #[test]
+                                #[test]
+    fn r269_transport_labels() {
+        assert_eq!(play_pause_label(true, false), "Pause");
+        assert_eq!(play_pause_label(true, true), "Resume");
+        assert_eq!(play_pause_label(false, false), "Play");
+        assert_eq!(play_pause_glyph(true), "\u{275a}\u{275a}");
+        assert_eq!(play_pause_glyph(false), "\u{25b6}");
+    }
+
+    #[test]
     fn r268_weekend_cols() {
         assert!(!is_weekend_col(0) && !is_weekend_col(4));
         assert!(is_weekend_col(5) && is_weekend_col(6));
