@@ -1011,6 +1011,37 @@ pub fn fmt_date(d: &Date) -> String {
     format!("{:04}-{:02}-{:02}", d.y, d.m, d.d)
 }
 
+/// R253 global relative day: one spelling for "when" —
+/// Today / Yesterday / Tomorrow, weekday name within the
+/// coming week (macOS Reminders/Calendar), ISO date
+/// beyond that. Reminders said "Today" or raw ISO,
+/// Calendar notifications always raw ISO, Files groups
+/// had no Yesterday at all.
+pub fn relative_day_label(d: &Date, today: &Date) -> String {
+    let diff = days_from_civil(d.y, d.m, d.d)
+        - days_from_civil(today.y, today.m, today.d);
+    match diff {
+        0 => "Today".into(),
+        -1 => "Yesterday".into(),
+        1 => "Tomorrow".into(),
+        2..=6 => WEEKDAYS[weekday(d.y, d.m, d.d)].into(),
+        _ => fmt_date(d),
+    }
+}
+
+/// R253: Files date-group bucket for an mtime age in
+/// seconds. Future mtimes (clock skew, copied files)
+/// read Today, never a negative-age fallthrough.
+pub fn relative_age_group(age_secs: i64) -> &'static str {
+    match age_secs {
+        i64::MIN..86_400 => "Today",
+        86_400..172_800 => "Yesterday",
+        172_800..604_800 => "Previous 7 Days",
+        604_800..2_592_000 => "Previous 30 Days",
+        _ => "Earlier",
+    }
+}
+
 pub fn fmt_time(h: u32, mi: u32) -> String {
     format!("{:02}:{:02}", h, mi)
 }
@@ -3347,6 +3378,21 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+        #[test]
+    fn r253_relative_day_and_age_group() {
+        let today = Date { y: 2027, m: 1, d: 2 }; // Saturday
+        let d = |day| Date { y: 2027, m: 1, d: day };
+        assert_eq!(relative_day_label(&d(2), &today), "Today");
+        assert_eq!(relative_day_label(&d(1), &today), "Yesterday");
+        assert_eq!(relative_day_label(&d(3), &today), "Tomorrow");
+        assert_eq!(relative_day_label(&d(4), &today), "Monday");
+        assert_eq!(relative_day_label(&d(20), &today), "2027-01-20");
+        assert_eq!(relative_age_group(-3600), "Today");
+        assert_eq!(relative_age_group(90_000), "Yesterday");
+        assert_eq!(relative_age_group(300_000), "Previous 7 Days");
+        assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
     #[test]

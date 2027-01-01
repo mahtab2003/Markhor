@@ -562,11 +562,9 @@ fn fire_due(lists: &[RemList], items: &mut Vec<Reminder>) -> usize {
         }
         if let Some(due) = r.due {
             if markhor_appkit::to_epoch_min(&due) <= now_min {
-                let when = if due.date == now.date {
-                    format!("today {}", fmt_time(due.h, due.mi))
-                } else {
-                    format!("{} {}", fmt_date(&due.date), fmt_time(due.h, due.mi))
-                };
+                let when = format!("{} {}",
+                    markhor_appkit::relative_day_label(&due.date, &now.date).to_lowercase(),
+                    fmt_time(due.h, due.mi));
                 let body = if r.notes.is_empty() {
                     format!("Due {} · {}", when, r.list)
                 } else {
@@ -2576,11 +2574,9 @@ impl Rem {
                 let sub = parts.join(" \u{b7} ");
                 if let Some(due) = r.due {
                     let overdue = !r.done && markhor_appkit::to_epoch_min(&due) < now_min;
-                    let label = if due.date == today {
-                        format!("Today {}", fmt_time(due.h, due.mi))
-                    } else {
-                        format!("{} {}", fmt_date(&due.date), fmt_time(due.h, due.mi))
-                    };
+                    let label = format!("{} {}",
+                        markhor_appkit::relative_day_label(&due.date, &today),
+                        fmt_time(due.h, due.mi));
                     let col2 = if overdue {
                         swatch_rgba("red")
                     } else {

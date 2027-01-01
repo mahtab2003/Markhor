@@ -351,21 +351,21 @@ fn fire_reminders(calendars: &[CalList], events: &mut Vec<CalEvent>) -> usize {
             if fire_min <= now_min && now_min <= occ_min + 60 && e.notified_for != key {
                 let body = if e.all_day {
                     if e.location.is_empty() {
-                        format!("{} · All-day", fmt_date(&d))
+                        format!("{} · All-day", markhor_appkit::relative_day_label(&d, &now.date))
                     } else {
-                        format!("{} · All-day · {}", fmt_date(&d), e.location)
+                        format!("{} · All-day · {}", markhor_appkit::relative_day_label(&d, &now.date), e.location)
                     }
                 } else if e.location.is_empty() {
                     format!(
                         "{} {}–{}",
-                        fmt_date(&d),
+                        markhor_appkit::relative_day_label(&d, &now.date),
                         fmt_time(e.start.0, e.start.1),
                         fmt_time(e.end.0, e.end.1)
                     )
                 } else {
                     format!(
                         "{} {} · {}",
-                        fmt_date(&d),
+                        markhor_appkit::relative_day_label(&d, &now.date),
                         fmt_time(e.start.0, e.start.1),
                         e.location
                     )

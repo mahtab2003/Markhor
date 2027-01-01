@@ -10104,16 +10104,7 @@ impl Files {
             }
             Some(GroupKey::Date) => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                let age = now - e.mtime;
-                if age < 86_400 {
-                    "Today".into()
-                } else if age < 7 * 86_400 {
-                    "Previous 7 Days".into()
-                } else if age < 30 * 86_400 {
-                    "Previous 30 Days".into()
-                } else {
-                    "Earlier".into()
-                }
+                markhor_appkit::relative_age_group(now - e.mtime).into()
             }
             None => String::new(),
         }
