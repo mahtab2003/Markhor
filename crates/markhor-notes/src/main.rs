@@ -3327,23 +3327,8 @@ impl Notes {
                             // Checkmark on the accent: filled
                             // pair, not raw accent + white.
                             let (box_fill, box_ink) = t.colors.accent_pair();
-                            ctx.new_path();
-                            ctx.arc(bx2 + 7.5, by2 + 7.5, 7.5, 0.0, std::f64::consts::TAU);
-                            markhor_render::set(&ctx, box_fill);
-                            let _ = ctx.fill();
-                            markhor_render::draw_text_box_vcenter(
-                                &ctx,
-                                bx2,
-                                by2,
-                                15.0,
-                                15.0,
-                                &m.font_family,
-                                10.0,
-                                markhor_render::Weight::Bold,
-                                box_ink,
-                                "✓",
-                                true,
-                            );
+                            markhor_appkit::draw_check_disc(&ctx, bx2 + 7.5,
+                                by2 + 7.5, 15.0, box_fill, box_ink, &m);
                         }
                         self.hits
                             .push(ex - 4, ly as i32, 24, line_h(&m) as i32, &format!("check:{}", start));

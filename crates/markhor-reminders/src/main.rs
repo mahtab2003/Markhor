@@ -2497,31 +2497,18 @@ impl Rem {
                 let col = self.list_colour(&r.list);
                 let (box_fill, box_ink) =
                     markhor_theme::filled_pair(self.list_colour_hex(&r.list));
-                ctx.new_path();
-                ctx.arc(
-                    (px + 12) as f64,
-                    (iy + 10) as f64,
-                    10.0,
-                    0.0,
-                    std::f64::consts::TAU,
-                );
                 if r.done {
-                    markhor_render::set(&ctx, box_fill);
-                    let _ = ctx.fill();
-                    markhor_render::draw_text_box_vcenter(
-                        &ctx,
-                        (px + 2) as f64,
-                        iy as f64,
-                        20.0,
-                        20.0,
-                        &m.font_family,
-                        m.caption_font_size,
-                        markhor_render::Weight::Bold,
-                        box_ink,
-                        "✓",
-                        true,
-                    );
+                    markhor_appkit::draw_check_disc(&ctx, (px + 12) as f64,
+                        (iy + 10) as f64, 20.0, box_fill, box_ink, &m);
                 } else {
+                    ctx.new_path();
+                    ctx.arc(
+                        (px + 12) as f64,
+                        (iy + 10) as f64,
+                        10.0,
+                        0.0,
+                        std::f64::consts::TAU,
+                    );
                     markhor_render::set(&ctx, col);
                     ctx.set_line_width(1.6);
                     let _ = ctx.stroke();

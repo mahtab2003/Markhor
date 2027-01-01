@@ -1437,6 +1437,26 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R242 global check disc: one filled check. Notes
+/// (15px disc, check 10 Bold), Reminders (20px disc,
+/// check caption Bold) and Settings wallpaper live-tile
+/// (18px disc, check small Semibold) each hand-painted
+/// arc + centred check with drifting glyph ratio/weight.
+/// One draw_check_disc: check at 0.62 of diameter, Bold.
+pub fn check_glyph_size(diameter: f64) -> f64 { (diameter * 0.62).max(1.0) }
+pub fn draw_check_disc(ctx: &cairo::Context, cx: f64, cy: f64, diameter: f64,
+                       fill: markhor_theme::Rgba, ink: markhor_theme::Rgba,
+                       m: &Metrics) {
+    ctx.new_path();
+    ctx.arc(cx, cy, diameter / 2.0, 0.0, std::f64::consts::TAU);
+    markhor_render::set(ctx, fill);
+    let _ = ctx.fill();
+    markhor_render::draw_text_box_vcenter(ctx, cx - diameter / 2.0,
+        cy - diameter / 2.0, diameter, diameter, &m.font_family,
+        check_glyph_size(diameter), markhor_render::Weight::Bold, ink,
+        "\u{2713}", true);
+}
+
 /// R241 global notification banner geometry: one
 /// layout. The banner painter hard-coded icon 16/36,
 /// text x 62 and right inset 14, action_rects repeated
@@ -3202,6 +3222,12 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn check_glyph_scales_with_disc() {
+        assert!((check_glyph_size(15.0) - 9.3).abs() < 0.01);
+        assert!((check_glyph_size(20.0) - 12.4).abs() < 0.01);
     }
 
     #[test]

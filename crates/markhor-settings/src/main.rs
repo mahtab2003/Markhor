@@ -10962,12 +10962,8 @@ let mut bx = x;
                 let bx = tx + tile_w - 22;
                 let by = row_y + 4;
                 let (fill, ink) = t.colors.accent_pair();
-                ctx.arc((bx + 9) as f64, (by + 9) as f64, 9.0, 0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, fill);
-                let _ = ctx.fill();
-                markhor_render::draw_text_box_vcenter(ctx, bx as f64, by as f64, 18.0, 18.0,
-                    &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
-                    ink, "✓", true);
+                markhor_appkit::draw_check_disc(ctx, (bx + 9) as f64,
+                    (by + 9) as f64, 18.0, fill, ink, &m);
             }
             markhor_render::draw_text_box(ctx, tx as f64, (row_y + tile_h + m.spacing_xs) as f64,
                 tile_w as f64, &m.font_family, m.small_font_size,
