@@ -1549,6 +1549,31 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// selection touches the top edge (was white text at
 /// ry-8 clamped to 12, overlapping the selection, and
 /// window mode showed no dimensions at all).
+/// R272 global print page-range validation: "" / "all"
+/// or comma list of N / N-M (1-based, M>=N). Invalid
+/// ranges were passed straight to lp, which failed
+/// opaquely after Print was pressed.
+pub fn valid_page_range(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    s.split(',').all(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+                else { return false };
+                a >= 1 && b >= a
+            }
+            None => part.parse::<u32>().map(|n| n >= 1).unwrap_or(false),
+        }
+    })
+}
+
 pub fn capture_label_y(sel_y: i32, sel_h: i32, screen_h: i32, label_h: i32) -> i32 {
     if sel_y >= label_h + 6 {
         sel_y - label_h - 6
@@ -3542,7 +3567,20 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-                                    #[test]
+                                        #[test]
+    fn r272_page_range() {
+        assert!(valid_page_range(""));
+        assert!(valid_page_range("All"));
+        assert!(valid_page_range("1-3,5"));
+        assert!(valid_page_range("2"));
+        assert!(!valid_page_range("0"));
+        assert!(!valid_page_range("3-1"));
+        assert!(!valid_page_range("a-b"));
+        assert!(!valid_page_range("1,,2"));
+        assert!(!valid_page_range("-3"));
+    }
+
+    #[test]
     fn r271_capture_label_y() {
         assert_eq!(capture_label_y(100, 200, 800, 20), 74);
         assert_eq!(capture_label_y(0, 200, 800, 20), 206);

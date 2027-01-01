@@ -741,16 +741,21 @@ impl PrintSheet {
         y = self.option_row(ctx, x, y, cw, "Paper",
             &["PageSize", "media"], pitch, m, t);
         let _ = y;
+        let status = if crate::valid_page_range(&self.pages) {
+            self.status.clone()
+        } else {
+            "Pages must look like 1-3,5 (or All)".to_string()
+        };
         crate::draw_status_line(ctx, x as f64,
             (c.1 + c.3 - m.card_padding - m.button_height
                 - m.spacing_md - 18) as f64, cw as f64,
-            &self.status.clone(), m, t);
+            &status, m, t);
         let by = c.1 + c.3 - m.card_padding - m.button_height;
         let bw = crate::dialog_button_widths(ctx, &["Cancel", "Print"], m)[0];
         bordered_button(ctx, &mut self.hits,
             c.0 + c.2 - m.card_padding - 2 * bw - m.spacing_sm, by, bw, "Cancel", false,
             "print:cancel", m, t);
-        if self.printers.is_empty() {
+        if self.printers.is_empty() || !crate::valid_page_range(&self.pages) {
             crate::button_state(ctx, &mut self.hits,
                 c.0 + c.2 - m.card_padding - bw, by, bw, "Print", true,
                 "print:go", crate::ControlState { disabled: true,
@@ -764,7 +769,13 @@ impl PrintSheet {
     pub fn press(&mut self, x: i32, y: i32) -> SheetOutcome<()> {
         match self.hits.at(x, y).as_deref() {
             Some("print:cancel") => SheetOutcome::Cancelled,
-            Some("print:go") => SheetOutcome::Done(()),
+            Some("print:go") => {
+                if crate::valid_page_range(&self.pages) {
+                    SheetOutcome::Done(())
+                } else {
+                    SheetOutcome::Pending
+                }
+            }
             Some("print:copies:-") => {
                 self.copies = self.copies.saturating_sub(1).max(1);
                 SheetOutcome::Pending
@@ -794,7 +805,8 @@ impl PrintSheet {
         match key {
             Key::Escape => SheetOutcome::Cancelled,
             Key::Enter => {
-                if self.printers.is_empty() {
+                if self.printers.is_empty()
+                    || !crate::valid_page_range(&self.pages) {
                     SheetOutcome::Pending
                 } else {
                     SheetOutcome::Done(())
