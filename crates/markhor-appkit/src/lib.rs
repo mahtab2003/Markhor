@@ -1437,6 +1437,23 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R241 global notification banner geometry: one
+/// layout. The banner painter hard-coded icon 16/36,
+/// text x 62 and right inset 14, action_rects repeated
+/// 62/14, the app-name line was unboxed (a long app
+/// name ran past the card), the card hand-painted the
+/// R238 popup paint, and the critical bar was a literal
+/// #ff3b30. One banner_layout shared by paint and
+/// action buttons; card via draw_popup_card, app line
+/// boxed, critical bar via error_ink.
+pub struct BannerLayout { pub icon_x: f64, pub icon_y: f64, pub icon: f64,
+    pub text_x: f64, pub text_w: f64 }
+pub fn banner_layout(w: f64) -> BannerLayout {
+    let text_x = 62.0;
+    BannerLayout { icon_x: 16.0, icon_y: 16.0, icon: 36.0,
+        text_x, text_w: (w - text_x - 14.0).max(0.0) }
+}
+
 /// R240 global window minimum scaling: one formula.
 /// Thirteen apps each copied the same window_min body
 /// (font 11->20 lerps the min size between a compact
@@ -3185,6 +3202,13 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn banner_layout_text_fits() {
+        let l = banner_layout(360.0);
+        assert_eq!(l.text_x + l.text_w, 346.0);
+        assert_eq!(banner_layout(50.0).text_w, 0.0);
     }
 
     #[test]

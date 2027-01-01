@@ -191,8 +191,9 @@ fn action_buttons(n: &Notif) -> Vec<(String, String)> {
 /// Button row rects (card-local), shared by paint + press.
 fn action_rects(w: i32, h: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
     if count == 0 { return Vec::new(); }
-    let (x0, gap, bh) = (62, 8, 28);
-    let avail = w - x0 - 14;
+    let lay = markhor_appkit::banner_layout(w as f64);
+    let (x0, gap, bh) = (lay.text_x as i32, 8, 28);
+    let avail = lay.text_w as i32;
     let bw = (avail - gap * (count as i32 - 1)) / count as i32;
     (0..count as i32)
         .map(|i| (x0 + i * (bw + gap), h - 38, bw, bh))
@@ -972,16 +973,17 @@ impl Daemon {
             fo.set_antialias(cairo::Antialias::Gray);
             ctx.set_font_options(&fo);
             let (ix, iy, iw, ih) = if mg == 0 { (0.0, 0.0, w as f64, h as f64) } else { (4.0, 2.0, (w - 8) as f64, (h - 8) as f64) };
-            markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.banner_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.popup_card_alpha(mg == 0)));
-            markhor_render::stroke_rounded(ctx, ix, iy, iw, ih, m.banner_radius, t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
-            icons.draw_icon_app(ctx, &n.icon, &n.app, "", 16.0, 16.0, 36.0);
-            let text_x = 62.0;
+            markhor_appkit::draw_popup_card(ctx, ix, iy, iw, ih,
+                m.banner_radius, m.popup_card_alpha(mg == 0), &t);
+            let lay = markhor_appkit::banner_layout(w as f64);
+            icons.draw_icon_app(ctx, &n.icon, &n.app, "", lay.icon_x, lay.icon_y, lay.icon);
+            let text_x = lay.text_x;
             let app_up = n.app.to_uppercase();
-            markhor_render::draw_text_vcenter(ctx, text_x, 4.0, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &app_up);
-            markhor_render::draw_text_box_vcenter(ctx, text_x, 20.0, (w as f64) - text_x - 14.0, 20.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
+            markhor_render::draw_text_box_vcenter(ctx, text_x, 4.0, lay.text_w, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &app_up, false);
+            markhor_render::draw_text_box_vcenter(ctx, text_x, 20.0, lay.text_w, 20.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
             if !n.body.is_empty() {
                 markhor_render::draw_text_multiline(
-                    ctx, text_x, 42.0, w as f64 - text_x - 14.0,
+                    ctx, text_x, 42.0, lay.text_w,
                     &m.font_family, m.small_font_size + 1.0,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary), &n.body, 5, false,
@@ -990,7 +992,7 @@ impl Daemon {
             if n.urgency >= 2 {
                 // Critical: red edge bar, unmistakable at a glance.
                 markhor_render::fill_rounded(ctx, ix + 2.0, iy + 10.0, 4.0,
-                    ih - 20.0, 2.0, markhor_theme::Rgba::rgb("#ff3b30"));
+                    ih - 20.0, 2.0, markhor_appkit::error_ink(&t));
             }
             // S8-002 action buttons.
             let buttons = action_buttons(&n);
