@@ -446,6 +446,8 @@ struct Wm {
     /// the final size while the frame is halfway there.
     frame_draw_size: Option<(Window, u32, u32)>,
     switcher: Option<Switcher>,
+    /// R265 drag-to-edge tiling preview overlay.
+    tile_preview: Option<(Window, &'static str)>,
     /// Real modifier masks from the server's modifier map:
     /// (alt, super, numlock). Hard-coding Mod1/Mod4/Mod2 is
     /// how shortcuts silently die on a guest whose keymap
@@ -4979,8 +4981,14 @@ impl Wm {
                         let (wax, way, waw, wah) = self.workarea();
                         c.x = c.x.clamp(wax - c.w as i32 + 80, wax + waw as i32 - 80);
                         c.y = c.y.clamp(way + self.tb_for(&c), way + wah as i32 - 12);
+                        let can_tile = !c.maximised && !c.fullscreen && !c.csd;
                         self.clients.insert(win, c);
                         self.layout_drag(win);
+                        // R265: tiling preview follows the zone.
+                        let zone = if can_tile {
+                            wmcore::drag_tile_zone(root_x, root_y, self.workarea())
+                        } else { None };
+                        self.update_tile_preview(zone, win);
                     }
                 }
             }
@@ -5921,6 +5929,95 @@ impl Wm {
 
     /// Item N8: (re)build the server keymap snapshot used to
     /// resolve binding keysyms to keycodes.
+    /// R265: tile `w` to `side` (shared by IPC tile and
+    /// drag-to-edge release). Caller handles untile/fullscreen.
+    fn apply_tile(&mut self, w: Window, side: &str) {
+        let (ax, ay, aw, ah) = self.workarea();
+        if let Some(mut c) = self.clients.get(&w).cloned() {
+            if c.tiled.is_none() && !c.maximised {
+                c.restore.enter_normal_state((c.x, c.y, c.w, c.h));
+            }
+            c.tiled = Some(side.to_string());
+            let ext = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
+            let (tx, ty, tw, th) = wmcore::tile_rect(
+                (ax, ay, aw, ah), self.tb_for(&c), side,
+                c.min_w, c.min_h, c.max_w, c.max_h, ext);
+            (c.x, c.y, c.w, c.h) = (tx, ty, tw, th);
+            c.maximised = false;
+            self.clients.insert(w, c);
+            self.layout(w);
+        }
+    }
+
+    /// R265: show/move/hide the tiling preview overlay
+    /// for the current drag zone (None hides it).
+    fn update_tile_preview(&mut self, zone: Option<&'static str>, client: Window) {
+        if zone.is_none() {
+            if let Some((win, _)) = self.tile_preview.take() {
+                let _ = self.conn.destroy_window(win);
+                let _ = self.conn.flush();
+            }
+            return;
+        }
+        let zone = zone.unwrap();
+        if self.tile_preview.map(|(_, z)| z) == Some(zone) {
+            return;
+        }
+        if let Some((win, _)) = self.tile_preview.take() {
+            let _ = self.conn.destroy_window(win);
+        }
+        let work = self.workarea();
+        let target = if zone == "maximise" {
+            work
+        } else {
+            match self.clients.get(&client).cloned() {
+                Some(c) => {
+                    let ext = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
+                    let (tx, ty, tw, th) = wmcore::tile_rect(
+                        work, self.tb_for(&c), zone,
+                        c.min_w, c.min_h, c.max_w, c.max_h, ext);
+                    (tx, ty - self.tb_for(&c), tw, th + self.tb_for(&c) as u32)
+                }
+                None => return,
+            }
+        };
+        let (x, y, w, h) = wmcore::tile_preview_rect(target, self.theme.metrics.spacing_sm);
+        let Ok(win) = markhor_x11::create_argb_window_bg(
+            &self.conn, self.screen, self.root, x as i16, y as i16, w as u16, h as u16,
+            self.visual, self.colormap, EventMask::EXPOSURE, true,
+            0xff00_0000 | self.theme.theme.colors.surface_pixel(),
+        ) else { return };
+        if self.comp.is_none() {
+            markhor_render::shape_window_rounded(&self.conn, win, 0, 0, w as i32, h as i32,
+                self.theme.metrics.window_radius);
+        }
+        // Empty input shape: preview never intercepts.
+        {
+            use x11rb::protocol::shape::{self, SK, SO};
+            let none: [Rectangle; 0] = [];
+            let _ = shape::rectangles(&self.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &none);
+        }
+        let _ = self.conn.map_window(win);
+        let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        self.tile_preview = Some((win, zone));
+        // Paint: accent wash + ring (same pair as the
+        // switcher selection / drop ring).
+        let m = self.theme.metrics.clone();
+        let t = self.theme.theme.clone();
+        let mut surf = markhor_render::new_surface(w as i32, h as i32);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            markhor_render::fill_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
+                m.window_radius, t.colors.c(&t.colors.accent).with_alpha(0.22));
+            markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
+                m.window_radius, t.colors.c(&t.colors.accent), 2.0);
+        }
+        markhor_render::present(&self.conn, win, &mut surf, 0, 0);
+        if let Some(c) = &mut self.comp { c.note_window(win); c.dirty = true; }
+        let _ = self.conn.flush();
+        println!("WM_TILE_PREVIEW zone={} rect={},{},{}x{}", zone, x, y, w, h);
+    }
+
     // --- Alt/Super+Tab switcher (2026-12-19) -------------------
     fn open_switcher(&mut self, forward: bool, modifier: u16) {
         if self.switcher.is_some() {
@@ -6508,21 +6605,8 @@ impl Wm {
                             self.set_fullscreen(w, false);
                             if let Some(nc) = self.clients.get(&w).cloned() { c = nc; }
                         }
-                        if c.tiled.is_none() && !c.maximised {
-                            c.restore.enter_normal_state((c.x, c.y, c.w, c.h));
-                        }
-                        c.tiled = Some(side.to_string());
-                        // R5: one pure geometry for all four
-                        // sides (odd-width seam, min>half,
-                        // CSD extents) — see wmcore::tile_rect.
-                        let ext = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
-                        let (tx, ty, tw, th) = wmcore::tile_rect(
-                            (ax, ay, aw, ah), self.tb_for(&c), side,
-                            c.min_w, c.min_h, c.max_w, c.max_h, ext);
-                        (c.x, c.y, c.w, c.h) = (tx, ty, tw, th);
-                        c.maximised = false;
-                        self.clients.insert(w, c);
-                        self.layout(w);
+                        let _ = (ax, ay, aw, ah, c);
+                        self.apply_tile(w, side); // R265 shared
                     }
                     serde_json::json!({"ok": true})
                 } else {
@@ -6879,6 +6963,7 @@ fn main() {
         governor: wmcore::Governor::default(),
         frame_draw_size: None,
         switcher: None,
+        tile_preview: None,
         mod_masks: (8, 64, 16),
         saved_geo: load_saved_geo(),
         dock_reserve_cache: std::cell::RefCell::new(None),
@@ -8293,13 +8378,20 @@ fn main() {
                         // top edge maximises (Finder/Windows
                         // snap-to-top). Not from maximised/
                         // fullscreen (that drag un-maximises).
-                        let top = wm.workarea().1;
                         let can = wm.clients.get(&w)
                             .map(|c| !c.maximised && !c.fullscreen && !c.csd)
                             .unwrap_or(false);
-                        if move_drag && can && wmcore::drag_top_maximise(e.root_y as i32, top, 2) {
+                        let zone = if move_drag && can {
+                            wmcore::drag_tile_zone(e.root_x as i32, e.root_y as i32, wm.workarea())
+                        } else { None };
+                        wm.update_tile_preview(None, w);
+                        if zone == Some("maximise") {
                             println!("WM_DRAG_TOP_MAXIMISE win={:#x}", w);
                             wm.set_maximised(w, true);
+                        } else if let Some(side) = zone {
+                            // R265 drag-to-edge tile.
+                            println!("WM_DRAG_TILE win={:#x} side={}", w, side);
+                            wm.apply_tile(w, side);
                         } else {
                             // Final geometry: full layout once on
                             // release (v0.0.28 drag fast path skipped

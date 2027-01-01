@@ -990,6 +990,35 @@ pub fn drag_top_maximise(root_y: i32, work_top: i32, slack: i32) -> bool {
     root_y <= work_top + slack.max(0)
 }
 
+/// R265 drag-to-edge tiling zone: pointer pushed to a
+/// work-area edge during a titlebar drag. Top maximises
+/// (existing behaviour), left/right tile to that half
+/// (macOS Sequoia drag-to-edge). Corners read as top
+/// first — maximise wins the corner, as on macOS.
+pub fn drag_tile_zone(root_x: i32, root_y: i32, work: (i32, i32, u32, u32)) -> Option<&'static str> {
+    let (ax, ay, aw, _ah) = work;
+    if drag_top_maximise(root_y, ay, 2) {
+        Some("maximise")
+    } else if root_x <= ax + 2 {
+        Some("left")
+    } else if root_x >= ax + aw as i32 - 3 {
+        Some("right")
+    } else {
+        None
+    }
+}
+
+/// R265 tiling preview rect: the tile/maximise target
+/// inset by `inset` so the preview reads as a target,
+/// not the window itself. Pure.
+pub fn tile_preview_rect(target: (i32, i32, u32, u32), inset: i32) -> (i32, i32, u32, u32) {
+    let (x, y, w, h) = target;
+    let i = inset.max(0);
+    (x + i, y + i,
+     w.saturating_sub((2 * i) as u32).max(1),
+     h.saturating_sub((2 * i) as u32).max(1))
+}
+
 /// One window as Stage Manager grouping sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageWindow {
@@ -1068,6 +1097,11 @@ mod stage_tests {
     fn drag_to_top_edge() {
         assert!(drag_top_maximise(28, 28, 2));
         assert!(drag_top_maximise(30, 28, 2));
+        assert_eq!(drag_tile_zone(640, 28, (0, 28, 1280, 744)), Some("maximise"));
+        assert_eq!(drag_tile_zone(1, 400, (0, 28, 1280, 744)), Some("left"));
+        assert_eq!(drag_tile_zone(1279, 400, (0, 28, 1280, 744)), Some("right"));
+        assert_eq!(drag_tile_zone(640, 400, (0, 28, 1280, 744)), None);
+        assert_eq!(tile_preview_rect((0, 28, 640, 744), 8), (8, 36, 624, 728));
         assert!(!drag_top_maximise(31, 28, 2));
         assert!(drag_top_maximise(0, 28, 2));
     }
