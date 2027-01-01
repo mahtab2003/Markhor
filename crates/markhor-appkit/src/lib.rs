@@ -1902,7 +1902,7 @@ pub fn draw_login_card(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
     markhor_render::fill_rounded(ctx, x, y, w, h, radius, fill);
     markhor_render::stroke_rounded(ctx, x + 0.5, y + 0.5,
         (w - 1.0).max(0.0), (h - 1.0).max(0.0), radius,
-        t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+        t.colors.c(&t.colors.border).with_alpha(POPUP_BORDER_ALPHA), 1.0);
 }
 
 /// R243 global disclosure chevron: one size and ink.
@@ -1984,6 +1984,16 @@ pub fn draw_drop_ring(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
 /// rect (half the 1px outside the fill, cf R217 cards).
 /// One draw_popup_card: fill at the caller's radius,
 /// stroke inset 0.5px inside the card.
+/// R292 global popup translucency: surface 0.94 with a
+/// compositor, opaque without (comp-off alpha paints
+/// black where nothing blends); border one alpha
+/// (appkit cards 0.5, WM switcher/MC cards 0.8).
+pub const POPUP_SURFACE_ALPHA: f64 = 0.94;
+pub const POPUP_BORDER_ALPHA: f64 = 0.65;
+pub fn popup_surface_alpha(comp_on: bool) -> f64 {
+    if comp_on { POPUP_SURFACE_ALPHA } else { 1.0 }
+}
+
 pub fn draw_popup_card(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
                        radius: f64, alpha: f64, t: &Theme) {
     markhor_render::fill_rounded(ctx, x, y, w, h, radius,
@@ -3718,6 +3728,13 @@ mod tests {
     }
 
             #[test]
+    fn r292_popup_alpha_pair() {
+        assert_eq!(popup_surface_alpha(true), 0.94);
+        assert_eq!(popup_surface_alpha(false), 1.0);
+        assert!(POPUP_BORDER_ALPHA > 0.5 && POPUP_BORDER_ALPHA < 0.8);
+    }
+
+    #[test]
     fn r291_card_radius_token() {
         let m = Metrics::default();
         assert_eq!(card_radius(&m), m.window_radius + 6.0);
