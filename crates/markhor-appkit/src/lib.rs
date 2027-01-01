@@ -1437,6 +1437,21 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R244 global login card paint: one card for lock and
+/// greeter. Lock card stroked border 0.7 ON its rect;
+/// greeter card had no border and literal radii (24
+/// card, 10 chips/field/buttons), its error line used
+/// traffic_close. One draw_login_card (fill + inset
+/// border 0.5); greeter radii now popover_card_radius/control_
+/// radius tokens, error via error_ink.
+pub fn draw_login_card(ctx: &cairo::Context, x: f64, y: f64, w: f64, h: f64,
+                       radius: f64, fill: markhor_theme::Rgba, t: &Theme) {
+    markhor_render::fill_rounded(ctx, x, y, w, h, radius, fill);
+    markhor_render::stroke_rounded(ctx, x + 0.5, y + 0.5,
+        (w - 1.0).max(0.0), (h - 1.0).max(0.0), radius,
+        t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+}
+
 /// R243 global disclosure chevron: one size and ink.
 /// Settings rows painted lucide chevron-right 16px in
 /// secondary at 0.7 (two sites, x offsets -20/-18);

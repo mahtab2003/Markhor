@@ -478,8 +478,9 @@ impl Ui {
         let card_h = 262 + rows * (m.field_height + m.spacing_sm) + if rows > 0 { m.spacing_md - m.spacing_sm } else { 0 };
         let cx = (w - card_w) / 2;
         let cy = (h - card_h) / 2;
-        markhor_render::fill_rounded(&ctx, cx as f64, cy as f64,
-            card_w as f64, card_h as f64, 24.0, t.colors.surface_rgba());
+        markhor_appkit::draw_login_card(&ctx, cx as f64, cy as f64,
+            card_w as f64, card_h as f64, m.popover_card_radius,
+            t.colors.surface_rgba(), t);
         let mut y = cy + m.card_padding;
         let inner_x = cx + m.card_padding;
         let inner_w = card_w - 2 * m.card_padding;
@@ -520,7 +521,7 @@ impl Ui {
                 let y = y + row * (m.field_height + m.spacing_sm);
                 let selected = *selected;
                 markhor_render::fill_rounded(&ctx, x as f64, y as f64,
-                    chip_w as f64, m.field_height as f64, 10.0,
+                    chip_w as f64, m.field_height as f64, m.control_radius,
                     if selected { t.colors.accent_pair().0 }
                     else { t.colors.c(&t.colors.background) });
                 markhor_render::draw_text_box_vcenter(&ctx, x as f64, y as f64,
@@ -563,7 +564,7 @@ impl Ui {
                 inner_w as f64, &m.font_family, m.font_size,
                 markhor_render::Weight::Normal,
                 if self.state.message_is_error {
-                    t.colors.c(&t.colors.traffic_close)
+                    markhor_appkit::error_ink(t)
                 } else {
                     t.colors.c(&t.colors.text_secondary)
                 },
@@ -617,12 +618,12 @@ impl Ui {
              t: &markhor_theme::Theme, x: i32, y: i32, w: i32,
              value: &str, placeholder: &str, focused: bool) {
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64,
-            m.field_height as f64, 10.0, t.colors.c(&t.colors.background));
+            m.field_height as f64, m.control_radius, t.colors.c(&t.colors.background));
         if focused {
             markhor_render::set(ctx, t.colors.c(&t.colors.accent));
             ctx.set_line_width(m.focus_ring_width);
             markhor_render::rounded_rect(ctx, x as f64 + 1.0, y as f64 + 1.0,
-                w as f64 - 2.0, m.field_height as f64 - 2.0, 10.0);
+                w as f64 - 2.0, m.field_height as f64 - 2.0, m.control_radius);
             let _ = ctx.stroke();
         }
         let (text, color) = if value.is_empty() {
@@ -641,7 +642,7 @@ impl Ui {
         // Phase 6: filled_pair, not raw accent + readable_on
         // (dark accent #409cff gave black ink on blue).
         markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64,
-            m.button_height as f64, 10.0,
+            m.button_height as f64, m.control_radius,
             if primary { t.colors.accent_pair().0 }
             else { t.colors.c(&t.colors.background) });
         markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,

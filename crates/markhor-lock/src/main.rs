@@ -598,12 +598,11 @@ impl Lock {
                 }
                 9 => {
                     if c.style == "card" {
-                        markhor_render::fill_rounded(ctx, pad as f64, pad as f64,
-                            l.box_w as f64, l.box_h as f64, c.box_radius,
-                            t.colors.c(&t.colors.surface).with_alpha(c.box_opacity));
-                        markhor_render::stroke_rounded(ctx, pad as f64, pad as f64,
-                            l.box_w as f64, l.box_h as f64, c.box_radius,
-                            t.colors.c(&t.colors.border).with_alpha(0.7), 1.0);
+                        markhor_appkit::draw_login_card(ctx, pad as f64,
+                            pad as f64, l.box_w as f64, l.box_h as f64,
+                            c.box_radius,
+                            t.colors.c(&t.colors.surface).with_alpha(c.box_opacity),
+                            &t);
                     } else if c.style == "minimal" {
                         // Full-screen node: a scrim, no slab.
                         markhor_render::paint_login_scrim(ctx, w as f64,
