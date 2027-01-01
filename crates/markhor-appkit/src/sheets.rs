@@ -740,15 +740,10 @@ impl PrintSheet {
         y = self.option_row(ctx, x, y, cw, "Paper",
             &["PageSize", "media"], pitch, m, t);
         let _ = y;
-        if !self.status.is_empty() {
-            markhor_render::draw_text_box(ctx, x as f64,
-                (c.1 + c.3 - m.card_padding - m.button_height
-                    - m.spacing_md - 18) as f64, cw as f64,
-                &m.font_family, m.small_font_size,
-                markhor_render::Weight::Normal,
-                t.colors.c(&t.colors.text_secondary),
-                &self.status.clone(), false);
-        }
+        crate::draw_status_line(ctx, x as f64,
+            (c.1 + c.3 - m.card_padding - m.button_height
+                - m.spacing_md - 18) as f64, cw as f64,
+            &self.status.clone(), m, t);
         let by = c.1 + c.3 - m.card_padding - m.button_height;
         let bw = crate::dialog_button_widths(ctx, &["Cancel", "Print"], m)[0];
         bordered_button(ctx, &mut self.hits,

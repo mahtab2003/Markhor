@@ -3094,20 +3094,9 @@ impl Cal {
                     View::Year => self.draw_year(&ctx, px, gy, pw, h - gy - 44, &m, &t),
                 }
             }
-            if !self.status.is_empty() {
-                markhor_render::draw_text_box(
-                    &ctx,
-                    px as f64,
-                    (h - 24) as f64,
-                    pw as f64,
-                    &m.font_family,
-                    m.small_font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    &self.status,
-                    false,
-                );
-            }
+            markhor_appkit::draw_status_line(&ctx, px as f64,
+                (h - markhor_appkit::STATUS_LINE_BOTTOM) as f64, pw as f64,
+                &self.status, &m, &t);
             if self.editor.is_some() {
                 self.draw_editor(&ctx, w, h, &m, &t);
             }

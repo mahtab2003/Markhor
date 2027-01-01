@@ -1437,6 +1437,22 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R233 global status line: one footer status style.
+/// Footer status was hand-painted small Normal
+/// secondary at h-24 (Calendar, Clock, Calculator),
+/// h-26 (Activity), and inside the Print sheet — same
+/// line, drifting baseline. One draw_status_line
+/// (boxed, ellipsises) and STATUS_LINE_BOTTOM (24)
+/// for the window-footer baseline.
+pub const STATUS_LINE_BOTTOM: i32 = 24;
+pub fn draw_status_line(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
+                        text: &str, m: &Metrics, t: &Theme) {
+    if text.is_empty() { return; }
+    markhor_render::draw_text_box(ctx, x, y, max_w.max(0.0), &m.font_family,
+        m.small_font_size, markhor_render::Weight::Normal,
+        t.colors.c(&t.colors.text_secondary), text, false);
+}
+
 /// R232 global form labels: side and top, one style
 /// each. Side labels (Calendar/Contacts editors) were
 /// hand-painted body Normal secondary vcentred in a

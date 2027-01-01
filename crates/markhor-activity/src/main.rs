@@ -460,22 +460,14 @@ impl App {
         }
         // R123: Tab focus ring (keyboard traversal below).
         markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
-        markhor_render::draw_text_box(
-            &ctx,
-            pad as f64,
-            (h - 26) as f64,
+        markhor_appkit::draw_status_line(&ctx, pad as f64,
+            (h - markhor_appkit::STATUS_LINE_BOTTOM) as f64,
             (w - pad * 2) as f64,
-            &m.font_family,
-            m.small_font_size,
-            markhor_render::Weight::Normal,
-            t.colors.c(&t.colors.text_secondary),
             if self.status.is_empty() {
                 "Sorted by % CPU. Select a process to quit it."
             } else {
                 &self.status
-            },
-            false,
-        );
+            }, &m, &t);
         drop(ctx);
         let mut surf = surf;
         markhor_render::present(&self.conn, self.win, &mut surf, 0, 0);

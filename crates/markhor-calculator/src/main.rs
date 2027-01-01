@@ -1712,7 +1712,7 @@ impl Calc {
                     println!("CALC_STATUS {}", status_log);
                     self.status_log.push(status_log);
                 }
-                markhor_render::draw_text_box(&ctx, m.spacing_lg as f64, (h - 24) as f64, status_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
+                markhor_appkit::draw_status_line(&ctx, m.spacing_lg as f64, (h - markhor_appkit::STATUS_LINE_BOTTOM) as f64, status_max, &self.status, &m, &t);
             }
         }
     }
