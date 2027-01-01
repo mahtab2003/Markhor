@@ -38,17 +38,24 @@ pub struct MenuItem {
     pub submenu: Vec<MenuItem>,
 }
 
+/// R221 global keyboard hints: one shortcut spelling.
+/// Markhor maps macOS Cmd shortcuts to Ctrl
+/// (markhor-core keybindings), so no surface may
+/// advertise "Cmd+T" on a Linux keyboard. Menus
+/// normalised since S12-001, but submenu labels
+/// bypassed it and non-menu hints still said Cmd+O
+/// (Files preview) / Cmd+I (Photos tooltip), and
+/// modifier order drifted (Shift+Ctrl+Delete).
+pub fn normalize_shortcut_label(label: &str) -> String {
+    label.replace("Cmd/Ctrl+", "Ctrl+")
+        .replace("Ctrl/Cmd+", "Ctrl+")
+        .replace("Cmd+", "Ctrl+")
+        .replace("Shift+Ctrl+", "Ctrl+Shift+")
+}
+
 impl MenuItem {
     pub fn new(label: &str, action: &str) -> Self {
-        // S12-001: Markhor maps macOS Cmd shortcuts to Ctrl
-        // (markhor-core keybindings), so a menu must never
-        // advertise "Cmd+T" on a Linux keyboard. Normalised
-        // once here so every host benefits.
-        let label = label.replace("Cmd/Ctrl+", "Ctrl+")
-            .replace("Ctrl/Cmd+", "Ctrl+")
-            .replace("Cmd+", "Ctrl+")
-            .replace("Shift+Ctrl+", "Ctrl+Shift+");
-        MenuItem { label, action: action.into(), enabled: true, checked: false, submenu: Vec::new() }
+        MenuItem { label: normalize_shortcut_label(label), action: action.into(), enabled: true, checked: false, submenu: Vec::new() }
     }
     pub fn disabled(label: &str, action: &str) -> Self {
         MenuItem { enabled: false, ..MenuItem::new(label, action) }
@@ -57,7 +64,7 @@ impl MenuItem {
         MenuItem { checked: on, ..MenuItem::new(label, action) }
     }
     pub fn submenu(label: &str, items: Vec<MenuItem>) -> Self {
-        MenuItem { label: label.into(), action: String::new(), enabled: true, checked: false, submenu: items }
+        MenuItem { label: normalize_shortcut_label(label), action: String::new(), enabled: true, checked: false, submenu: items }
     }
     pub fn separator() -> Self {
         MenuItem::new("-", "")

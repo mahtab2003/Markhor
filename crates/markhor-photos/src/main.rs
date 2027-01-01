@@ -2323,7 +2323,7 @@ fn viewer_toolbar(w: i32, btn: i32, gap: i32, fav: bool, edit_open: bool, show_i
         ("star", "favourite", if fav { "Remove from Favourites".into() } else { "Add to Favourites".into() }, fav),
         ("sliders", "edit-photo", "Edit".into(), edit_open),
         ("rotate", "rotate", "Rotate".into(), false),
-        ("info", "info", "Info (Cmd+I)".into(), show_info),
+        ("info", "info", "Info (Ctrl+I)".into(), show_info),
         (
             if slideshow { "stop" } else { "play" },
             "slideshow",

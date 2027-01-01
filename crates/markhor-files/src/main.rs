@@ -1009,7 +1009,7 @@ fn ql_load_text(path: &Path, ext: &str) -> Vec<String> {
         c.arg("-layout").arg(path).arg("-");
         run_timed(c, 5)
             .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_else(|| "PDF document — press Cmd+O to open.".into())
+            .unwrap_or_else(|| "PDF document — press Ctrl+O to open.".into())
     } else {
         use std::io::Read as _;
         let mut buf = Vec::new();
@@ -1021,7 +1021,7 @@ fn ql_load_text(path: &Path, ext: &str) -> Vec<String> {
             Ok(_) if looks_binary(&buf) => return vec![
                 "No preview available for this kind of file.".into(),
                 String::new(),
-                format!("{} · {} — press Cmd+O to open it in its app.",
+                format!("{} · {} — press Ctrl+O to open it in its app.",
                     friendly_kind(&mime_of(path)),
                     fmt_bytes(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))),
             ],
@@ -1046,7 +1046,7 @@ fn ql_load_text(path: &Path, ext: &str) -> Vec<String> {
         .map(|l| l.replace('\t', "    "))
         .collect();
     if truncated {
-        lines.push("… preview truncated at 4 MiB — press Cmd+O to open the full file.".into());
+        lines.push("… preview truncated at 4 MiB — press Ctrl+O to open the full file.".into());
     }
     lines
 }
@@ -7545,7 +7545,7 @@ impl Files {
                     ("Ctrl+D", "Duplicate"), ("Ctrl+I", "Get Info"),
                     ("Ctrl+O", "Open"), ("Enter", "Rename"),
                     ("Space", "Quick Peek"), ("Delete", "Move to Trash"),
-                    ("Shift+Ctrl+Delete", "Empty Trash"), ("Ctrl+Shift+N", "New folder"),
+                    ("Ctrl+Shift+Delete", "Empty Trash"), ("Ctrl+Shift+N", "New folder"),
                     ("Ctrl+L / Ctrl+Shift+G", "Edit path / go to folder"), ("Ctrl+K", "Connect to server"),
                     ("Ctrl+F", "Search"), ("Ctrl+Z", "Undo"),
                     ("Ctrl+1–4", "Icons / List / Columns / Gallery"),
