@@ -10228,10 +10228,7 @@ let mut bx = x;
             }
             ry += rh;
             if i + 1 < total_rows && self.row_visible(ry, 1) {
-                markhor_render::set(ctx,
-                    t.colors.c(&t.colors.border).with_alpha(0.45));
-                ctx.rectangle(x as f64, ry as f64, cw as f64, 1.0);
-                let _ = ctx.fill();
+                markhor_appkit::draw_hairline_h(ctx, x as f64, ry as f64, cw as f64, t);
             }
         }
         if let Some(info) = storage {

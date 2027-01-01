@@ -2315,9 +2315,7 @@ impl Store {
             // Detail / status pane (only when reserved).
             let dy = h - 128;
             if self.detail_reserved() {
-            markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
-            ctx.rectangle(px as f64, dy as f64, pw as f64, 1.0);
-            let _ = ctx.fill();
+            markhor_appkit::draw_hairline_h(&ctx, px as f64, dy as f64, pw as f64, &t);
             if let Some(name) = &self.selected {
                 if let Some(p) = self.catalogue.iter().find(|p| &p.name == name) {
                     // v0.0.128: boxed name + version line

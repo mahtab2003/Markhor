@@ -2300,9 +2300,7 @@ impl Pods {
             }
             // Player bar.
             let by = h - bar_h(&m);
-            markhor_render::set(&ctx, t.colors.c(&t.colors.border));
-            ctx.rectangle(0.0, by as f64, w as f64, 1.0);
-            let _ = ctx.fill();
+            markhor_appkit::draw_hairline_h(&ctx, 0.0, by as f64, w as f64, &t);
             let now = match &self.player.current {
                 Some(url) => episodes.iter().find(|e| &e.url == url).map(|e| e.title.clone()).unwrap_or_else(|| url.clone()),
                 None => "Nothing playing".to_string(),

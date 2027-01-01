@@ -3235,9 +3235,7 @@ impl Music {
             }
             // Player bar.
             let by = h - self.layout.bar_h;
-            markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.7));
-            ctx.rectangle(px as f64, by as f64, pw as f64, 1.0);
-            let _ = ctx.fill();
+            markhor_appkit::draw_hairline_h(&ctx, px as f64, by as f64, pw as f64, &t);
             let (pos, dur) = *self.player.state.lock().unwrap();
             let (title, sub) = match self.player.current.clone() {
                 Some(p) => self.display_for(&p),

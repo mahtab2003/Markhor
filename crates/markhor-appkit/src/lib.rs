@@ -1437,6 +1437,28 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R227 global hairline separator: one alpha for every
+/// 1px divider. Hairlines drifted per surface — Settings
+/// grouped rows border 0.45, panel edge 0.5, Mail header
+/// 0.6, Music/Store bar tops and menu separators 0.7,
+/// Podcasts bar top full border — so the same divide
+/// read heavier in one app than its neighbour. One
+/// HAIRLINE_ALPHA, horizontal and vertical painters;
+/// negative lengths paint nothing.
+pub const HAIRLINE_ALPHA: f64 = 0.6;
+pub fn draw_hairline_h(ctx: &cairo::Context, x: f64, y: f64, w: f64, t: &Theme) {
+    if w <= 0.0 { return; }
+    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(HAIRLINE_ALPHA));
+    ctx.rectangle(x, y, w, 1.0);
+    let _ = ctx.fill();
+}
+pub fn draw_hairline_v(ctx: &cairo::Context, x: f64, y: f64, h: f64, t: &Theme) {
+    if h <= 0.0 { return; }
+    markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(HAIRLINE_ALPHA));
+    ctx.rectangle(x, y, 1.0, h);
+    let _ = ctx.fill();
+}
+
 /// R226 global progress bar: one height, track and fill.
 /// Bars were hand-painted per app — Clock timer 6px pill
 /// track border 0.6, Files copy 8px radius_xs with an
@@ -2891,6 +2913,13 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn hairline_alpha_between_row_and_bar_drift() {
+        // Stronger than the faintest grouped-row line,
+        // weaker than a full border stroke.
+        assert!(HAIRLINE_ALPHA > 0.45 && HAIRLINE_ALPHA < 1.0);
     }
 
     #[test]

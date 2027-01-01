@@ -1796,10 +1796,8 @@ impl Panel {
             markhor_render::set(ctx, bar_col);
             ctx.rectangle(0.0, 0.0, node_w as f64, h as f64);
             let _ = ctx.fill();
-            markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.5));
             let border_y = if pos == PanelPos::Bottom { 0.0 } else { h as f64 - 1.0 };
-            ctx.rectangle(0.0, border_y, node_w as f64, 1.0);
-            let _ = ctx.fill();
+            markhor_appkit::draw_hairline_h(ctx, 0.0, border_y, node_w as f64, &t);
             // Content in bar coordinates.
             ctx.translate(-node_x as f64, 0.0);
             let text = t.colors.c(&t.colors.text);

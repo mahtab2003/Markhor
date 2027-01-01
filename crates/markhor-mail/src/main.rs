@@ -796,10 +796,7 @@ impl App {
                 hy += 18;
             }
             hy += m.spacing_sm;
-            markhor_render::set(ctx,
-                t.colors.c(&t.colors.border).with_alpha(0.6));
-            ctx.rectangle(px as f64, hy as f64, pw as f64, 1.0);
-            let _ = ctx.fill();
+            markhor_appkit::draw_hairline_h(ctx, px as f64, hy as f64, pw as f64, &t);
             let body_lines = ((h - hy - 48) / 18).max(1);
             markhor_render::draw_text_multiline(ctx, px as f64,
                 (hy + m.spacing_md) as f64, pw as f64,
