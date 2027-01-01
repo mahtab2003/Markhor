@@ -2603,13 +2603,14 @@ impl Dock {
                 if launching || (item.running && show_indicators) {
                     let dot_y = dock_dot_y(height, mg, base_icon, m.dock_dot_row_height);
                     let (dx, dy, _, _) = local(cx as f64 + sz as f64 / 2.0, dot_y, 0.0, 0.0);
-                    ctx.arc(dx, dy, 2.25, 0.0, std::f64::consts::TAU); // R52 subtle dot only
-                    if launching && !item.running {
-                        markhor_render::set(ctx, t.colors.c(&t.colors.accent).with_alpha(0.95));
+                    // R52 subtle dot only.
+                    let dot_col = if launching && !item.running {
+                        t.colors.c(&t.colors.accent).with_alpha(0.95)
                     } else {
-                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(0.55));
-                    }
-                    let _ = ctx.fill();
+                        t.colors.c(&t.colors.text).with_alpha(0.55)
+                    };
+                    markhor_appkit::draw_dot(ctx, dx, dy,
+                        markhor_appkit::DOT_R_SMALL, dot_col);
                 }
             },
         );

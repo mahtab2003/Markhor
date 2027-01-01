@@ -1437,6 +1437,22 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R246 global indicator dots: one dot painter and
+/// size scale. Running dot r2.25 (Dock), page dots and
+/// pin dot r3.5 (Launcher, Notes), tag dot r4.5 (Files
+/// x4), calendar colour dot r5.0 — each hand-painted
+/// arc+set+fill. One draw_dot with DOT_R_* sizes.
+pub const DOT_R_SMALL: f64 = 2.25;
+pub const DOT_R_MED: f64 = 3.5;
+pub const DOT_R_LARGE: f64 = 4.5;
+pub fn draw_dot(ctx: &cairo::Context, cx: f64, cy: f64, r: f64,
+                colour: markhor_theme::Rgba) {
+    ctx.new_path();
+    ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    markhor_render::set(ctx, colour);
+    let _ = ctx.fill();
+}
+
 /// R245 global choice button: one selectable button.
 /// Welcome (first-run) painted accent/surface fill with
 /// a full-border stroke ON the rect and Semibold label;

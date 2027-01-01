@@ -1137,10 +1137,10 @@ impl Launcher {
                     let dots_w = pages as f64 * 16.0;
                     let mut dx = 8.0;
                     for p in 0..pages {
-                        ctx.arc(dx + 4.0, 14.0, 3.5, 0.0, std::f64::consts::TAU);
                         let a = if p == page { 0.9 } else { 0.35 };
-                        markhor_render::set(ctx, t.colors.c(&t.colors.text).with_alpha(a));
-                        let _ = ctx.fill();
+                        markhor_appkit::draw_dot(ctx, dx + 4.0, 14.0,
+                            markhor_appkit::DOT_R_MED,
+                            t.colors.c(&t.colors.text).with_alpha(a));
                         dx += 16.0;
                     }
                     let _ = dots_w;

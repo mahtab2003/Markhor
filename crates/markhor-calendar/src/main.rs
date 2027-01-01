@@ -2684,10 +2684,9 @@ impl Cal {
                         true,
                     );
                 }
-                ctx.new_path();
-                ctx.arc(44.0, (y + 13) as f64, 5.0, 0.0, std::f64::consts::TAU);
-                markhor_render::set(&ctx, swatch_rgba(&cal.colour));
-                let _ = ctx.fill();
+                markhor_appkit::draw_dot(&ctx, 44.0, (y + 13) as f64,
+                    markhor_appkit::DOT_R_LARGE + 0.5,
+                    swatch_rgba(&cal.colour));
                 let count = self.events.iter().filter(|e| e.calendar == cal.id).count();
                 let name_col = if cal.visible {
                     t.colors.c(&t.colors.text)

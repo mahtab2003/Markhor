@@ -2820,10 +2820,10 @@ impl Notes {
                 }
                 if note.pinned {
                     // Pin glyph: accent dot + stem (drawn, no emoji).
-                    ctx.new_path();
-                    ctx.arc(18.0, (y + 15) as f64, 3.5, 0.0, std::f64::consts::TAU);
+                    markhor_appkit::draw_dot(&ctx, 18.0, (y + 15) as f64,
+                        markhor_appkit::DOT_R_MED,
+                        t.colors.c(&t.colors.accent));
                     markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
-                    let _ = ctx.fill();
                     ctx.rectangle(17.2, (y + 18) as f64, 1.6, 6.0);
                     let _ = ctx.fill();
                 }
