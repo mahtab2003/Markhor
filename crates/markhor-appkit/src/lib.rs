@@ -1316,18 +1316,41 @@ impl Hits {
             .and_then(|(i, _)| self.kinds.get(i).copied())
             .unwrap_or(HitKind::Plain)
     }
-    /// Focusable enabled actions in registration order (Tab).
+    /// Focusable enabled actions in visual reading order
+    /// (Tab): top-to-bottom, left-to-right within a row
+    /// band. R262: was registration (paint) order, so Tab
+    /// jumped around whenever an app painted its toolbar
+    /// after its content or its dialog buttons right-first.
     pub fn focus_order(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut items: Vec<(i32, i32, String)> = Vec::new();
         for (i, e) in self.list.iter().enumerate() {
             let kind = self.kinds.get(i).copied().unwrap_or(HitKind::Plain);
             if kind.focusable()
                 && !self.disabled.get(i).copied().unwrap_or(false)
-                && !out.contains(&e.4)
+                && !items.iter().any(|(_, _, a)| a == &e.4)
             {
-                out.push(e.4.clone());
+                items.push((e.1, e.0, e.4.clone()));
             }
         }
+        items.sort_by_key(|(y, _, _)| *y);
+        // Row bands: y within 12px of the band's first
+        // item reads left-to-right.
+        let mut out: Vec<String> = Vec::new();
+        let mut band: Vec<(i32, i32, String)> = Vec::new();
+        let mut band_y: Option<i32> = None;
+        for item in items {
+            match band_y {
+                Some(by) if item.0 - by <= 12 => band.push(item),
+                _ => {
+                    band.sort_by_key(|(_, x, _)| *x);
+                    out.extend(band.drain(..).map(|(_, _, a)| a));
+                    band_y = Some(item.0);
+                    band.push(item);
+                }
+            }
+        }
+        band.sort_by_key(|(_, x, _)| *x);
+        out.extend(band.into_iter().map(|(_, _, a)| a));
         out
     }
 }
@@ -3447,7 +3470,20 @@ mod tests {
         assert_eq!(relative_age_group(9_999_999), "Earlier");
     }
 
-            #[test]
+                #[test]
+    fn r262_focus_order_reading_order() {
+        let mut h = Hits::default();
+        // Painted content-first, toolbar last, dialog
+        // buttons right-first: Tab must still read
+        // toolbar, field, Cancel, OK.
+        h.push_kind(20, 100, 200, 24, "field", HitKind::TextField);
+        h.push_kind(300, 300, 80, 24, "ok", HitKind::Button);
+        h.push_kind(200, 302, 80, 24, "cancel", HitKind::Button);
+        h.push_kind(20, 10, 60, 24, "toolbar", HitKind::Button);
+        assert_eq!(h.focus_order(), vec!["toolbar", "field", "cancel", "ok"]);
+    }
+
+    #[test]
     fn r261_tooltip_due_delay() {
         let m = Metrics::default();
         assert!(!tooltip_due(0, &m));
