@@ -1491,6 +1491,15 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
 /// Memos and Weather. One pill_radius(h).
 pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 
+/// R258 global stepper width: one −/+ button width for
+/// every stepper (Settings, Print copies, Photos
+/// adjustments). Was literal 26/30/36 by app, so the
+/// same control changed size between windows; scales
+/// with button_height, floored at the old 30.
+pub fn stepper_button_width(m: &Metrics) -> i32 {
+    (m.button_height + 4).max(30)
+}
+
 /// R249 global sidebar icon+label alignment: one label
 /// edge. Files sidebar labels sat at a literal x=48
 /// (icon 16 + file_sidebar_icon_size 24 + 8) at seven
@@ -3419,6 +3428,12 @@ mod tests {
         assert_eq!(relative_age_group(90_000), "Yesterday");
         assert_eq!(relative_age_group(300_000), "Previous 7 Days");
         assert_eq!(relative_age_group(9_999_999), "Earlier");
+    }
+
+        #[test]
+    fn r258_stepper_width_one() {
+        let m = Metrics::default();
+        assert_eq!(stepper_button_width(&m), 30);
     }
 
     #[test]

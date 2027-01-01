@@ -714,13 +714,14 @@ impl PrintSheet {
             m.button_height as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
             "Copies", false);
-        bordered_button(ctx, &mut self.hits, x + label_col(m), y, 30, "−",
+        let sw = crate::stepper_button_width(m);
+        bordered_button(ctx, &mut self.hits, x + label_col(m), y, sw, "−",
             false, "print:copies:-", m, t);
-        markhor_render::draw_text_box_vcenter(ctx, (x + label_col(m) + 34) as f64, y as f64,
+        markhor_render::draw_text_box_vcenter(ctx, (x + label_col(m) + sw + 4) as f64, y as f64,
             36.0, m.button_height as f64, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
             &self.copies.to_string(), true);
-        bordered_button(ctx, &mut self.hits, x + label_col(m) + 74, y, 30, "+",
+        bordered_button(ctx, &mut self.hits, x + label_col(m) + sw + 44, y, sw, "+",
             false, "print:copies:+", m, t);
         y += pitch;
         markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64, 110.0,

@@ -4189,9 +4189,10 @@ impl Photos {
             ("photoedit:brightness-dec", "photoedit:brightness-inc", "photoedit:brightness-slider")
         };
         let value = if contrast { self.pend_contrast } else { self.pend_brightness };
-        markhor_appkit::button(ctx, &mut self.hits, px, cy, 36, "−", false, dec, m, t);
-        markhor_appkit::button(ctx, &mut self.hits, px + pw - 36, cy, 36, "+", false, inc, m, t);
-        let hit = (px + 44, cy, pane_text_w(pw, 88), bh);
+        let sw = markhor_appkit::stepper_button_width(m); // R258
+        markhor_appkit::button(ctx, &mut self.hits, px, cy, sw, "−", false, dec, m, t);
+        markhor_appkit::button(ctx, &mut self.hits, px + pw - sw, cy, sw, "+", false, inc, m, t);
+        let hit = (px + sw + 8, cy, pane_text_w(pw, 2 * (sw + 8)), bh);
         if contrast {
             self.contrast_slider_rect = Some(hit);
         } else {

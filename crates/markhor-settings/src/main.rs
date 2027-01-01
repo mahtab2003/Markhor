@@ -8435,7 +8435,7 @@ impl Settings {
     fn stepper_at(&mut self, ctx: &cairo::Context, x: i32, y: i32,
                   value: &str, minus: &str, plus: &str,
                   m: &markhor_theme::Metrics, t: &Theme) -> i32 {
-        let bw = m.settings_control_height.max(30);
+        let bw = markhor_appkit::stepper_button_width(m); // R258
         self.button(ctx, x, y, bw, "\u{2212}", false, minus, m, t);
         let vw = (markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, value)
@@ -8455,7 +8455,7 @@ impl Settings {
     fn stepper_right(&mut self, ctx: &cairo::Context, x: i32, y: i32,
                      cw: i32, value: &str, minus: &str, plus: &str,
                      m: &markhor_theme::Metrics, t: &Theme) {
-        let bw = m.settings_control_height.max(30);
+        let bw = markhor_appkit::stepper_button_width(m); // R258
         let vw = (markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, value)
             .0.ceil() as i32 + 16)
@@ -11731,7 +11731,7 @@ let mut bx = x;
                     "Auto-hide delay");
                 self.button_enabled(ctx, x + ah_start, 356 + pos_extra + shift, 30, "−", false, "dockhide:-", hide, m, t);
                 markhor_render::draw_text_box_vcenter(ctx, (x + ah_value_off) as f64, (356 + pos_extra + shift) as f64, ah_value_max as f64, m.settings_control_height as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &format!("{:.2} s", hide_delay as f64 / 1000.0), true);
-                self.button_enabled(ctx, x + ah_plus_off, 356 + pos_extra + shift, 30, "+", false, "dockhide:+", hide, m, t);
+                self.button_enabled(ctx, x + ah_plus_off, 356 + pos_extra + shift, markhor_appkit::stepper_button_width(m), "+", false, "dockhide:+", hide, m, t);
                 let hot_extra = self.standalone_row(ctx, x, 404 + pos_extra + shift, cw, m, t, "Hot Edges (move the pointer into a corner)");
                 let cv = cached_toml(&markhor_core::config_file("corners.toml"));
                 let corner_label = |k: &str| -> String {
@@ -14459,7 +14459,7 @@ let mut bx = x;
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text),
                 &format!("{}%", threshold), true);
-            self.button(ctx, x + 376, y, 30, "+", false,
+            self.button(ctx, x + 376, y, markhor_appkit::stepper_button_width(m), "+", false,
                 "host:low-power-threshold:+", m, t);
             y += pitch;
             y = self.info_lines(ctx, x, y, &[
@@ -14491,7 +14491,7 @@ let mut bx = x;
                 y as f64, 70.0, m.settings_control_height as f64,
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text), &fmt_min(val), true);
-            self.button(ctx, x + 376, y, 30, "+", false,
+            self.button(ctx, x + 376, y, markhor_appkit::stepper_button_width(m), "+", false,
                 &format!("{}:+", act), m, t);
             y += pitch;
         }
@@ -15182,7 +15182,7 @@ let mut bx = x;
             44.0, m.settings_control_height as f64, &m.font_family,
             m.font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text), &format!("{:02}", hh), true);
-        self.button(ctx, tx + 90, y, 30, "+", false,
+        self.button(ctx, tx + 90, y, markhor_appkit::stepper_button_width(m), "+", false,
             "host:dt-hour:+", m, t);
         markhor_render::draw_text_box_vcenter(ctx, (tx + 128) as f64, y as f64,
             16.0, m.settings_control_height as f64, &m.font_family,
@@ -15194,7 +15194,7 @@ let mut bx = x;
             44.0, m.settings_control_height as f64, &m.font_family,
             m.font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text), &format!("{:02}", mi), true);
-        self.button(ctx, tx + 242, y, 30, "+", false,
+        self.button(ctx, tx + 242, y, markhor_appkit::stepper_button_width(m), "+", false,
             "host:dt-min:+", m, t);
         self.button(ctx, tx + 284, y, 90, "Now", false,
             "host:dt-now", m, t);
