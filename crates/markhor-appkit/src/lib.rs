@@ -1437,6 +1437,23 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R229 global error ink: one red that reads on both
+/// themes. Error text hard-coded the dark-mode red
+/// #ff453a (Music "Cannot play" + no-backend, Podcasts
+/// no-backend, VoiceMemos no-microphone) at 3.4:1 on a
+/// light surface, and Files used #ff3b30 (3.6:1) — both
+/// under 4.5:1 for small text. One error_ink picked by
+/// surface luminance: #d70015 on light (5.4:1 on white),
+/// #ff6961 on dark (6.0:1 on #1c1c1e). Recording red
+/// stays the conventional indicator colour.
+pub fn error_ink(t: &Theme) -> Rgba {
+    if markhor_theme::contrast_ratio(&t.colors.surface, "#ffffff") < 2.0 {
+        Rgba::rgb("#d70015")
+    } else {
+        Rgba::rgb("#ff6961")
+    }
+}
+
 /// R228 global section header: one style, Title Case.
 /// Sidebar/group headers were hand-painted at 33 sites
 /// (small semibold secondary, mostly boxed) and casing
@@ -2929,6 +2946,17 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn error_ink_reads_on_light_and_dark() {
+        let mut t = Theme::builtin("light");
+        t.colors.surface = "#fcfcfd".into();
+        assert_eq!(error_ink(&t), Rgba::rgb("#d70015"));
+        assert!(markhor_theme::contrast_ratio("#d70015", "#fcfcfd") >= 4.5);
+        t.colors.surface = "#2c2c2e".into();
+        assert_eq!(error_ink(&t), Rgba::rgb("#ff6961"));
+        assert!(markhor_theme::contrast_ratio("#ff6961", "#2c2c2e") >= 4.5);
     }
 
     #[test]

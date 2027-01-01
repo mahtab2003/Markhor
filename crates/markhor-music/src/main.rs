@@ -3209,7 +3209,7 @@ impl Music {
                         markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 117) as f64, (row_top + 13) as f64, 26.0, 26.0, &m.font_family, m.small_font_size, markhor_render::Weight::Bold, ink, if playing && !self.player.paused { "\u{275a}\u{275a}" } else { "\u{25b6}" }, true);
                     }
                 } else {
-                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 128 - (m.font_size-11.0).max(0.0) as i32*9) as f64, row_top as f64, (90 + (m.font_size-11.0).max(0.0) as i32*9) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba::rgb("#ff453a"), "Cannot play", true);
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 128 - (m.font_size-11.0).max(0.0) as i32*9) as f64, row_top as f64, (90 + (m.font_size-11.0).max(0.0) as i32*9) as f64, 52.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, markhor_appkit::error_ink(&t), "Cannot play", true);
                 }
                 if self.view.is_some() {
                     markhor_render::draw_text_box_vcenter(&ctx, (px + pw - 30) as f64, row_top as f64, 24.0, 52.0, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
@@ -3341,7 +3341,7 @@ impl Music {
                 markhor_render::draw_text_box(&ctx, (px + 60) as f64, (by + 36) as f64, (lines.title_max_w - 60).max(40) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sub, false);
             }
             if !self.player.backend {
-                markhor_render::draw_text_box(&ctx, px as f64, (by + 38) as f64, lines.nobackend_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
+                markhor_render::draw_text_box(&ctx, px as f64, (by + 38) as f64, lines.nobackend_max_w, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_appkit::error_ink(&t), "No player backend — install ffmpeg (ffplay) for playback", false);
             }
             // Progress. While seek-dragging (v0.0.62) the bar
             // and clock preview the drag target; the seek

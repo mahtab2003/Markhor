@@ -1163,7 +1163,7 @@ impl Memos {
             } else if self.device_rx.is_some() {
                 markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "Looking for a microphone…", false);
             } else if self.device.is_none() && !self.memos.is_empty() {
-                markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No microphone found — playback only", false);
+                markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, markhor_appkit::error_ink(&t), "No microphone found — playback only", false);
             } else if let Some((_, label)) = self.device {
                 markhor_render::draw_text_box(&ctx, 24.0, 66.0, line_max, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), label, false);
                 markhor_appkit::button(&ctx, &mut self.hits, 24, 92, hg.record_w, "● Record", false, "record", &m, &t);

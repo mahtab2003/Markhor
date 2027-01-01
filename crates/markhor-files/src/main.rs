@@ -10620,13 +10620,13 @@ impl Files {
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 34) as f64, (bw - 56) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), title, false);
                     markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 58) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, false);
                     markhor_render::fill_rounded(ctx, (bx + 28) as f64, (by + 72) as f64, (bw - 56) as f64, 32.0, m.control_radius, t.colors.c(&t.colors.surface));
-                    markhor_render::stroke_rounded(ctx, (bx + 28) as f64, (by + 72) as f64, (bw - 56) as f64, 32.0, m.control_radius, if error.is_empty() { t.colors.c(&t.colors.accent) } else { Rgba::rgb("#ff3b30") }, 1.5);
+                    markhor_render::stroke_rounded(ctx, (bx + 28) as f64, (by + 72) as f64, (bw - 56) as f64, 32.0, m.control_radius, if error.is_empty() { t.colors.c(&t.colors.accent) } else { markhor_appkit::error_ink(t) }, 1.5);
                     markhor_render::draw_text_box_vcenter(ctx, (bx + 38) as f64, (by + 72) as f64, (bw - 76) as f64, 32.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &edit.text, false);
                     let before: String = edit.text.chars().take(edit.cursor).collect();
                     let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &before);
                     fill_rect(ctx, ((bx + 38) as f64 + tw + 0.5).min((bx + bw - 40) as f64), (by + 79) as f64, 1.5, 18.0, t.colors.c(&t.colors.text));
                     if !error.is_empty() {
-                        markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 112) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, Rgba::rgb("#ff3b30"), error, false);
+                        markhor_render::draw_text_box(ctx, (bx + 28) as f64, (by + 112) as f64, (bw - 56) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_appkit::error_ink(t), error, false);
                     }
                     let confirm_label = match kind { PromptKind::GoTo => "Go", PromptKind::Connect => "Connect", PromptKind::NewTag => "Add Tag" };
                     let (cancel_off, cancel_w, confirm_off, confirm_w) = dialog_buttons(bw, m.row_padding_x,

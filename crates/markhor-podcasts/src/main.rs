@@ -2368,7 +2368,7 @@ impl Pods {
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.pause_x, by + 10, player_g.pause_w, if can_replay { "Play" } else if self.player.paused { "Resume" } else { "Pause" }, can_replay || !idle, "pause", dis_play, &m, &t); // R65 transport is primary
             markhor_appkit::button_state(&ctx, &mut self.hits, player_g.stop_x, by + 10, player_g.stop_w, "Stop", false, "stop", dis, &m, &t);
             if !self.player.backend {
-                markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_theme::Rgba::rgb("#ff453a"), "No player backend — install ffmpeg (ffplay) for playback", false);
+                markhor_render::draw_text_box(&ctx, 24.0, (by + 32) as f64, player_g.clock_max.max(player_g.title_max) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, markhor_appkit::error_ink(&t), "No player backend — install ffmpeg (ffplay) for playback", false);
             } else if !self.status.is_empty() && !self.discover {
                 // Discover has its own status line; a feed-fetch
                 // error from the library must not leak into it.
