@@ -29,7 +29,7 @@ pub use clipboard::{Clipboard, TextEdit};
 pub use open_panel::{OpenPanel, Outcome as PanelOutcome, PanelKind, PanelSpec};
 pub use picker::{parse_hhmm, parse_iso_date, Picker, PickerOutcome};
 pub use sheets::{AlertButton, AlertSheet, ColourPanel, PrintSheet, SheetOutcome};
-pub use menu::{menu_item_at, menu_reveal, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
+pub use menu::{menu_item_at, menu_label_extra_w, menu_reveal, menu_row_layout, menu_step, menu_type_ahead, menu_view, menu_wheel_delta, ContextMenu, MenuItem, MenuView};
 
 /// Build a shared context menu bound to this app's connection
 /// (item I1): resolves the root window and the ARGB
@@ -2366,6 +2366,21 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn menu_row_layout_shared_family_geometry() {
+        let m = Metrics::default();
+        let plain = menu_row_layout(&m, 240.0, 5.0, m.menu_item_height as f64, false);
+        let check = menu_row_layout(&m, 240.0, 5.0, m.menu_item_height as f64, true);
+        // Same bubble family; check column only moves text.
+        assert_eq!(plain.bubble_x, check.bubble_x);
+        assert_eq!(plain.bubble_h, check.bubble_h);
+        assert!(check.text_x > plain.text_x);
+        // Label box never reaches the bubble's right inset.
+        assert!(plain.text_x + plain.text_max_w
+            <= plain.bubble_x + plain.bubble_w - markhor_render::text_inset_x(&m) + 0.01);
+        assert!(menu_label_extra_w(&m, true) > menu_label_extra_w(&m, false));
     }
 
     #[test]

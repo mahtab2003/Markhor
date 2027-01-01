@@ -170,6 +170,30 @@ fn check_col(m: &Metrics) -> f64 {
     (m.menu_font_size * 0.9).ceil()
 }
 
+/// R208 global menu row: ONE row geometry for context
+/// menus and panel dropdowns. They had drifted: appkit
+/// bubble inset 4 / height item-2 / text at 30 (check
+/// column), panel bubble inset menu_padding_y (5) /
+/// full item height / text at menu_padding_x (14) drawn
+/// UNBOUNDED (long Wi-Fi SSID labels painted past the
+/// card edge). Both now lay out through here: bubble
+/// from list_row_layout, text ellipsised into
+/// text_max_w. `check` reserves the checkmark column
+/// (context menus); panel menus pass false.
+pub fn menu_row_layout(m: &Metrics, card_w: f64, y: f64, h: f64, check: bool)
+    -> markhor_render::RowLayout {
+    markhor_render::list_row_layout(m, 0.0, y, card_w, h, check, check_col(m))
+}
+
+/// Width a menu card must add around a measured label:
+/// text_x + right selection inset + bubble inset
+/// (+ chevron room handled by caller). Shared by both
+/// menu families' size measurement.
+pub fn menu_label_extra_w(m: &Metrics, check: bool) -> f64 {
+    let probe = menu_row_layout(m, 1000.0, 0.0, m.menu_item_height as f64, check);
+    probe.text_x + markhor_render::text_inset_x(m) + probe.bubble_x
+}
+
 fn menu_size(items: &[MenuItem], m: &Metrics, theme: &Theme) -> (i32, i32) {
     let surf = markhor_render::new_surface(4, 4);
     let ctx = cairo::Context::new(&surf).unwrap();
@@ -177,7 +201,7 @@ fn menu_size(items: &[MenuItem], m: &Metrics, theme: &Theme) -> (i32, i32) {
     // Row geometry from the shared layout: label starts at
     // text_x, and the right selection inset (+ chevron room)
     // must remain after it.
-    let probe = markhor_render::list_row_layout(m, 0.0, 0.0, 1000.0, m.menu_item_height as f64, true, check_col(m));
+    let probe = menu_row_layout(m, 1000.0, 0.0, m.menu_item_height as f64, true);
     for item in items {
         if !item.is_sep() {
             let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, &item.label);
@@ -783,7 +807,7 @@ impl ContextMenu {
                     // from the card, check column + label inset
                     // from the bubble by selection_padding_x, ink
                     // centred in the bubble.
-                    let row = markhor_render::list_row_layout(&m, 0.0, iy, w as f64, m.menu_item_height as f64, true, check_col(&m));
+                    let row = menu_row_layout(&m, w as f64, iy, m.menu_item_height as f64, true);
                     if item.is_sep() {
                         // v0.0.227: separator inset is the
                         // menu family token (menu_padding_x

@@ -2292,10 +2292,10 @@ impl Panel {
         for item in &menu.items {
             if item.label != "-" {
                 let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, &item.label);
-                // Text + menu_padding_x both sides +
-                // spacing_sm trailing (36 at defaults).
-                w = w.max(tw as i32 + 2 * m.menu_padding_x.max(0)
-                    + m.spacing_sm.max(0));
+                // R208: shared menu row geometry
+                // (text_x + right inset + bubble inset).
+                w = w.max(tw as i32
+                    + markhor_appkit::menu_label_extra_w(m, false).ceil() as i32);
             }
             if parse_slider_pct(&item.action).is_some() {
                 // A usable slider track even when every label
@@ -2574,8 +2574,12 @@ impl Panel {
                     // on the raw dark blue measured 3.65:1 (and
                     // vanished on a yellow accent).
                     let (hot_fill, hot_ink) = t.colors.accent_pair();
+                    // R208: shared menu row layout (bubble
+                    // inset/height + bounded label, as
+                    // context menus).
+                    let row = markhor_appkit::menu_row_layout(&m, w as f64, iy as f64, ih as f64, false);
                     if hover == i as i32 && item.enabled {
-                        markhor_render::fill_rounded(ctx, m.menu_padding_y as f64, iy as f64, (w - 2 * m.menu_padding_y.max(0)) as f64, ih as f64, m.selection_radius, hot_fill);
+                        markhor_render::draw_selection_bubble(ctx, row.bubble_x, row.bubble_y, row.bubble_w, row.bubble_h, m.selection_radius, hot_fill);
                     }
                     let col = if !item.enabled {
                         t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha)
@@ -2613,7 +2617,7 @@ impl Panel {
                         ctx.set_line_width(1.0);
                         let _ = ctx.stroke();
                     } else {
-                        markhor_render::draw_text_vcenter(ctx, m.menu_padding_x as f64, iy as f64, m.menu_item_height as f64, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, col, &item.label);
+                        markhor_render::draw_text_box_vcenter(ctx, row.text_x, row.bubble_y, row.text_max_w, row.bubble_h, &m.font_family, m.menu_font_size, markhor_render::Weight::Normal, col, &item.label, false);
                     }
                 }
             }
