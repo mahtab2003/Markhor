@@ -1028,6 +1028,22 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R287 global priority marks/label: 0 none, 1 !,
+/// 2 !!, 3 !!! (macOS Reminders). Row and editor each
+/// matched by hand; a corrupt stored 9 sorted as top
+/// priority but painted as none. Clamped once here.
+pub fn priority_marks(p: i64) -> &'static str {
+    match p.clamp(0, 3) { 1 => "! ", 2 => "!! ", 3 => "!!! ", _ => "" }
+}
+pub fn priority_label(p: i64) -> &'static str {
+    match p.clamp(0, 3) {
+        1 => "Priority: Low !",
+        2 => "Priority: Medium !!",
+        3 => "Priority: High !!!",
+        _ => "Priority: None",
+    }
+}
+
 /// R286 global repeat label: "Never" / "Every day" /
 /// "Every 3 days" one display spelling. Calendar said
 /// "Every day", Reminders rows said "daily" /
@@ -3659,6 +3675,14 @@ mod tests {
     }
 
             #[test]
+    fn r287_priority_marks_clamped() {
+        assert_eq!(priority_marks(3), "!!! ");
+        assert_eq!(priority_marks(9), "!!! ");
+        assert_eq!(priority_label(0), "Priority: None");
+        assert_eq!(priority_label(-2), "Priority: None");
+    }
+
+    #[test]
     fn r286_fmt_repeat_label() {
         assert_eq!(fmt_repeat("daily", 1), "Every day");
         assert_eq!(fmt_repeat("week", 3), "Every 3 weeks");

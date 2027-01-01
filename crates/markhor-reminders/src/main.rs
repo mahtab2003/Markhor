@@ -2530,12 +2530,7 @@ impl Rem {
                 }
                 self.hits
                     .push(px, iy - 2, 26, 26, &format!("toggle:{}", r.id));
-                let prio = match r.priority {
-                    1 => "! ",
-                    2 => "!! ",
-                    3 => "!!! ",
-                    _ => "",
-                };
+                let prio = markhor_appkit::priority_marks(r.priority); // R287
                 let title_col = if r.done {
                     t.colors.c(&t.colors.text_secondary)
                 } else {
@@ -2989,12 +2984,7 @@ impl Rem {
                 &m,
                 &t,
             );
-            let prio_label = match self.f_priority {
-                1 => "Priority: Low !",
-                2 => "Priority: Medium !!",
-                3 => "Priority: High !!!",
-                _ => "Priority: None",
-            };
+            let prio_label = markhor_appkit::priority_label(self.f_priority); // R287
             markhor_appkit::button(
                 &ctx,
                 &mut self.hits,
