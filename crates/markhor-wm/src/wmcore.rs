@@ -233,6 +233,34 @@ pub fn switcher_grid(n: usize, screen_w: i32, screen_h: i32) -> (i32, i32, i32) 
     }
 }
 
+/// R266 switcher grid step: Up/Down move a whole row
+/// (clamped, no wrap — grid navigation), Home/End jump
+/// to first/last. Left/Right/Tab keep wraparound step.
+pub fn switch_step_grid(sel: usize, len: usize, cols: i32, delta_rows: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cols = cols.max(1) as isize;
+    let next = sel as isize + delta_rows as isize * cols;
+    next.clamp(0, len as isize - 1) as usize
+}
+
+/// R266 switcher cell under a point (card-relative),
+/// or None outside the grid / past the last window.
+pub fn switcher_cell_at(x: i32, y: i32, cols: i32, cell: (i32, i32), len: usize) -> Option<usize> {
+    let (cw, ch) = cell;
+    if x < 12 || y < 12 || cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let col = (x - 12) / cw;
+    let row = (y - 12) / ch;
+    if col >= cols.max(1) {
+        return None;
+    }
+    let idx = (row * cols.max(1) + col) as usize;
+    if idx < len { Some(idx) } else { None }
+}
+
 /// Switcher selection step with wraparound.
 pub fn switch_step(sel: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
@@ -1149,6 +1177,12 @@ mod stage_tests {
         }
         // Ordinary counts keep the full-size cell.
         assert_eq!(switcher_grid(6, 1920, 1080), (6, 112, 104));
+        assert_eq!(switch_step_grid(1, 10, 4, 1), 5);
+        assert_eq!(switch_step_grid(9, 10, 4, 1), 9);
+        assert_eq!(switch_step_grid(1, 10, 4, -1), 0);
+        assert_eq!(switcher_cell_at(12 + 112 + 5, 12 + 104 + 5, 4, (112, 104), 10), Some(5));
+        assert_eq!(switcher_cell_at(5, 50, 4, (112, 104), 10), None);
+        assert_eq!(switcher_cell_at(12 + 3 * 112, 12 + 2 * 104, 4, (112, 104), 10), None);
     }
 
     #[test]

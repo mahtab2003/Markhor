@@ -6101,6 +6101,22 @@ impl Wm {
         self.draw_switcher();
     }
 
+    /// R266: Up/Down/Home/End grid navigation.
+    fn step_switcher_grid(&mut self, delta_rows: i32) {
+        if let Some(sw) = &mut self.switcher {
+            let cols = ((sw.rect.2 - 24) / sw.cell.0.max(1)).max(1);
+            sw.sel = wmcore::switch_step_grid(sw.sel, sw.wins.len(), cols, delta_rows);
+        }
+        self.draw_switcher();
+    }
+
+    fn jump_switcher(&mut self, last: bool) {
+        if let Some(sw) = &mut self.switcher {
+            sw.sel = if last { sw.wins.len().saturating_sub(1) } else { 0 };
+        }
+        self.draw_switcher();
+    }
+
     fn close_switcher(&mut self, commit: bool) {
         let Some(sw) = self.switcher.take() else { return };
         let _ = self.conn.ungrab_keyboard(Time::CURRENT_TIME);
@@ -7507,6 +7523,20 @@ fn main() {
         // and thaw, never replay into the app under a live
         // keyboard grab (switcher) or leave the overlay
         // painted over a focused window (stale image).
+        // R266: click a switcher cell to select + commit.
+        if let Event::ButtonPress(e) = &event {
+            if let Some(sw) = &wm.switcher {
+                if e.event == sw.win {
+                    let cols = ((sw.rect.2 - 24) / sw.cell.0.max(1)).max(1);
+                    if let Some(idx) = wmcore::switcher_cell_at(
+                        e.event_x as i32, e.event_y as i32, cols, sw.cell, sw.wins.len()) {
+                        if let Some(sw) = &mut wm.switcher { sw.sel = idx; }
+                        wm.close_switcher(true);
+                        continue;
+                    }
+                }
+            }
+        }
         if let Event::ButtonPress(e) = &event {
             if wm.clients.contains_key(&e.event)
                 && (wm.switcher.is_some() || wm.mc.is_some()
@@ -7653,6 +7683,10 @@ fn main() {
                             wm.step_switcher(state & markhor_core::keybinds::MOD_SHIFT == 0),
                         Some(0xff51) => wm.step_switcher(false),
                         Some(0xff53) => wm.step_switcher(true),
+                        Some(0xff52) => wm.step_switcher_grid(-1), // Up
+                        Some(0xff54) => wm.step_switcher_grid(1),  // Down
+                        Some(0xff50) => wm.jump_switcher(false),   // Home
+                        Some(0xff57) => wm.jump_switcher(true),    // End
                         _ => {}
                     }
                 } else if wm.mc.is_some() && syms.first() == Some(&0xff1b) {
