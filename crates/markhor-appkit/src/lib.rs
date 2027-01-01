@@ -1437,6 +1437,36 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R226 global progress bar: one height, track and fill.
+/// Bars were hand-painted per app — Clock timer 6px pill
+/// track border 0.6, Files copy 8px radius_xs with an
+/// 8px minimum fill (0% already read as started),
+/// Podcasts download/seek and Music seek 6px radius_xs
+/// track border 0.5, Podcasts download frac unclamped.
+/// One bar: PROGRESS_BAR_H pill, border track at
+/// PROGRESS_TRACK_ALPHA, accent fill clamped to the
+/// track; zero paints no fill, any progress paints at
+/// least a pill dot so started work is visible.
+pub const PROGRESS_BAR_H: f64 = 6.0;
+pub const PROGRESS_TRACK_ALPHA: f64 = 0.55;
+pub fn progress_fill_w(w: f64, frac: f64) -> f64 {
+    let w = w.max(0.0);
+    let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+    if f <= 0.0 { 0.0 } else { (w * f).max(PROGRESS_BAR_H).min(w) }
+}
+pub fn draw_progress_bar(ctx: &cairo::Context, x: f64, y: f64, w: f64,
+                         frac: f64, t: &Theme) {
+    let w = w.max(0.0);
+    markhor_render::fill_rounded(ctx, x, y, w, PROGRESS_BAR_H,
+        PROGRESS_BAR_H / 2.0,
+        t.colors.c(&t.colors.border).with_alpha(PROGRESS_TRACK_ALPHA));
+    let fw = progress_fill_w(w, frac);
+    if fw > 0.0 {
+        markhor_render::fill_rounded(ctx, x, y, fw, PROGRESS_BAR_H,
+            PROGRESS_BAR_H / 2.0, t.colors.c(&t.colors.accent));
+    }
+}
+
 /// R217 global card paint: one fill, border and radius
 /// for floating cards. Cards were hand-painted per app:
 /// surface fill with full border (sheets, picker, Music,
@@ -2861,6 +2891,19 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn progress_fill_clamped_and_honest_at_zero() {
+        assert_eq!(progress_fill_w(200.0, 0.0), 0.0);
+        assert_eq!(progress_fill_w(200.0, 0.5), 100.0);
+        assert_eq!(progress_fill_w(200.0, 1.7), 200.0);
+        assert_eq!(progress_fill_w(200.0, -0.2), 0.0);
+        assert_eq!(progress_fill_w(200.0, f64::NAN), 0.0);
+        // Started work shows at least a pill dot, never
+        // wider than a narrow track.
+        assert_eq!(progress_fill_w(200.0, 0.001), PROGRESS_BAR_H);
+        assert_eq!(progress_fill_w(4.0, 0.5), 4.0);
     }
 
     #[test]

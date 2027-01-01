@@ -2213,8 +2213,7 @@ impl Clock {
             if !self.timer_total.is_zero() {
                 let frac = (left.as_secs_f64() / self.timer_total.as_secs_f64()).clamp(0.0, 1.0);
                 let bw = (w - 48).max(0);
-                markhor_render::fill_rounded(ctx, 24.0, ey as f64, bw as f64, 6.0, 3.0, t.colors.c(&t.colors.border).with_alpha(0.6));
-                markhor_render::fill_rounded(ctx, 24.0, ey as f64, bw as f64 * frac, 6.0, 3.0, t.colors.c(&t.colors.accent));
+                markhor_appkit::draw_progress_bar(ctx, 24.0, ey as f64, bw as f64, frac, t);
                 ey += 6 + m.spacing_md;
             }
             btn(&self.tracker, &self.prev_hits, &mut self.hits, ctx, 24, ey, btn_w + 40, "Add Timer", false, "timer:add", m, t);

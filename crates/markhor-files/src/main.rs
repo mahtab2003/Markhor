@@ -10431,8 +10431,7 @@ impl Files {
             markhor_render::draw_text_box(ctx, (bx + 24) as f64, (by + 20) as f64, (bw - 48) as f64, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &p.label, false);
             let done = p.done.load(std::sync::atomic::Ordering::Relaxed);
             let frac = (done as f64 / p.total as f64).clamp(0.0, 1.0);
-            markhor_render::fill_rounded(ctx, (bx + 24) as f64, (by + 56) as f64, (bw - 48) as f64, 8.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.6));
-            markhor_render::fill_rounded(ctx, (bx + 24) as f64, (by + 56) as f64, ((bw - 48) as f64 * frac).max(8.0), 8.0, m.radius_xs, t.colors.c(&t.colors.accent));
+            markhor_appkit::draw_progress_bar(ctx, (bx + 24) as f64, (by + 57) as f64, (bw - 48) as f64, frac, t);
             let cancel_w = 86.max(markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Semibold, "Cancel").0.round() as i32 + 2 * m.row_padding_x);
             let cancel_x = bx + bw - 24 - cancel_w;
             markhor_render::draw_text_box(ctx, (bx + 24) as f64, (by + 84) as f64, info_header_max_w(cancel_x, (bx + 24) as f64, m.spacing_sm), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &format!("{} of {}", fmt_bytes(done), fmt_bytes(p.total)), false);

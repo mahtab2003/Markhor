@@ -2293,12 +2293,8 @@ impl Pods {
                     (w - 220).max(80) as f64, &m.font_family, m.small_font_size,
                     markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
                     &format!("Downloading {} — {:.0}%", title, frac * 100.0), false);
-                markhor_render::fill_rounded(&ctx, 24.0, (dy + 20) as f64,
-                    (w - 220).max(80) as f64, 6.0, 3.0,
-                    t.colors.c(&t.colors.border).with_alpha(0.5));
-                markhor_render::fill_rounded(&ctx, 24.0, (dy + 20) as f64,
-                    (w - 220).max(80) as f64 * frac, 6.0, 3.0,
-                    t.colors.c(&t.colors.accent));
+                markhor_appkit::draw_progress_bar(&ctx, 24.0, (dy + 20) as f64,
+                    (w - 220).max(80) as f64, frac, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, w - 180, dy, 156,
                     "Cancel Download", false, "download:cancel", &m, &t);
             }
@@ -2333,10 +2329,7 @@ impl Pods {
             };
             let sx = m.spacing_xl;
             let swd = pane_text_w(w, 2 * sx);
-            markhor_render::fill_rounded(&ctx, sx as f64, (h - 14) as f64, swd as f64, 6.0, m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.5));
-            if frac > 0.0 {
-                markhor_render::fill_rounded(&ctx, sx as f64, (h - 14) as f64, swd as f64 * frac, 6.0, m.radius_xs, t.colors.c(&t.colors.accent));
-            }
+            markhor_appkit::draw_progress_bar(&ctx, sx as f64, (h - 14) as f64, swd as f64, frac, &t);
             if self.player.current.is_some() {
                 self.hits.push_kind(sx, h - 22, swd, 20, "seek", markhor_appkit::HitKind::DividerV);
             }
