@@ -2051,7 +2051,16 @@ pub fn text_field_state(
         // field (was unbounded: "/path or album name"
         // at font_size 17 painted past the Photos
         // sidebar over the grid captions).
-        markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), placeholder, false);
+        // R210: placeholder fades with the field when
+        // disabled (was full secondary ink, brighter
+        // than disabled text, so a disabled empty field
+        // read as enabled).
+        let ph_col = if state.disabled {
+            t.colors.c(&t.colors.text_secondary).with_alpha(m.disabled_alpha)
+        } else {
+            t.colors.c(&t.colors.text_secondary)
+        };
+        markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), h, &m.font_family, m.font_size, markhor_render::Weight::Normal, ph_col, placeholder, false);
         if focused && caret_visible(m, monotonic_ms()) {
             let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, "Ag");
             let baseline = y as f64 + h / 2.0 + (ascent - descent) / 2.0;
@@ -2105,6 +2114,31 @@ pub fn text_field_state(
     } else {
         hits.push_kind(x, y, w, m.field_height, action, HitKind::TextField);
     }
+}
+
+/// R210 global text-field selection band geometry:
+/// (band_x, band_y, band_w, band_h, scroll). The five
+/// editor copies (Calendar/Contacts/Notes/Reminders/
+/// Stickies common.rs) each hard-coded x+10 / y+4 /
+/// 20px band / 28px clip / w-30 scroll room, so at a
+/// larger field_height or row_padding_x the band sat
+/// off the ink and scrolled differently from the field
+/// text under it (text_field scrolls at w-2*pad-4).
+/// One geometry from the same tokens text_field uses.
+pub fn text_field_selection_band(
+    x: i32, y: i32, w: i32,
+    lo_w: f64, hi_w: f64, cursor_w: f64,
+    m: &Metrics,
+) -> (f64, f64, f64, f64, f64) {
+    let pad = m.row_padding_x.max(0) as f64;
+    let avail = w as f64 - 2.0 * pad - 4.0;
+    let scroll = (cursor_w - avail).max(0.0);
+    let inset_y = m.spacing_xs.max(0) as f64;
+    (x as f64 + pad + lo_w - scroll,
+     y as f64 + inset_y,
+     (hi_w - lo_w).max(2.0),
+     (m.field_height as f64 - 2.0 * inset_y).max(0.0),
+     scroll)
 }
 
 /// Real pixel line height for a theme font size.
@@ -2386,6 +2420,28 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn text_field_selection_band_follows_tokens() {
+        let m = Metrics::default();
+        let (bx, by, bw, bh, scroll) =
+            text_field_selection_band(100, 50, 300, 20.0, 80.0, 40.0, &m);
+        assert_eq!(bx, 100.0 + m.row_padding_x as f64 + 20.0);
+        assert_eq!(by, 50.0 + m.spacing_xs as f64);
+        assert_eq!(bw, 60.0);
+        assert_eq!(bh, m.field_height as f64 - 2.0 * m.spacing_xs as f64);
+        assert_eq!(scroll, 0.0);
+        // Long text scrolls exactly like text_field.
+        let avail = 300.0 - 2.0 * m.row_padding_x as f64 - 4.0;
+        let (_, _, _, _, scroll) =
+            text_field_selection_band(100, 50, 300, 0.0, 10.0, avail + 30.0, &m);
+        assert_eq!(scroll, 30.0);
+        // Taller field, taller band.
+        let mut big = Metrics::default();
+        big.field_height = 40;
+        assert_eq!(text_field_selection_band(0, 0, 300, 0.0, 10.0, 0.0, &big).3,
+            40.0 - 2.0 * m.spacing_xs as f64);
     }
 
     #[test]

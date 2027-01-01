@@ -400,7 +400,6 @@ pub fn draw_field(
         let before = &field.text[..field.cursor.min(field.text.len())];
         let (bw, _) =
             markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, before);
-        let scroll = (bw - (w as f64 - 30.0)).max(0.0);
         let (lw, _) = markhor_render::text_size(
             ctx,
             &m.font_family,
@@ -415,16 +414,13 @@ pub fn draw_field(
             markhor_render::Weight::Normal,
             &field.text[..hi],
         );
+        let (band_x, band_y, band_w, band_h, _scroll) =
+            markhor_appkit::text_field_selection_band(x, y, w, lw, hw, bw, m);
         ctx.save().unwrap();
-        ctx.rectangle(x as f64, y as f64, w as f64, 28.0);
+        ctx.rectangle(x as f64, y as f64, w as f64, m.field_height as f64);
         ctx.clip();
         markhor_render::set(ctx, t.colors.c(&t.colors.selection).with_alpha(0.45));
-        ctx.rectangle(
-            x as f64 + 10.0 + lw - scroll,
-            y as f64 + 4.0,
-            (hw - lw).max(2.0),
-            20.0,
-        );
+        ctx.rectangle(band_x, band_y, band_w, band_h);
         let _ = ctx.fill();
         ctx.restore().unwrap();
     }
