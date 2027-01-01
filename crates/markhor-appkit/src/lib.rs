@@ -1496,6 +1496,17 @@ pub fn pill_radius(h: f64) -> f64 { (h / 2.0).max(0.0) }
 /// adjustments). Was literal 26/30/36 by app, so the
 /// same control changed size between windows; scales
 /// with button_height, floored at the old 30.
+/// R259 global favourite star: one paint (systemOrange,
+/// Bold, small_font_size so it tracks Text size) for
+/// Files list/gallery and Photos grid. Was literal
+/// 12pt in Files, font_size in Photos, colour spelled
+/// at each site. Centred in (x, box_y, w, box_h).
+pub fn draw_favourite_star(ctx: &cairo::Context, x: f64, box_y: f64, w: f64, box_h: f64, m: &Metrics) {
+    markhor_render::draw_text_box_vcenter(ctx, x, box_y, w, box_h,
+        &m.font_family, m.small_font_size, markhor_render::Weight::Bold,
+        markhor_theme::Rgba::rgb("#ff9f0a"), "\u{2605}", true);
+}
+
 pub fn stepper_button_width(m: &Metrics) -> i32 {
     (m.button_height + 4).max(30)
 }

@@ -3840,7 +3840,7 @@ impl Photos {
                 }
             }
             if self.favourites.contains(p) {
-                markhor_render::draw_text_box(ctx, (cx + cell - 28) as f64, (cy + 6) as f64, lines.star_max, &m.font_family, m.font_size, markhor_render::Weight::Bold, markhor_theme::Rgba::rgb("#ff9f0a"), "★", false);
+                markhor_appkit::draw_favourite_star(ctx, (cx + cell - 28) as f64, cy as f64, lines.star_max, 24.0, m);
             }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             markhor_render::draw_text_box(ctx, cx as f64, (cy + 122) as f64, cell as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &name, true);

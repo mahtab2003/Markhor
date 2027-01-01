@@ -6586,7 +6586,7 @@ impl Files {
                 markhor_render::draw_text_box_vcenter(ctx, (x + rg.text_dx) as f64, y as f64, (col_w - rg.text_dx - 36) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, false);
             }
             if self.favourites.contains(&entry.path) {
-                markhor_render::draw_text_box_vcenter(ctx, (x + col_w - 36) as f64, y as f64, 16.0, rg.bubble_h as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", true);
+                markhor_appkit::draw_favourite_star(ctx, (x + col_w - 36) as f64, y as f64, 16.0, rg.bubble_h as f64, m);
             }
             if let Some(tag) = self.tags_for(&entry.path).first() {
                 markhor_appkit::draw_dot_label(ctx, (x + col_w - 14) as f64,
@@ -6644,7 +6644,7 @@ impl Files {
         // spacing_sm from the top, label spacing_sm below.
         self.draw_entry_visual(ctx, &entry, (x + item_w / 2 - 32) as f64, (strip_y + m.spacing_sm) as f64, 64.0);
         if self.favourites.contains(&entry.path) {
-            markhor_render::draw_text_box(ctx, (x + 10) as f64, (strip_y + 8) as f64, (item_w - 20).max(0) as f64, &m.font_family, 12.0, markhor_render::Weight::Bold, Rgba::rgb("#ff9f0a"), "★", false);
+            markhor_appkit::draw_favourite_star(ctx, (x + 6) as f64, strip_y as f64, 20.0, 24.0, m);
         }
         markhor_render::draw_text_multiline(ctx, (x + m.spacing_sm) as f64, (strip_y + m.spacing_sm + 64 + m.spacing_sm) as f64, (item_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, 2, true);
         self.hits.push(Hit { x, y: strip_y, w: item_w, h: item_h, action: format!("entry:{}", entry_idx) });
