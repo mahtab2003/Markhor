@@ -1415,7 +1415,7 @@ fn radar_controls_geom(pw: i32, gap: i32) -> RadarControls {
 
 impl Weather {
     fn temp(&self, c: f64) -> String {
-        if self.fahrenheit { format!("{:.0}°F", c * 9.0 / 5.0 + 32.0) } else { format!("{:.0}°C", c) }
+        markhor_appkit::fmt_temp_c(c, self.fahrenheit) // R284
     }
     /// R128: missing API value shows a dash, never 0.
     fn temp_opt(&self, c: Option<f64>) -> String {

@@ -1028,6 +1028,16 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R284 global temperature: "21\u{b0}C" / "70\u{b0}F" one
+/// spelling, no space before the degree (Weather had
+/// none, Settings battery/disk had "21 \u{b0}C"), and -0
+/// normalised (a -0.4\u{b0} reading read "-0\u{b0}C").
+pub fn fmt_temp_c(c: f64, fahrenheit: bool) -> String {
+    let v = if fahrenheit { c * 9.0 / 5.0 + 32.0 } else { c };
+    let v = if v.is_finite() { v.round() } else { 0.0 };
+    format!("{}\u{b0}{}", v as i64, if fahrenheit { "F" } else { "C" })
+}
+
 /// R282 global zoom spelling: scale -> "100%". Whole
 /// percent at/above 10%, one decimal below (fit-to-page
 /// on a huge image read "0%" with {:.0} in Preview and
@@ -3621,6 +3631,13 @@ mod tests {
     }
 
             #[test]
+    fn r284_fmt_temp_spelling() {
+        assert_eq!(fmt_temp_c(21.4, false), "21\u{b0}C");
+        assert_eq!(fmt_temp_c(-0.4, false), "0\u{b0}C");
+        assert_eq!(fmt_temp_c(0.0, true), "32\u{b0}F");
+    }
+
+    #[test]
     fn r282_fmt_zoom_spelling() {
         assert_eq!(fmt_zoom(1.0), "100%");
         assert_eq!(fmt_zoom(0.004), "0.4%");

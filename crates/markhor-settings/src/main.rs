@@ -4656,7 +4656,7 @@ fn parse_udisks_smart(text: &str) -> Option<String> {
         // Kelvin in udisks2.
         if let Ok(k) = t.parse::<f64>() {
             if k > 0.0 {
-                parts.push(format!("{:.0} °C", k - 273.15));
+                parts.push(markhor_appkit::fmt_temp_c(k - 273.15, false)); // R284
             }
         }
     }
@@ -5316,7 +5316,7 @@ fn collect_battery(s: &mut HostSnap) {
             // cold; presence of the file is the signal.
             if let Some(t) = read_i("temp") {
                 if t > -1000 {
-                    lines.push(format!("  Temperature: {:.1} °C",
+                    lines.push(format!("  Temperature: {:.1}°C", // R284 spelling
                         t as f64 / 10.0));
                 }
             }
@@ -24206,7 +24206,7 @@ mod tests {
         let smart = parse_udisks_smart(
             "  SmartFailing:                    false\n  SmartTemperature:                313\n  SmartPowerOnSeconds:             360000\n  SmartNumAttributesFailing:       0\n");
         assert_eq!(smart.as_deref(),
-            Some("SMART health: Verified · 40 °C · powered on 100 h"));
+            Some("SMART health: Verified · 40°C · powered on 100 h"));
         assert!(parse_udisks_smart("  Id: WDC").is_none());
         assert_eq!(parse_smartctl_health(
             "SMART overall-health self-assessment test result: PASSED")
