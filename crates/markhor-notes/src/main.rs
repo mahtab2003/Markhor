@@ -2711,19 +2711,8 @@ impl Notes {
                     label,
                     false,
                 );
-                markhor_render::draw_text_box_vcenter(
-                    &ctx,
-                    (sw - 60) as f64,
-                    y as f64,
-                    40.0,
-                    m.list_row_height as f64,
-                    &m.font_family,
-                    m.small_font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    &count.to_string(),
-                    true,
-                );
+                markhor_appkit::draw_sidebar_count(&ctx, (sw - 20) as f64,
+                    y as f64, m.list_row_height as f64, *count, &m, &t);
                 // Visible-part hit only.
                 let hy = y.max(fg.top);
                 let vh = (y + m.list_row_height).min(fg.top + fg.view_h) - hy;

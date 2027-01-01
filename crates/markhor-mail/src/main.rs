@@ -644,7 +644,7 @@ impl App {
         markhor_render::draw_text_box(ctx, pad as f64, top as f64,
             side_w as f64, &m.font_family, m.small_font_size,
             markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text_secondary), "FAVOURITES", false);
+            t.colors.c(&t.colors.text_secondary), "Favourites", false);
         let mut sy = top + m.spacing_xl;
         for name in ["Inbox", "Drafts", "Sent", "Trash"] {
             let count = self.messages.iter()
@@ -664,12 +664,9 @@ impl App {
                 else { markhor_render::Weight::Normal },
                 t.colors.c(&t.colors.text), name, false);
             if count > 0 {
-                markhor_render::draw_text_box_vcenter(ctx,
-                    (pad + side_w - 40) as f64, sy as f64, 34.0, m.sidebar_row_height as f64,
-                    &m.font_family, m.small_font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    &count.to_string(), false);
+                markhor_appkit::draw_sidebar_count(ctx,
+                    (pad + side_w - 6) as f64, sy as f64,
+                    m.sidebar_row_height as f64, count, &m, &t);
             }
             self.hits.push(pad - 6, sy, side_w + 6, m.sidebar_row_height,
                            &format!("mailbox:{}", name));
@@ -679,7 +676,7 @@ impl App {
         markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
             side_w as f64, &m.font_family, m.small_font_size,
             markhor_render::Weight::Semibold,
-            t.colors.c(&t.colors.text_secondary), "ACCOUNT", false);
+            t.colors.c(&t.colors.text_secondary), "Account", false);
         sy += m.spacing_xl;
         markhor_render::draw_text_box(ctx, pad as f64, sy as f64,
             side_w as f64, &m.font_family, m.font_size,

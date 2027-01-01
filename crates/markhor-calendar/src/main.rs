@@ -2707,19 +2707,8 @@ impl Cal {
                     &cal.name,
                     false,
                 );
-                markhor_render::draw_text_box_vcenter(
-                    &ctx,
-                    (sw - 44) as f64,
-                    y as f64,
-                    32.0,
-                    m.button_height as f64,
-                    &m.font_family,
-                    m.small_font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    &count.to_string(),
-                    true,
-                );
+                markhor_appkit::draw_sidebar_count(&ctx, (sw - 12) as f64,
+                    y as f64, m.button_height as f64, count, &m, &t);
                 // Visible-part hits only.
                 let hy = y.max(cg.top);
                 let vh = (y + m.button_height).min(cg.top + cg.view_h) - hy;

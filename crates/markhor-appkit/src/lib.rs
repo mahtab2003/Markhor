@@ -1437,6 +1437,42 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R231 global sidebar count + count badge: one count
+/// system. Sidebar counts were plain small secondary
+/// text centred in drifting 32/34/40px boxes (Calendar,
+/// Contacts, Notes, Mail) while Store alone painted an
+/// accent pill (accent ink on accent 0.18 wash, ~4.3:1).
+/// Plain counts now right-align on one edge via
+/// draw_sidebar_count; the pill is draw_count_badge
+/// (20px, min 22, accent wash, primary ink so it reads
+/// at small size) returning its width.
+pub const COUNT_BADGE_H: f64 = 20.0;
+pub fn count_badge_w(text_w: f64) -> f64 { (text_w + 14.0).max(22.0) }
+pub fn draw_sidebar_count(ctx: &cairo::Context, right_x: f64, y: f64,
+                          row_h: f64, count: usize, m: &Metrics, t: &Theme) {
+    let label = count.to_string();
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Normal, &label);
+    markhor_render::draw_text_box_vcenter(ctx, right_x - tw, y, tw, row_h,
+        &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
+        t.colors.c(&t.colors.text_secondary), &label, false);
+}
+pub fn draw_count_badge(ctx: &cairo::Context, right_x: f64, cy: f64,
+                        count: usize, m: &Metrics, t: &Theme) -> f64 {
+    let label = count.to_string();
+    let (tw, _) = markhor_render::text_size(ctx, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Semibold, &label);
+    let bw = count_badge_w(tw);
+    markhor_render::fill_rounded(ctx, right_x - bw, cy - COUNT_BADGE_H / 2.0,
+        bw, COUNT_BADGE_H, COUNT_BADGE_H / 2.0,
+        t.colors.c(&t.colors.accent).with_alpha(0.18));
+    markhor_render::draw_text_box_vcenter(ctx, right_x - bw,
+        cy - COUNT_BADGE_H / 2.0, bw, COUNT_BADGE_H, &m.font_family,
+        m.small_font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text), &label, true);
+    bw
+}
+
 /// R230 global avatar initials disc: one type scale.
 /// Initials sizing drifted per surface — Contacts list
 /// caption (10) on a 32px disc, detail title (18) on
@@ -2971,6 +3007,12 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn count_badge_width_floor_and_growth() {
+        assert_eq!(count_badge_w(4.0), 22.0);
+        assert_eq!(count_badge_w(20.0), 34.0);
     }
 
     #[test]

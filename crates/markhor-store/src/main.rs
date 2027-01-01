@@ -2124,11 +2124,8 @@ impl Store {
                     _ => None,
                 };
                 if let Some(n) = badge {
-                    let label_n = n.to_string();
-                    let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &label_n);
-                    let bw = (tw + 14.0).max(22.0);
-                    markhor_render::fill_rounded(&ctx, (sw - 16) as f64 - bw, ty as f64 + (tab_h as f64 - 20.0) / 2.0, bw, 20.0, 10.0, t.colors.c(&t.colors.accent).with_alpha(0.18));
-                    markhor_render::draw_text_box_vcenter(&ctx, (sw - 16) as f64 - bw, ty as f64 + (tab_h as f64 - 20.0) / 2.0, bw, 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.accent), &label_n, true);
+                    markhor_appkit::draw_count_badge(&ctx, (sw - 16) as f64,
+                        ty as f64 + tab_h as f64 / 2.0, n, &m, &t);
                 }
                 self.hits.push(8, ty, sw - 16, tab_h, tab_action);
             }

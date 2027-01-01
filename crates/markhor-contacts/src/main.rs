@@ -2537,19 +2537,8 @@ impl Contacts {
                     label,
                     false,
                 );
-                markhor_render::draw_text_box_vcenter(
-                    &ctx,
-                    (sw - 58).max(0) as f64,
-                    y as f64,
-                    pane_text_w(sw, (sw - 58).max(0) + 18).min(40) as f64,
-                    m.button_height as f64,
-                    &m.font_family,
-                    m.small_font_size,
-                    markhor_render::Weight::Normal,
-                    t.colors.c(&t.colors.text_secondary),
-                    &count.to_string(),
-                    true,
-                );
+                markhor_appkit::draw_sidebar_count(&ctx, (sw - 18) as f64,
+                    y as f64, m.button_height as f64, *count, &m, &t);
                 // Visible-part hits only.
                 let hy = y.max(gg.top);
                 let vh = (y + m.button_height).min(gg.top + gg.view_h) - hy;
