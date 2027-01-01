@@ -2892,29 +2892,21 @@ impl Cal {
                 self.header_log = hlog;
             }
             markhor_appkit::heading_box(&ctx, px, 14, hg.title_max, &m, &t, &title);
-            let mut seg_x = hg.seg_x;
-            for (i, (label, action, active)) in [
-                ("Day", "view:day", self.view == View::Day),
-                ("Week", "view:week", self.view == View::Week),
-                ("Month", "view:month", self.view == View::Month),
-                ("Year", "view:year", self.view == View::Year),
-            ]
-            .iter()
-            .enumerate()
-            {
-                markhor_appkit::button(
-                    &ctx,
-                    &mut self.hits,
-                    seg_x,
-                    14,
-                    hg.seg_widths[i],
-                    label,
-                    *active,
-                    action,
-                    &m,
-                    &t,
-                );
-                seg_x += hg.seg_widths[i] + m.spacing_xs.max(0);
+            // R213: joined segmented track centred in the
+            // header geometry's segment allowance.
+            let seg_labels = ["Day", "Week", "Month", "Year"];
+            let seg_actions = ["view:day", "view:week", "view:month", "view:year"];
+            let seg_sel = match self.view {
+                View::Day => 0, View::Week => 1,
+                View::Month => 2, View::Year => 3,
+            };
+            let seg_total = markhor_appkit::segmented_total(&hg.seg_widths);
+            let seg_x = hg.seg_x + (hg.seg_total - seg_total).max(0) / 2;
+            let rects = markhor_appkit::draw_segmented(&ctx, seg_x, 14,
+                m.button_height, &hg.seg_widths, &seg_labels, seg_sel,
+                m.font_size, None, &m, &t);
+            for (i, r) in rects.iter().enumerate() {
+                self.hits.push(r.0, r.1, r.2, r.3, seg_actions[i]);
             }
             let mut nav_x = px;
             for (i, (label, action)) in

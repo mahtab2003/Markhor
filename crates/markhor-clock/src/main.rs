@@ -1734,9 +1734,12 @@ impl Clock {
                 println!("CLOCK_TABS {}", tabs_log);
                 self.tabs_log.push(tabs_log);
             }
-            for (i, label) in tabs.iter().enumerate() {
-                let x = 24 + i as i32 * (tw + 6);
-                btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, x, 16, tw, label, self.tab == i as u8, &format!("tab:{}", i), &m, &t);
+            // R213: joined segmented track.
+            let rects = markhor_appkit::draw_segmented(&ctx, 24, 16,
+                m.button_height, &[tw, tw, tw, tw], &tabs,
+                self.tab as usize, m.font_size, None, &m, &t);
+            for (i, r) in rects.iter().enumerate() {
+                self.hits.push(r.0, r.1, r.2, r.3, &format!("tab:{}", i));
             }
             match self.tab {
                 0 => self.draw_world(&ctx, &m, &t),

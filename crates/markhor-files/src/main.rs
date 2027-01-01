@@ -7276,40 +7276,21 @@ impl Files {
                     (FilesView::Column, "Columns"),
                     (FilesView::Gallery, "Gallery"),
                 ];
-                let mut vx = tb.view_x0;
-                for (vi, (view, label)) in views.iter().enumerate() {
-                    let (view, label) = (*view, *label);
-                    // Narrow: whole short labels, never "Colu…".
-                    let label = if tb.view_ws[vi] < 76 {
-                        match label { "Columns" => "Cols", "Gallery" => "Gal.", _ => label }
-                    } else { label };
-                    let vw = tb.view_ws[vi];
-                    let active = self.view == view;
-                    let (accent_fill, accent_ink) = t.colors.accent_pair();
-                    markhor_render::fill_rounded(
-                        &ctx,
-                        vx as f64,
-                        10.0,
-                        vw as f64,
-                        24.0,
-                        m.control_radius,
-                        if active { accent_fill } else { t.colors.c(&t.colors.surface) },
-                    );
-                    markhor_render::draw_text_box_vcenter(
-                        &ctx,
-                        vx as f64,
-                        10.0,
-                        vw as f64,
-                        24.0,
-                        &m.font_family,
-                        m.caption_font_size,
-                        markhor_render::Weight::Semibold,
-                        if active { accent_ink } else { t.colors.c(&t.colors.text) },
-                        label,
-                        true,
-                    );
-                    self.hits.push(Hit { x: vx, y: 10, w: vw, h: 24, action: format!("view:{}", view.name()) });
-                    vx += vw + tgap;
+                // R213: joined segmented track (short
+                // labels when narrow, as before).
+                let seg_labels: Vec<&str> = views.iter().enumerate()
+                    .map(|(vi, (_, label))| {
+                        if tb.view_ws[vi] < 76 {
+                            match *label { "Columns" => "Cols", "Gallery" => "Gal.", _ => label }
+                        } else { label }
+                    }).collect();
+                let seg_sel = views.iter().position(|(v, _)| self.view == *v).unwrap_or(0);
+                let rects = markhor_appkit::draw_segmented(&ctx, tb.view_x0, 10,
+                    24, &tb.view_ws, &seg_labels, seg_sel,
+                    m.caption_font_size, None, &m, &t);
+                for (vi, r) in rects.iter().enumerate() {
+                    self.hits.push(Hit { x: r.0, y: r.1, w: r.2, h: r.3,
+                        action: format!("view:{}", views[vi].0.name()) });
                 }
                 // Second toolbar row: file actions. Favourite and
                 // Tag write through to ~/.local/share/markhor/files.json.

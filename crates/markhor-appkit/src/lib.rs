@@ -1864,6 +1864,77 @@ pub fn draw_slider(ctx: &cairo::Context, x: f64, cy: f64, w: f64, frac: f64, fil
     draw_slider_knob(ctx, kx, cy, state, m, t);
 }
 
+/// R213 global segmented control: one joined track.
+/// Segmented rows were separate buttons with drifting
+/// gaps (Calendar spacing_xs, Clock 6, Settings
+/// spacing_sm, Files toolbar gap at caption size/24px
+/// height) — four loose pills instead of one control.
+/// One track (surface + border, control_radius),
+/// selected segment as an inset accent-pair pill,
+/// hover wash on unselected, labels ellipsised in
+/// segment. Widths are the caller's measured segment
+/// widths; total adds the 2px track inset both sides.
+pub const SEGMENTED_INSET: i32 = 2;
+
+pub fn segmented_total(widths: &[i32]) -> i32 {
+    widths.iter().map(|w| (*w).max(0)).sum::<i32>() + 2 * SEGMENTED_INSET
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Returns segment rects (x, y, w, h) for hit
+/// registration (hosts have differing hit types).
+pub fn draw_segmented(
+    ctx: &cairo::Context,
+    x: i32, y: i32, h: i32,
+    widths: &[i32], labels: &[&str], selected: usize,
+    font_size: f64, hovered: Option<usize>,
+    m: &Metrics, t: &Theme,
+) -> Vec<(i32, i32, i32, i32)> {
+    let total = segmented_total(widths);
+    markhor_render::fill_rounded(ctx, x as f64, y as f64, total as f64,
+        h as f64, m.control_radius, t.colors.c(&t.colors.surface));
+    markhor_render::stroke_rounded(ctx, x as f64 + 0.5, y as f64 + 0.5,
+        (total as f64 - 1.0).max(0.0), (h as f64 - 1.0).max(0.0),
+        m.control_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+    let (accent_fill, accent_ink) = t.colors.accent_pair();
+    let mut rects = Vec::new();
+    let mut sx = x + SEGMENTED_INSET;
+    for (i, w) in widths.iter().enumerate() {
+        let w = (*w).max(0);
+        if i == selected {
+            markhor_render::fill_rounded(ctx, sx as f64,
+                (y + SEGMENTED_INSET) as f64, w as f64,
+                (h - 2 * SEGMENTED_INSET).max(0) as f64,
+                (m.control_radius - SEGMENTED_INSET as f64).max(0.0),
+                accent_fill);
+        } else if hovered == Some(i) {
+            markhor_render::fill_rounded(ctx, sx as f64,
+                (y + SEGMENTED_INSET) as f64, w as f64,
+                (h - 2 * SEGMENTED_INSET).max(0) as f64,
+                (m.control_radius - SEGMENTED_INSET as f64).max(0.0),
+                t.colors.c(&t.colors.selection).with_alpha(HOVER_WASH_ALPHA));
+        }
+        let ink = if i == selected {
+            accent_ink
+        } else {
+            t.colors.c(&t.colors.text)
+        };
+        if let Some(label) = labels.get(i) {
+            markhor_render::draw_text_box_vcenter(ctx, sx as f64, y as f64,
+                w as f64, h as f64, &m.font_family, font_size,
+                if i == selected {
+                    markhor_render::Weight::Semibold
+                } else {
+                    markhor_render::Weight::Normal
+                },
+                ink, label, true);
+        }
+        rects.push((sx, y, w, h));
+        sx += w;
+    }
+    rects
+}
+
 pub fn volume_slider(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, volume: i32, m: &Metrics, t: &Theme) {
     volume_slider_w(ctx, hits, x, y, volume, m.volume_slider_width, m, t);
 }
@@ -2516,6 +2587,13 @@ mod tests {
         // were the defect).
         let d = Metrics::default();
         assert!(empty_state_below(&m, true) > empty_state_below(&d, true) + 30.0);
+    }
+
+    #[test]
+    fn segmented_total_adds_track_insets() {
+        assert_eq!(segmented_total(&[58, 58, 58, 58]), 236);
+        assert_eq!(segmented_total(&[]), 2 * SEGMENTED_INSET);
+        assert_eq!(segmented_total(&[-5, 40]), 44);
     }
 
     #[test]
