@@ -808,7 +808,7 @@ impl ContextMenu {
                     let col = if !item.enabled {
                         // R112: token, not a literal — disabled
                         // distinctness is user-tunable.
-                        t.colors.c(&t.colors.text_secondary).with_alpha(m.disabled_alpha)
+                        t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha)
                     } else if hot {
                         hot_ink
                     } else {

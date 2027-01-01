@@ -1190,7 +1190,7 @@ impl Metrics {
         cf!(0.0, 1.0, 0.5, shadow_alpha, veil_alpha,
             translucency_alpha, mc_dim_alpha, dock_alpha,
             panel_alpha, grouped_separator_alpha,
-            disabled_alpha, hover_tint_alpha,
+            hover_tint_alpha,
             pressed_tint_alpha, desktop_drop_fill_alpha,
             weather_radar_opacity);
         // Radii / ring widths.
@@ -1238,6 +1238,15 @@ impl Metrics {
             self.shadow_alpha.clamp(0.0, 0.30)
         } else { 0.22 };
         self.shadow_offset_y = self.shadow_offset_y.clamp(-2, 8);
+        // R204: disabled must stay legible AND distinct.
+        // Default 0.55 measures 3.8:1 light / 5.0:1 dark
+        // for primary ink on surface (0.45 was 2.8:1,
+        // Weather's disabled Search nearly vanished);
+        // hand-edited 0 made disabled controls invisible
+        // and 1 made them indistinguishable from enabled.
+        self.disabled_alpha = if self.disabled_alpha.is_finite() {
+            self.disabled_alpha.clamp(0.35, 0.70)
+        } else { 0.55 };
         self.frame_fps = self.frame_fps.clamp(1, 240);
         self.remote_frame_fps = self.remote_frame_fps.clamp(1, 240);
         self.double_click_ms = self.double_click_ms.clamp(1, 2000);
@@ -1877,7 +1886,7 @@ impl Default for Metrics {
             button_min_width: 48,
             field_height: 28,
             focus_ring_width: 3.0,
-            disabled_alpha: 0.45,
+            disabled_alpha: 0.55,
             hover_tint_alpha: 0.08,
             pressed_tint_alpha: 0.16,
             performance_mode: "auto".into(),
@@ -3046,6 +3055,28 @@ mod tests {
         assert_eq!(m.banner_width, 360);
         assert_eq!(m.focus_ring_width, 3.0);
         assert_eq!(m.focus_ring_inset, 2);
+    }
+
+    #[test]
+    fn disabled_alpha_legible_distinct_and_clamped() {
+        // R204 measured: primary ink at the default
+        // disabled alpha on surface, both themes.
+        let m = Metrics::default();
+        assert_eq!(m.disabled_alpha, 0.55);
+        for mode in ["light", "dark"] {
+            let c = Theme::builtin(mode).colors;
+            let blended = blend_hex(&c.surface, &c.text, m.disabled_alpha);
+            let r = contrast_ratio(&blended, &c.surface);
+            assert!(r >= 3.5, "{mode} disabled ink {r:.2}");
+            // Still clearly dimmer than enabled ink.
+            assert!(r < contrast_ratio(&c.text, &c.surface) / 2.0);
+        }
+        for (raw, want) in [(0.0, 0.35), (1.0, 0.70), (f64::NAN, 0.55)] {
+            let mut m = Metrics::default();
+            m.disabled_alpha = raw;
+            m.sanitize();
+            assert_eq!(m.disabled_alpha, want);
+        }
     }
 
     #[test]

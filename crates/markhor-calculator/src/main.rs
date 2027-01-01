@@ -1623,10 +1623,10 @@ impl Calc {
                     } else { t.colors.c(&t.colors.text) };
                     if live && st.pressed { bg = tint(bg, shade, m.pressed_tint_alpha); }
                     else if live && st.hovered { bg = tint(bg, shade, m.hover_tint_alpha); }
-                    if !live { bg = bg.with_alpha(0.35); }
+                    if !live { bg = bg.with_alpha(m.disabled_alpha); }
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, bg);
                     if live && st.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(x as f64, y as f64, cellw as f64, bh as f64, m.radius_xl, &m); markhor_appkit::stroke_focus_ring(&ctx, rx, ry, rw, rh, rr, &m, &t); }
-                    let fg = if live { fg } else { fg.with_alpha(0.35) };
+                    let fg = if live { fg } else { fg.with_alpha(m.disabled_alpha) };
                     let kf = key_font_fit(&ctx, &m, label, key_font(m.font_size + 4.0, bh), cellw);
                     markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (bh as f64 - kf * 1.35) / 2.0, cellw as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
@@ -1656,7 +1656,7 @@ impl Calc {
                     else if live && st.hovered { bg = tint(bg, t.colors.c(&t.colors.text), m.hover_tint_alpha); }
                     markhor_render::fill_rounded(&ctx, x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, bg);
                     if live && st.focused { let (rx, ry, rw, rh, rr) = markhor_appkit::focus_ring_geom_r(x as f64, y as f64, g.sci_key_w as f64, g.sci_key_h as f64, m.radius_xl, &m); markhor_appkit::stroke_focus_ring(&ctx, rx, ry, rw, rh, rr, &m, &t); }
-                    let fg = t.colors.c(&t.colors.text).with_alpha(if live { 1.0 } else { 0.35 });
+                    let fg = t.colors.c(&t.colors.text).with_alpha(if live { 1.0 } else { m.disabled_alpha });
                     let kf = key_font_fit(&ctx, &m, label, key_font(m.font_size + 1.0, g.sci_key_h), g.sci_key_w);
                     markhor_render::draw_text_box(&ctx, x as f64, y as f64 + (g.sci_key_h as f64 - kf * 1.35) / 2.0, g.sci_key_w as f64, &m.font_family, kf, markhor_render::Weight::Semibold, fg, label, true);
                     if live {
