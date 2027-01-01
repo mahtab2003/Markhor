@@ -1764,6 +1764,23 @@ impl Rem {
     /// reminders still fire through markhor-notify from the
     /// 20-second check in the event loop, untouched.
     fn draw(&mut self) {
+        // R273: undo/redo affordance (see Calendar).
+        {
+            let field = self.focused_field_ref();
+            let (can_undo, can_redo, has_sel, has_text) = match field {
+                Some(f) => (f.can_undo(), f.can_redo(), f.sel().is_some(), !f.text.is_empty()),
+                None => (false, false, false, false),
+            };
+            markhor_appkit::appmenu::publish_state(&self.conn, self.win,
+                &self.menubar(), &|a| match a {
+                    "edit:undo" => can_undo,
+                    "edit:redo" => can_redo,
+                    "edit:cut" | "edit:copy" => has_sel,
+                    "edit:paste" => field.is_some(),
+                    "edit:select-all" => has_text,
+                    _ => true,
+                });
+        }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
@@ -3161,6 +3178,19 @@ impl Rem {
                 vec![("About Reminders".into(), "about".into())],
             ),
         ]
+    }
+
+    fn focused_field_ref(&self) -> Option<&Field> {
+        match self.focus {
+            1 => Some(&self.f_title),
+            2 => Some(&self.f_notes),
+            3 => Some(&self.f_date),
+            4 => Some(&self.f_time),
+            5 => Some(&self.query),
+            6 => Some(&self.f_tags),
+            7 => Some(&self.f_subtask),
+            _ => None,
+        }
     }
 
     fn focused_field(&mut self) -> Option<&mut Field> {

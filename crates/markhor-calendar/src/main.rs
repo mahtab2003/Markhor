@@ -903,6 +903,19 @@ struct Editor {
 }
 
 impl Editor {
+    fn field(&self, i: usize) -> &Field {
+        match i {
+            0 => &self.title,
+            1 => &self.date,
+            2 => &self.start,
+            3 => &self.end,
+            4 => &self.location,
+            5 => &self.notes,
+            6 => &self.until,
+            8 => &self.invitees,
+            _ => &self.end_date,
+        }
+    }
     fn field_mut(&mut self, i: usize) -> &mut Field {
         match i {
             0 => &mut self.title,
@@ -2398,6 +2411,31 @@ impl Cal {
     /// repaints content only; editor typing repaints the
     /// overlay only; an unchanged frame paints/presents 0.
     fn draw(&mut self) {
+        // R273: undo/redo affordance — menus published
+        // once all-enabled; now real field state per draw
+        // (publish_state dedupes unchanged trees).
+        {
+            let field = if let Some(ed) = &self.editor {
+                Some(ed.field(ed.focus))
+            } else if self.search_focus {
+                Some(&self.query)
+            } else {
+                None
+            };
+            let (can_undo, can_redo, has_sel, has_text) = match field {
+                Some(f) => (f.can_undo(), f.can_redo(), f.sel().is_some(), !f.text.is_empty()),
+                None => (false, false, false, false),
+            };
+            markhor_appkit::appmenu::publish_state(&self.conn, self.win,
+                &self.menubar(), &|a| match a {
+                    "edit:undo" => can_undo,
+                    "edit:redo" => can_redo,
+                    "edit:cut" | "edit:copy" => has_sel,
+                    "edit:paste" => field.is_some(),
+                    "edit:select-all" => has_text,
+                    _ => true,
+                });
+        }
         use markhor_render::scene::{Bounds, NodeSpec, VersionBuilder};
         let m = self.theme.metrics.clone();
         let t = self.theme.theme.clone();
