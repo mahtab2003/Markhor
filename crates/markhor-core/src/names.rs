@@ -999,6 +999,20 @@ pub fn fmt_storage_bytes(n: u64) -> String {
     }
 }
 
+/// R293 global storage line: "80 GB of 256 GB used ·
+/// 176 GB free" one spelling. Settings About had two:
+/// the line formatted, the detail raw byte counts
+/// ("85899345920 used of 274877906944 ..."). Percent
+/// clamped; avail derived when caller passes 0.
+pub fn fmt_storage_line(used: u64, total: u64, avail: u64) -> String {
+    let avail = if avail == 0 { total.saturating_sub(used) } else { avail };
+    format!("{} of {} used \u{b7} {} free",
+        fmt_storage_bytes(used), fmt_storage_bytes(total), fmt_storage_bytes(avail))
+}
+pub fn storage_pct(used: u64, total: u64) -> i32 {
+    if total == 0 { 0 } else { ((used.min(total) * 100) / total) as i32 }
+}
+
 /// Memory size, macOS-style marketed rounding:
 /// 15.5 GiB of RAM -> "16 GB". Exact bytes belong in
 /// the system report. Pure.
@@ -1317,6 +1331,12 @@ mod tests {
         assert_eq!(duration_friendly(200), "3 h 20 min");
         assert_eq!(upower_time_minutes("3.5 hours"), Some(210));
         assert_eq!(fmt_speed_mbps(1000), "1 Gb/s");
+        // R293 storage line
+        assert_eq!(fmt_storage_line(80_000_000_000, 256_000_000_000, 176_000_000_000),
+            "80 GB of 256 GB used \u{b7} 176 GB free");
+        assert_eq!(storage_pct(1, 4), 25);
+        assert_eq!(storage_pct(9, 4), 100);
+        assert_eq!(storage_pct(1, 0), 0);
         assert_eq!(fmt_speed_mbps(100), "100 Mb/s");
     }
 

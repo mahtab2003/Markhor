@@ -4392,20 +4392,9 @@ fn about_snapshot(root: (i32, i32)) -> AboutInfo {
             .and_then(|o| parse_df(&o))
         {
             Some((total, used, avail)) => {
-                let pct = if total > 0 {
-                    (used * 100 / total) as i32
-                } else {
-                    0
-                };
-                (
-                    format!("{} of {} used · {} free",
-                        markhor_core::names::fmt_storage_bytes(used),
-                        markhor_core::names::fmt_storage_bytes(total),
-                        markhor_core::names::fmt_storage_bytes(avail)),
-                    pct,
-                    format!("{} used of {} ({} free, {}%)",
-                        used, total, avail, pct),
-                )
+                let pct = markhor_core::names::storage_pct(used, total); // R293
+                let line = markhor_core::names::fmt_storage_line(used, total, avail);
+                (line.clone(), pct, format!("{line} ({pct}%)"))
             }
             None => ("Unavailable".into(), 0, "unavailable".into()),
         };
