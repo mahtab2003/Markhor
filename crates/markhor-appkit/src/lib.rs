@@ -1437,6 +1437,27 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R237 global column header + sort indicator: one
+/// table header. Files painted its list header twice
+/// (scene + legacy painters, small Semibold secondary
+/// with a " \u{2191}"/" \u{2193}" suffix and a literal
+/// 0.6 hairline); Activity's header had the same style
+/// but no sort arrow at all, so the sorted column was
+/// invisible in the table. One draw_column_header
+/// (sorted = Some(asc)) and the header rule is the
+/// R227 hairline.
+pub fn sort_arrow(sorted: Option<bool>) -> &'static str {
+    match sorted { Some(true) => " \u{2191}", Some(false) => " \u{2193}", None => "" }
+}
+pub fn draw_column_header(ctx: &cairo::Context, x: f64, y: f64, max_w: f64,
+                          label: &str, sorted: Option<bool>,
+                          m: &Metrics, t: &Theme) {
+    let text = format!("{}{}", label, sort_arrow(sorted));
+    markhor_render::draw_text_box_vcenter(ctx, x, y, max_w.max(0.0), 24.0,
+        &m.font_family, m.small_font_size, markhor_render::Weight::Semibold,
+        t.colors.c(&t.colors.text_secondary), &text, false);
+}
+
 /// R236 global tab label, close and new-tab glyphs:
 /// one tab type. Files tabs were caption size, active
 /// Semibold primary / inactive Normal secondary, close
@@ -3124,6 +3145,13 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn sort_arrow_spelling() {
+        assert_eq!(sort_arrow(Some(true)), " \u{2191}");
+        assert_eq!(sort_arrow(Some(false)), " \u{2193}");
+        assert_eq!(sort_arrow(None), "");
     }
 
     #[test]

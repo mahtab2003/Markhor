@@ -391,27 +391,18 @@ impl App {
             ("State", w - pad - 80),
         ];
         for (label, x) in cols {
-            markhor_render::draw_text_box(
-                &ctx,
-                x as f64,
-                table_top as f64,
-                120.0,
-                &m.font_family,
-                m.small_font_size,
-                markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text_secondary),
-                label,
-                false,
-            );
+            let sorted = match label {
+                "Process Name" if self.sort == Sort::Name => Some(true),
+                "% CPU" if self.sort == Sort::Cpu => Some(false),
+                "Memory" if self.sort == Sort::Mem => Some(false),
+                "PID" if self.sort == Sort::Pid => Some(true),
+                _ => None,
+            };
+            markhor_appkit::draw_column_header(&ctx, x as f64,
+                (table_top - 2) as f64, 120.0, label, sorted, &m, &t);
         }
-        markhor_render::set(&ctx, t.colors.c(&t.colors.border).with_alpha(0.6));
-        ctx.rectangle(
-            pad as f64,
-            (table_top + 20) as f64,
-            (w - pad * 2) as f64,
-            1.0,
-        );
-        let _ = ctx.fill();
+        markhor_appkit::draw_hairline_h(&ctx, pad as f64,
+            (table_top + 20) as f64, (w - pad * 2) as f64, &t);
 
         let visible = self.visible();
         let row_h = 26;

@@ -6714,10 +6714,10 @@ impl Files {
                 "kind" => ft.kind_max_w,
                 _ => ft.date_max_w,
             };
-            markhor_render::draw_text_box_vcenter(ctx, x as f64, top as f64, max_w, 24.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("{}{}", label, arrow), false);
+            markhor_appkit::draw_column_header(ctx, x as f64, top as f64, max_w, label, if arrow.is_empty() { None } else { Some(self.sort_asc) }, m, t);
             self.hits.push(Hit { x: x - 4, y: top, w: 100, h: 22, action: format!("ctx:sort:{}", key) });
         }
-        fill_rect(ctx, gx0 as f64, (top + 24) as f64, content_w as f64, 1.0, t.colors.c(&t.colors.border).with_alpha(0.6));
+        markhor_appkit::draw_hairline_h(ctx, gx0 as f64, (top + 24) as f64, content_w as f64, t);
     }
 
     fn paint_row(&mut self, id: u64, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme) {
@@ -10645,10 +10645,10 @@ impl Files {
                 "kind" => ft.kind_max_w,
                 _ => ft.date_max_w,
             };
-            markhor_render::draw_text_box_vcenter(ctx, x as f64, top as f64, max_w, 24.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("{}{}", label, arrow), false);
+            markhor_appkit::draw_column_header(ctx, x as f64, top as f64, max_w, label, if arrow.is_empty() { None } else { Some(self.sort_asc) }, m, t);
             self.hits.push(Hit { x: x - 4, y: top, w: 100, h: 22, action: format!("ctx:sort:{}", key) });
         }
-        fill_rect(ctx, gx0 as f64, (top + 24) as f64, content_w as f64, 1.0, t.colors.c(&t.colors.border).with_alpha(0.6));
+        markhor_appkit::draw_hairline_h(ctx, gx0 as f64, (top + 24) as f64, content_w as f64, t);
         if self.entries.is_empty() {
             let ccx = (self.sidebar_w + w) / 2;
             let ccy = (top + h) / 2 - 40;
