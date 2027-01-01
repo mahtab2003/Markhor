@@ -3896,7 +3896,7 @@ impl Photos {
         // count clamps right of a minimum title box
         // and ellipsises before the toolbar instead of
         // painting over the title on narrow windows.
-        let count = format!("{} of {}{}", idx + 1, self.photos.len(), if self.slideshow { " · slideshow" } else { "" });
+        let count = format!("{}{}", markhor_appkit::fmt_index_of("", idx, self.photos.len()), if self.slideshow { " · slideshow" } else { "" });
         let (count_w, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &count);
         let zoom_text = format!("Zoom {:.0}%", if self.actual_size { 100.0 } else { self.zoom * 100.0 });
         let (zoom_w, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &zoom_text);

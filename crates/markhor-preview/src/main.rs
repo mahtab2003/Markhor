@@ -609,9 +609,9 @@ fn info_line(idx: usize, total: usize, is_pdf: bool, dims: Option<(i32, i32)>, s
     let mut parts: Vec<String> = Vec::new();
     if total > 0 {
         parts.push(if is_pdf {
-            format!("Page {} of {}", idx + 1, total)
+            markhor_appkit::fmt_index_of("Page", idx, total)
         } else if total > 1 {
-            format!("Image {} of {}", idx + 1, total)
+            markhor_appkit::fmt_index_of("Image", idx, total)
         } else {
             "Image".to_string()
         });

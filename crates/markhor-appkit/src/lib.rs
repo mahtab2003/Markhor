@@ -1028,6 +1028,18 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R281 global index-of-total: "Page 3 of 12" one
+/// spelling, grouped numbers, index clamped inside
+/// the total (a stale idx past the end read "13 of 12").
+/// Empty label gives bare "3 of 12" (Photos viewer).
+pub fn fmt_index_of(label: &str, idx0: usize, total: usize) -> String {
+    let total = total.max(1);
+    let n = (idx0 + 1).min(total);
+    let core = format!("{} of {}", markhor_core::fmt_grouped(n as u64),
+        markhor_core::fmt_grouped(total as u64));
+    if label.is_empty() { core } else { format!("{label} {core}") }
+}
+
 /// R280 global percent: one spelling, clamped 0-100.
 /// Signal/battery/charge sites clamped by hand
 /// (min(100), clamp(0,100)) while volume/brightness
@@ -3600,6 +3612,13 @@ mod tests {
     }
 
             #[test]
+    fn r281_fmt_index_of_clamped_grouped() {
+        assert_eq!(fmt_index_of("Page", 2, 12), "Page 3 of 12");
+        assert_eq!(fmt_index_of("", 0, 1234), "1 of 1,234");
+        assert_eq!(fmt_index_of("Image", 99, 12), "Image 12 of 12");
+    }
+
+    #[test]
     fn r280_fmt_percent_clamped() {
         assert_eq!(fmt_percent(42), "42%");
         assert_eq!(fmt_percent(101), "100%");
