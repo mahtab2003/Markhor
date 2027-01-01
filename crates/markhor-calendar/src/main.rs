@@ -4283,7 +4283,7 @@ impl Cal {
             .iter()
             .find(|(v, _)| *v == ed.reminder_min)
             .map(|(_, l)| l.to_string())
-            .unwrap_or_else(|| format!("{} minutes before", ed.reminder_min));
+            .unwrap_or_else(|| format!("{} before", markhor_core::count_noun(ed.reminder_min.max(0) as u64, "minute", "minutes")));
         markhor_appkit::button(
             ctx,
             &mut self.hits,

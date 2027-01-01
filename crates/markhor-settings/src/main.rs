@@ -5424,7 +5424,7 @@ fn empty_trash_native() -> Result<String, String> {
             if r.is_ok() && sub == "files" { removed += 1; }
         }
     }
-    Ok(format!("Trash emptied ({} items)", removed))
+    Ok(format!("Trash emptied ({})", markhor_core::count_noun(removed, "item", "items")))
 }
 
 /// Parse `apt list --upgradable` lines into

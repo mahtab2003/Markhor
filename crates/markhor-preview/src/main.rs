@@ -1010,7 +1010,7 @@ impl Preview {
                                     self.f_password.clear();
                                     self.f_password_c = 0;
                                     self.focus = 0;
-                                    self.status = format!("Unlocked \u{2014} {} pages", self.files.len());
+                                    self.status = format!("Unlocked \u{2014} {}", markhor_core::count_noun(self.files.len(), "page", "pages"));
                                     println!("PREVIEW_UNLOCK_OK pages={}", self.files.len());
                                 } else {
                                     println!("PREVIEW_PDF_LOADED pages={} state={}",

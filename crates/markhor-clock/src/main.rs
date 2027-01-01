@@ -2384,7 +2384,7 @@ impl Clock {
                 self.timer_left = self.timer_total; self.timer_start = None;
                 self.f_timer_min = mins.to_string(); self.f_timer_min_c = self.f_timer_min.len();
                 save_state(&self.cities, &self.alarms, self.timer_total.as_secs());
-                self.status = format!("Timer set to {} minutes", mins);
+                self.status = format!("Timer set to {}", markhor_core::count_noun(mins, "minute", "minutes"));
                 println!("CLOCK_TIMER_PRESET mins={}", mins);
             }
         } else if action.strip_prefix("cityrow:").is_some() {
@@ -2486,7 +2486,7 @@ impl Clock {
                         self.timer_left = self.timer_total;
                         self.timer_start = None;
                         save_state(&self.cities, &self.alarms, self.timer_total.as_secs());
-                        self.status = format!("Timer set to {} minutes", mins);
+                        self.status = format!("Timer set to {}", markhor_core::count_noun(mins, "minute", "minutes"));
                     } else {
                         self.status = "Enter minutes as a number".into();
                     }
