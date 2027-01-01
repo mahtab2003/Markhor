@@ -1028,6 +1028,18 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R285 global coordinate spelling: "31.5204\u{b0} N,
+/// 74.3587\u{b0} E" (macOS Maps) instead of signed raw
+/// decimals repeated at six Maps sites. Clamped to
+/// valid lat/lon, -0 normalised, corrupt reads 0.
+pub fn fmt_coord(lat: f64, lon: f64) -> String {
+    let la = if lat.is_finite() { lat.clamp(-90.0, 90.0) } else { 0.0 };
+    let lo = if lon.is_finite() { lon.clamp(-180.0, 180.0) } else { 0.0 };
+    format!("{:.4}\u{b0} {}, {:.4}\u{b0} {}",
+        la.abs(), if la < 0.0 { "S" } else { "N" },
+        lo.abs(), if lo < 0.0 { "W" } else { "E" })
+}
+
 /// R284 global temperature: "21\u{b0}C" / "70\u{b0}F" one
 /// spelling, no space before the degree (Weather had
 /// none, Settings battery/disk had "21 \u{b0}C"), and -0
@@ -3631,6 +3643,13 @@ mod tests {
     }
 
             #[test]
+    fn r285_fmt_coord_hemispheres() {
+        assert_eq!(fmt_coord(31.5204, 74.3587), "31.5204\u{b0} N, 74.3587\u{b0} E");
+        assert_eq!(fmt_coord(-33.86, -151.21), "33.8600\u{b0} S, 151.2100\u{b0} W");
+        assert_eq!(fmt_coord(f64::NAN, 999.0), "0.0000\u{b0} N, 180.0000\u{b0} E");
+    }
+
+    #[test]
     fn r284_fmt_temp_spelling() {
         assert_eq!(fmt_temp_c(21.4, false), "21\u{b0}C");
         assert_eq!(fmt_temp_c(-0.4, false), "0\u{b0}C");

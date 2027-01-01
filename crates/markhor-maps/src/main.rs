@@ -1310,7 +1310,7 @@ impl Maps {
             // Status strip (on a pill so it stays readable over tiles).
             // v0.0.118: boxed strip (was unbounded; a long
             // search query / place name ran past the edge).
-            let status_text = format!("{:.4}, {:.4} · z{} · {} pins · {}", self.lat, self.lon, self.zoom, self.pins.len(), self.status);
+            let status_text = format!("{} · z{} · {} · {}", markhor_appkit::fmt_coord(self.lat, self.lon), self.zoom, markhor_core::count_noun(self.pins.len(), "pin", "pins"), self.status);
             let (stw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &status_text);
             let status_max = status_strip_max_w(w, m.spacing_lg);
             let status_log = format!("line_w={} max_w={} x=16 w={} chars={}",
@@ -1505,7 +1505,7 @@ impl Maps {
             }
             "pin:at" => {
                 let (lat, lon) = (self.menu_lat, self.menu_lon);
-                self.pins.push(Pin { lat, lon, label: format!("{:.4}, {:.4}", lat, lon) });
+                self.pins.push(Pin { lat, lon, label: markhor_appkit::fmt_coord(lat, lon) });
                 self.favs_scroll = favs_max_off(self.h, self.pins.len(), self.route_steps.len(), &self.theme.metrics);
                 self.status = "Pin dropped".into();
                 self.save_state();
@@ -1529,7 +1529,7 @@ impl Maps {
                 }
             }
             "pin" => {
-                let label = format!("{:.4}, {:.4}", self.lat, self.lon);
+                let label = markhor_appkit::fmt_coord(self.lat, self.lon);
                 self.pins.push(Pin { lat: self.lat, lon: self.lon, label });
                 self.favs_scroll = favs_max_off(self.h, self.pins.len(), self.route_steps.len(), &self.theme.metrics);
                 self.status = "Pin dropped at the centre".into();
@@ -1542,7 +1542,7 @@ impl Maps {
                 self.save_state();
             }
             "fav:add" => {
-                let label = if self.query.trim().is_empty() { format!("{:.4}, {:.4}", self.lat, self.lon) } else { self.query.trim().to_string() };
+                let label = if self.query.trim().is_empty() { markhor_appkit::fmt_coord(self.lat, self.lon) } else { self.query.trim().to_string() };
                 self.pins.push(Pin { lat: self.lat, lon: self.lon, label: label.clone() });
                 self.show_favs = true;
                 self.favs_scroll = favs_max_off(self.h, self.pins.len(), self.route_steps.len(), &self.theme.metrics);
@@ -1573,7 +1573,7 @@ impl Maps {
                 println!("MAPS_LOCATION unavailable");
             }
             "copy-coords" => {
-                let text = format!("{:.4}, {:.4}", self.lat, self.lon);
+                let text = markhor_appkit::fmt_coord(self.lat, self.lon);
                 self.clip.set_text(&self.conn, &text);
                 self.status = "Coordinates copied".into();
             }
@@ -1620,7 +1620,7 @@ impl Maps {
             "ctx:fav-at" => { self.act("pin:at"); self.show_favs = true; }
             "ctx:directions" => { self.act("pin:at"); self.act("directions"); }
             "ctx:copy-coords" => {
-                let text = format!("{:.4}, {:.4}", self.menu_lat, self.menu_lon);
+                let text = markhor_appkit::fmt_coord(self.menu_lat, self.menu_lon);
                 self.clip.set_text(&self.conn, &text);
                 println!("MAPS_COPY kind=coords value={}", text);
                 self.status = "Coordinates copied".into();
