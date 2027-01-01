@@ -1437,6 +1437,19 @@ pub fn draw_skeleton_row(ctx: &cairo::Context, x: f64, y: f64, w: f64,
     }
 }
 
+/// R247 global divider grab zone: one hit test. Files
+/// repeated (x - sidebar_w).abs() <= divider_grab_half_
+/// width for press and cursor; Settings derived the
+/// grab-zone start inline for its scrollbar strip. One
+/// divider_grab / divider_grab_start pair so press,
+/// cursor and neighbouring strips always agree.
+pub fn divider_grab(x: i32, divider_x: i32, m: &Metrics) -> bool {
+    (x - divider_x).abs() <= m.divider_grab_half_width
+}
+pub fn divider_grab_start(divider_x: i32, m: &Metrics) -> i32 {
+    divider_x - m.divider_grab_half_width
+}
+
 /// R246 global indicator dots: one dot painter and
 /// size scale. Running dot r2.25 (Dock), page dots and
 /// pin dot r3.5 (Launcher, Notes), tag dot r4.5 (Files
@@ -3287,6 +3300,15 @@ mod tests {
         assert_eq!(button_label_style("Open", &m).0, m.font_size);
         assert_eq!(button_label_style("1", &m).0, m.font_size);
         assert_eq!(button_label_style("", &m).0, m.font_size);
+    }
+
+    #[test]
+    fn divider_grab_zone_edges() {
+        let m = Theme::builtin("light").metrics();
+        assert!(divider_grab(200, 200, &m));
+        assert!(divider_grab(200 + m.divider_grab_half_width, 200, &m));
+        assert!(!divider_grab(201 + m.divider_grab_half_width, 200, &m));
+        assert_eq!(divider_grab_start(200, &m), 200 - m.divider_grab_half_width);
     }
 
     #[test]

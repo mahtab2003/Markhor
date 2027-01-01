@@ -3747,7 +3747,7 @@ impl Files {
     /// Pointer-press dispatch (extracted in v0.0.8 so the wheel and
     /// scrollbar branches in the event handler can share it).
     fn act_at(&mut self, x: i32, y: i32) {
-        if (x - self.sidebar_w).abs() <= self.theme.metrics.divider_grab_half_width {
+        if markhor_appkit::divider_grab(x, self.sidebar_w, &self.theme.metrics) {
             self.dragging_divider = true;
         } else if let Some(hit) = self.hits.iter().rev().find(|hh| x >= hh.x && x < hh.x + hh.w && y >= hh.y && y < hh.y + hh.h).cloned() {
             self.act(&hit.action.clone());
@@ -10699,9 +10699,10 @@ impl Files {
                 markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 108) as f64, y as f64, ft.kind_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &kind, false);
                 markhor_render::draw_text_box_vcenter(ctx, (gx0 + name_w + 208) as f64, y as f64, ft.date_max_w, rg.bubble_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &fmt_unix_time(e.mtime), false);
                 for (tag_idx, tag) in self.tags_for(&e.path).iter().enumerate() {
-                    markhor_render::set(ctx, tag_color(tag));
-                    ctx.arc((gx0 + name_w - 14 - tag_idx as i32 * 13) as f64, (y + rg.bubble_h / 2) as f64, 4.5, 0.0, std::f64::consts::TAU);
-                    let _ = ctx.fill();
+                    markhor_appkit::draw_dot(ctx,
+                        (gx0 + name_w - 14 - tag_idx as i32 * 13) as f64,
+                        (y + rg.bubble_h / 2) as f64,
+                        markhor_appkit::DOT_R_LARGE, tag_color(tag));
                 }
                 self.hits.push(Hit { x: gx0, y, w: content_w, h: rg.bubble_h, action: format!("entry:{}", i) });
             }
@@ -11929,7 +11930,7 @@ fn main() {
                     } else if files.drag.as_ref().map(|d| d.active).unwrap_or(false) {
                         m.cursor_drag.clone()
                     } else if files.dragging_divider || files.dragging_iconsize
-                        || (mx - files.sidebar_w).abs() <= m.divider_grab_half_width
+                        || markhor_appkit::divider_grab(mx, files.sidebar_w, &m)
                     {
                         m.cursor_divider_v.clone()
                     } else if over_search || files.rename.is_some() {

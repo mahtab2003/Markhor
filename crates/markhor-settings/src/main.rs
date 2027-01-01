@@ -6471,7 +6471,7 @@ impl Settings {
             return false;
         };
         if x < sb.track_x - m.spacing_xs
-            || x >= self.eff_sidebar_w(&m) - m.divider_grab_half_width
+            || x >= markhor_appkit::divider_grab_start(self.eff_sidebar_w(&m), &m)
             || y < sb.track_y || y >= sb.track_y + sb.track_h {
             return false;
         }
