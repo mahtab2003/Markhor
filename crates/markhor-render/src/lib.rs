@@ -862,6 +862,12 @@ pub fn draw_text_box(
 ) -> f64 {
     let layout = make_layout(ctx, family, size, weight, text);
     layout.set_width((max_w * pango::SCALE as f64) as i32);
+    // R251: single-line box — cap at one line and ellipsise
+    // the end, as draw_text_box_vcenter already did. Without
+    // this pango hard-clipped at max_w with no ellipsis, so
+    // truncated labels read as cut-off text, not truncation.
+    layout.set_height(-1);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
     if center {
         layout.set_alignment(pango::Alignment::Center);
     }
@@ -5061,6 +5067,22 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r251_draw_text_box_ellipsises_to_box() {
+        // Long text in a narrow box must report a width
+        // inside the box (ellipsised), never the full
+        // unwrapped width hard-clipped at the edge.
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 40).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let w = draw_text_box(&ctx, 0.0, 20.0, 60.0, "Sans", 13.0,
+            Weight::Normal, Rgba::rgb("#000000"),
+            "a very long label that cannot fit", false);
+        assert!(w <= 60.0, "ellipsised width {w} exceeds box");
+        let w2 = draw_text_box(&ctx, 0.0, 20.0, 500.0, "Sans", 13.0,
+            Weight::Normal, Rgba::rgb("#000000"), "short", false);
+        assert!(w2 < 60.0);
+    }
 
     #[test]
     fn shadow_off_means_no_margin() {

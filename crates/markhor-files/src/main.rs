@@ -4279,29 +4279,11 @@ impl Files {
         // control: ellipsize it to the space that is left.
         let left_x = (self.sidebar_w + m.spacing_lg) as f64;
         let max_w = (sx - 16) as f64 - left_x;
-        let mut shown = text.clone();
-        // v0.0.149: ellipsise however narrow the space
-        // (was left whole at max_w <= 40, running
-        // under Sort / past the edge).
-        if max_w > 0.0 {
-            loop {
-                let (tw2, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &shown);
-                if (tw2 as f64) <= max_w || shown.chars().count() <= 1 {
-                    break;
-                }
-                let mut chars: Vec<char> = shown.chars().collect();
-                if chars.last() == Some(&'…') {
-                    chars.pop(); // the ellipsis
-                    chars.pop(); // one more content char
-                    chars.push('…');
-                } else {
-                    chars.pop();
-                    chars.push('…');
-                }
-                shown = chars.into_iter().collect();
-            }
-        }
-        markhor_render::draw_text_box(ctx, left_x, (h - 26) as f64, max_w.max(0.0), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &shown, false);
+        // R251: draw_text_box ellipsises itself now; the
+        // hand-rolled char-chop loop (O(n^2) re-measure)
+        // is gone, same visual result.
+        let shown = &text;
+        markhor_render::draw_text_box(ctx, left_x, (h - 26) as f64, max_w.max(0.0), &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), shown, false);
         markhor_render::draw_text_box_vcenter(ctx, sx as f64, (h - 32) as f64, info_header_max_w(w, sx as f64, m.spacing_lg), 20.0, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &sort_label, false);
         self.hits.push(Hit { x: sx - 6, y: h - 34, w: tw as i32 + 12, h: 24, action: "sortmenu".into() });
         if self.view == FilesView::Icon && !self.in_trash {
