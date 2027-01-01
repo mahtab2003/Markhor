@@ -1028,6 +1028,22 @@ pub fn fmt_date_long_short(d: &Date) -> String {
         d.d, MONTHS[(d.m.clamp(1, 12) - 1) as usize])
 }
 
+/// R286 global repeat label: "Never" / "Every day" /
+/// "Every 3 days" one display spelling. Calendar said
+/// "Every day", Reminders rows said "daily" /
+/// "every-3-days" (its machine label leaking into UI).
+pub fn fmt_repeat(unit: &str, every: i64) -> String {
+    let (one, many) = match unit {
+        "day" | "daily" => ("day", "days"),
+        "week" | "weekly" => ("week", "weeks"),
+        "month" | "monthly" => ("month", "months"),
+        "year" | "yearly" => ("year", "years"),
+        _ => return "Never".into(),
+    };
+    if every <= 1 { format!("Every {one}") }
+    else { format!("Every {} {many}", markhor_core::fmt_grouped(every as u64)) }
+}
+
 /// R285 global coordinate spelling: "31.5204\u{b0} N,
 /// 74.3587\u{b0} E" (macOS Maps) instead of signed raw
 /// decimals repeated at six Maps sites. Clamped to
@@ -3643,6 +3659,13 @@ mod tests {
     }
 
             #[test]
+    fn r286_fmt_repeat_label() {
+        assert_eq!(fmt_repeat("daily", 1), "Every day");
+        assert_eq!(fmt_repeat("week", 3), "Every 3 weeks");
+        assert_eq!(fmt_repeat("", 1), "Never");
+    }
+
+    #[test]
     fn r285_fmt_coord_hemispheres() {
         assert_eq!(fmt_coord(31.5204, 74.3587), "31.5204\u{b0} N, 74.3587\u{b0} E");
         assert_eq!(fmt_coord(-33.86, -151.21), "33.8600\u{b0} S, 151.2100\u{b0} W");

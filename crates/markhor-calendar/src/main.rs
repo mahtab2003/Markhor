@@ -4231,14 +4231,7 @@ impl Cal {
             "Repeat",
             false,
         );
-        let recur_label = match ed.recur.as_str() {
-            "daily" => "Every day",
-            "weekly" => "Every week",
-            "monthly" => "Every month",
-            "yearly" => "Every year",
-            _ => "Never",
-        }
-        .to_string();
+        let recur_label = markhor_appkit::fmt_repeat(&ed.recur, 1); // R286
         markhor_appkit::button(
             ctx,
             &mut self.hits,

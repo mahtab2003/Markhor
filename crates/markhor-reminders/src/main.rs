@@ -2579,7 +2579,7 @@ impl Rem {
                     parts.push(r.notes.clone());
                 }
                 if r.repeat.is_some() {
-                    parts.push(format!("\u{21bb} {}", repeat_label(r.repeat)));
+                    parts.push(format!("\u{21bb} {}", r.repeat.map(|rp| markhor_appkit::fmt_repeat(rp.unit.as_str(), rp.every as i64)).unwrap_or_default())); // R286
                 }
                 if !r.tags.is_empty() {
                     parts.push(format_tags(&r.tags));
