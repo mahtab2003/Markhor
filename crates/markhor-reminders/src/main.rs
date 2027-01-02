@@ -644,11 +644,11 @@ fn modal_form_pw(w: i32) -> i32 {
 fn modal_sheet_geom(w: i32, h: i32, px: i32, pw: i32, form_h: i32)
     -> (i32, i32, i32, i32, i32, i32) {
     let sheet_w = pw + 24;
-    let sheet_h = form_h + 24;
+    let sheet_h = form_h + 36; // r300fix5: 16 above header Cancel
     let sheet_x = ((w - sheet_w) / 2).max(8);
     let sheet_y = ((h - sheet_h) / 2).max(8);
     (sheet_x, sheet_y, sheet_w, sheet_h,
-     sheet_x - (px - 12), sheet_y - (h - form_h - 16))
+     sheet_x - (px - 12), sheet_y - (h - form_h - 28))
 }
 
 struct Rem {
@@ -2963,9 +2963,12 @@ impl Rem {
             let fy = h - flay.form_h;
             // Grouped form card (2026-12-30): the editor
             // reads as one surface, header inside it.
-            markhor_render::draw_shadow(&ctx, &m, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (flay.form_h + 8) as f64, 16.0);
-            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (flay.form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
-            markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 15.5), (pw + 23) as f64, (flay.form_h + 7) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+            // r300fix5: card top 28 above form origin so
+            // header Cancel (fy-12) gets 16px above it,
+            // matching the padding below the form.
+            markhor_render::draw_shadow(&ctx, &m, (px - 12) as f64, (fy - 28) as f64, (pw + 24) as f64, (flay.form_h + 20) as f64, 16.0);
+            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 28) as f64, (pw + 24) as f64, (flay.form_h + 20) as f64, 16.0, t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 27.5), (pw + 23) as f64, (flay.form_h + 19) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
             markhor_render::draw_text_box(
                 &ctx,
                 (px + 92) as f64,
@@ -4896,13 +4899,13 @@ mod tests {
         assert_eq!(modal_form_pw(1600), 496);
         let (x, y, sw, sh, dx, dy) =
             modal_sheet_geom(900, 620, 288, modal_form_pw(900), 292);
-        assert_eq!((sw, sh), (520, 316));
+        assert_eq!((sw, sh), (520, 328)); // +12: 16 above header Cancel
         assert_eq!(x, (900 - sw) / 2);
         assert_eq!(y, (620 - sh) / 2);
         assert!(x < 288, "sheet overlaps sidebar: modal, not pane card");
         // Hit offset: form origin + (dx,dy) = sheet inner origin.
         assert_eq!(288 - 12 + dx, x);
-        assert_eq!(620 - 292 - 16 + dy, y);
+        assert_eq!(620 - 292 - 28 + dy, y);
         // Narrow windows shrink responsively to the
         // 8 px margin, still centred, never past an edge.
         assert_eq!(modal_form_pw(480), 440);

@@ -2846,9 +2846,17 @@ fn modal_geometry(w: i32, h: i32, m: &markhor_theme::Metrics,
     } else {
         0
     };
-    let hint_extra = if hint_stacked { hint_h + gap } else { 0 };
-    let path_h = if has_path { ctrl + gap } else { 0 };
-    let body_h = (card_y + card_h - pad - footer_h - gap
+    // r300fix5 (owner modal verdict): spacing BELOW
+    // Cancel was card_padding (16) but ABOVE it only
+    // spacing_sm (8) — visibly cramped. The gap above
+    // the footer row is now pad too, everywhere.
+    let footer_gap = pad;
+    let hint_extra = if hint_stacked {
+        hint_h + if has_path { gap } else { footer_gap }
+    } else { 0 };
+    let path_h = if has_path { ctrl + footer_gap } else { 0 };
+    let above_footer = if hint_stacked || has_path { gap } else { footer_gap };
+    let body_h = (card_y + card_h - pad - footer_h - above_footer
         - hint_extra - path_h - y).max(0);
     // v0.0.244: the preview column keeps a usable
     // minimum width on narrow cards (the list, which
@@ -2876,17 +2884,17 @@ fn modal_geometry(w: i32, h: i32, m: &markhor_theme::Metrics,
     let list = (inner_x, y, list_w, body_h);
     let preview = (inner_x + list_w + gap, y,
                    (inner_w - list_w - gap).max(0), body_h);
-    y += body_h + gap;
+    y += body_h + above_footer;
     let hint = if hint_stacked {
         let r = (inner_x, y, inner_w, hint_h);
-        y += hint_h + gap;
+        y += hint_h + if has_path { gap } else { footer_gap };
         r
     } else {
         (inner_x, y + path_h, hint_inline_w, footer_h)
     };
     let path = if has_path {
         let r = (inner_x, y, inner_w, ctrl);
-        y += ctrl + gap;
+        y += ctrl + footer_gap;
         Some(r)
     } else {
         None
@@ -13355,7 +13363,7 @@ let mut bx = x;
         let inner = (cw - 2 * pad).max(80);
         let (_, extra) = self.wrap_extra(ctx, inner, m.font_size, m, &label);
         let text_h = m.settings_control_height + extra;
-        let card_h = pad + text_h + m.spacing_sm
+        let card_h = pad + text_h + pad
             + m.settings_control_height + pad;
         markhor_render::fill_rounded(ctx, x as f64, y as f64,
             cw as f64, card_h as f64, m.card_radius,
@@ -13364,7 +13372,7 @@ let mut bx = x;
             cw as f64, card_h as f64, m.card_radius,
             t.colors.c(&t.colors.accent), 1.5);
         self.standalone_row(ctx, x + pad, y + pad, inner, m, t, &label);
-        let by = y + pad + text_h + m.spacing_sm;
+        let by = y + pad + text_h + pad; // above buttons = below (r300fix5)
         let meas = |text: &str| markhor_render::text_size(ctx,
             &m.font_family, m.font_size,
             markhor_render::Weight::Normal, text).0.ceil() as i32
@@ -25090,6 +25098,9 @@ mod tests {
         assert_eq!(g.card.1 + g.card.3 - (g.apply.1 + g.apply.3),
                    m.card_padding);
         assert_eq!(g.apply.0 - (g.cancel.0 + g.cancel.2), m.spacing_sm);
+        // r300fix5: gap ABOVE Cancel equals padding below.
+        assert_eq!(g.cancel.1 - (g.path.unwrap().1 + g.path.unwrap().3),
+                   m.card_padding);
         assert!(g.search.is_some() && g.path.is_some());
         assert!(g.visible >= 5);
         // No search/path: body grows, no phantom rows.

@@ -7520,6 +7520,14 @@ fn main() {
     );
     markhor_x11::set_cardinal(&conn, root, atoms.net_number_of_desktops, &[1]);
     markhor_x11::set_cardinal(&conn, root, atoms.net_current_desktop, &[0]);
+    // r300fix5: publish the (empty) client lists up front.
+    // They were only written on first client change, so a
+    // tool polling _NET_CLIENT_LIST (wmctrl -lG, the desktop
+    // pet every ~1 s) got "Cannot get client list
+    // properties" and exited nonzero on an empty desktop.
+    markhor_x11::set_window_list(&conn, root, atoms.net_client_list, &[]);
+    markhor_x11::set_window_list(&conn, root, atoms.net_client_list_stacking, &[]);
+    markhor_x11::set_window_list(&conn, root, atoms.net_active_window, &[0]);
 
     let xdnd_atoms = markhor_appkit::xdnd::Atoms::load(&conn);
     let theme = LiveTheme::new();

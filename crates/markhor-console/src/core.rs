@@ -52,6 +52,38 @@ pub struct LogLine {
     pub source: String,
     pub message: String,
     pub raw: String,
+    /// Consecutive identical lines collapsed into this row
+    /// (r300fix5: a crash-looping process flooded System Log
+    /// with the same coredump line every second; one row
+    /// with a ×N badge stays readable, count stays honest).
+    pub repeat: usize,
+}
+
+/// One display line from a possibly-multiline journal
+/// message: systemd-coredump MESSAGE carries a whole stack
+/// trace; drawn raw into a 24 px row it stacked garbled
+/// over neighbouring rows (owner photo). Flatten controls
+/// to spaces, collapse blanks, cap length (the full text
+/// stays in `raw` for export).
+pub fn flatten_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().min(600));
+    let mut last_space = true;
+    for ch in message.chars() {
+        if out.len() >= 600 {
+            out.push('…');
+            break;
+        }
+        if ch.is_control() || ch == ' ' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Seconds-of-day -> "HH:MM:SS".
@@ -94,8 +126,9 @@ pub fn parse_journal_json(line: &str, tz_offset_secs: i64) -> Option<LogLine> {
         time,
         level: Level::from_priority(priority),
         source,
-        message: message.trim_end().to_string(),
+        message: flatten_message(&message),
         raw: line.to_string(),
+        repeat: 1,
     })
 }
 
@@ -156,8 +189,9 @@ pub fn parse_plain_line(line: &str, fallback_source: &str) -> LogLine {
         level: Level::from_text(&message),
         time,
         source,
-        message,
+        message: flatten_message(&message),
         raw,
+        repeat: 1,
     }
 }
 
@@ -175,11 +209,12 @@ pub fn export_text(lines: &[LogLine]) -> String {
     let mut out = String::new();
     for l in lines {
         out.push_str(&format!(
-            "{} {:<7} {}: {}\n",
+            "{} {:<7} {}: {}{}\n",
             if l.time.is_empty() { "--:--:--" } else { &l.time },
             l.level.label(),
             l.source,
-            l.message
+            l.message,
+            if l.repeat > 1 { format!(" (×{})", l.repeat) } else { String::new() }
         ));
     }
     out
@@ -312,6 +347,21 @@ mod tests {
         assert_eq!(fmt_hms(0), "00:00:00");
         assert_eq!(fmt_hms(86_399), "23:59:59");
         assert_eq!(fmt_hms(-1), "23:59:59");
+    }
+
+    #[test]
+    fn multiline_journal_message_flattens() {
+        // Owner Console photo: coredump stack trace stacked
+        // garbled over neighbouring rows.
+        let l = parse_journal_json(
+            r#"{"MESSAGE":"Process 42 (wmctrl) dumped core.\nStack trace:\n#0 libc\n#1 main","PRIORITY":"3","_COMM":"systemd-coredump"}"#,
+            0,
+        )
+        .unwrap();
+        assert!(!l.message.contains('\n'), "message must be one line: {:?}", l.message);
+        assert!(l.message.starts_with("Process 42 (wmctrl) dumped core. Stack trace:"));
+        assert_eq!(flatten_message("a\t\tb\r\n\n c  "), "a b c");
+        assert!(flatten_message(&"x".repeat(5000)).chars().count() <= 601);
     }
 
     #[test]

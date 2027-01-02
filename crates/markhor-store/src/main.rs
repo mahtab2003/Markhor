@@ -2933,7 +2933,7 @@ impl Store {
         markhor_render::paint_scrim(ctx, 0.0, 0.0, w as f64, h as f64);
         let bw = 560.min((w - 32).max(300));
         let pitch = (m.dense_row_height.max(20)) as f64;
-        let bh = (120.0 + c.lines.len() as f64 * pitch) as i32;
+        let bh = (128.0 + c.lines.len() as f64 * pitch) as i32; // r300fix5 footer gap
         let bh = bh.min((h - 24).max(200));
         let (bx, by) = ((w - bw) / 2, ((h - bh) / 2).max(8));
         markhor_render::fill_rounded(ctx, bx as f64, by as f64, bw as f64, bh as f64, m.radius_xl, t.colors.c(&t.colors.background));
@@ -2941,7 +2941,7 @@ impl Store {
         markhor_render::draw_text_box(ctx, (bx + 24) as f64, (by + 20) as f64, (bw - 48) as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &c.title, false);
         for (i, line) in c.lines.iter().enumerate() {
             let y = by as f64 + 56.0 + i as f64 * pitch;
-            if y + pitch > (by + bh - 56) as f64 { break; }
+            if y + pitch > (by + bh - 64) as f64 { break; } // 16 above Cancel
             markhor_render::draw_text_box_vcenter(ctx, (bx + 24) as f64, y, (bw - 48) as f64, pitch, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), line, false);
         }
         self.hits.push_kind(bx, by, bw, bh, "confirm:sheet", HitKind::Plain);

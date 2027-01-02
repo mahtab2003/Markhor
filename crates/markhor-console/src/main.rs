@@ -107,6 +107,9 @@ fn demo_lines() -> Vec<LogLine> {
         ("18:31:44", Level::Info, "udisksd", "Mounted /dev/sdb1 at /run/media/demo/BACKUP"),
         ("18:31:47", Level::Error, "smartd", "Device: /dev/sda, 2 Currently unreadable sectors"),
         ("18:31:52", Level::Info, "systemd", "Reached target Graphical Interface."),
+        ("18:31:53", Level::Error, "systemd-coredump", "Process 4242 (wmctrl) of user 1000 dumped core. Stack trace of thread 4242: #0 0x7f2c libc.so.6 #1 0x55aa wmctrl #2 0x7f2c __libc_start_main"),
+        ("18:31:54", Level::Error, "systemd-coredump", "Process 4243 (wmctrl) of user 1000 dumped core. Stack trace of thread 4243: #0 0x7f2c libc.so.6 #1 0x55aa wmctrl #2 0x7f2c __libc_start_main"),
+        ("18:31:55", Level::Warn, "kernel", "usb 1-2: device descriptor read/64, error -71 (repeated 12 times in the last minute, giving up on this port until replug)"),
     ];
     rows.iter()
         .map(|(t, l, s, m)| LogLine {
@@ -115,6 +118,7 @@ fn demo_lines() -> Vec<LogLine> {
             source: s.to_string(),
             message: m.to_string(),
             raw: m.to_string(),
+            repeat: 1,
         })
         .collect()
 }
@@ -137,7 +141,9 @@ impl App {
         self.follow = true;
         self.pending = 0;
         if self.demo {
-            self.lines = demo_lines();
+            for line in demo_lines() {
+                self.push_line(line);
+            }
             self.status = format!("{} · demo data", self.source.title());
             self.dirty = true;
             return;
@@ -218,6 +224,23 @@ impl App {
     fn push_line(&mut self, line: LogLine) {
         if self.paused {
             self.pending += 1;
+        }
+        // r300fix5: collapse a consecutive identical flood
+        // (crash loop every second) into one row, ×N badge.
+        // Time differs per occurrence; identity is
+        // source+level+message with digits normalised so
+        // "Process 4242 …" / "Process 4243 …" also collapse.
+        let key = |l: &LogLine| {
+            let norm: String = l.message.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+            (l.source.clone(), l.level, norm)
+        };
+        if let Some(last) = self.lines.last_mut() {
+            if key(last) == key(&line) {
+                last.repeat += 1;
+                last.time = line.time;
+                self.dirty = true;
+                return;
+            }
         }
         self.lines.push(line);
         if self.lines.len() > 6000 {
@@ -587,7 +610,12 @@ impl App {
             text(&ctx, (dx + 96) as f64, y as f64, 130.0, row_h as f64, &m, m.small_font_size, markhor_render::Weight::Semibold, ink, &line.source);
             let msg_x = dx + 232;
             if dw > 260 {
-                text(&ctx, msg_x as f64, y as f64, (dx + dw - msg_x) as f64, row_h as f64, &m, m.small_font_size, markhor_render::Weight::Normal, ink, &line.message);
+                let shown = if line.repeat > 1 {
+                    format!("(×{}) {}", line.repeat, line.message)
+                } else {
+                    line.message.clone()
+                };
+                text(&ctx, msg_x as f64, y as f64, (dx + dw - msg_x) as f64, row_h as f64, &m, m.small_font_size, markhor_render::Weight::Normal, ink, &shown);
             }
             self.hits.push(dx, y, dw, row_h - 2, &format!("line:{}", idx));
         }
@@ -638,7 +666,7 @@ impl App {
             .collect();
         let row_h = 32;
         let top = cy + 76 + m.field_height + 12;
-        let rows = ((cy + ch - 64 - top) / row_h).max(0) as usize;
+        let rows = ((cy + ch - 68 - top) / row_h).max(0) as usize; // 16px above Cancel
         for (i, (pid, comm)) in procs.iter().take(rows).enumerate() {
             let y = top + i as i32 * row_h;
             self.glyphs.draw(ctx, "lucide:cpu", px as f64, (y + 5) as f64, 18.0, sub);
@@ -856,6 +884,6 @@ fn main() {
             app.draw();
         }
         let _ = app.conn.flush();
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }

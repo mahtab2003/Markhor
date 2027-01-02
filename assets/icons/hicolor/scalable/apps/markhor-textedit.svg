@@ -1,11 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="14" y="10" width="100" height="108" rx="14" fill="#f5f5f7"/>
-  <rect x="14" y="10" width="100" height="108" rx="14" fill="none" stroke="#d2d2d7" stroke-width="3"/>
-  <g stroke="#8e8e93" stroke-width="6" stroke-linecap="round">
-    <line x1="30" y1="38" x2="98" y2="38"/>
-    <line x1="30" y1="56" x2="98" y2="56"/>
-    <line x1="30" y1="74" x2="76" y2="74"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Markhor first-party app icon (GPL-3.0-or-later, original artwork).
+       Squircle template matched to the vendored WhiteSur/MacTahoe
+       neighbours: 420px tile on a 512 canvas (46px optical padding),
+       94px corner radius (~22%), vertical gradient, top gloss, inner
+       highlight + hairline edge, soft ground shadow. r300fix5:
+       redrawn from the flat 128px art so every own app icon shares
+       one tile shape, size and finish. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e2e2ea"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="46" y="46" width="420" height="420" rx="94"/></clipPath>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+  <ellipse cx="256" cy="468" rx="168" ry="20" fill="#000000" fill-opacity="0.28" filter="url(#soft)"/>
+  <rect x="46" y="46" width="420" height="420" rx="94" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <g transform="translate(46 46) scale(3.28125)">
+      <g stroke="#8e8e93" stroke-width="6" stroke-linecap="round">
+      <line x1="30" y1="38" x2="98" y2="38"/>
+      <line x1="30" y1="56" x2="98" y2="56"/>
+      <line x1="30" y1="74" x2="76" y2="74"/>
+      </g>
+      <path d="M84 104 L106 82 L114 90 L92 112 L80 116 Z" fill="#f5a623"/>
+      <path d="M106 82 L112 76 L120 84 L114 90 Z" fill="#48484a"/>
+    </g>
+    <rect x="46" y="46" width="420" height="210" fill="url(#gloss)"/>
   </g>
-  <path d="M84 104 L106 82 L114 90 L92 112 L80 116 Z" fill="#f5a623"/>
-  <path d="M106 82 L112 76 L120 84 L114 90 Z" fill="#48484a"/>
+  <rect x="47.5" y="47.5" width="417" height="417" rx="93" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3"/>
+  <rect x="46" y="46" width="420" height="420" rx="94" fill="none" stroke="#000000" stroke-opacity="0.14" stroke-width="2"/>
 </svg>

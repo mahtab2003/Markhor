@@ -511,9 +511,59 @@ pub fn take_close_request() -> Option<Window> {
 /// whole core for 2 days after his RDP session ended, load
 /// ~1.0 on the 2-core box, RDP stuttering). Exit promptly
 /// instead; a GUI app has nothing to do without its display.
+thread_local! {
+    /// One non-motion event stashed by motion coalescing.
+    static PENDING_EVENT: std::cell::RefCell<Option<Event>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn poll_event(conn: &Conn) -> Option<Event> {
-    match conn.poll_for_event() {
-        Ok(Some(e)) => {
+    // r300fix5 (owner: new apps very slow): apps handle one
+    // event per loop then sleep, so a pointer-motion flood
+    // queued dozens of stale hovers, each paying a full
+    // redraw. Coalesce consecutive MotionNotify to the
+    // latest; the first non-motion event is stashed for
+    // the next call, never dropped.
+    let first = PENDING_EVENT.with(|p| p.borrow_mut().take());
+    let first = match first {
+        Some(e) => Some(e),
+        None => match conn.poll_for_event() {
+            Ok(e) => e,
+            Err(e) => {
+                markhor_core::log(
+                    "markhor-appkit",
+                    &format!("display connection lost ({e}); exiting"),
+                );
+                std::process::exit(1);
+            }
+        },
+    };
+    let first = match first {
+        Some(Event::MotionNotify(_)) => {
+            let mut latest = first;
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(e @ Event::MotionNotify(_))) => latest = Some(e),
+                    Ok(Some(other)) => {
+                        PENDING_EVENT.with(|p| *p.borrow_mut() = Some(other));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        markhor_core::log(
+                            "markhor-appkit",
+                            &format!("display connection lost ({e}); exiting"),
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            latest
+        }
+        other => other,
+    };
+    match first {
+        Some(e) => {
             if answer_wm_ping(conn, &e) {
                 return None;
             }
@@ -529,19 +579,12 @@ pub fn poll_event(conn: &Conn) -> Option<Event> {
             }
             Some(e)
         }
-        Ok(None) => {
+        None => {
             // Block on the X socket (perf 2026-12-23): input
             // wakes instantly instead of waiting out a 20 ms
             // sleep; the timeout keeps caller tick cadence.
             markhor_x11::wait_readable(conn, 20);
             None
-        }
-        Err(e) => {
-            markhor_core::log(
-                "markhor-appkit",
-                &format!("display connection lost ({e}); exiting"),
-            );
-            std::process::exit(1);
         }
     }
 }

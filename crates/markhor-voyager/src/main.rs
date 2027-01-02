@@ -897,22 +897,91 @@ extern "C" fn on_key_press(_w: W, event: *mut GdkEventKey, data: *mut c_void) ->
     }
 }
 
-const CSS: &str = "
-window { background: #ececf0; }
+// r300fix5 (owner: Voyager icons white/bad in dark mode):
+// chrome CSS was hardcoded light with NO ink colour, so in
+// Markhor Dark the GTK theme's white text landed on white
+// buttons — glyphs invisible. Both variants now set ink
+// explicitly and the dark variant matches dark chrome;
+// mode is read from the Markhor theme config (the same
+// file every other app follows), auto by hour like the
+// theme's own auto mode.
+const CSS_LIGHT: &str = "
+window { background: #ececf0; color: #1d1d1f; }
 .toolbar { background: linear-gradient(#f6f6f8, #e8e8ec); padding: 6px 8px; border-bottom: 1px solid #c8c8ce; }
-.toolbar button { background: #ffffff; border: 1px solid #c8c8ce; border-radius: 7px; padding: 3px 9px; min-height: 24px; }
+.toolbar button { background: #ffffff; color: #1d1d1f; border: 1px solid #c8c8ce; border-radius: 7px; padding: 3px 9px; min-height: 24px; }
 .toolbar button:hover { background: #f0f0f5; }
 .toolbar button:disabled { color: #b0b0b8; background: #f2f2f5; }
 .toolbar button:checked { background: #1d1d1f; color: #ffffff; }
-.address { border-radius: 9px; padding: 5px 12px; background: #ffffff; border: 1px solid #c8c8ce; }
+.address { border-radius: 9px; padding: 5px 12px; background: #ffffff; color: #1d1d1f; border: 1px solid #c8c8ce; }
 notebook { background: #ececf0; }
 notebook header { background: #dcdce2; }
-notebook tab { background: #e4e4ea; border-radius: 8px 8px 0 0; padding: 4px 10px; margin: 2px 1px 0 1px; }
-notebook tab:checked { background: #ffffff; }
-.tab-close { background: transparent; border: none; padding: 0 2px; min-height: 16px; }
+notebook tab { background: #e4e4ea; color: #1d1d1f; border-radius: 8px 8px 0 0; padding: 4px 10px; margin: 2px 1px 0 1px; }
+notebook tab:checked { background: #ffffff; color: #1d1d1f; }
+.tab-close { background: transparent; color: inherit; border: none; padding: 0 2px; min-height: 16px; }
 .statusbar { background: #f0f0f3; padding: 3px 10px; border-top: 1px solid #d4d4da; color: #55555c; font-size: 12px; }
 .findbar { background: #f6f6f8; padding: 5px 8px; border-bottom: 1px solid #d4d4da; }
 ";
+const CSS_DARK: &str = "
+window { background: #2c2c2e; color: #f5f5f7; }
+.toolbar { background: linear-gradient(#3a3a3c, #2c2c2e); padding: 6px 8px; border-bottom: 1px solid #48484a; }
+.toolbar button { background: #48484a; color: #f5f5f7; border: 1px solid #5a5a5e; border-radius: 7px; padding: 3px 9px; min-height: 24px; }
+.toolbar button:hover { background: #55555a; }
+.toolbar button:disabled { color: #8e8e93; background: #3a3a3c; }
+.toolbar button:checked { background: #f5f5f7; color: #1d1d1f; }
+.address { border-radius: 9px; padding: 5px 12px; background: #1c1c1e; color: #f5f5f7; border: 1px solid #48484a; }
+notebook { background: #2c2c2e; }
+notebook header { background: #242426; }
+notebook tab { background: #3a3a3c; color: #d1d1d6; border-radius: 8px 8px 0 0; padding: 4px 10px; margin: 2px 1px 0 1px; }
+notebook tab:checked { background: #48484a; color: #f5f5f7; }
+.tab-close { background: transparent; color: inherit; border: none; padding: 0 2px; min-height: 16px; }
+.statusbar { background: #242426; padding: 3px 10px; border-top: 1px solid #48484a; color: #aeaeb2; font-size: 12px; }
+.findbar { background: #3a3a3c; padding: 5px 8px; border-bottom: 1px solid #48484a; }
+";
+
+fn dark_chrome() -> bool {
+    let cfg = std::env::var("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join(".config")
+        })
+        .join("markhor/theme.toml");
+    let mode = std::fs::read_to_string(cfg).ok().and_then(|text| {
+        text.lines().find_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("mode")?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .trim_matches('"')
+                .to_string()
+                .into()
+        })
+    });
+    match mode.as_deref() {
+        Some("dark") | Some("high-contrast") => true,
+        Some("auto") => {
+            // Theme auto: dark 19:00-07:00 local (localtime).
+            #[repr(C)]
+            struct Tm { tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32,
+                        tm_mon: i32, tm_year: i32, tm_wday: i32, tm_yday: i32,
+                        tm_isdst: i32, tm_gmtoff: i64, tm_zone: *const c_char }
+            extern "C" { fn time(t: *mut i64) -> i64;
+                          fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm; }
+            let hour = unsafe {
+                let mut now: i64 = 0;
+                time(&mut now);
+                let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 12, tm_mday: 0,
+                    tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0,
+                    tm_gmtoff: 0, tm_zone: std::ptr::null() };
+                localtime_r(&now, &mut tm);
+                tm.tm_hour
+            };
+            hour >= 19 || hour < 7
+        }
+        _ => false,
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -957,7 +1026,7 @@ fn main() {
     unsafe {
         // CSS
         let provider = gtk_css_provider_new();
-        gtk_css_provider_load_from_data(provider, cs(CSS).as_ptr(), -1, null_mut());
+        gtk_css_provider_load_from_data(provider, cs(if dark_chrome() { CSS_DARK } else { CSS_LIGHT }).as_ptr(), -1, null_mut());
         gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), provider, 600);
 
         let window = gtk_window_new(0);

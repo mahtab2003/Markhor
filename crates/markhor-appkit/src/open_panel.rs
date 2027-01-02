@@ -232,7 +232,8 @@ fn geometry_in(win_w: i32, win_h: i32, m: &Metrics, save: bool, standalone: bool
     let search = (inner_x + inner_w - search_w, y, search_w, ctrl);
     y += ctrl + gap;
     let footer_y = card_y + card_h - pad - ctrl;
-    let body_h = (footer_y - gap - y).max(0);
+    // r300fix5: gap above Cancel/Choose = pad (below), was spacing_sm.
+    let body_h = (footer_y - pad - y).max(0);
     let sidebar_w = 150.min(inner_w / 3).max(96);
     let sidebar = (inner_x, y, sidebar_w, body_h);
     let preview_w = if card_w >= 680 { 184 } else { 0 };

@@ -666,6 +666,38 @@ fn resolved_family<'a>(family: &'a str, text: &str) -> std::borrow::Cow<'a, str>
     }
 }
 
+/// Flatten text to ONE display line: explicit newlines and
+/// other control characters become spaces, runs of blanks
+/// collapse. r300fix5 (owner Console photo): pango's
+/// set_height(-1) ellipsize does NOT cap explicit '\n'
+/// paragraphs — a multiline journal message (systemd-coredump
+/// stack trace) laid out 5 lines / 105 px of ink inside a
+/// 24 px row, centred over its neighbours, garbled stacking.
+/// Every single-line box below runs its text through this, so
+/// no caller can reintroduce the overlap class.
+pub fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true; // also trims the head
+    for ch in text.chars() {
+        if ch.is_control() || ch == ' ' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn make_layout(ctx: &Context, family: &str, size: f64, weight: Weight, text: &str) -> pango::Layout {
     apply_current_text_smoothing(ctx);
     let layout = pangocairo::functions::create_layout(ctx);
@@ -743,6 +775,7 @@ pub fn vcenter_origin_y(ctx: &Context, family: &str, size: f64, weight: Weight, 
 /// box span (box_y, box_h), left edge at x. Returns the text
 /// BASELINE in surface coordinates (for caret alignment).
 pub fn draw_text_vcenter(ctx: &Context, x: f64, box_y: f64, box_h: f64, family: &str, size: f64, weight: Weight, color: Rgba, text: &str) -> f64 {
+    let text = &single_line(text);
     let (_, _, _, _, baseline, _, _) = text_ink(ctx, family, size, weight, text);
     let oy = vcenter_origin_y(ctx, family, size, weight, text, box_y, box_h);
     draw_text(ctx, x, oy, family, size, weight, color, text);
@@ -753,7 +786,7 @@ pub fn draw_text_vcenter(ctx: &Context, x: f64, box_y: f64, box_h: f64, family: 
 /// (ellipsised to w, optionally horizontally centred) has its
 /// ink vertically centred in (box_y, box_y + box_h).
 pub fn draw_text_box_vcenter(ctx: &Context, x: f64, box_y: f64, w: f64, box_h: f64, family: &str, size: f64, weight: Weight, color: Rgba, text: &str, center: bool) {
-    let layout = make_layout(ctx, family, size, weight, text);
+    let layout = make_layout(ctx, family, size, weight, &single_line(text));
     layout.set_width((w * pango::SCALE as f64) as i32);
     // v0.0.227 (owner Language screenshot): this is a
     // SINGLE-line box. Without a line cap pango wrapped
@@ -952,7 +985,7 @@ pub fn draw_text_box(
     text: &str,
     center: bool,
 ) -> f64 {
-    let layout = make_layout(ctx, family, size, weight, text);
+    let layout = make_layout(ctx, family, size, weight, &single_line(text));
     layout.set_width((max_w * pango::SCALE as f64) as i32);
     // R251: single-line box — cap at one line and ellipsise
     // the end, as draw_text_box_vcenter already did. Without
@@ -4871,6 +4904,28 @@ impl IconCache {
             "markhor-photos" => "image-viewer",
             "markhor-calculator" => "pcbcalculator",
             "markhor-contacts" => "addressbook",
+            // r300fix5 (owner: new app icons must be native
+            // icons, native approach): every own app gets a
+            // pack equivalent so the whole grid is one native
+            // icon set/style/size; custom template art is
+            // only the pack-missing fallback.
+            "markhor-dictionary" => "accessories-dictionary",
+            "markhor-books" => "calibre-gui",
+            "markhor-grapher" => "se.sjoerd.Graphs",
+            "markhor-chess" => "chess",
+            "markhor-freeboard" => "com.github.xournalpp.xournalpp",
+            "markhor-photobooth" => "cheese",
+            "markhor-disks" => "gnome-disks",
+            "markhor-console" => "utilities-terminal",
+            "markhor-timevault" => "timeshift",
+            "markhor-passwords" => "org.gnome.PasswordSafe",
+            "markhor-wallet" => "kwalletmanager",
+            "markhor-home" => "home-assistant",
+            "markhor-shortcuts" => "preferences-desktop-keyboard",
+            "markhor-voyager" => "safari",
+            "markhor-activity" => "utilities-system-monitor",
+            "markhor-textedit" => "text-editor",
+            "markhor-stickies" => "sticky",
             _ => return None,
         })
     }
@@ -5438,6 +5493,24 @@ pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r300fix5_single_line_flattens_multiline() {
+        // Console coredump photo: explicit newlines must
+        // never reach a single-line box (pango height cap
+        // does not stop '\n' paragraphs stacking).
+        assert_eq!(single_line("dumped core.\nStack trace:\n#0 libc\t#1 main"),
+                   "dumped core. Stack trace: #0 libc #1 main");
+        assert_eq!(single_line("  \n\nhello\r\n"), "hello");
+        assert_eq!(single_line("plain label"), "plain label");
+        // Ink of a flattened stack trace in a 24px row box
+        // stays one line tall.
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 60).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let flat = single_line("Process 1 (wmctrl) dumped core.\nStack trace:\n#0 a\n#1 b\n#2 c");
+        let (_, h) = text_size(&ctx, "Sans", 12.0, Weight::Normal, &flat);
+        assert!(h <= 24.0, "flattened ink height {h} exceeds one row");
+    }
 
         #[test]
     fn r256_search_match_range() {

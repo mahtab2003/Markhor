@@ -1058,6 +1058,6 @@ fn main() {
             app.draw();
         }
         let _ = app.conn.flush();
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
