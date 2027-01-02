@@ -97,7 +97,7 @@ fn weekday(y: i32, m: u32, d: u32) -> usize {
 // R277: month/weekday names come from appkit (private
 // copies here spelled the long date with a comma and a
 // padded day, unlike Calendar/Clock).
-use markhor_appkit::{MONTHS, WEEKDAYS};
+use markhor_appkit::MONTHS;
 
 /// The four formats the widgets ask for, formatted
 /// in-process (perf 2026-12-23: was a `date` subprocess per
