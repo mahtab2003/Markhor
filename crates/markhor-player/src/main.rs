@@ -1310,8 +1310,9 @@ fn header_actions_geom(w: i32, m: &markhor_theme::Metrics) -> RowGeom {
 /// text label for the speed value. Registers its hit.
 #[allow(clippy::too_many_arguments)]
 fn icon_button(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h: i32,
-               glyph: &str, active: bool, action: &str, m: &markhor_theme::Metrics) {
-    icon_button_enabled(ctx, hits, x, y, w, h, glyph, active, action, true, m);
+               glyph: &str, active: bool, action: &str,
+               state: (bool, bool), m: &markhor_theme::Metrics) {
+    icon_button_enabled(ctx, hits, x, y, w, h, glyph, active, action, true, state, m);
 }
 
 /// Transport button that can be inert: dimmed chip/ink and a
@@ -1320,19 +1321,31 @@ fn icon_button(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h:
 /// accent-filled).
 #[allow(clippy::too_many_arguments)]
 fn icon_button_enabled(ctx: &cairo::Context, hits: &mut Hits, x: i32, y: i32, w: i32, h: i32,
-               glyph: &str, active: bool, action: &str, enabled: bool, m: &markhor_theme::Metrics) {
+               glyph: &str, active: bool, action: &str, enabled: bool,
+               state: (bool, bool), m: &markhor_theme::Metrics) {
     if w <= 0 || h <= 0 { return; }
+    let (hovered, pressed) = state;
     let dim = if enabled { 1.0 } else { 0.38 };
     let ink = markhor_theme::Rgba(0.93, 0.93, 0.96, dim);
-    let fill = if active && enabled {
-        markhor_theme::Rgba(0.35, 0.55, 0.95, 0.85)
-    } else {
-        markhor_theme::Rgba(1.0, 1.0, 1.0, 0.10 * dim)
-    };
-    markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h as f64, 7.0, fill);
-    markhor_render::stroke_rounded(ctx, x as f64 + 0.5, y as f64 + 0.5,
-        w as f64 - 1.0, h as f64 - 1.0, 7.0,
-        markhor_theme::Rgba(1.0, 1.0, 1.0, 0.16), 1.0);
+    // r300fix icon-first (VLC/QuickTime): no chip/border
+    // at rest; background appears on hover, stronger on
+    // press; active keeps an accent wash + dot below.
+    if enabled && (pressed || hovered || active) {
+        let fill = if pressed {
+            markhor_theme::Rgba(1.0, 1.0, 1.0, 0.30)
+        } else if hovered {
+            markhor_theme::Rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            markhor_theme::Rgba(0.35, 0.55, 0.95, 0.45)
+        };
+        markhor_render::fill_rounded(ctx, x as f64 + 1.0, y as f64 + 1.0,
+            w as f64 - 2.0, h as f64 - 2.0, 7.0, fill);
+    }
+    if active && enabled {
+        markhor_render::fill_rounded(ctx,
+            x as f64 + w as f64 / 2.0 - 2.0, y as f64 + h as f64 - 4.0,
+            4.0, 4.0, 2.0, markhor_theme::Rgba(0.45, 0.65, 1.0, 1.0));
+    }
     let cx = x as f64 + w as f64 / 2.0;
     let cy = y as f64 + h as f64 / 2.0;
     markhor_render::set(ctx, ink);
@@ -2726,21 +2739,20 @@ impl Player {
     }
 
     /// v0.0.47 scene: fingerprint of the keyboard-focus
-    /// ring for hit regions from the previous frame
-    /// intersecting `b`, so a focus change repaints only
-    /// the node(s) containing that control. Hover/pressed
-    /// are not hashed: this app's controls are the plain
-    /// appkit button/field, which render no hover or
-    /// pressed state (measured: hashing them repainted
-    /// nodes whose pixels never change).
+    /// ring + hover/pressed wash for hit regions from
+    /// the previous frame intersecting `b`, so a state
+    /// change repaints only the node(s) containing that
+    /// control (r300fix: transport/header now render
+    /// hover/pressed backgrounds).
     fn ctl_fp(&self, b: markhor_render::scene::Bounds) -> u64 {
         use markhor_render::scene::VersionBuilder;
         let mut v = VersionBuilder::new();
         for (x, y, w, h, action) in &self.hits.list {
             if *x < b.x + b.w && b.x < x + w && *y < b.y + b.h && b.y < y + h {
                 let st = self.tracker.state(&self.hits, action);
-                if st.focused {
-                    v.str(action).bool(st.focused);
+                if st.focused || st.hovered || st.pressed {
+                    v.str(action).bool(st.focused)
+                        .bool(st.hovered).bool(st.pressed);
                 }
             }
         }
@@ -2750,6 +2762,15 @@ impl Player {
     fn draw_body(&mut self, ctx: cairo::Context, m: markhor_theme::Metrics, t: markhor_theme::Theme) {
         let (w, h) = (self.w, self.h);
         let l = self.layout();
+        // r300fix: hover/pressed from previous frame hits
+        // (hits are rebuilt below).
+        let hovered_action = self.tracker.hovered(&self.hits);
+        let st = |a: &str, tr: &markhor_appkit::HoverTracker,
+                  hov: &Option<String>| -> (bool, bool) {
+            (hov.as_deref() == Some(a),
+             tr.is_pressed(a) && hov.as_deref() == Some(a))
+        };
+        let _ = &st;
         self.hits.clear();
         {
             // Fullscreen: black everywhere, stage + control
@@ -2807,11 +2828,11 @@ impl Player {
                     pane_w(hag.xs[0], 24 + 12) as f64, &m.font_family, m.heading_font_size,
                     markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &name, false);
                 let ay = 12;
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", false, "open:file", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Open URL\u{2026}", false, "urlmodal:open", &m, &t);
-                markhor_appkit::button(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Up Next", self.show_lists, "lists", &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[0], ay, hag.ws[0], "Open File\u{2026}", false, "open:file", markhor_appkit::ControlState { hovered: st("open:file", &self.tracker, &hovered_action).0, pressed: st("open:file", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[1], ay, hag.ws[1], "Open URL\u{2026}", false, "urlmodal:open", markhor_appkit::ControlState { hovered: st("urlmodal:open", &self.tracker, &hovered_action).0, pressed: st("urlmodal:open", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
+                markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[2], ay, hag.ws[2], "Up Next", self.show_lists, "lists", markhor_appkit::ControlState { hovered: st("lists", &self.tracker, &hovered_action).0, pressed: st("lists", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
                 markhor_appkit::button_state(&ctx, &mut self.hits, hag.xs[3], ay, hag.ws[3], "Trim", self.trim_mode, "trim",
-                    markhor_appkit::ControlState { disabled: self.source.is_none(), ..Default::default() }, &m, &t);
+                    markhor_appkit::ControlState { disabled: self.source.is_none(), hovered: st("trim", &self.tracker, &hovered_action).0, pressed: st("trim", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, hag.xs[4], ay, hag.ws[4],
                     &format!("Output: {}", sink_label(&self.sink_current)), false, "output", &m, &t);
             }
@@ -3002,19 +3023,19 @@ impl Player {
                 let playing = self.child.is_some() && !self.paused;
                 let _ = (&sub_label, &audio_label);
                 let loaded = self.source.is_some();
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[0], ty, bg.ws[0], bh, "prev", false, "prev", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[1], ty, bg.ws[1], bh, if playing { "pause" } else { "play" }, loaded, "playpause", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[2], ty, bg.ws[2], bh, "next", false, "next", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[3], ty, bg.ws[3], bh, "stop", false, "stop", loaded, &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[4], ty, bg.ws[4], bh, &format!("{}\u{d7}", self.speed), (self.speed - 1.0).abs() > 0.01, "menu:speed", &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], bh, "cc", self.sub_sel.is_some(), "menu:subtitles", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], bh, "audio", self.audio_sel.is_some(), "menu:audio", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[7], ty, bg.ws[7], bh, self.aspect.label(), self.aspect != AspectMode::Original, "menu:aspect", loaded, &m);
-                icon_button(&ctx, &mut self.hits, bg.xs[8], ty, bg.ws[8], bh, if self.muted { "mute" } else { "speaker" }, self.muted, "mute", &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[0], ty, bg.ws[0], bh, "prev", false, "prev", loaded, st("prev", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[1], ty, bg.ws[1], bh, if playing { "pause" } else { "play" }, loaded, "playpause", loaded, st("playpause", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[2], ty, bg.ws[2], bh, "next", false, "next", loaded, st("next", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[3], ty, bg.ws[3], bh, "stop", false, "stop", loaded, st("stop", &self.tracker, &hovered_action), &m);
+                icon_button(&ctx, &mut self.hits, bg.xs[4], ty, bg.ws[4], bh, &format!("{}\u{d7}", self.speed), (self.speed - 1.0).abs() > 0.01, "menu:speed", st("menu:speed", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[5], ty, bg.ws[5], bh, "cc", self.sub_sel.is_some(), "menu:subtitles", loaded, st("menu:subtitles", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[6], ty, bg.ws[6], bh, "audio", self.audio_sel.is_some(), "menu:audio", loaded, st("menu:audio", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[7], ty, bg.ws[7], bh, self.aspect.label(), self.aspect != AspectMode::Original, "menu:aspect", loaded, st("menu:aspect", &self.tracker, &hovered_action), &m);
+                icon_button(&ctx, &mut self.hits, bg.xs[8], ty, bg.ws[8], bh, if self.muted { "mute" } else { "speaker" }, self.muted, "mute", st("mute", &self.tracker, &hovered_action), &m);
                 markhor_appkit::volume_slider_w(&ctx, &mut self.hits, bg.xs[9], ty, shown_vol, bg.ws[9], &m, &t);
-                icon_button(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "list", self.show_lists, "lists", &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "pip", self.pip, "pip", loaded, &m);
-                icon_button_enabled(&ctx, &mut self.hits, bg.xs[12], ty, bg.ws[12], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, &m);
+                icon_button(&ctx, &mut self.hits, bg.xs[10], ty, bg.ws[10], bh, "list", self.show_lists, "lists", st("lists", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[11], ty, bg.ws[11], bh, "pip", self.pip, "pip", loaded, st("pip", &self.tracker, &hovered_action), &m);
+                icon_button_enabled(&ctx, &mut self.hits, bg.xs[12], ty, bg.ws[12], bh, "fullscreen", self.fullscreen, "fullscreen", loaded, st("fullscreen", &self.tracker, &hovered_action), &m);
                 if self.trim_mode {
                     let row = bounded_row(w, l.bar_x + 12, l.bar_x + l.bar_w - 12,
                         &[76, 76, 120, 76, 220], m.spacing_sm, &m);
@@ -4474,10 +4495,11 @@ fn main() {
                 }
             }
             Event::MotionNotify(e) => {
-                app.tracker.pointer = Some((e.event_x as i32, e.event_y as i32));
+                let hover_changed = app.tracker.on_motion(
+                    &app.hits, e.event_x as i32, e.event_y as i32);
                 let was_visible = app.bar_visible();
                 app.last_pointer = std::time::Instant::now();
-                if !was_visible { app.draw(); }
+                if !was_visible || hover_changed { app.draw(); }
                 app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
                 // v0.0.66: scrollbar thumb drag scrolls live.
                 if let Some((col, grab, track_y, track_h, thumb_h)) = app.sb_drag {

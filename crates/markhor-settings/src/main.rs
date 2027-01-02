@@ -101,6 +101,10 @@ struct Settings {
     clip: markhor_appkit::Clipboard,
     /// v0.0.20 Tab focus + cursor cache.
     focused: Option<String>,
+    /// r300fix: hover/pressed hit (Settings had NO hover
+    /// state — owner: icons/buttons never change bg).
+    hover_hit: Option<Hit>,
+    pressed_hit: Option<Hit>,
     cursors: Option<markhor_x11::CursorTheme>,
     applied_cursor: String,
     /// v0.0.40 retained scene (sidebar header/rows, content
@@ -888,7 +892,7 @@ fn group_clusters(rows: &[(i32, i32)], labels: &[(i32, i32)],
         }
     }
     if let Some(c) = cur.take() { out.push(c); }
-    out.into_iter().map(|(top, bottom, seps)| {
+    let mut cards: Vec<(i32, i32, Vec<i32>)> = out.into_iter().map(|(top, bottom, seps)| {
         let mut ct = top - 12;
         let mut cb = bottom + 12;
         // Keep headers/footnotes outside the card
@@ -896,14 +900,37 @@ fn group_clusters(rows: &[(i32, i32)], labels: &[(i32, i32)],
         // placed them tight against the first row.
         for (ht, hb) in &headers {
             if *hb <= top && top - hb <= 36 {
-                ct = ct.max(hb + 4);
+                ct = ct.max(hb + 8);
             }
             if *ht >= bottom && ht - bottom <= 36 {
-                cb = cb.min(ht - 4);
+                cb = cb.min(ht - 8);
+            }
+        }
+        // r300fix: never touch an explicit card (nav
+        // group / grouped info) — owner: two boxes with
+        // no space between them.
+        for (bt, bb) in blockers {
+            if *bb <= top && top - bb <= 36 {
+                ct = ct.max(bb + 12);
+            }
+            if *bt >= bottom && bt - bottom <= 36 {
+                cb = cb.min(bt - 12);
             }
         }
         (ct, cb.max(ct + 8), seps)
-    }).collect()
+    }).collect();
+    // r300fix: adjacent grouped cards keep >=12px of
+    // page background between them (trim card padding,
+    // never move content).
+    for i in 1..cards.len() {
+        let gap = cards[i].0 - cards[i - 1].1;
+        if gap < 12 {
+            let need = 12 - gap;
+            cards[i - 1].1 -= need / 2;
+            cards[i].0 += need - need / 2;
+        }
+    }
+    cards
 }
 
 /// Sub-pages folded under a section, in PAGES order.
@@ -6745,8 +6772,8 @@ impl Settings {
     /// presented pixels never exceed the old full present.
     /// Named delta: content/sidebar text is grayscale AA on
     /// transparent retained rasters (as panel menus v0.0.39).
-    /// Settings has no hover state, so there is no hover node
-    /// churn to partialise.
+    /// Hover/pressed is one overlay node (22) bounded
+    /// to the hit rect, so it never repaints content.
     /// Phase1 scroll: one wheel notch, no draw.
     /// The event loop drains every queued notch and
     /// draws once, so a fast wheel cannot build a
@@ -7340,6 +7367,23 @@ impl Settings {
                 }),
             ));
         }
+        // r300fix hover/pressed wash overlay (node 22):
+        // background change on the hovered control/row,
+        // stronger while pressed. Bounds = hit rect only.
+        {
+            let hit = self.pressed_hit.clone().or_else(|| self.hover_hit.clone());
+            let pressed = self.pressed_hit.is_some();
+            if let Some(hit) = hit {
+                if self.modal.is_none() && self.panel.is_none() {
+                    let version = common(&move |v: &mut VersionBuilder| {
+                        v.str(&hit.action).i32(hit.x).i32(hit.y)
+                            .i32(hit.w).i32(hit.h).bool(pressed);
+                    });
+                    specs.push(NodeSpec::new(22,
+                        Bounds::new(hit.x, hit.y, hit.w, hit.h), version));
+                }
+            }
+        }
         // Focus-ring overlay; rect from the hits assembled so
         // far (previous content hits — Tab does not relayout).
         self.hits = side_hits.clone();
@@ -7750,6 +7794,19 @@ impl Settings {
                         markhor_render::Weight::Normal,
                         t.colors.c(&t.colors.text_secondary),
                         &shown, status_lines, false);
+                }
+            }
+            22 => {
+                // Hover/pressed wash over the hit rect
+                // (raster origin = hit rect).
+                if let Some(hit) = self.pressed_hit.clone()
+                    .or_else(|| self.hover_hit.clone()) {
+                    let alpha = if self.pressed_hit.is_some() {
+                        markhor_appkit::PRESSED_WASH_ALPHA
+                    } else { markhor_appkit::HOVER_WASH_ALPHA };
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0,
+                        hit.w as f64, hit.h as f64, m.control_radius,
+                        t.colors.c(&t.colors.selection).with_alpha(alpha));
                 }
             }
             21 => {
@@ -8595,6 +8652,27 @@ impl Settings {
         y + m.form_row_height
     }
 
+    /// r300fix: icon for a button label where one exists
+    /// (owner: icons where possible, don't button
+    /// everything / generic text chips everywhere).
+    fn button_glyph(label: &str) -> Option<&'static str> {
+        let l = label.trim_end_matches('…').trim();
+        Some(match l {
+            "Rescan" | "Retry" | "Scan for Devices" | "Scanning" => "lucide:refresh-cw",
+            "Disconnect" | "Cancel" | "Stop Hotspot" => "lucide:x",
+            "Connect" | "Pair" | "Apply" | "Set Wallpaper" | "Start" => "lucide:check",
+            "Forget" | "Remove" => "lucide:trash-2",
+            "Add Photo" | "Add" => "lucide:plus",
+            "Network settings" | "Wi-Fi settings" => "lucide:settings",
+            "Choose Dark Picture" | "Change Dark Picture" => "lucide:image",
+            "Lock Screen" => "lucide:lock",
+            "Preview" => "lucide:eye",
+            _ if l.starts_with("Turn On Bluetooth") => "lucide:bluetooth",
+            _ if l.starts_with("Test Microphone") => "lucide:volume-2",
+            _ => return None,
+        })
+    }
+
     fn button(&mut self, ctx: &cairo::Context, x: i32, y: i32, w: i32, label: &str, active: bool, action: &str, m: &markhor_theme::Metrics, t: &Theme) {
         self.button_enabled(ctx, x, y, w, label, active, action, true, m, t);
     }
@@ -8617,9 +8695,11 @@ impl Settings {
         // labels everywhere ("Check for Up..."). A
         // button is at least its measured label, capped
         // only by the content edge.
+        let glyph = Self::button_glyph(label);
         let need = markhor_render::text_size(ctx, &m.font_family,
             m.font_size, markhor_render::Weight::Normal, label)
-            .0.ceil() as i32 + 2 * m.spacing_sm.max(4);
+            .0.ceil() as i32 + 2 * m.spacing_sm.max(4)
+            + if glyph.is_some() { 20 } else { 0 };
         let w = w.max(need).min((edge - x).max(0));
         if w <= 0 { return; }
         let ch = m.settings_control_height;
@@ -8643,8 +8723,13 @@ impl Settings {
         markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, ch as f64, m.control_radius, t.colors.c(&t.colors.border).with_alpha(if enabled { 1.0 } else { m.disabled_alpha }), 1.0);
         let label_w = markhor_render::text_size(ctx, &m.font_family, m.font_size,
             markhor_render::Weight::Normal, label).0;
-        let pad = markhor_appkit::button_label_pad(w, label_w, m.row_padding_x);
-        markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad, y as f64, (w as f64 - 2.0 * pad).max(0.0), ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, fg, label, true);
+        let gw = if glyph.is_some() { 20.0 } else { 0.0 };
+        let pad = markhor_appkit::button_label_pad(w, label_w + gw, m.row_padding_x);
+        if let Some(g) = glyph {
+            let _ = self.glyphs.draw(ctx, g, x as f64 + pad,
+                y as f64 + (ch as f64 - 14.0) / 2.0, 14.0, fg);
+        }
+        markhor_render::draw_text_box_vcenter(ctx, x as f64 + pad + gw, y as f64, (w as f64 - 2.0 * pad - gw).max(0.0), ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, fg, label, true);
         if enabled {
             self.hits.push(Hit { x, y, w, h: ch, action: action.to_string() });
         }
@@ -10327,6 +10412,76 @@ let mut bx = x;
     /// note at font20 / 640 and 480). Other
     /// fixed-offset switch sites still ignore it
     /// (honest gap).
+
+    /// r300fix icon list row (macOS Settings shape):
+    /// coloured icon tile + title + subtitle, NOT a
+    /// text button. `reserve` px at the right stay free
+    /// for trailing buttons; `action` (if any) is the
+    /// row hit. Returns row height (52).
+    #[allow(clippy::too_many_arguments)]
+    fn icon_list_row(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                     cw: i32, glyph: &str, tile: &str,
+                     title: &str, subtitle: &str, selected: bool,
+                     reserve: i32, action: Option<String>,
+                     m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let row_h = 52;
+        self.note_row(y, row_h);
+        if self.row_visible(y, row_h) {
+            if selected {
+                markhor_render::fill_rounded(ctx, (x - 8) as f64,
+                    (y + 2) as f64, (cw + 16) as f64,
+                    (row_h - 4) as f64, m.radius_md,
+                    t.colors.c(&t.colors.selection)
+                        .with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+            }
+            let tile_sz = 32.0;
+            let ty = y as f64 + (row_h as f64 - tile_sz) / 2.0;
+            markhor_render::fill_rounded(ctx, x as f64, ty,
+                tile_sz, tile_sz, 8.0, Rgba::rgb(tile));
+            let _ = self.glyphs.draw(ctx, glyph, x as f64 + 7.0,
+                ty + 7.0, 18.0, Rgba(1.0, 1.0, 1.0, 1.0));
+            let tx = x + 46;
+            let tw = (cw - 46 - reserve).max(40) as f64;
+            if subtitle.is_empty() {
+                markhor_render::draw_text_box_vcenter(ctx, tx as f64,
+                    y as f64, tw, row_h as f64, &m.font_family,
+                    m.font_size + 1.0, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), title, false);
+            } else {
+                markhor_render::draw_text_box(ctx, tx as f64,
+                    (y + 8) as f64, tw, &m.font_family,
+                    m.font_size + 1.0, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), title, false);
+                markhor_render::draw_text_box(ctx, tx as f64,
+                    (y + 29) as f64, tw, &m.font_family,
+                    m.small_font_size, markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary), subtitle, false);
+            }
+        }
+        if let Some(action) = action {
+            self.hits.push(Hit { x: x - 8, y, w: (cw + 16 - reserve).max(40),
+                h: row_h, action });
+        }
+        self.content_bottom = self.content_bottom.max(y + row_h);
+        row_h
+    }
+
+    /// Signal bars (4) for a Wi-Fi row, filled by %.
+    fn signal_bars(&self, ctx: &cairo::Context, x: f64, y: f64,
+                   signal: i32, t: &Theme) {
+        let lit = ((signal.clamp(0, 100) as f64 / 25.0).ceil() as i32).clamp(0, 4);
+        for i in 0..4 {
+            let bh = 4.0 + i as f64 * 3.0;
+            let col = if i < lit {
+                t.colors.c(&t.colors.text)
+            } else {
+                t.colors.c(&t.colors.text).with_alpha(0.25)
+            };
+            markhor_render::fill_rounded(ctx, x + i as f64 * 5.0,
+                y + 13.0 - bh, 3.5, bh, 1.0, col);
+        }
+    }
+
     fn switch_row(&mut self, ctx: &cairo::Context, x: i32, y: i32, label: &str, on: bool, action: &str, m: &markhor_theme::Metrics, t: &Theme) -> i32 {
         // v0.0.160: the switch column shifts right
         // uniformly for the measured canonical label
@@ -11001,14 +11156,73 @@ let mut bx = x;
         }
     }
 
+
+    /// r300fix: apply the CURRENT wallpaper selection
+    /// immediately (owner: un-maximised change applied
+    /// the previous picture; only a frame resize made
+    /// it take). Every tile/mode/scope/pair/dynamic
+    /// change writes the store + reloads the WM at
+    /// once, macOS-style; Set Wallpaper remains as a
+    /// no-op confirm when nothing is dirty.
+    fn wp_apply(&mut self, mut sel: markhor_theme::wallpaper::Spec) -> bool {
+        use markhor_theme::wallpaper::Scope;
+        self.wp_refresh_context();
+        // Register a pending own image only now, on
+        // Set — panel Choose + page Cancel must stay
+        // byte-exact.
+        if let Some(pending) = self.wp_pending.clone() {
+            match markhor_theme::wallpaper::register_image(&pending) {
+                Ok(name) => {
+                    sel.source = markhor_theme::wallpaper::Source::Image { file: name };
+                }
+                Err(e) => {
+                    self.status = format!("Wallpaper failed: {}", e);
+                    return false;
+                }
+            }
+        }
+        let scope = if self.wp_scope_all { Scope::AllSpaces } else { Scope::ThisSpace };
+        match markhor_theme::wallpaper::Store::load().apply(sel.clone(), scope, self.wp_space) {
+            Ok(()) => {
+                if let Some(on) = self.wp_dynamic_pending.take() {
+                    let mut store = markhor_theme::wallpaper::Store::load();
+                    store.dynamic.enabled = on;
+                    if let Err(e) = store.save() {
+                        self.status = format!("Wallpaper set, but dynamic toggle failed: {}", e);
+                        return false;
+                    }
+                }
+                self.wp_pending = None;
+                self.wp_sel = Some(sel.clone());
+                let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "reload-wallpaper"}));
+                self.status = format!(
+                    "Wallpaper {} set for {}",
+                    sel.label(),
+                    if self.wp_scope_all { "all Places" } else { "this Place" }
+                );
+                println!(
+                    "SETTINGS_WALLPAPER_SET spec={} scope={} space={}",
+                    sel.key(),
+                    if self.wp_scope_all { "all" } else { "this" },
+                    self.wp_space
+                );
+            }
+            Err(e) => self.status = format!("Wallpaper failed: {}", e),
+        }
+        true
+    }
+
     fn wp_dispatch(&mut self, action: &str) {
-        use markhor_theme::wallpaper::{Mode, Scope};
+        use markhor_theme::wallpaper::Mode;
         let mut sel = self.wp_current_sel();
+        let mut apply_now = false;
         if let Some(mode) = action.strip_prefix("wp:mode:") {
+            apply_now = true;
             sel.mode = Mode::parse(mode);
-            self.status = format!("Preview: {}", sel.mode.label());
+            self.status = format!("Wallpaper: {}", sel.mode.label());
             self.wp_sel = Some(sel);
         } else if let Some(idx) = action.strip_prefix("wp:sel:") {
+            apply_now = true;
             let store = markhor_theme::wallpaper::Store::load();
             let tiles = wp_tiles(&store);
             if let Some((_, spec)) = idx.parse::<usize>().ok().and_then(|i| tiles.get(i)) {
@@ -11020,34 +11234,38 @@ let mut bx = x;
                 next.bg = sel.bg.clone();
                 self.wp_pending = None;
                 self.wp_sel = Some(next);
-                self.status = format!("Preview: {}", spec.label());
+                self.status = format!("Wallpaper: {}", spec.label());
             }
         } else if let Some(bg) = action.strip_prefix("wp:bg:") {
+            apply_now = true;
             sel.bg = if bg == "auto" { None } else { Some(bg.to_string()) };
             self.wp_sel = Some(sel);
         } else if action == "wp:pair" {
+            apply_now = true;
             if sel.is_builtin_pair() || sel.dark_file.is_some() {
                 sel.change_with_appearance = !sel.change_with_appearance;
                 self.status = if sel.change_with_appearance {
-                    "Changes with Light/Dark — press Set Wallpaper".into()
-                } else { "Same picture in Light and Dark — press Set Wallpaper".into() };
+                    "Changes with Light/Dark".into()
+                } else { "Same picture in Light and Dark".into() };
             }
             self.wp_sel = Some(sel);
         } else if action == "wp:dynamic" {
+            apply_now = true;
             // R42: pending until Set Wallpaper, like every
             // other control on this page — Cancel must
             // really write nothing.
             let cur = self.wp_dynamic_pending.unwrap_or_else(||
                 markhor_theme::wallpaper::Store::load().dynamic.enabled);
             self.wp_dynamic_pending = Some(!cur);
-            self.status = format!("Dynamic wallpaper {} — press Set Wallpaper",
+            self.status = format!("Dynamic wallpaper {}",
                 if !cur { "on (day/night by local time)" } else { "off" });
             self.wp_sel = Some(sel);
         } else if action == "wp:dark-clear" {
+            apply_now = true;
             sel.dark_file = None;
             sel.change_with_appearance = false;
             self.wp_sel = Some(sel);
-            self.status = "Dark picture removed — press Set Wallpaper".into();
+            self.status = "Dark picture removed".into();
         } else if action == "wp:dark-pick" {
             let home = markhor_core::home_dir();
             let start = if home.join("Pictures").is_dir() {
@@ -11062,8 +11280,10 @@ let mut bx = x;
             self.panel = Some(markhor_appkit::OpenPanel::new(spec));
             self.log_panel();
         } else if action == "wp:scope:all" {
+            apply_now = true;
             self.wp_scope_all = true;
         } else if action == "wp:scope:this" {
+            apply_now = true;
             self.wp_scope_all = false;
         } else if action == "wp:add" {
             self.open_wallpaper_panel();
@@ -11078,51 +11298,12 @@ let mut bx = x;
             self.status = "Wallpaper unchanged".into();
             println!("SETTINGS_WALLPAPER_CANCEL");
         } else if action == "wp:set" {
-            self.wp_refresh_context();
-            // Register a pending own image only now, on
-            // Set — panel Choose + page Cancel must stay
-            // byte-exact.
-            if let Some(pending) = self.wp_pending.clone() {
-                match markhor_theme::wallpaper::register_image(&pending) {
-                    Ok(name) => {
-                        sel.source = markhor_theme::wallpaper::Source::Image { file: name };
-                    }
-                    Err(e) => {
-                        self.status = format!("Wallpaper failed: {}", e);
-                        self.draw();
-                        return;
-                    }
-                }
-            }
-            let scope = if self.wp_scope_all { Scope::AllSpaces } else { Scope::ThisSpace };
-            match markhor_theme::wallpaper::Store::load().apply(sel.clone(), scope, self.wp_space) {
-                Ok(()) => {
-                    if let Some(on) = self.wp_dynamic_pending.take() {
-                        let mut store = markhor_theme::wallpaper::Store::load();
-                        store.dynamic.enabled = on;
-                        if let Err(e) = store.save() {
-                            self.status = format!("Wallpaper set, but dynamic toggle failed: {}", e);
-                            self.draw();
-                            return;
-                        }
-                    }
-                    self.wp_pending = None;
-                    self.wp_sel = Some(sel.clone());
-                    let _ = markhor_ipc::call("wm", &serde_json::json!({"cmd": "reload-wallpaper"}));
-                    self.status = format!(
-                        "Wallpaper {} set for {}",
-                        sel.label(),
-                        if self.wp_scope_all { "all Places" } else { "this Place" }
-                    );
-                    println!(
-                        "SETTINGS_WALLPAPER_SET spec={} scope={} space={}",
-                        sel.key(),
-                        if self.wp_scope_all { "all" } else { "this" },
-                        self.wp_space
-                    );
-                }
-                Err(e) => self.status = format!("Wallpaper failed: {}", e),
-            }
+            let cur = sel.clone();
+            self.wp_apply(cur);
+        }
+        if apply_now {
+            let cur = self.wp_current_sel();
+            self.wp_apply(cur);
         }
         self.draw();
     }
@@ -11231,13 +11412,9 @@ let mut bx = x;
                         sel.change_with_appearance = false;
                         sel.dark_file = None;
                         self.wp_pending = Some(path.clone());
-                        self.wp_sel = Some(sel);
-                        self.status = format!(
-                            "Preview: {}",
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        );
+                        self.wp_sel = Some(sel.clone());
+                        // r300fix: apply current immediately.
+                        self.wp_apply(sel);
                         println!("SETTINGS_PANEL_CHOOSE purpose=wallpaper path={}", path.display());
                     }
                     1 => {
@@ -11287,8 +11464,9 @@ let mut bx = x;
                             sel.dark_file = Some(
                                 path.to_string_lossy().to_string());
                             sel.change_with_appearance = true;
-                            self.wp_sel = Some(sel);
-                            self.status = "Dark picture chosen — press Set Wallpaper".into();
+                            self.wp_sel = Some(sel.clone());
+                            self.wp_apply(sel);
+                            self.status = "Dark picture set".into();
                             println!("SETTINGS_WP_DARK {}", path.display());
                         }
                     }
@@ -13353,20 +13531,43 @@ let mut bx = x;
                 },
             ], m, t) + m.section_gap;
         } else {
+            y += self.section_header(ctx, x, y, m, t, "Networks");
             for net in nets.iter().take(8) {
-                let label = format!("{}{}  {}%  {}",
-                    if net.active { "● " } else { "" }, net.ssid,
-                    net.signal,
-                    markhor_core::names::wifi_security_friendly(&net.security));
-                let bw = (cw - 140).clamp(160, 380);
-                self.button(ctx, x, y, bw, &label,
-                    net.active || self.wifi_sel == net.ssid,
-                    &format!("host:wifi-sel:{}", net.ssid), m, t);
+                // r300fix: icon row, not a text button.
+                let sec = markhor_core::names::wifi_security_friendly(&net.security);
+                let subtitle = if net.active {
+                    format!("Connected · {} · {}%", sec, net.signal)
+                } else {
+                    format!("{} · {}%", sec, net.signal)
+                };
+                let reserve = if net.active { 182 } else { 64 };
+                let selected = net.active || self.wifi_sel == net.ssid;
+                let rh = self.icon_list_row(ctx, x, y, cw,
+                    "lucide:wifi",
+                    if net.active { "#0a84ff" } else { "#636366" },
+                    &net.ssid, &subtitle, selected, reserve,
+                    Some(format!("host:wifi-sel:{}", net.ssid)), m, t);
+                if self.row_visible(y, rh) {
+                    // Signal bars + lock (secured) at right.
+                    let bx = (x + cw - reserve + 6) as f64;
+                    self.signal_bars(ctx, bx, y as f64 + 18.0, net.signal, t);
+                    if !net.security.is_empty()
+                        && net.security != "--" {
+                        let _ = self.glyphs.draw(ctx, "lucide:lock",
+                            bx + 24.0, y as f64 + 18.0, 14.0,
+                            t.colors.c(&t.colors.text_secondary));
+                    }
+                    if net.active {
+                        let _ = self.glyphs.draw(ctx, "lucide:check",
+                            bx + 42.0, y as f64 + 17.0, 16.0,
+                            t.colors.c(&t.colors.accent));
+                    }
+                }
                 if net.active {
-                    self.button(ctx, x + bw + m.spacing_sm, y, 120,
+                    self.button(ctx, x + cw - 118, y + 14, 118,
                         "Disconnect", false, "host:wifi-disconnect", m, t);
                 }
-                y += pitch;
+                y += rh;
             }
             if nets.len() > 8 {
                 y = self.info_lines(ctx, x, y, &[
@@ -13377,8 +13578,8 @@ let mut bx = x;
             let sel = if self.wifi_sel.is_empty() {
                 nets.first().map(|n| n.ssid.clone()).unwrap_or_default()
             } else { self.wifi_sel.clone() };
-            self.row_label(ctx, x, y, m, t, &format!("Join “{}”", sel));
-            y += m.sidebar_row_height;
+            y += self.section_header(ctx, x, y, m, t,
+                &format!("Join “{}”", sel));
             let fw = (cw - 130).clamp(140, 340);
             self.host_field(ctx, x, y, fw, "wifi-pw",
                 "Password (blank for open network)", true, m, t);
@@ -13395,8 +13596,7 @@ let mut bx = x;
         // Saved connections (non-VPN) + forget.
         let saved: Vec<&NetConn> = snap.conns.iter()
             .filter(|c| !is_vpn_kind(&c.kind)).collect();
-        self.row_label(ctx, x, y, m, t, "Saved connections");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "Saved connections");
         if saved.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 if snap.partial {
@@ -13407,24 +13607,27 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         } else {
             for c in saved.iter().take(10) {
-                let label = format!("{}{} · {}{}",
-                    if c.active { "● " } else { "" }, c.name,
+                let subtitle = format!("{}{}{}",
+                    if c.active { "Connected · " } else { "" },
                     conn_kind_friendly(&c.kind),
                     if c.active && !c.device.is_empty() {
                         format!(" · {}", c.device)
                     } else { String::new() });
-                let bw = (cw - 250).clamp(140, 320);
-                self.row_label_w(ctx, x, y, bw as f64, m, t, &label);
-                self.button(ctx, x + bw + m.spacing_sm, y, 110,
+                let rh = self.icon_list_row(ctx, x, y, cw,
+                    if c.kind.contains("wireless") { "lucide:wifi" }
+                    else { "lucide:repeat-2" },
+                    if c.active { "#0a84ff" } else { "#636366" },
+                    &c.name, &subtitle, c.active, 232, None, m, t);
+                self.button(ctx, x + cw - 224, y + 14, 104,
                     if c.autoconnect { "Auto: On" } else { "Auto: Off" },
                     c.autoconnect,
                     &format!("host:conn-autoconnect:{}:{}",
                         c.uuid, if c.autoconnect { "off" } else { "on" }),
                     m, t);
-                self.button(ctx, x + bw + 110 + 2 * m.spacing_sm, y, 110,
+                self.button(ctx, x + cw - 112, y + 14, 112,
                     "Forget…", false,
                     &format!("host:conn-forget:{}", c.uuid), m, t);
-                y += pitch;
+                y += rh;
             }
             if saved.len() > 10 {
                 y = self.info_lines(ctx, x, y, &[
@@ -13437,8 +13640,7 @@ let mut bx = x;
         // VPN connections.
         let vpns: Vec<&NetConn> = snap.conns.iter()
             .filter(|c| is_vpn_kind(&c.kind)).collect();
-        self.row_label(ctx, x, y, m, t, "VPN");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "VPN");
         if vpns.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 "  No VPN connections configured. Add one with your VPN \
@@ -13447,28 +13649,28 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         } else {
             for c in vpns.iter().take(8) {
-                let label = format!("{}{} · {}{}",
-                    if c.active { "● " } else { "" }, c.name,
+                let subtitle = format!("{}{}",
                     conn_kind_friendly(&c.kind),
                     if c.active { " · Connected" } else { "" });
-                let bw = (cw - 250).clamp(140, 300);
-                self.row_label_w(ctx, x, y, bw as f64, m, t, &label);
-                self.button(ctx, x + bw + m.spacing_sm, y, 120,
+                let rh = self.icon_list_row(ctx, x, y, cw,
+                    "lucide:shield",
+                    if c.active { "#30d158" } else { "#636366" },
+                    &c.name, &subtitle, c.active, 232, None, m, t);
+                self.button(ctx, x + cw - 224, y + 14, 104,
                     if c.active { "Disconnect" } else { "Connect" },
                     c.active,
                     &format!("host:vpn-{}:{}",
                         if c.active { "down" } else { "up" }, c.uuid),
                     m, t);
-                self.button(ctx, x + bw + 120 + 2 * m.spacing_sm, y, 100,
+                self.button(ctx, x + cw - 112, y + 14, 112,
                     "Forget…", false,
                     &format!("host:conn-forget:{}", c.uuid), m, t);
-                y += pitch;
+                y += rh;
             }
         }
         y += m.spacing_sm;
         // Interface detail: IP / gateway / DNS / MAC.
-        self.row_label(ctx, x, y, m, t, "Connection details");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "Connection details");
         let mut detail: Vec<String> = Vec::new();
         if snap.ifaces.is_empty() {
             detail.push("No network interfaces found.".into());
@@ -13544,8 +13746,7 @@ let mut bx = x;
         }
         if wifi_only {
         // Hotspot.
-        self.row_label(ctx, x, y, m, t, "Personal Hotspot");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "Personal Hotspot");
         if !snap.hotspot_active.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 format!("  Hotspot “{}” is on — other devices can join it.",
@@ -13581,8 +13782,7 @@ let mut bx = x;
         }
         if !wifi_only {
         // Proxy.
-        self.row_label(ctx, x, y, m, t, "Proxy");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "Proxy");
         match &snap.proxy_mode {
             Some(mode) => {
                 let label = format!("{} — change", match mode.as_str() {
@@ -13717,69 +13917,51 @@ let mut bx = x;
             }
             return;
         }
+        y += self.section_header(ctx, x, y, m, t, "Devices");
         for d in devs.iter().take(12) {
-            // Battery first: if the label ellipsises,
-            // it eats the kind, never the charge.
-            let mut detail = match d.battery {
-                Some(b) => format!("{}%", b),
-                None => String::new(),
-            };
-            if !d.kind.is_empty() {
-                if !detail.is_empty() { detail.push_str(" · "); }
-                detail.push_str(&d.kind);
-            }
-            // Connected state is the dot + Disconnect
-            // button; spelling it out ellipsised the
-            // battery out of the label column.
-            // MAC/trusted are secondary: the Trust/
-            // Untrust button states trusted, and the
-            // MAC only shows for unnamed devices, so
-            // kind + battery fit the label column.
-            if detail.is_empty() {
-                detail = d.mac.clone();
-            }
-            let label = if detail.is_empty() {
-                format!("{}{}",
-                    if d.connected { "● " } else { "" }, d.name)
-            } else {
-                format!("{}{} · {}",
-                    if d.connected { "● " } else { "" },
-                    d.name, detail)
-            };
-            // Buttons wrap to a second row when the
-            // label column would starve (font17).
-            let bw = (cw - 300).clamp(170, 300);
-            self.row_label_w(ctx, x, y, bw as f64, m, t, &label);
-            let mut bx = x + bw + m.spacing_sm;
-            let mut by = y;
-            let mut place = |this: &mut Self, w: i32, text: &str,
-                             action: String| {
-                if bx + w > x + cw && bx > x + bw + m.spacing_sm {
-                    bx = x + bw + m.spacing_sm;
-                    by += pitch;
+            let mut parts: Vec<String> = Vec::new();
+            if d.connected { parts.push("Connected".into()); }
+            else if d.paired { parts.push("Paired".into()); }
+            if !d.kind.is_empty() { parts.push(d.kind.clone()); }
+            if let Some(b) = d.battery { parts.push(format!("{}%", b)); }
+            if parts.is_empty() { parts.push(d.mac.clone()); }
+            let subtitle = parts.join(" · ");
+            // Buttons: reserve their measured width; on a
+            // narrow pane they wrap under the row.
+            let labels: Vec<(i32, String, String)> = {
+                let mut v: Vec<(i32, String, String)> = Vec::new();
+                if d.connected {
+                    v.push((104, "Disconnect".into(),
+                        format!("host:bt-disconnect:{}", d.mac)));
+                } else {
+                    if !d.paired {
+                        v.push((64, "Pair".into(),
+                            format!("host:bt-pair:{}", d.mac)));
+                    }
+                    v.push((88, "Connect".into(),
+                        format!("host:bt-connect:{}", d.mac)));
                 }
-                let w = w.max(markhor_render::text_size(ctx, &m.font_family,
-                    m.font_size, markhor_render::Weight::Normal, text).0 as i32
-                    + 24);
-            this.button(ctx, bx, by, w, text, false, &action, m, t);
-                bx += w + m.spacing_xs;
+                v.push((84, if d.trusted { "Untrust".into() }
+                        else { "Trust".into() },
+                    format!("host:bt-trust:{}", d.mac)));
+                v.push((96, "Forget…".into(),
+                    format!("host:bt-forget:{}", d.mac)));
+                v
             };
-            if d.connected {
-                place(self, 110, "Disconnect",
-                    format!("host:bt-disconnect:{}", d.mac));
-            } else {
-                if !d.paired {
-                    place(self, 70, "Pair",
-                        format!("host:bt-pair:{}", d.mac));
-                }
-                place(self, 90, "Connect",
-                    format!("host:bt-connect:{}", d.mac));
+            let btn_total: i32 = labels.iter().map(|(w, _, _)| w + 6).sum();
+            let wrap = cw - btn_total < 240;
+            let rh = self.icon_list_row(ctx, x, y, cw,
+                "lucide:bluetooth",
+                if d.connected { "#0a84ff" } else { "#636366" },
+                &d.name, &subtitle, d.connected,
+                if wrap { 0 } else { btn_total + 8 }, None, m, t);
+            let mut bx = if wrap { x + 46 } else { x + cw - btn_total };
+            let by = if wrap { y + rh } else { y + 14 };
+            for (w, text, action) in &labels {
+                self.button(ctx, bx, by, *w, text, false, action, m, t);
+                bx += w + 6;
             }
-            place(self, 90, if d.trusted { "Untrust" } else { "Trust" },
-                format!("host:bt-trust:{}", d.mac));
-            place(self, 80, "Forget…",
-                format!("host:bt-forget:{}", d.mac));
-            y = by + pitch;
+            y += rh + if wrap { pitch } else { 0 };
         }
         if devs.len() > 12 {
             y = self.info_lines(ctx, x, y, &[
@@ -16954,7 +17136,7 @@ let mut bx = x;
                         }
                         ModalKind::Locale => {
                             let loc = option.value.clone();
-                            format!("Preview: {}", self.locale_sample(&loc))
+                            format!("Wallpaper: {}", self.locale_sample(&loc))
                         }
                         _ => String::new(),
                     };
@@ -21400,7 +21582,7 @@ fn run_about_app(id: &str) {
         w as u16,
         h as u16,
         EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE
-            | EventMask::POINTER_MOTION | EventMask::KEY_PRESS | EventMask::STRUCTURE_NOTIFY,
+            | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW | EventMask::KEY_PRESS | EventMask::STRUCTURE_NOTIFY,
         false,
         Some(t.colors.surface_pixel()),
     )
@@ -22104,7 +22286,7 @@ fn main() {
         EventMask::EXPOSURE
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
-            | EventMask::POINTER_MOTION
+            | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW
             | EventMask::KEY_PRESS
             | EventMask::STRUCTURE_NOTIFY,
         false,
@@ -22194,6 +22376,8 @@ fn main() {
         menu,
         clip,
         focused: None,
+        hover_hit: None,
+        pressed_hit: None,
         cursors: None,
         applied_cursor: String::new(),
         scene: markhor_render::scene::Scene::new(),
@@ -22718,6 +22902,15 @@ fn main() {
             }
             Event::ButtonPress(e) => {
                 settings.focused = None;
+                if e.detail == 1 {
+                    let (px, py) = (e.event_x as i32, e.event_y as i32);
+                    settings.pressed_hit = settings.hits.iter()
+                        .find(|hh| px >= hh.x && px < hh.x + hh.w
+                            && py >= hh.y && py < hh.y + hh.h).cloned();
+                    if settings.pressed_hit.is_some() {
+                        settings.draw();
+                    }
+                }
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if settings.panel.is_some() {
                     settings.panel_press(x, y, e.detail);
@@ -22784,6 +22977,22 @@ fn main() {
                 }
             }
             Event::MotionNotify(e) => {
+                if settings.panel.is_none() && settings.modal.is_none() {
+                    let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                    let hit = settings.hits.iter()
+                        .find(|hh| mx >= hh.x && mx < hh.x + hh.w
+                            && my >= hh.y && my < hh.y + hh.h).cloned();
+                    let changed = match (&settings.hover_hit, &hit) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => a.action != b.action
+                            || (a.x, a.y, a.w, a.h) != (b.x, b.y, b.w, b.h),
+                        _ => true,
+                    };
+                    if changed {
+                        settings.hover_hit = hit;
+                        settings.draw();
+                    }
+                }
                 if settings.panel.is_some() {
                     continue;
                 }
@@ -22911,6 +23120,9 @@ fn main() {
                 }
             }
             Event::ButtonRelease(e) => {
+                if e.detail == 1 && settings.pressed_hit.take().is_some() {
+                    settings.draw();
+                }
                 if settings.panel.is_some() {
                     continue;
                 }
@@ -22958,6 +23170,12 @@ fn main() {
                 if settings.drag_divider.take().is_some() {
                     let v = serde_json::json!({"sidebar_width": settings.sidebar_w});
                     let _ = markhor_core::write_toml_json(&markhor_core::config_file("settings-ui.toml"), &v);
+                }
+            }
+            Event::LeaveNotify(_) => {
+                if settings.hover_hit.take().is_some()
+                    || settings.pressed_hit.take().is_some() {
+                    settings.draw();
                 }
             }
             Event::ClientMessage(e) => {
