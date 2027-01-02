@@ -188,6 +188,40 @@ fn action_buttons(n: &Notif) -> Vec<(String, String)> {
         .take(3).cloned().collect()
 }
 
+/// r300fix2 batch B banner vertical layout (pure):
+/// the app/summary/body text block and the icon are
+/// centred in the card's content area (card minus the
+/// 40 px action-button row). Root cause of "banner
+/// text not y-centred": the painter pinned app at
+/// y=4, summary at y=20, body at y=42 and the icon at
+/// y=16 whatever the card height — a one-line banner's
+/// ink sat ~9 px above centre with ~26 px of empty
+/// card below it. Line boxes: app 16, summary 20,
+/// 2 px gap, then the measured wrapped body height.
+const BANNER_APP_H: f64 = 16.0;
+const BANNER_SUMMARY_H: f64 = 20.0;
+const BANNER_BODY_GAP: f64 = 2.0;
+const BANNER_ICON: f64 = 36.0;
+const BANNER_BUTTONS_H: f64 = 40.0;
+
+fn banner_block_h(body_h: Option<f64>) -> f64 {
+    BANNER_APP_H + BANNER_SUMMARY_H
+        + body_h.map(|b| BANNER_BODY_GAP + b).unwrap_or(0.0)
+}
+
+/// (icon_y, app_y, summary_y, body_y), card-local.
+fn banner_content_ys(card_h: f64, buttons: bool, body_h: Option<f64>)
+    -> (f64, f64, f64, f64) {
+    let content_h = card_h - if buttons { BANNER_BUTTONS_H } else { 0.0 };
+    let block_h = banner_block_h(body_h);
+    // Centre the block; a clamped/overfull card keeps a
+    // sane top pad instead of negative offsets.
+    let top = ((content_h - block_h) / 2.0).max(8.0);
+    let icon_y = (top + (block_h - BANNER_ICON) / 2.0).max(8.0);
+    (icon_y, top, top + BANNER_APP_H,
+     top + BANNER_APP_H + BANNER_SUMMARY_H + BANNER_BODY_GAP)
+}
+
 /// Button row rects (card-local), shared by paint + press.
 fn action_rects(w: i32, h: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
     if count == 0 { return Vec::new(); }
@@ -645,8 +679,9 @@ impl Daemon {
         );
         drop(ctx);
         let _ = &mut surf;
-        // App line + summary occupy the top 42 px; 12 px bottom pad.
-        (((42.0 + bh + 12.0).ceil() as i32).clamp(84, 220) + btn, truncated)
+        // Text block + 12 px pad above/below (the painter
+        // centres the block in whatever height results).
+        (((banner_block_h(Some(bh)) + 24.0).ceil() as i32).clamp(84, 220) + btn, truncated)
     }
 
     fn banner_geom(&self, idx: usize) -> (i32, i32, i32, i32) {
@@ -977,14 +1012,24 @@ impl Daemon {
             markhor_appkit::draw_popup_card(ctx, ix, iy, iw, ih,
                 m.banner_radius, m.popup_card_alpha(mg == 0), &t);
             let lay = markhor_appkit::banner_layout(w as f64);
-            icons.draw_icon_app(ctx, &n.icon, &n.app, "", lay.icon_x, lay.icon_y, lay.icon);
             let text_x = lay.text_x;
+            // Centre the whole text block + icon in the
+            // card (batch B; was top-pinned at 4/20/42).
+            let body_h = if n.body.is_empty() { None } else {
+                Some(markhor_render::wrapped_text_height(
+                    ctx, lay.text_w, &m.font_family,
+                    m.small_font_size + 1.0,
+                    markhor_render::Weight::Normal, &n.body, 5).0)
+            };
+            let (icon_y, app_y, summary_y, body_y) = banner_content_ys(
+                ih, !action_buttons(&n).is_empty(), body_h);
+            icons.draw_icon_app(ctx, &n.icon, &n.app, "", lay.icon_x, iy + icon_y, BANNER_ICON);
             let app_up = n.app.to_uppercase();
-            markhor_render::draw_text_box_vcenter(ctx, text_x, 4.0, lay.text_w, 18.0, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &app_up, false);
-            markhor_render::draw_text_box_vcenter(ctx, text_x, 20.0, lay.text_w, 20.0, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
+            markhor_render::draw_text_box_vcenter(ctx, text_x, iy + app_y, lay.text_w, BANNER_APP_H, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &app_up, false);
+            markhor_render::draw_text_box_vcenter(ctx, text_x, iy + summary_y, lay.text_w, BANNER_SUMMARY_H, &m.font_family, m.font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), &n.summary, false);
             if !n.body.is_empty() {
                 markhor_render::draw_text_multiline(
-                    ctx, text_x, 42.0, lay.text_w,
+                    ctx, text_x, iy + body_y, lay.text_w,
                     &m.font_family, m.small_font_size + 1.0,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary), &n.body, 5, false,
@@ -2351,6 +2396,30 @@ mod tests {
         let old: Notif = serde_json::from_str(
             "{\"id\":1,\"app\":\"A\",\"summary\":\"s\",\"body\":\"\",\"icon\":\"\",\"time\":\"\"}").unwrap();
         assert_eq!(old.urgency, 1);
+    }
+
+    #[test]
+    fn banner_text_block_y_centred() {
+        // One-line body in the 84 px card: block centre
+        // == card centre (was ~9 px high, top-pinned).
+        let (icon_y, app_y, summary_y, body_y) =
+            banner_content_ys(84.0, false, Some(17.0));
+        let block = banner_block_h(Some(17.0));
+        assert!((app_y + block / 2.0 - 42.0).abs() < 0.01);
+        assert!((icon_y + BANNER_ICON / 2.0 - 42.0).abs() < 0.01);
+        assert_eq!(summary_y, app_y + BANNER_APP_H);
+        assert_eq!(body_y, summary_y + BANNER_SUMMARY_H + BANNER_BODY_GAP);
+        assert!(app_y >= 8.0 && app_y + block <= 84.0 - 8.0);
+        // No body: app+summary centred too.
+        let (_, app_y, _, _) = banner_content_ys(84.0, false, None);
+        assert!((app_y + banner_block_h(None) / 2.0 - 42.0).abs() < 0.01);
+        // Buttons: centred in the area above the row.
+        let (_, app_y, _, _) = banner_content_ys(124.0, true, Some(17.0));
+        assert!((app_y + block / 2.0 - 42.0).abs() < 0.01);
+        // Tall body in its grown card: equal pads.
+        let card = banner_block_h(Some(85.0)) + 24.0;
+        let (_, app_y, _, _) = banner_content_ys(card, false, Some(85.0));
+        assert!((app_y - 12.0).abs() < 0.01);
     }
 
     #[test]

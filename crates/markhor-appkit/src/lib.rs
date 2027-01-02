@@ -3384,9 +3384,10 @@ pub fn text_field_state_inset(
 /// field hit so it wins hit-testing.
 pub const SEARCH_ICON_INSET: f64 = 24.0;
 
-/// Spotlight-style magnifier (r300fix batch3, owner:
-/// magnifier search icon everywhere search exists). One
-/// vector glyph — lens ring + handle — for the shared
+/// Plain magnifier for app search bars. The Spotlight/
+/// Moonlight icon itself is panel-only (owner correction
+/// of the batch3 overreach); app search fields wear this
+/// plain vector glyph — lens ring + handle — via the shared
 /// search_field and every hand-drawn search surface
 /// (Minder toolbar, Markpad pill, Reminders sidebar,
 /// open/save panel) so they cannot drift apart.
@@ -3395,12 +3396,20 @@ pub fn draw_search_magnifier(ctx: &cairo::Context, cx: f64, cy: f64, r: f64, ink
     markhor_render::set(ctx, ink);
     ctx.set_line_width((r * 0.32).max(1.2));
     ctx.set_line_cap(cairo::LineCap::Round);
+    // Batch A: new_path first — cairo's arc() joins to
+    // the current point a previous painter left (the
+    // placeholder text end), which drew the long stray
+    // slash up-right that made this plain magnifier
+    // look like the Spotlight icon.
+    ctx.new_path();
     ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
     let _ = ctx.stroke();
     let d = r * 0.7071;
+    ctx.new_path();
     ctx.move_to(cx + d, cy + d);
     ctx.line_to(cx + d + r * 0.85, cy + d + r * 0.85);
     let _ = ctx.stroke();
+    ctx.new_path();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3449,13 +3458,14 @@ pub fn search_field_state(
     let h = m.field_height as f64;
     let cy = y as f64 + h / 2.0;
     let ink = t.colors.c(&t.colors.text_secondary);
-    // Magnifier: the shared Spotlight glyph.
+    // Magnifier: the plain app-search glyph.
     let cx = x as f64 + m.row_padding_x.max(0) as f64 + 6.0;
     draw_search_magnifier(ctx, cx, cy - 1.0, 5.0, ink);
     // r300fix batch3: no clear action => no clear disc
     // (a painted-but-dead button is a defect).
     if !text.is_empty() && clear_action.is_some() {
         let clear_cx = x as f64 + w as f64 - 14.0;
+        ctx.new_path();
         ctx.arc(clear_cx, cy, 7.0, 0.0, std::f64::consts::TAU);
         markhor_render::set(ctx, ink.with_alpha(0.35));
         let _ = ctx.fill();

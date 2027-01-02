@@ -261,9 +261,11 @@ fn grid_cell(icon_size: i32, m: &markhor_theme::Metrics) -> (i32, i32) {
 /// folders are unchanged.
 fn grid_cell_script(icon_size: i32, m: &markhor_theme::Metrics, arabic: bool) -> (i32, i32) {
     let icon = icon_size.clamp(32, 96);
-    // R10: two wrapped label lines + descender room;
-    // 2.6x clipped line 2 at the cell/node bounds.
-    let label_h = (m.file_grid_label_size * if arabic { 7.0 } else { 3.1 }).ceil() as i32;
+    // Two wrapped label lines + descender room, and room
+    // for a 2-line wrapped rename field inside the cell
+    // (3.1x clipped label line 2 and left the rename field
+    // a single visible line).
+    let label_h = (m.file_grid_label_size * if arabic { 7.0 } else { 4.0 }).ceil() as i32;
     // Cell width grows with the label size too (round-6
     // font_size 20: "Documents"/"Downloads"/"Pictures"
     // ellipsised to "Doc..."/"Dow..."/"Pictu..." in the
@@ -324,6 +326,15 @@ fn draw_thumbnail_contain(ctx: &cairo::Context, img: &cairo::ImageSurface, x: f6
     ctx.source().set_filter(cairo::Filter::Best);
     let _ = ctx.paint();
     ctx.restore().unwrap();
+}
+
+/// Slot for a file-type (portrait page) icon inside the
+/// square entry box: 90% size, centred horizontally,
+/// bottom-aligned so its baseline matches folders.
+/// Pure: (dx, dy, size), uniform — contain, never stretch.
+fn file_icon_slot(box_px: f64) -> (f64, f64, f64) {
+    let size = (box_px * 0.90).max(1.0);
+    ((box_px - size) / 2.0, box_px - size, size)
 }
 
 /// Image extensions that get real thumbnails (decoded by
@@ -904,6 +915,32 @@ fn rename_field_scroll(text_w: f64, cursor_w: f64, avail: f64) -> f64 {
     (cursor_w - avail + 8.0).clamp(0.0, text_w - avail)
 }
 
+/// Greedy char wrap for the grid rename field: char ranges
+/// per line, each measured <= avail (a single char wider
+/// than avail still gets its own line). No ellipsis, ever:
+/// every char of the name is in exactly one line. Pure
+/// given the measure closure.
+fn rename_wrap_lines(text: &str, avail: f64, measure: &dyn Fn(&str) -> f64) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![(0, 0)];
+    }
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let seg: String = chars[start..=i].iter().collect();
+        if i > start && measure(&seg) > avail {
+            lines.push((start, i));
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push((start, chars.len()));
+    lines
+}
+
 /// Move a pinned favourite one step; order is the Vec order,
 /// persisted as-is (was a HashSet re-sorted on every paint).
 fn move_favourite(favs: &mut Vec<PathBuf>, path: &Path, delta: i32) -> bool {
@@ -1310,10 +1347,19 @@ fn folder_icon_for_path(path: &std::path::Path) -> &'static str {
 /// (pack icons win) and falls back gracefully. Compound
 /// extensions (.tar.gz) match on the full suffix first.
 fn icon_name_for(entry: &Entry) -> &'static str {
-    if entry.is_dir {
-        return folder_icon_for_path(&entry.path);
+    icon_name_for_path(&entry.path, entry.is_dir)
+}
+
+/// Same mapping by path alone (sidebar pinned files used
+/// to paint the generic "file" for everything).
+fn icon_name_for_path(path: &Path, is_dir: bool) -> &'static str {
+    if is_dir {
+        return folder_icon_for_path(path);
     }
-    let name_lc = entry.name.to_ascii_lowercase();
+    let name_lc = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
     // Compound archive suffixes first.
     for (suffix, icon) in [
         (".tar.gz", "application-x-compressed-tar"),
@@ -1336,7 +1382,7 @@ fn icon_name_for(entry: &Entry) -> &'static str {
         _ => {}
     }
     // Case-insensitive: "PHOTO.JPG" is an image too.
-    let ext = entry.path.extension()
+    let ext = path.extension()
         .map(|x| x.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
@@ -1361,11 +1407,21 @@ fn icon_name_for(entry: &Entry) -> &'static str {
         }
         "jar" => "application-x-java-archive",
         "torrent" => "application-x-bittorrent",
-        // Documents / office / books.
+        // Documents / office / books. ODF kinds get their
+        // proper pack icons (verified in WhiteSur+MacTahoe):
+        // .odg was unmapped and fell to the generic tall
+        // "file" page, .odt/.ods/.odp wore the generic
+        // office page instead of their own type icon.
         "pdf" => "application-pdf",
-        "doc" | "docx" | "odt" | "rtf" => "x-office-document",
-        "xls" | "xlsx" | "ods" | "csv" | "tsv" => "x-office-spreadsheet",
-        "ppt" | "pptx" | "odp" | "key" => "x-office-presentation",
+        "odt" | "ott" => "libreoffice-oasis-text",
+        "ods" | "ots" => "libreoffice-oasis-spreadsheet",
+        "odp" | "otp" => "libreoffice-oasis-presentation",
+        "odg" | "otg" => "libreoffice-oasis-drawing",
+        "odb" => "libreoffice-oasis-database",
+        "odf" => "libreoffice-oasis-formula",
+        "doc" | "docx" | "rtf" | "pages" => "x-office-document",
+        "xls" | "xlsx" | "csv" | "tsv" | "numbers" => "x-office-spreadsheet",
+        "ppt" | "pptx" | "key" => "x-office-presentation",
         "epub" => "application-epub+zip",
         "mobi" | "azw" | "azw3" => "application-x-mobipocket-ebook",
         // Media.
@@ -4309,45 +4365,85 @@ impl Files {
         self.draw_info();
     }
 
-    /// The inline rename editor drawn over an entry's name
-    /// (item I2): white field, accent border, the TextEdit's
-    /// text + selection + caret.
-    fn draw_rename_field(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, x: i32, y: i32, w: i32, h: i32) {
+    /// The inline rename editor over an entry's name.
+    /// Owner (r300fix2): the batch3 field WIDENED to fit
+    /// the name and overlapped neighbouring cells / the
+    /// Size+Kind columns (later-painted cells and columns
+    /// then painted back over it). Now the field never
+    /// leaves its given box: grid view wraps the full
+    /// name inside the cell (growing down only within
+    /// `max_h`, the cell's reserved label space, then
+    /// scrolling lines to the caret); list/column keep
+    /// one line and scroll horizontally to the caret.
+    /// No truncation dots in either mode; selection and
+    /// cursor are char indices.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rename_field(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, x: i32, y: i32, w: i32, h: i32, wrap: bool, max_h: i32) {
         let Some((_, edit)) = &self.rename else { return };
-        // r300fix batch3 (owner: rename field shows dots /
-        // truncated text): the field WIDENS to fit the full
-        // name (Finder-style, centred on the label, clamped
-        // inside the window), and when even that is not
-        // enough the text SCROLLS to keep the caret visible
-        // — never ellipsised with dots. Selection indices
-        // are char indices (the old code byte-sliced them).
         let size = m.small_font_size;
-        let (text_w, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &edit.text);
-        let want_w = (text_w.ceil() as i32 + 16).max(w);
-        let max_w = (self.w - 16).max(w).min(420);
-        let fw = want_w.min(max_w);
-        let fx = (x + (w - fw) / 2).clamp(8, (self.w - 8 - fw).max(8));
+        let fw = w.min((self.w - 16).max(40)).max(40);
+        let fx = x.clamp(8, (self.w - 8 - fw).max(8));
         let avail = (fw - 12).max(0) as f64;
-        let before: String = edit.text.chars().take(edit.cursor).collect();
-        let (cursor_w, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &before);
-        let scroll = rename_field_scroll(text_w, cursor_w, avail);
-        markhor_render::fill_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
+        let measure = |seg: &str| {
+            markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, seg).0
+        };
+        let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, size, markhor_render::Weight::Normal, &edit.text);
+        let ink_h = ascent + descent;
+        if !wrap {
+            let text_w = measure(&edit.text);
+            let before: String = edit.text.chars().take(edit.cursor).collect();
+            let cursor_w = measure(&before);
+            let scroll = rename_field_scroll(text_w, cursor_w, avail);
+            markhor_render::fill_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
+            ctx.save().unwrap();
+            ctx.rectangle((fx + 4) as f64, y as f64, (fw - 8).max(0) as f64, h as f64);
+            ctx.clip();
+            if let Some((lo, hi)) = edit.selection() {
+                if hi > lo {
+                    let pre: String = edit.text.chars().take(lo).collect();
+                    let sel: String = edit.text.chars().skip(lo).take(hi - lo).collect();
+                    fill_rect(ctx, (fx + 6) as f64 + measure(&pre) - scroll, (y + 3) as f64, measure(&sel), (h - 6) as f64, t.colors.c(&t.colors.selection).with_alpha(0.5));
+                }
+            }
+            markhor_render::draw_text_vcenter(ctx, (fx + 6) as f64 - scroll, y as f64, h as f64, &m.font_family, size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &edit.text);
+            fill_rect(ctx, (fx + 6) as f64 + cursor_w - scroll + 0.5, (y + h / 2) as f64 - ink_h / 2.0, 1.5, ink_h, t.colors.c(&t.colors.text));
+            ctx.restore().unwrap();
+            return;
+        }
+        // Grid: wrapped, centred lines inside the cell.
+        let lines = rename_wrap_lines(&edit.text, avail, &measure);
+        let line_h = 16i32;
+        let visible = (((max_h.max(h) - 8) / line_h).max(1) as usize).min(lines.len());
+        let fh = (8 + visible as i32 * line_h).max(h);
+        let cursor = edit.cursor.min(edit.text.chars().count());
+        let caret_line = lines.iter().rposition(|&(lo, _)| lo <= cursor).unwrap_or(0);
+        let first = caret_line.saturating_sub(visible - 1).min(lines.len() - visible);
+        markhor_render::fill_rounded(ctx, fx as f64, y as f64, fw as f64, fh as f64, m.control_radius, t.colors.c(&t.colors.surface));
+        markhor_render::stroke_rounded(ctx, fx as f64, y as f64, fw as f64, fh as f64, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
         ctx.save().unwrap();
-        ctx.rectangle((fx + 4) as f64, y as f64, (fw - 8).max(0) as f64, h as f64);
+        ctx.rectangle((fx + 4) as f64, y as f64, (fw - 8).max(0) as f64, fh as f64);
         ctx.clip();
-        if let Some((lo, hi)) = edit.selection() {
-            if hi > lo {
-                let pre: String = edit.text.chars().take(lo).collect();
-                let sel: String = edit.text.chars().skip(lo).take(hi - lo).collect();
-                let (bw, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &pre);
-                let (swd, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &sel);
-                fill_rect(ctx, (fx + 6) as f64 + bw - scroll, (y + 3) as f64, swd, (h - 6) as f64, t.colors.c(&t.colors.selection).with_alpha(0.5));
+        let chars: Vec<char> = edit.text.chars().collect();
+        for (row, &(lo, hi)) in lines.iter().skip(first).take(visible).enumerate() {
+            let seg: String = chars[lo..hi].iter().collect();
+            let seg_w = measure(&seg);
+            let sx = fx as f64 + (fw as f64 - seg_w) / 2.0;
+            let ly = y + 4 + row as i32 * line_h;
+            if let Some((slo, shi)) = edit.selection() {
+                let (a, b) = (slo.max(lo), shi.min(hi));
+                if b > a {
+                    let pre: String = chars[lo..a].iter().collect();
+                    let sel: String = chars[a..b].iter().collect();
+                    fill_rect(ctx, sx + measure(&pre), (ly + 1) as f64, measure(&sel), (line_h - 2) as f64, t.colors.c(&t.colors.selection).with_alpha(0.5));
+                }
+            }
+            markhor_render::draw_text_vcenter(ctx, sx, ly as f64, line_h as f64, &m.font_family, size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &seg);
+            if first + row == caret_line {
+                let pre: String = chars[lo..cursor.min(hi)].iter().collect();
+                fill_rect(ctx, sx + measure(&pre) + 0.5, ly as f64 + (line_h as f64 - ink_h) / 2.0, 1.5, ink_h, t.colors.c(&t.colors.text));
             }
         }
-        markhor_render::draw_text_vcenter(ctx, (fx + 6) as f64 - scroll, y as f64, h as f64, &m.font_family, size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &edit.text);
-        let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, size, markhor_render::Weight::Normal, &edit.text);
-        fill_rect(ctx, (fx + 6) as f64 + cursor_w - scroll + 0.5, (y + h / 2) as f64 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
         ctx.restore().unwrap();
     }
 
@@ -4469,7 +4565,7 @@ impl Files {
             // Stacked icons of the first items, optical size with
             // padding inside the header (never edge-to-edge).
             for (i, p) in paths.iter().take(3).enumerate() {
-                let icon = if p.is_dir() { "folder" } else { "file" };
+                let icon = icon_name_for_path(p, p.is_dir());
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.icons.draw_icon(&ctx, icon, &name, 20.0 + i as f64 * 16.0, 18.0 + i as f64 * 4.0, 44.0);
             }
@@ -5692,8 +5788,16 @@ impl Files {
         let thumb = if e.is_dir { None } else { self.thumbnail(&e.path) };
         if let Some(img) = thumb {
             draw_thumbnail_contain(ctx, &img, x, y, box_px);
-        } else {
+        } else if e.is_dir {
             self.icons.draw_icon(ctx, icon_name_for(e), &e.name, x, y, box_px);
+        } else {
+            // File-type icons are portrait pages; the shared
+            // area-cap scale grows them to 98% of the slot
+            // height, so PDF/ODG read tall beside folders.
+            // Contain them in a 90% slot, bottom-aligned with
+            // the folder baseline, uniform scale (no stretch).
+            let (dx, dy, size) = file_icon_slot(box_px);
+            self.icons.draw_icon(ctx, icon_name_for(e), &e.name, x + dx, y + dy, size);
         }
     }
 
@@ -6712,7 +6816,7 @@ impl Files {
             let entry = entry.clone();
             self.draw_entry_visual(ctx, &entry, (x + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
             if is_final && self.rename.as_ref().map(|(ri, _)| *ri) == Some(entry_idx) {
-                self.draw_rename_field(ctx, m, t, x + rg.text_dx - 2, y + 2, col_w - rg.text_dx - 6, rg.bubble_h - 4);
+                self.draw_rename_field(ctx, m, t, x + rg.text_dx - 2, y + 2, col_w - rg.text_dx - 6, rg.bubble_h - 4, false, rg.bubble_h - 4);
             } else {
                 markhor_render::draw_text_box_vcenter(ctx, (x + rg.text_dx) as f64, y as f64, (col_w - rg.text_dx - 36) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &entry.name, false);
             }
@@ -6740,7 +6844,10 @@ impl Files {
         if let Some(img) = thumb {
             draw_thumbnail_rect(ctx, &img, (preview_x + m.spacing_lg) as f64, (preview_y + m.spacing_lg) as f64, (preview_w - 2 * m.spacing_lg) as f64, (preview_h - 2 * m.spacing_lg) as f64);
         } else {
-            self.icons.draw_icon(ctx, icon_name_for(&entry), &entry.name, preview_x as f64 + preview_w as f64 / 2.0 - 56.0, preview_y as f64 + preview_h as f64 / 2.0 - 56.0, 112.0);
+            // Same contain slot as the grid: a portrait page
+            // icon centred, never stretched to the card.
+            let (dx, dy, size) = if entry.is_dir { (0.0, 0.0, 112.0) } else { file_icon_slot(112.0) };
+            self.icons.draw_icon(ctx, icon_name_for(&entry), &entry.name, preview_x as f64 + preview_w as f64 / 2.0 - 56.0 + dx, preview_y as f64 + preview_h as f64 / 2.0 - 56.0 + dy, size);
         }
     }
 
@@ -6873,7 +6980,7 @@ impl Files {
                     self.draw_entry_visual(ctx, &e, icon_x, icon_y, icon_px);
                     let label_y = icon_y + icon_px + m.spacing_sm.max(0) as f64;
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                        self.draw_rename_field(ctx, m, t, cell_x + m.spacing_sm, label_y as i32 - 2, cell_w - 2 * m.spacing_sm, 24);
+                        self.draw_rename_field(ctx, m, t, cell_x + m.spacing_sm, label_y as i32 - 2, cell_w - 2 * m.spacing_sm, 24, true, (y + cell_h - inset) - (label_y as i32 - 2));
                     } else {
                         if self.search_active() {
                             markhor_render::draw_text_box(ctx, (cell_x + m.spacing_sm) as f64, label_y, (cell_w - 2 * m.spacing_sm) as f64, &m.font_family, m.file_grid_label_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, true);
@@ -6905,7 +7012,7 @@ impl Files {
                     }
                     self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                     if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                        self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4);
+                        self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4, false, rg.bubble_h - 4);
                     } else {
                         markhor_render::draw_text_box_vcenter(ctx, (gx0 + rg.text_dx) as f64, y as f64, (name_w - rg.text_dx - 6) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
                         if self.search_active() {
@@ -7015,7 +7122,7 @@ impl Files {
                         if self.drag.as_ref().map(|d| d.active && d.target.as_ref().map(|t| t.4 == format!("favgo:{}", path.to_string_lossy())).unwrap_or(false)).unwrap_or(false) {
                             markhor_appkit::draw_drop_ring(&ctx, 8.0, y as f64, (sw - 16) as f64, row_h as f64, m.selection_radius, t);
                         }
-                        self.icons.draw_icon(&ctx, if path.is_dir() { folder_icon_for_path(&path) } else { "file" }, &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
+                        self.icons.draw_icon(&ctx, icon_name_for_path(&path, path.is_dir()), &label, 16.0, (y + (row_h - m.file_sidebar_icon_size) / 2) as f64, m.file_sidebar_icon_size as f64);
                         markhor_render::draw_text_box_vcenter(&ctx, markhor_appkit::sidebar_label_x(16.0, m.file_sidebar_icon_size as f64, m), y as f64, (sw - 60) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, false);
                         side_hit(&mut self.hits, 8, y, sw - 16, row_h, format!("favgo:{}", path.to_string_lossy()));
                     }
@@ -7442,8 +7549,10 @@ impl Files {
                     }
                     markhor_render::fill_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::stroke_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, if self.search_focus { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) }, 1.0);
-                    // r300fix batch3: Spotlight magnifier in
-                    // the Minder search field; text insets
+                    // Plain magnifier in the Minder search
+                    // field (the Spotlight/Moonlight icon is
+                    // panel-only; app search bars wear the
+                    // plain glyph); text insets
                     // past it, placeholder shortens instead
                     // of ellipsising ("Search Downlo...").
                     markhor_appkit::draw_search_magnifier(&ctx, (fx + 14) as f64, (ay + 12) as f64, 5.0, t.colors.c(&t.colors.text_secondary));
@@ -10789,7 +10898,7 @@ impl Files {
                 }
                 self.draw_entry_visual(ctx, &e, (gx0 + rg.icon_dx) as f64, (y + rg.icon_dy) as f64, rg.icon as f64);
                 if self.rename.as_ref().map(|(ri, _)| *ri) == Some(i) {
-                    self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4);
+                    self.draw_rename_field(ctx, m, t, gx0 + rg.text_dx - 2, y + 2, name_w - rg.text_dx - 6, rg.bubble_h - 4, false, rg.bubble_h - 4);
                 } else {
                     markhor_render::draw_text_box_vcenter(ctx, (gx0 + rg.text_dx) as f64, y as f64, (name_w - rg.text_dx - 6) as f64, rg.bubble_h as f64, &m.font_family, m.file_list_text_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &e.name, false);
                 }
@@ -13936,7 +14045,7 @@ mod tests {
         assert!(rg.icon as f64 >= 2.0 * m.file_list_text_size);
         // Grid: full icon size in the cell (64 -> 108x122),
         // label space below, cell grows with the slider.
-        assert_eq!(grid_cell(64, &m), (108, 117));
+        assert_eq!(grid_cell(64, &m), (108, 126));
         assert_eq!(grid_cell(32, &m).0, 76);
         assert_eq!(grid_cell(96, &m).0, 140);
         assert!(grid_cell(96, &m).1 > grid_cell(32, &m).1);
@@ -13968,6 +14077,11 @@ mod tests {
             ("photos.zip", "application-x-zip"),
             ("archive.tar.gz", "application-x-compressed-tar"),
             ("report.pdf", "application-pdf"),
+            ("drawing.odg", "libreoffice-oasis-drawing"),
+            ("letter.odt", "libreoffice-oasis-text"),
+            ("budget.ods", "libreoffice-oasis-spreadsheet"),
+            ("deck.odp", "libreoffice-oasis-presentation"),
+            ("data.odb", "libreoffice-oasis-database"),
             ("installer.AppImage", "application-vnd.appimage"),
             ("book.epub", "application-epub+zip"),
             ("sheet.xlsx", "x-office-spreadsheet"),
@@ -14002,6 +14116,25 @@ mod tests {
         assert_eq!(rename_field_scroll(80.0, 80.0, 100.0), 0.0);
         assert_eq!(rename_field_scroll(200.0, 200.0, 100.0), 100.0);
         assert_eq!(rename_field_scroll(200.0, 50.0, 100.0), 0.0);
+        // Wrapped rename: every char in exactly one line,
+        // each line within avail, no ellipsis.
+        let measure = |seg: &str| seg.chars().count() as f64 * 6.0;
+        let name = "markhor_0.1.4.1+dev20270101r300fix2_amd64.deb";
+        let lines = rename_wrap_lines(name, 72.0, &measure);
+        assert!(lines.len() >= 3, "{lines:?}");
+        assert_eq!(lines.first().unwrap().0, 0);
+        assert_eq!(lines.last().unwrap().1, name.chars().count());
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "gap/overlap in wrap");
+        }
+        for &(lo, hi) in &lines {
+            assert!((hi - lo) as f64 * 6.0 <= 72.0);
+        }
+        assert_eq!(rename_wrap_lines("", 72.0, &measure), vec![(0, 0)]);
+        assert_eq!(rename_wrap_lines("a.pdf", 72.0, &measure), vec![(0, 5)]);
+        // File icon slot: 90%, centred, bottom-aligned.
+        let (dx, dy, size) = file_icon_slot(64.0);
+        assert!((dx - 3.2).abs() < 0.01 && (dy - 6.4).abs() < 0.01 && (size - 57.6).abs() < 0.01);
     }
 
     #[test]

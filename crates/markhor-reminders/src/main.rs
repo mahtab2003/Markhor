@@ -619,6 +619,21 @@ impl Filter {
     }
 }
 
+/// Modal sheet geometry: centred in the WHOLE window
+/// (batch C — pane-anchored read as inline). Returns
+/// (sheet_x, sheet_y, sheet_w, sheet_h, dx, dy) where
+/// (dx, dy) translates the measured pane form layout
+/// into the sheet; hits are offset back by the same.
+fn modal_sheet_geom(w: i32, h: i32, px: i32, pw: i32, form_h: i32)
+    -> (i32, i32, i32, i32, i32, i32) {
+    let sheet_w = pw + 24;
+    let sheet_h = form_h + 24;
+    let sheet_x = ((w - sheet_w) / 2).max(8);
+    let sheet_y = ((h - sheet_h) / 2).max(8);
+    (sheet_x, sheet_y, sheet_w, sheet_h,
+     sheet_x - (px - 12), sheet_y - (h - form_h - 16))
+}
+
 struct Rem {
     conn: markhor_appkit::Conn,
     win: Window,
@@ -2862,11 +2877,25 @@ impl Rem {
             } else {
             markhor_render::paint_scrim(&ctx, 0.0, 0.0, w as f64, h as f64);
             self.hits.push(0, 0, w, h, "editor:cancel");
-            let sheet_h = lay.form_h + 24;
-            let dy = ((h - sheet_h) / 2).max(8) - (h - lay.form_h - 16);
+            // Batch C (owner: still inline): the sheet is
+            // centred in the WHOLE window, not anchored to
+            // the list pane (px/pw) where it read as an
+            // inline card in the list. Header carries
+            // Cancel | title | Save like a proper modal
+            // page; the form fields keep the measured
+            // v0.0.165 layout, translated by (dx, dy) and
+            // hits offset back by the same amounts.
+            let (sheet_x, sheet_y, sheet_w, sheet_h, dx, dy) =
+                modal_sheet_geom(w, h, px, pw, lay.form_h);
+            let modal_log = format!("modal sheet={},{},{}x{} win={}x{}",
+                sheet_x, sheet_y, sheet_w, sheet_h, w, h);
+            if !self.lines_log.contains(&modal_log) {
+                println!("REMINDERS_MODAL {}", modal_log);
+                self.lines_log.push(modal_log);
+            }
             let hits_before = self.hits.list.len();
             ctx.save().unwrap();
-            ctx.translate(0.0, dy as f64);
+            ctx.translate(dx as f64, dy as f64);
             let fy = h - lay.form_h;
             // Grouped form card (2026-12-30): the editor
             // reads as one surface, header inside it.
@@ -2875,19 +2904,19 @@ impl Rem {
             markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 15.5), (pw + 23) as f64, (lay.form_h + 7) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
             markhor_render::draw_text_box(
                 &ctx,
-                px as f64,
+                (px + 92) as f64,
                 fy as f64,
-                pw as f64,
+                (pw - 184).max(0) as f64,
                 &m.font_family,
                 m.font_size,
                 markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text),
                 if self.selected.is_some() {
-                    "Edit reminder"
+                    "Edit Reminder"
                 } else {
-                    "New reminder"
+                    "New Reminder"
                 },
-                false,
+                true,
             );
             draw_field(
                 &ctx,
@@ -3088,44 +3117,18 @@ impl Rem {
                 &m,
                 &t,
             );
-            markhor_appkit::button(
-                &ctx,
-                &mut self.hits,
-                px,
-                fy + lay.add_y,
-                lay.add_w,
-                if self.selected.is_some() {
-                    "Update"
-                } else {
-                    "Add"
-                },
-                true,
-                "commit",
-                &m,
-                &t,
-            );
+            // Save lives in the sheet header (below);
+            // Delete is the only footer action, edit only.
             if self.selected.is_some() {
                 markhor_appkit::button(
                     &ctx,
                     &mut self.hits,
-                    px + lay.delete_x,
-                    fy + lay.delnew_y,
-                    lay.delete_w,
+                    px,
+                    fy + lay.add_y,
+                    lay.delete_w.max(96),
                     "Delete",
                     false,
                     "delete",
-                    &m,
-                    &t,
-                );
-                markhor_appkit::button(
-                    &ctx,
-                    &mut self.hits,
-                    px + lay.new_x,
-                    fy + lay.delnew_y,
-                    lay.new_w,
-                    "New",
-                    false,
-                    "new",
                     &m,
                     &t,
                 );
@@ -3150,9 +3153,9 @@ impl Rem {
                 } else {
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
-                        (px + lay.status_x) as f64,
+                        (px + if self.selected.is_some() { lay.delete_w.max(96) + 12 } else { 0 }) as f64,
                         (fy + lay.status_y) as f64,
-                        lay.status_w as f64,
+                        (pw - if self.selected.is_some() { lay.delete_w.max(96) + 12 } else { 0 }).max(0) as f64,
                         m.button_height as f64,
                         &m.font_family,
                         m.small_font_size,
@@ -3163,11 +3166,16 @@ impl Rem {
                     );
                 }
             }
-            // Cancel in the sheet header (Esc / scrim too).
-            markhor_appkit::button(&ctx, &mut self.hits, px + pw - 84, fy - 12, 84,
+            // Modal header: Cancel left, Save right
+            // (primary). Esc / scrim also cancel; Enter
+            // also saves (commit closes on success).
+            markhor_appkit::button(&ctx, &mut self.hits, px, fy - 12, 84,
                 "Cancel", false, "editor:cancel", &m, &t);
+            markhor_appkit::button(&ctx, &mut self.hits, px + pw - 84, fy - 12, 84,
+                "Save", true, "commit", &m, &t);
             ctx.restore().unwrap();
             for hit in self.hits.list[hits_before..].iter_mut() {
+                hit.0 += dx;
                 hit.1 += dy;
             }
             }
@@ -3372,6 +3380,20 @@ impl Rem {
             }
             return;
         }
+        // Modal editor owns the window: list/sidebar/menu
+        // actions cannot fire underneath it (scrim hit
+        // already blocks pointer; this blocks menu/shortcut
+        // routes too).
+        if self.editor_open && !matches!(action,
+            "commit" | "editor:cancel" | "delete" | "subtask:add"
+            | "cycle:repeat" | "cycle:repeat-every" | "cycle:list"
+            | "cycle:priority" | "toggle:flag"
+            | "field:title" | "field:notes" | "field:date"
+            | "field:time" | "field:tags" | "field:subtask")
+            && !action.starts_with("edit:") {
+            println!("REMINDERS_MODAL_BLOCK action={}", action);
+            return;
+        }
         match action {
             "about" => {
                 markhor_core::apps::launch(&[
@@ -3486,7 +3508,9 @@ impl Rem {
                 } else if let Some(id) = action.strip_prefix("subtask:new:") {
                     if let Some(r) = self.items.iter().find(|r| r.id == id).cloned() {
                         self.load_form(&r);
+                        self.editor_open = true;
                         self.focus = 7;
+                        println!("REMINDERS_EDITOR_OPEN mode=subtask");
                     }
                 } else if let Some(id) = action.strip_prefix("expand:") {
                     if let Some(r) = self.items.iter_mut().find(|r| r.id == id) {
@@ -3849,6 +3873,12 @@ impl Rem {
             return;
         }
         if let Some(letter) = shortcut_letter(state, &key) {
+            // Modal open: only edit shortcuts apply; New/
+            // Find/Flag must not act under the sheet.
+            if self.editor_open
+                && !matches!(letter, 'x' | 'c' | 'v' | 'a' | 'z') {
+                return;
+            }
             match (letter, common::shift_held(state)) {
                 ('n', false) => self.act("new"),
                 ('n', true) => self.act("list:new"),
@@ -3898,7 +3928,14 @@ impl Rem {
                 self.draw();
             }
             Key::Tab => {
-                self.focus = if self.focus >= 7 { 1 } else { self.focus + 1 };
+                // Modal open: cycle form fields only (never
+                // the sidebar search, focus 5, under scrim).
+                self.focus = if self.editor_open {
+                    match self.focus {
+                        1 => 2, 2 => 6, 6 => 3, 3 => 4, 4 => 7,
+                        _ => 1,
+                    }
+                } else if self.focus >= 7 { 1 } else { self.focus + 1 };
                 self.draw();
             }
             // v0.0.166: with no field focused, Up/Down
@@ -4784,5 +4821,23 @@ mod tests {
             parse_natural_title("Meeting notes 2026", now),
             ("Meeting notes 2026".into(), None)
         );
+    }
+
+    #[test]
+    fn modal_sheet_centred_in_window_not_list_pane() {
+        // 900x620 window, list pane px=288 pw=588: sheet
+        // must centre on the window (x=132), not sit in
+        // the pane (x=276, the old inline-looking card).
+        let (x, y, sw, sh, dx, dy) = modal_sheet_geom(900, 620, 288, 588, 292);
+        assert_eq!((sw, sh), (612, 316));
+        assert_eq!(x, (900 - sw) / 2);
+        assert_eq!(y, (620 - sh) / 2);
+        assert!(x < 288, "sheet overlaps sidebar: modal, not pane card");
+        // Hit offset: pane form origin + (dx,dy) = sheet inner origin.
+        assert_eq!(288 - 12 + dx, x);
+        assert_eq!(620 - 292 - 16 + dy, y);
+        // Narrow window clamps inside with an 8px margin.
+        let (x2, y2, ..) = modal_sheet_geom(480, 400, 200, 256, 292);
+        assert!(x2 >= 8 && y2 >= 8);
     }
 }

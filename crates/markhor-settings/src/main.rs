@@ -286,6 +286,12 @@ struct Settings {
     kb_draft_action: String,
     kb_draft_keys: String,
     wifi_sel: String,
+    /// Batch A: Bluetooth error shown inline under
+    /// the power toggle (was only in the bottom status
+    /// band, below the paired devices), and the device
+    /// whose chevron actions (trust/forget) are open.
+    bt_inline_error: String,
+    bt_expanded: String,
     new_user: String,
     new_user_c: usize,
     manual_time: String,
@@ -865,6 +871,19 @@ fn sidebar_arrow_target(visible: &[&str], current: &str,
     visible.get(next as usize).map(|id| id.to_string())
 }
 
+/// Batch A (owner item 4): text padding inside every
+/// Settings grouped card. ONE token/helper for the
+/// cluster cards, grouped info cards and icon rows —
+/// the Battery "Sleep" box had its first row's text
+/// touching the card border because group_clusters
+/// trimmed the top pad to zero to keep the section
+/// header outside (header gap 8 < card pad 12).
+/// Cards now keep at least CARD_TEXT_PAD_MIN of pad
+/// whatever trims them, and section_header leaves
+/// room for the full pad.
+const CARD_TEXT_PAD_Y: i32 = 12;
+const CARD_TEXT_PAD_MIN: i32 = 8;
+
 /// Grouped-card clusters from one content paint's
 /// row extents: contiguous control rows (gap <= 40,
 /// the 48 form pitch less the 24 control) merge into
@@ -907,35 +926,40 @@ fn group_clusters(rows: &[(i32, i32)], labels: &[(i32, i32)],
     }
     if let Some(c) = cur.take() { out.push(c); }
     let mut cards: Vec<(i32, i32, Vec<i32>)> = out.into_iter().map(|(top, bottom, seps)| {
-        let mut ct = top - 12;
-        let mut cb = bottom + 12;
+        let mut ct = top - CARD_TEXT_PAD_Y;
+        let mut cb = bottom + CARD_TEXT_PAD_Y;
         // Keep headers/footnotes outside the card
         // with a small gap, even when the painter
-        // placed them tight against the first row.
+        // placed them tight against the first row —
+        // but never trim the text pad below the
+        // minimum (batch A: text touching the border).
         for (ht, hb) in &headers {
             if *hb <= top && top - hb <= 36 {
-                ct = ct.max(hb + 8);
+                ct = ct.max(hb + 8).min(top - CARD_TEXT_PAD_MIN);
             }
             if *ht >= bottom && ht - bottom <= 36 {
-                cb = cb.min(ht - 8);
+                cb = cb.min(ht - 8).max(bottom + CARD_TEXT_PAD_MIN);
             }
         }
         // r300fix: never touch an explicit card (nav
         // group / grouped info) — owner: two boxes with
-        // no space between them.
+        // no space between them. Same pad floor.
         for (bt, bb) in blockers {
             if *bb <= top && top - bb <= 36 {
-                ct = ct.max(bb + 12);
+                ct = ct.max(bb + 12).min(top - CARD_TEXT_PAD_MIN);
             }
             if *bt >= bottom && bt - bottom <= 36 {
-                cb = cb.min(bt - 12);
+                cb = cb.min(bt - 12).max(bottom + CARD_TEXT_PAD_MIN);
             }
         }
         (ct, cb.max(ct + 8), seps)
     }).collect();
     // r300fix: adjacent grouped cards keep >=12px of
     // page background between them (trim card padding,
-    // never move content).
+    // never move content) — again with the pad floor:
+    // a slightly smaller inter-card gap beats text on
+    // the border. Row extents are recovered from the
+    // untrimmed pad for the floor check.
     for i in 1..cards.len() {
         let gap = cards[i].0 - cards[i - 1].1;
         if gap < 12 {
@@ -2019,6 +2043,59 @@ fn grid_columns(cw: i32, gap: i32, target: i32,
         .min(target + 40).min(cw.max(1)).max(1);
     (cols, tile)
 }
+
+/// Batch A: Battery page control column — profile
+/// button and every stepper start here, and the
+/// stepper cluster (30 + 8 + 70 + 8 + 30) always
+/// fits inside the row. Pure.
+fn battery_control_col(cw: i32) -> i32 {
+    (cw - 146).clamp(120, 260).min((cw - 146).max(0))
+}
+
+/// Batch A (item 3): field + button on one row —
+/// the button keeps its width and a real gap, the
+/// field takes what is left (the old fixed field
+/// widths pushed Connect/Apply past the card edge
+/// on a narrow pane). Returns (field_w, button_w).
+/// Pure.
+fn field_button_w(cw: i32, field_max: i32, button_w: i32, gap: i32)
+    -> (i32, i32)
+{
+    let gap = gap.max(0);
+    let button_w = button_w.min((cw - gap - 80).max(40)).max(0);
+    let field_w = (cw - gap - button_w).clamp(0, field_max.max(0));
+    (field_w, button_w)
+}
+
+/// Batch A (owner item 11: Sound sliders overflow /
+/// readouts misaligned). Slider row geometry inside a
+/// row of width `cw`: label column `track_off`, then
+/// track, 10px gap, readout ending flush at `cw`.
+/// The old inline math capped the track at 360 (so
+/// Output/Balance/Input readouts landed at three
+/// different x) and floored it at 40 (so a narrow row
+/// — app-volume's cw-110, a narrow window — painted
+/// track+readout past the card edge). Here the label
+/// column shrinks first, then the readout, and the
+/// row end never exceeds `cw`. Returns
+/// (track_off, track_w, readout_off, readout_w). Pure.
+fn slider_geom(cw: i32, track_off: i32, readout_w: i32)
+    -> (i32, i32, i32, i32)
+{
+    let cw = cw.max(0);
+    let readout_w = readout_w.clamp(30, 110).min(cw);
+    let gap = 10;
+    // Keep a usable track (>=60) by shrinking the
+    // label column before touching anything else.
+    let mut off = track_off.max(0);
+    let avail = cw - readout_w - gap;
+    if avail - off < 60 {
+        off = (avail - 60).max(0);
+    }
+    let track_w = (avail - off).max(0);
+    (off, track_w, off + track_w + gap, readout_w)
+}
+
 /// R177 Theme Editor hex row layout: (field_w, apply_off,
 /// apply_wraps). Field 140 + gap + Apply 90 beside it only
 /// when the pane fits; otherwise Apply wraps below the
@@ -3244,6 +3321,9 @@ fn bt_device_glyph(kind: &str, name: &str) -> &'static str {
 }
 
 fn bt_devices_timed() -> Vec<markhor_core::BtDevice> {
+    // Batch A: one parser in core (alias > name >
+    // kind, MACs never a display name) — the Settings
+    // copy had drifted and could show a dashed MAC.
     let mut out = Vec::new();
     if let Ok(list) = run_cmd_long("bluetoothctl", &["devices"], 10) {
         for l in list.lines() {
@@ -3252,22 +3332,9 @@ fn bt_devices_timed() -> Vec<markhor_core::BtDevice> {
             let mac = parts[1].to_string();
             let info = run_cmd_long("bluetoothctl",
                 &["info", &mac], 5).unwrap_or_default();
-            let raw_name = parts[2].trim().to_string();
-            let name = if raw_name.is_empty()
-                || raw_name.eq_ignore_ascii_case(&mac)
-                || raw_name.replace('-', ":").eq_ignore_ascii_case(&mac)
-            {
-                "Unknown device".to_string()
-            } else { raw_name };
-            let kind = info.lines()
-                .find_map(|l| l.trim().strip_prefix("Icon: "))
-                .map(markhor_core::names::bt_kind_friendly)
-                .unwrap_or_default();
-            out.push(markhor_core::BtDevice { name, mac,
-                connected: info.contains("Connected: yes"),
-                paired: info.contains("Paired: yes"), kind,
-                trusted: info.contains("Trusted: yes"),
-                battery: markhor_core::hw::parse_bt_battery(&info) });
+            if let Some(d) = markhor_core::parse_bt_device(l, &info) {
+                out.push(d);
+            }
         }
     }
     out
@@ -4803,8 +4870,8 @@ struct NetConn {
 
 #[derive(Clone, Default, Debug)]
 struct NetIface {
-    name: String, kind: String, state: String,
-    speed: i64, mac: String, ipv4: String, ipv6: String,
+    kind: String, state: String,
+    speed: i64, ipv4: String, ipv6: String,
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -5337,14 +5404,10 @@ fn collect_battery(s: &mut HostSnap) {
             let status_owned = std::fs::read_to_string(
                 base.join("status")).unwrap_or_default();
             let status_raw = status_owned.trim();
-            s.batt_status = match status_raw {
-                "Charging" => "Charging",
-                "Discharging" => "Discharging",
-                "Full" => "Fully charged",
-                "Not charging" => "Not charging",
-                "" => "Unknown",
-                other => other,
-            }.to_string();
+            // Batch A: raw sysfs status never reaches
+            // the page ("Discharging" -> "On battery").
+            s.batt_status =
+                markhor_core::names::battery_status_friendly(status_raw);
             lines.push(format!("  {}", s.batt_status));
             lines.push("  Internal battery".to_string());
             let read_i = |n: &str| std::fs::read_to_string(base.join(n))
@@ -5401,9 +5464,29 @@ fn collect_battery(s: &mut HostSnap) {
                         format!("{:.1}°C", t as f64 / 10.0)));
                 }
             }
+            if let Some(model) = std::fs::read_to_string(
+                base.join("model_name"))
+                .ok().map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty() && x != "Unknown")
+            {
+                lines.push(format!("  Model: {}", model));
+                rows.push(("lucide:info".into(),
+                    "Model".into(), model));
+            }
+            if let Some(tech) = std::fs::read_to_string(
+                base.join("technology"))
+                .ok().map(|x| markhor_core::names::
+                    battery_technology_friendly(x.trim()))
+                .filter(|x| !x.is_empty())
+            {
+                lines.push(format!("  Type: {}", tech));
+                rows.push(("lucide:battery-medium".into(),
+                    "Type".into(), tech));
+            }
             if let Some(mfr) = std::fs::read_to_string(
                 base.join("manufacturer"))
-                .ok().map(|x| x.trim().to_string())
+                .ok().map(|x| markhor_core::names::
+                    battery_manufacturer_friendly(x.trim()))
                 .filter(|x| !x.is_empty())
             {
                 lines.push(format!("  Manufacturer: {}", mfr));
@@ -6055,22 +6138,21 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
                         base.join("speed"))
                         .unwrap_or_default().trim().parse()
                         .unwrap_or(-1);
-                    let mac = std::fs::read_to_string(
-                        base.join("address"))
-                        .unwrap_or_default().trim().to_string();
+                    // No MAC address is collected or
+                    // shown anywhere in Settings (item 1/5).
                     let (ipv4, ipv6) = addrs.get(&name)
                         .cloned().unwrap_or_default();
                     s.ifaces.push(NetIface {
                         kind: if wireless { "Wi-Fi".into() }
                               else { "Ethernet".into() },
-                        name, state, speed, mac, ipv4, ipv6,
+                        state, speed, ipv4, ipv6,
                     });
                 }
             }
             if let Ok(route) = run_cmd("ip", &["route", "show", "default"]) {
                 if let Some((gw, dev)) = parse_default_route(&route) {
-                    s.gateway = if dev.is_empty() { gw }
-                        else { format!("{} ({})", gw, dev) };
+                    let _ = dev;
+                    s.gateway = gw;
                 }
             }
             s.dns = parse_resolv_conf(
@@ -8341,7 +8423,11 @@ impl Settings {
                 m.font_size + 1.0, markhor_render::Weight::Semibold,
                 t.colors.c(&t.colors.text_secondary), text, false);
         }
-        20 + 8
+        // Batch A: gap must cover the card's top text
+        // pad (12) plus breathing room, or the cluster
+        // trim ate the pad and row text touched the
+        // card border (Battery Sleep box).
+        20 + CARD_TEXT_PAD_Y + 8
     }
 
     /// Grouped navigation list (macOS General shape):
@@ -9111,6 +9197,16 @@ impl Settings {
         self.te_slider_enabled(ctx, x, y, cw, label, value, lo, hi, readout, action, true, m, t);
     }
 
+    /// Slider whose label is indented for a leading
+    /// glyph (Sound volume/mic): the track and readout
+    /// stay on the same columns as every other slider
+    /// in the card instead of shifting 28px right.
+    #[allow(clippy::too_many_arguments)]
+    fn te_slider_label_indent(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, label: &str, value: f64, lo: f64, hi: f64, readout: &str, action: &str, indent: i32, m: &markhor_theme::Metrics, t: &Theme) {
+        self.te_slider_enabled_indent(ctx, x, y, cw, label, value, lo, hi,
+            readout, action, true, indent, m, t);
+    }
+
     /// Slider for a dependent setting: while the feature it
     /// tunes is off it paints dimmed and registers no hit
     /// (round-2 audit: Magnification size / Auto-hide speed /
@@ -9118,27 +9214,41 @@ impl Settings {
     /// their feature off, implying a live effect).
     #[allow(clippy::too_many_arguments)]
     fn te_slider_enabled(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, label: &str, value: f64, lo: f64, hi: f64, readout: &str, action: &str, enabled: bool, m: &markhor_theme::Metrics, t: &Theme) {
+        self.te_slider_enabled_indent(ctx, x, y, cw, label, value, lo, hi,
+            readout, action, enabled, 0, m, t);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn te_slider_enabled_indent(&mut self, ctx: &cairo::Context, x: i32, y: i32, cw: i32, label: &str, value: f64, lo: f64, hi: f64, readout: &str, action: &str, enabled: bool, label_indent: i32, m: &markhor_theme::Metrics, t: &Theme) {
         // v0.0.160: the track shifts right for the
         // measured canonical label (uniform column,
         // label bounded before it) instead of the
         // label painting under the track at larger
         // text sizes; +180 at the default size.
         let lines = self.lines_geometry(ctx, m);
+        let readout_w = (markhor_render::text_size(ctx, &m.font_family,
+            m.font_size, markhor_render::Weight::Normal, readout)
+            .0.ceil() as i32 + 12).max(56);
+        // Batch A: readout ends flush at the row edge
+        // on every slider (was a 360 track cap, so
+        // readouts wandered; and a 40 floor that
+        // overflowed narrow rows). The label is bounded
+        // by the (possibly shrunk) track column.
+        let (track_off, tw, readout_off, readout_w) =
+            slider_geom(cw, lines.slider_track_off, readout_w);
+        let label_max = lines.slider_label_max
+            .min((track_off - m.label_control_gap - label_indent)
+                .max(0) as f64);
         if enabled {
-            self.row_label_w(ctx, x, y, lines.slider_label_max, m, t, label);
+            self.row_label_w(ctx, x + label_indent, y, label_max, m, t, label);
         } else {
             // R61: label dims with its slider (was full
             // strength, read as live while track dimmed).
-            markhor_render::draw_text_box_vcenter(ctx, x as f64, y as f64,
-                lines.slider_label_max as f64, m.settings_control_height as f64,
+            markhor_render::draw_text_box_vcenter(ctx, (x + label_indent) as f64, y as f64,
+                label_max, m.settings_control_height as f64,
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text).with_alpha(m.disabled_alpha), label, false);
         }
-        let tx = x + lines.slider_track_off;
-        let readout_w = (markhor_render::text_size(ctx, &m.font_family,
-            m.font_size, markhor_render::Weight::Normal, readout)
-            .0.ceil() as i32 + 12).max(70);
-        let tw = (cw - lines.slider_track_off - readout_w).clamp(40, 360); // r100fix1: mac-like track, readout follows
+        let tx = x + track_off;
         let frac = ((value - lo) / (hi - lo).max(f64::EPSILON)).clamp(0.0, 1.0);
         let ch = m.settings_control_height;
         let cy = y + ch / 2;
@@ -9148,7 +9258,7 @@ impl Settings {
             frac, 0.0,
             markhor_appkit::ControlState { disabled: !enabled, ..Default::default() },
             m, t);
-        markhor_render::draw_text_box_vcenter(ctx, (tx + tw + 10) as f64, y as f64, (readout_w - 10).max(30) as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(dim), readout, false);
+        markhor_render::draw_text_box_vcenter(ctx, (x + readout_off) as f64, y as f64, readout_w as f64, ch as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary).with_alpha(dim), readout, false);
         self.note_row(y, ch);
         if enabled {
             self.hits.push(Hit { x: tx, y, w: tw, h: ch, action: action.to_string() });
@@ -10492,7 +10602,7 @@ let mut bx = x;
         // card_padding inside, so Battery's info card
         // never lined up with the card below it.
         let pad_x = m.grouped_card_inset.max(0);
-        let pad_y = 12;
+        let pad_y = CARD_TEXT_PAD_Y;
         let row_gap = m.spacing_sm;
         let lines_owned: Vec<String> = lines.iter()
             .map(|l| collapse_line(l)).collect();
@@ -10567,8 +10677,11 @@ let mut bx = x;
                     x as f64 + 5.0, ty + 5.0, 18.0,
                     t.colors.c(&t.colors.accent));
                 let tx = x + 42;
+                // Value ellipsises inside its column
+                // instead of painting over the label.
                 let vw = markhor_render::text_size(ctx, &m.font_family,
-                    m.font_size, markhor_render::Weight::Normal, value).0;
+                    m.font_size, markhor_render::Weight::Normal, value).0
+                    .min((cw - 42 - 90).max(40) as f64);
                 markhor_render::draw_text_box_vcenter(ctx, tx as f64,
                     ry as f64, (cw - 42 - vw as i32 - 16).max(40) as f64,
                     row_h as f64, &m.font_family, m.font_size,
@@ -11070,7 +11183,12 @@ let mut bx = x;
         markhor_render::draw_text_box(ctx, x as f64, y as f64, cw as f64,
             &m.font_family, m.small_font_size, markhor_render::Weight::Normal,
             t.colors.c(&t.colors.text_secondary), &caption, false);
-        y += markhor_render::line_height(m, m.small_font_size).ceil() as i32 + m.spacing_md;
+        // Batch A: caption is a label — without this the
+        // Add Photo card cluster trimmed up over it.
+        let caption_h = markhor_appkit::text_line_px(
+            m.small_font_size, m.line_height_factor);
+        self.note_label(y, caption_h);
+        y += caption_h + m.spacing_md;
 
         // Tiles are the choice (item 14: buttons
         // everywhere, grid below the fold). A tile click
@@ -11105,7 +11223,11 @@ let mut bx = x;
         // to ~277 on a wide pane).
         let (cols, tile_w) = grid_columns(cw, gap, 150, 2, 6);
         let tile_h = (tile_w * rh / rw).clamp(48, 140);
-        let label_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32 + m.spacing_xs;
+        // Batch A: real pixel line height for the tile
+        // label (points-as-pixels under-reserved it and
+        // the next row's tiles overlapped the labels).
+        let label_h = markhor_appkit::text_line_px(
+            m.small_font_size, m.line_height_factor) + m.spacing_sm;
         let mut tile_xy: Vec<String> = Vec::new();
         let mut tile_sections: Vec<String> = Vec::new();
         let mut section = "";
@@ -11172,8 +11294,10 @@ let mut bx = x;
                 markhor_appkit::draw_check_disc(ctx, (bx + 9) as f64,
                     (by + 9) as f64, 18.0, fill, ink, &m);
             }
-            markhor_render::draw_text_box(ctx, tx as f64, (row_y + tile_h + m.spacing_xs) as f64,
-                tile_w as f64, &m.font_family, m.small_font_size,
+            markhor_render::draw_text_box_vcenter(ctx, tx as f64,
+                (row_y + tile_h + m.spacing_xs) as f64,
+                tile_w as f64, (label_h - m.spacing_xs).max(1) as f64,
+                &m.font_family, m.small_font_size,
                 markhor_render::Weight::Normal, t.colors.c(&t.colors.text),
                 &spec.label(), false);
             }
@@ -13243,6 +13367,9 @@ let mut bx = x;
                 "SETTINGS_JOB_TIMEOUT what={:?} abandoning wedged job",
                 busy));
         }
+        if action.starts_with("host:bt-") {
+            self.bt_inline_error.clear();
+        }
         self.host_busy = Some(what.to_string());
         self.job_gen = self.job_gen.wrapping_add(1);
         self.job_started = Some(std::time::Instant::now());
@@ -13438,6 +13565,32 @@ let mut bx = x;
                 if let Err(e) = &done.result {
                     self.status = honest_error_status(&done.what, e);
                     self.status_detail = e.clone();
+                }
+            } else if done.action.starts_with("host:bt-") {
+                // Batch A (owner item 1): a Bluetooth
+                // failure belongs beside the Bluetooth
+                // toggle, not in the bottom status band
+                // below the paired devices. Human text
+                // inline; raw detail stays in
+                // status_detail for Copy Status.
+                match &done.result {
+                    Ok(_) => {
+                        self.bt_inline_error.clear();
+                        self.host_result(&done.what, done.result);
+                    }
+                    Err(e) => {
+                        // Core bt errors are already a
+                        // human sentence; wrapping them
+                        // again duplicated the sentence.
+                        self.bt_inline_error =
+                            if e.contains("could not be completed") {
+                                e.clone()
+                            } else {
+                                honest_error_status(&done.what, e)
+                            };
+                        self.status_detail = e.clone();
+                        self.status.clear();
+                    }
                 }
             } else {
                 self.host_result(&done.what, done.result);
@@ -13873,7 +14026,8 @@ let mut bx = x;
                 // OVER the switch (switch column is cw-38) —
                 // the Wi-Fi power toggle was invisible and
                 // unclickable. Rescan goes left of the switch.
-                self.button(ctx, x + cw - 38 - m.spacing_sm - 110, y, 110, "Rescan",
+                self.button(ctx, x + cw - markhor_appkit::SWITCH_W
+                    - m.spacing_sm - 110, y, 110, "Rescan",
                     false, "host:wifi-rescan", m, t);
                 y += pitch;
             }
@@ -13904,7 +14058,7 @@ let mut bx = x;
                 } else {
                     format!("{} · {}%", sec, net.signal)
                 };
-                let reserve = if net.active { 182 } else { 64 };
+                let reserve = if net.active { 190 } else { 64 };
                 let selected = net.active || self.wifi_sel == net.ssid;
                 let rh = self.icon_list_row(ctx, x, y, cw,
                     "lucide:wifi",
@@ -13942,12 +14096,13 @@ let mut bx = x;
             let sel = if self.wifi_sel.is_empty() {
                 nets.first().map(|n| n.ssid.clone()).unwrap_or_default()
             } else { self.wifi_sel.clone() };
+            y += m.spacing_sm;
             y += self.section_header(ctx, x, y, m, t,
                 &format!("Join “{}”", sel));
-            let fw = (cw - 130).clamp(140, 340);
+            let (fw, bw) = field_button_w(cw, 340, 110, m.spacing_sm);
             self.host_field(ctx, x, y, fw, "wifi-pw",
                 "Password (blank for open network)", true, m, t);
-            self.button(ctx, x + fw + m.spacing_sm, y, 110, "Connect",
+            self.button(ctx, x + fw + m.spacing_sm, y, bw, "Connect",
                 true, "host:wifi-connect", m, t);
             y += pitch;
             y = self.info_lines(ctx, x, y, &[
@@ -13966,28 +14121,29 @@ let mut bx = x;
                 if snap.partial {
                     "  Reading saved connections…".into()
                 } else {
-                    "  No saved connections (NetworkManager reported none).".into()
+                    "  No saved connections yet.".into()
                 },
             ], m, t) + m.spacing_sm;
         } else {
             for c in saved.iter().take(10) {
-                let subtitle = format!("{}{}{}{}",
+                // Human names only: no raw interface
+                // name (wlan0/eth0) in the subtitle.
+                let subtitle = format!("{}{}{}",
                     if c.active { "Connected · " } else { "" },
                     conn_kind_friendly(&c.kind),
-                    if c.active && !c.device.is_empty() {
-                        format!(" · {}", c.device)
-                    } else { String::new() },
                     if c.autoconnect { " · Auto-connect on" }
                     else { " · Auto-connect off" });
                 let rh = self.icon_list_row(ctx, x, y, cw,
                     if c.kind.contains("wireless") { "lucide:wifi" }
                     else { "lucide:repeat-2" },
                     if c.active { "#0a84ff" } else { "#636366" },
-                    &c.name, &subtitle, c.active, 84, None, m, t);
+                    &c.name, &subtitle, c.active,
+                    2 * m.settings_control_height.max(28) + m.spacing_sm + 8,
+                    None, m, t);
                 // Auto-connect + forget as icon buttons
                 // (item 1 clutter); subtitle says which.
                 let iw = m.settings_control_height.max(28);
-                self.icon_button(ctx, x + cw - 2 * iw - 6, y + 14,
+                self.icon_button(ctx, x + cw - 2 * iw - m.spacing_sm, y + 14,
                     "lucide:repeat-2", c.autoconnect,
                     &format!("host:conn-autoconnect:{}:{}",
                         c.uuid, if c.autoconnect { "off" } else { "on" }),
@@ -14051,7 +14207,7 @@ let mut bx = x;
                 _ => "Unknown state",
             };
             let speed_word = markhor_core::names::fmt_speed_mbps(i.speed);
-            detail.push(format!("{} ({}) — {}{}", i.kind, i.name,
+            detail.push(format!("{} — {}{}", i.kind,
                 state_word,
                 if speed_word.is_empty() { String::new() }
                 else { format!(", {}", speed_word) }));
@@ -14068,7 +14224,7 @@ let mut bx = x;
             detail.push(format!("Gateway {}", snap.gateway));
         }
         if snap.dns.is_empty() {
-            detail.push("DNS servers: none reported".into());
+            detail.push("DNS servers: automatic".into());
         } else {
             detail.push(format!("DNS servers: {}", snap.dns.join(", ")));
         }
@@ -14100,11 +14256,11 @@ let mut bx = x;
             let refs: Vec<(&str, &str, bool)> = items.iter()
                 .map(|(l, a, act)| (*l, a.as_str(), *act)).collect();
             y = self.button_flow(ctx, x, y, cw, &refs, m, t);
-            let fw = (cw - 130).clamp(140, 340);
+            let (fw, bw) = field_button_w(cw, 340, 110, m.spacing_sm);
             self.host_field(ctx, x, y, fw, "net-dns",
                 "e.g. 1.1.1.1, 8.8.8.8 (blank = automatic)",
                 false, m, t);
-            self.button(ctx, x + fw + m.spacing_sm, y, 110,
+            self.button(ctx, x + fw + m.spacing_sm, y, bw,
                 "Apply DNS", true, "host:dns-apply", m, t);
             y += pitch;
             y = self.info_lines(ctx, x, y, &[
@@ -14124,13 +14280,13 @@ let mut bx = x;
                 "host:hotspot-stop", m, t);
             y += pitch;
         } else if snap.hotspot_supported {
-            let fw = (cw - 130).clamp(140, 300);
+            let (fw, bw) = field_button_w(cw, 300, 110, m.spacing_sm);
             self.host_field(ctx, x, y, fw, "hotspot-ssid",
                 "Hotspot name", false, m, t);
             y += pitch;
             self.host_field(ctx, x, y, fw, "hotspot-pw",
                 "Hotspot password (8+ characters)", true, m, t);
-            self.button(ctx, x + fw + m.spacing_sm, y, 110,
+            self.button(ctx, x + fw + m.spacing_sm, y, bw,
                 "Start", true, "host:hotspot-start", m, t);
             y += pitch;
             y = self.info_lines(ctx, x, y, &[
@@ -14200,10 +14356,12 @@ let mut bx = x;
 
     fn page_bluetooth(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
                       m: &markhor_theme::Metrics, t: &Theme) {
-        // v0.0.231 depth (audit C §1b): scan control +
-        // discovered list, pair/trust/forget,
-        // discoverable/pairable, battery. Paints from
-        // HostSnap only.
+        // Batch A (owner item 1): macOS shape — toggle
+        // card first, any error directly under it (never
+        // below the devices), then the device list where
+        // the ROW connects/disconnects and a chevron
+        // opens trust/forget. No Connect button on every
+        // row, no MAC address anywhere. HostSnap only.
         let pitch = m.form_row_height;
         let mut y = page_top(m)
             + self.confirm_row(ctx, x, page_top(m), cw, m, t);
@@ -14231,109 +14389,150 @@ let mut bx = x;
                     }
                     let scanning = self.host_busy.as_deref()
                         == Some("Scan for Bluetooth devices");
-                    self.button(ctx, x, y, 230,
+                    let scan_w = 230.min(cw.max(80));
+                    self.button(ctx, x, y, scan_w,
                         if scanning { "Scanning…" }
                         else { "Scan for Devices" },
                         scanning, "host:bt-scan", m, t);
-                    if !snap.bt_alias.is_empty() {
-                        self.row_label_w(ctx, x + 230 + m.spacing_sm, y,
-                            (cw - 230 - m.spacing_sm).max(0) as f64, m, t,
+                    if !snap.bt_alias.is_empty()
+                        && !markhor_core::hw::is_mac_like(&snap.bt_alias)
+                        && cw - scan_w - m.spacing_sm >= 120
+                    {
+                        self.row_label_w(ctx, x + scan_w + m.spacing_sm, y,
+                            (cw - scan_w - m.spacing_sm).max(0) as f64, m, t,
                             &format!("This device: {}", snap.bt_alias));
                     }
                     y += pitch;
                 }
             }
             None => {
-                // R56: never a dead end (owner: Bluetooth not
-                // accessible / can't change hardware). Offer
-                // the real recovery path: rfkill unblock +
-                // bluetoothctl power on, or honest no-controller
-                // state with a retry.
                 if snap.bt_present {
                     y = self.info_lines(ctx, x, y, &[
-                        "Bluetooth is present but its power state is \
-                         not readable (bluetoothd not reachable, or \
-                         the radio is blocked).".into(),
+                        "Bluetooth is here, but it is not responding. \
+                         It may be blocked by airplane mode or a \
+                         hardware switch.".into(),
                     ], m, t) + m.spacing_sm;
-                    self.button(ctx, x, y, 260, "Turn On Bluetooth",
+                    self.button(ctx, x, y, 260.min(cw.max(80)),
+                        "Turn On Bluetooth",
                         false, "host:bt-recover", m, t);
                     y += pitch;
                 } else {
                     y = self.info_lines(ctx, x, y, &[
-                        "No Bluetooth controller found on this \
+                        "No Bluetooth adapter found on this \
                          computer. Connect a Bluetooth adapter, \
                          then retry.".into(),
                     ], m, t) + m.spacing_sm;
-                    self.button(ctx, x, y, 200, "Retry",
+                    self.button(ctx, x, y, 200.min(cw.max(80)), "Retry",
                         false, "host:bt-retry", m, t);
                     y += pitch;
                 }
             }
         }
-        let devs = &snap.bt_devs;
+        // Inline error, beside the toggle it belongs to.
+        if !self.bt_inline_error.is_empty() {
+            y += m.spacing_sm;
+            let err = self.bt_inline_error.clone();
+            let used = markhor_render::draw_text_multiline(ctx,
+                x as f64, y as f64, cw.max(80) as f64,
+                &m.font_family, m.font_size,
+                markhor_render::Weight::Normal,
+                Rgba::rgb("#ff453a"), &err, 0, false);
+            self.note_label(y, used as i32);
+            y += used as i32 + m.spacing_sm;
+        }
+        let powered = snap.bt_powered == Some(true);
+        let devs = snap.bt_devs.clone();
         if devs.is_empty() {
             if snap.partial {
                 self.info_lines(ctx, x, y, &[
                     "Reading devices…".into(),
                 ], m, t);
-            } else if snap.bt_powered == Some(true) {
+            } else if powered {
                 self.info_lines(ctx, x, y, &[
                     "No Bluetooth devices known yet. Put a device in \
                      pairing mode, then Scan for Devices — found \
-                     devices appear here to pair.".into(),
+                     devices appear here to connect.".into(),
+                ], m, t);
+            } else if snap.bt_powered == Some(false) {
+                self.info_lines(ctx, x, y, &[
+                    "Bluetooth is off. Turn it on to see and \
+                     connect your devices.".into(),
                 ], m, t);
             }
             return;
         }
+        y += m.spacing_sm;
         y += self.section_header(ctx, x, y, m, t, "Devices");
+        let expanded = self.bt_expanded.clone();
         for d in devs.iter().take(12) {
             let mut parts: Vec<String> = Vec::new();
             if d.connected { parts.push("Connected".into()); }
             else if d.paired { parts.push("Paired".into()); }
-            if !d.kind.is_empty() { parts.push(d.kind.clone()); }
-            if let Some(b) = d.battery { parts.push(format!("{}%", b)); }
-            // Human names only — never a raw MAC address
-            // (item 5). An unknown unpaired device says so.
-            if parts.is_empty() { parts.push("Not paired".into()); }
-            if !d.paired && !d.connected
-                && !parts.iter().any(|p| p == "Not paired") {
-                parts.insert(0, "Not paired".into());
+            else { parts.push("Not paired".into()); }
+            if !d.kind.is_empty()
+                && !d.name.to_lowercase()
+                    .contains(&d.kind.to_lowercase())
+            {
+                parts.push(d.kind.clone());
+            }
+            if d.trusted { parts.push("Trusted".into()); }
+            if let Some(b) = d.battery {
+                parts.push(format!("Battery {}%", b));
             }
             let subtitle = parts.join(" · ");
-            // Buttons: reserve their measured width; on a
-            // narrow pane they wrap under the row.
-            // One labelled primary action; trust/forget
-            // are icon buttons (item 1 clutter). Connect
-            // pairs + trusts first when needed, so there
-            // is no separate Pair button to hunt for.
-            let (primary_w, primary_label, primary_action) =
-                if d.connected {
-                    (104, "Disconnect",
-                     format!("host:bt-disconnect:{}", d.mac))
-                } else {
-                    (88, "Connect",
-                     format!("host:bt-connect:{}", d.mac))
-                };
-            let icon_w = m.settings_control_height.max(28);
-            let btn_total = primary_w + 6 + icon_w + 6 + icon_w;
-            let wrap = cw - btn_total < 240;
             let glyph = bt_device_glyph(&d.kind, &d.name);
+            // Trailing: connected check + chevron only.
+            // The row itself is the connect control.
+            let chev_w = m.settings_control_height.max(28);
+            let reserve = chev_w + m.spacing_sm
+                + if d.connected { 24 } else { 0 };
+            let row_action = if powered {
+                Some(if d.connected {
+                    format!("host:bt-disconnect:{}", d.mac)
+                } else {
+                    format!("host:bt-connect:{}", d.mac)
+                })
+            } else { None };
             let rh = self.icon_list_row(ctx, x, y, cw,
                 glyph,
                 if d.connected { "#0a84ff" } else { "#636366" },
                 &d.name, &subtitle, d.connected,
-                if wrap { 0 } else { btn_total + 8 }, None, m, t);
-            let mut bx = if wrap { x + 46 } else { x + cw - btn_total };
-            let by = if wrap { y + rh } else { y + 14 };
-            self.button(ctx, bx, by, primary_w, primary_label,
-                false, &primary_action, m, t);
-            bx += primary_w + 6;
-            self.icon_button(ctx, bx, by, "lucide:shield",
-                d.trusted, &format!("host:bt-trust:{}", d.mac), m, t);
-            bx += icon_w + 6;
-            self.icon_button(ctx, bx, by, "lucide:trash-2",
-                false, &format!("host:bt-forget:{}", d.mac), m, t);
-            y += rh + if wrap { pitch } else { 0 };
+                reserve, row_action, m, t);
+            if d.connected && self.row_visible(y, rh) {
+                let _ = self.glyphs.draw(ctx, "lucide:check",
+                    (x + cw - reserve + 2) as f64,
+                    y as f64 + 18.0, 16.0,
+                    t.colors.c(&t.colors.accent));
+            }
+            let is_open = expanded == d.mac;
+            self.icon_button(ctx, x + cw - chev_w, y + 12,
+                if is_open { "lucide:chevron-down" }
+                else { "lucide:chevron-right" },
+                // Not "selected": the accent wash hid the
+                // glyph on the connected row; direction
+                // alone shows open/closed.
+                false, &format!("host:bt-expand:{}", d.mac), m, t);
+            y += rh;
+            if is_open {
+                // Expanded actions, spaced like every
+                // other connection button row (item 3).
+                let primary = if d.connected {
+                    ("Disconnect", format!("host:bt-disconnect:{}", d.mac))
+                } else {
+                    ("Connect", format!("host:bt-connect:{}", d.mac))
+                };
+                let trust_label = if d.trusted {
+                    "Untrust Device"
+                } else { "Trust Device" };
+                let trust_action = format!("host:bt-trust:{}", d.mac);
+                let forget_action = format!("host:bt-forget:{}", d.mac);
+                y = self.button_flow(ctx, x + 46, y,
+                    (cw - 46).max(80), &[
+                        (primary.0, primary.1.as_str(), d.connected),
+                        (trust_label, trust_action.as_str(), d.trusted),
+                        ("Forget Device", forget_action.as_str(), false),
+                    ], m, t);
+            }
         }
         if devs.len() > 12 {
             y = self.info_lines(ctx, x, y, &[
@@ -14341,11 +14540,17 @@ let mut bx = x;
                     devs.len() - 12),
             ], m, t) + m.spacing_sm;
         }
-        self.info_lines(ctx, x, y + m.spacing_xs, &[
-            "Connect pairs and trusts a new device automatically. \
-             The shield marks a trusted device (may reconnect \
-             without asking); the bin forgets it. A device asking \
-             for a PIN/passkey confirms on the device itself.".into(),
+        self.info_lines(ctx, x, y + CARD_TEXT_PAD_Y + m.spacing_sm, &[
+            if powered {
+                "Click a device to connect or disconnect it. \
+                 Connecting pairs and trusts a new device \
+                 automatically; the chevron opens trust and \
+                 forget options. A device asking for a \
+                 PIN/passkey confirms on the device itself."
+                    .to_string()
+            } else {
+                "Turn Bluetooth on to connect a device.".to_string()
+            },
         ], m, t);
     }
 
@@ -14361,7 +14566,11 @@ let mut bx = x;
             return;
         };
         y += self.section_header(ctx, x, y, m, t, "Output");
-        match snap.snd_vol {
+        // Batch A empty state: no output device means
+        // no volume/mute/balance controls at all (they
+        // would act on a default sink that does not
+        // exist) — one honest line instead.
+        match snap.snd_vol.filter(|_| !snap.sinks.is_empty()) {
             Some(vol) => {
                 // Volume waves by level beside the slider
                 // (item 11): 0/muted = mute icon.
@@ -14372,8 +14581,8 @@ let mut bx = x;
                         x as f64, y as f64 + 4.0, 18.0,
                         t.colors.c(&t.colors.text_secondary));
                 }
-                self.te_slider(ctx, x + 28, y, cw - 28, "Output volume", vol as f64,
-                    0.0, 100.0, &format!("{}%", vol), "hslider:volume", m, t);
+                self.te_slider_label_indent(ctx, x, y, cw, "Output volume", vol as f64,
+                    0.0, 100.0, &format!("{}%", vol), "hslider:volume", 28, m, t);
                 y += pitch;
                 self.switch_row(ctx, x, y, "Mute output", snap.snd_muted,
                     "host:mute-toggle", m, t);
@@ -14391,15 +14600,13 @@ let mut bx = x;
             }
             None => {
                 y = self.info_lines(ctx, x, y, &[
-                    "No sound service found — volume cannot be changed here.".into(),
-                ], m, t) + m.section_gap;
+                    "No output device found. Connect speakers                      or headphones, then reopen this page.".into(),
+                ], m, t) + m.spacing_sm;
             }
         }
         // Output device + port.
         if snap.sinks.is_empty() {
-            y = self.info_lines(ctx, x, y, &[
-                "Output device: none reported.".into(),
-            ], m, t) + m.spacing_sm;
+            // Empty state above already says it.
         } else {
             let cur = snap.sinks.iter().find(|d| d.is_default)
                 .map(|d| d.desc.clone())
@@ -14421,8 +14628,9 @@ let mut bx = x;
         }
         y += m.spacing_sm;
         y += self.section_header(ctx, x, y, m, t, "Input");
-        // Input device + level + port.
-        match snap.in_vol {
+        // Input device + level + port. Same empty-state
+        // rule: no microphone, no level/mute/test.
+        match snap.in_vol.filter(|_| !snap.sources.is_empty()) {
             Some(vol) => {
                 if self.row_visible(y, pitch) {
                     let _ = self.glyphs.draw(ctx,
@@ -14435,9 +14643,9 @@ let mut bx = x;
                             t.colors.c(&t.colors.text_secondary)
                         });
                 }
-                self.te_slider(ctx, x + 28, y, cw - 28, "Input level", vol as f64,
+                self.te_slider_label_indent(ctx, x, y, cw, "Input level", vol as f64,
                     0.0, 100.0, &format!("{}%", vol),
-                    "hslider:input-volume", m, t);
+                    "hslider:input-volume", 28, m, t);
                 y += pitch;
                 self.switch_row(ctx, x, y, "Mute microphone",
                     snap.in_muted, "host:input-mute-toggle", m, t);
@@ -14459,16 +14667,12 @@ let mut bx = x;
             }
             None => {
                 y = self.info_lines(ctx, x, y, &[
-                    "Microphone: no input service reported. Check \
-                     the mic is connected and not muted in \
-                     hardware, then reopen this page.".into(),
+                    "No microphone found. Connect a microphone                      and check it is not muted in hardware,                      then reopen this page.".into(),
                 ], m, t) + m.spacing_sm;
             }
         }
         if snap.sources.is_empty() {
-            y = self.info_lines(ctx, x, y, &[
-                "Input device: none reported.".into(),
-            ], m, t) + m.spacing_sm;
+            // Empty state above already says it.
         } else {
             let cur = snap.sources.iter().find(|d| d.is_default)
                 .map(|d| d.desc.clone())
@@ -14521,8 +14725,7 @@ let mut bx = x;
             .unwrap_or("").to_string();
         if snap.alert_sounds.is_empty() {
             y = self.info_lines(ctx, x, y, &[
-                "Alert sound: no system sounds installed \
-                 (/usr/share/sounds).".into(),
+                "No alert sounds are installed on this computer.".into(),
             ], m, t) + m.spacing_sm;
         } else {
             let cur = if alert.is_empty() {
@@ -14554,9 +14757,9 @@ let mut bx = x;
         self.button(ctx, x, y, 170, "Play Chime", false, "host:chime-play", m, t);
         y += pitch;
         self.info_lines(ctx, x, y, &[
-            "Volume, devices, ports and app levels use the system \
-             sound service. The alert sound is saved in sound.toml \
-             and played for alerts.".into(),
+            "Volume, devices and app levels use the system \
+             sound service. The alert sound you choose is \
+             played for alerts.".into(),
         ], m, t);
     }
 
@@ -14592,8 +14795,9 @@ let mut bx = x;
             .filter(|o| o.connected).collect();
         if connected.is_empty() {
             y = self.info_lines(ctx, x, y, &[
-                "No displays reported (xrandr unavailable or no \
-                 connected output).".into(),
+                "No display could be read on this computer. \
+                 Scaling below still applies to the main \
+                 display.".into(),
             ], m, t) + m.section_gap;
         }
         // Arrangement preview (item 1): monitors drawn
@@ -14641,15 +14845,24 @@ let mut bx = x;
                             t.colors.c(&t.colors.accent)
                         } else { t.colors.c(&t.colors.border) },
                         if o.primary { 2.5 } else { 1.0 });
-                    markhor_render::draw_text_box_vcenter(ctx, mx, my,
-                        mw, mh, &m.font_family, m.small_font_size,
+                    // Batch A: padded label box; the
+                    // "Main display" line sits under the
+                    // name, never over it (small preview
+                    // tiles overlapped the two).
+                    let name_h = if o.primary && mh >= 56.0 {
+                        mh - 22.0
+                    } else { mh };
+                    markhor_render::draw_text_box_vcenter(ctx,
+                        mx + 8.0, my, (mw - 16.0).max(10.0), name_h,
+                        &m.font_family, m.small_font_size,
                         markhor_render::Weight::Semibold,
                         Rgba::rgb("#ffffff"),
                         &display_friendly(&o.name), true);
-                    if o.primary {
-                        markhor_render::draw_text_box(ctx, mx,
-                            my + mh - 20.0, mw, &m.font_family,
-                            m.small_font_size,
+                    if o.primary && mh >= 56.0 {
+                        markhor_render::draw_text_box_vcenter(ctx,
+                            mx + 8.0, my + mh - 22.0,
+                            (mw - 16.0).max(10.0), 18.0,
+                            &m.font_family, m.small_font_size,
                             markhor_render::Weight::Normal,
                             Rgba::rgb("#ffffff"), "Main display",
                             true);
@@ -14694,15 +14907,19 @@ let mut bx = x;
             let mut by = y;
             let mut place = |this: &mut Self, w: i32, text: &str,
                              action: String| {
+                // Batch A: measure first, then wrap —
+                // the old order checked the nominal
+                // width and then grew the button to fit
+                // its text, past the card edge.
+                let w = w.max(markhor_render::text_size(ctx, &m.font_family,
+                    m.font_size, markhor_render::Weight::Normal, text).0 as i32
+                    + 24).min(cw.max(40));
                 if bx + w > x + cw && bx > x {
                     bx = x;
                     by += pitch;
                 }
-                let w = w.max(markhor_render::text_size(ctx, &m.font_family,
-                    m.font_size, markhor_render::Weight::Normal, text).0 as i32
-                    + 24);
                 this.button(ctx, bx, by, w, text, false, &action, m, t);
-                bx += w + m.spacing_xs;
+                bx += w + m.spacing_sm;
             };
             if !o.modes.is_empty() {
                 place(self, 150, "Resolution…",
@@ -14753,8 +14970,8 @@ let mut bx = x;
             }
             None => {
                 y = self.info_lines(ctx, x, y, &[
-                    "Brightness: no backlight device on this machine \
-                     (normal for a desktop/VM/RDP session).".into(),
+                    "Brightness controls are not available for \
+                     this display.".into(),
                 ], m, t) + m.section_gap;
             }
         }
@@ -15070,7 +15287,7 @@ let mut bx = x;
                     &m.font_family, m.font_size,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary),
-                    &format!("{} · Internal battery", snap.batt_status),
+                    &snap.batt_status,
                     false);
                 // Charge bar.
                 let bw = (cw - 46).max(40) as f64;
@@ -15097,12 +15314,25 @@ let mut bx = x;
                 + m.section_gap;
         }
         y += self.section_header(ctx, x, y, m, t, "Power");
+        // Batch A: one control column for the whole
+        // page (profile button, threshold and sleep
+        // steppers) — the profile row used a different
+        // column and right-aligned button, so nothing
+        // lined up.
+        let bcol = battery_control_col(cw);
         if snap.ppd_present {
             let cur = snap.power_profile.clone().unwrap_or_default();
             let label = format!("{} — change",
                 markhor_core::names::power_profile_friendly(&cur));
-            y += self.change_row(ctx, x, y, cw, "Power profile",
-                &label, "modal:power-profile", 200, m, t);
+            self.row_label_w(ctx, x, y,
+                (bcol - m.label_control_gap).max(0) as f64, m, t,
+                "Power profile");
+            let bw = (markhor_render::text_size(ctx, &m.font_family,
+                m.font_size, markhor_render::Weight::Normal, &label)
+                .0.ceil() as i32 + 28).clamp(120, (cw - bcol).max(80));
+            self.button(ctx, x + bcol, y, bw, &label, false,
+                "modal:power-profile", m, t);
+            y += pitch;
         } else {
             y = self.info_lines(ctx, x, y, &[
                 "Power profiles are not available on this machine — no \
@@ -15118,14 +15348,19 @@ let mut bx = x;
                     &format!("{}%", limit), "hslider:charge-limit", m, t);
                 y += pitch;
                 y = self.info_lines(ctx, x, y, &[
-                    "  Charging stops at the limit (administrator \
-                     authentication; hardware charge_control_end_threshold).".into(),
+                    "  Charging stops at the limit. Changing it \
+                     asks for administrator authentication.".into(),
                 ], m, t) + m.spacing_sm;
             }
             None => {
                 y = self.info_lines(ctx, x, y, &[
-                    "Charge limit is not supported by this battery \
-                     (no charge_control_end_threshold in sysfs).".into(),
+                    if snap.batt_present {
+                        "This battery does not support a charge limit."
+                            .to_string()
+                    } else {
+                        "No battery on this machine, so there is \
+                         no charge limit to set.".to_string()
+                    },
                 ], m, t) + m.spacing_sm;
             }
         }
@@ -15139,26 +15374,28 @@ let mut bx = x;
         if snap.ppd_present && snap.batt_present {
             y += pitch + self.switch_row(ctx, x, y, "Low Power Mode automatically",
                 auto, "host:low-power-auto", m, t);
-            self.row_label(ctx, x, y, m, t, "Switch at or below");
-            self.button(ctx, x + 260, y, 30, "−", false,
+            self.row_label_w(ctx, x, y,
+                (bcol - m.label_control_gap).max(0) as f64, m, t,
+                "Switch at or below");
+            self.button(ctx, x + bcol, y, 30, "−", false,
                 "host:low-power-threshold:-", m, t);
-            markhor_render::draw_text_box_vcenter(ctx, (x + 298) as f64,
+            markhor_render::draw_text_box_vcenter(ctx, (x + bcol + 38) as f64,
                 y as f64, 70.0, m.settings_control_height as f64,
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text),
                 &format!("{}%", threshold), true);
-            self.button(ctx, x + 376, y, markhor_appkit::stepper_button_width(m), "+", false,
+            self.button(ctx, x + bcol + 116, y, markhor_appkit::stepper_button_width(m), "+", false,
                 "host:low-power-threshold:+", m, t);
             y += pitch;
             y = self.info_lines(ctx, x, y, &[
-                "  markhor-session switches to the Power Saver profile once \
-                 when discharging at/below the threshold, and re-arms \
-                 when charging or recovered.".into(),
+                "  Switches to Power Saver once when the battery \
+                 falls to the threshold, and re-arms when \
+                 charging or recovered.".into(),
             ], m, t) + m.spacing_sm;
         } else {
             y = self.info_lines(ctx, x, y, &[
                 "Low Power Mode automation needs a battery and \
-                 power-profiles-daemon — not available here.".into(),
+                 power profiles — not available here.".into(),
             ], m, t) + m.spacing_sm;
         }
         // Sleep/idle timers: the real lock.toml tokens.
@@ -15174,14 +15411,15 @@ let mut bx = x;
             let val = if key == "lock_idle_minutes" {
                 markhor_core::lock_idle_minutes(&lv)
             } else { markhor_core::saver_idle_minutes(&lv) };
-            self.row_label(ctx, x, y, m, t, label);
-            self.button(ctx, x + 260, y, 30, "−", false,
+            self.row_label_w(ctx, x, y,
+                (bcol - m.label_control_gap).max(0) as f64, m, t, label);
+            self.button(ctx, x + bcol, y, 30, "−", false,
                 &format!("{}:-", act), m, t);
-            markhor_render::draw_text_box_vcenter(ctx, (x + 298) as f64,
+            markhor_render::draw_text_box_vcenter(ctx, (x + bcol + 38) as f64,
                 y as f64, 70.0, m.settings_control_height as f64,
                 &m.font_family, m.font_size, markhor_render::Weight::Normal,
                 t.colors.c(&t.colors.text), &fmt_min(val), true);
-            self.button(ctx, x + 376, y, markhor_appkit::stepper_button_width(m), "+", false,
+            self.button(ctx, x + bcol + 116, y, markhor_appkit::stepper_button_width(m), "+", false,
                 &format!("{}:+", act), m, t);
             y += pitch;
         }
@@ -16092,7 +16330,7 @@ let mut bx = x;
         self.row_label(ctx, x, y, m, t, "Add printer");
         y += m.sidebar_row_height;
         if snap.lpadmin_present {
-            let fw = (cw - 130).clamp(140, 300);
+            let (fw, _) = field_button_w(cw, 300, 110, m.spacing_sm);
             self.host_field(ctx, x, y, fw, "printer-name",
                 "Printer name (e.g. Office)", false, m, t);
             y += pitch;
@@ -18776,6 +19014,14 @@ let mut bx = x;
             self.wifi_sel = ssid.to_string();
             self.status = format!(
                 "Selected {} — enter its password and Connect", ssid);
+        } else if let Some(mac) = rest.strip_prefix("bt-expand:") {
+            // Chevron: open/close trust+forget for one
+            // device (batch A macOS-like row UI).
+            if self.bt_expanded == mac {
+                self.bt_expanded.clear();
+            } else {
+                self.bt_expanded = mac.to_string();
+            }
         } else if let Some(mac) = rest.strip_prefix("bt-connect:") {
             let name = self.bt_name_for(mac);
             let paired = self.host_snap.as_ref()
@@ -22981,7 +23227,7 @@ fn main() {
         wifi_pw: String::new(), wifi_pw_c: 0,
         kb_command: String::new(), kb_command_c: 0,
         kb_editing: None, kb_draft_action: "command".into(),
-        kb_draft_keys: String::new(), wifi_sel: String::new(),
+        kb_draft_keys: String::new(), wifi_sel: String::new(), bt_inline_error: String::new(), bt_expanded: String::new(),
         new_user: String::new(), new_user_c: 0,
         manual_time: String::new(), manual_time_c: 0,
         full_name: String::new(), full_name_c: 0,
@@ -24436,6 +24682,17 @@ mod tests {
         // Blocker (explicit card) splits too.
         let clusters = group_clusters(&rows, &[], &[(150, 190)]);
         assert_eq!(clusters.len(), 2);
+        // Batch A: a header tight against the first
+        // row (old section_header gap) must not trim
+        // the card pad to zero — text touched the
+        // border (Battery Sleep box).
+        let tight = group_clusters(&[(100, 124), (148, 172)],
+            &[(72, 92)], &[]);
+        assert_eq!(tight.len(), 1);
+        assert!(100 - tight[0].0 >= CARD_TEXT_PAD_MIN,
+            "top pad {}", 100 - tight[0].0);
+        assert!(tight[0].1 - 172 >= CARD_TEXT_PAD_MIN,
+            "bottom pad {}", tight[0].1 - 172);
         // VIS_STEPS: unique keys, defaults in range.
         let m = markhor_theme::Metrics::default();
         let mut keys: Vec<&str> = VIS_STEPS.iter().map(|v| v.0).collect();
@@ -24445,6 +24702,42 @@ mod tests {
             let v = vis_metric_value(&m, key);
             assert!(*lo <= v && v <= *hi, "{key} default {v} outside {lo}..{hi}");
             assert!(*step > 0.0);
+        }
+    }
+
+    #[test]
+    fn batch_a_slider_field_battery_geometry() {
+        // Slider: readout flush at row edge, never past
+        // it, at wide/default/narrow widths (item 11).
+        for cw in [640, 520, 360, 240, 180] {
+            let (off, tw, roff, rw) = slider_geom(cw, 180, 70);
+            assert!(off >= 0 && tw >= 0, "cw {cw}");
+            assert_eq!(roff + rw, cw, "cw {cw} readout flush");
+            assert!(off + tw + 10 <= cw, "cw {cw} track inside");
+            if cw >= 240 {
+                assert!(tw >= 60, "cw {cw} usable track {tw}");
+            }
+        }
+        // Same readout column for Output/Balance/Input.
+        assert_eq!(slider_geom(628, 180, 56).2 + 56, 628);
+        // Field+button: button+gap+field inside the row.
+        for cw in [640, 400, 280, 200] {
+            let (fw, bw) = field_button_w(cw, 340, 110, 8);
+            assert!(fw + 8 + bw <= cw, "cw {cw}: {fw}+{bw}");
+            assert!(fw <= 340);
+        }
+        assert_eq!(field_button_w(640, 340, 110, 8), (340, 110));
+        // Battery control column: steppers fit.
+        for cw in [640, 460, 320, 220] {
+            let col = battery_control_col(cw);
+            assert!(col + 146 <= cw.max(146), "cw {cw} col {col}");
+        }
+        assert_eq!(battery_control_col(640), 260);
+        // Wallpaper grid never exceeds the pane.
+        for cw in [640, 520, 380, 260] {
+            let (cols, tile) = grid_columns(cw, 12, 150, 2, 6);
+            assert!(cols * tile + (cols - 1) * 12 <= cw,
+                "cw {cw} cols {cols} tile {tile}");
         }
     }
 

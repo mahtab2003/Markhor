@@ -760,6 +760,52 @@ pub fn power_profile_friendly(id: &str) -> String {
     }
 }
 
+/// Battery sysfs `status` -> friendly. Raw values
+/// ("Not charging", "Unknown", vendor strings) must
+/// never reach the Battery page verbatim. Pure.
+pub fn battery_status_friendly(raw: &str) -> String {
+    match raw.trim() {
+        "Charging" => "Charging".into(),
+        "Discharging" => "On battery".into(),
+        "Full" => "Fully charged".into(),
+        "Not charging" => "Plugged in, not charging".into(),
+        "" | "Unknown" => "Battery state unknown".into(),
+        other => prettify_name(other),
+    }
+}
+
+/// Battery sysfs `technology` -> friendly. Pure.
+pub fn battery_technology_friendly(raw: &str) -> String {
+    match raw.trim() {
+        "Li-ion" | "LiIon" | "LION" => "Lithium-ion".into(),
+        "Li-poly" | "LiPo" | "LIP" => "Lithium polymer".into(),
+        "NiMH" => "Nickel-metal hydride".into(),
+        "NiCd" => "Nickel-cadmium".into(),
+        "" | "Unknown" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Battery sysfs `manufacturer` -> friendly. Vendors
+/// report terse codes (LGC, SMP, SDI…); known codes
+/// expand, anything else is shown as reported rather
+/// than invented. Pure.
+pub fn battery_manufacturer_friendly(raw: &str) -> String {
+    match raw.trim() {
+        "LGC" => "LG Chem".into(),
+        "SMP" => "Simplo".into(),
+        "SDI" => "Samsung SDI".into(),
+        "PAN" | "Panasonic" => "Panasonic".into(),
+        "SONY" | "Sony" => "Sony".into(),
+        "BYD" => "BYD".into(),
+        "ATL" => "Amperex".into(),
+        "COSMX" => "Cosmx".into(),
+        "SANYO" => "Sanyo".into(),
+        "Unknown" | "" => String::new(),
+        other => other.to_string(),
+    }
+}
+
 /// Filesystem type -> friendly. Pure.
 pub fn fstype_friendly(fs: &str) -> String {
     match fs.trim() {
@@ -1357,6 +1403,21 @@ mod tests {
     fn maps() {
         assert_eq!(power_profile_friendly("power-saver"), "Power Saver");
         assert_eq!(power_profile_friendly("balanced"), "Balanced");
+        // Battery sysfs strings -> human names (batch A).
+        assert_eq!(battery_status_friendly("Discharging"), "On battery");
+        assert_eq!(battery_status_friendly("Full"), "Fully charged");
+        assert_eq!(battery_status_friendly("Not charging"),
+                   "Plugged in, not charging");
+        assert_eq!(battery_status_friendly(""),
+                   "Battery state unknown");
+        assert_eq!(battery_technology_friendly("Li-ion"), "Lithium-ion");
+        assert_eq!(battery_technology_friendly("Li-poly"),
+                   "Lithium polymer");
+        assert_eq!(battery_technology_friendly("Unknown"), "");
+        assert_eq!(battery_manufacturer_friendly("LGC"), "LG Chem");
+        assert_eq!(battery_manufacturer_friendly("SMP"), "Simplo");
+        assert_eq!(battery_manufacturer_friendly("DemoCell"), "DemoCell");
+        assert_eq!(battery_manufacturer_friendly("Unknown"), "");
         assert_eq!(fstype_friendly("crypto_LUKS"), "Encrypted (LUKS)");
         assert_eq!(fstype_friendly("vfat"), "FAT32");
         assert_eq!(disk_type_friendly("part"), "Partition");

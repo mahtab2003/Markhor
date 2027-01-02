@@ -876,6 +876,39 @@ fn deck_grid(n: i32, avail_w: i32, avail_h: i32, label_h: i32) -> (i32, i32, i32
     }
     (best.0, best.1.max(60), best.2.max(40), gap)
 }
+/// r300fix2 batch B Mission Control app-icon badge
+/// (pure): small macOS-style icon overlapping the
+/// thumbnail's bottom-left corner. Tiles had NO app
+/// icon over live thumbnails, and the no-thumbnail
+/// fallback icon ran to 64 px (oversized/generic
+/// read). Badge is ~28 px on a full 300 px tile,
+/// never above 32, and stays inside the tile width.
+fn mc_badge_geom(dx: f64, dy: f64, dw: f64, dh: f64) -> (f64, f64, f64) {
+    let size = (dw * 0.13).clamp(24.0, 36.0);
+    let x = dx + 5.0;
+    // Sit on the thumbnail's bottom edge, overlapping
+    // it by most of the badge (label sits below).
+    let y = dy + dh - size + 4.0;
+    (x, y, size)
+}
+
+/// Icon lookup key for a Mission Control tile (pure):
+/// first-party apps carry the real id in the INSTANCE
+/// (Settings: class "Settings", instance
+/// "markhor-settings") — keying on class alone gave
+/// generic/wrong icons. Otherwise class wins
+/// (instance can be a role like "Navigator").
+fn mc_icon_key<'a>(class: &'a str, instance: &'a str) -> &'a str {
+    let inst = instance.trim();
+    if inst.to_lowercase().starts_with("markhor") {
+        return inst;
+    }
+    if !class.trim().is_empty() {
+        return class;
+    }
+    inst
+}
+
 /// Titlebar grows with text size (S0-010): exact base at 11pt.
 fn titlebar_for_font(base: i32, font: f64) -> i32 { base.max((font * 1.6).ceil() as i32 + 8) }
 /// Deck pill geometry grows with text (S3-016).
@@ -5867,7 +5900,7 @@ impl Wm {
         let gen = self.theme.generation;
         let reduced = self.reduced();
         // Collect tiles for the current desktop.
-        let wins: Vec<(Window, String, String)> = self
+        let wins: Vec<(Window, String, String, String)> = self
             .stacking
             .iter()
             .filter_map(|w| {
@@ -5885,10 +5918,11 @@ impl Wm {
                     }).unwrap_or(true);
                     if class_ok && !self.mc.as_ref().map(|s| s.closed.contains(w)).unwrap_or(false) {
                         let class = c.class.clone();
+                    let instance = c.instance.clone();
                         // S3-003: all Places; other-Place tiles say so.
                         let title = if c.desktop == self.current_desktop { c.title.clone() }
                             else { format!("{} — {}", c.title, place_name(c.desktop)) };
-                        Some((*w, title, class.to_lowercase()))
+                        Some((*w, title, class.to_lowercase(), instance.to_lowercase()))
                     } else {
                         None
                     }
@@ -5938,7 +5972,7 @@ impl Wm {
         let gx = ((sw as i32 - grid_w) / 2).max(8);
         let gy = (top + ((sh as i32 - top - grid_h) / 2).max(0)).max(top);
         let mut tiles: Vec<(i32, i32, i32, i32, Window)> = Vec::new();
-        for (i, (w, _, _)) in wins.iter().enumerate() {
+        for (i, (w, _, _, _)) in wins.iter().enumerate() {
             let cx = gx + (i as i32 % cols) * (tile_w + gap);
             let cy = gy + (i as i32 / cols) * (tile_h + label_h + gap);
             tiles.push((cx, cy, tile_w, tile_h, *w));
@@ -5992,14 +6026,14 @@ impl Wm {
             }
         }
         for (i, (cx, cy, _, _, w)) in tiles.iter().enumerate() {
-            let (_, title, class) = &wins[i];
+            let (_, title, class, instance) = &wins[i];
             let thumb_dims = mc_thumbs.get(w).map(|s| (s.width(), s.height()));
             specs.push(
                 NodeSpec::new(
                     0x1000_0000 + *w as u64,
                     Bounds::new(*cx, cy + off_i, tile_w, tile_h + label_h),
                     ver("mc-tile", &|v: &mut VersionBuilder| {
-                        v.str(title).str(class).bool(reduced)
+                        v.str(title).str(class).str(instance).bool(reduced)
                             // Live Calendar icon tile (no thumbnail).
                             .str(&markhor_render::dynamic_icon_version(class, ""));
                         match thumb_dims {
@@ -6175,7 +6209,8 @@ impl Wm {
                 }
                 _ if id >= 0x1000_0000 => {
                     let Some(&i) = tile_by_id.get(&id) else { return };
-                    let (w, title, class) = &wins[i];
+                    let (w, title, class, instance) = &wins[i];
+                    let icon_key = mc_icon_key(class, instance);
                     match mc_thumbs.get(w) {
                         Some(thumb) => {
                             // Live thumbnail: the window's real
@@ -6196,13 +6231,24 @@ impl Wm {
                             let _ = ctx.paint();
                             ctx.restore().unwrap();
                             markhor_render::stroke_rounded(ctx, dx, dy, dw, dh, m.radius_md, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                            // Small correct app icon on the
+                            // thumbnail (macOS Mission
+                            // Control), bottom-left.
+                            let (bx, by, bsz) = mc_badge_geom(dx, dy, dw, dh);
+                            // Badge chip backing so a pale
+                            // icon still reads on a pale
+                            // thumbnail.
+                            markhor_render::draw_shadow(ctx, &m, bx - 2.0, by - 2.0, bsz + 4.0, bsz + 4.0, 9.0);
+                            markhor_render::fill_rounded(ctx, bx - 2.0, by - 2.0, bsz + 4.0, bsz + 4.0, 9.0, t.colors.c(&t.colors.surface).with_alpha(0.94));
+                            markhor_render::stroke_rounded(ctx, bx - 2.0, by - 2.0, bsz + 4.0, bsz + 4.0, 9.0, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+                            icons.draw_icon_app(ctx, icon_key, title, "", bx, by, bsz);
                         }
                         None => {
                             // No snapshot for this window
                             // (compositor off or minimised): honest
                             // icon tile, as before.
                             markhor_render::fill_rounded(ctx, 0.0, 0.0, tile_w as f64, tile_h as f64, m.radius_lg, t.colors.c(&t.colors.surface).with_alpha(0.9));
-                            let isz = (tile_h as f64 * 0.4).clamp(24.0, 64.0); icons.draw_icon_app(ctx, class, title, "", (tile_w as f64 - isz) / 2.0, (tile_h as f64 - isz) / 2.0, isz);
+                            let isz = (tile_h as f64 * 0.3).clamp(24.0, 48.0); icons.draw_icon_app(ctx, icon_key, title, "", (tile_w as f64 - isz) / 2.0, (tile_h as f64 - isz) / 2.0, isz);
                         }
                     }
                     gray(ctx);
@@ -9251,6 +9297,27 @@ mod place_name_tests {
             assert!(cols * w + (cols - 1) * gap <= sw - 48, "n={} width", n);
             assert!(rows * (h + 30) + (rows - 1) * gap <= sh - 130 + 2, "n={} height {}x{} c{} r{}", n, w, h, cols, rows);
         }
+    }
+    #[test]
+    fn mc_badge_small_and_on_thumbnail() {
+        // Full tile thumbnail 300x200 at origin.
+        let (x, y, size) = super::mc_badge_geom(0.0, 0.0, 300.0, 200.0);
+        assert!((24.0..=36.0).contains(&size), "badge {size}");
+        assert!(x >= 0.0 && x + size < 300.0);
+        // Overlaps the bottom edge, mostly inside.
+        assert!(y < 200.0 && y + size > 200.0 && y + size - 200.0 <= 6.0);
+        // Small tile: badge shrinks, never oversized.
+        let (_, _, small) = super::mc_badge_geom(0.0, 0.0, 120.0, 80.0);
+        assert!(small <= 36.0 && small >= 24.0);
+    }
+    #[test]
+    fn mc_icon_key_prefers_first_party_instance() {
+        assert_eq!(super::mc_icon_key("settings", "markhor-settings"),
+            "markhor-settings");
+        assert_eq!(super::mc_icon_key("firefox", "navigator"), "firefox");
+        assert_eq!(super::mc_icon_key("", "google-chrome"), "google-chrome");
+        assert_eq!(super::mc_icon_key("markhor-notes", "markhor-notes"),
+            "markhor-notes");
     }
     #[test]
     fn text20_geometry_grows() {

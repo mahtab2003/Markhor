@@ -298,6 +298,107 @@ fn keyboard_label() -> String {
     "Keyboard".into()
 }
 
+/// Resample a surface to (nw, nh) with a smoothing filter.
+fn resample(src: &cairo::ImageSurface, nw: i32, nh: i32) -> cairo::ImageSurface {
+    // Flush pending painting before sampling the source
+    // (an unflushed wallpaper surface sampled as flat).
+    let mut src_flush = src.clone();
+    let _ = &mut src_flush;
+    src_flush.flush();
+    let (nw, nh) = (nw.max(1), nh.max(1));
+    let out = markhor_render::new_surface(nw, nh);
+    if let Ok(ctx) = cairo::Context::new(&out) {
+        ctx.scale(
+            nw as f64 / src.width().max(1) as f64,
+            nh as f64 / src.height().max(1) as f64,
+        );
+        let pat = cairo::SurfacePattern::create(src);
+        pat.set_filter(cairo::Filter::Good);
+        // Pad, not the default None: edge pixels blended
+        // toward transparent black (a hard dark border).
+        pat.set_extend(cairo::Extend::Pad);
+        let _ = ctx.set_source(&pat);
+        let _ = ctx.paint();
+    }
+    out
+}
+
+/// Gaussian lock backdrop (owner: pixelated, not blurred).
+/// Root cause: the shared `blur_surface` is ONE 16x downscale
+/// (default filter, aliases) + ONE bilinear upscale, so the
+/// 80x50 source grid showed as blocks/staircase ridges at
+/// full screen. This is the proper cheap gaussian: halve
+/// repeatedly down to 1/divisor (area-filter approximation,
+/// no aliasing), a real 3-box gaussian pass there, double
+/// back up in steps, another gaussian at quarter resolution,
+/// then the final smooth upscale. The result is an opaque
+/// surface painted as-is, so compositor-off looks identical.
+/// Built once and cached by `bg_for` (spec+size+divisor).
+fn lock_blur(src: &cairo::ImageSurface, w: i32, h: i32, divisor: i32) -> cairo::ImageSurface {
+    let divisor = divisor.clamp(2, 32);
+    let (tw, th) = ((w / divisor).max(1), (h / divisor).max(1));
+    // Down: iterative halving, never a single big jump.
+    let mut cur = src.clone();
+    while cur.width() > tw * 2 || cur.height() > th * 2 {
+        let nw = (cur.width() / 2).max(tw);
+        let nh = (cur.height() / 2).max(th);
+        cur = resample(&cur, nw, nh);
+    }
+    if cur.width() != tw || cur.height() != th {
+        cur = resample(&cur, tw, th);
+    }
+    // Real gaussian at small scale: sigma ~1.5 small px
+    // (~divisor*1.5 full px) melts the sampling grid.
+    cur = markhor_render::blur_surface_gauss(&cur, 3);
+    // Up: doublings to quarter resolution, gaussian there
+    // (radius ~divisor/4 quarter px; half-res cost 4x for
+    // no visible gain), then doublings to full size.
+    let (hw, hh) = ((w / 4).max(1), (h / 4).max(1));
+    while cur.width() < hw || cur.height() < hh {
+        let nw = (cur.width() * 2).min(hw).max(1);
+        let nh = (cur.height() * 2).min(hh).max(1);
+        cur = resample(&cur, nw, nh);
+    }
+    cur = markhor_render::blur_surface_gauss(&cur, (divisor / 4).max(2));
+    while cur.width() < w || cur.height() < h {
+        let nw = (cur.width() * 2).min(w).max(1);
+        let nh = (cur.height() * 2).min(h).max(1);
+        cur = resample(&cur, nw, nh);
+    }
+    cur
+}
+
+/// Blockiness metric: mean |horizontal gradient| on the
+/// old 1/divisor sampling grid vs off it, sampled rows.
+/// Pixelated = gradients concentrated on grid lines
+/// (ratio >> 1); a gaussian spread gives ratio ~1.
+/// Returns (grid_mean, off_mean).
+fn blur_grid_gradients(s: &mut cairo::ImageSurface, divisor: i32) -> (f64, f64) {
+    // &mut, no clone: cairo data() refuses a surface with
+    // other references, which read as a flat image.
+    s.flush();
+    let (w, h, stride) = (s.width().max(1) as usize, s.height().max(1) as usize, s.stride().max(0) as usize);
+    let Ok(data) = s.data() else { return (0.0, 0.0) };
+    let div = divisor.clamp(2, 32) as usize;
+    let (mut g, mut gn, mut o, mut on) = (0f64, 0u64, 0f64, 0u64);
+    let mut row = 0usize;
+    while row < h {
+        for x in 1..w {
+            let i = row * stride + x * 4;
+            if i + 4 > data.len() { break; }
+            let d: f64 = (0..3)
+                .map(|c| (data[i + c] as f64 - data[i - 4 + c] as f64).abs())
+                .sum::<f64>() / 3.0;
+            if x % div == 0 { g += d; gn += 1; } else { o += d; on += 1; }
+        }
+        row += 7; // sample stride, not layout geometry
+    }
+    (
+        if gn > 0 { g / gn as f64 } else { 0.0 },
+        if on > 0 { o / on as f64 } else { 0.0 },
+    )
+}
+
 impl Lock {
     /// v0.0.229: the effective wallpaper spec for the
     /// current Place (wallpapers.toml v2) — the lock
@@ -330,12 +431,26 @@ impl Lock {
             );
         }
         self.bg = Some(if blur {
-            markhor_render::blur_surface(
+            let started = std::time::Instant::now();
+            let mut blurred = lock_blur(
                 &scaled,
                 self.w,
                 self.h,
                 self.theme.metrics.blur_divisor,
-            )
+            );
+            let (grid, off) =
+                blur_grid_gradients(&mut blurred, self.theme.metrics.blur_divisor);
+            println!(
+                "LOCK_BG_BLUR ms={} {}x{} divisor={} grid_grad={:.2} off_grad={:.2} ratio={:.2}",
+                started.elapsed().as_millis(),
+                self.w,
+                self.h,
+                self.theme.metrics.blur_divisor,
+                grid,
+                off,
+                if off > 0.001 { grid / off } else { 1.0 },
+            );
+            blurred
         } else {
             scaled
         });
@@ -367,12 +482,18 @@ impl Lock {
             spec.change_with_appearance = false;
             spec.dark_file = None;
         }
+        // Cache key carries size + divisor too: a resize or
+        // a blur-token edit must rebuild, never stretch the
+        // stale cached backdrop.
         let bg_key = format!(
-            "{}|{}|blur={}|bg={}",
+            "{}|{}|blur={}|bg={}|{}x{}|div={}",
             spec.key(),
             t.colors.wallpaper_fallback,
             c.wallpaper_blur,
-            c.background
+            c.background,
+            w,
+            h,
+            m.blur_divisor
         );
         if self.bg_for.as_deref() != Some(bg_key.as_str()) {
             if c.background == "wallpaper" {
@@ -1078,6 +1199,64 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic(w: i32, h: i32) -> cairo::ImageSurface {
+        // Hard vertical edge + diagonal + fine checker: the
+        // content that made the old one-step blur blocky.
+        let s = markhor_render::new_surface(w, h);
+        let ctx = cairo::Context::new(&s).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let checker = ((x / 8) + (y / 8)) % 2 == 0;
+                let v = if x + y > w {
+                    if checker { 0.95 } else { 0.75 }
+                } else if checker { 0.05 } else { 0.25 };
+                ctx.set_source_rgb(v, v * 0.6, 1.0 - v);
+                ctx.rectangle(x as f64, y as f64, 1.0, 1.0);
+                let _ = ctx.fill();
+            }
+        }
+        drop(ctx);
+        s.flush();
+        s
+    }
+
+    #[test]
+    fn lock_blur_is_gaussian_not_pixelated() {
+        let mut src = synthetic(640, 400);
+        let mut blurred = lock_blur(&src, 640, 400, 16);
+        assert_eq!((blurred.width(), blurred.height()), (640, 400));
+        // Gradients must not concentrate on the 16px grid.
+        let (grid, off) = blur_grid_gradients(&mut blurred, 16);
+        assert!(off > 0.0, "blur erased all structure grid={grid} off={off} src_grid={:?}", blur_grid_gradients(&mut src, 16));
+        assert!(
+            grid / off < 1.6,
+            "grid-concentrated gradients = pixelation: grid={grid:.2} off={off:.2}"
+        );
+        // No hard step anywhere: max adjacent delta small.
+        blurred.flush();
+        let stride = blurred.stride() as usize;
+        let data = blurred.data().unwrap();
+        let mut max_d = 0i32;
+        for y in (0..400usize).step_by(3) {
+            for x in 1..640usize {
+                let i = row * stride + x * 4;
+                for c in 0..3 {
+                    max_d = max_d.max((data[i + c] as i32 - data[i - 4 + c] as i32).abs());
+                }
+            }
+        }
+        assert!(max_d <= 24, "hard step survives blur: {max_d}/255 grid={grid:.2} off={off:.2}");
+    }
+
+    #[test]
+    fn lock_blur_small_and_odd_sizes() {
+        for (w, h, d) in [(320, 200, 16), (801, 601, 16), (128, 96, 32), (64, 64, 2)] {
+            let src = synthetic(w, h);
+            let out = lock_blur(&src, w, h, d);
+            assert_eq!((out.width(), out.height()), (w, h));
+        }
+    }
     #[test]
     fn pam_fallback_only_for_broken_service() {
         assert_eq!(pam_classify(0, 0), PamOutcome::Ok);

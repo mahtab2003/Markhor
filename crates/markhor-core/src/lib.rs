@@ -403,9 +403,29 @@ pub fn run_command_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
+    run_command_timeout_input(cmd, timeout, None)
+}
+
+/// `run_command_timeout` with a small stdin script
+/// (batch A: bluetoothctl is a session shell — `select
+/// <adapter>` only sticks inside one process, so power
+/// on a chosen adapter must be `select …\npower on\n`
+/// in a single invocation; separate argv calls silently
+/// act on the default controller, or none). Input is
+/// written on a thread and closed, so a child that
+/// never reads cannot block the caller.
+pub fn run_command_timeout_input(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    input: Option<&[u8]>,
+) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         // Own process group: on timeout the whole tree dies.
@@ -415,6 +435,15 @@ pub fn run_command_timeout(
         // the grandchild's whole lifetime (proved by test).
         .process_group(0);
     let mut child = cmd.spawn()?;
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&bytes);
+            // Dropping stdin closes it: the session
+            // shell sees EOF and exits after its script.
+        });
+    }
     let pid = child.id() as i32;
     let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
     let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
@@ -2111,9 +2140,17 @@ pub mod hw {
     pub fn bt_output_failed(out: &str) -> bool {
         let low = out.to_lowercase();
         low.contains("failed to")
+            || low.contains("failed:")
             || low.contains("no default controller")
+            || low.contains("no controller")
             || low.contains("not available")
+            || low.contains("not powered")
             || low.contains("org.bluez.error")
+            || low.contains("access denied")
+            || low.contains("permission denied")
+            || low.contains("invalid argument")
+            || low.contains("does not exist")
+            || low.contains("no agent")
     }
 
     /// One bluetoothctl command with output checked;
@@ -2122,16 +2159,32 @@ pub mod hw {
     /// mapping, unit-tested.
     pub fn bt_error_human(what: &str, out: &str) -> String {
         let low = out.to_lowercase();
-        let reason = if low.contains("no default controller")
+        let reason = if low.contains("hard blocked")
+            || low.contains("hardware switch")
+        {
+            "the radio is switched off in hardware — check the \
+             wireless switch or function key, then try again"
+        } else if low.contains("no default controller")
+            || low.contains("no controller")
             || low.contains("not available")
+            || low.contains("does not exist")
         {
             "no Bluetooth adapter was found"
         } else if low.contains("blocked")
             || low.contains("rfkill")
         {
-            "the radio is blocked — check the hardware switch or airplane mode"
+            "the radio is blocked — turn off airplane mode, \
+             then try again"
+        } else if low.contains("permission")
+            || low.contains("access denied")
+            || low.contains("not authorized")
+            || low.contains("not authorised")
+        {
+            "the system would not allow it — airplane mode or \
+             a system policy may be blocking Bluetooth"
         } else if low.contains("notready")
             || low.contains("not ready")
+            || low.contains("not powered")
         {
             "the adapter is not ready yet — wait a moment and try again"
         } else if low.contains("authentication")
@@ -2146,6 +2199,12 @@ pub mod hw {
             || low.contains("already exists")
         {
             "the device is already known"
+        } else if low.contains("dbus")
+            || low.contains("d-bus")
+            || low.contains("service")
+        {
+            "the Bluetooth service is not responding — restart \
+             the computer or the Bluetooth service, then try again"
         } else {
             "the Bluetooth service refused the request"
         };
@@ -2162,6 +2221,46 @@ pub mod hw {
         }
     }
 
+    /// One bluetoothctl *session*: several commands in
+    /// a single process, with a pairing agent registered
+    /// (`--agent NoInputNoOutput` — without an agent,
+    /// pair/power on some BlueZ builds fails with
+    /// "No agent registered" / authentication refused).
+    /// This is the only way `select <adapter>` means
+    /// anything: it is session state, so the old
+    /// separate `bluetoothctl power on` acted on
+    /// whatever the default controller was — on the
+    /// owner's laptop apparently none/the wrong one,
+    /// while paired devices still listed.
+    fn bt_session(what: &str, script: &str) -> Result<String, String> {
+        let mut cmd = std::process::Command::new("bluetoothctl");
+        cmd.args(["--agent", "NoInputNoOutput"]);
+        match crate::run_command_timeout_input(
+            &mut cmd, std::time::Duration::from_secs(15),
+            Some(script.as_bytes()),
+        ) {
+            Ok(o) => {
+                let out = format!("{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr));
+                let out = out.trim().to_string();
+                if bt_output_failed(&out) {
+                    Err(bt_error_human(what, &out))
+                } else {
+                    Ok(out)
+                }
+            }
+            Err(e) => Err(bt_error_human(what, &e.to_string())),
+        }
+    }
+
+    /// The session script that powers one named adapter.
+    /// Pure, so the select-then-power order is tested.
+    pub fn bt_power_script(adapter: &str, on: bool) -> String {
+        format!("select {}\npower {}\nquit\n",
+            adapter, if on { "on" } else { "off" })
+    }
+
     /// Adapter addresses from `bluetoothctl list`
     /// ("Controller AA:BB:.. name"). Pure.
     pub fn parse_bt_controllers(text: &str) -> Vec<String> {
@@ -2173,46 +2272,141 @@ pub mod hw {
         }).collect()
     }
 
-    /// Is any adapter powered, per `bluetoothctl show`
-    /// (default) — the readback that proves a power
-    /// request actually landed.
-    fn bt_powered_now() -> Option<bool> {
-        let out = run("bluetoothctl", &["show"]).ok()?;
+    /// rfkill state for Bluetooth from `rfkill list
+    /// bluetooth`: (soft_blocked, hard_blocked). Pure.
+    /// A hard block can only be cleared by the hardware
+    /// switch; a soft block by `rfkill unblock`.
+    pub fn parse_rfkill_blocked(text: &str) -> (bool, bool) {
+        let mut soft = false;
+        let mut hard = false;
+        for line in text.lines() {
+            let l = line.trim().to_lowercase();
+            if l.starts_with("soft blocked:") {
+                soft = soft || l.ends_with("yes");
+            } else if l.starts_with("hard blocked:") {
+                hard = hard || l.ends_with("yes");
+            }
+        }
+        (soft, hard)
+    }
+
+    fn bt_rfkill_blocked() -> (bool, bool) {
+        if !exists("rfkill") { return (false, false); }
+        run("rfkill", &["list", "bluetooth"])
+            .map(|o| parse_rfkill_blocked(&o))
+            .unwrap_or((false, false))
+    }
+
+    /// Is this adapter powered, per `bluetoothctl show
+    /// <adapter>` (or the default adapter when empty)?
+    fn bt_powered_now(adapter: &str) -> Option<bool> {
+        let out = if adapter.is_empty() {
+            run("bluetoothctl", &["show"]).ok()?
+        } else {
+            run("bluetoothctl", &["show", adapter]).ok()?
+        };
+        if bt_output_failed(&out) { return None; }
         if out.contains("Powered: yes") { Some(true) }
         else if out.contains("Powered: no") { Some(false) }
         else { None }
     }
 
-    /// Power on/off that actually lands on real
-    /// hardware: unblock rfkill first when turning on
-    /// (a soft-blocked radio is the commonest reason
-    /// power-on "fails"), check bluetoothctl's output
-    /// (it exits 0 on failure), verify by readback, and
-    /// fall back to setting Adapter1.Powered over D-Bus
-    /// per hci adapter when the default-controller path
-    /// did not take (multi-adapter machines).
-    pub fn bt_set_power(on: bool) -> Result<String, String> {
-        if on && exists("rfkill") {
-            let _ = run("rfkill", &["unblock", "bluetooth"]);
+    fn bt_any_powered(adapters: &[String], on: bool) -> bool {
+        if adapters.is_empty() {
+            return bt_powered_now("") == Some(on);
         }
+        adapters.iter().any(|a| bt_powered_now(a) == Some(on))
+    }
+
+    /// Power on/off that actually lands on real
+    /// hardware, in order:
+    /// 1. rfkill: a hard block is reported as the
+    ///    hardware switch it is; a soft block is
+    ///    unblocked and re-read (unblock can be refused
+    ///    by policy — that is said, not hidden).
+    /// 2. Per adapter: one bluetoothctl session with an
+    ///    agent, `select <adapter>` then `power on`,
+    ///    output parsed (exit code is always 0), then
+    ///    readback per adapter with a short settle wait.
+    /// 3. Plain `bluetoothctl power on` (default
+    ///    controller), then Adapter1.Powered over D-Bus
+    ///    per hci adapter.
+    /// Success is only claimed on readback.
+    pub fn bt_set_power(on: bool) -> Result<String, String> {
         let what = if on { "Turning Bluetooth on" }
             else { "Turning Bluetooth off" };
-        let first = bt_run(what, &["power", if on { "on" } else { "off" }]);
-        if bt_powered_now() == Some(on) {
+        if !exists("bluetoothctl") {
+            return Err(bt_error_human(what, "not available"));
+        }
+        if on {
+            let (soft, hard) = bt_rfkill_blocked();
+            if hard {
+                return Err(bt_error_human(what, "hard blocked"));
+            }
+            if soft {
+                let _ = run("rfkill", &["unblock", "bluetooth"]);
+                let (still_soft, still_hard) = bt_rfkill_blocked();
+                if still_hard {
+                    return Err(bt_error_human(what, "hard blocked"));
+                }
+                if still_soft {
+                    return Err(format!(
+                        "{} could not be completed — the radio \
+                         is blocked and the system would not \
+                         unblock it. Turn off airplane mode, \
+                         then try again.", what));
+                }
+            }
+        }
+        let adapters = run("bluetoothctl", &["list"])
+            .map(|o| parse_bt_controllers(&o))
+            .unwrap_or_default();
+        // `list` empty is not proof there is no radio:
+        // some BlueZ builds only answer `show` for the
+        // default controller. Try the default path
+        // below before declaring no adapter; sysfs
+        // distinguishes missing hardware from a dead
+        // bluetoothd in the final error.
+        let sysfs_present = std::fs::read_dir("/sys/class/bluetooth")
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        let mut last_err: Option<String> = None;
+        for adapter in &adapters {
+            match bt_session(what, &bt_power_script(adapter, on)) {
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+            // Power-up is asynchronous on real radios.
+            for _ in 0..5 {
+                if bt_powered_now(adapter) == Some(on) {
+                    return Ok(if on { "Bluetooth on".into() }
+                              else { "Bluetooth off".into() });
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(200));
+            }
+        }
+        // Default-controller path (also the only path
+        // when `list` was empty but sysfs has an hci).
+        match bt_run(what, &["power", if on { "on" } else { "off" }]) {
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+        if bt_any_powered(&adapters, on) {
             return Ok(if on { "Bluetooth on".into() }
                       else { "Bluetooth off".into() });
         }
         // D-Bus fallback, one call per adapter.
         if exists("gdbus") {
-            let mut adapters: Vec<String> = Vec::new();
+            let mut hcis: Vec<String> = Vec::new();
             if let Ok(rd) = std::fs::read_dir("/sys/class/bluetooth") {
                 for e in rd.flatten() {
                     let n = e.file_name().to_string_lossy().to_string();
-                    if n.starts_with("hci") { adapters.push(n); }
+                    if n.starts_with("hci") { hcis.push(n); }
                 }
             }
-            adapters.sort();
-            for hci in &adapters {
+            hcis.sort();
+            for hci in &hcis {
                 let path = format!("/org/bluez/{}", hci);
                 let _ = run("gdbus", &[
                     "call", "--system", "--dest", "org.bluez",
@@ -2222,17 +2416,109 @@ pub mod hw {
                     if on { "<true>" } else { "<false>" },
                 ]);
             }
-            if bt_powered_now() == Some(on) {
-                return Ok(if on { "Bluetooth on".into() }
-                          else { "Bluetooth off".into() });
+            for _ in 0..5 {
+                if bt_any_powered(&adapters, on) {
+                    return Ok(if on { "Bluetooth on".into() }
+                              else { "Bluetooth off".into() });
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(200));
             }
         }
-        match first {
-            Err(e) => Err(e),
-            Ok(_) => Err(bt_error_human(what,
-                if on { "blocked" } else { "failed to" })),
+        Err(last_err.unwrap_or_else(|| bt_error_human(what,
+            if adapters.is_empty() && !sysfs_present {
+                "no controller"
+            } else if on { "blocked" } else { "failed to" })))
+    }
+
+    /// Is this string a MAC address in any spelling
+    /// BlueZ uses (AA:BB:…, AA-BB-…, AA_BB_…, bare hex)?
+    /// Pure.
+    pub fn is_mac_like(text: &str) -> bool {
+        let t = text.trim();
+        let hex: String = t.chars()
+            .filter(|c| *c != ':' && *c != '-' && *c != '_')
+            .collect();
+        hex.len() == 12
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && t.chars().all(|c| c.is_ascii_hexdigit()
+                || c == ':' || c == '-' || c == '_')
+    }
+
+    /// Human primary name for a Bluetooth device —
+    /// NEVER a MAC address (owner item 1: MACs in the
+    /// device list). BlueZ hands back the MAC as the
+    /// "name" for unnamed devices, sometimes dashed,
+    /// sometimes with the MAC appended to a real name.
+    /// Unnamed devices are named by kind when known
+    /// ("Bluetooth headphones"), else "Unknown device".
+    /// Pure.
+    pub fn bt_device_display_name(raw: &str, mac: &str, kind: &str)
+        -> String
+    {
+        // Drop any MAC-like token (the device's own or
+        // any other) from the name.
+        let kept: Vec<&str> = raw.split_whitespace()
+            .filter(|tok| !is_mac_like(tok.trim_matches(
+                |c| c == '(' || c == ')' || c == ',')))
+            .collect();
+        let name = kept.join(" ");
+        let name = name.trim().trim_matches(|c| c == '-' || c == '·')
+            .trim().to_string();
+        if !name.is_empty()
+            && !name.eq_ignore_ascii_case(mac)
+            && !is_mac_like(&name)
+        {
+            return name;
+        }
+        if kind.trim().is_empty() {
+            "Unknown device".to_string()
+        } else {
+            format!("Bluetooth {}", kind.trim().to_lowercase())
         }
     }
+
+    /// One device from a `bluetoothctl devices` line
+    /// plus its `bluetoothctl info` text. Alias (the
+    /// name a person gave it) wins over Name, which
+    /// wins over the list name. Pure — Settings and
+    /// core share this so the two lists cannot drift.
+    pub fn parse_bt_device(list_line: &str, info: &str)
+        -> Option<BtDevice>
+    {
+        let parts: Vec<&str> = list_line.splitn(3, ' ').collect();
+        if parts.len() < 3 || parts[0] != "Device" {
+            return None;
+        }
+        let mac = parts[1].trim().to_string();
+        if mac.is_empty() { return None; }
+        let field = |key: &str| -> String {
+            info.lines()
+                .find_map(|l| l.trim().strip_prefix(key))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
+        let kind = crate::names::bt_kind_friendly(&field("Icon:"));
+        let alias = field("Alias:");
+        let info_name = field("Name:");
+        let raw = if !alias.is_empty() && !is_mac_like(&alias) {
+            alias
+        } else if !info_name.is_empty() && !is_mac_like(&info_name) {
+            info_name
+        } else {
+            parts[2].trim().to_string()
+        };
+        Some(BtDevice {
+            name: bt_device_display_name(&raw, &mac, &kind),
+            mac,
+            connected: info.contains("Connected: yes"),
+            paired: info.contains("Paired: yes"),
+            kind,
+            trusted: info.contains("Trusted: yes"),
+            battery: parse_bt_battery(info),
+        })
+    }
+
     pub fn bt_devices() -> Vec<BtDevice> {
         let mut out = Vec::new();
         if let Ok(list) = run("bluetoothctl", &["devices"]) {
@@ -2240,28 +2526,11 @@ pub mod hw {
                 let parts: Vec<&str> = l.splitn(3, ' ').collect();
                 if parts.len() < 3 || parts[0] != "Device" { continue; }
                 let mac = parts[1].to_string();
-                let info = run("bluetoothctl", &["info", &mac]).unwrap_or_default();
-                // v0.0.228: unnamed devices arrive with the
-                // MAC as their "name" — never show that as
-                // the primary label; kind from Icon class.
-                let raw_name = parts[2].trim().to_string();
-                let name = if raw_name.is_empty()
-                    || raw_name.eq_ignore_ascii_case(&mac)
-                    || raw_name.replace('-', ":").eq_ignore_ascii_case(&mac)
-                {
-                    "Unknown device".to_string()
-                } else {
-                    raw_name
-                };
-                let kind = info.lines()
-                    .find_map(|l| l.trim().strip_prefix("Icon: "))
-                    .map(|i| crate::names::bt_kind_friendly(i))
+                let info = run("bluetoothctl", &["info", &mac])
                     .unwrap_or_default();
-                out.push(BtDevice { name, mac,
-                    connected: info.contains("Connected: yes"),
-                    paired: info.contains("Paired: yes"), kind,
-                    trusted: info.contains("Trusted: yes"),
-                    battery: parse_bt_battery(&info) });
+                if let Some(d) = parse_bt_device(l, &info) {
+                    out.push(d);
+                }
             }
         }
         out
@@ -2273,7 +2542,9 @@ pub mod hw {
         bt_run("Disconnecting", &["disconnect", mac])
     }
     pub fn bt_pair(mac: &str) -> Result<String, String> {
-        bt_run("Pairing", &["pair", mac])
+        // Pairing needs a registered agent in the same
+        // session, or BlueZ refuses authentication.
+        bt_session("Pairing", &format!("pair {}\nquit\n", mac))
     }
     /// Connect the way a person means it: an unpaired
     /// device pairs and is trusted first, then connects
@@ -2308,7 +2579,10 @@ pub mod hw {
     /// Timed discovery: blocks for `secs` (callers run
     /// this on a worker thread — Settings async dispatch).
     pub fn bt_scan(secs: u32) -> Result<String, String> {
-        run("bluetoothctl", &["--timeout", &secs.to_string(), "scan", "on"])
+        // Output-checked like every bt command: a scan
+        // with the radio off prints failure, exits 0.
+        bt_run("Scanning for devices",
+               &["--timeout", &secs.to_string(), "scan", "on"])
     }
     /// "Battery Percentage: 0x50 (80)" -> 80. Pure.
     pub fn parse_bt_battery(info: &str) -> Option<i32> {
@@ -2782,7 +3056,8 @@ pub mod hw {
 }
 pub use hw::{balance_from_channels, balance_volumes, bt_connect, bt_connect_full,
     bt_devices, bt_disconnect,
-    bt_forget, bt_pair, bt_scan, bt_set_discoverable, bt_set_pairable,
+    bt_device_display_name, bt_forget, bt_pair, bt_scan,
+    bt_set_discoverable, bt_set_pairable, parse_bt_device,
     bt_set_power, bt_set_trusted, brightness_pct, brightness_set,
     parse_bt_adapter, sound_apps, sound_devices, sound_input_muted,
     mic_device, sound_input_name, volume_glyph, volume_waves,
@@ -3901,6 +4176,51 @@ mod tests {
             "Controller 5C:F3:70:AA:10:01 markhor-demo\n\
              Controller 00:11:22:33:44:55 dongle\n"),
             vec!["5C:F3:70:AA:10:01", "00:11:22:33:44:55"]);
+        // Batch A: select-then-power in ONE session,
+        // rfkill parsing, human errors, MAC-free names.
+        assert_eq!(hw::bt_power_script("5C:F3:70:AA:10:01", true),
+                   "select 5C:F3:70:AA:10:01\npower on\nquit\n");
+        assert_eq!(hw::parse_rfkill_blocked(
+            "2: hci0: Bluetooth\n\tSoft blocked: yes\n\
+             \tHard blocked: no\n"), (true, false));
+        assert_eq!(hw::parse_rfkill_blocked(
+            "2: hci0: Bluetooth\n\tSoft blocked: no\n\
+             \tHard blocked: yes\n"), (false, true));
+        assert!(hw::bt_output_failed(
+            "Failed to connect: org.bluez.Error.NotReady"));
+        assert!(hw::bt_output_failed("No agent registered"));
+        let e = hw::bt_error_human("Turning Bluetooth on", "hard blocked");
+        assert!(e.contains("hardware"), "{e}");
+        let e = hw::bt_error_human("Turning Bluetooth on",
+            "Failed: Access denied");
+        assert!(!e.contains("Access denied"), "{e}");
+        assert!(hw::is_mac_like("41:42:0A:11:22:33"));
+        assert!(hw::is_mac_like("41-42-0A-11-22-33"));
+        assert!(hw::is_mac_like("41420A112233"));
+        assert!(!hw::is_mac_like("Alex Headphones"));
+        assert_eq!(hw::bt_device_display_name(
+            "41-42-0A-77-88-99", "41:42:0A:77:88:99", ""),
+            "Unknown device");
+        assert_eq!(hw::bt_device_display_name(
+            "41:42:0A:77:88:99", "41:42:0A:77:88:99", "Headphones"),
+            "Bluetooth headphones");
+        assert_eq!(hw::bt_device_display_name(
+            "Alex Headphones 41:42:0A:11:22:33",
+            "41:42:0A:11:22:33", "Headphones"),
+            "Alex Headphones");
+        let d = hw::parse_bt_device(
+            "Device 41:42:0A:77:88:99 41-42-0A-77-88-99",
+            "\tAlias: 41-42-0A-77-88-99\n\tPaired: no\n\
+             \tConnected: no\n\tIcon: audio-headphones\n").unwrap();
+        assert_eq!(d.name, "Bluetooth headphones");
+        assert!(!d.name.contains("41"));
+        let d = hw::parse_bt_device(
+            "Device 41:42:0A:11:22:33 WH-1000XM5",
+            "\tName: WH-1000XM5\n\tAlias: Alex Headphones\n\
+             \tPaired: yes\n\tConnected: yes\n\tTrusted: yes\n\
+             \tIcon: audio-headphones\n").unwrap();
+        assert_eq!(d.name, "Alex Headphones");
+        assert!(d.connected && d.paired && d.trusted);
         // Mic: a monitor default is replaced by the
         // first real source; a real default is kept.
         let short = "51\talsa_input.pci.analog-stereo\tmodule\t\
