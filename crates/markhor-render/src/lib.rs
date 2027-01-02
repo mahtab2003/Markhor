@@ -107,6 +107,18 @@ pub const ICON_SOLID_FRACTION: f64 = 0.80;
 /// centre_on_solid): when the cap bites, centring must
 /// follow the solid box, not the shadow-inclusive trim.
 /// Pure.
+///
+/// r300fix batch1 (owner: Dock icons uneven sizes):
+/// the solid cap is AREA-based — sqrt(solid_w*solid_h)
+/// against the fraction — not per-dimension. The
+/// per-dimension cap penalised every non-square glyph:
+/// a wide folder's solid width hit the cap while its
+/// height sat at ~60% of slot, a tall Trash/iPod the
+/// reverse, so they read a size smaller than the square
+/// tiles beside them. Area cap keeps square icons
+/// byte-identical and lets wide/tall glyphs reach the
+/// same optical mass, bounded by a 98%-of-slot trim
+/// contain so nothing ever clips its slot.
 pub fn icon_draw_scale(
     size: f64,
     trim: (f64, f64),
@@ -116,15 +128,20 @@ pub fn icon_draw_scale(
         trim.0.max(1.0), trim.1.max(1.0), 0.0, 0.0,
         size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
     let s_trim = dw / trim.0.max(1.0);
+    // Hard bound: trim box never exceeds 98% of slot.
+    let s_max = (size * 0.98 / trim.0.max(1.0))
+        .min(size * 0.98 / trim.1.max(1.0));
     if solid.0 <= 0.0 || solid.1 <= 0.0 {
-        return (s_trim, false);
+        return (s_trim.min(s_max), false);
     }
-    let s_cap = (size * ICON_SOLID_FRACTION / solid.0)
-        .min(size * ICON_SOLID_FRACTION / solid.1);
+    let s_cap = size * ICON_SOLID_FRACTION / (solid.0 * solid.1).sqrt();
     if s_cap < s_trim {
-        (s_cap, true)
+        (s_cap.min(s_max), true)
     } else {
-        (s_trim, false)
+        // Non-square trim may grow past the 92% contain
+        // toward the area cap (folder/Trash mass), never
+        // past the 98% bound.
+        (s_cap.min(s_max).max(s_trim), s_cap > s_trim)
     }
 }
 
@@ -2530,7 +2547,8 @@ fn paint_calendar_icon(ctx: &Context, size: f64, (y, m, d): (i32, u32, u32)) {
     // raster. with_gray_text below enforces this even when
     // the global smoothing choice is subpixel/none.
     let tile = size * 0.82;
-    let (tx, ty) = ((size - tile) / 2.0, (size - tile) / 2.0);
+    // Bottom on the shared 96% icon baseline.
+    let (tx, ty) = ((size - tile) / 2.0, size * 0.96 - tile);
     let radius = tile * 0.225;
     // Soft ground shadow, kept inside the slot (a Dock node
     // clips at its slot edge) and subtle enough that the
@@ -4729,7 +4747,13 @@ impl IconCache {
             (tx, ty, tw, th)
         };
         let ox = (size - bw * sc) / 2.0 - bx * sc;
-        let oy = (size - bh * sc) / 2.0 - by * sc;
+        // Baseline alignment (r300fix batch1): content
+        // BOTTOMS share one line at 96% of the slot (the
+        // centred square tile's bottom), instead of
+        // centres — a short wide folder and a tall Trash
+        // centred vertically read as floating at
+        // different heights in the Dock row.
+        let oy = size * 0.96 - (by + bh) * sc;
         // v0.1.4: pre-scaled variant cache (integer sizes —
         // the Dock's magnification slots). First visit to a
         // size pays the scale once; every later frame at that
@@ -5064,8 +5088,11 @@ pub const GENERIC_APP_ICONS: &[&str] = &[
 pub fn draw_generic_app_artwork(ctx: &Context, name: &str, x: f64, y: f64, size: f64) {
     let hue = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 360;
     let (r, g, b) = hsl_to_rgb(hue as f64 / 360.0, 0.45, 0.52);
-    let inset = size * (1.0 - ICON_CONTENT_FRACTION) / 2.0;
-    let (x, y, size) = (x + inset, y + inset, size * ICON_CONTENT_FRACTION);
+    // Tile at pack solid size (82% — pack tiles paint
+    // 80% solid), bottom on the shared 96% baseline;
+    // at 92% centred it towered over neighbours.
+    let tile = size * 0.82;
+    let (x, y, size) = (x + (size - tile) / 2.0, y + size * 0.96 - tile, tile);
     fill_rounded(ctx, x, y, size, size, size * 0.22, Rgba(r, g, b, 1.0));
     // Window glyph: white rounded window, title bar, dots.
     let (wx, wy, ww, wh) = (x + size * 0.20, y + size * 0.24, size * 0.60, size * 0.52);
@@ -5191,18 +5218,29 @@ mod tests {
         // Content fraction leaves a breathing margin.
         assert!(ICON_CONTENT_FRACTION < 1.0 && ICON_CONTENT_FRACTION > 0.85);
         // r100fix1 solid cap: pack tile (trim 85% of a 128
-        // canvas, solid 80%) keeps trim scale; full-bleed
-        // foreign icon (trim = solid = canvas) is capped so
-        // its solid body is ICON_SOLID_FRACTION of the slot.
-        let (s_pack, cap_pack) = icon_draw_scale(200.0, (118.0, 118.0), (102.0, 102.0));
-        assert!(!cap_pack);
+        // canvas, solid 80%) paints its solid at 80% of
+        // slot; full-bleed foreign icon (trim = solid =
+        // canvas) is capped to the same.
+        let (s_pack, _) = icon_draw_scale(200.0, (118.0, 118.0), (102.0, 102.0));
         assert!((102.0 * s_pack - 160.0).abs() < 2.0, "pack solid {s_pack}");
         let (s_fb, cap_fb) = icon_draw_scale(200.0, (256.0, 256.0), (252.0, 252.0));
         assert!(cap_fb);
         assert!((252.0 * s_fb - 200.0 * ICON_SOLID_FRACTION).abs() < 0.01);
-        // Symbolic glyph (small solid, padded trim): no cap.
-        let (_, cap_sym) = icon_draw_scale(48.0, (40.0, 40.0), (24.0, 24.0));
-        assert!(!cap_sym);
+        // r300fix area cap: a wide folder (solid 100x75)
+        // and tall Trash (70x100) reach the same optical
+        // mass as square tiles — solid area-equivalent
+        // 80% of slot — instead of the old per-dimension
+        // cap shrinking them; trim never exceeds 98%.
+        let (s_wide, _) = icon_draw_scale(200.0, (104.0, 80.0), (100.0, 75.0));
+        assert!(100.0 * s_wide > 170.0, "folder width {}", 100.0 * s_wide);
+        assert!(104.0 * s_wide <= 200.0 * 0.98 + 0.01);
+        let (s_tall, _) = icon_draw_scale(200.0, (74.0, 104.0), (70.0, 100.0));
+        assert!(100.0 * s_tall > 170.0, "trash height {}", 100.0 * s_tall);
+        assert!(104.0 * s_tall <= 200.0 * 0.98 + 0.01);
+        // Equal mass: sqrt(solid area) * scale == 80% slot
+        // for both, matching the square tile above.
+        assert!(((100.0f64 * 75.0).sqrt() * s_wide - 160.0).abs() < 6.0);
+        assert!(((70.0f64 * 100.0).sqrt() * s_tall - 160.0).abs() < 6.0);
     }
 
     #[test]

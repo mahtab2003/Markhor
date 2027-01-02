@@ -2794,10 +2794,22 @@ impl Wm {
                 }
             }
         }
-        // r100fix1: fullscreen stays BELOW the panel (see
-        // fullscreen_geometry) and the shell bars stay
-        // above it: raise non-client strut windows (panel,
-        // Dock) over framed clients.
+        // r300fix batch1 (owner hardware verdict: Player
+        // fullscreen was not true fullscreen — the top
+        // panel stayed visible): a fullscreen client on
+        // this Place covers the shell bars. The shell
+        // raise below is skipped while one is up and the
+        // fullscreen frame is raised over panel/Dock
+        // instead (Dock still self-hides/reveals on its
+        // edge; Markpad-class ABOVE windows raised above
+        // stay reachable, dialogs below stay topmost).
+        let fullscreen_frames: Vec<Window> = self.stacking.iter()
+            .filter_map(|w| self.clients.get(w))
+            .filter(|c| c.fullscreen && !c.minimised
+                && c.desktop == self.current_desktop)
+            .map(|c| c.frame)
+            .collect();
+        if fullscreen_frames.is_empty() {
         if let Ok(tree) = self.conn.query_tree(self.root) {
             if let Ok(reply) = tree.reply() {
                 for w in reply.children {
@@ -2816,6 +2828,11 @@ impl Wm {
                     }
                 }
             }
+        }
+        }
+        for frame in fullscreen_frames {
+            let _ = self.conn.configure_window(
+                frame, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
         if let Some(w) = self.confirm_logout {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -3459,13 +3476,10 @@ impl Wm {
             // did on every call. Node rasters stay cached.
             self.draw_frame_forced(win);
             self.sync_grips(win);
-            // v0.0.180 (owner: Dock unresponsive on
-            // full-screen apps): layout is the
-            // maximise/fullscreen/tile path and it
-            // never re-raised _NET_WM_STATE_ABOVE
-            // shell windows, so the fullscreen frame
-            // buried the Dock. Same guarantee as
-            // focus(): shell stays above clients.
+            // Restack guarantee as focus():
+            // raise_above_windows keeps the shell above
+            // normal clients, and a true-fullscreen
+            // frame above the shell (r300fix batch1).
             self.raise_above_windows();
             self.save_geo(&c);
             let _ = self.conn.flush();
@@ -3796,25 +3810,15 @@ impl Wm {
         }
     }
 
-    /// r100fix1: fullscreen geometry — monitor minus the
-    /// panel edges (top/side struts), so the menu bar
-    /// always stays visible above a fullscreen app.
+    /// r300fix batch1: TRUE fullscreen — the whole
+    /// monitor, panel/Dock covered (raise_above_windows
+    /// stacks the frame over the shell). Supersedes the
+    /// r100fix1 below-panel geometry: the owner's r300
+    /// hardware verdict is that fullscreen must be
+    /// fullscreen (QuickTime/macOS behaviour).
     fn fullscreen_geometry(&self, c: &Client) -> (i32, i32, u32, u32) {
         let mon = self.monitor_for_client(c);
-        let (sw, _sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let insets = match self.strut_insets() {
-            Some((l, r, t, _b)) => (
-                if mon.x <= 0 { (l - mon.x).max(0) } else { 0 },
-                if mon.right() >= sw as i32 {
-                    (r - (sw as i32 - mon.right())).max(0)
-                } else { 0 },
-                if mon.y <= 0 { (t - mon.y).max(0) } else { 0 },
-            ),
-            None => (0, 0, if mon.primary {
-                self.theme.metrics.panel_height
-            } else { 0 }),
-        };
-        wmcore::fullscreen_rect((mon.x, mon.y, mon.w, mon.h), insets)
+        wmcore::fullscreen_rect((mon.x, mon.y, mon.w, mon.h), (0, 0, 0))
     }
 
     fn set_fullscreen(&mut self, win: Window, on: bool) {
@@ -3822,16 +3826,15 @@ impl Wm {
         let from = (c.x, c.y - self.tb_for(&c), c.w, c.h + self.tb_for(&c) as u32);
         if on && !c.fullscreen {
             c.restore.enter_fullscreen((c.x, c.y, c.w, c.h));
-            // r100fix1: fullscreen below the panel (owner:
-            // fullscreen overriding the top panel). CSD
-            // shadow margin offset so the visible window
-            // fills the fullscreen rect exactly.
+            // True fullscreen (whole monitor). CSD shadow
+            // margin offset so the visible window fills
+            // the fullscreen rect exactly.
             let (fx, fy, fw, fh) = self.fullscreen_geometry(&c);
             let (el, er, et, eb) = if c.csd { c.gtk_extents } else { (0, 0, 0, 0) };
             c.x = fx - el; c.y = fy - et;
             c.w = (fw as i32 + el + er).max(1) as u32;
             c.h = (fh as i32 + et + eb).max(1) as u32; c.tiled = None;
-            println!("FULLSCREEN_BELOW_PANEL win={:#x} x={} y={} w={} h={}",
+            println!("FULLSCREEN_TRUE win={:#x} x={} y={} w={} h={}",
                      win, fx, fy, fw, fh);
             c.fullscreen = true;
         } else if !on && c.fullscreen {

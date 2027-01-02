@@ -54,6 +54,15 @@ fn kb_step(separators: &[bool], cur: Option<usize>, delta: i32) -> Option<usize>
 /// slot at CARD_INSET+padding) left the last slot — Trash —
 /// flush against the card's right edge (0 px inset vs 8 px on
 /// the left), which read as Trash crowding the separator.
+/// End padding inside the card. With magnification on,
+/// the edge icons grow to ~1.6x and the resting 8 px
+/// (CARD_INSET + dock_padding) read as clipped/not-inside
+/// against the card's rounded corners (owner r300
+/// verdict); macOS keeps a generous end inset. Pure.
+fn dock_end_padding(padding: i32, magnification: bool) -> i32 {
+    padding.max(0) + if magnification { 7 } else { 0 }
+}
+
 fn dock_geometry(padding: i32, gap: i32, widths: &[i32]) -> (i32, Vec<(i32, i32)>) {
     let content: i32 = widths.iter().sum::<i32>()
         + gap * (widths.len().saturating_sub(1) as i32);
@@ -156,7 +165,11 @@ fn protruding_icon_rects(
         }
         let iy = dock_icon_top(height, mg, base, sz, dot_row);
         if iy < cy {
-            out.push((cx, iy, sz, sz));
+            // Expand 3 px: icon art + its soft shadow sit
+            // inside the slot, and a shape exactly on the
+            // slot edge clipped magnified edge icons
+            // (owner r300 verdict).
+            out.push((cx - 3, iy - 3, sz + 6, sz + 6));
         }
     }
     out
@@ -167,7 +180,12 @@ fn protruding_icon_rects(
 /// part — the two must agree or shaped-but-unpainted pixels
 /// render black on the bare server.
 fn icon_shape_radius(sz: i32) -> i32 {
-    (sz / 4).max(4)
+    // Was sz/4: the BOUNDING shape's rounded corners
+    // cut into square-ish icon art (Finder face) at
+    // magnification — the visible "clipped edge icon".
+    // The shape only needs to not be a hard rectangle;
+    // the art carries its own corners.
+    (sz / 10).clamp(4, 8)
 }
 
 /// v0.1.4 pure: magnification target size for one icon.
@@ -255,6 +273,17 @@ fn force_quit_pgid(pid: i32, pgid: i32, self_pid: i32, self_pgid: i32) -> Option
 /// v0.1.4 pure: launch-bounce lift (px above resting) at
 /// `elapsed_ms`. One period = up and back (sin), amplitude
 /// decays gently per bounce; 0 when intensity/period is 0.
+/// When a launch bounce ends (pure): the app running
+/// ends it only after TWO full periods — a fast
+/// first-party app maps in <200 ms, before the first
+/// lift peaks at half a period, so the icon visibly
+/// never moved (owner r300: "opening icons stick /
+/// don't jump"). The cap still stops a failed launch.
+fn bounce_should_end(elapsed_ms: u64, period_ms: u64, running: bool) -> bool {
+    let cap = (period_ms.max(1) * 6).min(5000);
+    elapsed_ms > cap || (running && elapsed_ms >= period_ms.max(1) * 2)
+}
+
 fn bounce_lift(elapsed_ms: f64, period_ms: u64, base: i32, intensity: f64) -> f64 {
     if period_ms == 0 || intensity <= 0.0 || elapsed_ms < 0.0 {
         return 0.0;
@@ -1390,7 +1419,7 @@ impl Dock {
         let seps = self.items.iter().filter(|i| i.separator).count();
         let reserve = if self.cfg.magnification { (m.dock_magnification * 0.25).clamp(0.0, 0.2) } else { 0.0 };
         fitted_icon_size(configured, self.items.len() - seps, seps,
-            m.dock_padding, m.dock_gap, along - 16, reserve)
+            dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, along - 16, reserve)
     }
 
     fn rebuild_items(&mut self) {
@@ -1747,7 +1776,7 @@ impl Dock {
         let base = self.base_icon();
         let widths: Vec<i32> = self.items.iter()
             .map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
-        let (resting_w, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+        let (resting_w, slots) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &widths);
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         let along_screen = if self.vertical() { sh } else { sw } as i32;
         let pointer_rest = if self.pointer_root_x >= 0 {
@@ -1795,15 +1824,16 @@ impl Dock {
         let (v, settled) = approach(self.slide, slide_target, salpha, 0.002);
         self.slide = v;
         moving |= !settled;
-        // Bounce ends when the app is running, or capped
-        // (6 periods / 5 s: a failed launch must not bounce
-        // forever).
+        // Bounce ends when the app is running (after a
+        // two-period minimum so a fast launch still
+        // visibly jumps), or capped (6 periods / 5 s: a
+        // failed launch must not bounce forever).
         if let Some((id, at)) = &self.bounce {
             let running = self.items.iter().any(|i| &i.id == id && i.running);
-            let cap = (m.scaled_ms(m.dock_bounce_ms).max(1) * 6).min(5000);
             // Launching state survives animations-off: the
             // indicator dot is the feedback then.
-            if running || at.elapsed().as_millis() as u64 > cap {
+            if bounce_should_end(at.elapsed().as_millis() as u64,
+                                 m.scaled_ms(m.dock_bounce_ms), running) {
                 self.bounce = None;
                 self.dirty = true;
             } else {
@@ -1990,7 +2020,7 @@ impl Dock {
             .enumerate()
             .map(|(i, it)| if it.separator { SEP_SLOT_W } else { self.item_size(i, &widths) })
             .collect();
-        let (total, _) = dock_geometry(m.dock_padding, m.dock_gap, &sizes);
+        let (total, _) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &sizes);
         let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
         (total, height, widths)
     }
@@ -2041,7 +2071,7 @@ impl Dock {
             .enumerate()
             .map(|(i, it)| if it.separator { SEP_SLOT_W } else { self.item_size(i, &widths) })
             .collect();
-        let (_, slots) = dock_geometry(m.dock_padding, m.dock_gap, &sizes);
+        let (_, slots) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &sizes);
         self.hits.clear();
         for (i, &(cx, slot_w)) in slots.iter().enumerate() {
             self.hits.push((cx, slot_w, i));
@@ -2067,10 +2097,10 @@ impl Dock {
                 if off <= 0 { continue; }
                 let (cx, sz) = slots[i];
                 let iy = dock_icon_top(height, mg, base_icon, sz, m.dock_dot_row_height) - off;
-                if iy < card_y && !icon_rects.iter().any(|r| r.0 == cx) {
-                    icon_rects.push((cx, iy, sz, sz));
-                } else if let Some(r) = icon_rects.iter_mut().find(|r| r.0 == cx) {
-                    r.1 = r.1.min(iy);
+                if iy < card_y && !icon_rects.iter().any(|r| r.0 == cx - 3) {
+                    icon_rects.push((cx - 3, iy - 3, sz + 6, sz + 6));
+                } else if let Some(r) = icon_rects.iter_mut().find(|r| r.0 == cx - 3) {
+                    r.1 = r.1.min(iy - 3);
                 }
             }
         }
@@ -2087,7 +2117,7 @@ impl Dock {
         // click-through; BOUNDING likewise (nothing unpainted
         // is ever shaped in).
         let fixed_inner = {
-            let (resting_w, rslots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+            let (resting_w, rslots) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &widths);
             let mut widest = resting_w;
             if self.cfg.magnification {
                 for (i, it) in self.items.iter().enumerate() {
@@ -2099,7 +2129,7 @@ impl Dock {
                                 (rslots[j].0 + rslots[j].1 / 2) as f64).round() as i32
                         }
                     }).collect();
-                    widest = widest.max(dock_geometry(m.dock_padding, m.dock_gap, &sizes).0);
+                    widest = widest.max(dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &sizes).0);
                 }
                 widest += base_icon / 2; // interpolation overshoot buffer
             }
@@ -2756,7 +2786,8 @@ impl Dock {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (sw, sh, &self.cfg.position, self.base_icon(),
              self.theme.metrics.dock_padding, self.theme.metrics.dock_gap,
-             self.theme.metrics.dock_bottom_margin, self.margin()).hash(&mut h);
+             self.theme.metrics.dock_bottom_margin, self.margin(),
+             self.cfg.magnification).hash(&mut h);
             for i in &self.items {
                 (&i.id, &i.label, &i.exec, i.running_win, i.separator).hash(&mut h);
                 if let Some(e) = &i.entry {
@@ -2772,7 +2803,7 @@ impl Dock {
         let m = &self.theme.metrics;
         let base = self.base_icon();
         let widths: Vec<i32> = self.items.iter().map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
-        let (total, slots) = dock_geometry(m.dock_padding, m.dock_gap, &widths);
+        let (total, slots) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &widths);
         let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
         let mg = self.margin();
         // Resting icon rect per edge (shown position even
@@ -3007,15 +3038,24 @@ impl Dock {
         let thick = self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height;
         let edge = m.spacing_xs.max(0);
         let gap = m.spacing_sm.max(0);
+        // The label must clear the MAGNIFIED icon, not
+        // the resting card: it sat on the protruding
+        // icon's top (owner r300 screenshot class).
+        // Protrusion = current largest icon over base
+        // (the hovered one is the largest by construction).
+        let protrusion = if self.cfg.magnification {
+            (0..self.items.len()).map(|i| self.display_size(i))
+                .max().unwrap_or(self.base_icon()) - self.base_icon()
+        } else { 0 }.max(0);
         let (label_x, y) = match self.pos() {
             "top" => ((center_x_root - w / 2).clamp(edge, (sw as i32 - w - edge).max(edge)),
-                      thick + m.dock_bottom_margin + gap),
-            "left" => (thick + m.dock_bottom_margin + gap,
+                      thick + protrusion + m.dock_bottom_margin + gap),
+            "left" => (thick + protrusion + m.dock_bottom_margin + gap,
                        (center_x_root - h / 2).clamp(edge, (sh as i32 - h - edge).max(edge))),
-            "right" => (sw as i32 - thick - m.dock_bottom_margin - w - gap,
+            "right" => (sw as i32 - thick - protrusion - m.dock_bottom_margin - w - gap,
                         (center_x_root - h / 2).clamp(edge, (sh as i32 - h - edge).max(edge))),
             _ => ((center_x_root - w / 2).clamp(edge, (sw as i32 - w - edge).max(edge)),
-                  sh as i32 - thick - m.dock_bottom_margin - h - gap),
+                  sh as i32 - thick - protrusion - m.dock_bottom_margin - h - gap),
         };
         let win = match self.label_win {
             Some(win) => win,
@@ -3972,6 +4012,12 @@ impl Dock {
                 &item.categories,
             ));
             if !markhor_core::apps::launch(exec) {
+                // Failed launch: stop bouncing at once
+                // (the entry branch already did; this one
+                // bounced to the cap over the error toast).
+                self.bounce = None;
+                self.dirty = true;
+                self.draw();
                 markhor_core::log("markhor-dock", &format!("LAUNCH_FAIL app={} exec={:?}", item.label, exec));
                 let why = if exec.first().map(|b| !markhor_core::apps::exe_exists(b)).unwrap_or(false) {
                     format!("{} is not installed on this system", exec[0])
@@ -5171,12 +5217,34 @@ mod tests {
         let slots = vec![(12, 54), (74, 81), (163, SEP_SLOT_W), (184, 60)];
         let seps = vec![false, false, true, false];
         let rects = protruding_icon_rects(&slots, &seps, 80, 0, 54, 10);
-        // 81px icon: top -16 protrudes. 60px: top 5,
+        // 81px icon: top -16 protrudes (rect expanded
+        // 3 px so art/shadow never clips). 60px: top 5,
         // inside the card. Resting 54: top 11, inside.
-        assert_eq!(rects, vec![(74, -16, 81, 81)]);
+        assert_eq!(rects, vec![(71, -19, 87, 87)]);
         // No magnification => no rects (card-only shape).
         let flat = vec![(12, 54), (74, 54)];
         assert!(protruding_icon_rects(&flat, &[false, false], 80, 0, 54, 10).is_empty());
+    }
+
+    #[test]
+    fn bounce_minimum_and_end_padding() {
+        // Fast app (running at 150 ms) still bounces two
+        // full 600 ms periods; slow app ends on running
+        // after that; failed launch caps at 6 periods.
+        assert!(!bounce_should_end(150, 600, true));
+        assert!(!bounce_should_end(1199, 600, true));
+        assert!(bounce_should_end(1200, 600, true));
+        assert!(!bounce_should_end(3000, 600, false));
+        assert!(bounce_should_end(3601, 600, false));
+        // Magnification end inset keeps edge icons inside
+        // the card; resting geometry unchanged when off.
+        assert_eq!(dock_end_padding(4, false), 4);
+        assert_eq!(dock_end_padding(4, true), 11);
+        let (total, slots) = dock_geometry(dock_end_padding(4, true), 4, &[77, 48]);
+        assert_eq!(slots[0].0, CARD_INSET + 11);
+        assert_eq!(total - (slots[1].0 + slots[1].1), CARD_INSET + 11);
+        // Shape corners never cut square icon art.
+        assert!(icon_shape_radius(81) <= 8);
     }
 
     #[test]

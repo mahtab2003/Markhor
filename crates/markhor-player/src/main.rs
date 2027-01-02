@@ -182,9 +182,67 @@ fn store_path() -> std::path::PathBuf {
     markhor_core::data_dir().join("player.json")
 }
 
+/// Normalise a source as it enters Player (r300fix
+/// batch1): file:// URIs (Files/other apps hand these
+/// over, and older recents may store them) become plain
+/// paths — percent-decoded — so the missing-file check,
+/// ffprobe and both backends all see one form; a leading
+/// ~/ expands. http(s) URLs pass through untouched.
+/// Pure apart from the HOME lookup for ~/.
+fn normalize_source(src: &str) -> String {
+    let src = src.trim();
+    if let Some(rest) = src.strip_prefix("file://") {
+        let path = if let Some(p) = rest.strip_prefix("localhost") {
+            p
+        } else if rest.starts_with('/') {
+            rest
+        } else {
+            // file://host/path — only local paths are
+            // playable here; keep the path part.
+            match rest.find('/') {
+                Some(i) => &rest[i..],
+                None => rest,
+            }
+        };
+        return percent_decode(path);
+    }
+    if let Some(rest) = src.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    src.to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn load_store() -> Store {
     let v = markhor_appkit::load_json(&store_path());
-    let arr = |k: &str| v.get(k).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let arr = |k: &str| v.get(k).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(normalize_source)).collect()).unwrap_or_default();
     Store {
         recents: arr("recents"),
         playlist: arr("playlist"),
@@ -988,12 +1046,22 @@ fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics,
     let stage_x = if chrome { 24.min(w) } else { 0 };
     let stage_y = if chrome { 52 + player_d(m) * 2 } else { 0 }; // R89 one header row
     let stage_w = (w - if chrome { 48 } else { 0 }).max(0);
-    let status_h = if chrome { 34 } else { 20 };
+    // r300fix batch1: fullscreen/PiP have NO status
+    // strip — it stayed painted under the video while
+    // the transport bar auto-hid, so fullscreen never
+    // read as fullscreen (owner hardware verdict).
+    let status_h = if chrome { 34 } else { 0 };
     let lists_h = if chrome && show_lists { 168 } else { 0 };
     let stage_h = (h - stage_y - lists_h - status_h).max(80);
     let bar_h = bh + 64 + if trim { bh + 8 } else { 0 };
-    let bar_x = (stage_x + 16).min(w);
-    let bar_w = (stage_w - 32).max(0).min((w - bar_x).max(0));
+    // Fullscreen bar is a centred QuickTime-width pill
+    // floating over the video, not a full-width strip.
+    let bar_w = if chrome {
+        (stage_w - 32).max(0)
+    } else {
+        (stage_w - 32).max(0).min(880)
+    };
+    let bar_x = (stage_x + (stage_w - bar_w) / 2).clamp(0, w);
     let bar_y = (stage_y + stage_h - bar_h - 12).max(stage_y);
     Layout {
         stage_x, stage_y, stage_w, stage_h,
@@ -1006,11 +1074,19 @@ fn player_layout(w: i32, h: i32, m: &markhor_theme::Metrics,
     }
 }
 
-/// Rect the backend video child window occupies: the
-/// stage above the floating-bar reserve.
+/// Rect the backend video child window occupies.
+/// Windowed: the stage above the floating-bar reserve
+/// (bar never covers video). Fullscreen/PiP: the WHOLE
+/// stage — the bar floats over the video and auto-hides,
+/// so reserving its strip left a permanent black band
+/// and shrank the picture (r300fix batch1).
 fn video_rect(l: &Layout) -> (i32, i32, i32, i32) {
-    (l.stage_x, l.stage_y, l.stage_w,
-     (l.stage_h - l.bar_h - 24).max(40))
+    if l.chrome {
+        (l.stage_x, l.stage_y, l.stage_w,
+         (l.stage_h - l.bar_h - 24).max(40))
+    } else {
+        (l.stage_x, l.stage_y, l.stage_w, l.stage_h.max(40))
+    }
 }
 
 /// Seek track inside the floating bar: elapsed label
@@ -1275,8 +1351,10 @@ fn bounded_row(w: i32, start: i32, right_cap: i32, natural: &[i32],
 /// icon buttons (speed carries its value as text).
 fn bar_geom(l: &Layout, m: &markhor_theme::Metrics) -> RowGeom {
     let d = player_d(m);
-    let natural = [40, 52, 40, 40, 56 + d * 4, 44, 44, 52 + d * 4, 40,
-                   110, 40, 44, 44];
+    // Aspect segment fits "Original" whole (it painted
+    // "Origi…" at 52 px — r300fix batch1 screenshot).
+    let natural = [40, 52, 40, 40, 56 + d * 4, 44, 44, 76 + d * 4, 40,
+                   90, 40, 44, 44];
     let start = (l.bar_x + 12).min(l.bar_x + l.bar_w);
     let right = (l.bar_x + l.bar_w - 12).max(start).min(l.bar_x + l.bar_w);
     let mut ws = markhor_appkit::bounded_button_row_gap(&natural, right - start, 8, m);
@@ -1496,6 +1574,14 @@ struct Player {
     /// and wheel to this app (never to the backend).
     video_win: x11rb::protocol::xproto::Window,
     overlay_win: x11rb::protocol::xproto::Window,
+    /// ARGB child carrying the floating control bar in
+    /// fullscreen/PiP, above the video child (the parent
+    /// painting sits UNDER the video, so a parent-painted
+    /// bar was covered by the picture — r300fix batch1).
+    bar_win: x11rb::protocol::xproto::Window,
+    /// True while draw_body paints into bar_win's surface
+    /// (bar + indicator only, transparent elsewhere).
+    painting_bar: bool,
     /// ffplay's adopted window (child of video_win), once
     /// reparented; mpv creates its own under video_win.
     embedded: Option<x11rb::protocol::xproto::Window>,
@@ -1530,6 +1616,8 @@ struct Player {
     indicator: Option<(String, std::time::Instant)>,
     last_pointer: std::time::Instant,
     bar_was_visible: bool,
+    /// XFixes cursor currently hidden (fullscreen idle).
+    cursor_hidden: bool,
     trim_mode: bool,
     trim_in: Option<f64>,
     trim_out: Option<f64>,
@@ -1630,6 +1718,15 @@ impl Player {
         column_geometry(self.w, self.h, self.theme.metrics.list_row_height, self.layout().lists_y)
     }
 
+    /// Geometry of the floating-bar child window: the
+    /// bar pill plus 56 px above it for the seek
+    /// indicator. Window coordinates.
+    fn bar_window_rect(&self) -> (i32, i32, i32, i32) {
+        let l = self.layout();
+        let top = (l.bar_y - 56).max(0);
+        (l.bar_x, top, l.bar_w, l.bar_y + l.bar_h - top)
+    }
+
     /// Place/map the stage child windows for the current
     /// layout and playback state. The stage is mapped only
     /// while a backend is running (its video fills it);
@@ -1644,6 +1741,35 @@ impl Player {
             .width(vw.max(1) as u32).height(vh.max(1) as u32);
         let _ = self.conn.configure_window(self.video_win, &aux);
         let _ = self.conn.configure_window(self.overlay_win, &aux);
+        // Floating bar child (fullscreen/PiP only): the
+        // bar + seek indicator float OVER the video, so
+        // they live in their own ARGB child above the
+        // overlay. Windowed, the parent paints the bar
+        // below the video reserve as before.
+        let l = self.layout();
+        let show_bar = !l.chrome && self.bar_visible()
+            && self.source.is_some()
+            && self.panel.is_none() && !self.url_modal;
+        if show_bar {
+            let (bx, by, bw, bh) = self.bar_window_rect();
+            let _ = self.conn.configure_window(self.bar_win,
+                &ConfigureWindowAux::new().x(bx).y(by)
+                    .width(bw.max(1) as u32).height(bh.max(1) as u32));
+            let root = self.conn.setup().roots[0].root;
+            if markhor_x11::comp_off(&self.conn, root) {
+                // No alpha without a compositor: shape to
+                // the pill so corners show video, not black.
+                markhor_render::shape_window_rounded(&self.conn, self.bar_win,
+                    0, l.bar_y - by, bw, l.bar_h, 16.0);
+            } else {
+                markhor_render::clear_window_shape(&self.conn, self.bar_win);
+            }
+            let _ = self.conn.map_window(self.bar_win);
+            let _ = self.conn.configure_window(self.bar_win,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE));
+        } else {
+            let _ = self.conn.unmap_window(self.bar_win);
+        }
         if let Some(ew) = self.embedded {
             let _ = self.conn.configure_window(ew, &ConfigureWindowAux::new()
                 .x(0).y(0)
@@ -1900,6 +2026,10 @@ impl Player {
         }
         println!("PLAYER_FULLSCREEN on={} wm={}", on, has_wm);
         self.status = if on { "Fullscreen — Esc or F to exit".into() } else { "Fullscreen off".into() };
+        // Controls show on entry, then auto-hide on the
+        // normal 3 s pointer-idle clock.
+        self.last_pointer = std::time::Instant::now();
+        self.sync_cursor();
         self.sync_stage_windows();
         self.draw();
     }
@@ -1907,11 +2037,44 @@ impl Player {
     fn bar_visible(&self) -> bool {
         // Windowed (chrome) the transport bar is always
         // there, VLC-style; only fullscreen/PiP auto-hide
-        // it after 3 s without pointer movement.
+        // it after 3 s without pointer movement. Any
+        // pointer motion/click refreshes last_pointer
+        // (overlay selects POINTER_MOTION too — motion
+        // over the video itself must count, r300fix).
+        // Nothing loaded: no bar at all (QuickTime) —
+        // a full row of disabled-grey controls over the
+        // empty state was the r300 verdict look.
+        if self.source.is_none() {
+            return false;
+        }
         self.layout().chrome
             || self.child.is_none() || self.paused || self.seek_drag.is_some()
             || self.trim_mode || self.stalled
             || self.last_pointer.elapsed() < std::time::Duration::from_secs(3)
+    }
+
+    /// Hide the pointer with the controls in fullscreen
+    /// (QuickTime behaviour), show it again the moment
+    /// controls return. XFixes hide/show is per-window
+    /// and counted, so only flip on a real change.
+    fn sync_cursor(&mut self) {
+        let want_hidden = self.fullscreen && self.child.is_some()
+            && !self.paused && !self.bar_visible();
+        if want_hidden == self.cursor_hidden {
+            return;
+        }
+        self.cursor_hidden = want_hidden;
+        use x11rb::protocol::xfixes::ConnectionExt as _;
+        let _ = self.conn.xfixes_query_version(5, 0);
+        for win in [self.win, self.overlay_win] {
+            if want_hidden {
+                let _ = self.conn.xfixes_hide_cursor(win);
+            } else {
+                let _ = self.conn.xfixes_show_cursor(win);
+            }
+        }
+        println!("PLAYER_CURSOR hidden={}", want_hidden);
+        let _ = self.conn.flush();
     }
 
     fn show_indicator(&mut self, text: String) {
@@ -2138,6 +2301,11 @@ impl Player {
     }
 
     fn open_source(&mut self, src: &str, autoplay: bool) {
+        // One canonical form for every entry path
+        // (argv, panel, drop, Recent/Up Next click,
+        // typed path/URL): file:// and ~/ resolved here.
+        let normalized = normalize_source(src);
+        let src = normalized.as_str();
         // Remember where the previous source stopped.
         if self.source.as_deref() != Some(src) {
             self.remember_position();
@@ -2698,6 +2866,30 @@ impl Player {
         });
         scene.frame_present_changed_finish(&self.conn, self.win, w, h, m.repaint_block_px, &mut stats);
         self.scene = scene;
+        // Fullscreen/PiP floating bar: repaint the bar
+        // child (bar + indicator only, transparent
+        // elsewhere) so it composites over the video.
+        let l = self.layout();
+        if !l.chrome && self.bar_visible() && self.source.is_some()
+            && self.panel.is_none() && !self.url_modal {
+            let (bx, by, bw, bh) = self.bar_window_rect();
+            if bw > 0 && bh > 0 {
+                let mut surf = markhor_render::new_surface(bw, bh);
+                {
+                    let ctx = cairo::Context::new(&surf).unwrap();
+                    let mut fo = cairo::FontOptions::new().unwrap();
+                    fo.set_antialias(cairo::Antialias::Gray);
+                    ctx.set_font_options(&fo);
+                    ctx.translate(-bx as f64, -by as f64);
+                    self.painting_bar = true;
+                    self.draw_body(ctx, m.clone(), t.clone());
+                    self.painting_bar = false;
+                }
+                surf.flush();
+                markhor_render::present(&self.conn, self.bar_win, &mut surf, 0, 0);
+                let _ = self.conn.flush();
+            }
+        }
     }
 
     /// Paint one scene node: run the original full-body
@@ -2839,15 +3031,28 @@ impl Player {
             // ---- Stage backdrop (backend child covers the
             // video rect while playing; audio-only paints
             // the artwork view here) ----
-            // R64: stage is always dark (QuickTime/VLC);
-            // the empty stage painted theme surface —
-            // white in light mode, read as a blank/broken
-            // window, not a video stage.
-            ctx.set_source_rgb(0.05, 0.05, 0.07);
-            ctx.rectangle(l.stage_x as f64, l.stage_y as f64, l.stage_w as f64, l.stage_h as f64);
-            let _ = ctx.fill();
+            // With media loaded the stage is dark
+            // (QuickTime/VLC). With NOTHING loaded it is a
+            // calm theme surface like Weather's empty
+            // state (owner quality bar, r300fix batch1) —
+            // a black void + big blue button read broken.
+            if self.painting_bar {
+                // Bar child surface stays transparent
+                // outside the pill/indicator.
+            } else if self.source.is_none() && l.chrome {
+                markhor_render::fill_rounded(&ctx, l.stage_x as f64, l.stage_y as f64,
+                    l.stage_w as f64, l.stage_h as f64, m.radius_md,
+                    t.colors.c(&t.colors.surface).with_alpha(0.55));
+                markhor_render::stroke_rounded(&ctx, l.stage_x as f64 + 0.5, l.stage_y as f64 + 0.5,
+                    l.stage_w as f64 - 1.0, l.stage_h as f64 - 1.0, m.radius_md,
+                    t.colors.c(&t.colors.border).with_alpha(0.5), 1.0);
+            } else {
+                ctx.set_source_rgb(0.05, 0.05, 0.07);
+                ctx.rectangle(l.stage_x as f64, l.stage_y as f64, l.stage_w as f64, l.stage_h as f64);
+                let _ = ctx.fill();
+            }
             let (vx, vy, vw, vh) = video_rect(&l);
-            if self.source.is_some() && !self.media.has_video {
+            if !self.painting_bar && self.source.is_some() && !self.media.has_video {
                 // Artwork audio view: cover art contain-fit,
                 // title / artist / album under it.
                 let art_size = (vh - 96).clamp(80, 300);
@@ -2892,38 +3097,81 @@ impl Player {
                         markhor_render::Weight::Normal,
                         markhor_theme::Rgba(0.75, 0.75, 0.8, 1.0), &sub, true);
                 }
-            } else if self.child.is_none() {
+            } else if !self.painting_bar && self.child.is_none() {
                 if self.source.is_none() && l.chrome {
-                    // Fitted above the transport bar: at
-                    // font_size 20 on 1024x600 the full
-                    // block is taller than the stage above
-                    // the bar and the title sat behind it
-                    // (round-6 capture).
-                    // R64 bespoke dark-stage empty state:
-                    // light ink, honest hint (lists are
-                    // hidden until Up Next — no "Recent
-                    // below"), one obvious primary action
-                    // centred where the video will be.
-                    let cy = (l.stage_y + (l.bar_y - l.stage_y) / 2).max(l.stage_y + 70);
+                    // Weather-quality empty state (owner
+                    // bar, r300fix batch1): shared
+                    // empty_state_w — one icon, one calm
+                    // heading, one muted hint — and SUBTLE
+                    // outlined actions, never a big blue
+                    // primary button. No transport bar
+                    // either (bar_visible is false with no
+                    // source): nothing here is disabled-grey.
+                    let cy = l.stage_y as f64 + l.stage_h as f64 / 2.0 - 56.0;
+                    let below = markhor_appkit::empty_state_w(&ctx, &mut self.icons,
+                        "multimedia-video-player",
+                        "No video open",
+                        "Open a video file, drop one here, or pick a title from Up Next.",
+                        eg.cx as f64, cy, eg.w as f64, &m, &t);
+                    let by = below as i32 + m.spacing_lg;
+                    if by + m.button_height.max(20) <= l.stage_y + l.stage_h - 8 {
+                        let bw = 132;
+                        markhor_appkit::button_state(&ctx, &mut self.hits,
+                            eg.cx - bw - 6, by, bw, "Open File\u{2026}", false, "open:file",
+                            markhor_appkit::ControlState { hovered: st("open:file", &self.tracker, &hovered_action).0, pressed: st("open:file", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
+                        markhor_appkit::button_state(&ctx, &mut self.hits,
+                            eg.cx + 6, by, bw, "Open URL\u{2026}", false, "urlmodal:open",
+                            markhor_appkit::ControlState { hovered: st("urlmodal:open", &self.tracker, &hovered_action).0, pressed: st("urlmodal:open", &self.tracker, &hovered_action).1, ..Default::default() }, &m, &t);
+                    }
+                } else if self.source.is_some() && l.chrome {
+                    // Ready/stopped state: the loaded title
+                    // is the content, one quiet Play pill.
+                    // (Launch restores the last title here
+                    // instead of "No Video Open" over a
+                    // populated Up Next/Recent.)
+                    let name = if !self.media.title.is_empty() {
+                        self.media.title.clone()
+                    } else {
+                        self.source.as_deref().unwrap_or("")
+                            .rsplit('/').next().unwrap_or("").to_string()
+                    };
+                    let cy = l.stage_y + l.stage_h / 2;
                     self.icons.draw_icon(&ctx, "multimedia-video-player", "",
-                        (eg.cx - 32) as f64, (cy - 92) as f64, 64.0);
+                        (eg.cx - 32) as f64, (cy - 104) as f64, 64.0);
                     markhor_render::draw_text_box(&ctx, (eg.cx - eg.w / 2) as f64,
-                        (cy - 16) as f64, eg.w as f64, &m.font_family,
+                        (cy - 24) as f64, eg.w as f64, &m.font_family,
                         m.heading_font_size, markhor_render::Weight::Semibold,
-                        markhor_theme::Rgba(0.93, 0.93, 0.96, 1.0),
-                        "No Video Open", true);
+                        markhor_theme::Rgba(0.93, 0.93, 0.96, 1.0), &name, true);
+                    let resume = self.source.as_deref()
+                        .map(|s| self.resume_for(s)).unwrap_or(0.0);
+                    let hint = if resume > 0.0 {
+                        format!("Resume at {} \u{00b7} Restart plays from the beginning", fmt_t(resume))
+                    } else {
+                        "Ready to play".to_string()
+                    };
                     markhor_render::draw_text_box(&ctx, (eg.cx - eg.w / 2) as f64,
-                        (cy + 14) as f64, eg.w as f64, &m.font_family,
+                        (cy + 6) as f64, eg.w as f64, &m.font_family,
                         m.font_size, markhor_render::Weight::Normal,
-                        markhor_theme::Rgba(0.72, 0.72, 0.78, 1.0),
-                        "Open a video file, or open a URL.", true);
-                    if cy + 84 < l.bar_y {
-                        markhor_appkit::button(&ctx, &mut self.hits,
-                            eg.cx - 70, cy + 48, 140, "Open File\u{2026}",
-                            true, "open:file", &m, &t);
+                        markhor_theme::Rgba(0.72, 0.72, 0.78, 1.0), &hint, true);
+                    let (pw, ph) = (120, m.button_height.max(20) + 8);
+                    let (px, py) = (eg.cx - pw / 2, cy + 40);
+                    if py + ph <= l.bar_y - 8 {
+                        let hovered = hovered_action.as_deref() == Some("playpause");
+                        markhor_render::fill_rounded(&ctx, px as f64, py as f64,
+                            pw as f64, ph as f64, ph as f64 / 2.0,
+                            markhor_theme::Rgba(1.0, 1.0, 1.0, if hovered { 0.24 } else { 0.14 }));
+                        markhor_render::stroke_rounded(&ctx, px as f64 + 0.5, py as f64 + 0.5,
+                            pw as f64 - 1.0, ph as f64 - 1.0, ph as f64 / 2.0,
+                            markhor_theme::Rgba(1.0, 1.0, 1.0, 0.28), 1.0);
+                        markhor_render::draw_text_box_vcenter(&ctx, px as f64, py as f64,
+                            pw as f64, ph as f64, &m.font_family, m.font_size,
+                            markhor_render::Weight::Semibold,
+                            markhor_theme::Rgba(0.95, 0.95, 0.97, 1.0),
+                            "\u{25b6}  Play", true);
+                        self.hits.push(px, py, pw, ph, "playpause");
                     }
                 } else {
-                    let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No Video Open" };
+                    let label = if self.source.is_some() { "Stopped \u{2014} press Play" } else { "No video open" };
                     markhor_render::draw_text_box(&ctx, vx as f64, (vy + vh / 2 - 10) as f64, vw as f64, &m.font_family, m.heading_font_size, markhor_render::Weight::Semibold, markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0), label, true);
                 }
             }
@@ -3092,14 +3340,24 @@ impl Player {
             let g = self.columns();
             let (col_w, row_h) = (g.col_w, g.row_h);
             let (col2_x, col3_x) = (g.xs[1], g.xs[2]);
-            // Each list column is a card (heading inside
-            // the top padding, rows below).
-            for c in 0..3 {
-                markhor_render::fill_rounded(&ctx, g.clip_xs[c] as f64,
-                    (ly - 8) as f64, col_w as f64,
-                    (g.bottom - ly + 8).max(0) as f64, m.radius_md,
-                    t.colors.c(&t.colors.surface).with_alpha(0.7));
+            // No grey boxes (r300fix batch1, Weather bar):
+            // columns sit directly on the window surface,
+            // separated by hairlines; only hovered/selected
+            // rows carry a wash.
+            for c in 1..3 {
+                let dx = (g.clip_xs[c] - 8) as f64;
+                markhor_render::fill_rounded(&ctx, dx, (ly - 8) as f64,
+                    1.0, (g.bottom - ly + 8).max(0) as f64, 0.5,
+                    t.colors.c(&t.colors.border).with_alpha(0.45));
             }
+            let row_wash = |ctx: &cairo::Context, x: i32, y: i32, action: &str, selected: bool| {
+                let hovered = hovered_action.as_deref() == Some(action);
+                if selected {
+                    markhor_render::fill_rounded(ctx, x as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
+                } else if hovered {
+                    markhor_render::fill_rounded(ctx, x as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.text).with_alpha(0.07));
+                }
+            };
             markhor_render::draw_text(&ctx, 24.0, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Up Next ({})", self.playlist.len()));
             markhor_render::draw_text(&ctx, col2_x as f64, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), "Recent");
             markhor_render::draw_text(&ctx, col3_x as f64, ly as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text_secondary), &format!("Chapters ({})", self.chapters.len()));
@@ -3124,9 +3382,7 @@ impl Player {
             for i in range.clone() {
                 let item = &self.playlist[i];
                 let y = g.top + 3 + (i - range.start) as i32 * g.step;
-                if self.current == Some(i) {
-                    markhor_render::fill_rounded(&ctx, 16.0, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
-                }
+                row_wash(&ctx, 16, y, &format!("playlist:play:{}", i), self.current == Some(i));
                 let name = item.rsplit('/').next().unwrap_or(item);
                 markhor_render::draw_text_box_vcenter(&ctx, 24.0, (y - 3) as f64, (col_w - 40) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), name, false);
                 markhor_render::draw_text_box_vcenter(&ctx, (24 + col_w - 34) as f64, (y - 3) as f64, 26.0, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text_secondary), "×", true);
@@ -3142,6 +3398,8 @@ impl Player {
             for i in range.clone() {
                 let item = &self.recents[i];
                 let y = g.top + 3 + (i - range.start) as i32 * g.step;
+                row_wash(&ctx, col2_x - 8, y, &format!("recent:{}", i),
+                    self.source.as_deref() == Some(item.as_str()));
                 let name = item.rsplit('/').next().unwrap_or(item);
                 markhor_render::draw_text_box_vcenter(&ctx, col2_x as f64, (y - 3) as f64, (col_w - 16) as f64, row_h as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), name, false);
                 self.hits.push(col2_x - 8, y - 3, col_w, row_h, &format!("recent:{}", i));
@@ -3162,9 +3420,7 @@ impl Player {
                 for i in range.clone() {
                     let c = &self.chapters[i];
                     let y = g.top + 3 + (i - range.start) as i32 * g.step;
-                    if cur == Some(i) {
-                        markhor_render::fill_rounded(&ctx, (col3_x - 8) as f64, y as f64 - 3.0, col_w as f64, row_h as f64, m.selection_radius, t.colors.c(&t.colors.selection).with_alpha(markhor_appkit::SELECTED_WASH_ALPHA));
-                    }
+                    row_wash(&ctx, col3_x - 8, y, &format!("chapter:{}", i), cur == Some(i));
                     let label = format!("{}  {}", fmt_t(c.start), c.title);
                     markhor_render::draw_text_box_vcenter(&ctx, col3_x as f64, (y - 3) as f64, (col_w - 16) as f64, row_h as f64, &m.font_family, m.font_size, if cur == Some(i) { markhor_render::Weight::Semibold } else { markhor_render::Weight::Normal }, t.colors.c(&t.colors.text), &label, false);
                     self.hits.push(col3_x - 8, y - 3, col_w, row_h, &format!("chapter:{}", i));
@@ -3173,10 +3429,13 @@ impl Player {
                 scrollbar(2, self.chapters.len(), self.scroll_chapters);
             }
             }
-            // Status bar: strip + left status, right-hand
-            // backend / media / speed / volume / playlist
-            // facts (real probed values only).
-            let status_h = if l.chrome { 34 } else { 20 };
+            // Status bar (windowed only): strip + left
+            // status, right-hand backend / media / speed /
+            // volume / playlist facts (real probed values
+            // only). Fullscreen/PiP paint none of it —
+            // controls auto-hide means ALL of them
+            // (r300fix batch1).
+            let status_h = 34;
             let status_top = h - status_h;
             if l.chrome {
                 markhor_render::fill_rounded(&ctx, 0.0, status_top as f64,
@@ -3186,12 +3445,8 @@ impl Player {
                     w as f64, 1.0, 0.5,
                     t.colors.c(&t.colors.text_secondary).with_alpha(0.18));
             }
-            let status_y = if l.chrome { h - 24 } else { h - 18 };
-            let status_color = if !l.chrome {
-                markhor_theme::Rgba(0.85, 0.85, 0.88, 1.0)
-            } else {
-                t.colors.c(&t.colors.text_secondary)
-            };
+            let status_y = h - 24;
+            let status_color = t.colors.c(&t.colors.text_secondary);
             let mut facts: Vec<String> = vec![self.backend.to_string()];
             if self.media.width > 0 && self.media.height > 0 {
                 facts.push(format!("{}x{}", self.media.width, self.media.height));
@@ -3215,15 +3470,17 @@ impl Player {
             let facts_w = markhor_render::text_size(&ctx, &m.font_family,
                 m.small_font_size, markhor_render::Weight::Normal, &facts_text).0;
             let facts_x = (w as f64 - 24.0 - facts_w).max(24.0);
-            markhor_render::draw_text_box(&ctx, 24.0, status_y as f64,
-                (facts_x - 36.0).max(0.0), &m.font_family, m.small_font_size,
-                markhor_render::Weight::Normal, status_color, &self.status, false);
-            if facts_x > 60.0 {
-                markhor_render::draw_text_box(&ctx, facts_x, status_y as f64,
-                    facts_w, &m.font_family, m.small_font_size,
-                    markhor_render::Weight::Normal, status_color, &facts_text, false);
+            if l.chrome {
+                markhor_render::draw_text_box(&ctx, 24.0, status_y as f64,
+                    (facts_x - 36.0).max(0.0), &m.font_family, m.small_font_size,
+                    markhor_render::Weight::Normal, status_color, &self.status, false);
+                if facts_x > 60.0 {
+                    markhor_render::draw_text_box(&ctx, facts_x, status_y as f64,
+                        facts_w, &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Normal, status_color, &facts_text, false);
+                }
             }
-            if self.url_modal {
+            if self.url_modal && !self.painting_bar {
                 self.hits.clear();
                 markhor_render::paint_scrim(&ctx, 0.0, 0.0, w as f64, h as f64);
                 let g = markhor_appkit::modal_geom(w, h, 460, 280, 176);
@@ -3602,8 +3859,8 @@ impl Player {
             "open" => {
                 self.url_modal = false;
                 self.sync_stage_windows();
-                let src = self.path_text.trim().to_string();
-                if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
+                let src = normalize_source(&self.path_text);
+                if src.starts_with("http://") || src.starts_with("https://") {
                     self.open_source(&src, true);
                 } else if std::path::Path::new(&src).is_file() {
                     self.open_source(&src, true);
@@ -3612,7 +3869,7 @@ impl Player {
                 }
             }
             "playlist:add" => {
-                let src = self.path_text.trim().to_string();
+                let src = normalize_source(&self.path_text);
                 if src.is_empty() {
                     self.status = "Type a path or URL first".into();
                 } else {
@@ -4096,8 +4353,8 @@ fn main() {
     if cli(&args) {
         return;
     }
-    let src_arg = args.get(1).cloned().filter(|a| {
-        a.starts_with("http://") || a.starts_with("https://") || a.starts_with("file://") || std::path::Path::new(a).is_file()
+    let src_arg = args.get(1).map(|a| normalize_source(a)).filter(|a| {
+        a.starts_with("http://") || a.starts_with("https://") || std::path::Path::new(a).is_file()
     });
     // R9: a folder argument queues its media (sorted)
     // and opens the first, like a drop — it was
@@ -4127,6 +4384,10 @@ fn main() {
         let aux = x11rb::protocol::xproto::CreateWindowAux::new()
             .event_mask(x11rb::protocol::xproto::EventMask::BUTTON_PRESS
                 | x11rb::protocol::xproto::EventMask::BUTTON_RELEASE
+                // Motion over the video must refresh the
+                // fullscreen controls/cursor auto-hide
+                // clock directly (r300fix batch1).
+                | x11rb::protocol::xproto::EventMask::POINTER_MOTION
                 | x11rb::protocol::xproto::EventMask::KEY_PRESS);
         conn.create_window(0, id, win,
             stage0.stage_x as i16, stage0.stage_y as i16,
@@ -4134,6 +4395,23 @@ fn main() {
             0, x11rb::protocol::xproto::WindowClass::INPUT_ONLY, 0, &aux)
             .expect("player overlay window");
         id
+    };
+    // Floating-bar child (fullscreen/PiP): ARGB so the
+    // pill's rounded corners + shadow composite over the
+    // video; shaped to the pill comp-off. Unmapped until
+    // sync_stage_windows shows it.
+    let bar_win = {
+        let mask = x11rb::protocol::xproto::EventMask::BUTTON_PRESS
+            | x11rb::protocol::xproto::EventMask::BUTTON_RELEASE
+            | x11rb::protocol::xproto::EventMask::POINTER_MOTION
+            | x11rb::protocol::xproto::EventMask::EXPOSURE;
+        match markhor_x11::argb_visual(&conn, 0) {
+            Some((visual, colormap)) => markhor_x11::create_argb_window(
+                &conn, 0, win, 0, 0, 16, 16, visual, colormap, mask, false)
+                .expect("player bar window"),
+            None => markhor_x11::create_window_bg(&conn, win, 0, 0, 16, 16,
+                mask, false, Some(0)).expect("player bar window"),
+        }
     };
     let mut app = Player {
         icons: markhor_render::IconCache::new(&theme.theme.icon_theme.clone()),
@@ -4161,6 +4439,8 @@ fn main() {
         fullscreen: false,
         video_win,
         overlay_win,
+        bar_win,
+        painting_bar: false,
         embedded: None,
         pending_embed: None,
         pid_atom: None,
@@ -4182,6 +4462,7 @@ fn main() {
         indicator: None,
         last_pointer: std::time::Instant::now(),
         bar_was_visible: true,
+        cursor_hidden: false,
         trim_mode: false,
         trim_in: None,
         trim_out: None,
@@ -4237,6 +4518,22 @@ fn main() {
             folder_media.len(), app.playlist.len());
         app.save();
         app.open_source(&first, false);
+    } else {
+        // r300fix batch1 (owner: "No Video Open though
+        // the file is in Up Next/Recent"): a plain launch
+        // restores the last title ready to play — most
+        // recent first, then the head of Up Next — when
+        // it still exists. No autoplay: Play (or the
+        // row click) starts it, resume position kept.
+        let restore = app.recents.iter().chain(app.playlist.iter())
+            .find(|s| s.contains("://")
+                || std::path::Path::new(s.as_str()).is_file())
+            .cloned();
+        if let Some(src) = restore {
+            println!("PLAYER_RESTORE src={}", src);
+            app.open_source(&src, false);
+            app.status = "Ready \u{2014} press Play".into();
+        }
     }
     app.draw();
     let menubar: markhor_appkit::appmenu::Menus = vec![
@@ -4287,7 +4584,11 @@ fn main() {
     markhor_appkit::appmenu::publish(&app.conn, app.win, &menubar);
     println!("PLAYER_READY backend={} playlist={} recents={}", backend, app.playlist.len(), app.recents.len());
     markhor_core::log("markhor-player", "PLAYER_READY");
-    if app.source.is_some() && std::env::var("MARKHOR_PLAYER_NO_AUTOPLAY").is_err() {
+    // Autoplay only an explicitly opened file/folder;
+    // a restored last title waits for Play.
+    if app.source.is_some()
+        && (src_arg.is_some() || !folder_media.is_empty())
+        && std::env::var("MARKHOR_PLAYER_NO_AUTOPLAY").is_err() {
         let resume = app.source.as_deref().map(|s| app.resume_for(s)).unwrap_or(0.0);
         app.play(resume);
         if resume > 0.0 && app.child.is_some() {
@@ -4364,6 +4665,13 @@ fn main() {
                     }
                 }
                 let bar_now = app.bar_visible();
+                app.sync_cursor();
+                if bar_now != app.bar_was_visible {
+                    // Overlay shrinks/grows with the bar
+                    // (fullscreen bar clicks must land).
+                    app.sync_stage_windows();
+                    println!("PLAYER_CONTROLS visible={} fullscreen={}", bar_now, app.fullscreen);
+                }
                 if app.child.is_some() || app.export.is_some()
                     || bar_now != app.bar_was_visible
                     || app.indicator.as_ref().map(|(_, at)| at.elapsed() < std::time::Duration::from_millis(1200)).unwrap_or(false) {
@@ -4476,6 +4784,8 @@ fn main() {
                     if e.count == 0 {
                         app.draw();
                     }
+                } else if e.window == app.bar_win && e.count == 0 {
+                    app.draw();
                 }
             }
             Event::ConfigureNotify(e) => {
@@ -4495,10 +4805,26 @@ fn main() {
                 }
             }
             Event::MotionNotify(e) => {
+                // Overlay/bar motion is child-relative;
+                // hits/tracker live in window coordinates.
+                let (mx, my) = if e.event == app.overlay_win {
+                    let (vx, vy, _, _) = app.fitted_video_rect();
+                    (e.event_x as i32 + vx, e.event_y as i32 + vy)
+                } else if e.event == app.bar_win {
+                    let (bx, by, _, _) = app.bar_window_rect();
+                    (e.event_x as i32 + bx, e.event_y as i32 + by)
+                } else {
+                    (e.event_x as i32, e.event_y as i32)
+                };
                 let hover_changed = app.tracker.on_motion(
-                    &app.hits, e.event_x as i32, e.event_y as i32);
+                    &app.hits, mx, my);
                 let was_visible = app.bar_visible();
                 app.last_pointer = std::time::Instant::now();
+                app.sync_cursor();
+                if !was_visible {
+                    app.sync_stage_windows();
+                    println!("PLAYER_CONTROLS visible=true fullscreen={}", app.fullscreen);
+                }
                 if !was_visible || hover_changed { app.draw(); }
                 app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
                 // v0.0.66: scrollbar thumb drag scrolls live.
@@ -4506,7 +4832,7 @@ fn main() {
                     let g = app.columns();
                     let (name, offset, len) = app.column_state(col);
                     let max = max_scroll_offset(len, g.visible);
-                    let next = sb_drag_offset(e.event_y as i32, grab, track_y, track_h, thumb_h, max);
+                    let next = sb_drag_offset(my, grab, track_y, track_h, thumb_h, max);
                     if next != offset {
                         app.set_column_offset(col, next);
                         println!("PLAYER_SB_DRAG column={} offset={} max={}", name, next, max);
@@ -4514,14 +4840,14 @@ fn main() {
                     }
                 } else if app.vol_drag.is_some() {
                     // v0.0.63/64: live drag previews (no commit).
-                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(e.event_x as i32, g.xs[9], g.ws[9]) };
+                    let v = { let g = bar_geom(&app.layout(), &app.theme.metrics); markhor_appkit::volume_at_x(mx, g.xs[9], g.ws[9]) };
                     if app.vol_drag != Some(v) {
                         app.vol_drag = Some(v);
                         println!("PLAYER_VOLUME_DRAG volume={}", v);
                         app.draw();
                     }
                 } else if app.seek_drag.is_some() {
-                    let frac = app.seek_frac(e.event_x as i32);
+                    let frac = app.seek_frac(mx);
                     if app.seek_drag.map(|f| (f - frac).abs() > 0.001).unwrap_or(false) {
                         app.seek_drag = Some(frac);
                         println!("PLAYER_SEEK_DRAG frac={:.3}", frac);
@@ -4529,7 +4855,12 @@ fn main() {
                     }
                 }
             }
-            Event::ButtonRelease(e) => {
+            Event::ButtonRelease(mut e) => {
+                if e.event == app.bar_win {
+                    let (bx, by, _, _) = app.bar_window_rect();
+                    e.event_x += bx as i16;
+                    e.event_y += by as i16;
+                }
                 // v0.0.66: release ends a scrollbar thumb drag.
                 if e.detail == 1 {
                     if let Some((col, ..)) = app.sb_drag.take() {
@@ -4558,6 +4889,11 @@ fn main() {
                     x11rb::protocol::xproto::InputFocus::PARENT, app.win,
                     x11rb::CURRENT_TIME);
                 app.focus_path = false;
+                // A click is pointer activity: controls +
+                // cursor come back with it (r300fix).
+                app.last_pointer = std::time::Instant::now();
+                app.sync_cursor();
+                app.sync_stage_windows();
                 match e.detail {
                     1 => {
                         let now = std::time::Instant::now();
@@ -4580,7 +4916,14 @@ fn main() {
                     _ => {}
                 }
             }
-            Event::ButtonPress(e) => {
+            Event::ButtonPress(mut e) => {
+                // Bar-child clicks are bar-relative.
+                if e.event == app.bar_win {
+                    let (bx, by, _, _) = app.bar_window_rect();
+                    e.event_x += bx as i16;
+                    e.event_y += by as i16;
+                    app.last_pointer = std::time::Instant::now();
+                }
                 app.tracker.focused = None;
                 if e.detail == 4 || e.detail == 5 {
                     // Wheel: scroll the list column under the
@@ -4953,6 +5296,21 @@ mod tests {
     }
 
     #[test]
+    fn normalize_source_file_uri_and_home() {
+        assert_eq!(normalize_source("file:///home/alex/Videos/a%20b.mp4"),
+                   "/home/alex/Videos/a b.mp4");
+        assert_eq!(normalize_source("file://localhost/home/alex/x.mkv"),
+                   "/home/alex/x.mkv");
+        assert_eq!(normalize_source("https://example.com/v.mp4"),
+                   "https://example.com/v.mp4");
+        assert_eq!(normalize_source("  /home/alex/x.mp4  "), "/home/alex/x.mp4");
+        // Percent-decoding is UTF-8 safe and leaves a
+        // stray % alone.
+        assert_eq!(normalize_source("file:///tmp/%D8%A7.mp4"), "/tmp/\u{627}.mp4");
+        assert_eq!(percent_decode("/tmp/100%.mp4"), "/tmp/100%.mp4");
+    }
+
+    #[test]
     fn floating_bar_layout_stage_lists_stack() {
         let m = markhor_theme::Metrics::default();
         // Default window: slim header, stage with the
@@ -4972,12 +5330,18 @@ mod tests {
         assert!(player_layout(940, 740, &m, false, false, true, true).bar_h > l.bar_h);
         // Taller window: the stage grows first.
         assert!(player_layout(940, 940, &m, false, false, true, false).stage_h > l.stage_h);
-        // Fullscreen + PiP: no chrome, stage fills width.
+        // Fullscreen + PiP: no chrome, stage fills the
+        // WHOLE window (no status strip), video rect is
+        // the full stage (bar floats over it), and the
+        // bar is a centred pill, not a full-width strip.
         for (fs, pip) in [(true, false), (false, true)] {
             let f = player_layout(1280, 720, &m, fs, pip, true, false);
-            assert_eq!((f.stage_x, f.stage_y, f.stage_w), (0, 0, 1280));
+            assert_eq!((f.stage_x, f.stage_y, f.stage_w, f.stage_h), (0, 0, 1280, 720));
             assert!(!f.chrome);
+            assert_eq!(video_rect(&f), (0, 0, 1280, 720));
             assert!(f.bar_y + f.bar_h <= 720, "{f:?}");
+            assert!(f.bar_w <= 880 && f.bar_x > 0, "{f:?}");
+            assert_eq!(f.bar_x + f.bar_w / 2, 640);
         }
         // Sweep: bar inside stage, rows inside bar.
         for w in (480..=1600).step_by(40) {
