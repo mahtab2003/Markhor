@@ -53,10 +53,12 @@ esac
 TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
 USE_SYSROOT=1
+if [ "${MARKHOR_NO_SYSROOT:-}" = 1 ]; then USE_SYSROOT=0; fi
 if [ "$ARCH" = "$(dpkg --print-architecture)" ] && [ -z "${MARKHOR_SYSROOT:-}" ] \
    && [ ! -e "$HOME/workspace/multiarch-sysroots/$ARCH/usr/lib/$TRIPLET/libcairo.so" ]; then
     USE_SYSROOT=0
 fi
+if [ "${MARKHOR_NO_SYSROOT:-}" = 1 ]; then USE_SYSROOT=0; fi
 if [ "$USE_SYSROOT" = 0 ]; then
     cargo build --release
     BIN="$TARGET_DIR/release"
