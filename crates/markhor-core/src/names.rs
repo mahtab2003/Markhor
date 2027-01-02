@@ -999,6 +999,17 @@ pub fn fmt_storage_bytes(n: u64) -> String {
     }
 }
 
+/// R295 global battery time label: "3 h 20 min
+/// remaining" / "45 min until full", None when the
+/// backend reports no estimate (Settings printed a bare
+/// " remaining" when duration_friendly was empty).
+pub fn battery_time_label(minutes: i64, charging: bool) -> Option<String> {
+    let d = duration_friendly(minutes);
+    if d.is_empty() { None }
+    else if charging { Some(format!("{d} until full")) }
+    else { Some(format!("{d} remaining")) }
+}
+
 /// R294 global uptime spelling: "2 days, 3 h 20 min" /
 /// "Less than a minute" one helper (Settings About had
 /// a private copy with hand-rolled day plural; Activity
@@ -1355,6 +1366,9 @@ mod tests {
         assert_eq!(fmt_uptime(2 * 86400 + 3 * 3600 + 20 * 60), "2 days, 3 h 20 min");
         assert_eq!(fmt_uptime(30), "Less than a minute");
         assert_eq!(fmt_uptime(86400), "1 day");
+        assert_eq!(battery_time_label(200, false).as_deref(), Some("3 h 20 min remaining"));
+        assert_eq!(battery_time_label(45, true).as_deref(), Some("45 min until full"));
+        assert_eq!(battery_time_label(0, false), None);
         assert_eq!(fmt_speed_mbps(100), "100 Mb/s");
     }
 

@@ -5327,8 +5327,9 @@ fn collect_battery(s: &mut HostSnap) {
                             if let Some(mins) =
                                 markhor_core::names::upower_time_minutes(v.trim())
                             {
-                                lines.push(format!("  {} remaining",
-                                    markhor_core::names::duration_friendly(mins)));
+                                if let Some(l) = markhor_core::names::battery_time_label(mins, false) {
+                                    lines.push(format!("  {l}")); // R295
+                                }
                             }
                         } else if let Some(v) =
                             lt.strip_prefix("time to full:")
@@ -5336,8 +5337,9 @@ fn collect_battery(s: &mut HostSnap) {
                             if let Some(mins) =
                                 markhor_core::names::upower_time_minutes(v.trim())
                             {
-                                lines.push(format!("  {} until full",
-                                    markhor_core::names::duration_friendly(mins)));
+                                if let Some(l) = markhor_core::names::battery_time_label(mins, true) {
+                                    lines.push(format!("  {l}")); // R295
+                                }
                             }
                         } else if let Some(v) =
                             lt.strip_prefix("energy-rate:")
