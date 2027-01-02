@@ -642,7 +642,7 @@ fn import_ics(text: &str, calendars: &mut Vec<CalList>) -> Vec<CalEvent> {
                 pending_count = None;
                 cur = Some(CalEvent {
                     id: format!("ics-{}-{}", markhor_appkit::now_unix(), n),
-                    title: "Untitled event".into(),
+                    title: markhor_appkit::untitled_label("event", ""), // R297
                     date: markhor_appkit::now_local().date,
                     start: (9, 0),
                     end: (10, 0),

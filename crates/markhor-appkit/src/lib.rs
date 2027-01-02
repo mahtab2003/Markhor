@@ -1040,6 +1040,18 @@ pub fn table_row_fill(header: bool, zebra: bool, t: &Theme) -> Option<Rgba> {
     else { None }
 }
 
+/// R297 global untitled fallback: "Untitled" /
+/// "Untitled <kind>" one spelling for empty titles
+/// (Notes "Untitled", Podcasts "Untitled feed",
+/// Calendar "Untitled event" each hand-rolled; a
+/// whitespace-only title slipped through as blank).
+pub fn untitled_label(kind: &str, title: &str) -> String {
+    let t = title.trim();
+    if !t.is_empty() { t.to_string() }
+    else if kind.is_empty() { "Untitled".into() }
+    else { format!("Untitled {kind}") }
+}
+
 /// R287 global priority marks/label: 0 none, 1 !,
 /// 2 !!, 3 !!! (macOS Reminders). Row and editor each
 /// matched by hand; a corrupt stored 9 sorted as top
@@ -3761,6 +3773,13 @@ mod tests {
         assert!(table_row_fill(false, true, &t).is_some());
         assert!(table_row_fill(false, false, &t).is_none());
         assert!(TABLE_HEADER_ALPHA < TABLE_ZEBRA_ALPHA);
+    }
+
+    #[test]
+    fn r297_untitled_label_fallback() {
+        assert_eq!(untitled_label("", ""), "Untitled");
+        assert_eq!(untitled_label("feed", "  "), "Untitled feed");
+        assert_eq!(untitled_label("event", " Lunch "), "Lunch");
     }
 
     #[test]

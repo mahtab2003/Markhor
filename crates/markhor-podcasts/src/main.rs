@@ -147,7 +147,7 @@ fn parse_feed(xml: &str) -> (String, Vec<Episode>) {
             episodes.push(ep);
         }
     }
-    (if title.is_empty() { "Untitled feed".into() } else { title }, episodes)
+    (markhor_appkit::untitled_label("feed", &title), episodes) // R297
 }
 
 fn fetch_feed(url: &str) -> Result<(String, Vec<Episode>), String> {

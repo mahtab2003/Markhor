@@ -802,7 +802,7 @@ fn note_title_preview(text: &str) -> (String, String) {
     let mut lines = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).filter(|l| !l.is_empty());
     let title = lines.next().unwrap_or("").to_string();
     let preview = lines.next().unwrap_or("").to_string();
-    (if title.is_empty() { "Untitled".into() } else { title }, preview)
+    (markhor_appkit::untitled_label("", &title), preview) // R297
 }
 
 fn scan_dir(dir: &PathBuf, prefix: &str, meta: &Meta, out: &mut Vec<NoteMeta>) {
