@@ -4334,7 +4334,7 @@ impl Wm {
                 let _ = ctx.paint_with_alpha(e.progress());
             }
             markhor_render::present(&self.conn, pix, &mut mix, 0, 0);
-            if let Some(c) = &mut self.comp { c.request_full(); c.dirty = true; }
+            if let Some(c) = &mut self.comp { c.note_background_content_changed(); c.dirty = true; }
         }
         if !e.active() { self.wp_fade = None; }
         let _ = self.conn.flush();
@@ -7536,6 +7536,7 @@ fn main() {
                     // periodic-poll cadence (corner 150 ms,
                     // theme 250 ms, size 500 ms gates).
                     let busy = wm.anim.is_some() || wm.switch_anim.is_some()
+                        || wm.wp_fade.is_some()
                         || wm.comp.as_ref().map(|c| c.dirty).unwrap_or(false)
                         || !matches!(wm.drag, Drag::None);
                     let extra: &[i32] = match &wake_pipe {

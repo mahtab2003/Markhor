@@ -2975,8 +2975,15 @@ fn parse_wifi_list(text: &str) -> Vec<markhor_core::WifiNetwork> {
                 security: f[3].clone(),
             })
         }).collect();
-    v.sort_by(|a, b| b.signal.cmp(&a.signal));
-    v.dedup_by(|a, b| a.ssid == b.ssid);
+    // r300fix: strongest (active first) per SSID -
+    // dedup_by only removed consecutive duplicates, so
+    // multi-band SSIDs ate list slots twice.
+    v.sort_by(|a, b| b.active.cmp(&a.active)
+        .then(b.signal.cmp(&a.signal)));
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|n| seen.insert(n.ssid.clone()));
+    v.sort_by(|a, b| b.active.cmp(&a.active)
+        .then(b.signal.cmp(&a.signal)));
     v
 }
 
@@ -12515,16 +12522,18 @@ let mut bx = x;
                     },
                     markhor_theme::wallpaper::Store::load()
                         .effective_default(t).label());
+                // r300fix: 4/4/4 rows - three equal-size
+                // cards (owner: boxes not same size).
                 y = self.nav_group(ctx, x, y, cw, &[
                     ("about", "About This Computer", &about_sub),
                     ("software-update", "Software Update", &update_sub),
                     ("storage", "Storage", &info.storage_line),
+                    ("appearance", "Appearance", &appearance_sub),
                 ], m, t) + m.section_gap;
                 y += self.section_header(ctx, x, y, m, t, "Preferences");
                 let lang_sub = markhor_core::names::locale_friendly(&lang);
                 let tz_sub = markhor_core::names::timezone_friendly(&tz);
                 y = self.nav_group(ctx, x, y, cw, &[
-                    ("appearance", "Appearance", &appearance_sub),
                     ("language", "Language & Region", &lang_sub),
                     ("date-time", "Date & Time", &tz_sub),
                     ("login-items", "Login Items", &login_sub),
@@ -12540,8 +12549,10 @@ let mut bx = x;
                 y = self.nav_group(ctx, x, y, cw, &[
                     ("users", "Users & Groups", &user_sub),
                     ("network", "Network", &net_sub),
-                    ("printers", "Printers & Scanners", ""),
-                    ("privacy", "Privacy & Security", ""),
+                    ("printers", "Printers & Scanners",
+                     "Printers, scanners and print jobs"),
+                    ("privacy", "Privacy & Security",
+                     "Permissions, firewall and security"),
                 ], m, t);
                 self.content_bottom = self.content_bottom.max(y);
             }

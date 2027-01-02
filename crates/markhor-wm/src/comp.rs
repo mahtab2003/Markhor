@@ -23,6 +23,16 @@ use x11rb::protocol::xproto::*;
 
 use markhor_x11::Conn;
 
+/// r300fix: bg cache key equality incl. content
+/// generation (same picture XID + bumped generation
+/// must miss - the one-wallpaper-behind regression).
+pub fn bg_cache_hit(
+    cached: (u16, u16, u32, Option<render::Picture>, u64),
+    want: (u16, u16, u32, Option<render::Picture>, u64),
+) -> bool {
+    cached == want
+}
+
 pub struct Compositor {
     pub overlay: Window,
     overlay_picture: render::Picture,
@@ -71,7 +81,15 @@ pub struct Compositor {
     /// comp-on); the wallpaper only changes on theme/resize, so
     /// the copy is done once per key. This is our OWN pixmap,
     /// never the root pixmap (the v0.0.5 black-screen lesson).
-    bg_cache: Option<(u16, u16, u32, Option<render::Picture>, Pixmap, render::Picture)>,
+    bg_cache: Option<(u16, u16, u32, Option<render::Picture>, u64, Pixmap, render::Picture)>,
+    /// r300fix: background CONTENT generation. The
+    /// wallpaper crossfade presents each mix into the
+    /// SAME pixmap/picture XID, so XID identity is not
+    /// content identity: the cache copied the tick-0
+    /// mix (~100% old wallpaper) and served it forever
+    /// - desktop permanently one wallpaper behind
+    /// (owner item 6). Bump on every content change.
+    bg_generation: u64,
     /// v0.0.151 back buffer: screen-sized depth-24 pixmap +
     /// picture the scene composites into before the damage
     /// region is presented to the overlay in one SRC per rect.
@@ -204,6 +222,7 @@ impl Compositor {
             named: std::collections::HashSet::new(),
             background_picture: None,
             bg_cache: None,
+            bg_generation: 0,
             back: None,
             shadow_for: std::collections::HashSet::new(),
             // R116: token defaults, not the old preset —
@@ -280,6 +299,15 @@ impl Compositor {
 
     pub fn set_background_picture(&mut self, picture: Option<render::Picture>) {
         self.background_picture = picture;
+        self.bg_generation = self.bg_generation.wrapping_add(1);
+        self.request_full();
+    }
+
+    /// Wallpaper pixmap content changed under the same
+    /// picture XID (crossfade tick): invalidate the
+    /// cached background copy.
+    pub fn note_background_content_changed(&mut self) {
+        self.bg_generation = self.bg_generation.wrapping_add(1);
         self.request_full();
     }
 
@@ -413,11 +441,12 @@ impl Compositor {
     /// screen-sized pixmap with the wallpaper copied in, rebuilt
     /// only when size/pixel/wallpaper picture changes.
     fn cached_bg(&mut self, conn: &Conn, root: Window, w: u16, h: u16, pixel: u32) -> Option<render::Picture> {
-        if let Some((cw, ch, cp, cwp, _, pic)) = self.bg_cache {
-            if cw == w && ch == h && cp == pixel && cwp == self.background_picture {
+        if let Some((cw, ch, cp, cwp, cgen, _, pic)) = self.bg_cache {
+            if bg_cache_hit((cw, ch, cp, cwp, cgen),
+                (w, h, pixel, self.background_picture, self.bg_generation)) {
                 return Some(pic);
             }
-            if let Some((_, _, _, _, old_pix, old_pic)) = self.bg_cache.take() {
+            if let Some((_, _, _, _, _, old_pix, old_pic)) = self.bg_cache.take() {
                 let _ = render::free_picture(conn, old_pic);
                 let _ = conn.free_pixmap(old_pix);
             }
@@ -434,7 +463,7 @@ impl Compositor {
             let _ = conn.poly_fill_rectangle(pix, gc, &[Rectangle { x: 0, y: 0, width: w, height: h }]);
             let _ = conn.free_gc(gc);
         }
-        self.bg_cache = Some((w, h, pixel, self.background_picture, pix, pic));
+        self.bg_cache = Some((w, h, pixel, self.background_picture, self.bg_generation, pix, pic));
         Some(pic)
     }
 
@@ -1020,5 +1049,20 @@ fn collect_tree(
             out.push((child, ax, ay, geo.width, geo.height, geo.depth));
         }
         collect_tree(conn, child, ax, ay, overlay, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bg_cache_hit;
+
+    #[test]
+    fn bg_cache_generation_bump_misses() {
+        // r300fix regression: same picture XID, content
+        // changed (crossfade tick) => must miss.
+        let cached = (1920, 1080, 0, Some(42), 7);
+        assert!(bg_cache_hit(cached, cached));
+        assert!(!bg_cache_hit(cached, (1920, 1080, 0, Some(42), 8)));
+        assert!(!bg_cache_hit(cached, (1920, 1080, 0, Some(43), 7)));
     }
 }
