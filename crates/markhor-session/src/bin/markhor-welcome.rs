@@ -150,11 +150,9 @@ fn main() {
         }
     };
     let root = markhor_x11::root(&conn, screen);
-    let (sw, sh) = markhor_x11::screen_size(&conn, screen);
-    let w = 640.min((sw as i32 - 32).max(320));
-    let h = 420.min((sh as i32 - 130).max(360));
-    let x = ((sw as i32 - w) / 2).max(0);
-    let y = ((sh as i32 - h) / 2).max(0);
+    let mon = markhor_x11::primary_monitor(&conn, screen);
+    let (x, y, w, h) = markhor_x11::centered_rect(mon,
+        640.min((mon.w - 32).max(320)), 420.min((mon.h - 130).max(360)));
     let win = markhor_x11::create_window(&conn, root, x as i16, y as i16,
         w as u16, h as u16,
         EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS

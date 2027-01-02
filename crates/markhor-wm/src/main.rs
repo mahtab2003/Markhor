@@ -1940,10 +1940,10 @@ impl Wm {
     // ---- S1-017 logout confirmation ---------------------------
     fn open_confirm_logout(&mut self) {
         if self.confirm_logout.is_some() { return; }
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let (w, h) = (400i32, 180i32);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (x, y, w, h) = markhor_x11::centered_rect(mon, 400, 180);
         let Ok(win) = markhor_x11::create_window(&self.conn, self.root,
-            ((sw as i32 - w) / 2) as i16, ((sh as i32 - h) / 2) as i16, w as u16, h as u16,
+            x as i16, y as i16, w as u16, h as u16,
             EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE, true) else { return };
         markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-confirm-logout");
         let _ = self.conn.map_window(win);
@@ -4628,10 +4628,10 @@ impl Wm {
         {
             return;
         }
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        let (w, h) = (440i32, 190i32);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (x, y, w, h) = markhor_x11::centered_rect(mon, 440, 190);
         let Ok(win) = markhor_x11::create_window(&self.conn, self.root,
-            ((sw as i32 - w) / 2) as i16, ((sh as i32 - h) / 2) as i16, w as u16, h as u16,
+            x as i16, y as i16, w as u16, h as u16,
             EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::EXPOSURE, true) else { return };
         markhor_x11::set_str_property(&self.conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), "markhor-force-quit");
         let _ = self.conn.map_window(win);
@@ -6041,13 +6041,11 @@ impl Wm {
         let sel = if wins.len() > 1 {
             if forward { 1 } else { wins.len() - 1 }
         } else { 0 };
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
-        // R11: grid fits the screen at any window count
-        // (cells shrink; the card never centres off-screen).
-        let (cols, cell, cell_h) = wmcore::switcher_grid(wins.len(), sw as i32, sh as i32);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        // R11: grid fits the monitor at any window count.
+        let (cols, cell, cell_h) = wmcore::switcher_grid(wins.len(), mon.w, mon.h);
         let rows = (wins.len() as i32 + cols - 1) / cols;
-        let (w, h) = (cols * cell + 24, rows * cell_h + 44);
-        let (x, y) = ((sw as i32 - w) / 2, (sh as i32 - h) / 2);
+        let (x, y, w, h) = markhor_x11::centered_rect(mon, cols * cell + 24, rows * cell_h + 44);
         let Ok(win) = markhor_x11::create_argb_window_bg(
             &self.conn, self.screen, self.root, x as i16, y as i16, w as u16, h as u16,
             self.visual, self.colormap,

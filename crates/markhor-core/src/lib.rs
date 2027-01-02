@@ -1494,6 +1494,20 @@ pub mod probe {
         wifi_at(Path::new("/sys/class/net"), Path::new("/proc/net/wireless"))
     }
 
+    /// Parse `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION
+    /// device status` rows: (device, type, state, conn).
+    /// Pure. r300fix: the panel icon derived "connected"
+    /// only from `iw` SSID, so without iw (not in package
+    /// Recommends) a connected Wi-Fi showed slashed-off.
+    pub fn parse_nmcli_device_status(text: &str)
+        -> Vec<(String, String, String, String)> {
+        text.lines().filter_map(|l| {
+            let f = crate::hw::split_nmcli_terse(l);
+            if f.len() < 4 || f[0].is_empty() { return None; }
+            Some((f[0].clone(), f[1].clone(), f[2].clone(), f[3].clone()))
+        }).collect()
+    }
+
     pub fn wifi_at(sys_net: &Path, proc_wireless: &Path) -> Probe {
         let mut ifaces: Vec<String> = Vec::new();
         if let Ok(text) = std::fs::read_to_string(proc_wireless) {
@@ -1513,38 +1527,67 @@ pub mod probe {
                 }
             }
         }
-        let Some(iface) = ifaces.into_iter().next() else {
+        if ifaces.is_empty() {
             return Probe::Unavailable("no wireless interface in /proc/net/wireless or /sys/class/net".into());
-        };
-        let operstate = read_trim(&sys_net.join(&iface).join("operstate"));
-        // NetworkManager state, only when talking to it is
-        // possible at all (system bus + nmcli).
+        }
+        // NetworkManager first (r300fix): STATE+CONNECTION
+        // is the truth for connected/SSID, no iw needed.
         let mut managed = "host".to_string();
+        let mut nm: Vec<(String, String, String, String)> = Vec::new();
         if system_bus_present() && cmd_exists("nmcli") {
-            if let Ok(out) = crate::command_output_timeout("nmcli", &["-t", "-f", "DEVICE,STATE", "device", "status"]) {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.lines().any(|l| l.starts_with(&format!("{}:", iface))) {
+            if let Ok(out) = crate::command_output_timeout("nmcli",
+                &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"]) {
+                nm = parse_nmcli_device_status(
+                    &String::from_utf8_lossy(&out.stdout));
+                if nm.iter().any(|(d, _, _, _)| ifaces.contains(d)) {
                     managed = "NetworkManager".to_string();
                 }
             }
         }
-        // SSID via iw when present (read-only query).
-        let mut ssid = String::new();
-        if cmd_exists("iw") {
+        // Prefer the connected wifi iface, then any NM wifi
+        // iface, then the first sysfs iface.
+        let pick = nm.iter()
+            .find(|(d, ty, st, _)| ty == "wifi" && st == "connected"
+                && ifaces.contains(d))
+            .or_else(|| nm.iter().find(|(d, ty, _, _)| ty == "wifi"
+                && ifaces.contains(d)));
+        let iface = pick.map(|(d, _, _, _)| d.clone())
+            .unwrap_or_else(|| ifaces[0].clone());
+        let nm_row = nm.iter().find(|(d, _, _, _)| *d == iface);
+        let connected_nm = nm_row
+            .map(|(_, _, st, _)| st == "connected").unwrap_or(false);
+        let mut ssid = nm_row
+            .filter(|(_, _, st, c)| st == "connected" && c != "--")
+            .map(|(_, _, _, c)| c.clone()).unwrap_or_default();
+        // iw fallback (host-managed / no NM).
+        if ssid.is_empty() && cmd_exists("iw") {
             if let Ok(out) = crate::command_output_timeout("iw", &["dev", &iface, "info"]) {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if let Some(s) = line.trim().strip_prefix("ssid ") {
-                        ssid = s.trim().to_string();
+                    if let Some(v) = line.trim().strip_prefix("ssid ") {
+                        ssid = v.trim().to_string();
                     }
                 }
             }
         }
+        let operstate = read_trim(&sys_net.join(&iface).join("operstate"));
+        let connected = connected_nm || !ssid.is_empty()
+            || operstate == "up";
+        // Radio state: NM unavailable/unmanaged rows and
+        // operstate down read as off only when NM says so.
+        let nm_state = nm_row.map(|(_, _, st, _)| st.clone())
+            .unwrap_or_default();
+        let radio_on = !(nm_state == "unavailable"
+            || nm_state == "unmanaged" && operstate == "down");
         Probe::Available(json!({
             "interface": iface,
-            "state": if operstate.is_empty() { "unknown".to_string() } else { operstate },
+            "state": if !nm_state.is_empty() { nm_state }
+                else if operstate.is_empty() { "unknown".to_string() }
+                else { operstate },
             "manager": managed,
             "ssid": ssid,
-            "source": "/proc/net/wireless + /sys/class/net",
+            "connected": connected,
+            "radio_on": radio_on,
+            "source": "/proc/net/wireless + /sys/class/net + nmcli",
         }))
     }
 
@@ -1570,8 +1613,16 @@ pub mod probe {
         controllers.sort();
         if let Some(first) = controllers.into_iter().next() {
             let mut powered: Option<bool> = None;
+            let mut connected = false;
             if system_bus_present() && cmd_exists("bluetoothctl") {
-                if let Ok(out) = crate::command_output_timeout("bluetoothctl", &["show"]) {
+                // r300fix: ask THIS controller (multi-adapter
+                // machines: bare `show` reports the default,
+                // sysfs picked hci0 — icon disagreed).
+                let addr = read_trim(&sys_bt.join(&first).join("address"));
+                let args: Vec<&str> = if addr.is_empty() {
+                    vec!["show"]
+                } else { vec!["show", &addr] };
+                if let Ok(out) = crate::command_output_timeout("bluetoothctl", &args) {
                     let text = String::from_utf8_lossy(&out.stdout);
                     if text.contains("Powered: yes") {
                         powered = Some(true);
@@ -1579,10 +1630,20 @@ pub mod probe {
                         powered = Some(false);
                     }
                 }
+                // A connected device means Bluetooth is in
+                // use even if a stale powered read says no
+                // (Control Hub already treated it so; the
+                // panel icon did not).
+                if let Ok(out) = crate::command_output_timeout(
+                    "bluetoothctl", &["devices", "Connected"]) {
+                    connected = String::from_utf8_lossy(&out.stdout)
+                        .lines().any(|l| l.starts_with("Device "));
+                }
             }
             return Probe::Available(json!({
                 "controller": first,
                 "powered": powered,
+                "connected": connected,
                 "manager": if powered.is_some() { "bluetoothd" } else { "host" },
                 "source": "/sys/class/bluetooth",
             }));
@@ -1830,6 +1891,18 @@ pub mod probe {
         }
 
         #[test]
+        fn nmcli_device_status_connected_ssid() {
+            // r300fix: connected Wi-Fi must read connected
+            // from NM alone (no iw on the machine).
+            let rows = parse_nmcli_device_status(
+                "wlan0:wifi:connected:Home\\:Net\neth0:ethernet:unavailable:--\nwlan1:wifi:disconnected:--\n");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].2, "connected");
+            assert_eq!(rows[0].3, "Home:Net");
+            assert_eq!(rows[2].3, "--");
+        }
+
+        #[test]
         fn wifi_fixture_reports_host_managed_interface() {
             // No system bus in the test environment: the
             // interface must come back host-managed, never
@@ -1845,6 +1918,7 @@ pub mod probe {
                 Probe::Available(v) => {
                     assert_eq!(v.get("interface").and_then(|x| x.as_str()), Some("wlan0"));
                     assert_eq!(v.get("state").and_then(|x| x.as_str()), Some("up"));
+                    assert_eq!(v.get("connected").and_then(|x| x.as_bool()), Some(true));
                 }
                 other => panic!("expected Available, got {:?}", other),
             }

@@ -296,6 +296,15 @@ fn monitors_uncached(conn: &Conn, screen: usize, root: Window)
     out
 }
 
+/// r300fix: rect centred on ONE monitor (not the whole
+/// X screen — multi-head popups centred on the bezel).
+/// Size clamped inside the monitor with an 8px margin.
+pub fn centered_rect(mon: Monitor, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let w = w.clamp(1, (mon.w - 16).max(1));
+    let h = h.clamp(1, (mon.h - 16).max(1));
+    (mon.x + (mon.w - w) / 2, mon.y + (mon.h - h) / 2, w, h)
+}
+
 /// The primary monitor (panel/Dock/banners live here).
 pub fn primary_monitor(conn: &Conn, screen: usize) -> Monitor {
     let mons = monitors(conn, screen);
@@ -1074,6 +1083,14 @@ fn create_cursor_from_image(conn: &Conn, img: &CursorImage) -> Result<Cursor, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn centered_rect_centres_on_monitor() {
+        let mon = Monitor { x: 1920, y: 0, w: 1920, h: 1080, primary: true };
+        assert_eq!(centered_rect(mon, 400, 200), (2680, 440, 400, 200));
+        let (x, y, w, h) = centered_rect(mon, 5000, 5000);
+        assert!(x >= mon.x && y >= mon.y && x + w <= mon.x + mon.w && y + h <= mon.y + mon.h);
+    }
 
     #[test]
     fn wake_pipe_wakes_and_drains() {

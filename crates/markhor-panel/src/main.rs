@@ -215,8 +215,22 @@ fn parse_sni_kind(kind: &str) -> Option<(&str, &str)> {
 /// disabled panel icons looked identical (only the
 /// vendored on-glyphs exist; no wifi-off/volume-x).
 /// Pure predicate + one draw helper, both orientations.
-fn status_off_slash(kind: &str, dim: bool) -> bool {
-    dim && matches!(kind, "wifi" | "bluetooth" | "sound")
+fn status_off_slash(kind: &str, off: bool) -> bool {
+    off && matches!(kind, "wifi" | "bluetooth" | "sound")
+}
+
+/// r300fix (dim, off): connected = bright; radio on but
+/// not connected = dim, NO slash (slash means off);
+/// radio off = dim + slash. Pure.
+fn wifi_icon_state(connected: bool, radio_on: bool) -> (bool, bool) {
+    if connected { (false, false) }
+    else if radio_on { (true, false) }
+    else { (true, true) }
+}
+fn bt_icon_state(powered: Option<bool>, connected: bool) -> (bool, bool) {
+    if connected || powered == Some(true) { (false, false) }
+    else if powered == Some(false) { (true, true) }
+    else { (true, false) }
 }
 fn draw_off_slash(ctx: &cairo::Context, x: f64, y: f64, col: Rgba) {
     ctx.save().unwrap();
@@ -427,6 +441,10 @@ struct StatusItem {
     kind: String,
     label: String,
     dim: bool,
+    /// r300fix three-state icons: dim+off = radio off
+    /// (slash), dim only = on but not connected,
+    /// neither = connected/in use.
+    off: bool,
     /// SNI indicator payload (service, path, icon name).
     sni: Option<(String, String, String)>,
 }
@@ -834,28 +852,32 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
             if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
                 if p >= 0 {
-                    items.push(StatusItem { kind: "battery".into(), label: markhor_appkit::fmt_percent(p as i64), dim: false, sni: None });
+                    items.push(StatusItem { kind: "battery".into(), label: markhor_appkit::fmt_percent(p as i64), dim: false, off: false, sni: None });
                 }
             }
         }
     }
     if cfg.wifi {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::wifi() {
-            let ssid = v.get("ssid").and_then(|s| s.as_str()).unwrap_or("");
-            items.push(StatusItem { kind: "wifi".into(), label: String::new(), dim: ssid.is_empty(), sni: None });
+            let (dim, off) = wifi_icon_state(
+                v.get("connected").and_then(|c| c.as_bool()).unwrap_or(false),
+                v.get("radio_on").and_then(|c| c.as_bool()).unwrap_or(true));
+            items.push(StatusItem { kind: "wifi".into(), label: String::new(), dim, off, sni: None });
         }
     }
     if cfg.bluetooth {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::bluetooth() {
             let powered = v.get("powered").and_then(|p| p.as_bool());
-            items.push(StatusItem { kind: "bluetooth".into(), label: String::new(), dim: powered == Some(false), sni: None });
+            let connected = v.get("connected").and_then(|c| c.as_bool()).unwrap_or(false);
+            let (dim, off) = bt_icon_state(powered, connected);
+            items.push(StatusItem { kind: "bluetooth".into(), label: String::new(), dim, off, sni: None });
         }
     }
     if cfg.sound {
         let volume = markhor_core::sound_volume();
         if volume.is_some() || markhor_core::probe::sound().available() {
             let dim = markhor_core::sound_muted() || volume == Some(0);
-            items.push(StatusItem { kind: "sound".into(), label: String::new(), dim, sni: None });
+            items.push(StatusItem { kind: "sound".into(), label: String::new(), dim, off: dim, sni: None });
         }
     }
     items
@@ -1135,6 +1157,7 @@ impl Panel {
                     sni.title.clone()
                 },
                 dim: false,
+                off: false,
                 sni: Some((sni.service.clone(), sni.path.clone(),
                            sni.icon_name.clone())),
             });
@@ -1193,6 +1216,13 @@ impl Panel {
                 }
             }
             let _ = key;
+        }
+        if wifi_changed || bt_changed || sound_changed {
+            // r300fix: icon state follows the fresh data,
+            // not only the minute tick.
+            self.status_cache.invalidate();
+            self.refresh_status();
+            bar_dirty = true;
         }
         if bar_dirty {
             self.draw_bar();
@@ -1469,12 +1499,12 @@ impl Panel {
         self.cc_rect = if self.items_cfg.control_center { (ry, 40) } else { (ry, 0) };
         let cc_y = ry;
         self.status_rects.clear();
-        let mut status_draw: Vec<(i32, i32, String, String, bool, Option<String>)> = Vec::new();
+        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>)> = Vec::new();
         for item in self.status_items.iter().rev() {
             let ih = if item.kind == "battery" { 44 } else { 36 };
             ry -= ih;
             self.status_rects.push((ry, ih, item.kind.to_string()));
-            status_draw.push((ry, ih, item.label.clone(), item.kind.clone(), item.dim, item.sni.as_ref().map(|s| s.2.clone())));
+            status_draw.push((ry, ih, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone())));
         }
         self.menus_limit = ry.max(0);
 
@@ -1490,7 +1520,7 @@ impl Panel {
             for menu in &self.menus {
                 v.str(&menu.title).i32(menu.x).i32(menu.w);
             }
-            for (y, _h, label, kind, dim, icon) in &status_draw {
+            for (y, _h, label, kind, dim, _off, icon) in &status_draw {
                 v.i32(*y).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
             }
             v.finish()
@@ -1556,7 +1586,7 @@ impl Panel {
                 }
             }
             // Status items stacked.
-            for (y, ih, label, kind, dim, icon) in &status_draw {
+            for (y, ih, label, kind, dim, off, icon) in &status_draw {
                 if open_kind.as_deref() == Some(kind.as_str()) {
                     markhor_render::fill_rounded(
                         ctx, 3.0, *y as f64 + 2.0,
@@ -1590,7 +1620,7 @@ impl Panel {
                     );
                 } else {
                     glyphs.draw(ctx, glyph, gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, 16.0, col);
-                    if status_off_slash(kind, *dim) {
+                    if status_off_slash(kind, *off) {
                         draw_off_slash(ctx, gx, *y as f64 + (*ih as f64 - 16.0) / 2.0, col);
                     }
                 }
@@ -1681,7 +1711,7 @@ impl Panel {
         // keeps its percentage beside the battery glyph.
         // v0.0.213: Bluetooth joins the row; dim items are
         // the real off/muted/not-connected state.
-        let mut status_draw: Vec<(i32, i32, String, String, bool, Option<String>)> = Vec::new(); // (x, w, label, kind, dim)
+        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>)> = Vec::new(); // (x, w, label, kind, dim)
         for item in self.status_items.iter().rev() {
             let tw = if item.kind == "battery" {
                 let (tw, _) = markhor_render::text_size(&sctx, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, &item.label);
@@ -1691,7 +1721,7 @@ impl Panel {
             };
             rx -= tw + 12;
             self.status_rects.push((rx, tw + 12, item.kind.to_string()));
-            status_draw.push((rx, tw + 12, item.label.clone(), item.kind.clone(), item.dim, item.sni.as_ref().map(|s| s.2.clone())));
+            status_draw.push((rx, tw + 12, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone())));
         }
         drop(sctx);
         let _ = &mut scratch;
@@ -1744,7 +1774,7 @@ impl Panel {
                 .bool(self.items_cfg.spotlight)
                 .bool(self.items_cfg.control_center)
                 .str(self.dropdown_kind.as_deref().unwrap_or(""));
-            for (x, _w, label, kind, dim, icon) in &status_draw {
+            for (x, _w, label, kind, dim, _off, icon) in &status_draw {
                 v.i32(x - right_start).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
             }
             v.i32(spot_rx - right_start).i32(cc_rx - right_start);
@@ -1851,7 +1881,7 @@ impl Panel {
                             markhor_render::fill_rounded(ctx, bx + 1.5, knob_y, 8.0, 5.0, m.radius_xs, t.colors.surface_rgba().with_alpha(1.0));
                         }
                     }
-                    for (x, w2, label, kind, dim, icon) in &status_draw {
+                    for (x, w2, label, kind, dim, off, icon) in &status_draw {
                         // Open-dropdown highlight, same pill as
                         // an open left menu title.
                         if open_kind.as_deref() == Some(kind.as_str()) {
@@ -1887,7 +1917,7 @@ impl Panel {
                             glyphs.draw(ctx, glyph, *x as f64 + 8.0 + tw, gy, 16.0, col);
                         } else {
                             glyphs.draw(ctx, glyph, *x as f64 + 8.0, gy, 16.0, col);
-                            if status_off_slash(kind, *dim) {
+                            if status_off_slash(kind, *off) {
                                 draw_off_slash(ctx, *x as f64 + 8.0, gy, col);
                             }
                         }
@@ -2794,7 +2824,9 @@ impl Panel {
             return;
         }
         let m = self.theme.metrics.clone();
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        // r300fix: centre on the primary monitor, truly
+        // centred (was upper-third of the whole X screen).
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         // 2026-12-21 owner screenshot (dark, RDP/comp-off): a
         // thick opaque grey slab around the card. This window
         // was sized card+32 with a NON-standalone sheet, so
@@ -2818,9 +2850,7 @@ impl Panel {
             let ctx = cairo::Context::new(&surf).unwrap();
             sheet.preferred_size(&ctx, &m)
         };
-        let (w, h) = (pw.min((sw as i32 - 16).max(1)),
-                      ph.min((sh as i32 - 16).max(1)));
-        let (x, y) = ((sw as i32 - w) / 2, (sh as i32 - h) / 3);
+        let (x, y, w, h) = markhor_x11::centered_rect(mon, pw, ph);
         let Ok(win) = markhor_x11::create_argb_window_bg(
             &self.conn, self.screen, self.root, x as i16, y as i16,
             w as u16, h as u16, self.visual, self.colormap,
@@ -4139,6 +4169,18 @@ mod tests {
         }
         assert!(!status_off_slash("battery", true));
         assert!(!status_off_slash("sni::1.1|/x", true));
+    }
+
+    #[test]
+    fn status_icon_three_states() {
+        // r300fix truth table.
+        assert_eq!(wifi_icon_state(true, true), (false, false));
+        assert_eq!(wifi_icon_state(false, true), (true, false));
+        assert_eq!(wifi_icon_state(false, false), (true, true));
+        assert_eq!(bt_icon_state(Some(true), false), (false, false));
+        assert_eq!(bt_icon_state(Some(false), true), (false, false));
+        assert_eq!(bt_icon_state(Some(false), false), (true, true));
+        assert_eq!(bt_icon_state(None, false), (true, false));
     }
 
     #[test]

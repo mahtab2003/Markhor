@@ -575,7 +575,8 @@ impl App {
             return;
         };
         let m = self.theme.metrics.clone();
-        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
+        let (sw, sh) = (mon.w as u16, mon.h as u16);
         // Measure the message + buttons on a scratch ctx so
         // the geometry hugs the real wrapped text.
         let scratch = markhor_render::new_surface(4, 4);
@@ -616,10 +617,8 @@ impl App {
             &m,
             markhor_x11::comp_off(&self.conn, self.root),
         );
-        let win_pos = (
-            (sw as i32 - geom.w) / 2,
-            (sh as i32 - geom.h) / 2,
-        );
+        let (cx, cy, _, _) = markhor_x11::centered_rect(mon, geom.w, geom.h);
+        let win_pos = (cx, cy);
         let win = markhor_x11::create_argb_window_bg(
             &self.conn,
             self.screen,
