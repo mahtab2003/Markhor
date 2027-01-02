@@ -231,6 +231,10 @@ pub struct HoverTracker {
     pub busy: bool,
     cursors: Option<markhor_x11::CursorTheme>,
     applied_cursor: String,
+    /// r300fix5 perf: cursor tokens cached 1s. theme.metrics()
+    /// re-reads + re-parses metrics.toml twice; calling it per
+    /// MotionNotify made every new app crawl on hover.
+    cursor_metrics: Option<(std::time::Instant, markhor_theme::Metrics)>,
 }
 
 impl HoverTracker {
@@ -296,7 +300,16 @@ impl HoverTracker {
     /// `_MARKHOR_CURSOR`, which proofs assert). No-op when unchanged.
     /// Name comes from the cursor_* theme tokens (live metrics).
     pub fn apply_cursor(&mut self, conn: &Conn, win: u32, hits: &Hits, theme: &markhor_theme::Theme) {
-        let m = theme.metrics();
+        let stale = self
+            .cursor_metrics
+            .as_ref()
+            .map(|(t, _)| t.elapsed() > std::time::Duration::from_secs(1))
+            .unwrap_or(true);
+        if stale {
+            self.cursor_metrics =
+                Some((std::time::Instant::now(), theme.metrics()));
+        }
+        let m = &self.cursor_metrics.as_ref().unwrap().1;
         let name = if self.busy {
             m.cursor_busy.clone()
         } else {
