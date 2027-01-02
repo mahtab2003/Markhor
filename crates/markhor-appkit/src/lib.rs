@@ -1040,6 +1040,23 @@ pub fn table_row_fill(header: bool, zebra: bool, t: &Theme) -> Option<Rgba> {
     else { None }
 }
 
+/// R298 global fraction-count label: "3 of 12 selected"
+/// / "2/5 subtasks" one grouped, clamped spelling
+/// (Files status + select-all status and Reminders
+/// subtask count each hand-joined raw numbers).
+pub fn fmt_selected(sel: usize, total: usize) -> String {
+    let total = total.max(sel);
+    format!("{} of {} selected",
+        markhor_core::fmt_grouped(sel as u64),
+        markhor_core::fmt_grouped(total as u64))
+}
+pub fn fmt_done_of(done: usize, total: usize, noun: &str) -> String {
+    let total = total.max(done);
+    format!("{}/{} {noun}",
+        markhor_core::fmt_grouped(done as u64),
+        markhor_core::fmt_grouped(total as u64))
+}
+
 /// R297 global untitled fallback: "Untitled" /
 /// "Untitled <kind>" one spelling for empty titles
 /// (Notes "Untitled", Podcasts "Untitled feed",
@@ -3773,6 +3790,13 @@ mod tests {
         assert!(table_row_fill(false, true, &t).is_some());
         assert!(table_row_fill(false, false, &t).is_none());
         assert!(TABLE_HEADER_ALPHA < TABLE_ZEBRA_ALPHA);
+    }
+
+    #[test]
+    fn r298_fraction_count_labels() {
+        assert_eq!(fmt_selected(3, 1234), "3 of 1,234 selected");
+        assert_eq!(fmt_selected(9, 4), "9 of 9 selected");
+        assert_eq!(fmt_done_of(2, 5, "subtasks"), "2/5 subtasks");
     }
 
     #[test]

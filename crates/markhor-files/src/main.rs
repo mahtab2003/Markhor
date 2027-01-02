@@ -4262,7 +4262,7 @@ impl Files {
             format!("{} — {}", markhor_core::count_noun(self.entries.len(), "item", "items"), markhor_core::display_path(&self.dir))
         };
         let base = if !self.selection.is_empty() {
-            format!("{} of {} selected", self.selection.len(), self.entries.len())
+            markhor_appkit::fmt_selected(self.selection.len(), self.entries.len())
         } else {
             base
         };
@@ -8029,7 +8029,7 @@ impl Files {
             self.selected = Some(0);
         }
         println!("FILES_SELECT_ALL count={}", self.selection.len());
-        self.set_status(format!("{} of {} selected", self.selection.len(), self.entries.len()));
+        self.set_status(markhor_appkit::fmt_selected(self.selection.len(), self.entries.len()));
         self.draw();
     }
     /// Click selection with modifiers (state mask bits:

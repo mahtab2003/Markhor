@@ -2581,7 +2581,7 @@ impl Rem {
                 }
                 if !r.subtasks.is_empty() {
                     let done_n = r.subtasks.iter().filter(|s| s.done).count();
-                    parts.push(format!("{}/{} subtasks", done_n, r.subtasks.len()));
+                    parts.push(markhor_appkit::fmt_done_of(done_n, r.subtasks.len(), "subtasks")); // R298
                 }
                 let sub = parts.join(" \u{b7} ");
                 if let Some(due) = r.due {
