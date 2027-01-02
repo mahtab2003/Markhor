@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Shortcuts
+Comment=Automate tasks with actions, hotkeys and schedules
+Exec=markhor-shortcuts
+Icon=markhor-shortcuts
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=markhor-shortcuts
+Keywords=automation;workflow;actions;hotkey;schedule;

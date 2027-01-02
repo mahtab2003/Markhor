@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Home
+Comment=Rooms, accessories, scenes and automations
+Exec=markhor-home
+Icon=markhor-home
+Terminal=false
+Categories=Utility;
+StartupWMClass=markhor-home

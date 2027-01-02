@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Freeboard
+Comment=Infinite canvas for sketches, notes and ideas
+Exec=markhor-freeboard
+Icon=markhor-freeboard
+Terminal=false
+Categories=Graphics;Office;
+StartupWMClass=markhor-freeboard

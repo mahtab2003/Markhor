@@ -308,6 +308,66 @@ enum SpotRowIcon {
     Icon(String, String),        // icon, label
 }
 
+/// Spotlight preview pane width (macOS right-hand preview).
+const SPOT_PREVIEW_W: i32 = 264;
+fn spot_preview_w(base_pw: i32, screen_w: i32, has_results: bool) -> i32 {
+    if has_results && screen_w >= base_pw + SPOT_PREVIEW_W + 32 {
+        SPOT_PREVIEW_W
+    } else {
+        0
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n < 1024 { format!("{} B", n) }
+    else if n < 1024 * 1024 { format!("{:.1} KB", n as f64 / 1024.0) }
+    else if n < 1024 * 1024 * 1024 { format!("{:.1} MB", n as f64 / 1048576.0) }
+    else { format!("{:.2} GB", n as f64 / 1073741824.0) }
+}
+
+/// Preview detail lines for the selected result: real
+/// metadata (file size/path, app comment/categories,
+/// full definition), never placeholder text.
+fn spot_preview_lines(r: &markhor_search::ResultItem,
+    apps: &[markhor_core::apps::AppEntry]) -> Vec<String> {
+    match r.kind.as_str() {
+        "file" => {
+            let path = std::path::Path::new(&r.action);
+            let mut lines = vec![if path.is_dir() { "Folder".into() } else { "File".into() }];
+            if let Ok(md) = std::fs::metadata(path) {
+                if md.is_file() { lines.push(format!("Size  {}", fmt_bytes(md.len()))); }
+            }
+            if let Some(parent) = path.parent() {
+                lines.push(parent.to_string_lossy().to_string());
+            }
+            if !r.subtitle.is_empty() && !r.subtitle.starts_with('/') {
+                lines.push(r.subtitle.clone());
+            }
+            lines.push("Enter opens \u{b7} Ctrl+Enter reveals".into());
+            lines
+        }
+        "app" => {
+            let app = r.action.strip_prefix("appid:")
+                .and_then(|id| apps.iter().find(|a| a.id == id));
+            match app {
+                Some(a) => {
+                    let mut lines = vec!["Application".to_string()];
+                    if !a.comment.is_empty() { lines.push(a.comment.clone()); }
+                    let cats: Vec<&str> = a.categories.split(';').filter(|c| !c.is_empty()).collect();
+                    if !cats.is_empty() { lines.push(cats.join(" \u{b7} ")); }
+                    lines.push("Enter opens \u{b7} Ctrl+Enter reveals".into());
+                    lines
+                }
+                None => vec![r.subtitle.clone()],
+            }
+        }
+        "define" => vec![r.subtitle.clone(), "Enter copies the definition".into()],
+        "calc" | "convert" => vec![r.subtitle.clone(), "Enter copies the result".into()],
+        "web" => vec!["Opens in your default browser".into(), r.action.clone()],
+        _ => vec![r.subtitle.clone()],
+    }
+}
+
 /// Moonlight card background in card coordinates (shadow +
 /// frosted glass / fallback fill + border). The comp-off
 /// wallpaper backdrop is painted by the caller in window
@@ -510,6 +570,119 @@ fn set_dock_pinned(pinned: &[String]) {
     let _ = markhor_core::write_toml_json(&path, &v);
 }
 
+/// Markpad folders + custom order (macOS Launchpad model):
+/// persisted in launchpad.toml as {order:[token...],
+/// folders:[{name, apps:[id...]}]} where a token is an app
+/// id or "folder:<name>". Default (no file) is the scan's
+/// alphabetical order; new apps append alphabetically,
+/// vanished ids drop out, foldered apps leave the top grid
+/// but stay findable by search. Pure helpers, unit-tested.
+#[derive(Clone, Debug, PartialEq)]
+struct LpFolder { name: String, apps: Vec<String> }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LpItem { App(usize), Folder(usize) }
+
+fn lp_load() -> (Vec<String>, Vec<LpFolder>) {
+    let v = markhor_core::read_toml_json(&markhor_core::config_file("launchpad.toml"));
+    let order = v.get("order").and_then(|o| o.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string())).collect())
+        .unwrap_or_default();
+    let folders = v.get("folders").and_then(|f| f.as_array())
+        .map(|a| a.iter().filter_map(|f| {
+            let name = f.get("name")?.as_str()?.to_string();
+            let apps = f.get("apps").and_then(|x| x.as_array())
+                .map(|x| x.iter().filter_map(|y| y.as_str().map(|t| t.to_string())).collect())
+                .unwrap_or_default();
+            Some(LpFolder { name, apps })
+        }).collect())
+        .unwrap_or_default();
+    (order, folders)
+}
+
+fn lp_save(order: &[String], folders: &[LpFolder]) {
+    let v = serde_json::json!({
+        "order": order,
+        "folders": folders.iter().map(|f| serde_json::json!({"name": f.name, "apps": f.apps})).collect::<Vec<_>>(),
+    });
+    let _ = markhor_core::write_toml_json(&markhor_core::config_file("launchpad.toml"), &v);
+}
+
+/// Top-grid items from apps+order+folders. `apps` is the
+/// alphabetical scan; foldered ids are excluded from the
+/// top level. Tokens naming vanished apps/folders drop;
+/// unlisted items append (folders first in folder order,
+/// then apps alphabetically) so nothing is ever hidden.
+fn lp_items(apps: &[markhor_core::apps::AppEntry], order: &[String], folders: &[LpFolder]) -> Vec<LpItem> {
+    let foldered: std::collections::HashSet<&str> =
+        folders.iter().flat_map(|f| f.apps.iter().map(|a| a.as_str())).collect();
+    let mut out: Vec<LpItem> = Vec::new();
+    let mut seen_app = std::collections::HashSet::new();
+    let mut seen_folder = std::collections::HashSet::new();
+    for tok in order {
+        if let Some(name) = tok.strip_prefix("folder:") {
+            if let Some(fi) = folders.iter().position(|f| f.name == name) {
+                if seen_folder.insert(fi) { out.push(LpItem::Folder(fi)); }
+            }
+        } else if !foldered.contains(tok.as_str()) {
+            if let Some(ai) = apps.iter().position(|a| a.id == *tok) {
+                if seen_app.insert(ai) { out.push(LpItem::App(ai)); }
+            }
+        }
+    }
+    for (fi, _) in folders.iter().enumerate() {
+        if seen_folder.insert(fi) { out.push(LpItem::Folder(fi)); }
+    }
+    for (ai, a) in apps.iter().enumerate() {
+        if !foldered.contains(a.id.as_str()) && seen_app.insert(ai) {
+            out.push(LpItem::App(ai));
+        }
+    }
+    out
+}
+
+/// Token list naming every top item in display order —
+/// what a reorder/folder edit persists.
+fn lp_tokens(items: &[LpItem], apps: &[markhor_core::apps::AppEntry], folders: &[LpFolder]) -> Vec<String> {
+    items.iter().map(|it| match it {
+        LpItem::App(ai) => apps[*ai].id.clone(),
+        LpItem::Folder(fi) => format!("folder:{}", folders[*fi].name),
+    }).collect()
+}
+
+/// Move the item at `from` to slot `to` (clamped).
+fn lp_reorder(items: &mut Vec<LpItem>, from: usize, to: usize) {
+    if from >= items.len() || items.is_empty() { return; }
+    let to = to.min(items.len() - 1);
+    if from == to { return; }
+    let it = items.remove(from);
+    items.insert(to, it);
+}
+
+/// Folder name from the shared category when both apps
+/// agree on a known one, else "Folder" (macOS naming).
+fn lp_folder_name(a_cats: &str, b_cats: &str) -> String {
+    for (cat, label) in [("Utility", "Utilities"), ("Development", "Development"),
+        ("Graphics", "Graphics"), ("AudioVideo", "Media"), ("Game", "Games"),
+        ("Office", "Productivity"), ("Network", "Internet"), ("System", "System"),
+        ("Education", "Education")] {
+        if a_cats.split(';').any(|c| c == cat) && b_cats.split(';').any(|c| c == cat) {
+            return label.to_string();
+        }
+    }
+    "Folder".to_string()
+}
+
+/// Unique folder name ("Folder", "Folder 2", ...).
+fn lp_unique_name(base: &str, folders: &[LpFolder]) -> String {
+    if !folders.iter().any(|f| f.name == base) { return base.to_string(); }
+    for n in 2..100 {
+        let cand = format!("{} {}", base, n);
+        if !folders.iter().any(|f| f.name == cand) { return cand; }
+    }
+    base.to_string()
+}
+
 struct Launcher {
     conn: Conn,
     screen: usize,
@@ -644,6 +817,22 @@ struct Launcher {
     /// S6-006: Markpad right-click menu + its app index.
     menu: markhor_appkit::ContextMenu,
     menu_app: Option<usize>,
+    /// Folders/custom order/selection/drag (see LpFolder).
+    lp_order: Vec<String>,
+    lp_folders: Vec<LpFolder>,
+    items: Vec<LpItem>,
+    lp_sel: usize,
+    lp_cols: i32,
+    open_folder: Option<usize>,
+    menu_folder: Option<usize>,
+    lp_rename: Option<(usize, String)>,
+    /// Pending press: (item pos, x, y). Release decides
+    /// click (launch/open) vs drag (reorder/folder).
+    lp_press: Option<(usize, i32, i32)>,
+    /// Active drag: (item pos, cur x, cur y).
+    lp_drag: Option<(usize, i32, i32)>,
+    /// Drop target while dragging: (item pos, into-folder).
+    lp_drop: Option<(usize, bool)>,
 }
 
 /// (v0.0.7: the blur implementation moved to markhor_render::blur_surface so
@@ -687,6 +876,28 @@ fn veil_blur(src: &cairo::ImageSurface, sw: i32, sh: i32, divisor: i32) -> cairo
         cur = next;
     }
     cur
+}
+
+/// Folder tile: frosted rounded square with up to four
+/// mini app icons (macOS Launchpad folder look), drawn in
+/// an LP_ICON box at the node origin.
+fn paint_folder_icon(ctx: &cairo::Context, icons: &mut markhor_render::IconCache,
+    m: &markhor_theme::Metrics, t: &markhor_theme::Theme,
+    folder: &LpFolder, apps: &[markhor_core::apps::AppEntry]) {
+    let s = LP_ICON as f64;
+    markhor_render::fill_rounded(ctx, 0.0, 0.0, s, s, m.radius_lg,
+        t.colors.c(&t.colors.surface).with_alpha(0.82));
+    markhor_render::stroke_rounded(ctx, 0.5, 0.5, s - 1.0, s - 1.0, m.radius_lg,
+        t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+    let mini = 25.0;
+    let gap = (s - 2.0 * mini) / 3.0;
+    for (i, id) in folder.apps.iter().take(4).enumerate() {
+        if let Some(a) = apps.iter().find(|a| a.id == *id) {
+            let x = gap + (i % 2) as f64 * (mini + gap);
+            let y = gap + (i / 2) as f64 * (mini + gap);
+            icons.draw_icon_app(ctx, &a.icon, &a.name, &a.categories, x, y, mini);
+        }
+    }
 }
 
 impl Launcher {
@@ -864,9 +1075,119 @@ impl Launcher {
             .filter(|(_, a)| markhor_core::multi_term_match(&[&a.name], &q))
             .map(|(i, _)| i)
             .collect();
+        // Display items: search flattens (foldered apps are
+        // findable); an open folder shows its apps; else
+        // the persisted top grid.
+        self.items = if !self.query.is_empty() {
+            self.filtered.iter().map(|i| LpItem::App(*i)).collect()
+        } else if let Some(fi) = self.open_folder {
+            self.lp_folders.get(fi).map(|f| f.apps.iter()
+                .filter_map(|id| self.apps.iter().position(|a| a.id == *id))
+                .map(LpItem::App).collect()).unwrap_or_default()
+        } else {
+            lp_items(&self.apps, &self.lp_order, &self.lp_folders)
+        };
+        self.lp_sel = 0;
         self.page = 0;
         self.slide = None;
         self.press_x = None;
+        self.lp_press = None;
+        self.lp_drag = None;
+        self.lp_drop = None;
+    }
+
+    fn lp_persist(&mut self) {
+        if self.open_folder.is_none() && self.query.is_empty() {
+            self.lp_order = lp_tokens(&self.items, &self.apps, &self.lp_folders);
+        }
+        lp_save(&self.lp_order, &self.lp_folders);
+        println!("MARKPAD_LAYOUT_SAVED order={} folders={}", self.lp_order.len(), self.lp_folders.len());
+    }
+
+    /// Activate display item `pos` (launch app / open folder).
+    fn lp_activate(&mut self, pos: usize) {
+        match self.items.get(pos).copied() {
+            Some(LpItem::App(ai)) => {
+                let app = self.apps[ai].clone();
+                self.hide();
+                markhor_core::apps::record_recent(&app);
+                let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+            }
+            Some(LpItem::Folder(fi)) => {
+                self.open_folder = Some(fi);
+                println!("MARKPAD_FOLDER_OPEN name={}", self.lp_folders[fi].name);
+                self.refilter();
+                self.draw();
+            }
+            None => {}
+        }
+    }
+
+    /// Drop dragged item `from` on target `to`: centre =
+    /// folder create/join, edge = reorder. Inside an open
+    /// folder a drop on empty veil (to == usize::MAX)
+    /// removes the app from the folder.
+    fn lp_drop_item(&mut self, from: usize, to: usize, into: bool) {
+        if self.query.is_empty() && self.open_folder.is_none() {
+            if into && from != to {
+                let (Some(src), Some(dst)) = (self.items.get(from).copied(), self.items.get(to).copied()) else { return };
+                match (src, dst) {
+                    (LpItem::App(sa), LpItem::App(da)) => {
+                        let base = lp_folder_name(&self.apps[sa].categories, &self.apps[da].categories);
+                        let name = lp_unique_name(&base, &self.lp_folders);
+                        let ids = vec![self.apps[da].id.clone(), self.apps[sa].id.clone()];
+                        self.lp_folders.push(LpFolder { name: name.clone(), apps: ids });
+                        println!("MARKPAD_FOLDER_CREATED name={}", name);
+                    }
+                    (LpItem::App(sa), LpItem::Folder(fi)) => {
+                        let id = self.apps[sa].id.clone();
+                        if !self.lp_folders[fi].apps.contains(&id) {
+                            self.lp_folders[fi].apps.push(id);
+                        }
+                        println!("MARKPAD_FOLDER_JOIN name={}", self.lp_folders[fi].name);
+                    }
+                    _ => { lp_reorder(&mut self.items, from, to); }
+                }
+            } else {
+                lp_reorder(&mut self.items, from, to);
+            }
+            self.lp_persist();
+            self.refilter();
+            self.draw();
+        } else if let Some(fi) = self.open_folder {
+            // Reorder inside the folder, or drag out to veil.
+            if to == usize::MAX {
+                if let Some(LpItem::App(ai)) = self.items.get(from).copied() {
+                    let id = self.apps[ai].id.clone();
+                    self.lp_folders[fi].apps.retain(|a| a != &id);
+                    println!("MARKPAD_FOLDER_REMOVE app={} folder={}", id, self.lp_folders[fi].name);
+                    if self.lp_folders[fi].apps.len() <= 1 {
+                        // macOS dissolves a one-app folder.
+                        let rest = self.lp_folders[fi].apps.clone();
+                        let name = self.lp_folders[fi].name.clone();
+                        self.lp_folders.remove(fi);
+                        self.lp_order.retain(|t| t != &format!("folder:{}", name));
+                        self.lp_order.extend(rest);
+                        self.open_folder = None;
+                        println!("MARKPAD_FOLDER_DISSOLVED name={}", name);
+                    }
+                    lp_save(&self.lp_order, &self.lp_folders);
+                    self.refilter();
+                    self.draw();
+                }
+            } else if from != to {
+                let mut ids: Vec<String> = self.items.iter().filter_map(|it| match it {
+                    LpItem::App(ai) => Some(self.apps[*ai].id.clone()), _ => None }).collect();
+                if from < ids.len() && to < ids.len() {
+                    let id = ids.remove(from);
+                    ids.insert(to, id);
+                    self.lp_folders[fi].apps = ids;
+                    lp_save(&self.lp_order, &self.lp_folders);
+                    self.refilter();
+                    self.draw();
+                }
+            }
+        }
     }
 
     /// Retained-mode Markpad (v0.0.38): frosted veil node
@@ -904,7 +1225,9 @@ impl Launcher {
         // slide frame also presents via block diff.
         let animating = alpha < 0.999 || self.slide.is_some();
 
-        let lp = lp_layout(sw, sh, m.launcher_columns, self.filtered.len());
+        let lp = lp_layout(sw, sh, m.launcher_columns, self.items.len());
+        self.lp_cols = lp.cols;
+        if self.lp_sel >= self.items.len() { self.lp_sel = self.items.len().saturating_sub(1); }
         let (cols, cell_w, per_page, pages) = (lp.cols, lp.cell_w, lp.per_page, lp.pages);
         self.per_page = per_page;
         // A bigger screen means fewer pages: without this
@@ -943,7 +1266,8 @@ impl Launcher {
 
         // Cell layout + hit rects (settled page only).
         struct Cell {
-            app_idx: usize,
+            pos: usize,
+            item: LpItem,
             cx: i32,
             cy: i32,
         }
@@ -952,12 +1276,12 @@ impl Launcher {
         for (page, x_off, record) in &page_offsets {
             let gx = lp.gx + x_off;
             let start = page * per_page;
-            for (slot, app_idx) in self.filtered.iter().skip(start).take(per_page).enumerate() {
+            for (slot, item) in self.items.iter().skip(start).take(per_page).enumerate() {
                 let cx = gx + (slot as i32 % cols) * cell_w;
                 let cy = lp.gy + (slot as i32 / cols) * LP_CELL_H;
-                cells.push(Cell { app_idx: *app_idx, cx, cy });
+                cells.push(Cell { pos: start + slot, item: *item, cx, cy });
                 if *record {
-                    self.hits.push((cx, cy, cell_w, LP_CELL_H, *app_idx));
+                    self.hits.push((cx, cy, cell_w, LP_CELL_H, start + slot));
                 }
             }
         }
@@ -980,9 +1304,16 @@ impl Launcher {
                 .i32(sh);
             v.finish()
         };
+        let pill_text = if let Some((_, name)) = &self.lp_rename {
+            format!("{}|", name)
+        } else if let Some(fi) = self.open_folder {
+            self.lp_folders.get(fi).map(|f| f.name.clone()).unwrap_or_default()
+        } else {
+            self.query.clone()
+        };
         let pill_version = {
             let mut v = VersionBuilder::new();
-            v.u64(self.theme.generation).str(&self.query).i32(sw);
+            v.u64(self.theme.generation).str(&pill_text).i32(sw);
             v.finish()
         };
         let pill_w = 280.min((sw - 32).max(80));
@@ -992,33 +1323,60 @@ impl Launcher {
             NodeSpec::new(2, Bounds::new(pill_x, 46 + dy_i, pill_w, 30), pill_version)
                 .with_opacity(alpha),
         ];
-        if self.filtered.is_empty() {
+        if self.items.is_empty() {
             let version = VersionBuilder::new().u64(self.theme.generation).i32(sw).finish();
             specs.push(
                 NodeSpec::new(3, Bounds::new(0, sh / 2 + dy_i, sw, 40), version)
                     .with_opacity(alpha),
             );
         }
+        // Keyboard selection bubble behind the selected cell
+        // (only when it is on the settled page).
+        let sel_cell = cells.iter().find(|c| c.pos == self.lp_sel && self.slide.is_none());
+        if let Some(c) = sel_cell {
+            let version = VersionBuilder::new().u64(self.theme.generation)
+                .u64(self.lp_sel as u64).i32(cell_w).finish();
+            specs.push(NodeSpec::new(5, Bounds::new(c.cx + 6, c.cy + dy_i, cell_w - 12, LP_CELL_H - 4), version)
+                .with_opacity(alpha));
+        }
+        // Drop-target ring while dragging (accent = into folder).
+        if let (Some((dpos, into)), Some(_)) = (self.lp_drop, self.lp_drag) {
+            if let Some(c) = cells.iter().find(|c| c.pos == dpos) {
+                let version = VersionBuilder::new().u64(self.theme.generation)
+                    .u64(dpos as u64).bool(into).i32(cell_w).finish();
+                specs.push(NodeSpec::new(7, Bounds::new(c.cx + 4, c.cy - 2 + dy_i, cell_w - 8, LP_CELL_H), version)
+                    .with_opacity(alpha));
+            }
+        }
         // Cell specs in page order; ids by app identity so a
         // surviving app keeps its rasters across filter/page
         // moves. Duplicate ids (same app twice in the scan)
         // keep the first, per the scene contract.
-        // (id, app_idx, cx, cy, is_icon)
-        let mut cell_specs: Vec<(u64, usize, i32, i32, bool)> = Vec::new();
+        // (id, item, cx, cy, is_icon)
+        let mut cell_specs: Vec<(u64, LpItem, i32, i32, bool)> = Vec::new();
         for cell in &cells {
-            let app = &self.apps[cell.app_idx];
             let version = {
                 let mut v = VersionBuilder::new();
                 v.u64(self.theme.generation)
                     .str(&t.icon_theme)
-                    .bool(m.mac_style_icons)
-                    .str(&app.name)
-                    .str(&app.icon)
-                    .str(&app.categories)
-                    // Live Calendar icon: painted date, so a
-                    // Markpad left running across midnight
-                    // repaints that cell on its next open.
-                    .str(&markhor_render::dynamic_icon_version(&app.icon, &app.categories));
+                    .bool(m.mac_style_icons);
+                match cell.item {
+                    LpItem::App(ai) => {
+                        let app = &self.apps[ai];
+                        v.str(&app.name).str(&app.icon).str(&app.categories)
+                            .str(&markhor_render::dynamic_icon_version(&app.icon, &app.categories));
+                    }
+                    LpItem::Folder(fi) => {
+                        let f = &self.lp_folders[fi];
+                        v.str(&f.name);
+                        for id in f.apps.iter().take(4) {
+                            v.str(id);
+                            if let Some(a) = self.apps.iter().find(|a| a.id == *id) {
+                                v.str(&a.icon).str(&a.categories);
+                            }
+                        }
+                    }
+                }
                 v.finish()
             };
             let ix = cell.cx + (cell_w - LP_ICON_SLOT) / 2 + (LP_ICON_SLOT - LP_ICON) / 2;
@@ -1043,13 +1401,15 @@ impl Launcher {
             ] {
                 let id = VersionBuilder::new()
                     .str(kind)
-                    .u64(cell.app_idx as u64)
+                    .u64(match cell.item { LpItem::App(ai) => ai as u64, LpItem::Folder(fi) => 0xF000_0000 + fi as u64 })
                     .finish();
                 if cell_specs.iter().any(|(cid, _, _, _, _)| *cid == id) {
                     continue;
                 }
-                specs.push(NodeSpec::new(id, bounds, version).with_opacity(alpha));
-                cell_specs.push((id, cell.app_idx, cell.cx, cell.cy, is_icon));
+                let dim = self.lp_drag.map(|d| d.0) == Some(cell.pos);
+                specs.push(NodeSpec::new(id, bounds, version)
+                    .with_opacity(if dim { alpha * 0.35 } else { alpha }));
+                cell_specs.push((id, cell.item, cell.cx, cell.cy, is_icon));
             }
         }
         if pages > 1 {
@@ -1073,9 +1433,22 @@ impl Launcher {
             );
         }
 
-        let query = self.query.clone();
+        // Drag ghost: the dragged icon follows the pointer.
+        if let Some((dpos, dx, dy2)) = self.lp_drag {
+            if let Some(item) = self.items.get(dpos).copied() {
+                let version = VersionBuilder::new().u64(self.theme.generation)
+                    .u64(match item { LpItem::App(ai) => ai as u64, LpItem::Folder(fi) => 0xF000_0000 + fi as u64 })
+                    .finish();
+                specs.push(NodeSpec::new(6, Bounds::new(dx - LP_ICON / 2, dy2 - LP_ICON / 2, LP_ICON, LP_ICON), version)
+                    .with_opacity(alpha * 0.9));
+            }
+        }
+        let query = pill_text.clone();
         let page = self.page;
         let apps = &self.apps;
+        let folders = &self.lp_folders;
+        let drag_item = self.lp_drag.and_then(|d| self.items.get(d.0).copied());
+        let drop_into = self.lp_drop.map(|d| d.1).unwrap_or(false);
         let icons = &mut self.icons;
         let veil_bg = &self.veil_bg;
         let conn = &self.conn;
@@ -1150,23 +1523,53 @@ impl Launcher {
                     }
                     let _ = dots_w;
                 }
+                5 => {
+                    // Selection bubble (node-local = cell box).
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, (cell_w - 12) as f64, (LP_CELL_H - 4) as f64,
+                        m.radius_lg, t.colors.c(&t.colors.selection).with_alpha(0.32));
+                }
+                7 => {
+                    markhor_render::stroke_rounded(ctx, 1.0, 1.0, (cell_w - 10) as f64, (LP_CELL_H - 2) as f64,
+                        m.radius_lg, t.colors.c(&t.colors.accent).with_alpha(if drop_into { 0.95 } else { 0.45 }),
+                        if drop_into { 2.5 } else { 1.5 });
+                }
+                6 => {
+                    match drag_item {
+                        Some(LpItem::App(ai)) => {
+                            let app = &apps[ai];
+                            icons.draw_icon_app(ctx, &app.icon, &app.name, &app.categories, 0.0, 0.0, LP_ICON as f64);
+                        }
+                        Some(LpItem::Folder(fi)) => {
+                            paint_folder_icon(ctx, icons, &m, &t, &folders[fi], apps);
+                        }
+                        None => {}
+                    }
+                }
                 _ => {
-                    let Some((_, app_idx, cx, cy, is_icon)) =
+                    let Some((_, item, cx, cy, is_icon)) =
                         cell_specs.iter().find(|(cid, _, _, _, _)| *cid == id)
                     else {
                         return;
                     };
-                    let app = &apps[*app_idx];
                     if *is_icon {
-                        // Node-local = icon box; v0.0.31 padding
-                        // is in the bounds placement.
-                        icons.draw_icon_app(ctx, &app.icon, &app.name, &app.categories, 0.0, 0.0, LP_ICON as f64);
+                        match item {
+                            LpItem::App(ai) => {
+                                let app = &apps[*ai];
+                                icons.draw_icon_app(ctx, &app.icon, &app.name, &app.categories, 0.0, 0.0, LP_ICON as f64);
+                            }
+                            LpItem::Folder(fi) => {
+                                paint_folder_icon(ctx, icons, &m, &t, &folders[*fi], apps);
+                            }
+                        }
                     } else {
                         let mut fo = cairo::FontOptions::new().unwrap();
                         fo.set_antialias(cairo::Antialias::Gray);
                         ctx.set_font_options(&fo);
-                        // Two-line macOS label, pango-enforced cap.
-                        markhor_render::draw_text_multiline(ctx, 0.0, 0.0, (cell_w - 2 * LP_LABEL_PAD) as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &app.name, 2, true);
+                        let label = match item {
+                            LpItem::App(ai) => apps[*ai].name.clone(),
+                            LpItem::Folder(fi) => folders[*fi].name.clone(),
+                        };
+                        markhor_render::draw_text_multiline(ctx, 0.0, 0.0, (cell_w - 2 * LP_LABEL_PAD) as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &label, 2, true);
                     }
                     let _ = (cx, cy);
                 }
@@ -1188,7 +1591,7 @@ impl Launcher {
     /// otherwise the change is instant.
     fn set_page(&mut self, to: usize) {
         let per_page = self.per_page.max(1);
-        let pages = (self.filtered.len() + per_page - 1) / per_page;
+        let pages = (self.items.len() + per_page - 1) / per_page;
         if pages == 0 || to >= pages || to == self.page {
             return;
         }
@@ -1250,6 +1653,11 @@ impl Launcher {
         self.visible = true;
         self.lp_exposes = 0;
         self.query.clear();
+        self.open_folder = None;
+        self.lp_rename = None;
+        let (order, folders) = lp_load();
+        self.lp_order = order;
+        self.lp_folders = folders;
         self.rescan_apps();
         self.retry_poisoned_icons();
         self.refilter();
@@ -1309,7 +1717,7 @@ impl Launcher {
         println!(
             "MARKPAD_OPEN size={}x{} comp_off={} backdrop={} apps={} per_page={} snapshot_ms={} draw_ms={} total_ms={}",
             sw, sh, markhor_x11::comp_off(&self.conn, self.root), backdrop_src,
-            self.filtered.len(), self.per_page, snapshot_ms, draw_ms,
+            self.items.len(), self.per_page, snapshot_ms, draw_ms,
             open_t0.elapsed().as_millis());
     }
 
@@ -1343,9 +1751,24 @@ impl Launcher {
     /// S6-006: Markpad right-click — Open, Keep in Dock
     /// (the pin path while the veil covers the Dock), Reveal
     /// in Minder. All real; no jiggle/delete theatre.
+    fn open_folder_menu(&mut self, fi: usize, x: i32, y: i32) {
+        let Some(folder) = self.lp_folders.get(fi).cloned() else { return };
+        self.menu_folder = Some(fi);
+        self.menu_app = None;
+        self.menu.open(&self.conn, x, y, vec![
+            markhor_appkit::MenuItem::new("Open", "open-folder"),
+            markhor_appkit::MenuItem::separator(),
+            markhor_appkit::MenuItem::new("Rename Folder", "rename-folder"),
+            markhor_appkit::MenuItem::new("Sort Alphabetically", "sort-alpha"),
+        ]);
+        self.epoch = markhor_x11::popup_epoch(&self.conn, self.root);
+        println!("MARKPAD_FOLDER_MENU name={}", folder.name);
+    }
+
     fn open_app_menu(&mut self, app_idx: usize, x: i32, y: i32) {
         let Some(app) = self.apps.get(app_idx).cloned() else { return };
         self.menu_app = Some(app_idx);
+        self.menu_folder = None;
         let pinned = dock_pinned().iter().any(|p| p == &app.id);
         let keep = if pinned {
             markhor_appkit::MenuItem::checked("Keep in Dock", "unpin", true)
@@ -1357,6 +1780,8 @@ impl Launcher {
             markhor_appkit::MenuItem::separator(),
             keep,
             markhor_appkit::MenuItem::new("Reveal in Minder", "reveal"),
+            markhor_appkit::MenuItem::separator(),
+            markhor_appkit::MenuItem::new("Sort Alphabetically", "sort-alpha"),
         ]);
         // The shared menu bumps the popup epoch on open; adopt
         // it or our own PropertyNotify handler closes Markpad
@@ -1366,6 +1791,29 @@ impl Launcher {
     }
 
     fn app_menu_action(&mut self, action: &str) {
+        if action == "sort-alpha" {
+            // Alphabetical top grid; folders stay (sorted by
+            // name among themselves at their positions' end).
+            self.lp_order.clear();
+            lp_save(&self.lp_order, &self.lp_folders);
+            self.open_folder = None;
+            self.refilter();
+            self.draw();
+            println!("MARKPAD_SORT_ALPHA");
+            return;
+        }
+        if action == "open-folder" {
+            if let Some(fi) = self.menu_folder { self.open_folder = Some(fi); self.refilter(); self.draw(); }
+            return;
+        }
+        if action == "rename-folder" {
+            if let Some(fi) = self.menu_folder {
+                let name = self.lp_folders[fi].name.clone();
+                self.lp_rename = Some((fi, name));
+                self.draw();
+            }
+            return;
+        }
         let Some(app) = self.menu_app.and_then(|i| self.apps.get(i).cloned()) else { return };
         match action {
             "open" => {
@@ -1637,7 +2085,9 @@ impl Launcher {
         let spot_sb_shown = self.spot_scrollbar_shown(&m);
         let n = total.min(SPOT_VISIBLE as usize) as i32;
         let empty_note = self.spot_results.is_empty() && !self.spot_query.is_empty();
-        let ph_target = spot_panel_height(n, empty_note, &m);
+        let preview_w0 = spot_preview_w(pw, sw as i32, total > 0);
+        let ph_target = spot_panel_height(n, empty_note, &m)
+            .max(if preview_w0 > 0 { 308 } else { 0 });
         // v0.1.4 stage 2: the panel grows/shrinks smoothly
         // as results change (Page settle, frame-rate
         // independent) instead of snapping per keystroke.
@@ -1670,12 +2120,17 @@ impl Launcher {
             self.spot_h_cur.round() as i32
         };
         let mg = self.spot_mg;
-        if ph != self.spot_h {
+        // Preview pane widens the card; window re-centres.
+        let preview_w = preview_w0;
+        let tw = pw + preview_w;
+        let want_x = (sw as i32 - tw) / 2;
+        if ph != self.spot_h || want_x != self.spot_x {
             self.spot_h = ph;
+            self.spot_x = want_x;
             self.spot_self_expose = true;
             let _ = self.conn.configure_window(
                 self.spot_win,
-                &ConfigureWindowAux::new().width((pw + 2 * mg) as u32).height((ph + 2 * mg) as u32),
+                &ConfigureWindowAux::new().x(want_x - mg).width((tw + 2 * mg) as u32).height((ph + 2 * mg) as u32),
             );
         }
         let row = spot_row_layout(pw, &m);
@@ -1711,6 +2166,8 @@ impl Launcher {
                 "define" => SpotRowIcon::Icon("markhor-spotlight-define".into(), "Aa".into()),
                 "action" => SpotRowIcon::Icon("markhor-spotlight-action".into(), "⚡".into()),
                 "clipboard" => SpotRowIcon::Icon("markhor-spotlight-result".into(), "⧉".into()),
+                "web" => SpotRowIcon::Icon("markhor-spotlight-web".into(), "◎".into()),
+                "settings" => SpotRowIcon::Icon("markhor-spotlight-action".into(), "⚙".into()),
                 _ => SpotRowIcon::Icon("markhor-spotlight-result".into(), r.title.clone()),
             })
             .collect();
@@ -1724,7 +2181,7 @@ impl Launcher {
             (1.0, 0.0)
         };
         if mg == 0 {
-            markhor_render::shape_window_rounded(&self.conn, self.spot_win, 0, 0, pw, ph, m.radius_xl);
+            markhor_render::shape_window_rounded(&self.conn, self.spot_win, 0, 0, tw, ph, m.radius_xl);
         }
         let dy_i = dy.round() as i32;
         // v0.0.38 entrance: same band/header/row specs as
@@ -1741,7 +2198,7 @@ impl Launcher {
             let mut v = VersionBuilder::new();
             v.u64(self.theme.generation)
                 .i32(mg)
-                .i32(pw)
+                .i32(tw)
                 .i32(self.spot_x)
                 .i32(self.spot_y)
                 .bool(self.spot_bg.is_some())
@@ -1771,7 +2228,7 @@ impl Launcher {
             v.finish()
         };
 
-        let win_w = pw + 2 * mg;
+        let win_w = tw + 2 * mg;
         let win_h = ph + 2 * mg;
         let specs: Vec<NodeSpec> = {
             // Card background as fixed-height bands (ids 10+i,
@@ -1806,7 +2263,7 @@ impl Launcher {
                 band_i += 1;
             }
             specs.push(
-                NodeSpec::new(2, Bounds::new(mg, mg + dy_i, pw, spot_first_row_y(&m)), VersionBuilder::new().u64(common).str(&query).finish())
+                NodeSpec::new(2, Bounds::new(mg, mg + dy_i, tw, spot_first_row_y(&m)), VersionBuilder::new().u64(common).str(&query).finish())
                     .with_opacity(alpha),
             );
             for (i, r) in results.iter().enumerate() {
@@ -1835,9 +2292,36 @@ impl Launcher {
                         .with_opacity(alpha),
                 );
             }
+            if preview_w > 0 {
+                if let Some(sel) = self.spot_results.get(spot_sel as usize) {
+                    let version = VersionBuilder::new().u64(common)
+                        .str(&sel.kind).str(&sel.title).str(&sel.subtitle).str(&sel.action)
+                        .i32(ph).finish();
+                    specs.push(
+                        NodeSpec::new(6, Bounds::new(mg + pw, mg + dy_i, preview_w, ph), version)
+                            .with_opacity(alpha),
+                    );
+                }
+            }
             specs
         };
 
+        let sel_result = self.spot_results.get(spot_sel as usize).cloned();
+        let sel_lines = sel_result.as_ref().map(|r| spot_preview_lines(r, &self.apps)).unwrap_or_default();
+        let sel_icon = sel_result.as_ref().map(|r| match r.kind.as_str() {
+            "app" => r.action.strip_prefix("appid:")
+                .and_then(|id| self.apps.iter().find(|a| a.id == id))
+                .map(|a| SpotRowIcon::App(a.icon.clone(), a.name.clone(), a.categories.clone()))
+                .unwrap_or_else(|| SpotRowIcon::Icon("markhor-spotlight-app".into(), r.title.clone())),
+            "file" => SpotRowIcon::Icon(
+                if std::path::Path::new(&r.action).is_dir() { "folder".into() } else { "text-x-generic".into() },
+                r.title.clone()),
+            "calc" => SpotRowIcon::Icon("markhor-spotlight-calc".into(), "=".into()),
+            "convert" => SpotRowIcon::Icon("markhor-spotlight-convert".into(), "⇄".into()),
+            "define" => SpotRowIcon::Icon("markhor-spotlight-define".into(), "Aa".into()),
+            "web" => SpotRowIcon::Icon("markhor-spotlight-web".into(), "◎".into()),
+            _ => SpotRowIcon::Icon("markhor-spotlight-result".into(), r.title.clone()),
+        });
         let icons = &mut self.icons;
         let bg = &self.spot_bg;
         let conn = &self.conn;
@@ -1856,11 +2340,11 @@ impl Launcher {
                     ctx.translate(0.0, -(band_y as f64));
                     paint_backdrop(ctx);
                     ctx.translate(mg as f64, mg as f64);
-                    spot_paint_card(ctx, &m, &t, pw, ph, mg, bg.as_ref(), spot_x, spot_y);
+                    spot_paint_card(ctx, &m, &t, tw, ph, mg, bg.as_ref(), spot_x, spot_y);
                 }
                 2 => {
                     // Bounds origin is the card origin.
-                    spot_paint_header(ctx, &m, &t, pw, &query);
+                    spot_paint_header(ctx, &m, &t, tw, &query);
                 }
                 5 => {
                     // Node-local: track origin; thumb offset
@@ -1869,6 +2353,41 @@ impl Launcher {
                         markhor_render::fill_rounded(ctx, 0.0, (sb.thumb_y - sb.track_y) as f64,
                             markhor_appkit::SCROLLBAR_THUMB_W, sb.thumb_h as f64, markhor_appkit::SCROLLBAR_THUMB_W / 2.0,
                             t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
+                    }
+                }
+                6 => {
+                    // Preview pane, node-local = pane box.
+                    if let (Some(r), Some(icon)) = (&sel_result, &sel_icon) {
+                        let mut fo = cairo::FontOptions::new().unwrap();
+                        fo.set_antialias(cairo::Antialias::Gray);
+                        ctx.set_font_options(&fo);
+                        markhor_render::fill_rounded(ctx, 0.0, 16.0, 1.0, (ph - 32).max(1) as f64,
+                            m.radius_xs, t.colors.c(&t.colors.border).with_alpha(0.7));
+                        let isz = 64.0;
+                        let ix = (preview_w as f64 - isz) / 2.0;
+                        match icon {
+                            SpotRowIcon::App(icon, name, cats) =>
+                                icons.draw_icon_app(ctx, icon, name, cats, ix, 24.0, isz),
+                            SpotRowIcon::Icon(icon, label) =>
+                                icons.draw_icon(ctx, icon, label, ix, 24.0, isz),
+                        }
+                        let mut y = 24.0 + isz + 12.0;
+                        // Title (up to 2 lines), then detail lines.
+                        markhor_render::draw_text_multiline(ctx, 16.0, y, (preview_w - 32) as f64,
+                            &m.font_family, m.font_size + 2.0, markhor_render::Weight::Semibold,
+                            t.colors.c(&t.colors.text), &r.title, 2, true);
+                        y += 40.0;
+                        for line in &sel_lines {
+                            if y > ph as f64 - 28.0 { break; }
+                            markhor_render::draw_text_multiline(ctx, 16.0, y, (preview_w - 32) as f64,
+                                &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal,
+                                t.colors.c(&t.colors.text_secondary), line, 3, true);
+                            // Pitch by wrapped length so a
+                            // two-line comment never overlaps
+                            // the next detail line.
+                            let lines = (line.chars().count() as f64 / 34.0).ceil().max(1.0);
+                            y += 16.0 + lines * 15.0;
+                        }
                     }
                 }
                 3 => {
@@ -1961,7 +2480,36 @@ impl Launcher {
                         .arg("--page").arg(page).spawn();
                 }
             }
+            "web" => {
+                self.spot_hide();
+                if let Err(e) = std::process::Command::new("xdg-open").arg(&r.action).spawn() {
+                    markhor_core::apps::report_launch_failure(
+                        "markhor-launcher", &r.title, &e.to_string());
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+impl Launcher {
+    /// Ctrl+Enter: reveal the selected file/app in Minder
+    /// instead of opening it (Spotlight Cmd+Enter peer).
+    fn spot_reveal(&mut self, idx: usize) {
+        let Some(r) = self.spot_results.get(idx).cloned() else { return };
+        let dir = match r.kind.as_str() {
+            "file" => std::path::Path::new(&r.action).parent()
+                .map(|p| p.to_string_lossy().to_string()),
+            "app" => r.action.strip_prefix("appid:")
+                .and_then(|id| self.apps.iter().find(|a| a.id == id))
+                .and_then(|a| std::path::Path::new(&a.desktop_file).parent()
+                    .map(|p| p.to_string_lossy().to_string())),
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            println!("SPOTLIGHT_REVEAL dir={}", dir);
+            self.spot_hide();
+            markhor_core::apps::launch(&["markhor-files".into(), dir]);
         }
     }
 }
@@ -2069,7 +2617,7 @@ fn main() {
         sh,
         visual,
         colormap,
-        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::KEY_PRESS | EventMask::EXPOSURE,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::KEY_PRESS | EventMask::EXPOSURE,
         true,
     )
     .expect("launcher window");
@@ -2188,6 +2736,17 @@ fn main() {
         started: std::time::Instant::now(),
         menu: lp_menu,
         menu_app: None,
+        lp_order: Vec::new(),
+        lp_folders: Vec::new(),
+        items: Vec::new(),
+        lp_sel: 0,
+        lp_cols: 7,
+        open_folder: None,
+        menu_folder: None,
+        lp_rename: None,
+        lp_press: None,
+        lp_drag: None,
+        lp_drop: None,
     };
     // Clear any stale Markpad-open flag from a crashed
     // previous launcher so the Dock is never stranded hidden.
@@ -2414,6 +2973,18 @@ fn main() {
                 }
             }
             Event::MotionNotify(e) if e.event == launcher.spot_win => {
+                // Hover selects the row under the pointer.
+                if launcher.spot_sb_drag.is_none() {
+                    let (hx, hy) = (e.event_x as i32 - launcher.spot_mg, e.event_y as i32 - launcher.spot_mg);
+                    if let Some(&(_, _, _, _, idx)) = launcher.spot_hits.iter()
+                        .find(|(x, y, w, h, _)| hx >= *x && hx < x + w && hy >= *y && hy < y + h)
+                    {
+                        if launcher.spot_sel != idx as i32 {
+                            launcher.spot_sel = idx as i32;
+                            launcher.spot_draw();
+                        }
+                    }
+                }
                 // v0.0.92: results thumb drag, live 1:1.
                 if let Some((grab, track_y, track_h, thumb_h, max_off)) = launcher.spot_sb_drag {
                     let next = markhor_appkit::scrollbar_drag_scroll(
@@ -2424,6 +2995,32 @@ fn main() {
                         println!("SPOTLIGHT_SB_DRAG offset={} max={}", next, max_off);
                         launcher.spot_draw();
                     }
+                }
+            }
+            Event::MotionNotify(e) if e.event == launcher.win && launcher.visible => {
+                let (x, y) = (e.event_x as i32, e.event_y as i32);
+                if launcher.lp_drag.is_none() {
+                    if let Some((pos, sx, sy)) = launcher.lp_press {
+                        if (x - sx).abs() + (y - sy).abs() > 8
+                            && launcher.query.is_empty() {
+                            launcher.lp_drag = Some((pos, x, y));
+                            println!("MARKPAD_DRAG_BEGIN pos={}", pos);
+                        }
+                    }
+                }
+                if let Some((pos, _, _)) = launcher.lp_drag {
+                    launcher.lp_drag = Some((pos, x, y));
+                    // Drop target: cell under pointer; centre
+                    // 50% = into-folder, edge = reorder slot.
+                    launcher.lp_drop = launcher.hits.iter()
+                        .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+                        .map(|(hx, hy, hw, hh, p)| {
+                            let into = x > hx + hw / 4 && x < hx + 3 * hw / 4
+                                && y > hy + hh / 4 && y < hy + 3 * hh / 4
+                                && *p != pos && launcher.open_folder.is_none();
+                            (*p, into)
+                        });
+                    launcher.draw();
                 }
             }
             Event::KeyPress(e) if e.event == launcher.spot_win => {
@@ -2438,7 +3035,21 @@ fn main() {
                 match key {
                     Some(markhor_appkit::Key::Escape) => launcher.spot_hide(),
                     Some(markhor_appkit::Key::Enter) => {
-                        launcher.spot_activate(launcher.spot_sel.max(0) as usize)
+                        if u16::from(e.state) & 4 != 0 {
+                            launcher.spot_reveal(launcher.spot_sel.max(0) as usize);
+                        } else {
+                            launcher.spot_activate(launcher.spot_sel.max(0) as usize);
+                        }
+                    }
+                    Some(markhor_appkit::Key::Tab) => {
+                        // Complete the query to the selected title.
+                        if let Some(r) = launcher.spot_results.get(launcher.spot_sel.max(0) as usize).cloned() {
+                            if matches!(r.kind.as_str(), "app" | "file") {
+                                launcher.spot_query = r.title.clone();
+                                launcher.spot_refilter();
+                                launcher.spot_draw();
+                            }
+                        }
                     }
                     // Up/Down move the selection, clamped
                     // at both ends (no wrap past the list
@@ -2503,13 +3114,18 @@ fn main() {
                     let to = (launcher.page as i32 + step).max(0) as usize;
                     launcher.set_page(to);
                 } else if e.detail == 3 {
-                    // S6-006: right-click an app = its menu.
-                    if let Some(&(_, _, _, _, app_idx)) = launcher
+                    // S6-006: right-click an app/folder = its menu.
+                    if let Some(&(_, _, _, _, pos)) = launcher
                         .hits
                         .iter()
                         .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
                     {
-                        launcher.open_app_menu(app_idx, e.root_x as i32, e.root_y as i32);
+                        launcher.lp_sel = pos;
+                        match launcher.items.get(pos).copied() {
+                            Some(LpItem::App(ai)) => launcher.open_app_menu(ai, e.root_x as i32, e.root_y as i32),
+                            Some(LpItem::Folder(fi)) => launcher.open_folder_menu(fi, e.root_x as i32, e.root_y as i32),
+                            None => {}
+                        }
                     }
                 } else if e.detail == 1 {
                     // Page dots jump directly.
@@ -2519,25 +3135,42 @@ fn main() {
                         .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
                     {
                         launcher.set_page(p);
-                    } else if let Some(&(_, _, _, _, app_idx)) = launcher
+                    } else if let Some(&(_, _, _, _, pos)) = launcher
                         .hits
                         .iter()
                         .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
                     {
-                        let app = launcher.apps[app_idx].clone();
-                        launcher.hide();
-                        markhor_core::apps::record_recent(&app);
-                        let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
+                        // Pending press: release decides click
+                        // (launch/open) vs drag (reorder/folder).
+                        launcher.lp_sel = pos;
+                        launcher.lp_press = Some((pos, x, y));
+                        launcher.draw();
                     } else {
                         // Press on empty veil: remember for a paging
-                        // drag; a plain click (no drag) dismisses.
+                        // drag; a plain click (no drag) dismisses
+                        // (or closes an open folder first).
                         launcher.press_x = Some(x);
                     }
                 }
             }
             Event::ButtonRelease(e) => {
-                if e.detail == 1 {
-                    if let Some(px) = launcher.press_x.take() {
+                if e.detail == 1 && launcher.visible {
+                    if let Some((pos, _, _)) = launcher.lp_drag.take() {
+                        launcher.lp_press = None;
+                        let drop = launcher.lp_drop.take();
+                        match drop {
+                            Some((to, into)) => launcher.lp_drop_item(pos, to, into),
+                            None => {
+                                if launcher.open_folder.is_some() {
+                                    launcher.lp_drop_item(pos, usize::MAX, false);
+                                } else {
+                                    launcher.draw();
+                                }
+                            }
+                        }
+                    } else if let Some((pos, _, _)) = launcher.lp_press.take() {
+                        launcher.lp_activate(pos);
+                    } else if let Some(px) = launcher.press_x.take() {
                         let dx = e.event_x as i32 - px;
                         if dx.abs() > 60 {
                             // Drag paging: dragging the content left
@@ -2549,6 +3182,10 @@ fn main() {
                             }
                             let to = (launcher.page as i32 + step).max(0) as usize;
                             launcher.set_page(to);
+                        } else if launcher.open_folder.is_some() {
+                            launcher.open_folder = None;
+                            launcher.refilter();
+                            launcher.draw();
                         } else {
                             launcher.hide();
                         }
@@ -2560,34 +3197,111 @@ fn main() {
                     Some(km) => km.decode(e.detail, u16::from(e.state)),
                     None => markhor_appkit::decode_key(e.detail, u16::from(e.state)),
                 };
+                // Folder rename editing claims the keyboard.
+                if launcher.lp_rename.is_some() {
+                    match key {
+                        Some(markhor_appkit::Key::Escape) => { launcher.lp_rename = None; launcher.draw(); }
+                        Some(markhor_appkit::Key::Enter) => {
+                            if let Some((fi, name)) = launcher.lp_rename.take() {
+                                let name = name.trim().to_string();
+                                if !name.is_empty() && fi < launcher.lp_folders.len() {
+                                    let old = launcher.lp_folders[fi].name.clone();
+                                    let name = if name == old { name } else {
+                                        lp_unique_name(&name, &launcher.lp_folders)
+                                    };
+                                    launcher.lp_folders[fi].name = name.clone();
+                                    for tok in launcher.lp_order.iter_mut() {
+                                        if *tok == format!("folder:{}", old) {
+                                            *tok = format!("folder:{}", name);
+                                        }
+                                    }
+                                    lp_save(&launcher.lp_order, &launcher.lp_folders);
+                                    println!("MARKPAD_FOLDER_RENAMED name={}", name);
+                                }
+                            }
+                            launcher.refilter();
+                            launcher.draw();
+                        }
+                        Some(markhor_appkit::Key::Backspace) => {
+                            if let Some((_, name)) = &mut launcher.lp_rename { name.pop(); }
+                            launcher.draw();
+                        }
+                        Some(markhor_appkit::Key::Char(ch)) => {
+                            if let Some((_, name)) = &mut launcher.lp_rename {
+                                if name.chars().count() < 32 { name.push(ch); }
+                            }
+                            launcher.draw();
+                        }
+                        _ => {}
+                    }
+                    let _ = launcher.conn.flush();
+                    continue;
+                }
                 match key {
-                    Some(markhor_appkit::Key::Escape) => launcher.hide(),
-                    Some(markhor_appkit::Key::Enter) => {
-                        // Return: launch first filtered.
-                        if let Some(&first) = launcher.filtered.first() {
-                            let app = launcher.apps[first].clone();
+                    Some(markhor_appkit::Key::Escape) => {
+                        if launcher.open_folder.is_some() {
+                            launcher.open_folder = None;
+                            launcher.refilter();
+                            launcher.draw();
+                        } else if !launcher.query.is_empty() {
+                            launcher.query.clear();
+                            launcher.refilter();
+                            launcher.draw();
+                        } else {
                             launcher.hide();
-                            markhor_core::apps::record_recent(&app);
-                            let _ = markhor_core::apps::launch_entry(&app, &[], &[], "markhor-launcher");
                         }
                     }
-                    // Paging from the keyboard (2026-12-19:
-                    // wheel, drag and dots worked, arrows did
-                    // nothing at all — on a laptop with no
-                    // wheel the second page was drag-only).
-                    // set_page is a no-op when everything fits
-                    // on one page, like the dots.
-                    Some(markhor_appkit::Key::Right | markhor_appkit::Key::PageDown) => {
+                    Some(markhor_appkit::Key::Enter) => {
+                        launcher.lp_activate(launcher.lp_sel);
+                    }
+                    // Grid selection: arrows move the bubble,
+                    // page follows; PageUp/PageDown still page.
+                    Some(markhor_appkit::Key::Right | markhor_appkit::Key::Left
+                        | markhor_appkit::Key::Up | markhor_appkit::Key::Down
+                        | markhor_appkit::Key::Tab) => {
+                        let n = launcher.items.len();
+                        if n > 0 {
+                            let cols = launcher.lp_cols.max(1) as i32;
+                            let step = match key {
+                                Some(markhor_appkit::Key::Right) => 1,
+                                Some(markhor_appkit::Key::Left) => -1,
+                                Some(markhor_appkit::Key::Down) => cols,
+                                Some(markhor_appkit::Key::Up) => -cols,
+                                _ => 1, // Tab
+                            };
+                            let cur = launcher.lp_sel as i32;
+                            let next = if matches!(key, Some(markhor_appkit::Key::Tab)) {
+                                (cur + 1).rem_euclid(n as i32)
+                            } else {
+                                (cur + step).clamp(0, n as i32 - 1)
+                            };
+                            launcher.lp_sel = next as usize;
+                            let want_page = launcher.lp_sel / launcher.per_page.max(1);
+                            if want_page != launcher.page {
+                                launcher.set_page(want_page);
+                            } else {
+                                launcher.draw();
+                            }
+                            println!("MARKPAD_SELECT pos={} page={}", launcher.lp_sel, launcher.page);
+                        }
+                    }
+                    Some(markhor_appkit::Key::PageDown) => {
                         launcher.set_page(launcher.page + 1);
                     }
-                    Some(markhor_appkit::Key::Left | markhor_appkit::Key::PageUp) => {
+                    Some(markhor_appkit::Key::PageUp) => {
                         launcher.set_page(launcher.page.saturating_sub(1));
                     }
-                    Some(markhor_appkit::Key::Home) => launcher.set_page(0),
+                    Some(markhor_appkit::Key::Home) => {
+                        launcher.lp_sel = 0;
+                        launcher.set_page(0);
+                        launcher.draw();
+                    }
                     Some(markhor_appkit::Key::End) => {
-                        let pages = launcher.filtered.len()
+                        launcher.lp_sel = launcher.items.len().saturating_sub(1);
+                        let pages = launcher.items.len()
                             .div_ceil(launcher.per_page.max(1));
                         launcher.set_page(pages.saturating_sub(1));
+                        launcher.draw();
                     }
                     Some(markhor_appkit::Key::Backspace) => {
                         launcher.query.pop();
@@ -2595,12 +3309,14 @@ fn main() {
                         launcher.draw();
                     }
                     Some(markhor_appkit::Key::Char(ch)) => {
+                        launcher.open_folder = None;
                         launcher.query.push(ch);
                         launcher.refilter();
                         launcher.draw();
                     }
                     _ => {
                         if let Some(ch) = keycode_to_char(e.detail, u16::from(e.state)) {
+                            launcher.open_folder = None;
                             launcher.query.push(ch);
                             launcher.refilter();
                             launcher.draw();
@@ -3121,6 +3837,45 @@ mod tests {
         assert!((LP_CELL_W - LP_ICON) / 2 >= 24);
         assert!(LP_LABEL_GAP >= 8);
         assert!(LP_ICON_SLOT + LP_LABEL_GAP + 2 * 16 <= LP_CELL_H);
+    }
+
+    #[test]
+    fn launchpad_folders_order_reorder() {
+        let mk = |id: &str, name: &str, cats: &str| markhor_core::apps::AppEntry {
+            id: id.into(), name: name.into(), comment: String::new(),
+            exec: vec![id.into()], icon: id.into(), categories: cats.into(),
+            terminal: false, try_exec: None, workdir: None,
+            desktop_file: format!("/x/{}.desktop", id),
+            startup_wm_class: None, mime_types: vec![], only_show_in: vec![], not_show_in: vec![], dbus_activatable: false,
+        };
+        let apps = vec![mk("a", "Alpha", "Utility;"), mk("b", "Beta", "Utility;"),
+                        mk("c", "Gamma", "Game;"), mk("d", "Delta", "Game;")];
+        // Default: alphabetical scan order, no folders.
+        assert_eq!(lp_items(&apps, &[], &[]),
+            vec![LpItem::App(0), LpItem::App(1), LpItem::App(2), LpItem::App(3)]);
+        // Foldered apps leave the top grid; folder token places it.
+        let folders = vec![LpFolder { name: "Utilities".into(), apps: vec!["a".into(), "b".into()] }];
+        let items = lp_items(&apps, &["c".into(), "folder:Utilities".into()], &folders);
+        assert_eq!(items, vec![LpItem::App(2), LpItem::Folder(0), LpItem::App(3)]);
+        assert_eq!(lp_tokens(&items, &apps, &folders),
+            vec!["c".to_string(), "folder:Utilities".to_string(), "d".to_string()]);
+        // Vanished tokens drop, nothing hidden.
+        assert_eq!(lp_items(&apps, &["gone".into(), "folder:Nope".into()], &[]).len(), 4);
+        // Reorder clamps.
+        let mut v = vec![LpItem::App(0), LpItem::App(1), LpItem::App(2)];
+        lp_reorder(&mut v, 0, 99);
+        assert_eq!(v, vec![LpItem::App(1), LpItem::App(2), LpItem::App(0)]);
+        assert_eq!(lp_folder_name("Utility;", "Utility;"), "Utilities");
+        assert_eq!(lp_folder_name("Utility;", "Game;"), "Folder");
+        assert_eq!(lp_unique_name("Folder", &folders), "Folder");
+        let f2 = vec![LpFolder { name: "Folder".into(), apps: vec![] }];
+        assert_eq!(lp_unique_name("Folder", &f2), "Folder 2");
+        // Preview only when it fits.
+        assert_eq!(spot_preview_w(680, 1280, true), SPOT_PREVIEW_W);
+        assert_eq!(spot_preview_w(680, 900, true), 0);
+        assert_eq!(spot_preview_w(680, 1920, false), 0);
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2.0 KB");
     }
 
     #[test]

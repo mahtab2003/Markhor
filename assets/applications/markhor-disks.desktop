@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disks
+Comment=Volumes, partitions and drive health
+Exec=markhor-disks
+Icon=markhor-disks
+Terminal=false
+Categories=System;Utility;
+StartupWMClass=markhor-disks

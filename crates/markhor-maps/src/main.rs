@@ -48,6 +48,51 @@ fn tile_path_t(kind: &str, z: i32, x: i32, y: i32) -> std::path::PathBuf {
     base.join(z.to_string()).join(x.to_string()).join(format!("{}.png", y))
 }
 
+fn tile_url(kind: &str, z: i32, x: i32, y: i32) -> String {
+    if kind == "satellite" {
+        format!("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}", z, y, x)
+    } else {
+        format!("https://tile.openstreetmap.org/{}/{}/{}.png", z, x, y)
+    }
+}
+
+/// curl argv for one tile fetch. `-o <tmp>` MUST come before
+/// `--`: everything after `--` is a URL, so the old order
+/// (`-- <url> -o <tmp>`) made curl write the PNG to stdout
+/// (443 KB of raw tile bytes in the app log, measured
+/// 2027-01-02), then fail fetching "-o" and the tmp path as
+/// URLs — every tile "failed" and nothing was ever cached.
+/// The URL stays last, after `--`, so a tile coordinate can
+/// never be read as an option.
+fn tile_curl_args(kind: &str, z: i32, x: i32, y: i32, tmp: &std::path::Path) -> Vec<String> {
+    vec![
+        "-sf".into(),
+        "--connect-timeout".into(), "5".into(),
+        "--max-time".into(), "10".into(),
+        // OSM tile policy: a UA that identifies the app.
+        "-A".into(),
+        format!("Markhor/{} markhor-maps (OpenStreetMap tile client)", markhor_core::version()),
+        "-o".into(), tmp.to_string_lossy().into_owned(),
+        "--".into(), tile_url(kind, z, x, y),
+    ]
+}
+
+/// Only real PNG/JPEG bytes may land in (or stay in) the
+/// tile cache — an HTTP error page or a truncated write
+/// must never be served as a tile.
+fn valid_tile_bytes(b: &[u8]) -> bool {
+    b.len() > 100 && (b.starts_with(&[0x89, b'P', b'N', b'G']) || b.starts_with(&[0xFF, 0xD8, 0xFF]))
+}
+
+fn cached_tile_ok(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 8];
+    let n = f.read(&mut head).unwrap_or(0);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    len > 100 && n >= 4 && (head.starts_with(&[0x89, b'P', b'N', b'G']) || head.starts_with(&[0xFF, 0xD8, 0xFF]))
+}
+
 fn lon_to_world_x(lon: f64, z: i32) -> f64 {
     let lon = if lon.is_finite() { lon.clamp(-180.0, 180.0) } else { 0.0 };
     (lon + 180.0) / 360.0 * (1i64 << z.clamp(0, 22)) as f64 * TILE
@@ -824,9 +869,18 @@ impl Maps {
         let path = tile_path_t(&self.map_type.clone(), z, x, y);
         let kind = self.map_type.clone();
         if path.exists() {
-            let surf = markhor_appkit::load_image_cached(&path, 256);
-            self.tile_surfaces.insert(key, surf);
-            return;
+            // A corrupt/truncated cache entry (interrupted
+            // write, an error page from an older build) used
+            // to insert a permanent None placeholder: the
+            // tile counted as neither loading nor failed, so
+            // no retry was ever offered. Evict and refetch.
+            if cached_tile_ok(&path) {
+                if let Some(surf) = markhor_appkit::load_image_cached(&path, 256) {
+                    self.tile_surfaces.insert(key, Some(surf));
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(&path);
         }
         if self.failed.lock().unwrap().contains(&key) {
             self.tile_surfaces.insert(key, None);
@@ -852,20 +906,17 @@ impl Maps {
             // is the second line: only real PNG/JPEG bytes land
             // in the cache (v0.0.21 live-tile proof found the old
             // size-only check would cache an error page >100 B).
+            // stdout/stderr are nulled as well as -o: tile
+            // bytes must never reach the app log, whatever
+            // curl decides to print.
             let ok = std::process::Command::new("curl")
-                .args(["-sf", "--max-time", "10", "-A", "Markhor markhor-maps (OpenStreetMap tile client)"])
-                .arg("--")
-                .arg(if kind == "satellite" {
-                    format!("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}", z, y, x)
-                } else {
-                    format!("https://tile.openstreetmap.org/{}/{}/{}.png", z, x, y)
-                })
-                .arg("-o")
-                .arg(&tmp)
+                .args(tile_curl_args(&kind, z, x, y, &tmp))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
-                && std::fs::read(&tmp).map(|b| b.len() > 100 && (b.starts_with(&[0x89, b'P', b'N', b'G']) || b.starts_with(&[0xFF, 0xD8, 0xFF]))).unwrap_or(false);
+                && std::fs::read(&tmp).map(|b| valid_tile_bytes(&b)).unwrap_or(false);
             if ok {
                 let _ = std::fs::rename(&tmp, &path);
                 enforce_cap(&tiles_dir(), cache_cap_bytes());
@@ -1328,6 +1379,20 @@ impl Maps {
             let pill_h = markhor_appkit::text_line_px(m.small_font_size, m.line_height_factor) + 2 * m.spacing_xs;
             markhor_render::fill_rounded(&ctx, 8.0, (h - 6 - pill_h) as f64, stw.min(status_max) + 16.0, pill_h as f64, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
             markhor_render::draw_text_box_vcenter(&ctx, 16.0, (h - 6 - pill_h) as f64, status_max, pill_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &status_text, false);
+            // Tile attribution (OSM/Esri terms), bottom-right
+            // on its own pill; hidden only when it would
+            // collide with the status pill at narrow widths.
+            let attribution = if self.map_type == "satellite" {
+                "Imagery © Esri"
+            } else {
+                "© OpenStreetMap contributors"
+            };
+            let (aw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, attribution);
+            let attr_x = w as f64 - 8.0 - (aw + 16.0);
+            if attr_x > 8.0 + stw.min(status_max) + 16.0 + m.spacing_sm as f64 {
+                markhor_render::fill_rounded(&ctx, attr_x, (h - 6 - pill_h) as f64, aw + 16.0, pill_h as f64, m.radius_lg, t.colors.c(&t.colors.background).with_alpha(0.92));
+                markhor_render::draw_text_box_vcenter(&ctx, attr_x + 8.0, (h - 6 - pill_h) as f64, aw, pill_h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), attribution, false);
+            }
             markhor_appkit::draw_focus_ring(&ctx, &self.hits, self.tracker.focused.as_deref(), &m, &t);
         }
     }
@@ -2019,6 +2084,25 @@ println!("MAPS_READY");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_curl_args_output_before_double_dash() {
+        // Regression (2027-01-02): `-o` after `--` is a URL,
+        // so curl dumped PNG bytes to stdout and every tile
+        // failed. -o must precede --, URL must be last.
+        let args = tile_curl_args("standard", 12, 2910, 1735, std::path::Path::new("/tmp/t.png.part"));
+        let o = args.iter().position(|a| a == "-o").unwrap();
+        let dd = args.iter().position(|a| a == "--").unwrap();
+        assert!(o < dd, "args={args:?}");
+        assert_eq!(args[o + 1], "/tmp/t.png.part");
+        assert_eq!(args.last().unwrap(), "https://tile.openstreetmap.org/12/2910/1735.png");
+        assert!(args.iter().any(|a| a.contains("markhor-maps")));
+        let sat = tile_curl_args("satellite", 12, 2910, 1735, std::path::Path::new("/tmp/t.png.part"));
+        assert!(sat.last().unwrap().ends_with("/tile/12/1735/2910"), "sat={sat:?}");
+        assert!(valid_tile_bytes(&[&[0x89, b'P', b'N', b'G'][..], &[0u8; 200][..]].concat()));
+        assert!(!valid_tile_bytes(b"<html>403 Forbidden</html>"));
+        assert!(!valid_tile_bytes(&[0x89, b'P', b'N', b'G']));
+    }
 
     #[test]
     fn mercator_poles_and_iso_unicode_safe() {

@@ -660,6 +660,11 @@ struct McState {
     /// Batch 5 App Exposé: when set, only windows of this
     /// app class (lowercase) tile in the Deck.
     filter_class: Option<String>,
+    /// Keyboard-selected tile (arrows/Tab, Enter activates,
+    /// Delete closes) and live-thumbnail refresh generation.
+    sel: Option<Window>,
+    thumb_gen: u64,
+    thumbs_at: std::time::Instant,
 }
 
 /// Rectangles approximating a rounded rect, for X Shape
@@ -914,6 +919,40 @@ fn titlebar_for_font(base: i32, font: f64) -> i32 { base.max((font * 1.6).ceil()
 /// Deck pill geometry grows with text (S3-016).
 fn pill_for_font(font: f64) -> (i32, i32) {
     (((92.0 * font / 11.0).ceil() as i32).max(92), ((font * 1.8).ceil() as i32 + 8).max(30))
+}
+
+/// Mission Control Space thumbnail cards (macOS strip):
+/// card = miniature desktop (wallpaper tint + window
+/// rects at true relative geometry) over a label row.
+/// Cards shrink to fit many Places on a narrow screen;
+/// never wider than the screen, add-card included.
+fn mc_space_card(desktops: i32, screen_w: i32) -> (i32, i32) {
+    let avail = (screen_w - 48).max(120);
+    // n cards + add card (44) + 10px gaps.
+    let w = ((avail - 44 - 10 * desktops.max(1)) / desktops.max(1)).clamp(56, 148);
+    let thumb_h = (w * 9 / 16).clamp(32, 84);
+    (w, thumb_h + 22)
+}
+
+/// Spatial keyboard step among tile centres: nearest tile
+/// in the pressed direction (pure, unit-tested).
+fn mc_spatial_step(tiles: &[(i32, i32, i32, i32, u32)], cur: u32, dx: i32, dy: i32) -> Option<u32> {
+    let (cx, cy) = tiles.iter().find(|t| t.4 == cur)
+        .map(|t| (t.0 + t.2 / 2, t.1 + t.3 / 2))?;
+    let mut best: Option<(i64, u32)> = None;
+    for t in tiles {
+        if t.4 == cur { continue; }
+        let (tx, ty) = (t.0 + t.2 / 2, t.1 + t.3 / 2);
+        let (vx, vy) = (tx - cx, ty - cy);
+        let along = vx * dx + vy * dy;
+        if along <= 0 { continue; }
+        let across = (vx * dy - vy * dx).abs() as i64;
+        let score = along as i64 * 2 + across * 3;
+        if best.map(|(b, _)| score < b).unwrap_or(true) {
+            best = Some((score, t.4));
+        }
+    }
+    best.map(|(_, w)| w)
 }
 fn wm_cfg() -> serde_json::Value { markhor_core::read_toml_json(&markhor_core::config_file("wm.toml")) }
 fn wm_cfg_set(key: &str, val: serde_json::Value) {
@@ -5845,6 +5884,9 @@ impl Wm {
             prev_alpha: 0.0,
             exposes: 0,
             filter_class: None,
+            sel: self.active,
+            thumb_gen: 0,
+            thumbs_at: std::time::Instant::now(),
         });
         self.draw_mission_control();
         if let Some(mc) = &mut self.mc { mc.entrance.restart(); mc.prev_alpha = 0.0; }
@@ -5939,6 +5981,13 @@ impl Wm {
         let mc_thumbs: std::collections::HashMap<Window, cairo::ImageSurface> =
             self.mc.as_ref().map(|s| s.thumbs.clone()).unwrap_or_default();
         let mc_hover_tile = self.mc.as_ref().and_then(|s| s.hover_tile);
+        let mc_sel = self.mc.as_ref().and_then(|s| s.sel);
+        let mc_thumb_gen = self.mc.as_ref().map(|s| s.thumb_gen).unwrap_or(0);
+        // Miniature window rects per Place for the Space
+        // thumbnail cards: (desktop, x, y, w, h) in screen px.
+        let space_wins: Vec<(u32, i32, i32, u32, u32)> = self.clients.values()
+            .filter(|c| !c.background && !c.minimised)
+            .map(|c| (c.desktop, c.x, c.y, c.w, c.h)).collect();
         let mc_hover_pill = self.mc.as_ref().and_then(|s| s.hover_pill);
         let mc_drag = self.mc.as_ref().and_then(|s| s.drag);
         let prev_alpha = self.mc.as_ref().map(|s| s.prev_alpha).unwrap_or(0.0);
@@ -5961,11 +6010,10 @@ impl Wm {
         let off_i = mc_offset.round() as i32;
         // Geometry (unchanged from the pre-scene layout).
         let label_h = ((m.font_size * 1.8).ceil() as i32 + 10).max(30);
-        let (pill_w0, pill_h0) = pill_for_font(m.font_size);
-        let top = m.panel_height + 10 + pill_h0 + 16;
+        let (card_w, card_h) = mc_space_card(self.desktops as i32, sw as i32);
+        let top = m.panel_height + 10 + card_h + 16;
         let (cols, tile_w, tile_h, gap) = deck_grid(wins.len() as i32,
             sw as i32 - 48, (sh as i32 - top - 24).max(80), label_h);
-        let _ = pill_w0;
         let rows = ((wins.len() as i32 + cols - 1) / cols).max(1);
         let grid_w = cols * tile_w + (cols - 1) * gap;
         let grid_h = rows * (tile_h + label_h) + (rows - 1) * gap;
@@ -5979,7 +6027,7 @@ impl Wm {
         }
         // Places strip across the TOP (macOS position), just
         // under the menu bar which stays visible.
-        let (pill_w, pill_h) = pill_for_font(m.font_size);
+        let (pill_w, pill_h) = (card_w, card_h);
         let pill_y = m.panel_height + 10;
         let add_w = 44;
         let total = self.desktops as i32 * pill_w + (self.desktops as i32 - 1) * 10 + 10 + add_w;
@@ -6033,7 +6081,7 @@ impl Wm {
                     0x1000_0000 + *w as u64,
                     Bounds::new(*cx, cy + off_i, tile_w, tile_h + label_h),
                     ver("mc-tile", &|v: &mut VersionBuilder| {
-                        v.str(title).str(class).str(instance).bool(reduced)
+                        v.str(title).str(class).str(instance).bool(reduced).u64(mc_thumb_gen)
                             // Live Calendar icon tile (no thumbnail).
                             .str(&markhor_render::dynamic_icon_version(class, ""));
                         match thumb_dims {
@@ -6048,6 +6096,16 @@ impl Wm {
                 )
                 .with_opacity(mc_alpha),
             );
+            if mc_sel == Some(*w) {
+                specs.push(
+                    NodeSpec::new(
+                        0x4000_0000 + *w as u64,
+                        Bounds::new(cx - 4, cy - 4 + off_i, tile_w + 8, tile_h + 8),
+                        ver("mc-sel-ring", &|_| {}),
+                    )
+                    .with_opacity(mc_alpha),
+                );
+            }
             // Item N6: hovered tile grows a close badge (macOS
             // shows the × on hover in Mission Deck).
             if mc_hover_tile == Some(*w) && mc_drag.map(|d| d.0) != Some(*w) {
@@ -6095,7 +6153,11 @@ impl Wm {
                     200 + *d as u64,
                     Bounds::new(*px, py - off_i, *pw, *ph),
                     ver("mc-pill", &|v: &mut VersionBuilder| {
-                        v.u64(*d as u64).bool(active);
+                        v.u64(*d as u64).bool(active)
+                            .bool(mc_hover_pill == Some(*d))
+                            .bool(mc_drag.is_some() && mc_hover_pill == Some(*d))
+                            .u64(space_wins.iter().filter(|w| w.0 == *d).count() as u64)
+                            .i32(pill_w).i32(pill_h);
                     }),
                 )
                 .with_opacity(mc_alpha),
@@ -6157,13 +6219,14 @@ impl Wm {
                     }
                 }
                 2 => {
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, add_w as f64, pill_h as f64, pill_h as f64 / 2.0, t.colors.c(&t.colors.surface).with_alpha(0.7));
+                    markhor_render::fill_rounded(ctx, 0.0, 0.0, add_w as f64, (pill_h - 22).max(1) as f64, m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.55));
+                    markhor_render::stroke_rounded(ctx, 0.5, 0.5, add_w as f64 - 1.0, (pill_h - 22).max(1) as f64 - 1.0, m.radius_md, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
                     gray(ctx);
                     // Ink-centred in the pill (owner screenshot
                     // round audit): the layout origin at y+3 put
                     // the glyph ink 12 px from the top of the
                     // 30 px pill and 8 from the bottom.
-                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, add_w as f64, pill_h as f64, &m.font_family, m.font_size + 4.0, markhor_render::Weight::Semibold, t.colors.c(&t.colors.text), "+", true);
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, add_w as f64, (pill_h - 22).max(1) as f64, &m.font_family, m.font_size + 6.0, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "+", true);
                 }
                 3 => {
                     if let Some((dw_win, _, _, _, _)) = mc_drag {
@@ -6189,6 +6252,11 @@ impl Wm {
                 4 => {
                     gray(ctx);
                     markhor_render::draw_text_box(ctx, 0.0, 0.0, sw as f64, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), "No windows on this Place", true);
+                }
+                _ if id >= 0x4000_0000 => {
+                    markhor_render::stroke_rounded(ctx, 2.0, 2.0,
+                        (tile_w + 4) as f64, (tile_h + 4) as f64, m.radius_lg,
+                        t.colors.c(&t.colors.accent), 3.0);
                 }
                 _ if id >= 0x3000_0000 => {
                     ctx.translate(shadow_mg as f64, shadow_mg as f64);
@@ -6271,22 +6339,59 @@ impl Wm {
                     let Some(&i) = pill_by_id.get(&id) else { return };
                     let d = pills[i].4;
                     let active = d == current_desktop;
-                    // 2026-12-21: active pill is a filled
-                    // pair (hardcoded white on raw accent).
-                    let (accent_fill, accent_ink) = t.colors.accent_pair();
-                    let col = if active {
-                        accent_fill
+                    let drag_target = mc_drag.is_some() && mc_hover_pill == Some(d);
+                    let thumb_h = (pill_h - 22).max(1) as f64;
+                    // Miniature desktop: blurred snapshot for
+                    // the current Place, surface tint for the
+                    // rest, window rects at true relative
+                    // geometry in both.
+                    ctx.save().unwrap();
+                    markhor_render::rounded_rect(ctx, 0.0, 0.0, pill_w as f64, thumb_h, m.radius_md);
+                    ctx.clip();
+                    if active {
+                        if let Some(bg) = &mc_bg {
+                            ctx.save().unwrap();
+                            ctx.scale(pill_w as f64 / bg.width().max(1) as f64,
+                                      thumb_h / bg.height().max(1) as f64);
+                            let pat = cairo::SurfacePattern::create(bg);
+                            pat.set_filter(cairo::Filter::Bilinear);
+                            let _ = ctx.set_source(&pat);
+                            let _ = ctx.paint();
+                            ctx.restore().unwrap();
+                        } else {
+                            markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, thumb_h,
+                                m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.85));
+                        }
                     } else {
-                        t.colors.c(&t.colors.surface).with_alpha(0.7)
+                        markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, thumb_h,
+                            m.radius_md, t.colors.c(&t.colors.surface).with_alpha(0.55));
+                    }
+                    for (wd, wx, wy, ww, wh) in &space_wins {
+                        if *wd != d { continue; }
+                        let rx = *wx as f64 / sw.max(1) as f64 * pill_w as f64;
+                        let ry = *wy as f64 / sh.max(1) as f64 * thumb_h;
+                        let rw = (*ww as f64 / sw.max(1) as f64 * pill_w as f64).max(6.0);
+                        let rh = (*wh as f64 / sh.max(1) as f64 * thumb_h).max(5.0);
+                        markhor_render::fill_rounded(ctx, rx, ry, rw, rh, 2.0,
+                            t.colors.c(&t.colors.text).with_alpha(0.22));
+                        markhor_render::stroke_rounded(ctx, rx, ry, rw, rh, 2.0,
+                            t.colors.c(&t.colors.border).with_alpha(0.8), 0.75);
+                    }
+                    ctx.restore().unwrap();
+                    let ring = if drag_target || active {
+                        t.colors.c(&t.colors.accent)
+                    } else if mc_hover_pill == Some(d) {
+                        t.colors.c(&t.colors.text).with_alpha(0.55)
+                    } else {
+                        t.colors.c(&t.colors.border).with_alpha(0.6)
                     };
-                    markhor_render::fill_rounded(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, pill_h as f64 / 2.0, col);
-                    let fg = if active { accent_ink } else { t.colors.c(&t.colors.text) };
+                    markhor_render::stroke_rounded(ctx, 1.0, 1.0, pill_w as f64 - 2.0, thumb_h - 2.0,
+                        m.radius_md, ring, if drag_target || active { 2.5 } else { 1.0 });
                     gray(ctx);
-                    // Ink-centred, same audit: origin y+7 left the
-                    // label ink 11 px from the pill top, 5 from
-                    // the bottom (the Notice Center Clear All
-                    // defect, hand-rolled here too).
-                    markhor_render::draw_text_box_vcenter(ctx, 0.0, 0.0, pill_w as f64, pill_h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Semibold, fg, &place_name(d), true);
+                    markhor_render::draw_text_box_vcenter(ctx, 0.0, thumb_h, pill_w as f64, 22.0,
+                        &m.font_family, m.small_font_size + 1.0,
+                        if active { markhor_render::Weight::Semibold } else { markhor_render::Weight::Normal },
+                        t.colors.c(&t.colors.text), &place_name(d), true);
                 }
             }
         };
@@ -8214,8 +8319,75 @@ fn main() {
                         Some(0xff57) => wm.jump_switcher(true),    // End
                         _ => {}
                     }
-                } else if wm.mc.is_some() && syms.first() == Some(&0xff1b) {
-                    wm.close_mission_control();
+                } else if wm.mc.is_some() {
+                    // Mission Control keyboard: arrows move
+                    // the selection spatially, Tab cycles,
+                    // Enter activates, Delete closes, + adds
+                    // a Place, 1-9 switch Place, Esc exits.
+                    let sym = syms.first().copied().unwrap_or(0);
+                    let tiles: Vec<(i32, i32, i32, i32, u32)> = wm.mc.as_ref()
+                        .map(|mc| mc.tiles.clone()).unwrap_or_default();
+                    let sel = wm.mc.as_ref().and_then(|mc| mc.sel)
+                        .filter(|w| tiles.iter().any(|t| t.4 == *w))
+                        .or_else(|| tiles.first().map(|t| t.4));
+                    match sym {
+                        0xff1b => wm.close_mission_control(),
+                        0xff0d => {
+                            if let Some(w) = sel {
+                                wm.close_mission_control();
+                                if let Some(d) = wm.clients.get(&w).map(|c| c.desktop) {
+                                    wm.switch_desktop(d);
+                                }
+                                wm.focus(w);
+                                println!("MC_KEY_ACTIVATE win={:#x}", w);
+                            }
+                        }
+                        0xffff | 0xff08 => { // Delete / Backspace
+                            if let Some(w) = sel {
+                                wm.close_client(w);
+                                if let Some(mc) = &mut wm.mc {
+                                    mc.closed.insert(w);
+                                    mc.sel = None;
+                                }
+                                println!("MC_KEY_CLOSE win={:#x}", w);
+                                wm.draw_mission_control();
+                            }
+                        }
+                        0xff09 | 0xfe20 => { // Tab cycle
+                            if !tiles.is_empty() {
+                                let i = sel.and_then(|w| tiles.iter().position(|t| t.4 == w)).unwrap_or(0);
+                                let step = if sym == 0xfe20 { tiles.len() - 1 } else { 1 };
+                                let next = tiles[(i + step) % tiles.len()].4;
+                                if let Some(mc) = &mut wm.mc { mc.sel = Some(next); }
+                                wm.draw_mission_control();
+                            }
+                        }
+                        0xff51 | 0xff53 | 0xff52 | 0xff54 => {
+                            let (dx, dy) = match sym {
+                                0xff51 => (-1, 0), 0xff53 => (1, 0),
+                                0xff52 => (0, -1), _ => (0, 1),
+                            };
+                            if let Some(cur) = sel {
+                                if let Some(next) = mc_spatial_step(&tiles, cur, dx, dy) {
+                                    if let Some(mc) = &mut wm.mc { mc.sel = Some(next); }
+                                    println!("MC_KEY_SELECT win={:#x}", next);
+                                    wm.draw_mission_control();
+                                }
+                            }
+                        }
+                        0x2b | 0x3d => { // + / =
+                            wm.add_desktop();
+                            wm.draw_mission_control();
+                        }
+                        0x31..=0x39 => {
+                            let d = sym - 0x31;
+                            if d < wm.desktops {
+                                wm.close_mission_control();
+                                wm.switch_desktop(d);
+                            }
+                        }
+                        _ => {}
+                    }
                 } else {
                     let fired = wm
                         .kb_grabs
@@ -9075,8 +9247,64 @@ fn main() {
             wm.last_mc_draw = std::time::Instant::now();
             wm.draw_mission_control();
         }
+        // Live tiles: re-capture window thumbnails once a
+        // second while the Deck is open (frame backing
+        // pixmaps stay readable under the MC window), so a
+        // playing video / clock is not a frozen snapshot.
+        if wm.mc.as_ref().map(|mc| mc.thumbs_at.elapsed() >= std::time::Duration::from_millis(1000)).unwrap_or(false) {
+            let wins: Vec<Window> = wm.stacking.clone();
+            let mut fresh = std::collections::HashMap::new();
+            for w in &wins {
+                if let Some(c) = wm.clients.get(w) {
+                    if !c.minimised && !c.background {
+                        let fh = c.h + wm.tb_for(c) as u32;
+                        if let Some(mut t) = markhor_render::capture_window(&wm.conn, c.frame, c.w, fh) {
+                            if let Ok(mut d) = t.data() { for px in d.chunks_exact_mut(4) { px[3] = 255; } }
+                            fresh.insert(*w, t);
+                        }
+                    }
+                }
+            }
+            if let Some(mc) = &mut wm.mc {
+                mc.thumbs = fresh;
+                mc.thumb_gen = mc.thumb_gen.wrapping_add(1);
+                mc.thumbs_at = std::time::Instant::now();
+            }
+            wm.draw_mission_control();
+        }
         wm.paint_compositor();
         let _ = wm.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod mc_tests {
+    use super::{mc_space_card, mc_spatial_step};
+
+    #[test]
+    fn space_cards_fit_and_shrink() {
+        let (w, h) = mc_space_card(4, 1280);
+        assert!(w >= 100 && w <= 148 && h > w / 2);
+        assert!(4 * w + 44 + 40 <= 1280);
+        let (w16, _) = mc_space_card(16, 1280);
+        assert!(16 * w16 + 44 + 160 <= 1280 + 16 * 56, "w16={}", w16);
+        let (w_small, _) = mc_space_card(4, 640);
+        assert!(w_small < w);
+    }
+
+    #[test]
+    fn spatial_step_picks_nearest_in_direction() {
+        // 2x2 grid: 1 2 / 3 4
+        let tiles = vec![
+            (0, 0, 100, 80, 1u32), (120, 0, 100, 80, 2),
+            (0, 100, 100, 80, 3), (120, 100, 100, 80, 4),
+        ];
+        assert_eq!(mc_spatial_step(&tiles, 1, 1, 0), Some(2));
+        assert_eq!(mc_spatial_step(&tiles, 1, 0, 1), Some(3));
+        assert_eq!(mc_spatial_step(&tiles, 4, -1, 0), Some(3));
+        assert_eq!(mc_spatial_step(&tiles, 4, 0, -1), Some(2));
+        assert_eq!(mc_spatial_step(&tiles, 2, 1, 0), None);
+        assert_eq!(mc_spatial_step(&tiles, 99, 1, 0), None);
     }
 }
 

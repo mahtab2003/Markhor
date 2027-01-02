@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bookstand
+Comment=Read EPUB, PDF and text books from your library
+Exec=markhor-books
+Icon=markhor-books
+Terminal=false
+Categories=Education;Office;Viewer;
+StartupWMClass=markhor-books
+MimeType=application/epub+zip;application/pdf;text/plain;text/markdown;

@@ -5292,6 +5292,9 @@ fn main() {
         search_log: String::new(),
     };
     app.draw();
+    // Flush the first present before READY: READY used to
+    // print with the frame still in the socket buffer.
+    let _ = app.conn.flush();
     markhor_appkit::appmenu::publish(&app.conn, app.win, &app.menubar());
     println!(
         "CALENDAR_READY events={} calendars={}",
@@ -5299,7 +5302,30 @@ fn main() {
         app.calendars.len()
     );
     markhor_core::log("markhor-calendar", "CALENDAR_READY");
+    // Startup re-present (2027-01-02 sweep: in a live
+    // session the window sat blank surface-colour with no
+    // titlebar content at 3 s despite CALENDAR_READY, while
+    // standalone it paints fine). The first present can race
+    // the WM framing/redirecting the window: those pixels
+    // never reach the framed window, and because Calendar
+    // is otherwise static (no spinner/caret redraw) nothing
+    // ever repaints — the retained scene diff also sees an
+    // unchanged frame and presents 0. Force a full
+    // re-present twice shortly after startup, and on any
+    // map/reparent/configure inside the startup window, so
+    // the framed window provably holds the calendar.
+    let started = std::time::Instant::now();
+    let mut startup_repaints = 0u8;
     loop {
+        if startup_repaints < 2
+            && started.elapsed() >= std::time::Duration::from_millis(if startup_repaints == 0 { 250 } else { 1200 })
+        {
+            startup_repaints += 1;
+            app.scene.invalidate_present();
+            app.draw();
+            let _ = app.conn.flush();
+            println!("CALENDAR_REPRESENT stage={}", startup_repaints);
+        }
         if app.theme.poll() {
             { let (mw, mh) = window_min();
               markhor_appkit::set_size_hints(&app.conn, app.win, window_size());
@@ -5392,7 +5418,25 @@ fn main() {
                     app.h = e.height as i32;
                     if resized {
                         app.draw();
+                    } else if started.elapsed() < std::time::Duration::from_secs(3) {
+                        // Same-size configure during startup =
+                        // the WM placing/framing us; pixels
+                        // presented before that may be gone.
+                        app.scene.invalidate_present();
+                        app.draw();
                     }
+                }
+            }
+            Event::MapNotify(e) if e.window == app.win => {
+                if started.elapsed() < std::time::Duration::from_secs(3) {
+                    app.scene.invalidate_present();
+                    app.draw();
+                }
+            }
+            Event::ReparentNotify(e) if e.window == app.win => {
+                if started.elapsed() < std::time::Duration::from_secs(3) {
+                    app.scene.invalidate_present();
+                    app.draw();
                 }
             }
             Event::MotionNotify(e) => {

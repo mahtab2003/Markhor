@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Console
+Comment=System log messages
+Exec=markhor-console
+Icon=markhor-console
+Terminal=false
+Categories=System;Utility;Monitor;
+StartupWMClass=markhor-console

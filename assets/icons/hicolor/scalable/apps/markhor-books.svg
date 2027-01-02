@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Markhor Bookstand: own art, books on a shelf. -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#f6e8d8"/>
+  <rect x="26" y="30" width="16" height="62" rx="3" fill="#e4572e"/>
+  <rect x="45" y="24" width="16" height="68" rx="3" fill="#2a9d8f"/>
+  <rect x="64" y="34" width="15" height="58" rx="3" fill="#f2b134"/>
+  <g transform="rotate(14 92 92)">
+    <rect x="84" y="36" width="15" height="56" rx="3" fill="#4361ee"/>
+  </g>
+  <path d="M30 42h8M49 36h8M68 46h7M88 48h7" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  <rect x="18" y="92" width="92" height="8" rx="4" fill="#8a5a33"/>
+  <path d="M28 100v8M100 100v8" stroke="#8a5a33" stroke-width="6" stroke-linecap="round"/>
+</svg>

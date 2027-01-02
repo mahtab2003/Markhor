@@ -792,6 +792,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-books"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "flate2",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-calculator"
 version = "0.1.4"
 dependencies = [
@@ -820,6 +835,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-chess"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-clipboard"
 version = "0.1.4"
 dependencies = [
@@ -831,6 +860,20 @@ dependencies = [
 
 [[package]]
 name = "markhor-clock"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "markhor-console"
 version = "0.1.4"
 dependencies = [
  "cairo-rs",
@@ -882,6 +925,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-dictionary"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "markhor-disks"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-dock"
 version = "0.1.4"
 dependencies = [
@@ -926,6 +997,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-freeboard"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
+name = "markhor-grapher"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-greeter"
 version = "0.1.4"
 dependencies = [
@@ -937,6 +1036,21 @@ dependencies = [
  "markhor-x11",
  "x11rb",
  "zeroize",
+]
+
+[[package]]
+name = "markhor-home"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde",
+ "serde_json",
+ "x11rb",
 ]
 
 [[package]]
@@ -1065,6 +1179,38 @@ dependencies = [
  "serde_json",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "markhor-passwords"
+version = "0.1.4"
+dependencies = [
+ "argon2",
+ "cairo-rs",
+ "chacha20poly1305",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde",
+ "serde_json",
+ "x11rb",
+ "zeroize",
+]
+
+[[package]]
+name = "markhor-photobooth"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
 ]
 
 [[package]]
@@ -1277,6 +1423,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-shortcuts"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-stickies"
 version = "0.1.4"
 dependencies = [
@@ -1347,6 +1507,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "markhor-timevault"
+version = "0.1.4"
+dependencies = [
+ "cairo-rs",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "markhor-voicememos"
 version = "0.1.4"
 dependencies = [
@@ -1358,6 +1532,28 @@ dependencies = [
  "markhor-x11",
  "serde_json",
  "x11rb",
+]
+
+[[package]]
+name = "markhor-voyager"
+version = "0.1.4"
+
+[[package]]
+name = "markhor-wallet"
+version = "0.1.4"
+dependencies = [
+ "argon2",
+ "cairo-rs",
+ "chacha20poly1305",
+ "markhor-appkit",
+ "markhor-core",
+ "markhor-render",
+ "markhor-theme",
+ "markhor-x11",
+ "serde",
+ "serde_json",
+ "x11rb",
+ "zeroize",
 ]
 
 [[package]]

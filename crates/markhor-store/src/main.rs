@@ -107,72 +107,167 @@ fn search_catalogue<'a>(catalogue: &'a [Pkg], query: &str) -> Vec<&'a Pkg> {
 /// kept in RAM (up to 600 chars each) for a detail
 /// page that shows one package — that one is fetched
 /// on demand now (long_description).
-fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
-    let mut pkgs = Vec::new();
-    let mut cur: Option<Pkg> = None;
-    for line in lines {
-        if line.is_empty() {
-            if let Some(p) = cur.take() {
-                if !p.name.is_empty() {
-                    pkgs.push(p);
-                }
+struct CatalogueParser {
+    pkgs: Vec<Pkg>,
+    cur: Option<Pkg>,
+}
+
+impl CatalogueParser {
+    fn new() -> Self {
+        CatalogueParser { pkgs: Vec::with_capacity(1 << 16), cur: None }
+    }
+    fn flush(&mut self) {
+        if let Some(p) = self.cur.take() {
+            if !p.name.is_empty() {
+                self.pkgs.push(p);
             }
-            continue;
+        }
+    }
+    fn feed(&mut self, line: &str) {
+        if line.is_empty() {
+            self.flush();
+            return;
         }
         if line.starts_with(' ') {
-            continue; // long-description continuation
+            return; // long-description continuation
         }
-        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some((k, v)) = line.split_once(':') else { return };
         let v = v.trim();
         match k {
             "Package" => {
-                if let Some(p) = cur.take() {
-                    if !p.name.is_empty() {
-                        pkgs.push(p);
-                    }
-                }
-                cur = Some(Pkg {
+                self.flush();
+                self.cur = Some(Pkg {
                     name: if valid_package_name(v) { v.to_string() } else { String::new() },
                     version: String::new(), section: String::new(), size: 0, desc: String::new(),
                 });
             }
-            "Version" => if let Some(p) = &mut cur {
+            "Version" => if let Some(p) = &mut self.cur {
                 if p.version.is_empty() { p.version = v.to_string(); }
             },
-            "Section" => if let Some(p) = &mut cur { p.section = v.to_string(); },
-            "Size" => if let Some(p) = &mut cur { p.size = v.parse().unwrap_or(0); },
-            "Description" => if let Some(p) = &mut cur {
+            "Section" => if let Some(p) = &mut self.cur { p.section = v.to_string(); },
+            "Size" => if let Some(p) = &mut self.cur { p.size = v.parse().unwrap_or(0); },
+            "Description" => if let Some(p) = &mut self.cur {
                 if p.desc.is_empty() { p.desc = v.to_string(); }
             },
             _ => {}
         }
     }
-    if let Some(p) = cur.take() {
-        if !p.name.is_empty() {
-            pkgs.push(p);
+    /// Byte-level feed for the dumpavail stream: only the
+    /// five wanted fields pay UTF-8/allocation; the other
+    /// ~1.5M lines (Depends, SHA256, continuations) are
+    /// rejected on their first bytes. This is the cold-load
+    /// hot path (101 MB / 2M lines here).
+    fn feed_bytes(&mut self, line: &[u8]) {
+        let line = match line.last() {
+            Some(b'\n') => &line[..line.len() - 1],
+            _ => line,
+        };
+        let line = match line.last() {
+            Some(b'\r') => &line[..line.len() - 1],
+            _ => line,
+        };
+        if line.is_empty() {
+            self.flush();
+            return;
         }
-    }
-    // dumpavail repeats a package across archives/suites;
-    // keep the NEWEST version (R134: keeping the first
-    // showed an older suite's version/size/description).
-    let mut best: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut deduped: Vec<Pkg> = Vec::new();
-    for p in pkgs {
-        match best.get(&p.name) {
-            Some(&i) => {
-                if deb_version_cmp(&p.version, &deduped[i].version) == std::cmp::Ordering::Greater {
-                    deduped[i] = p;
+        let value = |prefix: &[u8]| -> Option<&[u8]> {
+            line.strip_prefix(prefix).map(|v| {
+                let v = v.strip_prefix(b" ").unwrap_or(v);
+                let mut end = v.len();
+                while end > 0 && (v[end - 1] == b' ' || v[end - 1] == b'\t') {
+                    end -= 1;
+                }
+                &v[..end]
+            })
+        };
+        match line[0] {
+            b'P' => if let Some(v) = value(b"Package:") {
+                self.flush();
+                let name = String::from_utf8_lossy(v);
+                self.cur = Some(Pkg {
+                    name: if valid_package_name(&name) { name.into_owned() } else { String::new() },
+                    version: String::new(), section: String::new(), size: 0, desc: String::new(),
+                });
+            },
+            b'V' => if let (Some(v), Some(p)) = (value(b"Version:"), &mut self.cur) {
+                if p.version.is_empty() { p.version = String::from_utf8_lossy(v).into_owned(); }
+            },
+            b'S' => {
+                if let Some(v) = value(b"Section:") {
+                    if let Some(p) = &mut self.cur {
+                        p.section = String::from_utf8_lossy(v).into_owned();
+                    }
+                } else if let Some(v) = value(b"Size:") {
+                    if let Some(p) = &mut self.cur {
+                        p.size = v.iter().fold(0u64, |acc, b| {
+                            if b.is_ascii_digit() { acc * 10 + (b - b'0') as u64 } else { acc }
+                        });
+                    }
                 }
             }
-            None => {
-                best.insert(p.name.clone(), deduped.len());
-                deduped.push(p);
+            b'D' => if let (Some(v), Some(p)) = (value(b"Description:"), &mut self.cur) {
+                if p.desc.is_empty() { p.desc = String::from_utf8_lossy(v).into_owned(); }
+            },
+            _ => {}
+        }
+    }
+    fn finish(mut self) -> Vec<Pkg> {
+        self.flush();
+        // dumpavail repeats a package across archives/suites;
+        // keep the NEWEST version (R134: keeping the first
+        // showed an older suite's version/size/description).
+        let mut best: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(self.pkgs.len());
+        let mut deduped: Vec<Pkg> = Vec::with_capacity(self.pkgs.len());
+        for p in self.pkgs {
+            match best.get(&p.name) {
+                Some(&i) => {
+                    if deb_version_cmp(&p.version, &deduped[i].version) == std::cmp::Ordering::Greater {
+                        deduped[i] = p;
+                    }
+                }
+                None => {
+                    best.insert(p.name.clone(), deduped.len());
+                    deduped.push(p);
+                }
+            }
+        }
+        deduped.sort_by(|a, b| a.name.cmp(&b.name));
+        deduped
+    }
+}
+
+#[cfg(test)]
+fn parse_catalogue(lines: impl Iterator<Item = String>) -> Vec<Pkg> {
+    let mut parser = CatalogueParser::new();
+    for line in lines {
+        parser.feed(line.trim_end_matches(['\n', '\r']));
+    }
+    parser.finish()
+}
+
+/// Stream-parse dumpavail reusing one line buffer. The old
+/// `BufReader::lines()` allocated a String for every one of
+/// the ~2M lines (long descriptions included) — a large
+/// slice of the cold-load seconds on a debug/weak CPU.
+fn parse_catalogue_stream<R: std::io::BufRead>(mut reader: R) -> Vec<Pkg> {
+    let mut parser = CatalogueParser::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                // Continuation lines are the bulk of the
+                // bytes; skip them without any further work.
+                if buf.first() == Some(&b' ') {
+                    continue;
+                }
+                parser.feed_bytes(&buf);
             }
         }
     }
-    let mut pkgs = deduped;
-    pkgs.sort_by(|a, b| a.name.cmp(&b.name));
-    pkgs
+    parser.finish()
 }
 
 /// Phase 4 app-page Information (§6.1 Store): maintainer,
@@ -307,19 +402,22 @@ fn catalogue_cache_path() -> PathBuf {
 fn catalogue_to_tsv(pkgs: &[Pkg], stamp: &str) -> String {
     let mut out = format!("markhor-store-catalogue\t1\t{stamp}\n");
     for p in pkgs {
-        let clean = |v: &str| v.replace(['\t', '\n', '\r'], " ");
-        out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n",
+        fn clean<'a>(v: &'a str) -> std::borrow::Cow<'a, str> {
+            if v.contains(['\t', '\n', '\r']) {
+                std::borrow::Cow::Owned(v.replace(['\t', '\n', '\r'], " "))
+            } else {
+                std::borrow::Cow::Borrowed(v)
+            }
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{}\t{}\t{}\t{}\t{}\n",
             clean(&p.name), clean(&p.version), clean(&p.section),
-            p.size, clean(&p.desc)));
+            p.size, clean(&p.desc));
     }
     out
 }
 
-fn catalogue_from_tsv(text: &str, stamp: &str) -> Option<Vec<Pkg>> {
-    let mut lines = text.lines();
-    if lines.next()? != format!("markhor-store-catalogue\t1\t{stamp}") {
-        return None;
-    }
+fn catalogue_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<Pkg>> {
     let pkgs: Vec<Pkg> = lines.filter_map(|l| {
         let mut f = l.split('\t');
         Some(Pkg {
@@ -333,7 +431,76 @@ fn catalogue_from_tsv(text: &str, stamp: &str) -> Option<Vec<Pkg>> {
     (!pkgs.is_empty()).then_some(pkgs)
 }
 
-fn load_catalogue() -> Vec<Pkg> {
+fn catalogue_from_tsv(text: &str, stamp: &str) -> Option<Vec<Pkg>> {
+    let mut lines = text.lines();
+    if lines.next()? != format!("markhor-store-catalogue\t1\t{stamp}") {
+        return None;
+    }
+    catalogue_rows(lines)
+}
+
+/// The on-disk cache whatever its stamp: shown
+/// provisionally (labelled refreshing) while a fresh
+/// catalogue loads, so a stamp change (`apt update`, an
+/// install) never sends the user back to a skeleton.
+fn catalogue_from_tsv_any(text: &str) -> Option<Vec<Pkg>> {
+    let mut lines = text.lines();
+    if !lines.next()?.starts_with("markhor-store-catalogue\t1\t") {
+        return None;
+    }
+    catalogue_rows(lines)
+}
+
+fn cached_catalogue_any() -> Option<Vec<Pkg>> {
+    let text = std::fs::read_to_string(catalogue_cache_path()).ok()?;
+    catalogue_from_tsv_any(&text)
+}
+
+/// Run a command capturing stdout with a hard deadline:
+/// a hung apt-cache/dpkg-query must surface as an error,
+/// never as a catalogue that loads forever (2027-01-02
+/// sweep: skeleton still up at 3 s with no way out).
+fn run_bounded(program: &str, args: &[&str], secs: u64) -> Result<Vec<u8>, String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program} could not start: {e}"))?;
+    let mut stdout = child.stdout.take()
+        .ok_or_else(|| format!("{program}: no stdout pipe"))?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                return if status.success() {
+                    Ok(out)
+                } else {
+                    Err(format!("{program} failed ({status})"))
+                };
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} timed out after {secs} s"));
+            }
+        }
+    }
+}
+
+/// Cold catalogue load, bounded and honest about failure.
+/// Ok((packages, from_cache)).
+fn load_catalogue_result() -> Result<(Vec<Pkg>, bool), String> {
     // 2026-12-19 low-spec launch: dumpavail is ~97 MB
     // here and was read whole, lossy-copied and parsed
     // with long descriptions on every open. Now a
@@ -344,22 +511,42 @@ fn load_catalogue() -> Vec<Pkg> {
     if let Ok(text) = std::fs::read_to_string(&cache) {
         if let Some(pkgs) = catalogue_from_tsv(&text, &stamp) {
             println!("STORE_CATALOGUE_CACHE hit packages={}", pkgs.len());
-            return pkgs;
+            return Ok((pkgs, true));
         }
     }
-    use std::io::BufRead;
-    let child = std::process::Command::new("apt-cache")
+    let mut child = std::process::Command::new("apt-cache")
         .arg("dumpavail")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return Vec::new() };
-    let Some(stdout) = child.stdout.take() else { return Vec::new() };
-    let pkgs = parse_catalogue(
-        std::io::BufReader::new(stdout).lines().map_while(Result::ok));
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    if !ok || pkgs.is_empty() {
-        return pkgs;
+        .spawn()
+        .map_err(|e| format!("apt-cache could not start: {e}"))?;
+    let stdout = child.stdout.take()
+        .ok_or_else(|| "apt-cache: no stdout pipe".to_string())?;
+    // Parse on a reader thread so the deadline below can
+    // kill a hung apt-cache instead of blocking on its pipe.
+    let reader = std::thread::spawn(move || {
+        parse_catalogue_stream(std::io::BufReader::with_capacity(1 << 18, stdout))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("apt-cache timed out after 25 s reading the package lists".into());
+            }
+        }
+    };
+    let pkgs = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("apt-cache failed ({status}) reading the package lists"));
+    }
+    if pkgs.is_empty() {
+        return Err("apt-cache returned no packages — the package lists on this machine look empty".into());
     }
     if let Some(dir) = cache.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -369,18 +556,17 @@ fn load_catalogue() -> Vec<Pkg> {
         let _ = std::fs::rename(&tmp, &cache);
     }
     println!("STORE_CATALOGUE_CACHE cold packages={}", pkgs.len());
-    pkgs
+    Ok((pkgs, false))
 }
+
 
 fn installed_set() -> HashSet<String> {
     // v0.0.16: filter on dpkg status — without it a package in
     // unpack/config-files state counted as installed, which the
     // busy-poll below would surface as a premature row flip.
-    let out = std::process::Command::new("dpkg-query")
-        .args(["-W", "-f=${Package} ${db:Status-Status}\n"])
-        .output();
+    let out = run_bounded("dpkg-query", &["-W", "-f=${Package} ${db:Status-Status}\n"], 5);
     match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
             .lines()
             .filter_map(|l| {
                 let (name, status) = l.rsplit_once(' ')?;
@@ -596,8 +782,8 @@ struct InstalledApp {
 
 fn dpkg_versions() -> std::collections::HashMap<String, (String, u64)> {
     let mut out = std::collections::HashMap::new();
-    if let Ok(o) = std::process::Command::new("dpkg-query").args(["-W", "-f=${Package} ${Version} ${Installed-Size}\n"]).output() {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
+    if let Ok(bytes) = run_bounded("dpkg-query", &["-W", "-f=${Package} ${Version} ${Installed-Size}\n"], 5) {
+        for line in String::from_utf8_lossy(&bytes).lines() {
             let mut parts = line.splitn(3, ' ');
             if let (Some(p), Some(v), Some(s)) = (parts.next(), parts.next(), parts.next()) {
                 out.insert(p.to_string(), (v.to_string(), s.parse().unwrap_or(0)));
@@ -628,8 +814,10 @@ fn load_installed_apps() -> Vec<InstalledApp> {
     }
     let mut owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if !paths.is_empty() {
-        if let Ok(o) = std::process::Command::new("dpkg-query").arg("-S").args(&paths).output() {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let mut argv: Vec<&str> = vec!["-S"];
+        argv.extend(paths.iter().map(|p| p.as_str()));
+        if let Ok(bytes) = run_bounded("dpkg-query", &argv, 5) {
+            for line in String::from_utf8_lossy(&bytes).lines() {
                 if let Some((pkg, path)) = line.split_once(": ") {
                     owner.insert(path.trim().to_string(), pkg.trim().to_string());
                 }
@@ -1109,6 +1297,18 @@ fn field(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, 
     }
 }
 
+/// Catalogue-load results, arriving independently: the
+/// catalogue no longer waits for the installed-set and
+/// installed-apps scans behind it in one thread (their
+/// sum was the >3 s skeleton), and a stale on-disk cache
+/// is shown provisionally while the fresh load runs.
+enum LoadMsg {
+    Provisional(Vec<Pkg>),
+    Catalogue(Result<(Vec<Pkg>, bool), String>),
+    Installed(HashSet<String>),
+    Apps(Vec<InstalledApp>),
+}
+
 struct Store {
     conn: markhor_appkit::Conn,
     win: Window,
@@ -1174,7 +1374,12 @@ struct Store {
     /// v0.0.20: catalogue load runs on a thread; result arrives
     /// here so the window stays responsive (busy cursor) instead
     /// of blocking the event loop for the whole apt-cache dump.
-    load_rx: Option<std::sync::mpsc::Receiver<(Vec<Pkg>, HashSet<String>, Vec<InstalledApp>)>>,
+    load_rx: Option<std::sync::mpsc::Receiver<LoadMsg>>,
+    /// Honest load failure (timeout / apt-cache error /
+    /// empty lists): Browse shows it with a Retry button
+    /// instead of a skeleton that never resolves.
+    load_error: Option<String>,
+    load_started: Option<std::time::Instant>,
     sort: u8, // 0 name, 1 size, 2 installed first
     detail: Option<String>,
     detail_desc: std::collections::HashMap<String, String>,
@@ -1597,6 +1802,115 @@ fn preview_scrollbar(sw: i32, w: i32, h: i32, total: usize, off: i32, m: &markho
 }
 
 impl Store {
+    /// Kick off (or retry) the catalogue load: catalogue,
+    /// installed set and installed apps in parallel, stale
+    /// cache first when there is one. Replacing load_rx
+    /// orphans any previous load's results.
+    fn start_load(&mut self) {
+        self.loading = true;
+        self.load_error = None;
+        self.load_started = Some(std::time::Instant::now());
+        self.vis_key.clear();
+        let (tx, rx) = std::sync::mpsc::channel::<LoadMsg>();
+        self.load_rx = Some(rx);
+        let tx_cat = tx.clone();
+        std::thread::spawn(move || {
+            // Provisional stale cache (stamp mismatch only:
+            // a stamp hit is the final answer below).
+            if let Some(pkgs) = cached_catalogue_any() {
+                let _ = tx_cat.send(LoadMsg::Provisional(pkgs));
+            }
+            let _ = tx_cat.send(LoadMsg::Catalogue(load_catalogue_result()));
+        });
+        let tx_inst = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx_inst.send(LoadMsg::Installed(installed_set()));
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(LoadMsg::Apps(load_installed_apps()));
+        });
+    }
+
+    /// Drain load results; returns true when a redraw is
+    /// due. Also enforces the UI deadline so a wedged load
+    /// becomes an honest error with Retry, not a skeleton.
+    fn poll_load(&mut self, pk_ok: bool) -> bool {
+        let mut redraw = false;
+        if let Some(rx) = &self.load_rx {
+            while let Ok(msg) = rx.try_recv() {
+                redraw = true;
+                match msg {
+                    LoadMsg::Provisional(pkgs) => {
+                        if self.catalogue.is_empty() {
+                            println!("STORE_CATALOGUE_PROVISIONAL packages={}", pkgs.len());
+                            self.catalogue = pkgs;
+                            self.categories.clear();
+                            self.categories = self.categories();
+                            self.vis_key.clear();
+                            self.status = "Showing the cached catalogue — refreshing…".into();
+                        }
+                    }
+                    LoadMsg::Catalogue(Ok((catalogue, from_cache))) => {
+                        self.catalogue = catalogue;
+                        self.categories.clear();
+                        self.categories = self.categories();
+                        self.vis_key.clear();
+                        self.loading = false;
+                        self.load_error = None;
+                        self.load_started = None;
+                        self.status = if pk_ok {
+                            String::new()
+                        } else {
+                            "PackageKit unavailable: no system bus on this machine — installs will report the blocker".into()
+                        };
+                        println!("STORE_READY packages={} categories={} cache={} pk={}",
+                            self.catalogue.len(), self.categories.len(),
+                            if from_cache { "hit" } else { "cold" },
+                            if pk_ok { "available" } else { "unavailable" });
+                        markhor_core::log("markhor-store", "STORE_READY");
+                    }
+                    LoadMsg::Catalogue(Err(e)) => {
+                        self.loading = false;
+                        self.load_started = None;
+                        println!("STORE_LOAD_ERROR {}", e);
+                        markhor_core::log("markhor-store", &format!("STORE_LOAD_ERROR {}", e));
+                        if self.catalogue.is_empty() {
+                            self.load_error = Some(e);
+                            self.status = "Catalogue couldn't load".into();
+                        } else {
+                            self.status = format!("Refresh failed: {} — showing the cached catalogue", e);
+                        }
+                    }
+                    LoadMsg::Installed(installed) => {
+                        self.installed = installed;
+                        self.vis_key.clear();
+                    }
+                    LoadMsg::Apps(apps) => {
+                        self.installed_apps = apps;
+                    }
+                }
+            }
+        }
+        if self.loading {
+            if let Some(started) = self.load_started {
+                if started.elapsed() > std::time::Duration::from_secs(30) {
+                    self.loading = false;
+                    self.load_started = None;
+                    redraw = true;
+                    println!("STORE_LOAD_TIMEOUT");
+                    if self.catalogue.is_empty() {
+                        self.load_error = Some(
+                            "Reading the package lists timed out after 30 s. Retry, or check that the system package lists are readable.".into());
+                        self.status = "Catalogue couldn't load".into();
+                    } else {
+                        self.status = "Refresh timed out — showing the cached catalogue".into();
+                    }
+                }
+            }
+        }
+        redraw
+    }
+
     /// Rows in the current tab's list (0 on the detail
     /// page, which has no list).
     fn detail_reserved(&self) -> bool {
@@ -1984,14 +2298,14 @@ impl Store {
                 self.progress_pct.map(|p| p as i64).unwrap_or(-1),
                 self.last_failed.is_some(), rows.join(";"), apps.join(";"),
                 upds.join(";"), self.updates_state, self.installed_apps.len(),
-                self.updates.len(), preview_fp);
+                self.updates.len(), preview_fp, self.load_error.clone().unwrap_or_default());
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).u64(content.0).str(&content.1).str(&content.2)
                     .i32(content.3).bool(content.4).str(&content.5).str(&content.6)
                     .u64(content.7 as u64).bool(content.8).bool(content.9)
                     .i64(content.10).bool(content.11).str(&content.12)
                     .str(&content.13).str(&content.14).u64(content.15 as u64)
-                    .u64(content.16 as u64).u64(content.17 as u64).str(&content.18);
+                    .u64(content.16 as u64).u64(content.17 as u64).str(&content.18).str(&content.19);
             }));
         }
         {
@@ -2185,7 +2499,7 @@ impl Store {
             // at the widest plausible catalogue size so the
             // row does not jump as the filter changes.
             let result_count = self.visible().len();
-            let count_label = if self.loading { "Loading\u{2026}".to_string() } else { markhor_core::count_noun(result_count, "result", "results") };
+            let count_label = if self.loading && self.catalogue.is_empty() { "Loading\u{2026}".to_string() } else { markhor_core::count_noun(result_count, "result", "results") };
             let (count_tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &format!("{} results", self.catalogue.len().max(result_count).max(88888)));
             let count_w = count_tw.ceil() as i32 + m.spacing_xs;
             let refresh_w = markhor_appkit::button_width(&ctx, "Refresh", &m);
@@ -2217,7 +2531,7 @@ impl Store {
                 btn(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, px + search_w + gap, 15, clear_w, "×", false, "search:clear", &m, &t);
             }
             let sort_label = ["Sort: Name", "Sort: Size", "Sort: Installed"][self.sort as usize];
-            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, sort_x, 15, tb.sort_w, sort_label, false, "sort:cycle", self.loading || self.catalogue.is_empty(), &m, &t);
+            btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, sort_x, 15, tb.sort_w, sort_label, false, "sort:cycle", self.catalogue.is_empty(), &m, &t);
             btn_dis(&self.tracker, &self.prev_hits, &mut self.hits, &ctx, refresh_x, 15, tb.refresh_w, "Refresh", false, "refresh-cache", self.busy || self.loading, &m, &t);
             if tb.show_count {
                 markhor_render::draw_text_box_vcenter(&ctx, count_x as f64, 14.0, count_w as f64, 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &count_label, false);
@@ -2242,6 +2556,12 @@ impl Store {
                         if ry + row_h > h - 48 { break; }
                         markhor_appkit::draw_skeleton_row(&ctx, px as f64, ry as f64, pw as f64, &t);
                     }
+                } else if let Some(err) = self.load_error.clone() {
+                    // Honest failure with the recovery in the
+                    // pane itself (draw_empty's button is
+                    // Refresh Catalogue = retry the load).
+                    let hint = format!("{}. Check the system package lists, then retry.", err);
+                    self.draw_empty(&ctx, "load-error", "Catalogue couldn't load", &hint, px, pw, (h / 2 - 40) as f64, &m, &t);
                 } else {
                     self.draw_empty(&ctx, "browse", "No packages found", "Try a different search or category.", px, pw, (h / 2 - 40) as f64, &m, &t);
                 }
@@ -2339,7 +2659,7 @@ impl Store {
                 }
             }
             }
-            if !self.status.is_empty() && !self.loading {
+            if !self.status.is_empty() && (!self.loading || !self.catalogue.is_empty()) {
                 markhor_render::draw_text_box(&ctx, px as f64, (h - 30) as f64, pane_text_w(pw, 0) as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &self.status, false);
             }
             self.draw_preview(&ctx, &m, &t);
@@ -2842,16 +3162,15 @@ impl Store {
             self.sort = (self.sort + 1) % 3; self.scroll = 0;
             println!("STORE_SORT mode={}", self.sort);
         } else if action == "refresh-cache" {
-            // Same threaded load as startup: the window
+            // Same threaded load as startup (also the Retry
+            // button in the load-error state): the window
             // froze for the whole dump before.
-            self.status = "Refreshing package catalogue…".into();
-            self.loading = true;
-            self.vis_key.clear();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.load_rx = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send((load_catalogue(), installed_set(), load_installed_apps()));
-            });
+            self.status = if self.catalogue.is_empty() {
+                "Loading package catalogue…".into()
+            } else {
+                "Refreshing package catalogue…".into()
+            };
+            self.start_load();
             println!("STORE_REFRESH started");
         } else if action == "pk:cancel" {
             pk_cancel_current();
@@ -3103,7 +3422,13 @@ impl Store {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--search" {
-        let catalogue = load_catalogue();
+        let catalogue = match load_catalogue_result() {
+            Ok((pkgs, _)) => pkgs,
+            Err(e) => {
+                println!("STORE_SEARCH_ERROR {}", e);
+                std::process::exit(1);
+            }
+        };
         let hits = search_catalogue(&catalogue, &args[2]);
         for p in &hits {
             println!("{} {} — {}", p.name, p.version, p.desc);
@@ -3213,6 +3538,8 @@ fn main() {
         last_busy_poll: std::time::Instant::now(),
         loading: true,
         load_rx: None,
+        load_error: None,
+        load_started: None,
         sort: 0,
         detail: None,
         detail_desc: std::collections::HashMap::new(),
@@ -3229,14 +3556,13 @@ fn main() {
         scene: markhor_render::scene::Scene::new(),
         hits_painted: false,
     };
+    // Start the load BEFORE the first paint so it overlaps
+    // it; the skeleton (or provisional cache, when it lands)
+    // is the first frame either way.
+    app.start_load();
     app.draw();
     let _ = app.conn.flush();
     println!("STORE_LOADING");
-    let (load_tx, load_rx) = std::sync::mpsc::channel();
-    app.load_rx = Some(load_rx);
-    std::thread::spawn(move || {
-        let _ = load_tx.send((load_catalogue(), installed_set(), load_installed_apps()));
-    });
     // Item N5: publish the global-menu tree to the panel.
     let menubar: markhor_appkit::appmenu::Menus = vec![
         ("File".into(), vec![("Refresh Catalogue".into(), "refresh-cache".into()), ("Refresh Updates".into(), "upd:refresh".into()), ("Update All".into(), "upd:all".into())]),
@@ -3246,26 +3572,8 @@ fn main() {
     ];
     markhor_appkit::appmenu::publish(&app.conn, app.win, &menubar);
     loop {
-        if app.loading {
-            if let Some(rx) = &app.load_rx {
-                if let Ok((catalogue, installed, installed_apps)) = rx.try_recv() {
-                    app.catalogue = catalogue;
-                    app.installed = installed;
-                    app.installed_apps = installed_apps;
-                    app.categories.clear();
-                    app.categories = app.categories();
-                    app.loading = false;
-                    app.load_rx = None;
-                    app.status = if pk_ok {
-                        String::new()
-                    } else {
-                        "PackageKit unavailable: no system bus on this machine — installs will report the blocker".into()
-                    };
-                    println!("STORE_READY packages={} categories={} pk={}", app.catalogue.len(), app.categories.len(), if pk_ok { "available" } else { "unavailable" });
-                    markhor_core::log("markhor-store", "STORE_READY");
-                    app.draw();
-                }
-            }
+        if app.poll_load(pk_ok) {
+            app.draw();
         }
         if let Some(rx) = &app.detail_rx {
             if let Ok((name, desc, info)) = rx.try_recv() {
@@ -3602,6 +3910,36 @@ mod tests {
         drop(_tx);
         assert!(pk_next(&rx, pk_deadline(5), "Resolve")
             .unwrap().is_none(), "closed stream is None");
+    }
+
+    #[test]
+    fn stale_cache_parses_for_provisional_and_bounded_cmd_times_out() {
+        let pkgs = parse_catalogue(
+            "Package: alpha\nVersion: 1.0\nSection: utils\nSize: 10\nDescription: Alpha pkg\n\n"
+                .lines().map(|l| l.to_string()));
+        let tsv = catalogue_to_tsv(&pkgs, "oldstamp");
+        // Stamp-checked read refuses it; provisional read serves it.
+        assert!(catalogue_from_tsv(&tsv, "newstamp").is_none());
+        let any = catalogue_from_tsv_any(&tsv).unwrap();
+        assert_eq!(any.len(), 1);
+        assert_eq!(any[0].name, "alpha");
+        assert!(catalogue_from_tsv_any("not a cache\nalpha\t1\tutils\t1\tx\n").is_none());
+        // A wedged command is an error, never an endless load.
+        let err = run_bounded("sleep", &["5"], 0).unwrap_err();
+        assert!(err.contains("timed out"), "err={err}");
+        assert!(run_bounded("definitely-not-a-real-program-xyz", &[], 1).is_err());
+    }
+
+    #[test]
+    fn catalogue_stream_parse_matches_line_parse() {
+        let dump = "Package: alpha\nVersion: 1.0\nSection: utils\nSize: 10\nDescription: Alpha\n long description\n more\n\nPackage: beta\nVersion: 2.0\nDescription: Beta\n\n";
+        let a = parse_catalogue(dump.lines().map(|l| l.to_string()));
+        let b = parse_catalogue_stream(std::io::Cursor::new(dump.as_bytes()));
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].name, "alpha");
+        assert_eq!(b[0].desc, "Alpha");
+        assert_eq!(b[1].version, "2.0");
     }
 
     #[test]

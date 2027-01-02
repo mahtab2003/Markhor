@@ -9,6 +9,11 @@
 //! collapsed state, restored at login —
 //! markhor-session runs this daemon; `markhor-stickies --new` adds a note
 //! (a running daemon picks it up via the store mtime poll).
+//! A bare launch does the same when there are no notes yet —
+//! it creates and opens one instead of exiting idle — and
+//! with notes present it opens them (a second bare launch
+//! while the daemon runs just re-presents them, it never
+//! starts a duplicate daemon).
 //! Float-on-top sets _NET_WM_STATE_ABOVE and re-raises the note
 //! every second (override-redirect windows are unmanaged, so the
 //! raise is what keeps it above other windows). Translucency
@@ -1392,6 +1397,57 @@ impl StickyNotes {
     }
 }
 
+/// What a launch should do about notes, decided purely so
+/// the bare-launch rule is testable: --new always adds;
+/// bare adds only when the store is empty (otherwise it
+/// opens what exists); a running daemon owns the windows,
+/// so a second launch only touches the store.
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchAction {
+    /// Add a note to the store; the running daemon opens it.
+    AddViaDaemon,
+    /// Notes already open in the daemon; re-present them.
+    OpenViaDaemon,
+    /// Become the daemon, creating a first note.
+    StartWithNewNote,
+    /// Become the daemon, opening the stored notes.
+    StartWithStoredNotes,
+}
+
+fn launch_action(want_new: bool, notes: usize, daemon_alive: bool) -> LaunchAction {
+    match (daemon_alive, want_new || notes == 0) {
+        (true, true) => LaunchAction::AddViaDaemon,
+        (true, false) => LaunchAction::OpenViaDaemon,
+        (false, true) if notes == 0 => LaunchAction::StartWithNewNote,
+        (false, _) => LaunchAction::StartWithStoredNotes,
+    }
+}
+
+/// Is another stickies daemon already running (lock file
+/// pid alive and not us)?
+fn daemon_alive() -> bool {
+    let lock = markhor_core::runtime_dir().join("stickies.lock");
+    let Ok(pid_text) = std::fs::read_to_string(&lock) else { return false };
+    let Ok(pid) = pid_text.trim().parse::<i32>() else { return false };
+    pid > 0 && pid != std::process::id() as i32
+        && std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+/// Append one fresh note to the store; returns the total.
+fn add_note_to_store() -> usize {
+    let mut notes = load_notes();
+    let n = notes.len() as i32;
+    notes.push(Note::new(new_id(), 140 + (n % 6) * 36, 140 + (n % 6) * 36));
+    save_notes(&notes);
+    notes.len()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--list") {
@@ -1415,25 +1471,28 @@ fn main() {
         }
         return;
     }
-    if args.iter().any(|a| a == "--new") {
-        let mut notes = load_notes();
-        let n = notes.len() as i32;
-        notes.push(Note::new(new_id(), 140 + (n % 6) * 36, 140 + (n % 6) * 36));
-        save_notes(&notes);
-        println!("STICKY_ADDED total={}", notes.len());
-        let lock = markhor_core::runtime_dir().join("stickies.lock");
-        if let Ok(pid_text) = std::fs::read_to_string(&lock) {
-            if let Ok(pid) = pid_text.trim().parse::<i32>() {
-                let alive = std::process::Command::new("kill")
-                    .args(["-0", &pid.to_string()])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if alive {
-                    return;
-                }
-            }
+    // Bare launch == --new when there is nothing to open
+    // (2027-01-02 sweep: bare launch printed
+    // STICKIES_IDLE_EXIT and showed no note at all). With
+    // notes stored, bare launch opens them; it never adds
+    // a duplicate note and never starts a second daemon.
+    let want_new = args.iter().any(|a| a == "--new");
+    let stored = load_notes();
+    match launch_action(want_new, stored.len(), daemon_alive()) {
+        LaunchAction::AddViaDaemon => {
+            let total = add_note_to_store();
+            println!("STICKY_ADDED total={}", total);
+            println!("STICKIES_OPEN total={}", total);
+            return;
         }
+        LaunchAction::OpenViaDaemon => {
+            // Poke the store mtime: the daemon's poll picks
+            // it up and re-presents every note window.
+            save_notes(&stored);
+            println!("STICKIES_OPEN total={}", stored.len());
+            return;
+        }
+        LaunchAction::StartWithNewNote | LaunchAction::StartWithStoredNotes => {}
     }
     let (conn, screen) = markhor_x11::connect().expect("connect to X server");
     let root = markhor_x11::root(&conn, screen);
@@ -1442,7 +1501,25 @@ fn main() {
     let theme = LiveTheme::new();
     let menu = markhor_appkit::context_menu(&conn, screen);
     let clip = markhor_appkit::Clipboard::new(&conn, screen, root).expect("clipboard helper");
-    let notes = load_notes();
+    let mut notes = load_notes();
+    // Bare (or --new) launch with an empty store: create
+    // the first note here, in the daemon, and open it —
+    // never exit idle with nothing on screen.
+    let mut created_id: Option<String> = None;
+    if notes.is_empty() {
+        let note = Note::new(new_id(), 140, 140);
+        created_id = Some(note.id.clone());
+        notes.push(note);
+        save_notes(&notes);
+        println!("STICKY_ADDED total={}", notes.len());
+    } else if want_new {
+        let n = notes.len() as i32;
+        let note = Note::new(new_id(), 140 + (n % 6) * 36, 140 + (n % 6) * 36);
+        created_id = Some(note.id.clone());
+        notes.push(note);
+        save_notes(&notes);
+        println!("STICKY_ADDED total={}", notes.len());
+    }
     let count = notes.len();
     let mut app = StickyNotes {
         conn,
@@ -1461,13 +1538,11 @@ fn main() {
         menu_note: None,
     };
     app.sync_windows();
+    if let Some(id) = &created_id {
+        app.set_focus(id);
+    }
     println!("STICKIES_READY notes={}", count);
     markhor_core::log("markhor-stickies", "STICKIES_READY");
-    if count == 0 {
-        println!("STICKIES_IDLE_EXIT no notes");
-        markhor_core::log("markhor-stickies", "STICKIES_IDLE_EXIT no notes");
-        return;
-    }
     let mut last_poll = std::time::Instant::now();
     loop {
         if app.theme.poll() {
@@ -1755,6 +1830,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_launch_creates_or_opens_never_idle_exits() {
+        // Bare + empty store, no daemon: create + open.
+        assert_eq!(launch_action(false, 0, false), LaunchAction::StartWithNewNote);
+        // Bare + stored notes: open them, add nothing.
+        assert_eq!(launch_action(false, 3, false), LaunchAction::StartWithStoredNotes);
+        // Bare + empty store, daemon running: daemon opens a new one.
+        assert_eq!(launch_action(false, 0, true), LaunchAction::AddViaDaemon);
+        // Bare + notes, daemon running: re-present, no duplicate daemon/note.
+        assert_eq!(launch_action(false, 3, true), LaunchAction::OpenViaDaemon);
+        // --new always adds exactly one.
+        assert_eq!(launch_action(true, 0, false), LaunchAction::StartWithNewNote);
+        assert_eq!(launch_action(true, 3, false), LaunchAction::StartWithStoredNotes);
+        assert_eq!(launch_action(true, 3, true), LaunchAction::AddViaDaemon);
+    }
 
     #[test]
     fn export_stem_sanitised_and_clamp_on_screen() {

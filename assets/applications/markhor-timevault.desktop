@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Time Vault
+Comment=Back up and restore snapshots
+Exec=markhor-timevault
+Icon=markhor-timevault
+Terminal=false
+Categories=System;Utility;Archiving;
+StartupWMClass=markhor-timevault

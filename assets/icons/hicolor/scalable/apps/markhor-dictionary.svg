@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Markhor Dictionary: own art, an open book with a magnifier. -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#2f6fed"/>
+  <path d="M64 34c-8-6-19-8-32-6v58c13-2 24 0 32 6 8-6 19-8 32-6V28c-13-2-24 0-32 6z" fill="#ffffff"/>
+  <path d="M64 34v58" stroke="#c9d8f5" stroke-width="3"/>
+  <path d="M40 42c6-1 11 0 16 2M40 54c6-1 11 0 16 2M40 66c6-1 11 0 16 2M72 44c5-2 10-3 16-2M72 56c5-2 10-3 16-2" stroke="#9db9e8" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <circle cx="88" cy="88" r="17" fill="#ffffff" stroke="#1d4fa1" stroke-width="6"/>
+  <path d="M100 100l12 12" stroke="#1d4fa1" stroke-width="8" stroke-linecap="round"/>
+  <text x="88" y="96" font-family="sans-serif" font-size="20" font-weight="bold" fill="#2f6fed" text-anchor="middle">Aa</text>
+</svg>

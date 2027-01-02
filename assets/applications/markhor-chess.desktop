@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chess
+Comment=Play chess against the computer or a friend
+Exec=markhor-chess
+Icon=markhor-chess
+Terminal=false
+Categories=Game;BoardGame;
+StartupWMClass=markhor-chess

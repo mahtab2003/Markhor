@@ -13,6 +13,7 @@ members = [
     "crates/markhor-polkit-agent", "crates/markhor-portal",
     "crates/markhor-secrets", "crates/markhor-greeter", "crates/markhor-clipboard",
     "crates/markhor-terminal", "crates/markhor-mail", "crates/markhor-textedit", "crates/markhor-activity",
+    "crates/markhor-dictionary", "crates/markhor-books", "crates/markhor-grapher", "crates/markhor-chess", "crates/markhor-freeboard", "crates/markhor-photobooth", "crates/markhor-disks", "crates/markhor-console", "crates/markhor-timevault", "crates/markhor-passwords", "crates/markhor-wallet", "crates/markhor-home", "crates/markhor-shortcuts", "crates/markhor-voyager",
 ]
 [workspace.package]
 version = "0.1.4"

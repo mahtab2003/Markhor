@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dictionary
+Comment=Word definitions, synonyms and pronunciation
+Exec=markhor-dictionary
+Icon=markhor-dictionary
+Terminal=false
+Categories=Education;Office;Dictionary;
+StartupWMClass=markhor-dictionary

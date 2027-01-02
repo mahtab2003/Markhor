@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Grapher
+Comment=Plot equations, derivatives and integrals
+Exec=markhor-grapher
+Icon=markhor-grapher
+Terminal=false
+Categories=Education;Science;Math;
+StartupWMClass=markhor-grapher

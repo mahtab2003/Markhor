@@ -1,0 +1,11 @@
+[package]
+name = "markhor-voyager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Voyager — Markhor web browser (Safari equivalent, WebKit2GTK 4.1 + GTK3 via raw FFI)"
+
+
+[[bin]]
+name = "markhor-voyager"
+path = "src/main.rs"

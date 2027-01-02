@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Voyager
+Comment=Browse the web
+Exec=markhor-voyager %U
+Icon=markhor-voyager
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=markhor-voyager
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=browser;web;internet;safari;

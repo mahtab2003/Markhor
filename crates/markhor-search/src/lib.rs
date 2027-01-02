@@ -657,6 +657,39 @@ pub fn search_settings(query: &str) -> Vec<ResultItem> {
     }).collect()
 }
 
+// --- Web search ------------------------------------------------------------------
+
+/// Percent-encode a query for a search URL (RFC 3986
+/// unreserved set passes through; space is %20, never +,
+/// so a literal + in the query survives the round trip).
+pub fn url_encode(q: &str) -> String {
+    let mut out = String::new();
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Spotlight's web fallback: always offered for a real
+/// query (ranked last, so local hits win), opening the
+/// default browser via xdg-open in the launcher. No
+/// network request is made by search itself.
+pub fn web_result(query: &str) -> Option<ResultItem> {
+    let q = query.trim();
+    if q.chars().count() < 3 {
+        return None;
+    }
+    Some(ResultItem {
+        kind: "web".into(),
+        title: format!("Search the web for \"{}\"", q),
+        subtitle: "Web \u{b7} DuckDuckGo".into(),
+        action: format!("https://duckduckgo.com/?q={}", url_encode(q)),
+    })
+}
+
 // --- Combined search -------------------------------------------------------------
 
 pub fn search(query: &str, apps: &[markhor_core::apps::AppEntry], home: &std::path::Path) -> Vec<ResultItem> {
@@ -703,9 +736,21 @@ pub fn search_deadline(
         }
     }
     let ql = q.to_lowercase();
+    // Top-hit ranking: an exact/prefix app match outranks
+    // dictionary/action/settings noise (typing "clock"
+    // must put Clock first, not its definition); weaker
+    // app matches keep the grouped order below.
+    let ranked_apps: Vec<((u8, usize, String), &markhor_core::apps::AppEntry)> = if want_apps {
+        let mut r: Vec<_> = apps.iter()
+            .filter_map(|a| match_rank(&a.name, &ql).map(|rk| (rk, a))).collect();
+        r.sort_by(|a, b| a.0.cmp(&b.0));
+        r
+    } else { Vec::new() };
+    let app_is_top = ranked_apps.first().map(|(r, _)| r.0 <= 1).unwrap_or(false);
+    let mut mid: Vec<ResultItem> = Vec::new();
     if want_define {
         if let Some((word, def)) = define(q, home) {
-            out.push(ResultItem {
+            mid.push(ResultItem {
                 kind: "define".into(),
                 title: word,
                 subtitle: def,
@@ -714,10 +759,13 @@ pub fn search_deadline(
         }
     }
     if want_actions {
-        out.extend(search_actions(q).into_iter().take(3));
+        mid.extend(search_actions(q).into_iter().take(3));
     }
     // §6.1 Settings group (deep-links to the page).
-    out.extend(search_settings(q));
+    mid.extend(search_settings(q));
+    if !app_is_top {
+        out.extend(mid.drain(..));
+    }
     // Batch 10 local clipboard history. Explicit queries
     // ("clipboard", "clip …", "paste …") list recent
     // entries; other queries match entry text. Activation
@@ -753,12 +801,7 @@ pub fn search_deadline(
         // S6-020: rank ALL matching apps (exact/prefix/word/
         // substring), never scan order; cap apps at 6 on their
         // own (a calc result used to eat an app slot).
-        let mut ranked: Vec<((u8, usize, String), &markhor_core::apps::AppEntry)> = apps
-            .iter()
-            .filter_map(|a| match_rank(&a.name, &ql).map(|r| (r, a)))
-            .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, app) in ranked.into_iter().take(6) {
+        for (_, app) in ranked_apps.into_iter().take(6) {
             out.push(ResultItem {
                 kind: "app".into(),
                 title: app.name.clone(),
@@ -770,6 +813,7 @@ pub fn search_deadline(
             });
         }
     }
+    out.extend(mid);
     if q.len() >= 2 && want_files {
         // Notes live under ~/.local/share (a hidden path the
         // general walk skips); index the notes store explicitly so
@@ -829,7 +873,13 @@ pub fn search_deadline(
                 action: ps,
             });
         }
+        if on("web") {
+            if let Some(w) = web_result(q) { out.push(w); }
+        }
         return (out, truncated);
+    }
+    if on("web") {
+        if let Some(w) = web_result(q) { out.push(w); }
     }
     (out, false)
 }
@@ -1021,6 +1071,21 @@ mod tests {
         let (_, truncated) = search_files_deadline(&small, "zzz-no-match", 5, None);
         assert!(!truncated);
         let _ = std::fs::remove_dir_all(&small);
+    }
+
+    #[test]
+    fn web_result_last_and_encoded() {
+        let w = web_result("rust & cargo + tips").unwrap();
+        assert_eq!(w.kind, "web");
+        assert_eq!(w.action, "https://duckduckgo.com/?q=rust%20%26%20cargo%20%2B%20tips");
+        assert!(web_result("ab").is_none());
+        // Combined: web is last, local calc still first.
+        let home = std::env::temp_dir();
+        let (out, _) = search_deadline("2+3", &[], &home, None);
+        assert_eq!(out.first().map(|r| r.kind.as_str()), Some("calc"));
+        assert_eq!(out.last().map(|r| r.kind.as_str()), Some("web"));
+        let (out, _) = search_deadline("clock", &[], &home, None);
+        assert!(out.iter().any(|r| r.kind == "web"), "{out:?}");
     }
 
     #[test]

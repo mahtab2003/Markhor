@@ -113,7 +113,7 @@ for b in markhor markhor-session markhor-wm markhor-panel markhor-dock markhor-l
          markhor-contacts markhor-stickies markhor-maps markhor-podcasts markhor-voicememos \
          markhor-fonts markhor-player markhor-polkit-agent markhor-portal \
          markhor-secrets markhor-greeter markhor-clipboard markhor-welcome markhor-terminal markhor-mail \
-         markhor-textedit markhor-activity; do
+         markhor-textedit markhor-activity markhor-dictionary markhor-books markhor-grapher markhor-chess markhor-freeboard markhor-photobooth markhor-disks markhor-console markhor-timevault markhor-passwords markhor-wallet markhor-home markhor-shortcuts markhor-voyager; do
     install -m 0755 "$BIN/$b" "$STAGE/usr/bin/$b"
 done
 # Multi-arch guard: every staged ELF must really be $ARCH.
@@ -252,7 +252,7 @@ Maintainer: NXTSDEV
 Provides: nxdesk
 Replaces: nxdesk
 Conflicts: nxdesk
-Depends: fonts-inter, libpam0g, x11-xserver-utils, x11-xkb-utils, xinput, xclip, libnotify-bin, curl, xdg-utils, libglib2.0-bin, fontconfig, xfce4-terminal, xfconf, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64
+Depends: fonts-inter, libpam0g, x11-xserver-utils, x11-xkb-utils, xinput, xclip, libnotify-bin, curl, xdg-utils, libglib2.0-bin, fontconfig, xfce4-terminal, xfconf, librsvg2-bin, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libwebkit2gtk-4.1-0, libgtk-3-0, rsync, libgobject-2.0-0 | libglib2.0-0 | libglib2.0-0t64
 Recommends: xdg-desktop-portal, udisks2, network-manager, bluez, pulseaudio-utils, alsa-utils, playerctl, cups-client, zip, unzip, file, power-profiles-daemon, tmux, mousepad, ristretto, ffmpeg, mpv, poppler-utils, imagemagick, qt5-gtk-platformtheme, qt6-gtk-platformtheme, polkitd, lxpolkit | mate-polkit | polkit-kde-agent-1
 Description: Markhor — macOS-inspired desktop environment for Linux (X11)
  A framing window manager with an integrated compositor, menu-bar

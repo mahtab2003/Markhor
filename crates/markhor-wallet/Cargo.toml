@@ -1,0 +1,25 @@
+[package]
+name = "markhor-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+
+[[bin]]
+name = "markhor-wallet"
+path = "src/main.rs"
+
+[dependencies]
+markhor-core = { path = "../markhor-core" }
+markhor-x11 = { path = "../markhor-x11" }
+markhor-theme = { path = "../markhor-theme" }
+markhor-render = { path = "../markhor-render" }
+markhor-appkit = { path = "../markhor-appkit" }
+x11rb.workspace = true
+cairo = { version = "0.20", package = "cairo-rs", features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+# Same audited RustCrypto primitives as markhor-secrets.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = "1"

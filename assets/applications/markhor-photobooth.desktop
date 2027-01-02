@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Photo Booth
+Comment=Webcam photos with effects and strips
+Exec=markhor-photobooth
+Icon=markhor-photobooth
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=markhor-photobooth
