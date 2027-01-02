@@ -228,9 +228,9 @@ impl Compositor {
             // R116: token defaults, not the old preset —
             // any paint before the WM syncs metrics must
             // not resurrect the big black box (28/0.38/10).
-            shadow_radius: 16,
-            shadow_alpha: 0.22,
-            shadow_offset_y: 5,
+            shadow_radius: 14,
+            shadow_alpha: 0.18,
+            shadow_offset_y: 4,
             shadow_corner: 10.0,
             shadow_cache: HashMap::new(),
             round_full: std::collections::HashSet::new(),
@@ -516,15 +516,23 @@ impl Compositor {
             markhor_render::fill_rounded(&ctx, pad as f64, pad as f64, w as f64, h as f64, self.shadow_corner, markhor_theme::Rgba(0.0, 0.0, 0.0, 1.0));
         }
         sil.flush();
-        // The blur intermediate, exactly as blur_surface builds
-        // it (downscale by the radius divisor), alpha baked in.
-        let dw = (sw / radius).max(1);
-        let dh = (sh / radius).max(1);
+        // r300fix batch3: real gaussian blur of the
+        // silhouette (the downscale-by-radius intermediate
+        // was the black-band/square-corner shadow), THEN
+        // downscale the blurred result 4x for the presented
+        // intermediate — the profile is already smooth, so
+        // the transform upscale stays faithful while the
+        // presented pixmap stays small. Alpha baked in.
+        let blurred = markhor_render::blur_surface_gauss(&sil, radius);
+        let dw = (sw / 4).max(1);
+        let dh = (sh / 4).max(1);
         let mut fin = markhor_render::new_surface(dw, dh);
         {
             let ctx = cairo::Context::new(&fin).unwrap();
             ctx.scale(dw as f64 / sw as f64, dh as f64 / sh as f64);
-            let _ = ctx.set_source_surface(&sil, 0.0, 0.0);
+            let pat = cairo::SurfacePattern::create(&blurred);
+            pat.set_filter(cairo::Filter::Bilinear);
+            let _ = ctx.set_source(&pat);
             let _ = ctx.paint_with_alpha(self.shadow_alpha.clamp(0.0, 1.0));
         }
         fin.flush();
@@ -950,7 +958,23 @@ impl Compositor {
                 // compositor honours the shape; unshaped windows
                 // get their full rectangle as the region, so
                 // this is a no-op for them.
-                let mask = self.shape_mask(conn, root, win, w, h).unwrap_or(mask);
+                // r300fix batch3 (owner: square/black shadow
+                // sticking out behind rounded corners): for
+                // framed windows the smooth rounded-corner
+                // mask WINS over the bounding-shape mask.
+                // The shape rects are a staircase
+                // approximation of the corner; using them as
+                // the composite mask left square steps (and
+                // the shadow silhouette behind them) visible
+                // at every corner. The frame's shape IS the
+                // rounded rect, so the smooth mask is the
+                // same region, anti-aliased. Non-frame shaped
+                // windows (Dock, popups) keep the shape mask.
+                let mask = if mask != 0 {
+                    mask
+                } else {
+                    self.shape_mask(conn, root, win, w, h).unwrap_or(0)
+                };
                 let _ = render::composite(
                     conn,
                     PictOp::OVER,

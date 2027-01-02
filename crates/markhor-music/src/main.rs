@@ -3551,10 +3551,14 @@ impl Music {
             match art.and_then(|a| cairo::ImageSurface::create_from_png(
                 &mut std::fs::File::open(&a).ok()?).ok()) {
                 Some(img) if img.width() > 0 && img.height() > 0 => {
+                    // r300fix batch3: contain-fit, never
+                    // stretch non-square art to the square.
+                    let s = (art_size / img.width() as f64)
+                        .min(art_size / img.height() as f64);
+                    let (dw, dh) = (img.width() as f64 * s, img.height() as f64 * s);
                     ctx.save().unwrap();
-                    ctx.translate(ax, ay);
-                    ctx.scale(art_size / img.width() as f64,
-                              art_size / img.height() as f64);
+                    ctx.translate(ax + (art_size - dw) / 2.0, ay + (art_size - dh) / 2.0);
+                    ctx.scale(s, s);
                     let _ = ctx.set_source_surface(&img, 0.0, 0.0);
                     let _ = ctx.paint();
                     ctx.restore().unwrap();

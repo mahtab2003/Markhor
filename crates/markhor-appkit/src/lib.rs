@@ -3384,6 +3384,25 @@ pub fn text_field_state_inset(
 /// field hit so it wins hit-testing.
 pub const SEARCH_ICON_INSET: f64 = 24.0;
 
+/// Spotlight-style magnifier (r300fix batch3, owner:
+/// magnifier search icon everywhere search exists). One
+/// vector glyph — lens ring + handle — for the shared
+/// search_field and every hand-drawn search surface
+/// (Minder toolbar, Markpad pill, Reminders sidebar,
+/// open/save panel) so they cannot drift apart.
+/// (cx, cy) is the lens centre, r the lens radius.
+pub fn draw_search_magnifier(ctx: &cairo::Context, cx: f64, cy: f64, r: f64, ink: Rgba) {
+    markhor_render::set(ctx, ink);
+    ctx.set_line_width((r * 0.32).max(1.2));
+    ctx.set_line_cap(cairo::LineCap::Round);
+    ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    let _ = ctx.stroke();
+    let d = r * 0.7071;
+    ctx.move_to(cx + d, cy + d);
+    ctx.line_to(cx + d + r * 0.85, cy + d + r * 0.85);
+    let _ = ctx.stroke();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn search_field(
     ctx: &cairo::Context,
@@ -3400,23 +3419,42 @@ pub fn search_field(
     m: &Metrics,
     t: &Theme,
 ) {
+    search_field_state(ctx, hits, x, y, w, text, cursor, focused,
+        placeholder, action, clear_action,
+        ControlState { focused, ..Default::default() }, m, t);
+}
+
+/// search_field with an explicit hover/focus ControlState
+/// (Preview/Store field() wrappers).
+#[allow(clippy::too_many_arguments)]
+pub fn search_field_state(
+    ctx: &cairo::Context,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    action: &str,
+    clear_action: Option<&str>,
+    st: ControlState,
+    m: &Metrics,
+    t: &Theme,
+) {
     text_field_state_inset(ctx, hits, x, y, w, text, cursor, focused,
-        placeholder, action,
-        ControlState { focused, ..Default::default() },
+        placeholder, action, st,
         SEARCH_ICON_INSET, m, t);
     let h = m.field_height as f64;
     let cy = y as f64 + h / 2.0;
     let ink = t.colors.c(&t.colors.text_secondary);
-    // Magnifier: lens + handle.
+    // Magnifier: the shared Spotlight glyph.
     let cx = x as f64 + m.row_padding_x.max(0) as f64 + 6.0;
-    markhor_render::set(ctx, ink);
-    ctx.set_line_width(1.6);
-    ctx.arc(cx, cy - 1.0, 5.0, 0.0, std::f64::consts::TAU);
-    let _ = ctx.stroke();
-    ctx.move_to(cx + 3.5, cy + 2.5);
-    ctx.line_to(cx + 7.5, cy + 6.5);
-    let _ = ctx.stroke();
-    if !text.is_empty() {
+    draw_search_magnifier(ctx, cx, cy - 1.0, 5.0, ink);
+    // r300fix batch3: no clear action => no clear disc
+    // (a painted-but-dead button is a defect).
+    if !text.is_empty() && clear_action.is_some() {
         let clear_cx = x as f64 + w as f64 - 14.0;
         ctx.arc(clear_cx, cy, 7.0, 0.0, std::f64::consts::TAU);
         markhor_render::set(ctx, ink.with_alpha(0.35));

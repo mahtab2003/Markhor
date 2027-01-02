@@ -1599,14 +1599,31 @@ impl Widgets {
         stack_layout(&heights, 36, dock_top, max_cols).iter().map(|&(i, _, _)| (self.kinds[i], heights[i] as u16, widths[i])).collect()
     }
 
-    fn card(ctx: &cairo::Context, card_w: i32, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32) {
-        // v0.0.53: comp-off card fills its window opaque and the
-        // window is shaped to it; comp-on inset + shadow.
+    fn card(ctx: &cairo::Context, card_w: i32, h: u16, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, mg: i32, backdrop: bool) {
+        // r300fix batch3 (owner: widget translucency ~zero +
+        // black shadow box): the card is the FULL layout
+        // size in both profiles (the old comp-on 6px inset
+        // shrank the card inside its own layout, so content
+        // margins were asymmetric and the shadow silhouette
+        // did not match the card the layout reserved), the
+        // fill alpha is the real widget translucency token
+        // (default 0.72, wallpaper shows through; comp-off
+        // opaque + shaped, graceful), and a hairline border
+        // + top highlight carry the glass edge so text stays
+        // readable over busy wallpaper.
         if mg > 0 {
-            markhor_render::draw_shadow(ctx, &m, 6.0, 6.0, (card_w - 12) as f64, (h - 12) as f64, m.widget_radius);
-            markhor_render::fill_rounded(ctx, 6.0, 6.0, (card_w - 12) as f64, (h - 12) as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(0.88));
-        } else {
-            markhor_render::fill_rounded(ctx, 0.0, 0.0, card_w as f64, h as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(1.0));
+            markhor_render::draw_shadow(ctx, &m, 0.0, 0.0, card_w as f64, h as f64, m.widget_radius);
+        }
+        // Comp-off with a wallpaper backdrop painted
+        // under the card, the same alpha reads as real
+        // translucency (owner's RDP/comp-off desktop);
+        // without a backdrop it stays opaque shaped.
+        let alpha = m.widget_card_alpha(mg == 0 && !backdrop);
+        markhor_render::fill_rounded(ctx, 0.0, 0.0, card_w as f64, h as f64, m.widget_radius, t.colors.c(&t.colors.surface).with_alpha(alpha));
+        markhor_render::stroke_rounded(ctx, 0.5, 0.5, (card_w - 1) as f64, (h - 1) as f64, m.widget_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+        if mg > 0 {
+            markhor_render::stroke_rounded(ctx, 1.5, 1.5, (card_w - 3) as f64, (h - 3) as f64, (m.widget_radius - 1.0).max(0.0),
+                markhor_theme::Rgba(1.0, 1.0, 1.0, if t.mode == "light" { 0.35 } else { 0.10 }), 1.0);
         }
     }
 
@@ -1645,7 +1662,17 @@ impl Widgets {
         if mg == 0 {
             markhor_render::shape_window_rounded(&self.conn, win, 0, 0, win_w, win_h, m.widget_radius);
         }
-        let (backdrop_path, geo_xy): (Option<std::path::PathBuf>, (i32, i32)) = (None, (0, 0));
+        // r300fix batch3: comp-off translucency via the
+        // wallpaper-region backdrop (Dock/panel pattern).
+        let (backdrop_path, geo_xy): (Option<std::path::PathBuf>, (i32, i32)) =
+            if mg == 0 {
+                let geo = self.conn.get_geometry(win).ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|g| (g.x as i32, g.y as i32)).unwrap_or((0, 0));
+                (markhor_theme::desktop_wallpaper_path(&t), geo)
+            } else {
+                (None, (0, 0))
+            };
         let version = {
             let mut v = VersionBuilder::new();
             v.u64(self.theme.generation)
@@ -1674,7 +1701,7 @@ impl Widgets {
             if scale < 1.0 {
                 ctx.scale(scale, scale);
             }
-            Self::card(ctx, card_w, card_h, &m, &t, mg);
+            Self::card(ctx, card_w, card_h, &m, &t, mg, backdrop_path.is_some());
             content(icons, ctx, &m, &t);
         });
     }

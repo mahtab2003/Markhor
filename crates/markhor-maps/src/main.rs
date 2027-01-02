@@ -1240,7 +1240,7 @@ impl Maps {
             let clear_w = markhor_appkit::button_width(&ctx, "Clear Pins", &m);
             let drop_w = markhor_appkit::button_width(&ctx, "Drop Pin", &m);
             let tb = toolbar_geom(w, drop_w, clear_w, &m);
-            markhor_appkit::text_field(&ctx, &mut self.hits, tb.xs[0], 12, tb.ws[0], &self.query, self.query_c, self.focus_search, "Search places", "field:search", &m, &t);
+            markhor_appkit::search_field(&ctx, &mut self.hits, tb.xs[0], 12, tb.ws[0], &self.query, self.query_c, self.focus_search, "Search places", "field:search", Some("search:clear"), &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, tb.xs[1], 12, tb.ws[1], "Search", false, "search", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, tb.xs[2], 12, tb.ws[2], "−", false, "zoomout", &m, &t);
             markhor_appkit::button(&ctx, &mut self.hits, tb.xs[3], 12, tb.ws[3], "+", false, "zoomin", &m, &t);
@@ -1503,6 +1503,7 @@ impl Maps {
             "field:search" => {
                 self.focus_search = true;
             }
+            "search:clear" => { self.query.clear(); self.query_c = 0; self.focus_search = true; }
             "pin:at" => {
                 let (lat, lon) = (self.menu_lat, self.menu_lon);
                 self.pins.push(Pin { lat, lon, label: markhor_appkit::fmt_coord(lat, lon) });

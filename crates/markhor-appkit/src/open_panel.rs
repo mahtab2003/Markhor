@@ -1386,7 +1386,7 @@ impl OpenPanel {
             false,
         );
         let mut hits = crate::Hits::default();
-        crate::text_field(
+        crate::search_field(
             ctx,
             &mut hits,
             geom.search.0,
@@ -1397,6 +1397,7 @@ impl OpenPanel {
             self.focus == Focus::Search,
             "Search",
             "panel:search",
+            None, // paint-only hits; no dead clear disc
             m,
             t,
         );

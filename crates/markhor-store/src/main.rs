@@ -1101,7 +1101,12 @@ fn field(tr: &HoverTracker, prev: &Hits, hits: &mut Hits, ctx: &cairo::Context, 
     let mut st = tr.state(prev, action);
     let focused = focused || st.focused;
     st.focused = focused;
-    markhor_appkit::text_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, st, m, t);
+    // r300fix batch3: search fields wear the magnifier.
+    if action == "field:search" {
+        markhor_appkit::search_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, Some("search:clear"), st, m, t);
+    } else {
+        markhor_appkit::text_field_state(ctx, hits, x, y, w, text, cursor, focused, placeholder, action, st, m, t);
+    }
 }
 
 struct Store {
@@ -2962,6 +2967,7 @@ impl Store {
         } else {
             match action {
                 "field:search" => { self.focus_search = true; self.tracker.focused = Some(action.into()); }
+                "search:clear" => { self.query.clear(); self.query_c = 0; self.focus_search = true; }
                 "preview" => {
                     if let Some(name) = self.selected.clone().or_else(|| self.detail.clone()) {
                         let is_inst = self.installed.contains(&name);

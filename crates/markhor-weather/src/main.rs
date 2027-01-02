@@ -2240,7 +2240,7 @@ impl Weather {
             if !self.places.is_empty() {
             let fy = h - lines.addloc_block_h;
             markhor_appkit::draw_section_header(&ctx, 16.0, fy as f64, lines.sidebar_max, "Add Location", &m, &t);
-            markhor_appkit::text_field(&ctx, &mut self.hits, 12, fy + lines.addloc_off, pane_text_w(sw, 24), &self.f_add, self.f_add_c, self.focus_add, "City name", "field:add", &m, &t);
+            markhor_appkit::search_field(&ctx, &mut self.hits, 12, fy + lines.addloc_off, pane_text_w(sw, 24), &self.f_add, self.f_add_c, self.focus_add, "Search city", "field:add", Some("search:clear"), &m, &t);
             markhor_appkit::button_state(&ctx, &mut self.hits, 12, fy + lines.addloc_search_off, pane_text_w(sw, 24), "Search", !self.f_add.trim().is_empty(), "place:add",
                 markhor_appkit::ControlState { disabled: self.f_add.trim().is_empty(), ..Default::default() }, &m, &t);
             for (i, r) in self.results.iter().enumerate() {
@@ -2276,10 +2276,10 @@ impl Weather {
                 let form_x = g.cx - form_w / 2;
                 let form_y = hint_bottom as i32 + m.spacing_lg;
                 let search_w = markhor_appkit::button_width(&ctx, "Search", &m).max(84);
-                markhor_appkit::text_field(&ctx, &mut self.hits, form_x, form_y,
+                markhor_appkit::search_field(&ctx, &mut self.hits, form_x, form_y,
                     (form_w - search_w - m.spacing_sm).max(80),
                     &self.f_add, self.f_add_c, self.focus_add,
-                    "City name", "field:add", &m, &t);
+                    "Search city", "field:add", Some("search:clear"), &m, &t);
                 markhor_appkit::button_state(&ctx, &mut self.hits,
                     form_x + form_w - search_w, form_y + 1, search_w,
                     "Search", !self.f_add.trim().is_empty(), "place:add",
@@ -2775,6 +2775,7 @@ impl Weather {
                     }
                 }
                 "field:add" => self.focus_add = true,
+                "search:clear" => { self.f_add.clear(); self.f_add_c = 0; self.focus_add = true; }
                 "place:add" => {
                     let q = self.f_add.trim().to_string();
                     if !q.is_empty() {

@@ -882,6 +882,28 @@ fn min_sidebar_w(font_size: f64, floor: i32) -> i32 {
     floor.max(190 + ((font_size - 11.0).max(0.0) * 8.0).round() as i32)
 }
 
+/// Char count of the rename stem: everything before the
+/// final extension dot (Finder pre-selects the stem).
+/// Dotfiles and extensionless names select whole; a
+/// compound archive keeps ".tar" in the stem selection
+/// boundary at the LAST dot, matching Finder. Pure.
+fn rename_stem_chars(name: &str) -> usize {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[..i].chars().count(),
+        _ => name.chars().count(),
+    }
+}
+
+/// Horizontal scroll for the rename field: 0 while the
+/// text fits; otherwise just enough to keep the caret
+/// inside the field (never ellipsise). Pure.
+fn rename_field_scroll(text_w: f64, cursor_w: f64, avail: f64) -> f64 {
+    if text_w <= avail || avail <= 0.0 {
+        return 0.0;
+    }
+    (cursor_w - avail + 8.0).clamp(0.0, text_w - avail)
+}
+
 /// Move a pinned favourite one step; order is the Vec order,
 /// persisted as-is (was a HashSet re-sorted on every paint).
 fn move_favourite(favs: &mut Vec<PathBuf>, path: &Path, delta: i32) -> bool {
@@ -1257,38 +1279,126 @@ fn folder_icon_for_path(path: &std::path::Path) -> &'static str {
     if path == home {
         return "user-home";
     }
-    if path.parent() == Some(home.as_path()) {
-        return match path.file_name().and_then(|n| n.to_str()) {
-            Some("Desktop") => "user-desktop",
-            Some("Documents") => "folder-documents",
-            Some("Downloads") => "folder-download",
-            Some("Music") => "folder-music",
-            Some("Pictures") => "folder-images",
-            Some("Videos") => "folder-videos",
-            Some("Public") => "folder-public",
-            Some("Templates") => "folder-templates",
-            _ => "folder",
-        };
+    // r300fix batch3: standard folder names get their pack
+    // variant wherever they live (a Downloads folder on a
+    // mounted drive read as plain generic before), plus the
+    // common project folders the packs ship variants for.
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("Desktop") => "user-desktop",
+        Some("Documents") => "folder-documents",
+        Some("Downloads") => "folder-download",
+        Some("Music") => "folder-music",
+        Some("Pictures") | Some("Photos") | Some("Screenshots") => "folder-images",
+        Some("Videos") | Some("Movies") => "folder-videos",
+        Some("Public") => "folder-public",
+        Some("Templates") => "folder-templates",
+        Some(".git") => "folder-git",
+        Some("src") | Some("source") | Some("code") | Some("Code") => "folder-code",
+        Some("Games") => "folder-games",
+        _ => "folder",
     }
-    "folder"
 }
 
+/// File-type icon name for an entry (r300fix batch3, owner:
+/// ".deb generic white document, folders/files plain").
+/// The old table covered six kinds and sent everything
+/// else — .deb, .AppImage, .epub, .xlsx, .exe, code — to
+/// the generic white document, even though the vendored
+/// WhiteSur/MacTahoe packs ship a proper mimetype icon for
+/// each. Every name below was verified present in the
+/// packs; the resolver still prefers the user's icon pack
+/// (pack icons win) and falls back gracefully. Compound
+/// extensions (.tar.gz) match on the full suffix first.
 fn icon_name_for(entry: &Entry) -> &'static str {
     if entry.is_dir {
         return folder_icon_for_path(&entry.path);
     }
-    // Case-insensitive: "PHOTO.JPG" is an image too (the
-    // old exact match sent it to the generic file icon).
+    let name_lc = entry.name.to_ascii_lowercase();
+    // Compound archive suffixes first.
+    for (suffix, icon) in [
+        (".tar.gz", "application-x-compressed-tar"),
+        (".tar.bz2", "application-x-bzip-compressed-tar"),
+        (".tar.xz", "application-x-xz-compressed-tar"),
+        (".tar.lzma", "application-x-lzma-compressed-tar"),
+        (".tar.zst", "application-x-compressed-tar"),
+    ] {
+        if name_lc.ends_with(suffix) {
+            return icon;
+        }
+    }
+    // Well-known extensionless files.
+    match name_lc.as_str() {
+        "makefile" | "cmakelists.txt" => return "text-x-makefile",
+        "dockerfile" => return "text-dockerfile",
+        "readme" | "license" | "licence" | "copying" | "authors" => {
+            return "text-x-generic"
+        }
+        _ => {}
+    }
+    // Case-insensitive: "PHOTO.JPG" is an image too.
     let ext = entry.path.extension()
         .map(|x| x.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => "image",
-        "txt" | "md" => "text",
+        // Packages / installers — the owner's .deb.
+        "deb" => "application-x-deb",
+        "rpm" => "application-x-rpm",
+        "appimage" => "application-vnd.appimage",
+        "apk" => "android-package-archive",
+        "snap" => "application-vnd.snap",
+        "flatpak" | "flatpakref" => "application-vnd.flatpak",
+        "pkg.tar.zst" | "pkg" => "application-x-alpm-package",
+        "msi" | "exe" => "application-x-msdownload",
+        "dmg" | "iso" | "img" => "application-x-cd-image",
+        "desktop" => "application-x-desktop",
+        // Archives.
+        "zip" => "application-x-zip",
+        "tar" => "application-x-tar",
+        "gz" | "tgz" => "application-x-gzip",
+        "bz2" => "application-x-bzip",
+        "xz" | "lzma" | "zst" | "7z" | "rar" | "cab" | "arj" | "ace" => {
+            "application-x-archive"
+        }
+        "jar" => "application-x-java-archive",
+        "torrent" => "application-x-bittorrent",
+        // Documents / office / books.
         "pdf" => "application-pdf",
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "audio-x-generic",
-        "mp4" | "mkv" | "webm" | "mov" => "video-x-generic",
-        "zip" | "tar" | "gz" | "xz" | "7z" => "package-x-generic",
+        "doc" | "docx" | "odt" | "rtf" => "x-office-document",
+        "xls" | "xlsx" | "ods" | "csv" | "tsv" => "x-office-spreadsheet",
+        "ppt" | "pptx" | "odp" | "key" => "x-office-presentation",
+        "epub" => "application-epub+zip",
+        "mobi" | "azw" | "azw3" => "application-x-mobipocket-ebook",
+        // Media.
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+        | "ico" | "heic" | "heif" | "avif" => "image-x-generic",
+        "svg" => "image-svg+xml",
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus"
+        | "wma" | "aiff" => "audio-x-generic",
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "m4v" | "mpg"
+        | "mpeg" | "3gp" => "video-x-generic",
+        // Text / code / data.
+        "txt" | "log" | "text" => "text-x-generic",
+        "md" | "markdown" => "text-markdown",
+        "rs" => "text-rust",
+        "py" => "text-x-python",
+        "c" | "h" => "text-x-c",
+        "cpp" | "cxx" | "cc" | "hpp" | "hh" => "text-x-cpp",
+        "java" => "text-x-java",
+        "go" => "text-x-go",
+        "js" | "mjs" | "ts" | "tsx" | "jsx" => "text-x-javascript",
+        "css" | "scss" | "less" => "text-css",
+        "html" | "htm" | "xhtml" => "text-html",
+        "json" => "application-json",
+        "xml" | "xaml" | "plist" => "text-xml",
+        "sh" | "bash" | "zsh" | "fish" => "application-x-shellscript",
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => "text-x-generic",
+        "blend" => "application-x-blender",
+        // Fonts.
+        "ttf" | "otf" | "woff" | "woff2" | "eot" => "font-x-generic",
+        // Executables / libraries.
+        "bin" | "run" | "elf" | "so" | "dll" | "dylib" => {
+            "application-x-executable"
+        }
         _ => "file",
     }
 }
@@ -3866,10 +3976,11 @@ impl Files {
     fn rename_begin(&mut self, idx: usize) {
         let Some(e) = self.entries.get(idx) else { return };
         let mut edit = markhor_appkit::TextEdit::new(&e.name);
-        // Pre-select the stem (Minder selects the name, not the
-        // extension).
-        let stem_len = e.name.rfind('.').filter(|i| *i > 0).unwrap_or(e.name.len());
-        edit.cursor = stem_len;
+        // Pre-select the stem (macOS Finder selects the name,
+        // not the extension). TextEdit indices are CHAR
+        // indices — the old byte index overshot on
+        // non-ASCII names (r300fix batch3).
+        edit.cursor = rename_stem_chars(&e.name);
         edit.anchor = Some(0);
         self.rename = Some((idx, edit));
         println!("FILES_RENAME_BEGIN name={}", e.name);
@@ -4203,23 +4314,41 @@ impl Files {
     /// text + selection + caret.
     fn draw_rename_field(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics, t: &markhor_theme::Theme, x: i32, y: i32, w: i32, h: i32) {
         let Some((_, edit)) = &self.rename else { return };
-        markhor_render::fill_rounded(ctx, x as f64, y as f64, w as f64, h as f64, m.control_radius, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, w as f64, h as f64, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
+        // r300fix batch3 (owner: rename field shows dots /
+        // truncated text): the field WIDENS to fit the full
+        // name (Finder-style, centred on the label, clamped
+        // inside the window), and when even that is not
+        // enough the text SCROLLS to keep the caret visible
+        // — never ellipsised with dots. Selection indices
+        // are char indices (the old code byte-sliced them).
+        let size = m.small_font_size;
+        let (text_w, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &edit.text);
+        let want_w = (text_w.ceil() as i32 + 16).max(w);
+        let max_w = (self.w - 16).max(w).min(420);
+        let fw = want_w.min(max_w);
+        let fx = (x + (w - fw) / 2).clamp(8, (self.w - 8 - fw).max(8));
+        let avail = (fw - 12).max(0) as f64;
+        let before: String = edit.text.chars().take(edit.cursor).collect();
+        let (cursor_w, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &before);
+        let scroll = rename_field_scroll(text_w, cursor_w, avail);
+        markhor_render::fill_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.surface));
+        markhor_render::stroke_rounded(ctx, fx as f64, y as f64, fw as f64, h as f64, m.control_radius, t.colors.c(&t.colors.accent), 1.5);
+        ctx.save().unwrap();
+        ctx.rectangle((fx + 4) as f64, y as f64, (fw - 8).max(0) as f64, h as f64);
+        ctx.clip();
         if let Some((lo, hi)) = edit.selection() {
             if hi > lo {
-                let before = &edit.text[..lo.min(edit.text.len())];
-                let sel = &edit.text[lo.min(edit.text.len())..hi.min(edit.text.len())];
-                let (bw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, before);
-                let (swd, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, sel);
-                fill_rect(ctx, (x + 6) as f64 + bw, (y + 3) as f64, swd.min((w - 12).max(0) as f64 - bw).max(0.0), (h - 6) as f64, t.colors.c(&t.colors.selection).with_alpha(0.5));
+                let pre: String = edit.text.chars().take(lo).collect();
+                let sel: String = edit.text.chars().skip(lo).take(hi - lo).collect();
+                let (bw, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &pre);
+                let (swd, _) = markhor_render::text_size(ctx, &m.font_family, size, markhor_render::Weight::Normal, &sel);
+                fill_rect(ctx, (fx + 6) as f64 + bw - scroll, (y + 3) as f64, swd, (h - 6) as f64, t.colors.c(&t.colors.selection).with_alpha(0.5));
             }
         }
-        // v0.0.149: box inside the field; caret clamps.
-        markhor_render::draw_text_box_vcenter(ctx, (x + 6) as f64, y as f64, (w - 12).max(0) as f64, h as f64, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &edit.text, false);
-        let before: String = edit.text.chars().take(edit.cursor).collect();
-        let (bw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &before);
-        let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, &edit.text);
-        fill_rect(ctx, ((x + 6) as f64 + bw + 0.5).min((x + w - 8) as f64), (y + h / 2) as f64 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
+        markhor_render::draw_text_vcenter(ctx, (fx + 6) as f64 - scroll, y as f64, h as f64, &m.font_family, size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &edit.text);
+        let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(ctx, &m.font_family, size, markhor_render::Weight::Normal, &edit.text);
+        fill_rect(ctx, (fx + 6) as f64 + cursor_w - scroll + 0.5, (y + h / 2) as f64 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
+        ctx.restore().unwrap();
     }
 
     /// Bottom status bar (all views): item count / last action
@@ -7313,22 +7442,29 @@ impl Files {
                     }
                     markhor_render::fill_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, t.colors.c(&t.colors.surface));
                     markhor_render::stroke_rounded(&ctx, fx as f64, ay as f64, fw as f64, 26.0, m.control_radius, if self.search_focus { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) }, 1.0);
+                    // r300fix batch3: Spotlight magnifier in
+                    // the Minder search field; text insets
+                    // past it, placeholder shortens instead
+                    // of ellipsising ("Search Downlo...").
+                    markhor_appkit::draw_search_magnifier(&ctx, (fx + 14) as f64, (ay + 12) as f64, 5.0, t.colors.c(&t.colors.text_secondary));
                     if self.search_text.is_empty() && !self.search_focus {
                         let folder = display_name(&self.dir);
-                        let placeholder = if self.search_everywhere { "Search Everywhere".to_string() } else { format!("Search {}", folder) };
-                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &placeholder, false);
+                        let full = if self.search_everywhere { "Search Everywhere".to_string() } else { format!("Search {}", folder) };
+                        let (pw2, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &full);
+                        let placeholder = if pw2 > (fw - 40).max(0) as f64 { "Search".to_string() } else { full };
+                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 28) as f64, ay as f64, (fw - 38).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &placeholder, false);
                     } else {
                         if self.search_all_selected && !self.search_text.is_empty() {
                             let (tw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &self.search_text);
-                            markhor_render::fill_rounded(&ctx, (fx + 8) as f64, (ay + 4) as f64, (tw + 4.0).min((fw - 16).max(0) as f64), 18.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.55));
+                            markhor_render::fill_rounded(&ctx, (fx + 26) as f64, (ay + 4) as f64, (tw + 4.0).min((fw - 34).max(0) as f64), 18.0, 4.0, t.colors.c(&t.colors.selection).with_alpha(0.55));
                         }
-                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 10) as f64, ay as f64, (fw - 20).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &self.search_text, false);
+                        markhor_render::draw_text_box_vcenter(&ctx, (fx + 28) as f64, ay as f64, (fw - 38).max(0) as f64, 26.0, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text), &self.search_text, false);
                         if self.search_focus {
                             let cur = { let mut c = self.search_cursor.min(self.search_text.len()); while c > 0 && !self.search_text.is_char_boundary(c) { c -= 1; } c };
                             let before: &str = &self.search_text[..cur];
                             let (bw, _) = markhor_render::text_size(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, before);
                             let (_, _, _, _, _, ascent, descent) = markhor_render::text_ink(&ctx, &m.font_family, m.caption_font_size, markhor_render::Weight::Normal, &self.search_text);
-                            fill_rect(&ctx, ((fx + 10) as f64 + bw + 0.5).min((fx + fw - 8) as f64), ay as f64 + 13.0 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
+                            fill_rect(&ctx, ((fx + 28) as f64 + bw + 0.5).min((fx + fw - 8) as f64), ay as f64 + 13.0 - (ascent + descent) / 2.0, 1.5, ascent + descent, t.colors.c(&t.colors.text));
                         }
                     }
                     self.hits.push(Hit { x: fx, y: ay, w: fw, h: 26, action: "search".into() });
@@ -13800,7 +13936,7 @@ mod tests {
         assert!(rg.icon as f64 >= 2.0 * m.file_list_text_size);
         // Grid: full icon size in the cell (64 -> 108x122),
         // label space below, cell grows with the slider.
-        assert_eq!(grid_cell(64, &m), (108, 122));
+        assert_eq!(grid_cell(64, &m), (108, 117));
         assert_eq!(grid_cell(32, &m).0, 76);
         assert_eq!(grid_cell(96, &m).0, 140);
         assert!(grid_cell(96, &m).1 > grid_cell(32, &m).1);
@@ -13822,9 +13958,50 @@ mod tests {
         assert!(is_thumbnail_image(Path::new("/a/x.webp")));
         assert!(!is_thumbnail_image(Path::new("/a/x.pdf")));
         let e = Entry { name: "PHOTO.JPG".into(), path: PathBuf::from("/a/PHOTO.JPG"), is_dir: false, size: 1, mtime: 0 };
-        assert_eq!(icon_name_for(&e), "image");
+        assert_eq!(icon_name_for(&e), "image-x-generic");
         let e = Entry { name: "song.MP3".into(), path: PathBuf::from("/a/song.MP3"), is_dir: false, size: 1, mtime: 0 };
         assert_eq!(icon_name_for(&e), "audio-x-generic");
+        // r300fix batch3: proper pack mimetype icons, never
+        // the generic white document for known kinds.
+        for (name, want) in [
+            ("markhor_0.1.4.1_amd64.deb", "application-x-deb"),
+            ("photos.zip", "application-x-zip"),
+            ("archive.tar.gz", "application-x-compressed-tar"),
+            ("report.pdf", "application-pdf"),
+            ("installer.AppImage", "application-vnd.appimage"),
+            ("book.epub", "application-epub+zip"),
+            ("sheet.xlsx", "x-office-spreadsheet"),
+            ("doc.docx", "x-office-document"),
+            ("slides.pptx", "x-office-presentation"),
+            ("setup.exe", "application-x-msdownload"),
+            ("main.rs", "text-rust"),
+            ("clip.mp4", "video-x-generic"),
+            ("font.ttf", "font-x-generic"),
+            ("image.iso", "application-x-cd-image"),
+            ("notes.txt", "text-x-generic"),
+            ("mystery.qqq", "file"),
+        ] {
+            let e = Entry { name: name.into(), path: PathBuf::from(format!("/a/{name}")), is_dir: false, size: 1, mtime: 0 };
+            assert_eq!(icon_name_for(&e), want, "{name}");
+        }
+        // Folder variants by name, anywhere.
+        let e = Entry { name: "Downloads".into(), path: PathBuf::from("/mnt/data/Downloads"), is_dir: true, size: 0, mtime: 0 };
+        assert_eq!(icon_name_for(&e), "folder-download");
+    }
+
+    #[test]
+    fn rename_stem_and_scroll() {
+        // Stem selection in CHAR indices (Finder-like).
+        assert_eq!(rename_stem_chars("markhor_0.1.4.1_amd64.deb"), 21);
+        assert_eq!(rename_stem_chars("notes.txt"), 5);
+        assert_eq!(rename_stem_chars("README"), 6);
+        assert_eq!(rename_stem_chars(".bashrc"), 7);
+        assert_eq!(rename_stem_chars("archive.tar.gz"), 11);
+        assert_eq!(rename_stem_chars("caf\u{e9}.txt"), 4);
+        // Scroll: fits = 0; caret at end scrolls just enough.
+        assert_eq!(rename_field_scroll(80.0, 80.0, 100.0), 0.0);
+        assert_eq!(rename_field_scroll(200.0, 200.0, 100.0), 100.0);
+        assert_eq!(rename_field_scroll(200.0, 50.0, 100.0), 0.0);
     }
 
     #[test]

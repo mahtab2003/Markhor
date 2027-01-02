@@ -2189,7 +2189,7 @@ impl Pods {
                 // ellipsises clear of the search field
                 // (x = w - 356) instead of running under it.
                 markhor_appkit::heading_box(&ctx, ex, 16, header.title_max, &m, &t, &title);
-                markhor_appkit::text_field(&ctx, &mut self.hits, header.search_x, 12, header.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search episodes", "field:search", &m, &t);
+                markhor_appkit::search_field(&ctx, &mut self.hits, header.search_x, 12, header.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search episodes", "field:search", Some("search:clear"), &m, &t);
                 markhor_appkit::button(&ctx, &mut self.hits, header.refresh_x, 13, header.refresh_w, "Refresh", false, "refresh", &m, &t);
                 if episodes.is_empty() && self.feed_loading() {
                     // v0.0.164 honest loading state: the
@@ -2404,7 +2404,7 @@ impl Pods {
         let dir_row = markhor_appkit::bounded_button_row(
             &[m.podcasts_search_field_width, search_nat], eg.pw, m);
         let (field_w, search_w) = (dir_row[0], dir_row[1]);
-        markhor_appkit::text_field(ctx, &mut self.hits, ex, 52, field_w, &self.dir_query, self.dir_query_c, self.focus == 3, "Search podcasts", "field:dirsearch", m, t);
+        markhor_appkit::search_field(ctx, &mut self.hits, ex, 52, field_w, &self.dir_query, self.dir_query_c, self.focus == 3, "Search podcasts", "field:dirsearch", Some("dirsearch:clear"), m, t);
         markhor_appkit::button(ctx, &mut self.hits, ex + field_w + m.spacing_sm, 53, search_w, "Search", !self.dir_query.trim().is_empty(), "dirsearch", m, t); // R65 accent once a term is typed
         let status = if self.dir_status.is_empty() {
             match &self.dir {
@@ -2557,6 +2557,10 @@ impl Pods {
         } else if action == "discover" {
             self.discover = true;
             println!("PODCASTS_DISCOVER");
+        } else if action == "dirsearch:clear" {
+            self.dir_query.clear(); self.dir_query_c = 0; self.focus = 3;
+        } else if action == "search:clear" {
+            self.f_search.clear(); self.f_search_c = 0; self.focus = 2;
         } else if action == "field:dirsearch" {
             self.discover = true;
             self.focus = 3;

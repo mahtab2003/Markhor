@@ -1126,7 +1126,7 @@ impl Memos {
             }
             // R74: no search field until there are memos to search.
             if !self.memos.is_empty() {
-                markhor_appkit::text_field(&ctx, &mut self.hits, hg.search_x, 12, hg.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search memos", "field:search", &m, &t);
+                markhor_appkit::search_field(&ctx, &mut self.hits, hg.search_x, 12, hg.search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search memos", "field:search", Some("search:clear"), &m, &t);
             }
             if self.recording.is_some() {
                 let el = rec_elapsed(self.rec_base, self.rec_started,
@@ -1535,6 +1535,8 @@ impl Memos {
         }
         if action == "field:rename" {
             self.focus = 1;
+        } else if action == "search:clear" {
+            self.f_search.clear(); self.f_search_c = 0; self.focus = 2;
         } else if action == "field:search" {
             self.focus = 2;
         } else if action == "rename" {

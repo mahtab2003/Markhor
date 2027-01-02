@@ -382,6 +382,30 @@ pub fn shape_window_rounded_bounding(conn: &markhor_x11::Conn, win: Window, x: i
     let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects);
 }
 
+/// Shape a window to an explicit rect list (r300fix
+/// batch3: genie snapshot overlay comp-off — the funnel
+/// silhouette, so transparent corners never render as
+/// black triangles without a compositor).
+pub fn shape_window_rects(conn: &markhor_x11::Conn, win: Window, rects: &[(i32, i32, i32, i32)]) {
+    use x11rb::protocol::shape::{self, SK, SO};
+    use x11rb::protocol::xproto::ClipOrdering;
+    let rects: Vec<Rectangle> = rects.iter()
+        .filter(|(_, _, w, h)| *w > 0 && *h > 0)
+        .map(|(x, y, w, h)| Rectangle {
+            x: *x as i16, y: *y as i16,
+            width: (*w).min(32767) as u16, height: (*h).min(32767) as u16,
+        })
+        .collect();
+    if rects.is_empty() {
+        return;
+    }
+    drop_backing_store(conn, win);
+    note_shape_rects(win, &rects);
+    for kind in [SK::BOUNDING, SK::INPUT] {
+        let _ = shape::rectangles(conn, SO::SET, kind, ClipOrdering::UNSORTED, win, 0, 0, &rects);
+    }
+}
+
 /// Remove any BOUNDING/INPUT shape (back to the full rectangle).
 pub fn clear_window_shape(conn: &markhor_x11::Conn, win: Window) {
     use x11rb::protocol::shape::{self, SK, SO};
@@ -405,16 +429,18 @@ pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w:
     // glide re-blurs once per distinct size, settled frames
     // and every other shadow caller hit the cache.
     thread_local! {
-        static SHADOW_CACHE: std::cell::RefCell<Option<((i32, i32, i32, i32), ImageSurface)>> =
-            const { std::cell::RefCell::new(None) };
+        // r300fix batch3: small multi-entry cache — a process
+        // painting two shadow sizes alternately (panel menu +
+        // confirm card, widgets stack) thrashed the single
+        // entry and re-blurred every frame.
+        static SHADOW_CACHE: std::cell::RefCell<Vec<((i32, i32, i32, i32), ImageSurface)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     let key = (w.round() as i32, h.round() as i32, r.round() as i32, radius);
     let blurred = SHADOW_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some((k, surf)) = c.as_ref() {
-            if *k == key {
-                return surf.clone();
-            }
+        if let Some((_, surf)) = c.iter().find(|(k, _)| *k == key) {
+            return surf.clone();
         }
         let sw = (w + pad * 2.0).max(1.0) as i32;
         let sh = (h + pad * 2.0).max(1.0) as i32;
@@ -424,8 +450,12 @@ pub fn draw_shadow(ctx: &Context, m: &markhor_theme::Metrics, x: f64, y: f64, w:
             fill_rounded(&sctx, pad, pad, w, h, r, Rgba(0.0, 0.0, 0.0, 1.0));
         }
         sil.flush();
-        let blurred = blur_surface(&sil, sw, sh, radius);
-        *c = Some((key, blurred.clone()));
+        // r300fix batch3: real gaussian blur, not the frost
+        // downscale (black-band root cause, see
+        // blur_surface_gauss).
+        let blurred = blur_surface_gauss(&sil, radius);
+        if c.len() >= 8 { c.remove(0); }
+        c.push((key, blurred.clone()));
         blurred
     });
     ctx.save().unwrap();
@@ -1379,6 +1409,73 @@ pub fn present_changed(
 // Notice Center, Mission Deck and the lock screen)
 // ---------------------------------------------------------------------------
 
+/// True gaussian-approximation blur (r300fix batch3, owner
+/// "black shadow box everywhere"): three box-blur passes
+/// (horizontal + vertical each) over the premultiplied
+/// pixels. The old shadow path reused the frost
+/// downscale-by-radius blur: at radius 16 the silhouette was
+/// shrunk 16x and bilinear-upscaled, which does not produce
+/// a gaussian falloff — measured on white, darkness above a
+/// card was 8/255 at the edge and 0 by -16px while below it
+/// was 44 at the edge, 26 at +4, 14 at +8, 5 at +12: a
+/// hard dark BAND under every surface with square-ish
+/// corners (the 16px sampling grid), i.e. the black box.
+/// A real blur spreads symmetrically (plus the Y offset),
+/// corners follow the rounded silhouette, and the profile
+/// is smooth at every distance. `radius` is the blur
+/// extent token; sigma ~= radius/2. Box width per pass is
+/// radius (3 passes => variance 3*(r^2)/12 = r^2/4).
+pub fn blur_surface_gauss(src: &ImageSurface, radius: i32) -> ImageSurface {
+    let (w, h) = (src.width().max(1), src.height().max(1));
+    let radius = radius.max(1);
+    // Work on a copy: src may be shared/cached.
+    let mut cur = new_surface(w, h);
+    {
+        let ctx = Context::new(&cur).unwrap();
+        ctx.set_operator(cairo::Operator::Source);
+        let _ = ctx.set_source_surface(src, 0.0, 0.0);
+        let _ = ctx.paint();
+    }
+    cur.flush();
+    let stride = cur.stride() as usize;
+    let (wu, hu) = (w as usize, h as usize);
+    let half = (radius / 2).max(1) as usize;
+    let box_w = 2 * half + 1;
+    for _ in 0..3 {
+        for horizontal in [true, false] {
+            let Ok(mut data) = cur.data() else { return cur };
+            let src_px: Vec<u8> = data.to_vec();
+            // Sliding-window box blur per line/channel.
+            let (lines, len) = if horizontal { (hu, wu) } else { (wu, hu) };
+            let idx = |line: usize, i: usize| -> usize {
+                if horizontal { line * stride + i * 4 } else { i * stride + line * 4 }
+            };
+            for line in 0..lines {
+                for ch in 0..4 {
+                    let mut acc: u32 = 0;
+                    // Prime with clamped edge replication.
+                    for k in 0..=half {
+                        acc += src_px[idx(line, k.min(len - 1)) + ch] as u32;
+                    }
+                    acc += src_px[idx(line, 0) + ch] as u32 * half as u32;
+                    for i in 0..len {
+                        data[idx(line, i) + ch] =
+                            ((acc + (box_w / 2) as u32) / box_w as u32) as u8;
+                        let out_i = i.saturating_sub(half);
+                        let in_i = (i + half + 1).min(len - 1);
+                        acc = acc - src_px[idx(line, out_i) + ch] as u32
+                            + src_px[idx(line, in_i) + ch] as u32;
+                    }
+                }
+            }
+            drop(data);
+            cur.mark_dirty();
+            cur.flush();
+        }
+    }
+    cur
+}
+
 /// Heavy frosted blur by downscale/upscale: shrink by `divisor`, then
 /// scale back up with a bilinear filter. No external blur library; at
 /// shell scales the result reads as frosted glass (no legible text
@@ -1405,6 +1502,51 @@ pub fn blur_surface(src: &ImageSurface, sw: i32, sh: i32, divisor: i32) -> Image
         let _ = ctx.paint();
     }
     out
+}
+
+/// Downscale-only blur intermediate (r300fix batch3):
+/// the blurred backdrop at 1/divisor resolution, for
+/// callers that paint it scaled up (Mission Control).
+/// blur_surface then upscaled it back to full screen on
+/// the UI thread before the surface could map.
+pub fn blur_surface_small(src: &ImageSurface, sw: i32, sh: i32, divisor: i32) -> ImageSurface {
+    let divisor = divisor.max(1);
+    let dw = (sw / divisor).max(1);
+    let dh = (sh / divisor).max(1);
+    // Iterative halving: a single 16x bilinear downscale
+    // aliases (blocky MC backdrop in proof); halving steps
+    // approximate a proper area filter.
+    let mut cur = src.clone();
+    let (mut cw, mut ch) = (sw, sh);
+    while cw > dw * 2 || ch > dh * 2 {
+        let nw = (cw / 2).max(dw);
+        let nh = (ch / 2).max(dh);
+        let next = ImageSurface::create(Format::ARgb32, nw, nh).expect("small blur surface");
+        {
+            let ctx = Context::new(&next).unwrap();
+            ctx.scale(nw as f64 / cw as f64, nh as f64 / ch as f64);
+            let pat = cairo::SurfacePattern::create(&cur);
+            pat.set_filter(cairo::Filter::Bilinear);
+            let _ = ctx.set_source(&pat);
+            let _ = ctx.paint();
+        }
+        cur = next;
+        cw = nw;
+        ch = nh;
+    }
+    if cw == dw && ch == dh {
+        return cur;
+    }
+    let small = ImageSurface::create(Format::ARgb32, dw, dh).expect("small blur surface");
+    {
+        let ctx = Context::new(&small).unwrap();
+        ctx.scale(dw as f64 / cw as f64, dh as f64 / ch as f64);
+        let pat = cairo::SurfacePattern::create(&cur);
+        pat.set_filter(cairo::Filter::Bilinear);
+        let _ = ctx.set_source(&pat);
+        let _ = ctx.paint();
+    }
+    small
 }
 
 /// Snapshot the compositor's already-painted overlay with GetImage
@@ -1466,6 +1608,69 @@ pub fn frosted_background(
     let snap = snapshot_overlay(conn, screen, ov)?;
     let (sw, sh) = markhor_x11::screen_size(conn, screen);
     Some(blur_surface(&snap, sw as i32, sh as i32, divisor))
+}
+
+/// Frosted backdrop for ONE popup region (r300fix batch3,
+/// owner: Control Center / Mission Control stick/hang).
+/// frosted_background captured + blurred the FULL screen
+/// synchronously on the UI thread before every popup open
+/// (8MB GetImage + full-screen blur at 1080p, worse on
+/// RDP) — the popup could not map until it finished. This
+/// captures only the popup's own rect (plus a blur margin,
+/// cropped back), so open cost scales with the popup, not
+/// the display. Returned surface is exactly w x h aligned
+/// to desktop (x, y): paint it at (0,0) in popup coords.
+#[allow(clippy::too_many_arguments)]
+pub fn frosted_background_region(
+    conn: &markhor_x11::Conn,
+    screen: usize,
+    root: Window,
+    atoms: &markhor_x11::Atoms,
+    divisor: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<ImageSurface> {
+    let ov = overlay_window(conn, root, atoms);
+    if ov == 0 || w <= 0 || h <= 0 {
+        return None;
+    }
+    let (sw, sh) = markhor_x11::screen_size(conn, screen);
+    let margin = divisor.max(1) * 2;
+    let cx = (x - margin).max(0);
+    let cy = (y - margin).max(0);
+    let cw = (w + (x - cx) + margin).min(sw as i32 - cx).max(1);
+    let ch = (h + (y - cy) + margin).min(sh as i32 - cy).max(1);
+    let img = conn
+        .get_image(ImageFormat::Z_PIXMAP, ov, cx as i16, cy as i16,
+            cw as u16, ch as u16, u32::MAX)
+        .ok()?
+        .reply()
+        .ok()?;
+    if img.data.len() < (cw as usize) * (ch as usize) * 4 {
+        return None;
+    }
+    let mut snap = ImageSurface::create(Format::ARgb32, cw, ch).ok()?;
+    {
+        let mut data = snap.data().ok()?;
+        for (i, px) in img.data.chunks_exact(4).enumerate() {
+            let o = i * 4;
+            data[o] = px[0];
+            data[o + 1] = px[1];
+            data[o + 2] = px[2];
+            data[o + 3] = 0xff;
+        }
+    }
+    snap.mark_dirty();
+    let blurred = blur_surface(&snap, cw, ch, divisor);
+    let out = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+    {
+        let ctx = Context::new(&out).unwrap();
+        let _ = ctx.set_source_surface(&blurred, (cx - x) as f64, (cy - y) as f64);
+        let _ = ctx.paint();
+    }
+    Some(out)
 }
 
 /// Capture ONE window's own pixels via GetImage (v0.0.7 fix).
@@ -5161,6 +5366,58 @@ mod tests {
         let w2 = draw_text_box(&ctx, 0.0, 20.0, 500.0, "Sans", 13.0,
             Weight::Normal, Rgba::rgb("#000000"), "short", false);
         assert!(w2 < 60.0);
+    }
+
+    #[test]
+    fn shadow_profile_is_smooth_gaussian_not_black_band() {
+        // r300fix batch3: paint the default shadow on white
+        // and measure darkness around a card. The old
+        // downscale blur measured top edge 8, below edge 44,
+        // +4px 26, +8px 14 (hard band, square corners).
+        let m = markhor_theme::Metrics::default();
+        let (pad, cw, ch) = (80, 300, 90);
+        let (w, h) = (cw + pad * 2, ch + pad * 2);
+        let mut surf = new_surface(w, h);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            ctx.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = ctx.fill();
+            draw_shadow(&ctx, &m, pad as f64, pad as f64, cw as f64, ch as f64, 18.0);
+            fill_rounded(&ctx, pad as f64, pad as f64, cw as f64, ch as f64, 18.0,
+                Rgba(0.95, 0.95, 0.97, 1.0));
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let dark = |x: i32, y: i32| -> i32 {
+            255 - data[y as usize * stride + x as usize * 4 + 2] as i32
+        };
+        let cx = pad + cw / 2;
+        // Below: monotonic smooth falloff, no hard band.
+        let below: Vec<i32> = [0, 2, 4, 8, 12, 20, 32]
+            .iter().map(|d| dark(cx, pad + ch + d)).collect();
+        for pair in below.windows(2) {
+            assert!(pair[0] >= pair[1], "below falloff {below:?}");
+        }
+        assert!(below[0] < 40, "edge darkness {} is a black band", below[0]);
+        assert!(below[3] > 2 && below[3] < below[0] / 2 + 4,
+            "mid falloff {below:?}");
+        assert_eq!(below[6], 0, "shadow must end, {below:?}");
+        // Above: present (offset is small), weaker than below.
+        let above = dark(cx, pad - 3);
+        assert!(above > 0 && above < below[0], "above {above} below {below:?}");
+        // Corner diagonal: shadow follows the rounded
+        // corner — at the square corner point itself the
+        // darkness is far below the edge-centre value, and
+        // it falls off smoothly outward (no square block).
+        let corner = dark(pad - 2, pad - 2);
+        let diag_far = dark(pad - 14, pad - 14);
+        assert!(corner < below[0], "corner {corner} vs edge {}", below[0]);
+        assert!(diag_far <= corner, "diag {diag_far} corner {corner}");
+        // Left/right symmetric at mid-height.
+        let (l, r) = (dark(pad - 4, pad + ch / 2), dark(pad + cw + 3, pad + ch / 2));
+        assert!((l - r).abs() <= 2, "left {l} right {r}");
     }
 
     #[test]

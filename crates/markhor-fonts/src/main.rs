@@ -1016,7 +1016,7 @@ impl Fonts {
                 self.hits.push(8, y - COLLECTION_PILL_OFFSET, pane_text_w(sw, 16), m.list_row_height - 4, &format!("collection:{}", coll));
                 y += m.list_row_height;
             }
-            markhor_appkit::text_field(&ctx, &mut self.hits, 12, y + 6, pane_text_w(sw, 24), &self.f_search, self.f_search_c, self.focus == 1, "Search fonts", "field:search", &m, &t);
+            markhor_appkit::search_field(&ctx, &mut self.hits, 12, y + 6, pane_text_w(sw, 24), &self.f_search, self.f_search_c, self.focus == 1, "Search fonts", "field:search", Some("search:clear"), &m, &t);
             let list_y = y + 46;
             debug_assert_eq!(list_y, list_top(&m));
             let visible = self.visible();
@@ -1201,6 +1201,7 @@ impl Fonts {
         } else {
             match action {
                 "field:search" => self.focus = 1,
+                "search:clear" => { self.f_search.clear(); self.f_search_c = 0; self.focus = 1; }
                 "field:preview" => self.focus = 2,
                 "field:install" => self.focus = 3,
                 "size-slider" => {

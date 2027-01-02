@@ -3750,7 +3750,7 @@ impl Photos {
         }
         markhor_render::draw_text_box(ctx, gx as f64, 14.0, title_max, &m.font_family, m.title_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &title, false);
         markhor_render::draw_text_box_vcenter(ctx, items_x, 10.0, (search_x as f64 - items_x - m.spacing_md as f64).max(0.0), 28.0, &m.font_family, m.font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), &items, false);
-        markhor_appkit::text_field(ctx, &mut self.hits, search_x, 10, search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search name or date", "field:search", m, t);
+        markhor_appkit::search_field(ctx, &mut self.hits, search_x, 10, search_w, &self.f_search, self.f_search_c, self.focus == 2, "Search name or date", "field:search", Some("search:clear"), m, t);
         markhor_appkit::button_state(ctx, &mut self.hits, w - 14 - show_w, 11, show_w, "Slideshow", false, "slideshow",
             markhor_appkit::ControlState { disabled: self.photos.is_empty(), ..Default::default() }, m, t);
         if self.photos.is_empty() {
@@ -4873,6 +4873,7 @@ impl Photos {
                     }
                 }
                 "field:search" => self.focus = 2,
+                "search:clear" => { self.f_search.clear(); self.f_search_c = 0; self.focus = 2; }
                 "slideshow" => {
                     if self.slideshow {
                         self.slideshow = false;

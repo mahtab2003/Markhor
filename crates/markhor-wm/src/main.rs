@@ -309,6 +309,14 @@ struct Wm {
     /// that had not changed.
     frame_title_w: HashMap<Window, (String, u64, i32)>,
     frame_of: HashMap<Window, Window>,
+    /// r300fix batch3: cached panel/dock window ids for
+    /// Mission Control restacking (was: query_tree + a
+    /// WM_NAME round-trip per root child on every open,
+    /// on the WM UI thread).
+    shell_wins: Vec<Window>,
+    /// Snapshot cache per minimised window, for the
+    /// restore warp (the window is unmapped then).
+    anim_snaps: HashMap<Window, cairo::ImageSurface>,
     /// Corner grip window -> (client window, corner zone).
     grip_of: HashMap<Window, (Window, Zone)>,
     stacking: Vec<Window>, // client windows, bottom..top
@@ -554,6 +562,28 @@ struct Anim {
     /// time it landed. One resize at the start, one at the
     /// settled layout, none in between.
     client: (u32, u32),
+    /// r300fix batch3 (owner: animations none work as
+    /// preview shows): minimise/restore/open/close run as
+    /// a SNAPSHOT warp — the frame's pixels captured once,
+    /// painted scaled (scale), translated whole (slide) or
+    /// strip-warped (genie) into an override overlay while
+    /// the real frame is unmapped. The old rect animation
+    /// froze the client inside a shrinking frame: content
+    /// was CROPPED, so no effect matched its preview.
+    /// None = geometry animation (maximise/fullscreen,
+    /// where reflow is the honest motion, or capture
+    /// failed and we fall back).
+    snap: Option<SnapAnim>,
+}
+
+struct SnapAnim {
+    overlay: Window,
+    image: cairo::ImageSurface,
+    /// "scale" | "slide" | "genie"
+    effect: &'static str,
+    edge: String,
+    /// Full-size frame rect the snapshot was taken at.
+    full: (i32, i32, u32, u32),
 }
 
 /// Alt/Super+Tab window switcher (2026-12-19: it simply did
@@ -2870,6 +2900,7 @@ impl Wm {
         if self.traffic_hover == Some(win) {
             self.traffic_hover = None;
         }
+        self.anim_snaps.remove(&win);
         if let Some(c) = self.clients.remove(&win) {
             self.frame_of.remove(&c.frame);
             for g in c.grips {
@@ -4039,7 +4070,7 @@ impl Wm {
                 start: std::time::Instant::now(),
                 dur_ms: dur,
                 minimise: true,
-                genie, kind: "minimise", frames: 0, client: (c.w, c.h),
+                genie, kind: "minimise", frames: 0, client: (c.w, c.h), snap: None,
             });
         } else {
             // Restore: apply the state change + map at full geometry
@@ -4055,8 +4086,30 @@ impl Wm {
                 start: std::time::Instant::now(),
                 dur_ms: dur,
                 minimise: false,
-                genie, kind: "restore", frames: 0, client: (c.w, c.h),
+                genie, kind: "restore", frames: 0, client: (c.w, c.h), snap: None,
             });
+        }
+        // r300fix batch3: snapshot warp for the chosen
+        // effect (preview == reality). Minimise captures
+        // the live frame and caches it for restore;
+        // restore replays the cache (geometry fallback
+        // when there is none, e.g. after a WM restart).
+        let effect_name: &'static str = match effect.as_str() {
+            "slide" => "slide",
+            "genie" => "genie",
+            _ => "scale",
+        };
+        if on {
+            let image = self.capture_frame_snapshot(&c);
+            if let Some(img) = &image {
+                self.anim_snaps.insert(win, img.clone());
+            }
+            self.start_snap_anim(effect_name, &edge, frame_rect, image);
+        } else {
+            let image = self.anim_snaps.get(&win).cloned();
+            if image.is_some() {
+                self.start_snap_anim(effect_name, &edge, frame_rect, image);
+            }
         }
         if let Some(comp) = &mut self.comp {
             comp.dirty = true;
@@ -4280,7 +4333,7 @@ impl Wm {
         self.apply_frame_rect(&c, from, client);
         self.anim = Some(Anim { win, from, to,
             start: std::time::Instant::now(), dur_ms: dur,
-            minimise: false, genie: false, kind, frames: 0, client });
+            minimise: false, genie: false, kind, frames: 0, client, snap: None });
         self.last_anim_tick = std::time::Instant::now()
             - std::time::Duration::from_millis(1000);
         if let Some(comp) = &mut self.comp { comp.dirty = true; }
@@ -4341,6 +4394,186 @@ impl Wm {
         }
         if !e.active() { self.wp_fade = None; }
         let _ = self.conn.flush();
+    }
+
+    /// Capture a frame's pixels for the snapshot warp.
+    fn capture_frame_snapshot(&self, c: &Client) -> Option<cairo::ImageSurface> {
+        let fh = c.h + self.tb_for(c) as u32;
+        let mut t = markhor_render::capture_window(&self.conn, c.frame, c.w, fh)?;
+        if !c.csd {
+            // Depth-24 client in a 32-bit frame: alpha 0.
+            if let Ok(mut d) = t.data() {
+                for px in d.chunks_exact_mut(4) { px[3] = 255; }
+            }
+            t.mark_dirty();
+        }
+        Some(t)
+    }
+
+    /// Attach a snapshot warp to the running animation:
+    /// create the override overlay, unmap the real frame,
+    /// paint the first frame. Returns false (geometry
+    /// fallback) when no snapshot is available.
+    fn start_snap_anim(&mut self, effect: &'static str, edge: &str,
+                       full: (i32, i32, u32, u32),
+                       image: Option<cairo::ImageSurface>) -> bool {
+        let Some(image) = image else { return false };
+        let Some(a) = &self.anim else { return false };
+        let win = a.win;
+        let Some(c) = self.clients.get(&win).cloned() else { return false };
+        let overlay = match markhor_x11::create_argb_window(
+            &self.conn, self.screen, self.root,
+            full.0 as i16, full.1 as i16,
+            full.2.min(8192) as u16, full.3.min(8192) as u16,
+            self.visual, self.colormap, EventMask::EXPOSURE, true,
+        ) {
+            Ok(w) => w,
+            Err(_) => return false,
+        };
+        markhor_x11::set_str_property(&self.conn, overlay,
+            AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(),
+            "markhor-anim-snapshot");
+        if let Some(a) = &mut self.anim {
+            a.snap = Some(SnapAnim {
+                overlay, image, effect,
+                edge: edge.to_string(), full,
+            });
+        }
+        self.ignore_unmap.insert(win);
+        let _ = self.conn.unmap_window(c.frame);
+        let _ = self.conn.map_window(overlay);
+        // Above the Dock so the warp pours over it, like
+        // macOS; shell restacks on settle via layout().
+        let _ = self.conn.configure_window(overlay,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        self.paint_snap_anim(0.0);
+        println!("WM_ANIM_SNAP kind={} effect={}",
+            self.anim.as_ref().map(|a| a.kind).unwrap_or(""), effect);
+        true
+    }
+
+    /// Paint the snapshot warp at progress t (0..1 in the
+    /// animation's own direction).
+    fn paint_snap_anim(&mut self, t: f64) {
+        let Some(a) = &self.anim else { return };
+        let Some(snap) = &a.snap else { return };
+        let (from, to, minimise, kind) = (a.from, a.to, a.minimise, a.kind);
+        let ease = wmcore::spec_motion_ms(kind, snap.effect == "genie", 1, 1).1;
+        let p = wmcore::ease(ease, t.clamp(0.0, 1.0));
+        // Destination geometry, exactly the preview math.
+        let strips: Vec<wmcore::GenieStrip> = match snap.effect {
+            "genie" => {
+                let q = if minimise { p } else { 1.0 - p };
+                wmcore::genie_strips(snap.full, if minimise { to } else { from }, q, 28)
+            }
+            "slide" => {
+                let r = if minimise {
+                    wmcore::slide_rect(snap.full, to, p, &snap.edge)
+                } else {
+                    wmcore::slide_rect(snap.full, from, 1.0 - p, &snap.edge)
+                };
+                vec![wmcore::GenieStrip {
+                    src_y0: 0.0, src_y1: 1.0,
+                    dst: (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64),
+                }]
+            }
+            _ => {
+                let r = wmcore::anim_rect_eased(from, to, t, false, ease);
+                vec![wmcore::GenieStrip {
+                    src_y0: 0.0, src_y1: 1.0,
+                    dst: (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64),
+                }]
+            }
+        };
+        // Clip slide to the screen/Dock edge: the overlay
+        // bbox is the strip union intersected with screen.
+        let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
+        let mut x0 = f64::MAX; let mut y0 = f64::MAX;
+        let mut x1 = f64::MIN; let mut y1 = f64::MIN;
+        for st in &strips {
+            x0 = x0.min(st.dst.0); y0 = y0.min(st.dst.1);
+            x1 = x1.max(st.dst.0 + st.dst.2);
+            y1 = y1.max(st.dst.1 + st.dst.3);
+        }
+        let bx = x0.floor().max(0.0) as i32;
+        let by = y0.floor().max(0.0) as i32;
+        let bw = (x1.ceil() as i32 - bx).min(sw as i32 - bx).max(1);
+        let bh = (y1.ceil() as i32 - by).min(sh as i32 - by).max(1);
+        let overlay = snap.overlay;
+        let _ = self.conn.configure_window(overlay,
+            &ConfigureWindowAux::new().x(bx).y(by)
+                .width(bw as u32).height(bh as u32));
+        let mut surf = markhor_render::new_surface(bw, bh);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let img = &snap.image;
+            let (iw, ih) = (img.width() as f64, img.height() as f64);
+            // Fade into the icon at the very end (and out
+            // of it on restore), macOS-style.
+            // Comp-off there is no blending: alpha would
+            // render grey/black, so no fade and the
+            // overlay is shaped to the warp silhouette.
+            let comp_on = self.comp.is_some();
+            let fade = if !comp_on {
+                1.0
+            } else if minimise || kind == "close" {
+                1.0 - ((p - 0.82) / 0.18).clamp(0.0, 1.0) * 0.45
+            } else {
+                0.55 + (p / 0.18).clamp(0.0, 1.0) * 0.45
+            };
+            let radius = self.theme.metrics.window_radius;
+            for st in &strips {
+                let (dx, dy, dw, dh) = (st.dst.0 - bx as f64, st.dst.1 - by as f64,
+                                        st.dst.2, st.dst.3);
+                if dw < 0.5 || dh < 0.25 { continue; }
+                ctx.save().unwrap();
+                // Rounded corners follow the warp: clip each
+                // strip to the rounded rect of the whole
+                // destination (single-strip effects) — genie
+                // strips clip to their own rect, the funnel
+                // silhouette carries the shape.
+                if strips.len() == 1 {
+                    let r = radius.min(dw / 2.0).min(dh / 2.0);
+                    markhor_render::rounded_rect(&ctx, dx, dy, dw, dh, r);
+                    ctx.clip();
+                } else {
+                    ctx.rectangle(dx, dy, dw, dh + 0.6);
+                    ctx.clip();
+                }
+                ctx.translate(dx, dy);
+                ctx.scale(dw / iw, dh / (ih * (st.src_y1 - st.src_y0).max(0.001)));
+                ctx.translate(0.0, -st.src_y0 * ih);
+                let pat = cairo::SurfacePattern::create(img);
+                pat.set_filter(cairo::Filter::Bilinear);
+                let _ = ctx.set_source(&pat);
+                let _ = ctx.paint_with_alpha(fade);
+                ctx.restore().unwrap();
+            }
+        }
+        if self.comp.is_none() {
+            let rects: Vec<(i32, i32, i32, i32)> = strips.iter().map(|st| {
+                ((st.dst.0 - bx as f64).floor() as i32,
+                 (st.dst.1 - by as f64).floor() as i32,
+                 st.dst.2.ceil() as i32,
+                 (st.dst.3 + 1.0).ceil() as i32)
+            }).collect();
+            markhor_render::shape_window_rects(&self.conn, overlay, &rects);
+        }
+        markhor_render::present(&self.conn, overlay, &mut surf, 0, 0);
+        if let Some(comp) = &mut self.comp {
+            comp.note_rect(bx, by, bw, bh);
+            comp.dirty = true;
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Destroy the snapshot overlay (settle / cancel).
+    fn finish_snap_anim(&mut self) {
+        if let Some(a) = &mut self.anim {
+            if let Some(snap) = a.snap.take() {
+                let _ = self.conn.destroy_window(snap.overlay);
+            }
+        }
     }
 
     fn tick_anim(&mut self) {
@@ -4432,7 +4665,9 @@ impl Wm {
         let ease = wmcore::spec_motion_ms(a.kind, a.genie, 1, 1).1;
         let rect = wmcore::anim_rect_eased(a.from, a.to, t, a.genie, ease);
         let client = self.anim.as_ref().map(|a| a.client).unwrap_or((rect.2, rect.3));
-        if let Some(c) = self.clients.get(&win).cloned() {
+        if self.anim.as_ref().map(|a| a.snap.is_some()).unwrap_or(false) {
+            self.paint_snap_anim(t);
+        } else if let Some(c) = self.clients.get(&win).cloned() {
             self.apply_frame_rect(&c, rect, client);
             // Titlebar re-raster+present EVERY tick was a
             // large share of the 2-3-frames-per-animation
@@ -4463,6 +4698,21 @@ impl Wm {
             comp.dirty = true;
         }
         if t >= 1.0 {
+            // Snapshot overlay down before the real frame
+            // returns (same flush: no gap, no double).
+            let had_snap = self.anim.as_ref()
+                .map(|a| a.snap.is_some()).unwrap_or(false);
+            if had_snap {
+                self.finish_snap_anim();
+                if !minimise {
+                    if let Some(c) = self.clients.get(&win).cloned() {
+                        if c.desktop == self.current_desktop {
+                            let _ = self.conn.map_window(c.frame);
+                            let _ = self.conn.map_window(c.win);
+                        }
+                    }
+                }
+            }
             let done = self.anim.take();
             if let Some(a) = &done {
                 println!("WM_ANIM kind={} frames={} dur_ms={} measured_ms={} paint_ema_ms={:.1}",
@@ -4551,6 +4801,10 @@ impl Wm {
                     if let Some(a) = &mut self.anim {
                         a.to = to;
                     }
+                    // Snapshot shrink: content scales toward
+                    // the centre instead of cropping.
+                    let image = self.capture_frame_snapshot(&c);
+                    self.start_snap_anim("scale", "bottom", from, image);
                     return; // tick_anim sends the delete
                 }
             }
@@ -5372,6 +5626,7 @@ impl Wm {
     }
 
     fn open_mission_control(&mut self) {
+        let open_t0 = std::time::Instant::now();
         let (sw, sh) = markhor_x11::screen_size(&self.conn, self.screen);
         // v0.0.7: snapshot the composited desktop BEFORE the MC window
         // exists — the blurred copy becomes the frosted backdrop and
@@ -5391,7 +5646,10 @@ impl Wm {
         let snap = snap.or_else(|| markhor_render::capture_window(&self.conn, self.root, sw as u32, sh as u32));
         let (bg, mut thumbs) = match &snap {
             Some(s) => {
-                let bg = markhor_render::blur_surface(s, sw as i32, sh as i32, self.theme.metrics.blur_divisor);
+                // r300fix batch3: keep the backdrop at
+                // blur resolution; paint scales it up
+                // (was full-screen upscale before map).
+                let bg = markhor_render::blur_surface_small(s, sw as i32, sh as i32, self.theme.metrics.blur_divisor);
                 let mut thumbs = std::collections::HashMap::new();
                 for w in &self.stacking {
                     if let Some(c) = self.clients.get(w) {
@@ -5434,25 +5692,29 @@ impl Wm {
         // macOS keeps the menu bar and the Dock visible in Mission
         // Control: restack the panel and dock windows above the MC
         // window (the compositor paints in tree/stacking order).
-        if let Ok(tree) = self.conn.query_tree(self.root) {
-            if let Ok(reply) = tree.reply() {
-                for child in reply.children {
+        {
+            // Cached shell ids; refresh only when a cached
+            // id left the tree (panel/dock restart).
+            let children: Vec<Window> = match self.conn.query_tree(self.root) {
+                Ok(cookie) => cookie.reply().map(|r| r.children).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if self.shell_wins.is_empty()
+                || self.shell_wins.iter().any(|w| !children.contains(w)) {
+                self.shell_wins = children.iter().copied().filter(|child| {
                     let name = markhor_x11::get_text_property(
-                        &self.conn,
-                        child,
-                        AtomEnum::WM_NAME.into(),
-                        &self.atoms,
-                    )
-                    .unwrap_or_default();
-                    if name == "markhor-panel" || name == "markhor-dock" {
-                        let _ = self.conn.configure_window(
-                            child,
-                            &ConfigureWindowAux::new()
-                                .sibling(win)
-                                .stack_mode(StackMode::ABOVE),
-                        );
-                    }
-                }
+                        &self.conn, *child, AtomEnum::WM_NAME.into(), &self.atoms,
+                    ).unwrap_or_default();
+                    name == "markhor-panel" || name == "markhor-dock"
+                }).collect();
+            }
+            for child in self.shell_wins.clone() {
+                let _ = self.conn.configure_window(
+                    child,
+                    &ConfigureWindowAux::new()
+                        .sibling(win)
+                        .stack_mode(StackMode::ABOVE),
+                );
             }
         }
         let entrance = markhor_appkit::Entrance::new_perf(
@@ -5487,6 +5749,8 @@ impl Wm {
         }
         self.arm_settle(Some(win));
         let _ = self.conn.flush();
+        println!("MC_OPEN ms={} thumbs={}", open_t0.elapsed().as_millis(),
+            self.mc.as_ref().map(|m| m.thumbs.len()).unwrap_or(0));
     }
 
     fn close_mission_control(&mut self) {
@@ -5769,8 +6033,15 @@ impl Wm {
                     // snapshot, dimmed by the mc_dim_alpha token.
                     // Flat fill remains the no-compositor fallback.
                     if let Some(bg) = &mc_bg {
-                        let _ = ctx.set_source_surface(bg, 0.0, 0.0);
+                        // Backdrop stored at blur resolution.
+                        ctx.save().unwrap();
+                        ctx.scale(sw as f64 / bg.width().max(1) as f64,
+                                  sh as f64 / bg.height().max(1) as f64);
+                        let pat = cairo::SurfacePattern::create(bg);
+                        pat.set_filter(cairo::Filter::Bilinear);
+                        let _ = ctx.set_source(&pat);
                         let _ = ctx.paint();
+                        ctx.restore().unwrap();
                         markhor_render::set(ctx, Rgba(0.0, 0.0, 0.0, m.mc_dim_alpha));
                         ctx.rectangle(0.0, 0.0, sw as f64, sh as f64);
                         let _ = ctx.fill();
@@ -7048,6 +7319,8 @@ fn main() {
         frame_title_log: HashSet::new(),
         frame_title_w: HashMap::new(),
         frame_of: HashMap::new(),
+        shell_wins: Vec::new(),
+        anim_snaps: HashMap::new(),
         grip_of: HashMap::new(),
         stacking: Vec::new(),
         active: None,

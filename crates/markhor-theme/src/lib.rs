@@ -1663,6 +1663,27 @@ impl Metrics {
         }
     }
 
+    /// Desktop-widget card alpha (r300fix batch3, owner:
+    /// "widgets translucency ~zero"). Widgets sit directly
+    /// on the wallpaper like macOS widgets, so they get
+    /// REAL translucency from the translucency token
+    /// (default 0.72 — the wallpaper clearly shows through),
+    /// not the 0.80 floor frosted popups need for secondary
+    /// text over arbitrary windows, and not the old
+    /// hard-coded 0.88 that read as opaque white cards.
+    /// Clamped [0.62, 0.88] so a hand-edited token can
+    /// neither wash the text out nor go opaque; Reduce
+    /// Transparency and comp-off (caller) stay solid.
+    pub fn widget_card_alpha(&self, comp_off: bool) -> f64 {
+        if comp_off || self.reduce_transparency {
+            1.0
+        } else if self.translucency_alpha.is_finite() {
+            self.translucency_alpha.clamp(0.62, 0.88)
+        } else {
+            0.72
+        }
+    }
+
     /// Markpad veil alpha honouring Reduce Transparency.
     pub fn effective_veil_alpha(&self) -> f64 {
         if self.reduce_transparency { 1.0 }
@@ -1721,9 +1742,13 @@ impl Default for Metrics {
             text_antialias: "system".into(),
             text_hinting: "system".into(),
             text_subpixel_order: "rgb".into(),
-            shadow_radius: 16, // R60 soft, contained
-            shadow_alpha: 0.22,
-            shadow_offset_y: 5,
+            // r300fix batch3 (owner "black shadow box
+            // everywhere"): softer + lighter + less offset,
+            // with the real gaussian blur in markhor-render
+            // (the downscale blur made a hard dark band).
+            shadow_radius: 14,
+            shadow_alpha: 0.18,
+            shadow_offset_y: 4,
             animation_ms: 160,
             launcher_columns: 7,
             sidebar_width: 220,
@@ -1800,7 +1825,7 @@ impl Default for Metrics {
             file_list_row_height: 40,
             file_list_text_size: 13.0,
             file_sidebar_icon_size: 24,
-            file_grid_label_size: 12.0,
+            file_grid_label_size: 10.5,
             files_sidebar_width: 200,
             files_toolbar_crumb_min_width: 64,
             preview_sidebar_width: 150,
@@ -1992,7 +2017,12 @@ pub fn derive_text_roles(m: &mut Metrics, user_keys: &[String]) {
         m.file_list_text_size = (m.font_size + 2.0).max(13.0);
     }
     if !user_keys.iter().any(|k| k == "file_grid_label_size") {
-        m.file_grid_label_size = (m.font_size + 1.0).max(12.0);
+        // r300fix batch3 (owner: text under icons too large
+        // vs the icon): Finder labels sit BELOW body size
+        // (~12px under a 64px icon). 12pt here rendered as a
+        // 16px em. Label is now just under body, clamped so
+        // large-text settings still grow it modestly.
+        m.file_grid_label_size = (m.font_size * 0.95).clamp(10.0, 14.0);
     }
     // v0.0.211 (owner card-padding defect, all apps): control
     // and row heights grow with text size so top/bottom text
@@ -3213,7 +3243,7 @@ mod tests {
         assert_eq!((m.file_list_icon_size, m.file_list_row_height), (30, 40));
         assert_eq!(m.file_list_text_size, 13.0);
         assert_eq!(m.file_sidebar_icon_size, 24);
-        assert_eq!(m.file_grid_label_size, 12.0);
+        assert_eq!(m.file_grid_label_size, 10.5);
         assert!(m.file_list_icon_size as f64 >= 2.0 * m.file_list_text_size);
         assert!(m.file_list_row_height - m.spacing_xs >= m.file_list_icon_size + 2 * 2);
         // Large text keeps the proportion (font17: delta 6).
@@ -3222,7 +3252,7 @@ mod tests {
         derive_text_roles(&mut big, &[]);
         assert_eq!((big.file_list_icon_size, big.file_list_row_height), (36, 46));
         assert_eq!(big.file_list_text_size, 19.0);
-        assert_eq!(big.file_grid_label_size, 18.0);
+        assert_eq!(big.file_grid_label_size, 14.0);
         assert_eq!(big.file_sidebar_icon_size, 27);
         // A pinned token is not derived over.
         let mut pinned = Metrics::default();

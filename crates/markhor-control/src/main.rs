@@ -1249,7 +1249,7 @@ impl Control {
                         ctx.save().unwrap();
                         markhor_render::rounded_rect(ctx, ix, iy, iw, ih, m.popover_card_radius);
                         ctx.clip();
-                        let _ = ctx.set_source_surface(bg, -(win_x as f64), -(win_y as f64));
+                        let _ = ctx.set_source_surface(bg, 0.0, 0.0); // region frost, card-aligned
                         let _ = ctx.paint();
                         ctx.restore().unwrap();
                         markhor_render::fill_rounded(ctx, ix, iy, iw, ih, m.popover_card_radius, t.colors.c(&t.colors.menu_background).with_alpha(m.effective_translucency_alpha()));
@@ -2367,12 +2367,18 @@ fn main() {
         tile_sel: -1,
     };
     // Initial frost snapshot (the panel starts visible).
-    control.bg = markhor_render::frosted_background(
+    // r300fix batch3: region capture only (was full-screen
+    // GetImage+blur on the UI thread before map = hang).
+    control.bg = markhor_render::frosted_background_region(
         &control.conn,
         control.screen,
         control.root,
         &control.atoms,
         control.theme.metrics.blur_divisor,
+        control.win_x,
+        control.win_y,
+        panel_width(&control.theme.metrics),
+        cc_geometry(&control.theme.metrics, panel_width(&control.theme.metrics), control.tiles.len()).panel_h,
     );
     let entrance = Entrance::new_perf(&control.theme.metrics, markhor_theme::MotionKind::ControlHub, control.theme.metrics.reduced_performance(markhor_x11::comp_off(&control.conn, control.root)));
     println!("ENTRANCE kind=control-center dur_ms={}", entrance.duration_ms());
@@ -2406,13 +2412,20 @@ fn main() {
             } else {
                 // Refresh the frost snapshot before mapping so the
                 // backdrop matches the desktop as it is NOW.
-                control.bg = markhor_render::frosted_background(
+                // Region-only capture (r300fix batch3 hang fix).
+                let open_t0 = std::time::Instant::now();
+                control.bg = markhor_render::frosted_background_region(
                     &control.conn,
                     control.screen,
                     control.root,
                     &control.atoms,
                     control.theme.metrics.blur_divisor,
+                    control.win_x,
+                    control.win_y,
+                    panel_width(&control.theme.metrics),
+                    cc_geometry(&control.theme.metrics, panel_width(&control.theme.metrics), control.tiles.len()).panel_h,
                 );
+                println!("CONTROL_OPEN frost_ms={}", open_t0.elapsed().as_millis());
                 // Item P1: the margin follows the CURRENT comp
                 // state — resize/reposition the window when it
                 // changed since the window was created.

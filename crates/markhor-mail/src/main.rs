@@ -693,9 +693,9 @@ impl App {
         let _ = ctx.fill();
         // Message list.
         let lx = div_x + m.spacing_md;
-        markhor_appkit::text_field(ctx, &mut self.hits, lx, top, list_w,
+        markhor_appkit::search_field(ctx, &mut self.hits, lx, top, list_w,
             &self.search, self.search_c, self.focus == Some(100),
-            "Search mail", "field:search", m, t);
+            "Search mail", "field:search", Some("search:clear"), m, t);
         let q = self.search.to_lowercase();
         let visible: Vec<usize> = self.messages.iter().enumerate()
             .filter(|(_, msg)| msg.mailbox == self.mailbox)
@@ -1032,6 +1032,11 @@ impl App {
                         self.status = format!("Port preset: {}", next);
                     }
                 }
+            }
+            "search:clear" => {
+                self.search.clear();
+                self.search_c = 0;
+                self.focus = Some(100);
             }
             a if a.starts_with("field:") => {
                 if let Ok(i) = a[6..].parse::<usize>() {

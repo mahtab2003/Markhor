@@ -1143,14 +1143,6 @@ impl Daemon {
         // New window each open: re-present the retained
         // composite (rows repaint only if changed).
         self.center_scene.invalidate_present();
-        // Frosted backdrop: snapshot before the panel window exists.
-        self.center_bg = markhor_render::frosted_background(
-            &self.conn,
-            self.screen,
-            self.root,
-            &self.atoms,
-            self.theme.metrics.blur_divisor,
-        );
         // R28: primary monitor's right edge.
         let mon = markhor_x11::primary_monitor(&self.conn, self.screen);
         let m = &self.theme.metrics;
@@ -1158,6 +1150,22 @@ impl Daemon {
         let x = mon.right() - w;
         let y = mon.y + m.panel_height;
         let h = mon.h - m.panel_height;
+        // Frosted backdrop: region snapshot before the panel
+        // window exists (r300fix batch3: was full-screen
+        // capture+blur on the UI thread = open hang).
+        let open_t0 = std::time::Instant::now();
+        self.center_bg = markhor_render::frosted_background_region(
+            &self.conn,
+            self.screen,
+            self.root,
+            &self.atoms,
+            self.theme.metrics.blur_divisor,
+            x,
+            y,
+            w,
+            h,
+        );
+        println!("CENTER_OPEN frost_ms={}", open_t0.elapsed().as_millis());
         // v0.0.151: surface background pixel when comp-off
         // (the center is an opaque card there; comp-on keeps
         // transparent for the frosted entrance fade).
@@ -1400,8 +1408,7 @@ impl Daemon {
                 1 => {
                     // Frosted glass (v0.0.7) + left border.
                     if let Some(bg) = bg {
-                        let cx = markhor_x11::primary_monitor(conn, self.screen).right() - w;
-                        let _ = ctx.set_source_surface(bg, -(cx as f64), -(m.panel_height as f64));
+                        let _ = ctx.set_source_surface(bg, 0.0, 0.0); // region frost
                         let _ = ctx.paint();
                         markhor_render::set(ctx, t.colors.c(&t.colors.menu_background).with_alpha(center_alpha));
                         ctx.rectangle(0.0, 0.0, w as f64, h as f64);

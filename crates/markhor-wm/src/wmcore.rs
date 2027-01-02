@@ -1370,6 +1370,96 @@ pub fn anim_rect_eased(
     (x, bottom - h as i32, w, h)
 }
 
+/// One horizontal strip of a Magic Lamp (genie) snapshot
+/// warp: source rows [src_y0, src_y1) as fractions of the
+/// snapshot height, painted into dst rect (screen coords).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenieStrip {
+    pub src_y0: f64,
+    pub src_y1: f64,
+    pub dst: (f64, f64, f64, f64),
+}
+
+/// Magic Lamp strip geometry (r300fix batch3, owner:
+/// animations none work as preview shows). The Settings
+/// preview draws a funnel: the window top stays wide
+/// while the bottom narrows into the Dock icon. The old
+/// animation interpolated the FRAME rect with the client
+/// frozen inside — content was cropped, never warped, so
+/// scale/slide/genie all read as the same crop. The
+/// snapshot warp paints `n` horizontal strips; strip i
+/// (0 = top) narrows toward the icon width with a delay
+/// that grows toward the top, and its x converges on the
+/// icon centre the same way, while the whole shape's
+/// bottom travels to the icon and the height squashes
+/// late. At t=0 strips tile `from` exactly; at t=1 every
+/// strip sits inside `to`. Pure; preview == this math.
+pub fn genie_strips(
+    from: (i32, i32, u32, u32),
+    to: (i32, i32, u32, u32),
+    t: f64,
+    n: usize,
+) -> Vec<GenieStrip> {
+    let t = t.clamp(0.0, 1.0);
+    let n = n.max(1);
+    let ss = |u: f64| {
+        let u = u.clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    // Height squash delayed (window pours, then collapses).
+    let eh = ss((t - 0.30) / 0.70);
+    let h = from.3 as f64 + (to.3 as f64 - from.3 as f64) * eh;
+    let bottom_from = from.1 as f64 + from.3 as f64;
+    let bottom_to = to.1 as f64 + to.3 as f64;
+    let bottom = bottom_from + (bottom_to - bottom_from) * ss(t);
+    let top = bottom - h;
+    let from_cx = from.0 as f64 + from.2 as f64 / 2.0;
+    let to_cx = to.0 as f64 + to.2 as f64 / 2.0;
+    (0..n)
+        .map(|i| {
+            let f0 = i as f64 / n as f64;
+            let f1 = (i + 1) as f64 / n as f64;
+            let fm = (f0 + f1) / 2.0;
+            // Bottom strips (fm -> 1) narrow first; the top
+            // holds its width longest — the funnel.
+            let delay = (1.0 - fm) * 0.55;
+            let e = ss((t - delay) / (1.0 - delay).max(0.01));
+            let w = from.2 as f64 + (to.2 as f64 - from.2 as f64) * e;
+            let cx = from_cx + (to_cx - from_cx) * e;
+            GenieStrip {
+                src_y0: f0,
+                src_y1: f1,
+                dst: (cx - w / 2.0, top + f0 * h, w.max(1.0), (h / n as f64).max(0.5)),
+            }
+        })
+        .collect()
+}
+
+/// Slide effect rect (r300fix batch3): the window keeps
+/// its exact size and TRANSLATES toward the Dock edge
+/// until it has sunk past it — the preview's same-size
+/// outlines offset downward. The old rect interpolation
+/// squashed the height to a 6px slit (a crop, not a
+/// slide). `to` is the slit rect at the Dock edge; the
+/// travel ends with the window's leading edge at the
+/// slit's far side. Pure.
+pub fn slide_rect(
+    from: (i32, i32, u32, u32),
+    to: (i32, i32, u32, u32),
+    t: f64,
+    edge: &str,
+) -> (i32, i32, u32, u32) {
+    let t = t.clamp(0.0, 1.0);
+    let p = t * t * (3.0 - 2.0 * t);
+    let lerp = |a: i32, b: i32| a + ((b - a) as f64 * p).round() as i32;
+    match edge {
+        "left" => (lerp(from.0, to.0 + to.2 as i32 - from.2 as i32), from.1, from.2, from.3),
+        "right" => (lerp(from.0, to.0), from.1, from.2, from.3),
+        "top" => (from.0, lerp(from.1, to.1), from.2, from.3),
+        _ => (from.0, lerp(from.1, to.1 + to.3 as i32 - from.3 as i32), from.2, from.3),
+    }
+}
+
 /// §3.4 traffic-light cluster geometry, one source for paint
 /// and hit-testing: diameter 12, gap 8, group inset 20 from
 /// the left edge at spec defaults (tokens may override, the
@@ -1500,6 +1590,57 @@ mod phase3_tests {
         // unlike ease-out which is already >80% at midpoint.
         assert!(ease(Ease::InOutCubic, 0.25) < 0.1);
         assert!(ease(Ease::OutCubic, 0.5) > 0.8);
+    }
+
+    #[test]
+    fn genie_strips_funnel_like_preview() {
+        // r300fix batch3: preview == reality contract.
+        let from = (200, 100, 800, 600);
+        let to = (590, 740, 60, 6); // slit at Dock icon
+        // t=0 tiles the window exactly.
+        let s0 = genie_strips(from, to, 0.0, 24);
+        assert_eq!(s0.len(), 24);
+        for st in &s0 {
+            assert!((st.dst.0 - 200.0).abs() < 0.01, "{st:?}");
+            assert!((st.dst.2 - 800.0).abs() < 0.01, "{st:?}");
+        }
+        assert!((s0[0].dst.1 - 100.0).abs() < 0.01);
+        assert!((s0[23].dst.1 + s0[23].dst.3 - 700.0).abs() < 0.01);
+        // Mid: funnel — top strip wider than bottom strip,
+        // widths monotonic top->bottom, bottom travelled
+        // toward the icon, height not yet collapsed.
+        let sm = genie_strips(from, to, 0.55, 24);
+        assert!(sm[0].dst.2 > sm[23].dst.2 + 100.0,
+            "top {} bottom {}", sm[0].dst.2, sm[23].dst.2);
+        for pair in sm.windows(2) {
+            assert!(pair[0].dst.2 >= pair[1].dst.2 - 0.01);
+        }
+        let mid_bottom = sm[23].dst.1 + sm[23].dst.3;
+        assert!(mid_bottom > 700.0 && mid_bottom < 746.0, "{mid_bottom}");
+        // t=1: every strip inside the slit.
+        let s1 = genie_strips(from, to, 1.0, 24);
+        for st in &s1 {
+            assert!(st.dst.2 <= 60.01, "{st:?}");
+            assert!(st.dst.0 >= 589.0 && st.dst.0 + st.dst.2 <= 651.0, "{st:?}");
+        }
+        // Restore direction (from slit to window) widens.
+        let sr = genie_strips(to, from, 0.55, 24);
+        assert!(sr[23].dst.2 > sr[0].dst.2, "restore funnel");
+    }
+
+    #[test]
+    fn slide_rect_keeps_size_and_translates() {
+        let from = (200, 100, 800, 600);
+        let slit = (200, 740, 800, 6);
+        assert_eq!(slide_rect(from, slit, 0.0, "bottom"), from);
+        let mid = slide_rect(from, slit, 0.5, "bottom");
+        assert_eq!((mid.2, mid.3), (800, 600), "slide never squashes");
+        assert!(mid.1 > 100 && mid.1 < 146, "{mid:?}");
+        let end = slide_rect(from, slit, 1.0, "bottom");
+        assert_eq!(end.1 + end.3 as i32, 746, "bottom reaches icon bottom");
+        assert_eq!(slide_rect(from, (0, 100, 6, 600), 1.0, "left").0, -794);
+        assert_eq!(slide_rect(from, (1274, 100, 6, 600), 1.0, "right").0, 1274);
+        assert_eq!(slide_rect(from, (200, 28, 800, 6), 1.0, "top").1, 28);
     }
 
     #[test]

@@ -1123,7 +1123,12 @@ impl Launcher {
                     let (_, _, _, _, baseline_rel, ascent, descent) =
                         markhor_render::text_ink(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, &shown);
                     let baseline = 15.0 + (ascent - descent) / 2.0;
-                    markhor_render::draw_text(ctx, (pill_w as f64 - tw) / 2.0, baseline - baseline_rel, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown);
+                    // r300fix batch3: magnifier + text as one
+                    // centred group (Spotlight style).
+                    let group_w = tw + 22.0;
+                    let gx = (pill_w as f64 - group_w) / 2.0;
+                    markhor_appkit::draw_search_magnifier(ctx, gx + 6.0, 14.0, 5.5, t.colors.c(&t.colors.text_secondary));
+                    markhor_render::draw_text(ctx, gx + 22.0, baseline - baseline_rel, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, &shown);
                 }
                 3 => {
                     // Search with no matches (v0.0.16 R3).

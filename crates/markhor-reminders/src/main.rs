@@ -658,6 +658,11 @@ struct Rem {
     f_repeat_unit: u8,
     f_repeat_every: u32,
     focus: u8, // 0 none 1 title 2 notes 3 date 4 time 5 search 6 tags 7 subtask
+    /// r300fix batch3 (owner: new reminder opens in a
+    /// modal/page, not inline in the list): the editor
+    /// form is a modal sheet over a scrim; closed, the
+    /// list owns the full height with a New Reminder bar.
+    editor_open: bool,
     status: String,
     last_check: std::time::Instant,
     menu: markhor_appkit::ContextMenu,
@@ -1350,7 +1355,7 @@ impl Rem {
         if !self.scrollbar_shown(&m) {
             return false;
         }
-        let form_h = self.layout(&m).form_h;
+        let form_h = if self.editor_open { 0 } else { 64 };
         let Some(sb) = list_scrollbar(
             self.w, self.h, self.visible().len(), self.scroll, &m, form_h)
         else {
@@ -1666,6 +1671,11 @@ impl Rem {
             println!("REMINDERS_REPEAT id={} repeat={}", id, repeat_label(repeat));
         }
         self.save();
+        // Modal editor: a successful commit closes it
+        // (validation failures above return early and keep
+        // it open with the status visible).
+        self.editor_open = false;
+        self.focus = 0;
     }
 
     fn toggle_done(&mut self, id: &str) {
@@ -1793,8 +1803,10 @@ impl Rem {
         // v0.0.72: clamp the list offset so deletions,
         // filtering or resizing cannot strand it past the
         // end (the wheel used to run it unbounded).
+        let list_form_h = if self.editor_open { 0 } else { 64 };
+        let editor_open = self.editor_open;
         let max_off = (self.visible().len() as i32
-            - list_visible_rows(h, &m, lay.form_h)).max(0);
+            - list_visible_rows(h, &m, list_form_h)).max(0);
         self.scroll = self.scroll.clamp(0, max_off);
         // v0.0.166: clamp the sidebar offset the same way
         // (list/tag deletion or a resize cannot strand
@@ -1902,11 +1914,15 @@ impl Rem {
             specs.push(base(2, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&side.0).bool(side.1).bool(caret && side.1)
                     .str(&side.2).str(&side.3).str(&side.4).str(&side.5).i32(lay.sw)
-                    .i32(side.6).bool(side.7);
+                    .i32(side.6).bool(side.7).bool(editor_open);
             }));
         }
         {
-            let b = Bounds::new(sw, 0, (w - sw).max(0), (h - lay.form_h - 8).max(0));
+            // Modal open: content node shrinks away; the
+            // sheet node (full window) paints scrim+form
+            // over the retained list, no double-paint bleed.
+            let b = Bounds::new(sw, 0, (w - sw).max(0),
+                if editor_open { 1 } else { (h - list_form_h - 8).max(0) });
             let ctl = self.ctl_fp(b);
             let content = (self.filter.id(), self.query.text.clone(),
                 format!("{:?}", self.items), format!("{:?}", self.lists),
@@ -1915,11 +1931,15 @@ impl Rem {
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&content.0).str(&content.1).str(&content.2)
                     .str(&content.3).str(&content.4).i32(content.5).str(&content.6)
-                    .bool(content.7).i64(now_min).i32(lay.sw).i32(lay.form_h);
+                    .bool(content.7).i64(now_min).i32(lay.sw).i32(list_form_h).bool(editor_open);
             }));
         }
         {
-            let b = Bounds::new(sw, (h - lay.form_h - 8).max(0), (w - sw).max(0), (lay.form_h + 8).min(h));
+            let b = if self.editor_open {
+                Bounds::new(0, 0, w, h)
+            } else {
+                Bounds::new(sw, (h - 64).max(0), (w - sw).max(0), 64.min(h))
+            };
             let ctl = self.ctl_fp(b);
             let form = (field_fp(&self.f_title), field_fp(&self.f_notes),
                 field_fp(&self.f_tags), field_fp(&self.f_date), field_fp(&self.f_time),
@@ -1932,7 +1952,7 @@ impl Rem {
                     .str(&form.4).str(&form.5).u64(form.6 as u64)
                     .bool(caret && form.6 != 0 && form.6 != 5)
                     .str(&form.7).str(&form.8).i64(form.9).bool(form.10)
-                    .u64(form.11 as u64).u64(form.12 as u64).str(&form.13).str(&form.14).i32(lay.sw).i32(lay.form_h).i32(lay.pw);
+                    .u64(form.11 as u64).u64(form.12 as u64).str(&form.13).str(&form.14).i32(lay.sw).i32(lay.form_h).i32(lay.pw).bool(editor_open);
             }));
         }
         if let Some(dlg) = &self.dialog {
@@ -2033,16 +2053,18 @@ impl Rem {
             markhor_render::set(&ctx, t.colors.c(&t.colors.surface).with_alpha(0.65));
             ctx.rectangle(0.0, 0.0, sw as f64, h as f64);
             let _ = ctx.fill();
-            draw_field(
+            markhor_appkit::search_field(
                 &ctx,
                 &mut self.hits,
                 14,
                 14,
                 sw - 28,
-                &self.query,
+                &self.query.text.clone(),
+                self.query.cursor,
                 self.focus == 5,
                 "Search",
                 "field:search",
+                Some("search:clear"),
                 &m,
                 &t,
             );
@@ -2414,7 +2436,10 @@ impl Rem {
                 false,
             );
             let items = self.visible();
-            let form_h = lay.form_h;
+            // r300fix batch3: editor is modal; the list
+            // reserves only the New Reminder bar when
+            // closed, full height behind the scrim when open.
+            let form_h = if self.editor_open { 0 } else { 64 };
             let mut iy = list_top(&m);
             if items.is_empty() {
                 let (title, hint) = match &self.filter {
@@ -2431,7 +2456,7 @@ impl Rem {
                         "Nothing Due Today",
                         "Reminders due today or overdue appear here.",
                     ),
-                    _ => ("No Reminders", "Add one with the form below."),
+                    _ => ("No Reminders", "Add one with New Reminder below."),
                 };
                 // v0.0.165: empty state bounded to the pane
                 // (the shared 600 px box clipped its hint
@@ -2817,14 +2842,37 @@ impl Rem {
                     );
                 }
             }
-            // Editor form (v0.0.165 measured layout: every
-            // control sized to its worst-case label, rows
-            // stack and the form grows upward when the
-            // pane is too narrow — Add stays anchored).
-            let fy = h - form_h;
+            // r300fix batch3: editor MODAL (owner: new
+            // reminder opens in a modal/page, not inline).
+            // Closed: a New Reminder bar under a full-height
+            // list. Open: scrim + centred sheet reusing the
+            // measured form layout (v0.0.165), translated;
+            // hits added while translated are offset back.
+            if !self.editor_open {
+                let bar_y = h - 56;
+                markhor_appkit::button(&ctx, &mut self.hits, px, bar_y, 168,
+                    "+ New Reminder", false, "new", &m, &t);
+                if !self.status.is_empty() {
+                    markhor_render::draw_text_box_vcenter(&ctx, (px + 180) as f64,
+                        bar_y as f64, (pw - 180).max(0) as f64, m.button_height as f64,
+                        &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Normal,
+                        t.colors.c(&t.colors.text_secondary), &self.status, false);
+                }
+            } else {
+            markhor_render::paint_scrim(&ctx, 0.0, 0.0, w as f64, h as f64);
+            self.hits.push(0, 0, w, h, "editor:cancel");
+            let sheet_h = lay.form_h + 24;
+            let dy = ((h - sheet_h) / 2).max(8) - (h - lay.form_h - 16);
+            let hits_before = self.hits.list.len();
+            ctx.save().unwrap();
+            ctx.translate(0.0, dy as f64);
+            let fy = h - lay.form_h;
             // Grouped form card (2026-12-30): the editor
             // reads as one surface, header inside it.
-            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
+            markhor_render::draw_shadow(&ctx, &m, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (lay.form_h + 8) as f64, 16.0);
+            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (lay.form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 15.5), (pw + 23) as f64, (lay.form_h + 7) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
             markhor_render::draw_text_box(
                 &ctx,
                 px as f64,
@@ -3115,6 +3163,14 @@ impl Rem {
                     );
                 }
             }
+            // Cancel in the sheet header (Esc / scrim too).
+            markhor_appkit::button(&ctx, &mut self.hits, px + pw - 84, fy - 12, 84,
+                "Cancel", false, "editor:cancel", &m, &t);
+            ctx.restore().unwrap();
+            for hit in self.hits.list[hits_before..].iter_mut() {
+                hit.1 += dy;
+            }
+            }
             if let Some(dlg) = &self.dialog {
                 draw_dialog(&ctx, &mut self.hits, w, h, dlg, &m, &t);
             }
@@ -3328,13 +3384,25 @@ impl Rem {
             "commit" => self.commit(),
             "new" => {
                 self.clear_form();
+                self.editor_open = true;
                 self.focus = 1;
+                println!("REMINDERS_EDITOR_OPEN mode=new");
+            }
+            "editor:cancel" => {
+                self.editor_open = false;
+                self.focus = 0;
+                println!("REMINDERS_EDITOR_CLOSE");
+            }
+            "search:clear" => {
+                self.query.set("");
+                self.focus = 5;
             }
             "delete" => {
                 if let Some(id) = self.selected.take() {
                     self.items.retain(|r| r.id != id);
                     self.save();
                     self.clear_form();
+                    self.editor_open = false;
                     self.status = "Reminder deleted".into();
                     println!("REMINDERS_DELETE id={}", id);
                 }
@@ -3357,6 +3425,7 @@ impl Rem {
             "subtask:add" => self.add_subtask(),
             "subtask:focus" => {
                 if self.selected.is_some() {
+                    self.editor_open = true;
                     self.focus = 7;
                 } else {
                     self.status = "Select a reminder to add a subtask".into();
@@ -3431,7 +3500,9 @@ impl Rem {
                 } else if let Some(id) = action.strip_prefix("item:") {
                     if let Some(r) = self.items.iter().find(|r| r.id == id).cloned() {
                         self.load_form(&r);
+                        self.editor_open = true;
                         self.focus = 1;
+                        println!("REMINDERS_EDITOR_OPEN mode=edit");
                     }
                 } else if action.starts_with("edit:") {
                     match self.focus {
@@ -3808,15 +3879,19 @@ impl Rem {
                     if let Some(first) = self.visible().first() {
                         let r = first.clone();
                         self.load_form(&r);
+                        self.editor_open = true;
                         self.focus = 1;
                     }
-                } else {
+                } else if self.editor_open {
                     self.commit();
                 }
                 self.draw();
             }
             Key::Escape => {
-                if self.focus == 5 {
+                if self.editor_open {
+                    self.editor_open = false;
+                    println!("REMINDERS_EDITOR_CLOSE");
+                } else if self.focus == 5 {
                     self.query.set("");
                 }
                 self.focus = 0;
@@ -4010,6 +4085,7 @@ fn main() {
         f_repeat_unit: 0,
         f_repeat_every: 1,
         focus: 0,
+        editor_open: false,
         status: String::new(),
         last_check: std::time::Instant::now(),
         scene: markhor_render::scene::Scene::new(),

@@ -249,6 +249,7 @@ impl App {
             "sort:name" => self.sort = Sort::Name,
             "sort:pid" => self.sort = Sort::Pid,
             "field:search" => self.search_focus = true,
+            "search:clear" => { self.search.clear(); self.search_c = 0; self.search_focus = true; }
             "kill" => {
                 if let Some(pid) = self.selected {
                     // R162: identity is (pid, starttime). If
@@ -372,7 +373,7 @@ impl App {
         toolbar!("% CPU", "sort:cpu", self.sort == Sort::Cpu, false);
 
         let top = 56;
-        markhor_appkit::text_field(
+        markhor_appkit::search_field(
             &ctx,
             &mut self.hits,
             pad,
@@ -383,6 +384,7 @@ impl App {
             self.search_focus,
             "Search processes",
             "field:search",
+            Some("search:clear"),
             &m,
             &t,
         );
