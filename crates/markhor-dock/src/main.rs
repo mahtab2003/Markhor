@@ -3257,7 +3257,7 @@ impl Dock {
         if item.action.as_deref() == Some("trash") {
             let (files, _) = trash_counts();
             items.push(markhor_appkit::MenuItem::disabled(
-                &format!("{} item{} in Trash", files, if files == 1 { "" } else { "s" }), "trash-count"));
+                &format!("{} in Trash", markhor_core::count_noun(files as u64, "item", "items")), "trash-count"));
             if files > 0 {
                 items.push(markhor_appkit::MenuItem::new("Empty Trash", "empty-trash"));
             }

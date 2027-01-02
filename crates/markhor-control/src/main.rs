@@ -617,14 +617,14 @@ fn build_tiles() -> Vec<Tile> {
     let bright_tile = match markhor_appkit::hw_async::brightness_pct() {
         Some(pct) => {
             let pct = pct.clamp(0, 100);
-            let mut t = mk("brightness", "Brightness", format!("{}%", pct), pct > 0, true, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"));
+            let mut t = mk("brightness", "Brightness", markhor_appkit::fmt_percent(pct as i64), pct > 0, true, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"));
             t.slider = Some(pct);
             t
         }
         None => match &bright {
             markhor_core::probe::Probe::Available(v) => {
                 let pct = v.get("percent").and_then(|b| b.as_i64()).unwrap_or(-1);
-                let state = if pct >= 0 { format!("{}% \u{b7} host", pct) } else { "Controlled by host".into() };
+                let state = if pct >= 0 { format!("{} \u{b7} host", markhor_appkit::fmt_percent(pct as i64)) } else { "Controlled by host".into() };
                 mk("brightness", "Brightness", state, false, false, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a"))
             }
             markhor_core::probe::Probe::Unavailable(r) => mk("brightness", "Brightness", short_reason("brightness", r), false, false, "none", "display-brightness-symbolic", Rgba::rgb("#ff9f0a")),
@@ -1560,7 +1560,7 @@ impl Control {
                     for tile in self.tiles.iter_mut() {
                         if tile.id == id {
                             tile.slider = Some(pct);
-                            tile.state = format!("{}%", pct);
+                            tile.state = markhor_appkit::fmt_percent(pct as i64);
                         }
                     }
                 }
@@ -1603,7 +1603,7 @@ impl Control {
                     for tile in self.tiles.iter_mut() {
                         if tile.id == id {
                             tile.slider = Some(pct);
-                            tile.state = format!("{}%", pct);
+                            tile.state = markhor_appkit::fmt_percent(pct as i64);
                         }
                     }
                 }
@@ -1886,7 +1886,7 @@ impl Control {
         for tile in self.tiles.iter_mut() {
             if tile.id == id {
                 tile.slider = Some(pct);
-                tile.state = format!("{}%", pct);
+                tile.state = markhor_appkit::fmt_percent(pct as i64);
                 tile.on = pct > 0;
             }
         }
@@ -2638,7 +2638,7 @@ fn main() {
                             for tile in control.tiles.iter_mut() {
                                 if tile.id == id {
                                     tile.slider = Some(pct);
-                                    tile.state = format!("{}%", pct);
+                                    tile.state = markhor_appkit::fmt_percent(pct as i64);
                                     tile.on = pct > 0;
                                 }
                             }
