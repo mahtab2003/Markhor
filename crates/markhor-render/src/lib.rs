@@ -110,15 +110,16 @@ pub const ICON_SOLID_FRACTION: f64 = 0.80;
 ///
 /// r300fix batch1 (owner: Dock icons uneven sizes):
 /// the solid cap is AREA-based — sqrt(solid_w*solid_h)
-/// against the fraction — not per-dimension. The
-/// per-dimension cap penalised every non-square glyph:
-/// a wide folder's solid width hit the cap while its
-/// height sat at ~60% of slot, a tall Trash/iPod the
-/// reverse, so they read a size smaller than the square
-/// tiles beside them. Area cap keeps square icons
-/// byte-identical and lets wide/tall glyphs reach the
-/// same optical mass, bounded by a 98%-of-slot trim
-/// contain so nothing ever clips its slot.
+/// against the fraction — not per-dimension, so a wide
+/// folder / tall Trash is not shrunk by its long axis
+/// alone. r300fix3 (owner: Minder fallback icons
+/// stretched): growth past the trim contain is capped
+/// at ICON_CONTENT_FRACTION of the slot on BOTH axes —
+/// the old 98% bound let portrait mimetype pages paint
+/// 95-97% of the slot height (measured 94x122 in a
+/// 128 slot) and tower over folders, reading as
+/// stretched. Contain-fit square slot, uniform scale,
+/// never past 92% on either axis.
 pub fn icon_draw_scale(
     size: f64,
     trim: (f64, f64),
@@ -128,9 +129,10 @@ pub fn icon_draw_scale(
         trim.0.max(1.0), trim.1.max(1.0), 0.0, 0.0,
         size * ICON_CONTENT_FRACTION, size * ICON_CONTENT_FRACTION);
     let s_trim = dw / trim.0.max(1.0);
-    // Hard bound: trim box never exceeds 98% of slot.
-    let s_max = (size * 0.98 / trim.0.max(1.0))
-        .min(size * 0.98 / trim.1.max(1.0));
+    // Hard bound: trim box never exceeds the contain
+    // fraction of the slot on either axis.
+    let s_max = (size * ICON_CONTENT_FRACTION / trim.0.max(1.0))
+        .min(size * ICON_CONTENT_FRACTION / trim.1.max(1.0));
     if solid.0 <= 0.0 || solid.1 <= 0.0 {
         return (s_trim.min(s_max), false);
     }
@@ -138,9 +140,9 @@ pub fn icon_draw_scale(
     if s_cap < s_trim {
         (s_cap.min(s_max), true)
     } else {
-        // Non-square trim may grow past the 92% contain
-        // toward the area cap (folder/Trash mass), never
-        // past the 98% bound.
+        // Non-square trim reaches the contain bound on
+        // its long axis; the area cap only shrinks
+        // full-bleed icons, it never grows past contain.
         (s_cap.min(s_max).max(s_trim), s_cap > s_trim)
     }
 }
@@ -4223,6 +4225,17 @@ impl IconCache {
             "address-book" => Some("markhor-contacts"),
             "multimedia-video-player" => Some("markhor-player"),
             "podcasts" => Some("markhor-podcasts"),
+            // r300fix3: freedesktop generic names the
+            // vendored WhiteSur/MacTahoe packs do not ship
+            // (verified: no inode-directory/text-plain in
+            // either pack) redirect to the pack's own
+            // generic instead of falling through to the
+            // application gear / custom tile. A system
+            // theme that ships the real name still wins:
+            // aliases are tried after the name itself.
+            "inode-directory" => Some("folder"),
+            "text-plain" => Some("text-x-generic"),
+            "application-x-generic" => Some("text-x-generic"),
             _ => None,
         }
     }
@@ -4512,7 +4525,17 @@ impl IconCache {
     /// Names tried for one icon, in order: the name, its alias,
     /// then cross-pack alternates of both.
     fn name_chain(name: &str) -> Vec<String> {
-        let mut names = vec![name.to_string()];
+        // r300fix3: "file" is a legacy Minder name whose
+        // only vendored art is a tall WhiteSur page PNG
+        // (trim 54x91, absent from MacTahoe) — the owner
+        // called it stretched. Redirect to the theme's
+        // proper generic document icon FIRST; the legacy
+        // art remains only if no theme generic resolves.
+        let mut names: Vec<String> = match name {
+            "file" => vec!["text-x-generic".to_string()],
+            _ => Vec::new(),
+        };
+        names.push(name.to_string());
         if let Some(alias) = Self::icon_alias(name) {
             if alias != name {
                 names.push(alias.to_string());
@@ -5095,10 +5118,16 @@ impl IconCache {
             }
         }
         // No pack icon at all (2026-12-28 real-HW defect:
-        // system apps showed a letter tile). First the pack's
-        // generic application artwork, then bundled generic
-        // artwork drawn vectorially — never a letter.
-        for generic in GENERIC_APP_ICONS.iter().copied() {
+        // system apps showed a letter tile). Redirect to
+        // the THEME's generic for this kind (r300fix3:
+        // a missing mimetype/folder icon used to land on
+        // application-x-executable's gear or the custom
+        // tile — Minder files wore an app glyph), drawn
+        // through the same square contain-fit slot. Only
+        // when the theme ships no generic at all does the
+        // bundled square artwork paint — never a letter,
+        // never stretched.
+        for generic in fallback_icon_names(name).iter().copied() {
             if generic != name && self.lookup(generic).is_some()
                 && self.draw_cached(ctx, generic, x, y, size)
             {
@@ -5271,6 +5300,73 @@ impl GlyphCache {
         ctx.restore().unwrap();
         true
     }
+}
+
+/// Theme generic icon names to redirect to when `name`
+/// does not resolve in the selected pack, best first
+/// (r300fix3, owner: "use default WhiteSur/theme file
+/// icon proper redirect, no custom stretched
+/// fallbacks"). Classification is by icon-name family:
+/// folders to the directory generic, documents/text to
+/// text-x-generic, media to their x-generic, archives
+/// and packages to the archive/package generic,
+/// executables to application-x-executable; anything
+/// else is an application and keeps the generic-app
+/// chain. Every name is resolved through the normal
+/// pack chain, so the user's theme generic wins and
+/// the vendored packs fill in behind it. Pure.
+pub fn fallback_icon_names(name: &str) -> &'static [&'static str] {
+    // Order matters: archive/package names also start
+    // with application-x-, media before document.
+    if name == "folder" || name.starts_with("folder-")
+        || name == "inode-directory" || name.starts_with("inode-")
+    {
+        return &["inode-directory", "folder", "folder-open"];
+    }
+    if name.starts_with("image-") || name == "image" {
+        return &["image-x-generic", "image", "text-x-generic"];
+    }
+    if name.starts_with("audio-") || name == "audio" {
+        return &["audio-x-generic", "text-x-generic"];
+    }
+    if name.starts_with("video-") || name == "video" {
+        return &["video-x-generic", "text-x-generic"];
+    }
+    if name.starts_with("font-") {
+        return &["font-x-generic", "text-x-generic"];
+    }
+    if name.contains("archive") || name.contains("compressed")
+        || name == "application-x-zip" || name == "application-zip"
+        || name == "application-x-tar" || name == "application-x-gzip"
+        || name == "application-x-bzip" || name == "package-x-generic"
+    {
+        return &["application-x-archive", "package-x-generic",
+                 "text-x-generic"];
+    }
+    if name == "application-x-executable"
+        || name == "application-x-deb" || name == "application-x-rpm"
+        || name == "application-x-msdownload"
+        || name == "application-vnd.appimage"
+        || name == "application-vnd.snap"
+        || name == "application-vnd.flatpak"
+        || name == "android-package-archive"
+        || name == "application-x-alpm-package"
+    {
+        return &["application-x-executable", "package-x-generic",
+                 "text-x-generic"];
+    }
+    if name.starts_with("text-") || name == "text" || name == "file"
+        || name.starts_with("x-office-")
+        || name.starts_with("libreoffice-")
+        || name.starts_with("application-")
+        || name == "unknown" || name == "document"
+    {
+        // Documents and every other mimetype name: the
+        // theme's generic document page, never the
+        // executable gear.
+        return &["text-x-generic", "text-plain", "unknown"];
+    }
+    GENERIC_APP_ICONS
 }
 
 /// Pack generic-application icon names, best first. Both
@@ -5483,21 +5579,22 @@ mod tests {
         let (s_fb, cap_fb) = icon_draw_scale(200.0, (256.0, 256.0), (252.0, 252.0));
         assert!(cap_fb);
         assert!((252.0 * s_fb - 200.0 * ICON_SOLID_FRACTION).abs() < 0.01);
-        // r300fix area cap: a wide folder (solid 100x75)
-        // and tall Trash (70x100) reach the same optical
-        // mass as square tiles — solid area-equivalent
-        // 80% of slot — instead of the old per-dimension
-        // cap shrinking them; trim never exceeds 98%.
+        // r300fix3 contain bound: a wide folder (solid
+        // 100x75) and a tall portrait page (70x100) paint
+        // their long axis at exactly the 92% contain
+        // fraction — never the old 98% that made Minder
+        // document/fallback icons tower and read as
+        // stretched — while staying optically close to
+        // the square tile's 80% solid.
         let (s_wide, _) = icon_draw_scale(200.0, (104.0, 80.0), (100.0, 75.0));
         assert!(100.0 * s_wide > 170.0, "folder width {}", 100.0 * s_wide);
-        assert!(104.0 * s_wide <= 200.0 * 0.98 + 0.01);
+        assert!((104.0 * s_wide - 200.0 * ICON_CONTENT_FRACTION).abs() < 0.01);
         let (s_tall, _) = icon_draw_scale(200.0, (74.0, 104.0), (70.0, 100.0));
-        assert!(100.0 * s_tall > 170.0, "trash height {}", 100.0 * s_tall);
-        assert!(104.0 * s_tall <= 200.0 * 0.98 + 0.01);
-        // Equal mass: sqrt(solid area) * scale == 80% slot
-        // for both, matching the square tile above.
-        assert!(((100.0f64 * 75.0).sqrt() * s_wide - 160.0).abs() < 6.0);
-        assert!(((70.0f64 * 100.0).sqrt() * s_tall - 160.0).abs() < 6.0);
+        assert!(100.0 * s_tall > 170.0, "page height {}", 100.0 * s_tall);
+        assert!((104.0 * s_tall - 200.0 * ICON_CONTENT_FRACTION).abs() < 0.01);
+        // Aspect is uniform: short axis scales by the
+        // same factor (no per-axis stretch, ever).
+        assert!((80.0 * s_wide / (104.0 * s_wide) - 80.0 / 104.0).abs() < 1e-9);
     }
 
     #[test]
@@ -5527,6 +5624,24 @@ mod tests {
         // the pack generic chain leads with the name both
         // vendored packs ship.
         assert_eq!(GENERIC_APP_ICONS[0], "application-x-executable");
+        // r300fix3 redirect classification: file kinds
+        // land on the theme generic for their kind,
+        // never the executable gear / custom tile;
+        // applications keep the generic-app chain.
+        assert_eq!(fallback_icon_names("folder-download")[0],
+            "inode-directory");
+        assert_eq!(fallback_icon_names("inode-directory")[1], "folder");
+        assert_eq!(fallback_icon_names("file")[0], "text-x-generic");
+        assert_eq!(fallback_icon_names("application-x-deb")[0],
+            "application-x-executable");
+        assert_eq!(fallback_icon_names("application-x-zip")[0],
+            "application-x-archive");
+        assert_eq!(fallback_icon_names("application-pdf")[0],
+            "text-x-generic");
+        assert_eq!(fallback_icon_names("image-x-generic")[0],
+            "image-x-generic");
+        assert_eq!(fallback_icon_names("some-system-app"),
+            GENERIC_APP_ICONS);
         let mut surf = new_surface(64, 64);
         {
             let ctx = Context::new(&surf).unwrap();

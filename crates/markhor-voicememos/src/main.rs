@@ -251,6 +251,67 @@ fn speed_label(speed: f64) -> String {
 
 fn fmt_dur(s: f64) -> String { markhor_appkit::fmt_duration(s) } // R254
 
+// --- Playback timeline / seek (r300fix3) --------------------------
+//
+// Owner: the timeline/time bar below the playing memo
+// did not work. Three stacked causes: (1) the ffplay
+// position parser took the first float in the whole
+// stderr stream — "ffplay version 9.1" — so the
+// position stuck at 9.1 s (and a seek offset was then
+// added on top of ffplay's already-absolute -ss
+// position, double-counting it); (2) the waveform
+// scene node's fingerprint carried no play position,
+// so the 5 Hz redraw painted nothing and the playhead
+// never moved; (3) seek was press-only on the waveform
+// and dead entirely for memos without PCM peaks.
+// Now: status-segment parsing only, position in the
+// fingerprint, and an explicit time bar under the
+// waveform with click + drag seek (ffplay cannot seek
+// in place, so release restarts it at the offset —
+// the same honest restart Music/Podcasts use).
+
+/// Timeline track span: x = 24 .. w-24, the same span
+/// as the waveform bars, so playhead, track fill and
+/// seek fraction all agree.
+fn seek_frac_at_x(x: i32, w: i32) -> f64 {
+    ((x - 24) as f64 / (w - 48).max(1) as f64).clamp(0.0, 1.0)
+}
+
+/// Seek target seconds for a pointer x. Clamped to
+/// [0, dur]; a non-finite/zero duration seeks nowhere.
+fn seek_time_at_x(x: i32, w: i32, dur: f64) -> f64 {
+    if !dur.is_finite() || dur <= 0.0 {
+        return 0.0;
+    }
+    (seek_frac_at_x(x, w) * dur).clamp(0.0, dur)
+}
+
+/// Commit clamp: restarting ffplay at exactly the
+/// duration exits instantly, so the last sliver seeks
+/// to just before the end instead.
+fn seek_commit_time(frac: f64, dur: f64) -> f64 {
+    if !frac.is_finite() || !dur.is_finite() || dur <= 0.0 {
+        return 0.0;
+    }
+    (frac.clamp(0.0, 1.0) * dur).clamp(0.0, (dur - 0.25).max(0.0))
+}
+
+/// Playback position from one ffplay stderr segment.
+/// Only status segments count ("  1.95 M-A:  0.000
+/// fd= 0 aq= 208KB ..."); the banner/configuration/
+/// Duration/Stream lines are rejected, as is the
+/// leading "nan" status before the audio clock starts.
+/// ffplay reports absolute media time even with -ss,
+/// so no offset is added.
+fn parse_ffplay_position(seg: &str) -> Option<f64> {
+    if !(seg.contains("M-A:") || seg.contains("A-V:") || seg.contains("aq=")) {
+        return None;
+    }
+    let first = seg.trim_start().split_whitespace().next()?;
+    let v: f64 = first.parse().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
 
 // --- Waveform trim editing (v0.0.35) -------------------------------
 //
@@ -511,6 +572,10 @@ struct Memos {
     trim_start: f64,
     trim_end: f64,
     trim_drag: Option<bool>, // Some(true)=start handle, Some(false)=end
+    /// r300fix3 timeline drag: preview fraction while
+    /// the pointer is down on the waveform/time bar;
+    /// release commits (restart ffplay at the offset).
+    seek_drag: Option<f64>,
     status: String,
     // Item I1: context menu + clipboard (memo rows).
     menu: markhor_appkit::ContextMenu,
@@ -852,11 +917,24 @@ fn dur_dy(m: &markhor_theme::Metrics) -> i32 {
 fn wave_geom(m: &markhor_theme::Metrics) -> (i32, i32, i32) {
     let bars_top = 22.max(
         markhor_render::line_height(m, m.small_font_size).ceil() as i32 + 4);
-    let area_h = (36 - (bars_top - 22)).max(0);
+    // r300fix3: bars end at wy+52 (was 58) so the
+    // explicit time bar + elapsed/remaining labels
+    // fit between the waveform and the status line
+    // (wy+80) at every text size.
+    let area_h = (30 - (bars_top - 22)).max(0);
     // Hint dy relative to wy (h-104): status
     // sits at h-24 = wy+80.
     let hint_dy = 66.min(80 - (m.small_font_size * 1.2).ceil() as i32 - 2);
     (bars_top, area_h, hint_dy)
+}
+
+/// r300fix3 time-bar geometry relative to wy (h-104):
+/// (track_y, labels_y). Track 4 px at wy+56, labels
+/// under it, both clear of the bars (end wy+52) and
+/// the status line (wy+80). In trim mode the hint
+/// keeps this band and the bar is not painted.
+fn timeline_geom() -> (i32, i32) {
+    (56, 63)
 }
 
 impl Memos {
@@ -983,25 +1061,40 @@ impl Memos {
                 .filter(|(_, mm)| q.is_empty() || mm.name.to_lowercase().contains(&q))
                 .map(|(i, mm)| format!("{}|{:.1}|{}", mm.name, mm.dur, self.selected == Some(i)))
                 .collect();
+            // r300fix3: playing row's Play/Pause label
+            // must repaint on play/pause/finish.
             let list = (rows.join(";"), self.scroll, self.trim_mode,
                 self.memos.is_empty(),
                 self.device.is_none() && self.device_rx.is_none(),
-                self.scrollbar_shown(&m));
+                self.scrollbar_shown(&m),
+                self.playing_idx.map(|i| i as i64).unwrap_or(-1),
+                self.play_paused);
             specs.push(base(3, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&list.0).i32(list.1).bool(list.2).bool(list.3).bool(list.4)
-                    .bool(list.5);
+                    .bool(list.5).i64(list.6).bool(list.7);
             }));
         }
         {
             let b = Bounds::new(0, (h - WAVE_NODE_H).max(0), w, WAVE_NODE_H.min(h));
             let ctl = self.ctl_fp(b);
             let peaks: Vec<String> = self.peaks.iter().map(|p| format!("{:.3}", p)).collect();
+            // r300fix3: the playhead/time bar/header
+            // time live in this node — without the play
+            // position in the fingerprint the 5 Hz tick
+            // repainted nothing and progress froze.
+            // Quantised to 0.1 s (the tick cadence).
+            let (play_pos, _) = *self.play_state.lock().unwrap();
             let wave = (sel.map(|mm| format!("{}|{:.1}", mm.name, mm.dur)).unwrap_or_default(),
                 peaks.join(","), self.trim_mode, self.trim_start, self.trim_end,
-                self.status.clone(), self.memos.is_empty(), self.device.is_none() && self.device_rx.is_none());
+                self.status.clone(), self.memos.is_empty(), self.device.is_none() && self.device_rx.is_none(),
+                self.playing_idx.map(|i| i as i64).unwrap_or(-1),
+                self.play_paused,
+                (play_pos * 10.0).round() as i64,
+                self.seek_drag.map(|f| (f * 1000.0).round() as i64).unwrap_or(-1));
             specs.push(base(4, b, &move |v: &mut VersionBuilder| {
                 v.u64(ctl).str(&wave.0).str(&wave.1).bool(wave.2)
-                    .f64(wave.3).f64(wave.4).str(&wave.5).bool(wave.6).bool(wave.7);
+                    .f64(wave.3).f64(wave.4).str(&wave.5).bool(wave.6).bool(wave.7)
+                    .i64(wave.8).bool(wave.9).i64(wave.10).i64(wave.11);
             }));
         }
         self.hits_painted = false;
@@ -1227,18 +1320,35 @@ impl Memos {
                             t.colors.c(&t.colors.text_secondary).with_alpha(markhor_appkit::SCROLLBAR_THUMB_ALPHA));
                     }
                 }
-                // Waveform of the selected memo.
+                // Waveform + timeline of the selected memo.
                 if let Some(sel) = self.selected.and_then(|i| self.memos.get(i)) {
                     let wy = h - 104;
+                    // r300fix3: one progress fraction for
+                    // header, bars, playhead and time bar:
+                    // the drag preview while scrubbing,
+                    // else the live ffplay position.
+                    let (play_pos, _) = *self.play_state.lock().unwrap();
+                    let is_current = self.playing.is_some()
+                        && self.selected == self.playing_idx;
+                    let shown_pos = if let Some(f) = self.seek_drag {
+                        f * sel.dur
+                    } else if is_current {
+                        play_pos.clamp(0.0, sel.dur.max(0.0))
+                    } else {
+                        0.0
+                    };
+                    let shown_frac = if sel.dur > 0.0 {
+                        (shown_pos / sel.dur).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     // v0.0.120: boxed waveform header
                     // (was unbounded; a long memo name
                     // ran past the edge).
-                    let (play_pos, _) = *self.play_state.lock().unwrap();
-                    let header = if self.playing.is_some()
-                        && self.selected == self.playing_idx {
-                        format!("{} · {} / {}", sel.name, fmt_dur(play_pos), fmt_dur(sel.dur))
+                    let header = if is_current || self.seek_drag.is_some() {
+                        format!("{} \u{b7} {} / {}", sel.name, fmt_dur(shown_pos), fmt_dur(sel.dur))
                     } else {
-                        format!("{} · {}", sel.name, fmt_dur(sel.dur))
+                        format!("{} \u{b7} {}", sel.name, fmt_dur(sel.dur))
                     };
                     let (hw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Semibold, &header);
                     let header_max = header_max_w(w, m.spacing_lg);
@@ -1258,22 +1368,33 @@ impl Memos {
                             let (bars_top, area_h, _) = wave_geom(&m);
                             let bh = (peak * area_h as f64).max(2.0).min(area_h as f64);
                             let frac = (i as f64 + 0.5) / self.peaks.len() as f64;
-                            let inside = !self.trim_mode || (frac >= self.trim_start && frac <= self.trim_end);
-                            let colour = if inside { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.text_secondary).with_alpha(0.35) };
+                            // Trim: inside/outside selection.
+                            // Playback: played bars accent,
+                            // unplayed muted (progress).
+                            let colour = if self.trim_mode {
+                                if frac >= self.trim_start && frac <= self.trim_end {
+                                    t.colors.c(&t.colors.accent)
+                                } else {
+                                    t.colors.c(&t.colors.text_secondary).with_alpha(0.35)
+                                }
+                            } else if frac <= shown_frac {
+                                t.colors.c(&t.colors.accent)
+                            } else {
+                                t.colors.c(&t.colors.text_secondary).with_alpha(0.45)
+                            };
                             markhor_render::fill_rounded(&ctx, 24.0 + i as f64 * bw, wy as f64 + bars_top as f64 + (area_h as f64 - bh) / 2.0, (bw - 2.0).max(0.0).min(bw), bh, 1.0, colour);
                         }
-                        if self.playing.is_some() && self.selected == self.playing_idx
-                            && sel.dur > 0.0 {
-                            let (play_pos, _) = *self.play_state.lock().unwrap();
-                            let frac = (play_pos / sel.dur).clamp(0.0, 1.0);
-                            let hx = 24.0 + frac * pane_w(w, 48) as f64;
+                        if (is_current || self.seek_drag.is_some()) && sel.dur > 0.0 {
+                            let hx = 24.0 + shown_frac * pane_w(w, 48) as f64;
                             let (bars_top, area_h, _) = wave_geom(&m);
                             markhor_render::fill_rounded(&ctx, hx - 1.0,
                                 wy as f64 + (bars_top - 4) as f64, 2.0,
                                 (area_h + 8) as f64, 1.0,
                                 markhor_theme::Rgba::rgb("#ff453a"));
                         }
-                        if self.trim_mode {
+                    }
+                    if self.trim_mode {
+                        if !self.peaks.is_empty() {
                             // Selection handles + hint (drag on the waveform).
                             let wave_w = pane_w(w, 48) as f64;
                             for frac in [self.trim_start, self.trim_end] {
@@ -1281,21 +1402,67 @@ impl Memos {
                                 let (bars_top, area_h, _) = wave_geom(&m);
                                 markhor_render::fill_rounded(&ctx, hx - 1.5, wy as f64 + (bars_top - 4) as f64, 3.0, (area_h + 8) as f64, 1.5, t.colors.c(&t.colors.text));
                             }
-                            // v0.0.121: boxed trim hint
-                            // (was unbounded; at narrow
-                            // widths it ran past the edge).
-                            let hint = "Drag on the waveform to set the trim start/end, then Save Copy or Replace (Replace keeps an undo backup).";
-                            let (hintw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, hint);
-                            let hint_max = trim_hint_max_w(w, m.spacing_lg);
-                            let hint_log = format!("line_w={} max_w={} x=24 w={} chars={}",
-                                hintw.round() as i32, hint_max.round() as i32, w,
-                                hint.chars().count());
-                            if !self.trim_hint_log.contains(&hint_log) {
-                                println!("VOICEMEMOS_TRIM_HINT {}", hint_log);
-                                self.trim_hint_log.push(hint_log);
-                            }
-                            markhor_render::draw_text_box(&ctx, 24.0, (wy + wave_geom(&m).2) as f64, hint_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, false);
                         }
+                        // v0.0.121: boxed trim hint
+                        // (was unbounded; at narrow
+                        // widths it ran past the edge).
+                        let hint = "Drag on the waveform to set the trim start/end, then Save Copy or Replace (Replace keeps an undo backup).";
+                        let (hintw, _) = markhor_render::text_size(&ctx, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, hint);
+                        let hint_max = trim_hint_max_w(w, m.spacing_lg);
+                        let hint_log = format!("line_w={} max_w={} x=24 w={} chars={}",
+                            hintw.round() as i32, hint_max.round() as i32, w,
+                            hint.chars().count());
+                        if !self.trim_hint_log.contains(&hint_log) {
+                            println!("VOICEMEMOS_TRIM_HINT {}", hint_log);
+                            self.trim_hint_log.push(hint_log);
+                        }
+                        markhor_render::draw_text_box(&ctx, 24.0, (wy + wave_geom(&m).2) as f64, hint_max, &m.font_family, m.small_font_size, markhor_render::Weight::Normal, t.colors.c(&t.colors.text_secondary), hint, false);
+                    } else {
+                        // r300fix3 explicit time bar under
+                        // the waveform: track, filled
+                        // portion, knob, elapsed left and
+                        // remaining right. Same x span as
+                        // the bars; click/drag seeks (see
+                        // timeline_pointer). Painted even
+                        // without PCM peaks, so non-WAV
+                        // memos still have a working bar.
+                        let (track_y, labels_y) = timeline_geom();
+                        let track_w = pane_w(w, 48) as f64;
+                        markhor_render::fill_rounded(&ctx, 24.0,
+                            (wy + track_y) as f64, track_w, 4.0, 2.0,
+                            t.colors.c(&t.colors.border));
+                        if shown_frac > 0.0 {
+                            markhor_render::fill_rounded(&ctx, 24.0,
+                                (wy + track_y) as f64,
+                                (track_w * shown_frac).max(4.0).min(track_w),
+                                4.0, 2.0, t.colors.c(&t.colors.accent));
+                        }
+                        let kx = 24.0 + shown_frac * track_w;
+                        ctx.new_path();
+                        ctx.arc(kx, (wy + track_y + 2) as f64, 6.0,
+                            0.0, std::f64::consts::TAU);
+                        markhor_render::set(&ctx, t.colors.c(&t.colors.accent));
+                        let _ = ctx.fill();
+                        let elapsed = fmt_dur(shown_pos);
+                        let remaining = format!("-{}",
+                            fmt_dur((sel.dur - shown_pos).max(0.0)));
+                        let label_max = (track_w / 2.0 - 8.0).max(0.0);
+                        markhor_render::draw_text_box(&ctx, 24.0,
+                            (wy + labels_y) as f64, label_max,
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal,
+                            t.colors.c(&t.colors.text_secondary),
+                            &elapsed, false);
+                        let (rw, _) = markhor_render::text_size(&ctx,
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal, &remaining);
+                        markhor_render::draw_text_box(&ctx,
+                            (w - 24) as f64 - rw.min(label_max),
+                            (wy + labels_y) as f64, label_max,
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal,
+                            t.colors.c(&t.colors.text_secondary),
+                            &remaining, false);
                     }
                 }
             }
@@ -1324,6 +1491,7 @@ impl Memos {
             self.peaks = waveform_peaks(&memo.path, 64);
             self.trim_start = 0.0;
             self.trim_end = 1.0;
+            self.seek_drag = None;
         }
     }
 
@@ -1378,37 +1546,55 @@ impl Memos {
         if let Some(c) = child.as_mut() {
             if let Some(err) = c.stderr.take() {
                 let state = self.play_state.clone();
-                let offset = at_secs;
+                let dur = memo.dur;
                 std::thread::spawn(move || {
                     use std::io::Read as _;
                     let mut err = err;
-                    let mut buf = [0u8; 512];
+                    let mut buf = [0u8; 4096];
                     let mut text = String::new();
                     loop {
                         match err.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 text.push_str(&String::from_utf8_lossy(&buf[..n]));
-                                // ffplay prints "  1.23 M-A: ..." lines.
-                                for token in text.split_whitespace() {
-                                    if let Ok(v) = token.parse::<f64>() {
-                                        if (0.0..=86400.0).contains(&v) {
-                                            let mut g = state.lock().unwrap();
-                                            if v + offset >= g.0 - 1.0 {
-                                                g.0 = v + offset;
-                                            }
-                                        }
-                                        break;
+                                // Status segments are \r-separated.
+                                // r300fix3: parse ONLY status
+                                // segments (parse_ffplay_position)
+                                // — the old first-float-in-stream
+                                // parse latched onto the banner
+                                // version ("ffplay version 9.1")
+                                // and froze the timeline at 9.1 s.
+                                // Position is absolute media time
+                                // (ffplay -ss included); no offset.
+                                let mut latest = None;
+                                for seg in text.split(['\r', '\n']) {
+                                    if let Some(v) = parse_ffplay_position(seg) {
+                                        latest = Some(v);
                                     }
                                 }
-                                if text.len() > 4096 {
-                                    text.drain(..2048);
+                                if let Some(v) = latest {
+                                    let mut g = state.lock().unwrap();
+                                    g.0 = if dur > 0.0 { v.min(dur) } else { v };
+                                }
+                                if text.len() > 8192 {
+                                    let tail = text.split(['\r', '\n'])
+                                        .last().unwrap_or("").to_string();
+                                    text = tail;
                                 }
                             }
                         }
                     }
                 });
             }
+        }
+        if child.is_none() {
+            // Honest backend failure, not a fake Playing.
+            self.playing = None;
+            self.playing_idx = None;
+            self.play_paused = false;
+            self.status = "Could not start ffplay \u{2014} install ffmpeg to play recordings".into();
+            println!("VOICEMEMOS_PLAY_FAILED name={}", memo.name);
+            return;
         }
         self.playing = child;
         self.playing_idx = Some(i);
@@ -1418,21 +1604,62 @@ impl Memos {
             memo.name, self.play_speed, at_secs);
     }
 
-    /// Click on the waveform (outside trim mode) seeks playback.
-    fn wave_seek(&mut self, x: i32, y: i32) -> bool {
-        if self.trim_mode || self.peaks.is_empty() {
+    /// r300fix3 timeline press/drag (outside trim
+    /// mode): press on the waveform OR the time bar
+    /// starts a scrub preview; motion drags it;
+    /// release commits. Works without PCM peaks (the
+    /// bar is always painted). Returns true when the
+    /// point is on the timeline.
+    fn timeline_pointer(&mut self, x: i32, y: i32, press: bool) -> bool {
+        if self.trim_mode {
             return false;
         }
         let Some(i) = self.selected else { return false };
-        let wy = self.h - 104;
-        if x < 24 || x > self.w - 24 || y < wy + 14 || y > wy + 66 {
+        let Some(memo) = self.memos.get(i) else { return false };
+        if !(memo.dur.is_finite() && memo.dur > 0.0) {
             return false;
         }
-        let Some(memo) = self.memos.get(i) else { return false };
-        let frac = ((x - 24) as f64 / (self.w - 48) as f64).clamp(0.0, 1.0);
-        let at = frac * memo.dur;
+        let wy = self.h - 104;
+        if press {
+            // Waveform band through the time-bar labels.
+            if x < 16 || x > self.w - 16 || y < wy + 14 || y > wy + 78 {
+                return false;
+            }
+        } else if self.seek_drag.is_none() {
+            return false;
+        }
+        let frac = seek_frac_at_x(x, self.w);
+        if self.seek_drag.map(|f| (f - frac).abs() > 0.0005).unwrap_or(true) {
+            self.seek_drag = Some(frac);
+            println!("VOICEMEMOS_SEEK_DRAG frac={:.3} at={:.2}",
+                frac, seek_time_at_x(x, self.w, memo.dur));
+            self.draw();
+        }
+        true
+    }
+
+    /// Release after a timeline press/drag: commit the
+    /// seek. ffplay cannot seek in place, so playback
+    /// restarts at the offset (honest restart); a
+    /// paused memo stays paused at the new position.
+    fn timeline_release(&mut self) -> bool {
+        let Some(frac) = self.seek_drag.take() else { return false };
+        let Some(i) = self.selected else { return false };
+        let Some(memo) = self.memos.get(i).cloned() else { return false };
+        let at = seek_commit_time(frac, memo.dur);
+        let was_paused = self.playing.is_some()
+            && self.playing_idx == Some(i) && self.play_paused;
         println!("VOICEMEMOS_SEEK frac={:.3} at={:.2}", frac, at);
         self.start_play(i, at);
+        if was_paused {
+            if let Some(c) = &self.playing {
+                let _ = Command::new("kill")
+                    .args(["-STOP", &c.id().to_string()]).status();
+            }
+            self.play_paused = true;
+            self.status = format!("Paused at {} / {}",
+                fmt_dur(at), fmt_dur(memo.dur));
+        }
         self.draw();
         true
     }
@@ -1999,6 +2226,7 @@ fn main() {
         trim_start: 0.0,
         trim_end: 1.0,
         trim_drag: None,
+        seek_drag: None,
         status: String::new(),
         menu,
         clip,
@@ -2151,6 +2379,9 @@ fn main() {
                 if app.trim_drag.is_some() {
                     app.trim_pointer(e.event_x as i32, e.event_y as i32, false);
                 }
+                if app.seek_drag.is_some() {
+                    app.timeline_pointer(e.event_x as i32, e.event_y as i32, false);
+                }
                 app.tracker.apply_cursor(&app.conn, app.win, &app.hits, &app.theme.theme);
             }
             Event::ButtonRelease(e) => {
@@ -2166,6 +2397,10 @@ fn main() {
                 if e.detail == 1 && app.trim_drag.take().is_some() {
                     println!("VOICEMEMOS_TRIM_SELECT start={:.3} end={:.3}", app.trim_start, app.trim_end);
                     app.draw();
+                }
+                if e.detail == 1 {
+                    // Timeline click/drag commit.
+                    app.timeline_release();
                 }
             }
             Event::ButtonPress(e) => {
@@ -2207,8 +2442,8 @@ fn main() {
                 } else if e.detail == 1 {
                     if app.trim_pointer(e.event_x as i32, e.event_y as i32, true) {
                         // waveform trim handle grab
-                    } else if app.wave_seek(e.event_x as i32, e.event_y as i32) {
-                        // waveform click seek
+                    } else if app.timeline_pointer(e.event_x as i32, e.event_y as i32, true) {
+                        // waveform/time-bar scrub (commit on release)
                     } else if let Some(action) = app.hits.at(e.event_x as i32, e.event_y as i32) {
                         app.act(&action);
                     } else {
@@ -2236,6 +2471,63 @@ mod tests {
         assert_eq!(fmt_dur(65.0), "1:05");
         assert_eq!(speed_filter(f64::NAN), None);
         assert!(waveform_peaks(std::path::Path::new("/nonexistent.wav"), 0).is_empty());
+    }
+
+    #[test]
+    fn seek_fraction_and_time_math() {
+        // Track span 24..736 at the default 760 width.
+        assert_eq!(seek_frac_at_x(24, 760), 0.0);
+        assert_eq!(seek_frac_at_x(736, 760), 1.0);
+        assert_eq!(seek_frac_at_x(380, 760), 0.5);
+        // Dragging past either end clamps, never wraps.
+        assert_eq!(seek_frac_at_x(-100, 760), 0.0);
+        assert_eq!(seek_frac_at_x(5000, 760), 1.0);
+        // Narrow/tiny windows stay finite.
+        assert_eq!(seek_frac_at_x(24, 48), 0.0);
+        assert!(seek_frac_at_x(100, 20).is_finite());
+        assert_eq!(seek_time_at_x(380, 760, 65.0), 32.5);
+        assert_eq!(seek_time_at_x(736, 760, 65.0), 65.0);
+        assert_eq!(seek_time_at_x(380, 760, 0.0), 0.0);
+        assert_eq!(seek_time_at_x(380, 760, f64::NAN), 0.0);
+        // Commit clamp: end seeks just before the end
+        // so ffplay does not exit instantly; short
+        // memos clamp to 0, never negative.
+        assert_eq!(seek_commit_time(1.0, 65.0), 64.75);
+        assert_eq!(seek_commit_time(0.5, 65.0), 32.5);
+        assert_eq!(seek_commit_time(0.0, 65.0), 0.0);
+        assert_eq!(seek_commit_time(1.0, 0.1), 0.0);
+        assert_eq!(seek_commit_time(f64::NAN, 65.0), 0.0);
+        // Time-bar band clears bars and status line.
+        let (track_y, labels_y) = timeline_geom();
+        let m = markhor_theme::Metrics::default();
+        let (bars_top, area_h, _) = wave_geom(&m);
+        assert!(bars_top + area_h < track_y);
+        assert!(track_y + 4 <= labels_y && labels_y < 80);
+    }
+
+    #[test]
+    fn ffplay_position_parser_rejects_banner() {
+        // The r300fix3 root cause: the old parser took
+        // the first float in the stream — the banner
+        // version — and froze the timeline at 9.1 s.
+        assert_eq!(parse_ffplay_position(
+            "ffplay version 9.1 Copyright (c) 2003-2026"), None);
+        assert_eq!(parse_ffplay_position(
+            "  built with gcc 13 (Ubuntu 13.3.0)"), None);
+        assert_eq!(parse_ffplay_position(
+            "  Duration: 00:00:06.00, bitrate: 705 kb/s"), None);
+        assert_eq!(parse_ffplay_position(
+            "  Stream #0:0: Audio: pcm_s16le, 44100 Hz"), None);
+        // Pre-clock nan status is not a position.
+        assert_eq!(parse_ffplay_position(
+            "    nan M-A:    nan fd=   0 aq=  208KB vq=    0KB"), None);
+        // Real status segments, incl. after -ss (the
+        // value is already absolute media time).
+        assert_eq!(parse_ffplay_position(
+            "   1.95 M-A:  0.000 fd=   0 aq=  208KB vq=    0KB"), Some(1.95));
+        assert_eq!(parse_ffplay_position(
+            "  32.50 M-A: -0.000 fd=   0 aq=    0KB"), Some(32.5));
+        assert_eq!(parse_ffplay_position(""), None);
     }
 
     #[test]
@@ -2392,12 +2684,12 @@ mod tests {
         // at default text, clear at font_size
         // 17 / small 15.
         assert_eq!(dur_dy(&m), 24);
-        assert_eq!(wave_geom(&m), (22, 36, 66));
+        assert_eq!(wave_geom(&m), (22, 30, 66));
         let mut big = m.clone();
         big.font_size = 17.0;
         big.small_font_size = 15.0;
         assert_eq!(dur_dy(&big), 34); // S13-222 real line separation
-        assert_eq!(wave_geom(&big), (25, 33, 60));
+        assert_eq!(wave_geom(&big), (25, 27, 60));
         // Invariant sweep: empty box inside the
         // window and centred, every neighbour
         // inside, no negative widths, text

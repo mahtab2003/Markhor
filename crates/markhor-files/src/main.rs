@@ -1351,7 +1351,7 @@ fn icon_name_for(entry: &Entry) -> &'static str {
 }
 
 /// Same mapping by path alone (sidebar pinned files used
-/// to paint the generic "file" for everything).
+/// to paint one generic page for everything).
 fn icon_name_for_path(path: &Path, is_dir: bool) -> &'static str {
     if is_dir {
         return folder_icon_for_path(path);
@@ -1409,8 +1409,8 @@ fn icon_name_for_path(path: &Path, is_dir: bool) -> &'static str {
         "torrent" => "application-x-bittorrent",
         // Documents / office / books. ODF kinds get their
         // proper pack icons (verified in WhiteSur+MacTahoe):
-        // .odg was unmapped and fell to the generic tall
-        // "file" page, .odt/.ods/.odp wore the generic
+        // .odg was unmapped and fell to the generic
+        // page, .odt/.ods/.odp wore the generic
         // office page instead of their own type icon.
         "pdf" => "application-pdf",
         "odt" | "ott" => "libreoffice-oasis-text",
@@ -1455,7 +1455,13 @@ fn icon_name_for_path(path: &Path, is_dir: bool) -> &'static str {
         "bin" | "run" | "elf" | "so" | "dll" | "dylib" => {
             "application-x-executable"
         }
-        _ => "file",
+        // r300fix3: unknown kinds wear the theme's
+        // generic document icon (WhiteSur/MacTahoe
+        // text-x-generic), not the legacy "file" tall
+        // page PNG the owner called stretched. When a
+        // user theme lacks text-x-generic, IconCache
+        // redirects through its generic chain.
+        _ => "text-x-generic",
     }
 }
 
@@ -4667,30 +4673,16 @@ impl Files {
             fill_rect(&ctx, 0.0, 0.0, iw as f64, ih as f64, t.colors.c(&t.colors.background));
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
             let is_dir = path.is_dir();
-            let icon_name = if is_dir {
-                "folder".to_string()
-            } else {
-                match path.extension().map(|x| x.to_string_lossy().to_lowercase()).as_deref() {
-                    Some("png") | Some("jpg") | Some("jpeg") => "image".to_string(),
-                    Some("txt") | Some("md") => "text".to_string(),
-                    Some("pdf") => "application-pdf".to_string(),
-                    _ => "file".to_string(),
-                }
-            };
-            if let Some(s) = self.icons.lookup(&icon_name).cloned() {
-                // R183: contain-fit both axes — width-only
-                // scale let a tall document icon overflow
-                // the 48px slot into the name/kind lines.
-                let (ix, iy, iw2, _ih2) = markhor_render::contain_rect(
-                    s.width() as f64, s.height() as f64, 20.0, 18.0, 48.0, 48.0);
-                let scale = iw2 / s.width().max(1) as f64;
-                ctx.save().unwrap();
-                ctx.translate(ix, iy);
-                ctx.scale(scale, scale);
-                let _ = ctx.set_source_surface(&s, 0.0, 0.0);
-                let _ = ctx.paint();
-                ctx.restore().unwrap();
-            }
+            // r300fix3: same type-icon mapping as the
+            // grid/list (the old private table sent
+            // everything unknown to the stretched legacy
+            // "file" page and images to bare "image").
+            let icon_name = icon_name_for_path(&path, is_dir).to_string();
+            // Square contain-fit slot through IconCache:
+            // a themed icon missing from the user's pack
+            // redirects to the theme generic instead of
+            // painting nothing (or a stretched page).
+            self.icons.draw_icon(&ctx, &icon_name, &name, 20.0, 18.0, 48.0);
             markhor_render::draw_text_box(&ctx, 84.0, 24.0, 336.0, &m.font_family, m.heading_font_size, markhor_render::Weight::Bold, t.colors.c(&t.colors.text), &name, false);
             let mime = mime_of(&path);
             let kind = if is_dir { "Folder".to_string() } else { friendly_kind(&mime) };
@@ -5791,9 +5783,9 @@ impl Files {
         } else if e.is_dir {
             self.icons.draw_icon(ctx, icon_name_for(e), &e.name, x, y, box_px);
         } else {
-            // File-type icons are portrait pages; the shared
-            // area-cap scale grows them to 98% of the slot
-            // height, so PDF/ODG read tall beside folders.
+            // File-type icons are portrait pages; even
+            // contain-capped they read tall beside
+            // folders at full slot size.
             // Contain them in a 90% slot, bottom-aligned with
             // the folder baseline, uniform scale (no stretch).
             let (dx, dy, size) = file_icon_slot(box_px);
@@ -10644,7 +10636,7 @@ impl Files {
                     if let Some(img) = thumb {
                         draw_thumbnail_rect(ctx, &img, (bx + 32) as f64, body_y as f64, (bw - 64) as f64, body_h as f64);
                     } else {
-                        self.icons.draw_icon(ctx, "image", &e.name, (bx + bw / 2 - 64) as f64, (body_y + body_h / 2 - 64) as f64, 128.0);
+                        self.icons.draw_icon(ctx, "image-x-generic", &e.name, (bx + bw / 2 - 64) as f64, (body_y + body_h / 2 - 64) as f64, 128.0);
                     }
                 } else {
                     // Text (and PDF via pdftotext when
@@ -14093,7 +14085,7 @@ mod tests {
             ("font.ttf", "font-x-generic"),
             ("image.iso", "application-x-cd-image"),
             ("notes.txt", "text-x-generic"),
-            ("mystery.qqq", "file"),
+            ("mystery.qqq", "text-x-generic"),
         ] {
             let e = Entry { name: name.into(), path: PathBuf::from(format!("/a/{name}")), is_dir: false, size: 1, mtime: 0 };
             assert_eq!(icon_name_for(&e), want, "{name}");

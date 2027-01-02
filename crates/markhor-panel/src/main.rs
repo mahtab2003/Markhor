@@ -284,21 +284,39 @@ fn draw_wifi_icon(ctx: &cairo::Context, x: f64, y: f64, lit: u8, col: Rgba) {
 
 /// Spotlight magnifier geometry (pure): lens centre +
 /// radius and the handle endpoints, for a slot centred
-/// at (cx, cy). The ink bounding box is centred on the
-/// slot — the generic lucide:search glyph (thin 1.3 px
-/// stroke at bar size, small lens) read as an odd
-/// generic search icon, not the macOS Spotlight mark
-/// (owner item 6, panel only).
+/// at (cx, cy). Panel only (owner r300fix3 item 5: the
+/// previous mark still read as an immature generic
+/// search/Q — measured ink 14x13 in the 25 px bar, a
+/// big empty lens (outer Ø12.8, 2.0 stroke) with a thin
+/// 4.6 px tail, next to the 14x15 Control Hub mark).
+/// The mature macOS proportions at bar size: a smaller
+/// lens with a BOLD ring (centreline r 5.0, 2.4 stroke
+/// => outer Ø12.4, clear inner Ø7.6) and a SHORT THICK
+/// handle (2.8 wide, ~5.2 px of visible length past the
+/// ring) leaving the lens at exactly 45 degrees from
+/// the ring's centreline, so ring and handle merge with
+/// no notch or gap. Ink bbox 14.3x14.3 — the same ink
+/// weight/extent as the neighbouring panel glyphs
+/// (Wi-Fi 1.9 stroke, Control Hub pills, 16 px lucide
+/// status glyphs) — optically centred on the slot: the
+/// lens sits up-left by half the bbox asymmetry.
+const SPOT_RING_W: f64 = 2.4;
+const SPOT_HANDLE_W: f64 = 2.8;
 fn spotlight_geom(cx: f64, cy: f64) -> (f64, f64, f64, f64, f64, f64, f64) {
-    // Lens r 5.4 + 2.0 stroke; handle at 45 degrees.
-    // Total ink span along the diagonal: lens edge to
-    // handle tip; shift the lens up-left by half the
-    // handle's projection so the bbox centres on (cx, cy).
-    let r = 5.4;
-    let (lx, ly) = (cx - 0.84, cy - 0.84);
+    let r = 5.0;
+    // Handle tip centre 10.0 from the lens centre along
+    // the 45-degree diagonal; its round cap reaches
+    // 10.0 + SPOT_HANDLE_W/2. Bbox half-extents from the
+    // lens centre: left/top r + ring/2 = 6.2, right/
+    // bottom (10.0 + handle/2 * cos45) projected = 8.06.
+    // Shift the lens up-left by (8.06 - 6.2) / 2 = 0.93
+    // so the ink bbox centres exactly on (cx, cy).
+    let (lx, ly) = (cx - 0.93, cy - 0.93);
     let d = std::f64::consts::FRAC_1_SQRT_2;
-    let (hx1, hy1) = (lx + (r + 0.6) * d, ly + (r + 0.6) * d);
-    let (hx2, hy2) = (lx + (r + 4.6) * d, ly + (r + 4.6) * d);
+    // Start ON the ring centreline (hidden inside the
+    // bold ring), end at the tip centre.
+    let (hx1, hy1) = (lx + r * d, ly + r * d);
+    let (hx2, hy2) = (lx + 10.0 * d, ly + 10.0 * d);
     (lx, ly, r, hx1, hy1, hx2, hy2)
 }
 
@@ -306,12 +324,15 @@ fn draw_spotlight_icon(ctx: &cairo::Context, cx: f64, cy: f64, col: Rgba) {
     let (lx, ly, r, hx1, hy1, hx2, hy2) = spotlight_geom(cx, cy);
     ctx.save().unwrap();
     markhor_render::set(ctx, col);
-    ctx.set_line_width(2.0);
     ctx.set_line_cap(cairo::LineCap::Round);
-    ctx.arc(lx, ly, r, 0.0, std::f64::consts::TAU);
-    let _ = ctx.stroke();
+    // Handle first, ring over its root: one merged mark,
+    // no seam where the handle meets the lens.
+    ctx.set_line_width(SPOT_HANDLE_W);
     ctx.move_to(hx1, hy1);
     ctx.line_to(hx2, hy2);
+    let _ = ctx.stroke();
+    ctx.set_line_width(SPOT_RING_W);
+    ctx.arc(lx, ly, r, 0.0, std::f64::consts::TAU);
     let _ = ctx.stroke();
     ctx.restore().unwrap();
 }
@@ -4499,14 +4520,33 @@ mod tests {
 
     #[test]
     fn spotlight_ink_bbox_centred_on_slot() {
-        let (lx, ly, r, _x1, _y1, hx2, hy2) = spotlight_geom(100.0, 50.0);
-        // Ink bbox: lens left/top (minus stroke) to handle tip.
-        let (min_x, max_x) = (lx - r - 1.0, hx2 + 1.0);
-        let (min_y, max_y) = (ly - r - 1.0, hy2 + 1.0);
-        assert!(((min_x + max_x) / 2.0 - 100.0).abs() < 0.6,
+        let (lx, ly, r, hx1, hy1, hx2, hy2) = spotlight_geom(100.0, 50.0);
+        // Ink bbox: lens left/top (minus half the ring
+        // stroke) to the handle tip cap's projection.
+        let cap = SPOT_HANDLE_W / 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let (min_x, max_x) = (lx - r - SPOT_RING_W / 2.0, hx2 + cap);
+        let (min_y, max_y) = (ly - r - SPOT_RING_W / 2.0, hy2 + cap);
+        assert!(((min_x + max_x) / 2.0 - 100.0).abs() < 0.05,
             "bbox x centre {}", (min_x + max_x) / 2.0);
-        assert!(((min_y + max_y) / 2.0 - 50.0).abs() < 0.6,
+        assert!(((min_y + max_y) / 2.0 - 50.0).abs() < 0.05,
             "bbox y centre {}", (min_y + max_y) / 2.0);
+        // Square ink extent matching the neighbouring
+        // 16 px panel glyphs' weight (14.3 px), bold ring
+        // and a short thick handle at exactly 45 degrees
+        // whose root sits on the ring centreline.
+        assert!(((max_x - min_x) - (max_y - min_y)).abs() < 0.05);
+        assert!((max_x - min_x) > 14.0 && (max_x - min_x) < 14.6,
+            "ink extent {}", max_x - min_x);
+        assert!(SPOT_RING_W >= 2.3 && SPOT_HANDLE_W > SPOT_RING_W);
+        assert!(((hx2 - hx1) - (hy2 - hy1)).abs() < 1e-9, "handle not at 45 degrees");
+        let root = ((hx1 - lx).powi(2) + (hy1 - ly).powi(2)).sqrt();
+        assert!((root - r).abs() < 1e-9, "handle root off ring centreline: {root}");
+        // Visible handle past the ring's outer edge is
+        // short (~5.2 px), not a generic-search tail.
+        let tip = ((hx2 - lx).powi(2) + (hy2 - ly).powi(2)).sqrt()
+            + SPOT_HANDLE_W / 2.0;
+        let visible = tip - (r + SPOT_RING_W / 2.0);
+        assert!(visible > 4.8 && visible < 5.6, "visible handle {visible}");
     }
 
     #[test]

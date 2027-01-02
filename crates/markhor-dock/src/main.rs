@@ -47,20 +47,56 @@ fn kb_step(separators: &[bool], cur: Option<usize>, delta: i32) -> Option<usize>
 /// Pure Dock geometry (v0.0.31): given per-item slot widths
 /// (icon size, or SEP_SLOT_W for separators), the dock padding
 /// and inter-slot gap, returns (total bar width, slot x/width
-/// list in bar coordinates). The card is drawn at
-/// (CARD_INSET, 2) with width total-2*CARD_INSET, and the
-/// first/last slots sit exactly `padding` inside the card on
-/// BOTH sides. The old total (2*padding + slots + gaps, first
-/// slot at CARD_INSET+padding) left the last slot — Trash —
-/// flush against the card's right edge (0 px inset vs 8 px on
-/// the left), which read as Trash crowding the separator.
-/// End padding inside the card. With magnification on,
-/// the edge icons grow to ~1.6x and the resting 8 px
-/// (CARD_INSET + dock_padding) read as clipped/not-inside
-/// against the card's rounded corners (owner r300
-/// verdict); macOS keeps a generous end inset. Pure.
-fn dock_end_padding(padding: i32, magnification: bool) -> i32 {
-    padding.max(0) + if magnification { 7 } else { 0 }
+/// list in bar coordinates). The card fills the bar
+/// (0, 0, total, height) in EVERY state — see dock_card_y_h —
+/// so the first/last slots sit exactly
+/// CARD_INSET + `padding` inside the card on BOTH sides.
+///
+/// r300fix3 (owner photo: "Dock square uneven"): the end
+/// inset used to depend on compositor AND magnification
+/// state, because comp-on drew the card inset (4, 2,
+/// total-8, height-8) inside the bar while comp-off filled
+/// it, and magnification added +7 end padding. Measured at
+/// the defaults (icon 48, padding 4): end inset 4 / 11 /
+/// 8 / 15 px and icon top gap 2 / 2 / 7 / 7 px across
+/// (comp-on, comp-off) x (mag off, mag on) — cramped
+/// square ends on the real (comp-on) desktop, empty end
+/// caps comp-off with magnification, and the top gap never
+/// matching either. One structure now: the shadow margin
+/// (mg/headroom in map_rect) already surrounds the bar, so
+/// the card needs no second inset; end inset is a constant
+/// CARD_INSET + dock_end_padding = 10 px at defaults and
+/// the icon top gap 8 px (dock_height), whatever the
+/// compositor/magnification state. A magnified edge icon's
+/// slot grows with the card, so its inset stays 10 px and
+/// its art inset inside the slot grows — no clipping.
+/// Pure; magnification kept in the signature for callers.
+fn dock_end_padding(padding: i32, _magnification: bool) -> i32 {
+    padding.max(0) + 2
+}
+
+/// Bar thickness (card height — the card fills the bar).
+/// Sized from the icon+dot group so the resting icon top
+/// gap matches the end inset's scale at any padding:
+/// group = base + dot row less its 2 px, plus
+/// 2*(padding+2) of breathing room; dock_icon_top's
+/// downward bias then gives top gap padding+4 (8 px at
+/// defaults) and bottom group gap padding (4 px), the
+/// same in comp-on and comp-off. The old height
+/// (base + 2*padding + dot) squeezed the comp-on card to
+/// height-8, leaving a 2 px top gap. Pure.
+fn dock_height(base: i32, padding: i32, dot_row: i32) -> i32 {
+    base + (dot_row - 2).max(0) + 2 * (padding.max(0) + 2)
+}
+
+/// Corner radius actually drawn/shaped: the user's
+/// dock_radius token, clamped to half the card thickness
+/// so fill, stroke, shadow and BOUNDING shape always
+/// agree on the same rounded ends (a token past half the
+/// thickness shaped pill ends but painted square-ish
+/// corners past the shape). Pure.
+fn dock_card_radius(token: f64, height: i32) -> f64 {
+    token.max(0.0).min(height.max(0) as f64 / 2.0)
 }
 
 fn dock_geometry(padding: i32, gap: i32, widths: &[i32]) -> (i32, Vec<(i32, i32)>) {
@@ -83,35 +119,35 @@ fn dock_geometry(padding: i32, gap: i32, widths: &[i32]) -> (i32, Vec<(i32, i32)
 /// card: group = base icon + dot row (less the 2 px the
 /// dot itself sits inside that row), top gap == bottom
 /// gap. Magnified icons grow UP from the resting bottom
-/// edge (macOS), so the dot row never moves. Card rect:
-/// comp-off (mg=0) fills the bar (0..height); comp-on it
-/// insets (2..height-6) for the shadow.
-fn dock_card_y_h(height: i32, mg: i32) -> (i32, i32) {
-    if mg == 0 { (0, height) } else { (2, height - 8) }
+/// edge (macOS), so the dot row never moves.
+/// r300fix3: the card fills the bar (0..height) in every
+/// state. Comp-on used to inset it (2..height-6) for the
+/// shadow on top of the mg shadow margin that already
+/// surrounds the bar in map_rect — double-counting that
+/// squeezed the vertical padding (2 px icon top gap) and
+/// made the ends' inset differ from comp-off. `mg` is
+/// kept in the signature for callers; it no longer moves
+/// the card.
+fn dock_card_y_h(height: i32, _mg: i32) -> (i32, i32) {
+    (0, height)
 }
 fn dock_icon_top(height: i32, mg: i32, base: i32, sz: i32, dot_row: i32) -> i32 {
     let (cy, ch) = dock_card_y_h(height, mg);
     let group = base + (dot_row - 2).max(0);
     // v0.0.224 (owner: icons "a bit upward"): the
     // icon+dot GROUP was centred, so the icon mass sat
-    // high with the whole dot row below it (comp-off
-    // icon 48/54: top gap 9, icon-bottom gap 17, dot
-    // bottom gap 10). Bias the resting top down by a
-    // fifth of the dot-row token comp-off (+2 px at
-    // the default 10) and a tenth comp-on (+1 px; the
-    // comp-on dot gap is already only 6). Result
-    // comp-off: top gap 11, icon-bottom gap 15, dot
-    // bottom gap 8; comp-on top gap 6 (rel card),
-    // dot bottom gap 5. Dot derives from this fn, so
-    // dot-to-icon spacing is unchanged; magnified
-    // icons grow up from the new resting bottom
-    // (protrusion shrinks by the bias, headroom
-    // unchanged and still sufficient).
-    let bias = if mg == 0 {
-        (dot_row.max(0) / 5).min(4)
-    } else {
-        (dot_row.max(0) / 10).min(2)
-    };
+    // high with the whole dot row below it. Bias the
+    // resting top down by a fifth of the dot-row token
+    // (+2 px at the default 10). r300fix3: the same bias
+    // in comp-on and comp-off (the card no longer moves
+    // with mg) — at defaults (dock_height 68, group 56)
+    // the resting top gap is 8 px and the bottom group
+    // gap 4 px in every state, against a 10 px end
+    // inset. Dot derives from this fn, so dot-to-icon
+    // spacing is unchanged; magnified icons grow up
+    // from the resting bottom (headroom unchanged and
+    // still sufficient).
+    let bias = (dot_row.max(0) / 5).min(4);
     let resting = cy + ((ch - group) / 2).max(0) + bias;
     // v0.0.211: NO clamp to the card top. A magnified icon
     // grows UP from its resting bottom edge into the window
@@ -2021,7 +2057,7 @@ impl Dock {
             .map(|(i, it)| if it.separator { SEP_SLOT_W } else { self.item_size(i, &widths) })
             .collect();
         let (total, _) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &sizes);
-        let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
+        let height = dock_height(base, m.dock_padding, m.dock_dot_row_height);
         (total, height, widths)
     }
 
@@ -2281,6 +2317,9 @@ impl Dock {
         // card (or halo) PLUS the icon rects, set manually —
         // and the cache is forgotten so a later card-only
         // shape can never cache-hit past it.
+        // One radius for fill/stroke/shadow/shape (clamped
+        // to half the card thickness; see dock_card_radius).
+        let card_radius = dock_card_radius(m.dock_radius, height);
         let bkey = (
             total_w,
             height,
@@ -2288,7 +2327,7 @@ impl Dock {
             head,
             bx,
             settled_hidden,
-            m.dock_radius.round() as i32,
+            card_radius.round() as i32,
             icon_rects.clone(),
         );
         // Manual BOUNDING rects for this geometry (None =
@@ -2301,12 +2340,13 @@ impl Dock {
         } else {
             let mut rects = if mg == 0 {
                 let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
-                rounded_rects(mx, my, mw, mh, m.dock_radius.round() as i32)
+                rounded_rects(mx, my, mw, mh, card_radius.round() as i32)
             } else {
                 let halo = 20;
+                // Card fills the bar; halo grows it evenly.
                 let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height,
-                    4 - halo, 2 - halo, total_w - 8 + 2 * halo, height - 8 + 2 * halo);
-                rounded_rects(mx, my, mw, mh, (m.dock_radius as i32 + halo).max(0))
+                    -halo, -halo, total_w + 2 * halo, height + 2 * halo);
+                rounded_rects(mx, my, mw, mh, (card_radius as i32 + halo).max(0))
             };
             for &(rx, ry, rw, rh) in &icon_rects {
                 let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, rx, ry, rw, rh);
@@ -2342,7 +2382,7 @@ impl Dock {
                 // show the window/desktop beneath, no slab.
                 let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
                 markhor_render::shape_window_rounded_bounding(
-                    &self.conn, self.win, mx, my, mw, mh, m.dock_radius,
+                    &self.conn, self.win, mx, my, mw, mh, card_radius,
                 );
             }
         }
@@ -2529,29 +2569,29 @@ impl Dock {
                     if let Some(p) = &wallpaper {
                         markhor_render::paint_wallpaper_region(ctx, p, sw as i32, sh as i32, x, y, total_w + 2 * mg, height + 2 * mg + head);
                     }
-                    // v0.0.53: comp-off the card fills the window
-                    // opaque; comp-on it insets inside the
-                    // shadow margin. Mapped per edge (26/28).
-                    let (bu, bv, bw, bh) = if mg == 0 {
-                        (0.0, 0.0, total_w as f64, height as f64)
-                    } else {
-                        (4.0, 2.0, (total_w - 8) as f64, (height - 8) as f64)
-                    };
+                    // r300fix3: the card fills the bar in
+                    // every state (the mg/headroom margin in
+                    // map_rect is the shadow room); mapped
+                    // per edge (26/28). The old comp-on
+                    // inset (4, 2, -8, -8) double-counted
+                    // that margin and squeezed the ends/top.
+                    let (bu, bv, bw, bh) =
+                        (0.0, 0.0, total_w as f64, height as f64);
                     let (cx0, cy0, cw0, ch0) = map_rect_f(&pos, mg as f64, head as f64,
                         bx as f64, height as f64, bu, bv, bw, bh);
                     if !reduced && mg > 0 {
-                        markhor_render::draw_shadow(ctx, &m, cx0, cy0, cw0, ch0, m.dock_radius);
+                        markhor_render::draw_shadow(ctx, &m, cx0, cy0, cw0, ch0, card_radius);
                     }
                     let fill = card_fill;
-                    markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, fill);
+                    markhor_render::fill_rounded(ctx, cx0, cy0, cw0, ch0, card_radius, fill);
                     if drop_hover {
                         // S4-017/018: an XDND drag is over the Dock.
-                        markhor_appkit::draw_drop_ring(ctx, cx0, cy0, cw0, ch0, m.dock_radius, &t);
+                        markhor_appkit::draw_drop_ring(ctx, cx0, cy0, cw0, ch0, card_radius, &t);
                     } else {
-                        markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, m.dock_radius, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+                        markhor_render::stroke_rounded(ctx, cx0, cy0, cw0, ch0, card_radius, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
                         // Top inner highlight: the glass edge
                         // that separates card from wallpaper.
-                        markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, (m.dock_radius - 1.0).max(0.0),
+                        markhor_render::stroke_rounded(ctx, cx0 + 1.0, cy0 + 1.0, cw0 - 2.0, ch0 - 2.0, (card_radius - 1.0).max(0.0),
                             markhor_theme::Rgba(1.0, 1.0, 1.0, if t.mode == "light" { 0.35 } else { 0.10 }), 1.0);
                     }
                     return;
@@ -2674,7 +2714,7 @@ impl Dock {
             } else {
                 let (mx, my, mw, mh) = map_rect(&pos, mg, head, bx, height, 0, 0, total_w, height);
                 markhor_render::shape_window_rounded_bounding(
-                    &self.conn, self.win, mx, my, mw, mh, m.dock_radius,
+                    &self.conn, self.win, mx, my, mw, mh, card_radius,
                 );
             }
             let _ = self.conn.flush();
@@ -2804,7 +2844,7 @@ impl Dock {
         let base = self.base_icon();
         let widths: Vec<i32> = self.items.iter().map(|i| if i.separator { SEP_SLOT_W } else { base }).collect();
         let (total, slots) = dock_geometry(dock_end_padding(m.dock_padding, self.cfg.magnification), m.dock_gap, &widths);
-        let height = base + m.dock_padding * 2 + m.dock_dot_row_height;
+        let height = dock_height(base, m.dock_padding, m.dock_dot_row_height);
         let mg = self.margin();
         // Resting icon rect per edge (shown position even
         // while auto-hidden: genie aims where the dock lives).
@@ -3035,7 +3075,7 @@ impl Dock {
         let tw = tw.min(max_tw);
         let (tw2, th2) = markhor_appkit::tooltip_geom(tw, &m);
         let (w, h) = (tw2.ceil() as i32, th2.ceil() as i32);
-        let thick = self.base_icon() + m.dock_padding * 2 + m.dock_dot_row_height;
+        let thick = dock_height(self.base_icon(), m.dock_padding, m.dock_dot_row_height);
         let edge = m.spacing_xs.max(0);
         let gap = m.spacing_sm.max(0);
         // The label must clear the MAGNIFIED icon, not
@@ -5138,18 +5178,20 @@ mod tests {
         // Icon+dot group must centre: top gap ==
         // bottom gap within 1 px, comp-off and
         // comp-on, across icon sizes/paddings.
-        for &(base, padding, dot) in &[(48, 8, 10), (64, 8, 10), (36, 6, 10), (72, 10, 12)] {
-            let height = base + 2 * padding + dot;
+        for &(base, padding, dot) in &[(48, 4, 10), (48, 8, 10), (64, 8, 10), (36, 6, 10), (72, 10, 12)] {
+            let height = dock_height(base, padding, dot);
             for mg in [0, 34] {
                 let (cy, ch) = dock_card_y_h(height, mg);
                 let top = dock_icon_top(height, mg, base, base, dot);
                 let group_bottom = top + base + (dot - 2);
                 let top_gap = top - cy;
                 let bottom_gap = (cy + ch) - group_bottom;
-                // v0.0.224: deliberate downward bias
-                // (dot/5 comp-off, dot/10 comp-on), so
-                // top_gap exceeds bottom_gap by 2*bias.
-                let bias = if mg == 0 { (dot / 5).min(4) } else { (dot / 10).min(2) };
+                // v0.0.224 downward bias (dot/5), the same
+                // comp-on and comp-off since r300fix3, so
+                // top_gap exceeds bottom_gap by 2*bias and
+                // neither gap depends on mg.
+                let bias = (dot / 5).min(4);
+                assert_eq!(dock_card_y_h(height, mg), (0, height));
                 assert!((top_gap - bottom_gap - 2 * bias).abs() <= 1,
                     "base={base} mg={mg} top_gap={top_gap} bottom_gap={bottom_gap} bias={bias}");
                 // Magnified grows up from resting bottom,
@@ -5162,44 +5204,42 @@ mod tests {
                 assert!(dy > (top + base) as f64 && dy < (cy + ch) as f64);
             }
         }
-        // Exact defaults comp-off: card 0..74, icon
-        // 11..59 (was 9..57), dot centre 64 (was 62),
-        // group gaps 11/7. Icon 54: card 0..80, top
-        // 11, icon bottom 65, dot centre 70.
-        assert_eq!(dock_icon_top(74, 0, 48, 48, 10), 11);
-        assert_eq!(dock_dot_y(74, 0, 48, 10), 64.0);
-        assert_eq!(dock_icon_top(80, 0, 54, 54, 10), 11);
-        assert_eq!(dock_dot_y(80, 0, 54, 10), 70.0);
-        // Comp-on (mg>0): card 2..68 at icon 48, top
-        // 8 (rel card 6, was 5), dot centre 61.
-        assert_eq!(dock_icon_top(74, 34, 48, 48, 10), 8);
-        assert_eq!(dock_dot_y(74, 34, 48, 10), 61.0);
+        // Exact theme defaults (icon 48, padding 4,
+        // dot 10): card 0..68, icon top gap 8, bottom
+        // group gap 4, dot centre 61 — IDENTICAL comp-on
+        // and comp-off (was top gap 2 comp-on / 7
+        // comp-off on a 66/58 px card: the uneven ends).
+        assert_eq!(dock_height(48, 4, 10), 68);
+        for mg in [0, 34] {
+            assert_eq!(dock_icon_top(68, mg, 48, 48, 10), 8);
+            assert_eq!(dock_dot_y(68, mg, 48, 10), 61.0);
+        }
     }
 
     #[test]
     fn magnification_headroom_and_icon_top() {
         // Owner case: icon 54, magnification 0.5, spacing_sm
-        // 8 comp-off. Headroom = ceil(54*0.5)+8 = 35; card
-        // height 54+16+10 = 80, resting top 9, magnified
-        // size 81, top 11+54-81 = -16 (above the card,
-        // inside the headroom; v0.0.224 bias moved the
-        // resting bottom 63 -> 65), bottom pinned at
-        // the resting bottom — never clipped at the
+        // 8. Headroom = ceil(54*0.5)+8+4 = 39; card height
+        // dock_height(54, 8, 10) = 82, resting top 12,
+        // magnified size 81, top 12+54-81 = -15 (above the
+        // card, inside the headroom), bottom pinned at the
+        // resting bottom — never clipped at the
         // card/screen bottom.
         assert_eq!(dock_headroom(54, true, 0.5, 8), 39); // R52 +4 shadow room
         assert_eq!(dock_headroom(54, false, 0.5, 8), 0);
         assert_eq!(dock_headroom(48, true, 0.5, 8), 36);
         assert_eq!(dock_headroom(55, true, 0.5, 8), 40); // ceil
-        let (height, base, dot) = (80, 54, 10);
-        assert_eq!(dock_icon_top(height, 0, base, base, dot), 11);
+        let (height, base, dot) = (dock_height(54, 8, 10), 54, 10);
+        assert_eq!(height, 82);
+        assert_eq!(dock_icon_top(height, 0, base, base, dot), 12);
         let mag_top = dock_icon_top(height, 0, base, 81, dot);
-        assert_eq!(mag_top, -16);
-        assert_eq!(mag_top + 81, 11 + base);
+        assert_eq!(mag_top, -15);
+        assert_eq!(mag_top + 81, 12 + base);
         assert!(mag_top + dock_headroom(base, true, 0.5, 8) >= 8);
         // Every size/magnification: magnified top fits in
         // headroom above the card (comp-off and comp-on).
         for &(b, pad) in &[(24, 8), (48, 8), (54, 8), (96, 8)] {
-            let h = b + 2 * pad + dot;
+            let h = dock_height(b, pad, dot);
             let head = dock_headroom(b, true, 0.5, 8);
             let sz = b + (b as f64 * 0.5).ceil() as i32;
             for mg in [0, 68] {
@@ -5236,13 +5276,24 @@ mod tests {
         assert!(bounce_should_end(1200, 600, true));
         assert!(!bounce_should_end(3000, 600, false));
         assert!(bounce_should_end(3601, 600, false));
-        // Magnification end inset keeps edge icons inside
-        // the card; resting geometry unchanged when off.
-        assert_eq!(dock_end_padding(4, false), 4);
-        assert_eq!(dock_end_padding(4, true), 11);
-        let (total, slots) = dock_geometry(dock_end_padding(4, true), 4, &[77, 48]);
-        assert_eq!(slots[0].0, CARD_INSET + 11);
-        assert_eq!(total - (slots[1].0 + slots[1].1), CARD_INSET + 11);
+        // r300fix3: ONE end inset in every state — the
+        // card fills the bar, so the slot inset inside it
+        // is CARD_INSET + dock_end_padding = 10 px at
+        // defaults, magnification on or off (was 4/11
+        // comp-on and 8/15 comp-off). Equal at both ends,
+        // resting and magnified alike.
+        assert_eq!(dock_end_padding(4, false), 6);
+        assert_eq!(dock_end_padding(4, true), 6);
+        for widths in [&[48, 48][..], &[77, 48][..]] {
+            let (total, slots) = dock_geometry(dock_end_padding(4, true), 4, widths);
+            assert_eq!(slots[0].0, 10);
+            assert_eq!(total - (slots[1].0 + slots[1].1), 10);
+        }
+        // Radius token clamped to half the card thickness
+        // so paint and shape agree on the rounded ends.
+        assert_eq!(dock_card_radius(18.0, 68), 18.0);
+        assert_eq!(dock_card_radius(36.0, 68), 34.0);
+        assert_eq!(dock_card_radius(0.0, 68), 0.0);
         // Shape corners never cut square icon art.
         assert!(icon_shape_radius(81) <= 8);
     }

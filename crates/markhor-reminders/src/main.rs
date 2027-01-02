@@ -619,10 +619,27 @@ impl Filter {
     }
 }
 
+/// r300fix3 (owner: modal too large/stretched): the
+/// sheet is capped at 520 px wide however wide the
+/// window/list pane is, shrinking responsively to an
+/// 8 px margin on narrow windows. The form layout is
+/// measured at this capped width (see
+/// reminders_layout_pw), so fields reflow/stack inside
+/// the sheet instead of stretching with the pane.
+const MODAL_MAX_W: i32 = 520;
+
+/// Form content width inside the capped sheet
+/// (sheet width less the 12 px padding each side).
+fn modal_form_pw(w: i32) -> i32 {
+    (MODAL_MAX_W.min(w - 16) - 24).max(40)
+}
+
 /// Modal sheet geometry: centred in the WHOLE window
-/// (batch C — pane-anchored read as inline). Returns
+/// (batch C — pane-anchored read as inline), width
+/// capped by modal_form_pw. `pw` is that capped form
+/// width, NOT the list-pane width. Returns
 /// (sheet_x, sheet_y, sheet_w, sheet_h, dx, dy) where
-/// (dx, dy) translates the measured pane form layout
+/// (dx, dy) translates the measured form layout
 /// into the sheet; hits are offset back by the same.
 fn modal_sheet_geom(w: i32, h: i32, px: i32, pw: i32, form_h: i32)
     -> (i32, i32, i32, i32, i32, i32) {
@@ -887,6 +904,21 @@ fn reminders_layout(
     needs: &LabelNeeds,
     selected: bool,
 ) -> RemLayout {
+    reminders_layout_pw(m, w, needs, selected, None)
+}
+
+/// reminders_layout with the form width parameterised:
+/// `form_pw` caps the editor form (modal sheet,
+/// r300fix3) while the sidebar geometry still follows
+/// the window. Rows reflow/stack at the capped width
+/// exactly as they do in a narrow pane.
+fn reminders_layout_pw(
+    m: &markhor_theme::Metrics,
+    w: i32,
+    needs: &LabelNeeds,
+    selected: bool,
+    form_pw: Option<i32>,
+) -> RemLayout {
     let gap = m.spacing_sm.max(0);
     // Buttons: measured label + spacing_sm insets (the
     // button label pad yields to spacing_sm, v0.0.160),
@@ -912,7 +944,10 @@ fn reminders_layout(
         .min((w - 248).max(160));
     let tile_w = (sw - 38) / 2;
     let px = sw + m.spacing_xl;
-    let pw = (w - px - m.spacing_xl).max(80);
+    let pw = match form_pw {
+        Some(cap) => cap.max(40),
+        None => (w - px - m.spacing_xl).max(80),
+    };
     // Form rows advance 34 (field_height 28 + 6 gap, the
     // old offsets); stacked rows insert whole advances
     // and the form grows by the same amount.
@@ -1344,6 +1379,21 @@ impl Rem {
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
         self.layout_with(&ctx, m)
+    }
+
+    /// Editor form layout at the capped modal width
+    /// (r300fix3); sidebar fields still follow the
+    /// window, only the form rows use the capped pw.
+    fn layout_capped_with(&self, ctx: &cairo::Context, m: &markhor_theme::Metrics) -> RemLayout {
+        let needs = measure_needs(ctx, m, &self.f_list, &self.status);
+        reminders_layout_pw(m, self.w, &needs, self.selected.is_some(),
+            Some(modal_form_pw(self.w)))
+    }
+
+    fn layout_capped(&self, m: &markhor_theme::Metrics) -> RemLayout {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        self.layout_capped_with(&ctx, m)
     }
 
     fn scrollbar_shown(&self, m: &markhor_theme::Metrics) -> bool {
@@ -1956,6 +2006,16 @@ impl Rem {
                 Bounds::new(sw, (h - 64).max(0), (w - sw).max(0), 64.min(h))
             };
             let ctl = self.ctl_fp(b);
+            // Modal open: fingerprint the capped form
+            // geometry, not the pane's — a resize that
+            // only changes the capped reflow (stacking)
+            // must still repaint the sheet.
+            let (form_pw_fp, form_h_fp) = if editor_open {
+                let fl = self.layout_capped(&m);
+                (fl.pw, fl.form_h)
+            } else {
+                (lay.pw, lay.form_h)
+            };
             let form = (field_fp(&self.f_title), field_fp(&self.f_notes),
                 field_fp(&self.f_tags), field_fp(&self.f_date), field_fp(&self.f_time),
                 field_fp(&self.f_subtask), self.focus,
@@ -1967,7 +2027,7 @@ impl Rem {
                     .str(&form.4).str(&form.5).u64(form.6 as u64)
                     .bool(caret && form.6 != 0 && form.6 != 5)
                     .str(&form.7).str(&form.8).i64(form.9).bool(form.10)
-                    .u64(form.11 as u64).u64(form.12 as u64).str(&form.13).str(&form.14).i32(lay.sw).i32(lay.form_h).i32(lay.pw).bool(editor_open);
+                    .u64(form.11 as u64).u64(form.12 as u64).str(&form.13).str(&form.14).i32(lay.sw).i32(form_h_fp).i32(form_pw_fp).bool(editor_open);
             }));
         }
         if let Some(dlg) = &self.dialog {
@@ -2879,16 +2939,20 @@ impl Rem {
             self.hits.push(0, 0, w, h, "editor:cancel");
             // Batch C (owner: still inline): the sheet is
             // centred in the WHOLE window, not anchored to
-            // the list pane (px/pw) where it read as an
-            // inline card in the list. Header carries
-            // Cancel | title | Save like a proper modal
-            // page; the form fields keep the measured
-            // v0.0.165 layout, translated by (dx, dy) and
-            // hits offset back by the same amounts.
+            // the list pane where it read as an inline
+            // card in the list. r300fix3 (owner: modal
+            // too large/stretched): the sheet is capped
+            // at MODAL_MAX_W and the form is measured at
+            // that capped width (flay), so fields reflow
+            // inside it instead of stretching with the
+            // pane; paint and hits share flay + (dx, dy).
+            // Header carries Cancel | title | Save.
+            let flay = self.layout_capped_with(&ctx, &m);
+            let pw = flay.pw;
             let (sheet_x, sheet_y, sheet_w, sheet_h, dx, dy) =
-                modal_sheet_geom(w, h, px, pw, lay.form_h);
-            let modal_log = format!("modal sheet={},{},{}x{} win={}x{}",
-                sheet_x, sheet_y, sheet_w, sheet_h, w, h);
+                modal_sheet_geom(w, h, px, pw, flay.form_h);
+            let modal_log = format!("modal sheet={},{},{}x{} win={}x{} form_pw={}",
+                sheet_x, sheet_y, sheet_w, sheet_h, w, h, pw);
             if !self.lines_log.contains(&modal_log) {
                 println!("REMINDERS_MODAL {}", modal_log);
                 self.lines_log.push(modal_log);
@@ -2896,12 +2960,12 @@ impl Rem {
             let hits_before = self.hits.list.len();
             ctx.save().unwrap();
             ctx.translate(dx as f64, dy as f64);
-            let fy = h - lay.form_h;
+            let fy = h - flay.form_h;
             // Grouped form card (2026-12-30): the editor
             // reads as one surface, header inside it.
-            markhor_render::draw_shadow(&ctx, &m, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (lay.form_h + 8) as f64, 16.0);
-            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (lay.form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
-            markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 15.5), (pw + 23) as f64, (lay.form_h + 7) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
+            markhor_render::draw_shadow(&ctx, &m, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (flay.form_h + 8) as f64, 16.0);
+            markhor_render::fill_rounded(&ctx, (px - 12) as f64, (fy - 16) as f64, (pw + 24) as f64, (flay.form_h + 8) as f64, 16.0, t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(&ctx, (px as f64 - 11.5), (fy as f64 - 15.5), (pw + 23) as f64, (flay.form_h + 7) as f64, 16.0, t.colors.c(&t.colors.border).with_alpha(0.6), 1.0);
             markhor_render::draw_text_box(
                 &ctx,
                 (px + 92) as f64,
@@ -2948,8 +3012,8 @@ impl Rem {
                 &ctx,
                 &mut self.hits,
                 px,
-                fy + lay.tags_y,
-                lay.tags_w,
+                fy + flay.tags_y,
+                flay.tags_w,
                 &self.f_tags,
                 self.focus == 6,
                 "Tags: #work, #home",
@@ -2967,9 +3031,9 @@ impl Rem {
             markhor_appkit::button(
                 &ctx,
                 &mut self.hits,
-                px + lay.repeat_x,
-                fy + lay.repeat_y,
-                lay.repeat_w,
+                px + flay.repeat_x,
+                fy + flay.repeat_y,
+                flay.repeat_w,
                 repeat_label_btn,
                 self.f_repeat_unit != 0,
                 "cycle:repeat",
@@ -2979,9 +3043,9 @@ impl Rem {
             markhor_appkit::button(
                 &ctx,
                 &mut self.hits,
-                px + lay.every_x,
-                fy + lay.every_y,
-                lay.every_w,
+                px + flay.every_x,
+                fy + flay.every_y,
+                flay.every_w,
                 &format!("Every: {}", self.f_repeat_every),
                 false,
                 "cycle:repeat-every",
@@ -2991,8 +3055,8 @@ impl Rem {
             markhor_render::draw_text_box_vcenter(
                 &ctx,
                 px as f64,
-                (fy + lay.due_y) as f64,
-                (lay.date_x - m.spacing_sm).max(0) as f64,
+                (fy + flay.due_y) as f64,
+                (flay.date_x - m.spacing_sm).max(0) as f64,
                 28.0,
                 &m.font_family,
                 m.font_size,
@@ -3004,9 +3068,9 @@ impl Rem {
             draw_field(
                 &ctx,
                 &mut self.hits,
-                px + lay.date_x,
-                fy + lay.due_y,
-                lay.date_w,
+                px + flay.date_x,
+                fy + flay.due_y,
+                flay.date_w,
                 &self.f_date,
                 self.focus == 3,
                 "YYYY-MM-DD",
@@ -3017,9 +3081,9 @@ impl Rem {
             draw_field(
                 &ctx,
                 &mut self.hits,
-                px + lay.time_x,
-                fy + lay.time_y,
-                lay.time_w,
+                px + flay.time_x,
+                fy + flay.time_y,
+                flay.time_w,
                 &self.f_time,
                 self.focus == 4,
                 "HH:MM",
@@ -3031,18 +3095,18 @@ impl Rem {
             // date/time fields (typed entry still works).
             markhor_appkit::button(
                 &ctx, &mut self.hits,
-                px + lay.date_x + lay.date_w - 26,
-                fy + lay.due_y + 2, 24, "\u{25be}", false,
+                px + flay.date_x + flay.date_w - 26,
+                fy + flay.due_y + 2, 24, "\u{25be}", false,
                 "pick:date", &m, &t);
             markhor_appkit::button(
                 &ctx, &mut self.hits,
-                px + lay.time_x + lay.time_w - 26,
-                fy + lay.time_y + 2, 24, "\u{25be}", false,
+                px + flay.time_x + flay.time_w - 26,
+                fy + flay.time_y + 2, 24, "\u{25be}", false,
                 "pick:time", &m, &t);
             ctx.new_path();
             ctx.arc(
-                (px + lay.dot_cx) as f64,
-                (fy + lay.list_y + 13) as f64,
+                (px + flay.dot_cx) as f64,
+                (fy + flay.list_y + 13) as f64,
                 6.0,
                 0.0,
                 std::f64::consts::TAU,
@@ -3052,9 +3116,9 @@ impl Rem {
             markhor_appkit::button(
                 &ctx,
                 &mut self.hits,
-                px + lay.list_x,
-                fy + lay.list_y,
-                lay.list_w,
+                px + flay.list_x,
+                fy + flay.list_y,
+                flay.list_w,
                 &self.f_list.clone(),
                 false,
                 "cycle:list",
@@ -3066,8 +3130,8 @@ impl Rem {
                 &ctx,
                 &mut self.hits,
                 px,
-                fy + lay.prio_y,
-                lay.prio_w,
+                fy + flay.prio_y,
+                flay.prio_w,
                 prio_label,
                 false,
                 "cycle:priority",
@@ -3077,9 +3141,9 @@ impl Rem {
             markhor_appkit::button(
                 &ctx,
                 &mut self.hits,
-                px + lay.flag_x,
-                fy + lay.flag_y,
-                lay.flag_w,
+                px + flay.flag_x,
+                fy + flay.flag_y,
+                flay.flag_w,
                 if self.f_flagged { "Flagged" } else { "Flag" },
                 self.f_flagged,
                 "toggle:flag",
@@ -3090,8 +3154,8 @@ impl Rem {
                 &ctx,
                 &mut self.hits,
                 px,
-                fy + lay.subtask_y,
-                lay.subtask_field_w,
+                fy + flay.subtask_y,
+                flay.subtask_field_w,
                 &self.f_subtask,
                 self.focus == 7,
                 "Add subtask",
@@ -3104,9 +3168,9 @@ impl Rem {
             markhor_appkit::button_state(
                 &ctx,
                 &mut self.hits,
-                px + lay.subtask_btn_x,
-                fy + lay.subtask_btn_y,
-                lay.subtask_btn_w,
+                px + flay.subtask_btn_x,
+                fy + flay.subtask_btn_y,
+                flay.subtask_btn_w,
                 "Add Subtask",
                 false,
                 "subtask:add",
@@ -3124,8 +3188,8 @@ impl Rem {
                     &ctx,
                     &mut self.hits,
                     px,
-                    fy + lay.add_y,
-                    lay.delete_w.max(96),
+                    fy + flay.add_y,
+                    flay.delete_w.max(96),
                     "Delete",
                     false,
                     "delete",
@@ -3134,13 +3198,13 @@ impl Rem {
                 );
             }
             if !self.status.is_empty() {
-                if lay.status_row {
+                if flay.status_row {
                     // Wrapped status row above Add, sized
                     // by measured line height in the layout.
                     markhor_render::draw_text_multiline(
                         &ctx,
                         px as f64,
-                        (fy + lay.status_y) as f64,
+                        (fy + flay.status_y) as f64,
                         pw as f64,
                         &m.font_family,
                         m.small_font_size,
@@ -3153,9 +3217,9 @@ impl Rem {
                 } else {
                     markhor_render::draw_text_box_vcenter(
                         &ctx,
-                        (px + if self.selected.is_some() { lay.delete_w.max(96) + 12 } else { 0 }) as f64,
-                        (fy + lay.status_y) as f64,
-                        (pw - if self.selected.is_some() { lay.delete_w.max(96) + 12 } else { 0 }).max(0) as f64,
+                        (px + if self.selected.is_some() { flay.delete_w.max(96) + 12 } else { 0 }) as f64,
+                        (fy + flay.status_y) as f64,
+                        (pw - if self.selected.is_some() { flay.delete_w.max(96) + 12 } else { 0 }).max(0) as f64,
                         m.button_height as f64,
                         &m.font_family,
                         m.small_font_size,
@@ -4825,19 +4889,60 @@ mod tests {
 
     #[test]
     fn modal_sheet_centred_in_window_not_list_pane() {
-        // 900x620 window, list pane px=288 pw=588: sheet
-        // must centre on the window (x=132), not sit in
-        // the pane (x=276, the old inline-looking card).
-        let (x, y, sw, sh, dx, dy) = modal_sheet_geom(900, 620, 288, 588, 292);
-        assert_eq!((sw, sh), (612, 316));
+        // r300fix3: sheet capped at 520 however wide the
+        // window is (was pane width + 24 = 612 at 900,
+        // read as stretched), centred in the window.
+        assert_eq!(modal_form_pw(900), 496);
+        assert_eq!(modal_form_pw(1600), 496);
+        let (x, y, sw, sh, dx, dy) =
+            modal_sheet_geom(900, 620, 288, modal_form_pw(900), 292);
+        assert_eq!((sw, sh), (520, 316));
         assert_eq!(x, (900 - sw) / 2);
         assert_eq!(y, (620 - sh) / 2);
         assert!(x < 288, "sheet overlaps sidebar: modal, not pane card");
-        // Hit offset: pane form origin + (dx,dy) = sheet inner origin.
+        // Hit offset: form origin + (dx,dy) = sheet inner origin.
         assert_eq!(288 - 12 + dx, x);
         assert_eq!(620 - 292 - 16 + dy, y);
-        // Narrow window clamps inside with an 8px margin.
-        let (x2, y2, ..) = modal_sheet_geom(480, 400, 200, 256, 292);
-        assert!(x2 >= 8 && y2 >= 8);
+        // Narrow windows shrink responsively to the
+        // 8 px margin, still centred, never past an edge.
+        assert_eq!(modal_form_pw(480), 440);
+        let (x2, y2, sw2, ..) =
+            modal_sheet_geom(480, 400, 200, modal_form_pw(480), 292);
+        assert_eq!((x2, sw2), (8, 464));
+        assert!(y2 >= 8 && x2 + sw2 <= 480 - 8);
+        assert_eq!(modal_form_pw(320), 280);
+        let (x3, _, sw3, ..) =
+            modal_sheet_geom(320, 400, 200, modal_form_pw(320), 292);
+        assert_eq!((x3, sw3), (8, 304));
+    }
+
+    #[test]
+    fn modal_form_reflows_inside_capped_width() {
+        let m = markhor_theme::Metrics::default();
+        // Default text at the 496 cap: every row still
+        // fits on one line, form height unchanged, and
+        // no row ends past the capped width.
+        let l = reminders_layout_pw(&m, 900, &needs_default(), false,
+            Some(modal_form_pw(900)));
+        assert_eq!((l.pw, l.form_h), (496, LIST_FORM_H));
+        assert_eq!(l.tags_w, 496 - 150 - 96 - 16);
+        assert!(l.list_x + l.list_w <= 496);
+        assert!(l.every_x + l.every_w <= 496);
+        assert!(l.subtask_btn_x + l.subtask_btn_w <= 496);
+        assert!(l.min_slack >= 0);
+        // Sidebar geometry is the window's, untouched
+        // by the form cap.
+        assert_eq!((l.sw, l.px), (252, 276));
+        // Large text at the cap: rows stack (form grows)
+        // instead of overflowing the sheet.
+        let big = reminders_layout_pw(&m, 900, &needs_17(), false,
+            Some(modal_form_pw(900)));
+        assert_eq!(big.pw, 496);
+        assert!(big.form_h > LIST_FORM_H);
+        assert!(big.every_x + big.every_w <= 496);
+        assert!(big.list_x + big.list_w <= 496);
+        assert!(big.flag_x + big.flag_w <= 496);
+        assert!(big.subtask_btn_x + big.subtask_btn_w <= 496);
+        assert!(big.min_slack >= 0);
     }
 }

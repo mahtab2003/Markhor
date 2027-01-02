@@ -2147,10 +2147,131 @@ pub mod hw {
             || low.contains("not powered")
             || low.contains("org.bluez.error")
             || low.contains("access denied")
+            || low.contains("accessdenied")
+            || low.contains("notauthorized")
+            || low.contains("not authorized")
+            || low.contains("not authorised")
             || low.contains("permission denied")
+            || low.contains("authentication is required")
+            || low.contains("authentication required")
             || low.contains("invalid argument")
             || low.contains("does not exist")
             || low.contains("no agent")
+    }
+
+    /// Is this refusal a permissions refusal (D-Bus
+    /// policy / polkit / BlueZ NotAuthorized), as
+    /// opposed to a radio state? The spellings matter:
+    /// gdbus prints `org.freedesktop.DBus.Error.
+    /// AccessDenied`, bluetoothctl prints
+    /// `org.bluez.Error.NotAuthorized` or "Access
+    /// denied", polkit prints "Authentication is
+    /// required" — none of the no-space forms matched
+    /// the old "access denied" check, so a permission
+    /// refusal fell through to the generic "service
+    /// refused" sentence with no fix named (owner
+    /// r300fix3: "Bluetooth backend refuses likely
+    /// permissions"). Pure.
+    pub fn bt_is_not_authorized(out: &str) -> bool {
+        let low = out.to_lowercase();
+        low.contains("notauthorized")
+            || low.contains("not authorized")
+            || low.contains("not authorised")
+            || low.contains("accessdenied")
+            || low.contains("access denied")
+            || low.contains("permission denied")
+            || low.contains("operation not permitted")
+            || low.contains("authentication is required")
+            || low.contains("authentication required")
+            || low.contains("policykit")
+            || low.contains("polkit")
+    }
+
+    /// Does a group list (`id -Gn` / `groups` output,
+    /// space-separated) include the `bluetooth` group?
+    /// On Debian the BlueZ D-Bus policy grants adapter
+    /// control to that group; without it bluetoothctl
+    /// can list devices but power/pair are refused.
+    /// Pure.
+    pub fn bt_groups_include_bluetooth(groups: &str) -> bool {
+        groups.split_whitespace().any(|g| g == "bluetooth")
+    }
+
+    /// The exact fix for a permission refusal, given
+    /// whether the account is in the `bluetooth`
+    /// group (None = could not be read). Names the
+    /// command an administrator runs and the re-login
+    /// group membership needs; never raw error names.
+    /// Pure.
+    pub fn bt_permission_advice(in_group: Option<bool>,
+                                user: &str) -> String {
+        let who = if user.trim().is_empty() {
+            "your account".to_string()
+        } else {
+            format!("the account '{}'", user.trim())
+        };
+        match in_group {
+            Some(false) => format!(
+                "the system refused permission — {} is not \
+                 in the 'bluetooth' group, which BlueZ \
+                 requires to control the adapter. An \
+                 administrator can fix it with: sudo \
+                 usermod -aG bluetooth {} — then log out \
+                 and back in (or restart) and try again",
+                who,
+                if user.trim().is_empty() { "<user>" }
+                else { user.trim() }),
+            Some(true) => format!(
+                "the system refused permission even though \
+                 {} is in the 'bluetooth' group — group \
+                 membership only applies from login, so log \
+                 out and back in (or restart); if it still \
+                 refuses, restart the Bluetooth service \
+                 (sudo systemctl restart bluetooth)",
+                who),
+            None => "the system refused permission — BlueZ \
+                 usually requires the account to be in the \
+                 'bluetooth' group. An administrator can \
+                 add it with: sudo usermod -aG bluetooth \
+                 <user> — then log out and back in (or \
+                 restart) and try again".to_string(),
+        }
+    }
+
+    /// bt_error_human with the permission branch
+    /// resolved against the account's real group
+    /// membership. Pure.
+    pub fn bt_error_human_ctx(what: &str, out: &str,
+                              in_group: Option<bool>,
+                              user: &str) -> String {
+        if bt_is_not_authorized(out) {
+            return format!("{} could not be completed — {}.",
+                what, bt_permission_advice(in_group, user));
+        }
+        bt_error_human(what, out)
+    }
+
+    /// Live permission context: current account name
+    /// and whether its session groups include
+    /// `bluetooth` (`id -Gn` reads the session's real
+    /// groups, so a just-added membership that has
+    /// not been picked up by a re-login correctly
+    /// reads as absent).
+    fn bt_permission_context() -> (Option<bool>, String) {
+        let user = std::env::var("USER").unwrap_or_default();
+        let groups = run("id", &["-Gn"]).ok();
+        (groups.as_deref().map(bt_groups_include_bluetooth), user)
+    }
+
+    /// Humanise a bt failure, resolving a permission
+    /// refusal against the live account/groups.
+    fn bt_humanize(what: &str, out: &str) -> String {
+        if bt_is_not_authorized(out) {
+            let (in_group, user) = bt_permission_context();
+            bt_error_human_ctx(what, out, in_group, &user)
+        } else {
+            bt_error_human(what, out)
+        }
     }
 
     /// One bluetoothctl command with output checked;
@@ -2175,13 +2296,16 @@ pub mod hw {
         {
             "the radio is blocked — turn off airplane mode, \
              then try again"
-        } else if low.contains("permission")
-            || low.contains("access denied")
-            || low.contains("not authorized")
-            || low.contains("not authorised")
+        } else if bt_is_not_authorized(out)
+            || low.contains("permission")
         {
-            "the system would not allow it — airplane mode or \
-             a system policy may be blocking Bluetooth"
+            // No live context here; bt_humanize resolves
+            // the group-specific fix. This fallback still
+            // names the group, never a vague policy.
+            "the system refused permission — BlueZ usually \
+             requires the account to be in the 'bluetooth' \
+             group (sudo usermod -aG bluetooth <user>), \
+             then log out and back in and try again"
         } else if low.contains("notready")
             || low.contains("not ready")
             || low.contains("not powered")
@@ -2214,10 +2338,10 @@ pub mod hw {
     fn bt_run(what: &str, args: &[&str]) -> Result<String, String> {
         match run("bluetoothctl", args) {
             Ok(out) if bt_output_failed(&out) => {
-                Err(bt_error_human(what, &out))
+                Err(bt_humanize(what, &out))
             }
             Ok(out) => Ok(out),
-            Err(e) => Err(bt_error_human(what, &e)),
+            Err(e) => Err(bt_humanize(what, &e)),
         }
     }
 
@@ -2245,12 +2369,12 @@ pub mod hw {
                     String::from_utf8_lossy(&o.stderr));
                 let out = out.trim().to_string();
                 if bt_output_failed(&out) {
-                    Err(bt_error_human(what, &out))
+                    Err(bt_humanize(what, &out))
                 } else {
                     Ok(out)
                 }
             }
-            Err(e) => Err(bt_error_human(what, &e.to_string())),
+            Err(e) => Err(bt_humanize(what, &e.to_string())),
         }
     }
 
@@ -2344,12 +2468,24 @@ pub mod hw {
                 return Err(bt_error_human(what, "hard blocked"));
             }
             if soft {
-                let _ = run("rfkill", &["unblock", "bluetooth"]);
+                // Unblock as the user is the legitimate
+                // path; capture WHY it refused instead of
+                // discarding it — a permission refusal
+                // here (rfkill device owned by root /
+                // policy) is a different fix from
+                // airplane mode.
+                let unblock_err = run("rfkill",
+                    &["unblock", "bluetooth"]).err();
                 let (still_soft, still_hard) = bt_rfkill_blocked();
                 if still_hard {
                     return Err(bt_error_human(what, "hard blocked"));
                 }
                 if still_soft {
+                    if let Some(e) = unblock_err.as_deref()
+                        .filter(|e| bt_is_not_authorized(e))
+                    {
+                        return Err(bt_humanize(what, e));
+                    }
                     return Err(format!(
                         "{} could not be completed — the radio \
                          is blocked and the system would not \
@@ -2371,10 +2507,22 @@ pub mod hw {
             .map(|mut d| d.next().is_some())
             .unwrap_or(false);
         let mut last_err: Option<String> = None;
+        // A permission refusal is the actionable
+        // diagnosis; a later generic failure from
+        // another path must not overwrite it.
+        let mut auth_err: Option<String> = None;
+        let mut note_err = |e: String,
+                            last: &mut Option<String>,
+                            auth: &mut Option<String>| {
+            if e.contains("refused permission") {
+                *auth = Some(e.clone());
+            }
+            *last = Some(e);
+        };
         for adapter in &adapters {
             match bt_session(what, &bt_power_script(adapter, on)) {
                 Ok(_) => {}
-                Err(e) => last_err = Some(e),
+                Err(e) => note_err(e, &mut last_err, &mut auth_err),
             }
             // Power-up is asynchronous on real radios.
             for _ in 0..5 {
@@ -2390,7 +2538,7 @@ pub mod hw {
         // when `list` was empty but sysfs has an hci).
         match bt_run(what, &["power", if on { "on" } else { "off" }]) {
             Ok(_) => {}
-            Err(e) => last_err = Some(e),
+            Err(e) => note_err(e, &mut last_err, &mut auth_err),
         }
         if bt_any_powered(&adapters, on) {
             return Ok(if on { "Bluetooth on".into() }
@@ -2408,13 +2556,21 @@ pub mod hw {
             hcis.sort();
             for hci in &hcis {
                 let path = format!("/org/bluez/{}", hci);
-                let _ = run("gdbus", &[
+                // Capture the D-Bus refusal: this is the
+                // path that prints AccessDenied /
+                // NotAuthorized when the account lacks
+                // the bluetooth group, and discarding it
+                // left only a generic "refused" (r300fix3).
+                if let Err(e) = run("gdbus", &[
                     "call", "--system", "--dest", "org.bluez",
                     "--object-path", &path,
                     "--method", "org.freedesktop.DBus.Properties.Set",
                     "org.bluez.Adapter1", "Powered",
                     if on { "<true>" } else { "<false>" },
-                ]);
+                ]) {
+                    note_err(bt_humanize(what, &e),
+                        &mut last_err, &mut auth_err);
+                }
             }
             for _ in 0..5 {
                 if bt_any_powered(&adapters, on) {
@@ -2425,7 +2581,7 @@ pub mod hw {
                     std::time::Duration::from_millis(200));
             }
         }
-        Err(last_err.unwrap_or_else(|| bt_error_human(what,
+        Err(auth_err.or(last_err).unwrap_or_else(|| bt_error_human(what,
             if adapters.is_empty() && !sysfs_present {
                 "no controller"
             } else if on { "blocked" } else { "failed to" })))
@@ -4194,6 +4350,45 @@ mod tests {
         let e = hw::bt_error_human("Turning Bluetooth on",
             "Failed: Access denied");
         assert!(!e.contains("Access denied"), "{e}");
+        // r300fix3 permissions: the no-space D-Bus /
+        // BlueZ / polkit spellings are detected, map to
+        // the exact group fix, and never leak raw names.
+        for raw in [
+            "Failed to set power on: org.bluez.Error.NotAuthorized",
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Connection is not allowed",
+            "Authentication is required to change Bluetooth state",
+            "rfkill: cannot open /dev/rfkill: Permission denied",
+        ] {
+            assert!(hw::bt_is_not_authorized(raw), "{raw}");
+            assert!(hw::bt_output_failed(raw), "{raw}");
+            let e = hw::bt_error_human_ctx("Turning Bluetooth on",
+                raw, Some(false), "alex");
+            assert!(e.contains("usermod -aG bluetooth alex"), "{e}");
+            assert!(e.contains("log out"), "{e}");
+            assert!(!e.contains("org.bluez"), "{e}");
+            assert!(!e.contains("AccessDenied"), "{e}");
+            assert!(!e.contains("NotAuthorized"), "{e}");
+        }
+        // Already in the group: re-login / service
+        // restart is the fix, not another usermod.
+        let e = hw::bt_error_human_ctx("Turning Bluetooth on",
+            "org.bluez.Error.NotAuthorized", Some(true), "alex");
+        assert!(e.contains("log out and back in"), "{e}");
+        assert!(e.contains("systemctl restart bluetooth"), "{e}");
+        assert!(!e.contains("usermod"), "{e}");
+        // Unknown membership still names the group fix.
+        let e = hw::bt_error_human_ctx("Turning Bluetooth on",
+            "AccessDenied", None, "");
+        assert!(e.contains("usermod -aG bluetooth"), "{e}");
+        // Non-permission failures keep their own mapping.
+        assert!(!hw::bt_is_not_authorized(
+            "Failed to set power on: org.bluez.Error.Blocked"));
+        assert!(hw::bt_groups_include_bluetooth(
+            "alex sudo audio bluetooth plugdev"));
+        assert!(!hw::bt_groups_include_bluetooth(
+            "alex sudo audio plugdev"));
+        assert!(!hw::bt_groups_include_bluetooth(
+            "alex bluetoothx"));
         assert!(hw::is_mac_like("41:42:0A:11:22:33"));
         assert!(hw::is_mac_like("41-42-0A-11-22-33"));
         assert!(hw::is_mac_like("41420A112233"));

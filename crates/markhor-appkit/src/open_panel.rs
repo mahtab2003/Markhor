@@ -60,24 +60,36 @@ pub struct PanelSpec {
 /// the panel painted a "TXT" letter tile although the
 /// pack ships real mime icons). First that resolves wins.
 pub fn mime_icon_candidates(ext: &str) -> &'static [&'static str] {
+    // r300fix3: proper theme mimetype names first (the
+    // old table asked for application-zip/text-plain,
+    // which WhiteSur/MacTahoe do not ship, so .zip/.txt
+    // fell to a custom stretched page tile). A name a
+    // user theme lacks redirects in IconCache to that
+    // theme's generic for the kind.
     match ext {
-        "txt" | "md" | "log" | "text" => &["text-plain", "text", "accessories-text-editor"],
-        "pdf" => &["application-pdf"],
+        "txt" | "md" | "log" | "text" => &["text-x-generic", "text-plain"],
+        "pdf" => &["application-pdf", "text-x-generic"],
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" =>
-            &["image-x-generic", "image", "photos"],
-        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" | "aac" => &["audio-x-generic", "application-audio", "audio", "music"],
-        "mp4" | "mkv" | "webm" | "mov" | "avi" => &["video-x-generic", "video"],
-        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "iso" =>
-            &["application-zip", "package-x-generic", "archive"],
-        "html" | "htm" => &["text-html", "text"],
+            &["image-x-generic", "image"],
+        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" | "aac" =>
+            &["audio-x-generic"],
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => &["video-x-generic"],
+        "zip" => &["application-x-zip", "application-x-archive"],
+        "tar" | "gz" | "xz" | "7z" | "rar" =>
+            &["application-x-archive", "package-x-generic"],
+        "iso" | "dmg" | "img" => &["application-x-cd-image"],
+        "html" | "htm" => &["text-html", "text-x-generic"],
         "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "sh" | "toml"
-        | "json" | "css" => &["text-x-script", "text", "accessories-text-editor"],
-        "doc" | "docx" | "odt" | "rtf" =>
-            &["application-vnd.oasis.opendocument.text", "text"],
-        "xls" | "xlsx" | "ods" | "csv" =>
-            &["application-vnd.oasis.opendocument.spreadsheet", "text"],
-        "appimage" | "deb" | "rpm" | "" => &["application-x-executable", "package-x-generic", "text-x-generic"],
-        _ => &["text-x-generic", "text"],
+        | "json" | "css" => &["text-x-generic"],
+        "doc" | "docx" | "odt" | "rtf" => &["x-office-document"],
+        "xls" | "xlsx" | "ods" | "csv" => &["x-office-spreadsheet"],
+        "ppt" | "pptx" | "odp" => &["x-office-presentation"],
+        "deb" => &["application-x-deb", "package-x-generic"],
+        "rpm" => &["application-x-rpm", "package-x-generic"],
+        "appimage" => &["application-vnd.appimage",
+                         "application-x-executable"],
+        "" => &["text-x-generic"],
+        _ => &["text-x-generic", "unknown"],
     }
 }
 
@@ -1432,11 +1444,19 @@ impl OpenPanel {
                             .with_alpha(0.35),
                     );
                 }
+                // r300fix3: offsets from place_row_geom
+                // (line-height derived, fits the row);
+                // path home-folded + middle-truncated to
+                // the sidebar width so it can neither
+                // overlap the next label nor hide its
+                // distinguishing tail behind an ellipsis.
+                let (_, label_dy, path_dy) = place_row_geom(m);
+                let text_w = (geom.sidebar.2 - 2 * m.spacing_md).max(0) as f64;
                 markhor_render::draw_text_box(
                     ctx,
                     (geom.sidebar.0 + m.spacing_md) as f64,
-                    (r.1 + 3) as f64,
-                    (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                    (r.1 + label_dy) as f64,
+                    text_w,
                     &m.font_family,
                     m.font_size,
                     markhor_render::Weight::Normal,
@@ -1444,16 +1464,23 @@ impl OpenPanel {
                     &place.label,
                     false,
                 );
+                let path_text = truncate_middle(
+                    &display_path(&place.path),
+                    text_w,
+                    &|txt| markhor_render::text_size(
+                        ctx, &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Normal, txt).0,
+                );
                 markhor_render::draw_text_box(
                     ctx,
                     (geom.sidebar.0 + m.spacing_md) as f64,
-                    (r.1 + 3 + m.list_row_height.max(18)) as f64,
-                    (geom.sidebar.2 - 2 * m.spacing_md) as f64,
+                    (r.1 + path_dy) as f64,
+                    text_w,
                     &m.font_family,
                     m.small_font_size,
                     markhor_render::Weight::Normal,
                     t.colors.c(&t.colors.text_secondary),
-                    &place.path.to_string_lossy(),
+                    &path_text,
                     false,
                 );
             }
@@ -1703,8 +1730,9 @@ impl OpenPanel {
     fn place_rows(&self, geom: &Geom, m: &Metrics)
         -> Vec<(Rect, Option<usize>)>
     {
-        let head_h = m.list_row_height.max(20);
-        let row_h = m.sidebar_row_height.max(24) + 14;
+        let head_h = (markhor_render::line_height(m, m.small_font_size).ceil() as i32
+            + 2 * m.spacing_xs.max(4)).max(20);
+        let (row_h, _, _) = place_row_geom(m);
         let mut out = Vec::new();
         let mut y = geom.sidebar.1 + m.spacing_xs;
         let mut section = "";
@@ -1818,50 +1846,37 @@ impl OpenPanel {
         m: &Metrics,
         t: &Theme,
     ) {
-        if entry.is_dir {
-            // R53: proper pack folder icon first (owner:
-            // file-open modal icons ugly — hand-drawn glyph).
-            {
-                let icons = self.icons.get_or_insert_with(||
-                    markhor_render::IconCache::new(&t.icon_theme));
-                for cand in ["folder", "inode-directory", "folder-open"] {
-                    if icons.lookup(cand).is_some() {
-                        let size = (r.2.min(r.3)) as f64;
-                        let _ = ctx.save();
-                        if dim < 1.0 { ctx.push_group(); }
-                        icons.draw_icon(ctx, cand, "",
-                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
-                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
-                        if dim < 1.0 {
-                            let _ = ctx.pop_group_to_source();
-                            let _ = ctx.paint_with_alpha(dim);
-                        }
-                        let _ = ctx.restore();
-                        return;
-                    }
-                }
+        // r300fix3: every non-thumbnail visual is the
+        // THEME icon in a square contain-fit slot centred
+        // in the (often wide) thumb box. The old custom
+        // fallbacks — a hand-drawn folder glyph and a
+        // generic page tile with the extension as text —
+        // filled the whole rect, so in grid/preview they
+        // stretched wide and in list rows squashed flat.
+        // A themed name missing from the user's pack
+        // redirects inside IconCache to that theme's
+        // generic for the kind (inode-directory/folder,
+        // text-x-generic, ...); no custom tile remains.
+        let draw_square = |icons: &mut markhor_render::IconCache,
+                           ctx: &cairo::Context, name: &str| {
+            let size = (r.2.min(r.3)).max(1) as f64;
+            let x = r.0 as f64 + (r.2 as f64 - size) / 2.0;
+            let y = r.1 as f64 + (r.3 as f64 - size) / 2.0;
+            let _ = ctx.save();
+            if dim < 1.0 {
+                ctx.push_group();
+                icons.draw_icon(ctx, name, "", x, y, size);
+                let _ = ctx.pop_group_to_source();
+                let _ = ctx.paint_with_alpha(dim);
+            } else {
+                icons.draw_icon(ctx, name, "", x, y, size);
             }
-            // Folder glyph fallback: tab + body, accent-tinted.
-            let col = t.colors.c(&t.colors.accent).with_alpha(0.75 * dim);
-            let tab_w = (r.2 as f64 * 0.45).min(36.0);
-            markhor_render::fill_rounded(
-                ctx,
-                r.0 as f64,
-                r.1 as f64,
-                tab_w,
-                (r.3 as f64 * 0.35).max(6.0),
-                m.radius_xs,
-                col,
-            );
-            markhor_render::fill_rounded(
-                ctx,
-                r.0 as f64,
-                r.1 as f64 + r.3 as f64 * 0.22,
-                r.2 as f64,
-                r.3 as f64 * 0.78,
-                m.radius_sm,
-                col,
-            );
+            let _ = ctx.restore();
+        };
+        if entry.is_dir {
+            let icons = self.icons.get_or_insert_with(||
+                markhor_render::IconCache::new(&t.icon_theme));
+            draw_square(icons, ctx, "folder");
             return;
         }
         if markhor_theme::wallpaper::is_image_name(&entry.name) {
@@ -1887,74 +1902,19 @@ impl OpenPanel {
                 }
             }
         }
-        // S16-014: real pack mime icon before any page tile.
-        {
-            let ext = entry.path.extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let icons = self.icons.get_or_insert_with(||
-                markhor_render::IconCache::new(&t.icon_theme));
-            for cand in mime_icon_candidates(&ext) {
-                if icons.lookup(cand).is_some() {
-                    let size = (r.2.min(r.3)) as f64;
-                    let _ = ctx.save();
-                    if dim < 1.0 {
-                        ctx.push_group();
-                        icons.draw_icon(ctx, cand, "",
-                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
-                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
-                        let _ = ctx.pop_group_to_source();
-                        let _ = ctx.paint_with_alpha(dim);
-                    } else {
-                        icons.draw_icon(ctx, cand, "",
-                            r.0 as f64 + (r.2 as f64 - size) / 2.0,
-                            r.1 as f64 + (r.3 as f64 - size) / 2.0, size);
-                    }
-                    let _ = ctx.restore();
-                    return;
-                }
-            }
-        }
-        // Generic file page.
-        markhor_render::fill_rounded(
-            ctx,
-            r.0 as f64,
-            r.1 as f64,
-            r.2 as f64,
-            r.3 as f64,
-            m.radius_sm,
-            t.colors.c(&t.colors.background).with_alpha(dim),
-        );
-        markhor_render::stroke_rounded(
-            ctx,
-            r.0 as f64,
-            r.1 as f64,
-            r.2 as f64,
-            r.3 as f64,
-            m.radius_sm,
-            t.colors.c(&t.colors.border).with_alpha(dim),
-            1.0,
-        );
-        let ext = entry
-            .path
-            .extension()
-            .map(|e| e.to_string_lossy().to_uppercase())
+        let ext = entry.path.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if !ext.is_empty() {
-            markhor_render::draw_text_box_vcenter(
-                ctx,
-                r.0 as f64,
-                r.1 as f64,
-                r.2 as f64,
-                r.3 as f64,
-                &m.font_family,
-                m.small_font_size,
-                markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text_secondary).with_alpha(dim),
-                &ext,
-                true,
-            );
-        }
+        let icons = self.icons.get_or_insert_with(||
+            markhor_render::IconCache::new(&t.icon_theme));
+        // First candidate that resolves; if none does,
+        // draw the first anyway so IconCache redirects
+        // to the theme generic for its kind.
+        let cands = mime_icon_candidates(&ext);
+        let name = cands.iter().copied()
+            .find(|cand| icons.lookup(cand).is_some())
+            .unwrap_or(cands[0]);
+        draw_square(icons, ctx, name);
     }
 
     fn paint_preview(&mut self, ctx: &cairo::Context, pr: Rect, m: &Metrics, t: &Theme) {
@@ -2018,38 +1978,122 @@ impl OpenPanel {
                 true,
             );
         };
-        line(ctx, y, &entry.name, true);
-        y += m.list_row_height;
+        // r300fix3: line advance from the actual line
+        // height + a spacing gap (not list_row_height,
+        // which could crowd/overlap lines when tokens
+        // diverge), path home-folded + middle-truncated
+        // to the pane, and no line paints past the
+        // preview's bottom padding.
+        let line_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32;
+        let advance = line_h + m.spacing_sm.max(4);
+        let bottom = pr.1 + pr.3 - pad;
+        let put = |y: &mut i32, text: &str, bold: bool| {
+            if *y + line_h <= bottom {
+                line(ctx, *y, text, bold);
+            }
+            *y += advance;
+        };
+        put(&mut y, &entry.name, true);
         // r100fix1: where this actually lives.
-        line(ctx, y, &entry.path.to_string_lossy(), false);
-        y += m.list_row_height;
+        let path_text = truncate_middle(
+            &display_path(&entry.path),
+            (pr.2 - 2 * pad).max(0) as f64,
+            &|txt| markhor_render::text_size(
+                ctx, &m.font_family, m.small_font_size,
+                markhor_render::Weight::Normal, txt).0,
+        );
+        put(&mut y, &path_text, false);
         if entry.is_dir {
-            line(ctx, y, "Folder", false);
-            y += m.list_row_height;
+            put(&mut y, "Folder", false);
         } else {
             if let Some((w, h)) = markhor_render::image_dimensions(&entry.path) {
-                line(ctx, y, &format!("{} pixels", markhor_core::fmt_dimensions(w.max(0) as u64, h.max(0) as u64)), false);
-                y += m.list_row_height;
+                put(&mut y, &format!("{} pixels",
+                    markhor_core::fmt_dimensions(w.max(0) as u64, h.max(0) as u64)), false);
             }
-            line(
-                ctx,
-                y,
-                &markhor_core::names::fmt_storage_bytes(entry.size),
-                false,
-            );
-            y += m.list_row_height;
+            put(&mut y,
+                &markhor_core::names::fmt_storage_bytes(entry.size), false);
         }
         if let Some(ts) = entry.modified {
             let days = ts.div_euclid(86400);
             let date = crate::civil_from_days(days);
-            line(
-                ctx,
-                y,
+            put(&mut y,
                 &format!("Modified {:04}-{:02}-{:02}", date.y, date.m, date.d),
-                false,
-            );
+                false);
         }
     }
+}
+
+/// Two-line sidebar place geometry (r300fix3, owner
+/// photo: the path under each place label overlapped
+/// the next label). Row height and both line offsets
+/// derive from the actual line heights, shared by
+/// paint and press through place_rows: label ink,
+/// a 2 px gap, path ink, and padding all fit inside
+/// the row at any font/metric combination — the old
+/// fixed sidebar_row_height+14 row with the path at
+/// +3+list_row_height overflowed its row whenever
+/// those tokens diverged. Returns (row_h, label_dy,
+/// path_dy); the painted rect is row_h-2 (inter-row
+/// gap), and both lines end above it.
+/// Pure.
+fn place_row_geom(m: &Metrics) -> (i32, i32, i32) {
+    let label_h = markhor_render::line_height(m, m.font_size).ceil() as i32;
+    let path_h = markhor_render::line_height(m, m.small_font_size).ceil() as i32;
+    let pad_y = m.spacing_xs.max(4);
+    let gap = 2;
+    let content_h = pad_y + label_h + gap + path_h + pad_y;
+    // A roomier sidebar token still wins, with the
+    // two-line block centred in the extra space.
+    let row_h = content_h.max(m.sidebar_row_height.max(24) + 14);
+    let top = (row_h - 2 - content_h).max(0) / 2;
+    (row_h, top + pad_y, top + pad_y + label_h + gap)
+}
+
+/// Path as shown in the sidebar/preview: home folded
+/// to `~` so the distinguishing tail survives.
+fn display_path(path: &Path) -> String {
+    let h = home();
+    match path.strip_prefix(&h) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy()),
+        Err(_) => path.to_string_lossy().to_string(),
+    }
+}
+
+/// Middle-truncate `text` to `max_w` (measured by
+/// `measure`), keeping the head and — more of — the
+/// tail: a path ellipsised at the end hides exactly
+/// the folder name the user is checking, which is
+/// how sidebar paths read as overlapping labels.
+/// Pure given the measure.
+fn truncate_middle(
+    text: &str,
+    max_w: f64,
+    measure: &dyn Fn(&str) -> f64,
+) -> String {
+    if max_w <= 0.0 || measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let build = |keep: usize| -> String {
+        let head = keep * 2 / 5;
+        let tail = keep - head;
+        let mut out: String = chars[..head].iter().collect();
+        out.push('\u{2026}');
+        out.extend(chars[chars.len() - tail..].iter());
+        out
+    };
+    // Largest keep that fits (monotone in keep).
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if measure(&build(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
 }
 
 fn crumb_label(path: &Path) -> String {
@@ -2086,6 +2130,49 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panel.poll();
+    }
+
+    #[test]
+    fn place_rows_path_never_overlaps_next_label() {
+        // r300fix3 owner photo: sidebar path overlapped
+        // the next place label. At defaults and at
+        // divergent font/row tokens, both lines fit
+        // inside the painted row with a gap between
+        // them and clearance before the next row.
+        for (font, small, sidebar, list) in [
+            (11.0, 10.0, 32, 30),
+            (15.0, 13.0, 24, 40),
+            (20.0, 18.0, 24, 24),
+            (11.0, 10.0, 64, 18),
+        ] {
+            let mut m = Metrics::default();
+            m.font_size = font;
+            m.small_font_size = small;
+            m.sidebar_row_height = sidebar;
+            m.list_row_height = list;
+            let (row_h, label_dy, path_dy) = place_row_geom(&m);
+            let label_h = markhor_render::line_height(&m, font).ceil() as i32;
+            let path_h = markhor_render::line_height(&m, small).ceil() as i32;
+            assert!(label_dy + label_h < path_dy,
+                "label/path overlap font={font}");
+            assert!(path_dy + path_h <= row_h - 2,
+                "path escapes row font={font} sidebar={sidebar}: {} > {}",
+                path_dy + path_h, row_h - 2);
+            // Next row's label starts a full row later.
+            assert!(path_dy + path_h < row_h + label_dy);
+        }
+        // Middle truncation keeps the tail (the folder
+        // being checked) and fits the measured width.
+        let measure = |t: &str| t.chars().count() as f64 * 6.0;
+        let out = truncate_middle("~/very/long/path/to/Videos", 90.0, &measure);
+        assert!(measure(&out) <= 90.0, "{out}");
+        assert!(out.ends_with("Videos"), "{out}");
+        assert!(out.contains('\u{2026}'), "{out}");
+        assert_eq!(truncate_middle("~/Videos", 900.0, &measure), "~/Videos");
+        // Mime candidates ask for names the packs ship.
+        assert_eq!(mime_icon_candidates("zip")[0], "application-x-zip");
+        assert_eq!(mime_icon_candidates("deb")[0], "application-x-deb");
+        assert_eq!(mime_icon_candidates("qqq")[0], "text-x-generic");
     }
 
     #[test]

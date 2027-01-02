@@ -703,6 +703,55 @@ fn page_glyph(id: &str) -> Option<&'static str> {
     })
 }
 
+/// Sidebar/nav tile fill with a contrast floor
+/// (owner r300fix3: sidebar icons washed out — the
+/// Appearance tile was #1c1c1e on a near-black
+/// sidebar, General/Printers mid-grey). In dark mode
+/// a tile whose luminance is under the floor is
+/// lifted toward white until it separates from the
+/// sidebar; saturated tiles keep their colour.
+/// Pure.
+fn tile_fill_contrast(hex: &str, dark: bool) -> Rgba {
+    let c = Rgba::rgb(hex);
+    if !dark { return c; }
+    let lum = 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2;
+    let floor = 0.34;
+    if lum >= floor { return c; }
+    let k = ((floor - lum) / (1.0 - lum).max(0.01)).clamp(0.0, 0.85);
+    Rgba(c.0 + (1.0 - c.0) * k, c.1 + (1.0 - c.1) * k,
+         c.2 + (1.0 - c.2) * k, 1.0)
+}
+
+/// Human label for a home directory — never the raw
+/// path (owner r300fix3: Privacy/Users showed raw
+/// /home paths, cut off at the card edge). The
+/// standard /home/<user> reads "Home folder"; any
+/// other location reads by its folder name. Pure.
+fn human_home_label(home: &str, user: &str) -> String {
+    let h = home.trim().trim_end_matches('/');
+    if h.is_empty() { return "Home folder".into(); }
+    if h == format!("/home/{}", user) || h == "/root" {
+        return "Home folder".into();
+    }
+    match h.rsplit('/').next() {
+        Some(base) if !base.is_empty()
+            && base != "home" && base != user =>
+            format!("Home folder ({})", base),
+        _ => "Home folder".into(),
+    }
+}
+
+/// Human value for a sharing-service state string
+/// from the snapshot ("on (ssh)" / "off" / "unknown
+/// (no systemd)") — no daemon names in the UI. Pure.
+fn service_state_human(state: &str) -> String {
+    let s = state.trim();
+    if s.starts_with("on") { "On".into() }
+    else if s.starts_with("off") { "Off".into() }
+    else if s.starts_with("reading") { "Reading…".into() }
+    else { "Not available".into() }
+}
+
 /// Phase 2 (§4.2): macOS System Settings order.
 /// (id, label, tile colour, parent) — parent = Some(..)
 /// folds the page under that sidebar section as a
@@ -731,7 +780,7 @@ const PAGES: &[(&str, &str, &str, Option<&str>)] = &[
     ("accessibility", "Accessibility", "#0a84ff", None),
     ("motion", "Motion & Animation", "#ff9f0a", Some("accessibility")),
     ("scrolling", "Scrolling & Pagination", "#64d2ff", Some("accessibility")),
-    ("appearance", "Appearance", "#1c1c1e", None),
+    ("appearance", "Appearance", "#636366", None),
     ("theme-editor", "Theme Editor", "#ff6482", Some("appearance")),
     ("desktop-dock", "Desktop & Dock", "#5e5ce6", None),
     ("panel-items", "Menu Bar", "#ff9500", Some("desktop-dock")),
@@ -3996,7 +4045,9 @@ fn parse_admin_users(group_text: &str) -> Vec<String> {
 
 /// Friendly user row: full name primary,
 /// "Administrator/Standard · username" secondary.
-/// Pure.
+/// Pure. (Row paint now composes title/subtitle
+/// directly; kept under test.)
+#[cfg_attr(not(test), allow(dead_code))]
 fn user_friendly_label(u: &UserRow, admins: &[String], cur: &str) -> String {
     let primary = if u.gecos.trim().is_empty() {
         u.name.clone()
@@ -8114,7 +8165,14 @@ impl Settings {
                     row.icon_x + 16.0
                 } else { row.icon_x };
                 let icon_y = row.bubble_y + (row.bubble_h - tile) / 2.0;
-                markhor_render::fill_rounded(ctx, icon_x, icon_y, tile, tile, m.radius_sm, Rgba::rgb(color));
+                let surf = Rgba::rgb(&t.colors.surface);
+                let dark = 0.2126 * surf.0 + 0.7152 * surf.1
+                    + 0.0722 * surf.2 < 0.5;
+                markhor_render::fill_rounded(ctx, icon_x, icon_y, tile, tile, m.radius_sm, tile_fill_contrast(color, dark));
+                markhor_render::stroke_rounded(ctx, icon_x, icon_y,
+                    tile, tile, m.radius_sm,
+                    if dark { Rgba(1.0, 1.0, 1.0, 0.22) }
+                    else { Rgba(0.0, 0.0, 0.0, 0.10) }, 1.0);
                 if let Some(g) = page_glyph(pid) {
                     let gs = (tile - 8.0).max(10.0);
                     if !self.glyphs.draw(ctx, g, icon_x + (tile - gs) / 2.0, icon_y + (tile - gs) / 2.0, gs, Rgba(1.0, 1.0, 1.0, 1.0))
@@ -8458,8 +8516,15 @@ impl Settings {
             if self.row_visible(ry, row_h) {
                 let tile = 30.0;
                 let ty = ry as f64 + (row_h as f64 - tile) / 2.0;
+                let surf = Rgba::rgb(&t.colors.surface);
+                let dark = 0.2126 * surf.0 + 0.7152 * surf.1
+                    + 0.0722 * surf.2 < 0.5;
                 markhor_render::fill_rounded(ctx, x as f64, ty, tile, tile,
-                    7.0, Rgba::rgb(color));
+                    7.0, tile_fill_contrast(color, dark));
+                markhor_render::stroke_rounded(ctx, x as f64, ty,
+                    tile, tile, 7.0,
+                    if dark { Rgba(1.0, 1.0, 1.0, 0.22) }
+                    else { Rgba(0.0, 0.0, 0.0, 0.10) }, 1.0);
                 if let Some(g) = page_glyph(pid) {
                     let _ = self.glyphs.draw(ctx, g, x as f64 + 6.0,
                         ty + 6.0, 18.0, Rgba(1.0, 1.0, 1.0, 1.0));
@@ -8687,7 +8752,7 @@ impl Settings {
         // 2+1 wrapped on a narrow pane, tile capped
         // (was fixed 3 cols stretching to ~374 wide).
         let (cols, tile_w) = grid_columns(cw, gap, 204, 1, 3);
-        let tile_h = 116;
+        let tile_h = 132;
         let rows = (3 + cols - 1) / cols;
         let grid_w = cols * tile_w + (cols - 1) * gap;
         let gx = x + ((cw - grid_w) / 2).max(0);
@@ -9449,15 +9514,20 @@ let mut bx = x;
             markhor_render::Weight::Normal, l).0.ceil() as i32)
             .max().unwrap_or(0);
         let mut y = page_top(m);
-        // Preview tiles (mini desktop mock per mode);
-        // the modal stays reachable for High Contrast.
+        // r300fix3: a section header separates the page
+        // title from the first box (they read as one
+        // connected block), and the preview tiles are
+        // proper size. Clicking a tile applies that
+        // mode; High Contrast opens the preview modal.
+        y += self.section_header(ctx, x, y, m, t, "Mode");
         y += self.mode_tiles(ctx, x, y, cw, m, t) + m.spacing_md;
         self.row_label(ctx, x, y, m, t, "High Contrast");
         {
             let label = if t.mode == "high-contrast" {
                 "On \u{203a}"
             } else { "Off \u{203a}" };
-            let bw = markhor_appkit::button_width(ctx, label, m) + 16;
+            let bw = (markhor_appkit::button_width(ctx, label, m) + 16)
+                .max(110).min(cw.max(40));
             self.button(ctx, x + cw - bw, y, bw, label,
                 t.mode == "high-contrast", "modal:mode", m, t);
         }
@@ -10563,7 +10633,17 @@ let mut bx = x;
         // v0.0.160: wrap at the live window edge
         // (was a fixed 800, past the edge when narrow;
         // identical 520 at the default 800x620).
-        let wrap_w = (self.w - x - m.spacing_xl).max(80) as f64;
+        // r300fix3 (Displays text cut): wrap at the
+        // grouped card's inner right edge, not the
+        // window edge — on a wide window the column is
+        // capped/centred, so window-edge wrapping ran
+        // footnote text past the card where the clip
+        // cut it mid-line.
+        let (col_x, col_w) = content_column(self.w,
+            self.eff_sidebar_w(m), m);
+        let card_wrap = (col_x + col_w - x).max(80) as f64;
+        let wrap_w = card_wrap
+            .min((self.w - x - m.spacing_xl).max(80) as f64);
         let lines: Vec<String> = lines.iter()
             .map(|l| collapse_line(l)).collect();
         for line in &lines {
@@ -12075,14 +12155,22 @@ let mut bx = x;
                 // Live mini-desktop preview (item 1:
                 // previews where choices exist): panel +
                 // Dock at the chosen position/size/opacity.
-                let preview_h = 132;
+                // r300fix3: section header separates the
+                // page title from the preview box; the
+                // preview and its icons are proper size
+                // (was small plain blue boxes). preview_h
+                // carries the header so every row below
+                // shifts with it.
+                let head_h = self.section_header(ctx, x,
+                    page_top(m), m, t, "Dock");
+                let preview_h = 156 + head_h;
                 {
-                    let py = page_top(m);
+                    let py = page_top(m) + head_h;
                     let pad = m.grouped_card_inset.max(0);
-                    self.note_blocker(py, preview_h - 12);
-                    if self.row_visible(py, preview_h - 12) {
+                    self.note_blocker(py, preview_h - head_h - 12);
+                    if self.row_visible(py, preview_h - head_h - 12) {
                         let (dx, dy, dw, dh) = (x - pad, py,
-                            cw + 2 * pad, preview_h - 12);
+                            cw + 2 * pad, preview_h - head_h - 12);
                         markhor_render::fill_rounded(ctx, dx as f64,
                             dy as f64, dw as f64, dh as f64,
                             m.radius_lg,
@@ -12094,8 +12182,8 @@ let mut bx = x;
                         let dpos_p = dv.get("position")
                             .and_then(|v| v.as_str())
                             .unwrap_or("bottom").to_string();
-                        let icon = ((size as f64) * 0.55)
-                            .clamp(14.0, 40.0);
+                        let icon = ((size as f64) * 0.8)
+                            .clamp(22.0, 46.0);
                         let n = 7.0;
                         let alpha = m.effective_dock_alpha(
                             t.colors.surface_alpha);
@@ -12135,14 +12223,18 @@ let mut bx = x;
                                 (dock_x + 8.0 + i as f64 * (icon + 8.0),
                                  dock_y + 8.0)
                             };
+                            // Varied app-like tiles, not
+                            // identical blue boxes.
                             markhor_render::fill_rounded(ctx, ix, iy,
-                                icon, icon, 6.0,
-                                t.colors.c(&t.colors.accent)
-                                    .with_alpha(0.65));
+                                icon, icon, 7.0,
+                                Rgba::rgb(["#0a84ff", "#30d158",
+                                    "#ff9500", "#bf5af2", "#64d2ff",
+                                    "#ff453a", "#ffd60a"][i])
+                                    .with_alpha(0.92));
                         }
                     }
                     self.content_bottom = self.content_bottom
-                        .max(py + preview_h - 12);
+                        .max(py + preview_h - head_h - 12);
                 }
                 self.row_label(ctx, x, page_top(m) + preview_h, m, t, "Dock icon size");
                 let doff = control_col_off(ctx,
@@ -12251,18 +12343,19 @@ let mut bx = x;
                 let minfx = dv.get("minimise_effect").and_then(|v| v.as_str()).unwrap_or("scale").to_string();
                 let show_recents = dv.get("show_recents").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_recents"));
                 let hide_delay = dv.get("autohide_delay_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                self.row_label(ctx, x, 276 + pos_extra + shift, m, t, "Minimise effect");
-                // v0.0.212: selection modal with a
-                // diagram + description preview (was
-                // click-to-cycle).
+                // Selection modal with a diagram +
+                // description preview; value box ends at
+                // the card edge like every other row
+                // (r300fix3 alignment).
                 let minfx_label = match minfx.as_str() {
                     "slide" => "Slide — change",
                     "genie" => "Magic Lamp — change",
                     _ => "Scale — change",
                 };
-                let (mtw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, minfx_label);
-                let mbw = ((mtw as i32) + 28).clamp(140, (cw - doff).max(140));
-                self.button(ctx, x + doff, 276 + pos_extra + shift, mbw, minfx_label, false, "modal:minfx", m, t);
+                let _ = self.change_row(ctx, x,
+                    276 + pos_extra + shift, cw,
+                    "Minimise effect", minfx_label,
+                    "modal:minfx", doff, m, t);
                 let e = self.switch_row(ctx, x, 316 + pos_extra + shift, "Show recent apps in Dock", show_recents, "dock:show_recents", m, t);
                 extra += e; shift += e;
                 let show_stack = dv.get("show_stack").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_stack"));
@@ -12297,11 +12390,12 @@ let mut bx = x;
                         _ => "Off".into(),
                     }
                 };
-                self.button(ctx, x, 432 + pos_extra + hot_extra + shift, 200, &format!("Top-left: {}", corner_label("top_left")), false, "modal:corner:tl", m, t);
-                self.button(ctx, x + 212, 432 + pos_extra + hot_extra + shift, 200, &format!("Top-right: {}", corner_label("top_right")), false, "modal:corner:tr", m, t);
+                let corner_w = ((cw - m.spacing_sm) / 2).max(40);
+                self.button(ctx, x, 432 + pos_extra + hot_extra + shift, corner_w, &format!("Top-left: {}", corner_label("top_left")), false, "modal:corner:tl", m, t);
+                self.button(ctx, x + corner_w + m.spacing_sm, 432 + pos_extra + hot_extra + shift, corner_w, &format!("Top-right: {}", corner_label("top_right")), false, "modal:corner:tr", m, t);
                 let hot_y = 470 + pos_extra + hot_extra + shift;
-                self.button(ctx, x, hot_y, 200, &format!("Bottom-left: {}", corner_label("bottom_left")), false, "modal:corner:bl", m, t);
-                self.button(ctx, x + 212, hot_y, 200, &format!("Bottom-right: {}", corner_label("bottom_right")), false, "modal:corner:br", m, t);
+                self.button(ctx, x, hot_y, corner_w, &format!("Bottom-left: {}", corner_label("bottom_left")), false, "modal:corner:bl", m, t);
+                self.button(ctx, x + corner_w + m.spacing_sm, hot_y, corner_w, &format!("Bottom-right: {}", corner_label("bottom_right")), false, "modal:corner:br", m, t);
                 // Desktop Widgets (owner order 2026-12-17:
                 // "add options in settings to disable /
                 // enable desktop widgets"), where macOS puts
@@ -12634,61 +12728,73 @@ let mut bx = x;
             "login-screen" => self.page_login_screen(ctx, x, cw, m, t),
             "battery" => self.page_battery(ctx, x, cw, m, t),
             "accessibility" => {
-                // v0.0.154 (owner video review item 5): the
-                // Accessibility page macOS has and Markhor
-                // lacked. Reduce Motion / cursor size / text
-                // size / colour mode are mirrors of the same
-                // single-source tokens their home pages write
-                // (motion-reduce, cursor-size:, font:, mode:
-                // actions — one token, two doors). Reduce
-                // Transparency / Increase Contrast /
-                // Differentiate Without Colour are new
-                // metrics tokens with real consumers
-                // (markhor-theme apply_accessibility + effective
-                // alphas; markhor-control checkmark).
-                // v0.0.240: sequential reflow (token
-                // form pitch + wrap extra); "Colour"
-                // wrapped over the Colour mode row at
-                // font_size 20 / 640.
+                // Mirrors of the same single-source tokens
+                // their home pages write (motion-reduce,
+                // cursor-size:, font:, mode: — one token,
+                // two doors). r300fix3: one sequential
+                // cursor at a uniform pitch (the fixed
+                // offsets made the first two rows tight
+                // and the rest gapped, and the value
+                // column sat at x+200 while toggles sat
+                // at the card edge — field name/value
+                // misalignment). Every value now ends at
+                // the same right edge as the toggles:
+                // change_row / stepper_right. The colour
+                // box opens the preview modal.
                 let pitch = m.form_row_height;
-                let mut shift = 0;
+                let mut y = page_top(m);
+                y += self.section_header(ctx, x, y, m, t,
+                    "Motion & Contrast");
                 let mut extra = 0;
-                let e = self.switch_row(ctx, x, page_top(m), "Reduce Motion", m.reduce_motion, "motion-reduce", m, t);
-                extra += e; shift += pitch - 48 + e;
-                let e = self.switch_row(ctx, x, 112 + shift, "Reduce Transparency", m.reduce_transparency, "a11y-transparency", m, t);
-                extra += e; shift += pitch - 48 + e;
-                let e = self.switch_row(ctx, x, 160 + shift, "Increase Contrast", m.increase_contrast, "a11y-contrast", m, t);
-                extra += e; shift += pitch - 48 + e;
-                let e = self.switch_row(ctx, x, 208 + shift, "Differentiate Without Colour", m.differentiate_without_colour, "a11y-differentiate", m, t);
-                extra += e; shift += pitch - 48 + e;
-                self.row_label(ctx, x, 256 + shift, m, t, "Colour mode");
-                // v0.0.212: selection modal with a
-                // mini-window preview (same mode:
-                // write as Appearance, two doors).
+                for (label, on, action) in [
+                    ("Reduce Motion", m.reduce_motion,
+                     "motion-reduce"),
+                    ("Reduce Transparency",
+                     m.reduce_transparency, "a11y-transparency"),
+                    ("Increase Contrast", m.increase_contrast,
+                     "a11y-contrast"),
+                    ("Differentiate Without Colour",
+                     m.differentiate_without_colour,
+                     "a11y-differentiate"),
+                ] {
+                    let e = self.switch_row(ctx, x, y, label,
+                        on, action, m, t);
+                    extra += e;
+                    y += pitch + e;
+                }
+                y += m.spacing_sm;
+                y += self.section_header(ctx, x, y, m, t,
+                    "Display");
                 let colour_label = match t.mode.as_str() {
                     "dark" => "Dark — change",
                     "auto" => "Auto — change",
-            "high-contrast" => "High Contrast — change",
+                    "high-contrast" => "High Contrast — change",
                     _ => "Light — change",
                 };
-                let (ctw, _) = markhor_render::text_size(ctx, &m.font_family, m.font_size, markhor_render::Weight::Normal, colour_label);
-                let cbw = ((ctw as i32) + 28).clamp(160, (cw - 200).max(160));
-                self.button(ctx, x + 200, 256 + shift, cbw, colour_label, false, "modal:colour-mode", m, t);
-                self.row_label(ctx, x, 304 + shift, m, t, "Cursor size");
-                self.stepper_at(ctx, x + 200, 304 + shift,
+                y += self.change_row(ctx, x, y, cw,
+                    "Colour mode", colour_label,
+                    "modal:colour-mode", 200, m, t);
+                self.row_label_w(ctx, x, y, (cw - 170).max(0) as f64,
+                    m, t, "Cursor size");
+                self.stepper_right(ctx, x, y, cw,
                     &format!("{} px", t.cursor_size),
                     "cursor-size:-", "cursor-size:+", m, t);
-                self.row_label(ctx, x, 352 + shift, m, t, "Text size");
-                self.stepper_at(ctx, x + 200, 352 + shift,
+                y += pitch;
+                self.row_label_w(ctx, x, y, (cw - 170).max(0) as f64,
+                    m, t, "Text size");
+                self.stepper_right(ctx, x, y, cw,
                     &format!("{} pt", m.font_size as i32),
                     "font:-", "font:+", m, t);
-                self.info_lines(ctx, x, 400 + shift, &[
-                    "Reduce Transparency makes frosted panels opaque;".to_string(),
-                    "  Increase Contrast strengthens secondary text and".to_string(),
-                    "  borders; Differentiate Without Colour adds shape".to_string(),
-                    "  cues (checkmarks) where state was colour-only.".to_string(),
-                    "Zoom, sticky/slow keys and a screen reader have no".to_string(),
-                    "  backend yet — named deferred, not faked.".to_string(),
+                y += pitch + m.spacing_sm;
+                self.info_lines(ctx, x, y, &[
+                    "Reduce Transparency makes frosted panels \
+                     opaque; Increase Contrast strengthens \
+                     secondary text and borders; Differentiate \
+                     Without Colour adds shape cues (checkmarks) \
+                     where state was colour-only.".to_string(),
+                    "  Zoom, sticky/slow keys and a screen reader \
+                     have no backend yet — named deferred, not \
+                     faked.".to_string(),
                 ], m, t);
                 self.log_fixed_switch(ctx, "accessibility", pitch, extra, m);
             }
@@ -12763,9 +12869,9 @@ let mut bx = x;
                             &format!("loginitem:{}", e.file), m, t);
                     }
                     self.info_lines(ctx, x, y + 8, &[
-                        "Changes apply at next login. A switched-off".to_string(),
-                        "  item is shadowed in ~/.config/autostart with".to_string(),
-                        "  Hidden=true; the system entry is untouched.".to_string(),
+                        "Changes apply at next login. A switched-off \
+                         item is hidden for your account only; the \
+                         system entry is untouched.".to_string(),
                     ], m, t);
                 }
             }
@@ -12812,11 +12918,13 @@ let mut bx = x;
                 ], m, t);
             }
             "privacy" => {
-                // v0.0.155: per-app notification switches
-                // (same notify.toml disabled_apps the
-                // Notifications page writes, markhor-notify reads
-                // live) — the page is controls now, not only
-                // info lines.
+                // r300fix3: grouped name/value rows, not a
+                // plain-text dump — no raw paths, no
+                // daemon names (GeoClue/systemctl/SMB),
+                // values right-aligned like every other
+                // page. Per-app notification switches are
+                // the same notify.toml disabled_apps the
+                // Notifications page writes.
                 let autostart = markhor_session::autostart_entries();
                 let snap = self.snap_for("privacy");
                 let (ssh, smb, geo) = snap.as_ref().map(|sn| (
@@ -12824,38 +12932,62 @@ let mut bx = x;
                     sn.geoclue_present))
                     .unwrap_or_else(|| ("reading…".into(),
                         "reading…".into(), false));
-                let lines = vec![
-                    format!("Login items: {} (Login Items page)", autostart.len()),
-                    format!("Remote login (SSH): {}", ssh),
-                    format!("File sharing (SMB): {}", smb),
-                    "  Sharing services are system services; Settings                      reports their real state and does not start them                      silently — manage them with systemctl.".to_string(),
-                    if geo {
-                        "Location services: GeoClue is present; Markhor                          itself does not read or store your location."
-                            .to_string()
-                    } else {
-                        "Location services: no GeoClue on this machine;                          Markhor does not read or store your location."
-                            .to_string()
-                    },
-                    "Analytics: none. Markhor sends no usage data anywhere."
-                        .to_string(),
-                    "Camera/microphone access is handled by applications"
-                        .to_string(),
-                    "  and the X server on this system; Markhor does not"
-                        .to_string(),
-                    "  grant or record device access.".to_string(),
-                    "Notification history is stored locally at".to_string(),
-                    "  ~/.local/share/markhor/notifications.json".to_string(),
-                ];
                 let mut y = page_top(m)
                     + self.confirm_row(ctx, x, page_top(m), cw, m, t);
-                y = self.info_lines(ctx, x, y, &lines, m, t)
+                y += self.section_header(ctx, x, y, m, t, "Sharing");
+                let rows: Vec<(String, String, String)> = vec![
+                    ("lucide:power".into(), "Login items".into(),
+                     format!("{}", autostart.len())),
+                    ("lucide:repeat-2".into(),
+                     "Remote login".into(),
+                     service_state_human(&ssh)),
+                    ("lucide:hard-drive".into(),
+                     "File sharing".into(),
+                     service_state_human(&smb)),
+                ];
+                y = self.icon_info_rows(ctx, x, cw, y, &rows, m, t)
                     + m.spacing_sm;
-                self.button(ctx, x, y, 260,
-                    "Clear Notification History…", false,
-                    "host:notif-history-clear", m, t);
-                y += m.form_row_height + m.spacing_sm;
-                self.row_label(ctx, x, y, m, t, "Notifications by app");
-                y += m.form_row_height;
+                y = self.info_lines(ctx, x, y, &[
+                    "  Remote login and file sharing are system \
+                     services. Settings reports their real state \
+                     and never starts them silently; manage them \
+                     in your system service settings. Login items \
+                     are managed on the Login Items page.".into(),
+                ], m, t) + m.section_gap;
+                y += self.section_header(ctx, x, y, m, t, "Data");
+                let rows: Vec<(String, String, String)> = vec![
+                    ("lucide:globe".into(),
+                     "Location services".into(),
+                     if geo { "Available".into() }
+                     else { "Not available".into() }),
+                    ("lucide:shield".into(), "Analytics".into(),
+                     "None".into()),
+                    ("lucide:mic".into(),
+                     "Camera & microphone".into(),
+                     "Per app".into()),
+                    ("lucide:bell".into(),
+                     "Notification history".into(),
+                     "On this computer".into()),
+                ];
+                y = self.icon_info_rows(ctx, x, cw, y, &rows, m, t)
+                    + m.spacing_sm;
+                y = self.info_lines(ctx, x, y, &[
+                    "  Markhor does not read or store your \
+                     location and sends no usage data anywhere. \
+                     Camera and microphone access is handled by \
+                     each application; Markhor does not grant or \
+                     record device access. Notification history \
+                     is kept only on this computer.".into(),
+                ], m, t) + m.spacing_sm;
+                let clear_w = markhor_appkit::button_width(ctx,
+                    "Clear Notification History…", m).max(240)
+                    .min(cw.max(40));
+                self.button(ctx, x + (cw - clear_w).max(0), y,
+                    clear_w, "Clear Notification History…",
+                    false, "host:notif-history-clear", m, t);
+                y += m.form_row_height + m.section_gap;
+                y += self.section_header(ctx, x, y, m, t,
+                    "Notifications by app");
                 let nv = cached_toml(&markhor_core::config_file("notify.toml"));
                 let disabled: Vec<String> = nv.get("disabled_apps")
                     .and_then(|v| v.as_array())
@@ -14793,6 +14925,9 @@ let mut bx = x;
         }
         let connected: Vec<&OutputInfo> = snap.outputs.iter()
             .filter(|o| o.connected).collect();
+        // r300fix3: header separates title from the
+        // first box/preview.
+        y += self.section_header(ctx, x, y, m, t, "Displays");
         if connected.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 "No display could be read on this computer. \
@@ -14883,21 +15018,32 @@ let mut bx = x;
                     if o.primary { " · main display" } else { "" },
                     o.name)
             };
-            self.row_label_w(ctx, x, y, cw as f64, m, t, &title);
-            y += m.sidebar_row_height;
+            // Wrap, never ellipsise, the display title
+            // (r300fix3 text cut); the mode line is
+            // direct text, no raw position coordinates
+            // unless the display is offset in a
+            // multi-display arrangement.
+            let title_extra = self.standalone_row(ctx, x, y, cw,
+                m, t, &title);
+            y += m.sidebar_row_height + title_extra;
             let cur = if o.current.is_empty() {
                 "Off / no mode set".to_string()
             } else {
-                format!("{} · at {},{} · {}",
+                let mut parts = vec![
                     markhor_core::names::resolution_friendly(
-                        &o.current, o.current_hz),
-                    o.pos.0, o.pos.1,
-                    match o.rotation.as_str() {
-                        "left" => "rotated left",
-                        "right" => "rotated right",
-                        "inverted" => "upside down",
-                        _ => "normal orientation",
-                    })
+                        &o.current, o.current_hz)];
+                if connected.len() > 1
+                    && (o.pos.0 != 0 || o.pos.1 != 0) {
+                    parts.push(format!("position {},{}",
+                        o.pos.0, o.pos.1));
+                }
+                parts.push(match o.rotation.as_str() {
+                    "left" => "rotated left".into(),
+                    "right" => "rotated right".into(),
+                    "inverted" => "upside down".into(),
+                    _ => "normal orientation".into(),
+                });
+                parts.join(" · ")
             };
             y = self.info_lines(ctx, x, y, &[
                 format!("  {}", cur),
@@ -14946,14 +15092,16 @@ let mut bx = x;
                 format!("Not connected: {}", names.join(", ")),
             ], m, t) + m.spacing_sm;
         }
-        self.row_label(ctx, x, y, m, t, "Scaling (main display)");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t,
+            "Scaling (main display)");
+        // Equal-width boxes filling the row (proper
+        // box sizes; wraps only when a box would be
+        // too narrow to read).
+        let scale_opts = [("75%", 0.75), ("100%", 1.0),
+            ("125%", 1.25), ("150%", 1.5), ("200%", 2.0)];
+        let bw = ((cw - 4 * m.spacing_sm) / 5).max(40);
         let mut bx = x;
-        for (label, val) in [("75%", 0.75), ("100%", 1.0), ("125%", 1.25),
-                             ("150%", 1.5), ("200%", 2.0)] {
-            let bw = (markhor_render::text_size(ctx, &m.font_family,
-                m.font_size, markhor_render::Weight::Normal, label)
-                .0.ceil() as i32 + 2 * m.spacing_lg).max(74);
+        for (label, val) in scale_opts {
             if bx + bw > x + cw && bx > x { bx = x; y += pitch; }
             self.button(ctx, bx, y, bw, label,
                 (saved_scale - val).abs() < 0.01,
@@ -15871,16 +16019,18 @@ let mut bx = x;
                 if snap.admins.iter().any(|a| a == &cur_user) {
                     "Administrator"
                 } else { "Standard" },
-                cur_user, home), false);
+                cur_user,
+                human_home_label(&home, &cur_user)), false);
         y += (2 * m.settings_control_height + m.spacing_sm).max(56);
         let change_w = markhor_appkit::button_width(ctx,
-            "Change Picture…", m).max(150);
-        self.button(ctx, x, y, change_w, "Change Picture…", false,
-            "host:user-avatar", m, t);
+            "Change Picture…", m).max(160);
+        self.button(ctx, x + 60, y, change_w, "Change Picture…",
+            false, "host:user-avatar", m, t);
         if face.is_file() {
             let remove_w = markhor_appkit::button_width(ctx,
-                "Remove Picture", m).max(130);
-            self.button(ctx, x + change_w + m.spacing_sm, y, remove_w,
+                "Remove Picture", m).max(140);
+            self.button(ctx, x + 60 + change_w + m.spacing_sm, y,
+                remove_w,
                 "Remove Picture", false, "host:user-avatar-remove", m, t);
         }
         y += pitch + m.spacing_sm;
@@ -15890,42 +16040,47 @@ let mut bx = x;
                 "No regular user accounts found.".into(),
             ], m, t) + m.section_gap;
         }
+        if !snap.users.is_empty() {
+            y += self.section_header(ctx, x, y, m, t, "Accounts");
+        }
         for u in snap.users.iter() { // page scrolls; no silent cap
+            // r300fix3: direct text row (icon + name +
+            // account type), not a name-in-a-box button;
+            // Password/Remove are proper right-aligned
+            // buttons of consistent width. Clicking the
+            // row selects the account for editing below.
             let shell = markhor_core::names::shell_friendly(&u.shell);
-            let label = format!("{}{}",
-                user_friendly_label(u, &snap.admins, &cur_user),
-                if shell.is_empty() { String::new() }
-                else { format!("  ·  {}", shell) });
-            let pw_w = markhor_appkit::button_width(ctx, "Password…", m)
-                .max(110);
-            let rm_w = if u.name != cur_user {
-                markhor_appkit::button_width(ctx, "Remove…", m).max(90)
-            } else { 0 };
-            let label_need = markhor_render::text_size(ctx, &m.font_family,
-                m.font_size, markhor_render::Weight::Normal, &label)
-                .0.ceil() as i32 + 2 * m.spacing_sm;
-            let actions = pw_w + rm_w + 2 * m.spacing_sm;
-            if label_need + actions <= cw {
-                let bw = label_need.max(180).min(cw - actions);
-                self.button(ctx, x, y, bw, &label,
-                    self.user_sel == u.name,
-                    &format!("host:user-sel:{}", u.name), m, t);
-                self.button(ctx, x + bw + m.spacing_sm, y, pw_w,
-                    "Password…", false,
-                    &format!("host:user-passwd:{}", u.name), m, t);
-                if u.name != cur_user {
-                    self.button(ctx, x + bw + pw_w + 2 * m.spacing_sm,
-                        y, rm_w, "Remove…", false,
-                        &format!("host:user-remove:{}", u.name), m, t);
+            let subtitle = {
+                let kind = if snap.admins.iter()
+                    .any(|a| a == &u.name) {
+                    "Administrator"
+                } else { "Standard" };
+                let mut parts = vec![kind.to_string(), u.name.clone()];
+                if u.name == cur_user {
+                    parts.push("This account".into());
                 }
-                y += pitch;
-            } else {
-                // Large text: name whole on its own row,
-                // actions below (was "Alex Demo - A...").
-                self.button(ctx, x, y, label_need.min(cw), &label,
-                    self.user_sel == u.name,
-                    &format!("host:user-sel:{}", u.name), m, t);
-                y += pitch;
+                if !shell.is_empty() { parts.push(shell); }
+                parts.join("  \u{b7}  ")
+            };
+            let title = if u.gecos.trim().is_empty() {
+                u.name.clone()
+            } else { u.gecos.trim().to_string() };
+            let pw_w = markhor_appkit::button_width(ctx, "Password…", m)
+                .max(118);
+            let rm_w = if u.name != cur_user {
+                markhor_appkit::button_width(ctx, "Remove…", m).max(98)
+            } else { 0 };
+            let actions = pw_w + rm_w
+                + if rm_w > 0 { m.spacing_sm } else { 0 };
+            let stacked = cw - actions < 220;
+            let reserve = if stacked { 0 }
+                else { actions + m.spacing_sm };
+            let row_h = self.icon_list_row(ctx, x, y, cw,
+                "lucide:users", "#bf5af2", &title, &subtitle,
+                self.user_sel == u.name, reserve,
+                Some(format!("host:user-sel:{}", u.name)), m, t);
+            if stacked {
+                y += row_h;
                 let pw = format!("host:user-passwd:{}", u.name);
                 let rm = format!("host:user-remove:{}", u.name);
                 let mut items = vec![("Password…", pw.as_str(), false)];
@@ -15933,6 +16088,18 @@ let mut bx = x;
                     items.push(("Remove…", rm.as_str(), false));
                 }
                 y = self.button_flow(ctx, x, y, cw, &items, m, t);
+            } else {
+                let by = y + (row_h
+                    - m.settings_control_height.max(28)) / 2;
+                let mut bx = x + cw - actions;
+                self.button(ctx, bx, by, pw_w, "Password…", false,
+                    &format!("host:user-passwd:{}", u.name), m, t);
+                bx += pw_w + m.spacing_sm;
+                if u.name != cur_user {
+                    self.button(ctx, bx, by, rm_w, "Remove…", false,
+                        &format!("host:user-remove:{}", u.name), m, t);
+                }
+                y += row_h;
             }
         }
         // Selected-user detail.
@@ -15945,10 +16112,11 @@ let mut bx = x;
                     u.name.clone()
                 } else { u.gecos.trim().to_string() }, u.name));
             y += m.sidebar_row_height;
-            let fw = (cw - 130).clamp(140, 320);
+            let apply_w = 110;
+            let fw = (cw - apply_w - m.spacing_sm).max(120);
             self.host_field(ctx, x, y, fw, "full-name",
                 "Full name", false, m, t);
-            self.button(ctx, x + fw + m.spacing_sm, y, 110,
+            self.button(ctx, x + cw - apply_w, y, apply_w,
                 "Apply", false, "host:user-fullname", m, t);
             y += pitch;
             let is_admin = snap.admins.iter().any(|a| a == &u.name);
@@ -15958,7 +16126,8 @@ let mut bx = x;
                 &type_label,
                 &format!("modal:user-type:{}", u.name), 200, m, t);
             y = self.info_lines(ctx, x, y, &[
-                format!("  Home: {} · Shell: {}", u.home,
+                format!("  {} · Shell: {}",
+                    human_home_label(&u.home, &u.name),
                     if u.shell.is_empty() { "—".into() }
                     else { markhor_core::names::shell_friendly(&u.shell) }),
             ], m, t) + m.spacing_sm;
@@ -15984,26 +16153,26 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         } else {
             y = self.info_lines(ctx, x, y, &[
-                format!("Automatic login: {} (display manager: {}).",
+                format!("Automatic login: {}.",
                     if snap.autologin_user.is_empty() {
                         "off".to_string()
                     } else {
                         format!("on for {}", snap.autologin_user)
-                    }, snap.dm_name),
-                "  Changing it here is supported for LightDM only — \
-                 this machine's display manager is not edited by \
-                 Settings rather than guessed at.".into(),
-                "  Guest session state is managed by the display \
-                 manager on this machine.".into(),
+                    }),
+                "  It cannot be changed here on this machine — \
+                 the sign-in screen in use is not one Settings \
+                 can edit safely, so nothing is guessed at. \
+                 Guest sessions are likewise managed by the \
+                 sign-in screen.".into(),
             ], m, t) + m.spacing_sm;
         }
         // Add user.
-        self.row_label(ctx, x, y, m, t, "Add user");
-        y += m.sidebar_row_height;
-        let fw = (cw - 130).clamp(140, 300);
+        y += self.section_header(ctx, x, y, m, t, "Add user");
+        let add_w = 110;
+        let fw = (cw - add_w - m.spacing_sm).max(120);
         self.host_field(ctx, x, y, fw, "new-user", "New user name",
             false, m, t);
-        self.button(ctx, x + fw + m.spacing_sm, y, 110, "Add…", true,
+        self.button(ctx, x + cw - add_w, y, add_w, "Add…", true,
             "host:user-add", m, t);
         y += pitch;
         self.info_lines(ctx, x, y, &[
@@ -24275,6 +24444,37 @@ mod tests {
         assert!(parse_preset("[metrics]\nno_such_token = 3").is_err());
         assert!(parse_preset("[metrics]\nfont_size = \"big\"").is_err());
         assert!(parse_preset("[colors]\nsurface_alpha = 2.0").is_err());
+    }
+
+    #[test]
+    fn r300fix3_tile_contrast_and_human_labels() {
+        // Washed-out tiles lift in dark mode; saturated
+        // tiles and light mode are untouched.
+        let lum = |c: Rgba| 0.2126 * c.0 + 0.7152 * c.1
+            + 0.0722 * c.2;
+        assert!(lum(tile_fill_contrast("#1c1c1e", true)) >= 0.32);
+        assert!(lum(tile_fill_contrast("#636366", true)) >= 0.32);
+        let blue = tile_fill_contrast("#0a84ff", true);
+        assert!((blue.2 - 1.0).abs() < 0.01);
+        let light = tile_fill_contrast("#1c1c1e", false);
+        assert!(lum(light) < 0.2);
+        // No raw home paths in the UI.
+        assert_eq!(human_home_label("/home/alex", "alex"),
+            "Home folder");
+        assert_eq!(human_home_label("/home/alex/", "alex"),
+            "Home folder");
+        assert_eq!(human_home_label("/srv/users/alex", "alex"),
+            "Home folder");
+        assert_eq!(human_home_label("/srv/homes/alex-home", "alex"),
+            "Home folder (alex-home)");
+        assert!(!human_home_label("/home/hatch/workspace/x",
+            "alex").contains("/home"));
+        // No daemon names in sharing values.
+        assert_eq!(service_state_human("on (ssh)"), "On");
+        assert_eq!(service_state_human("off"), "Off");
+        assert_eq!(service_state_human("unknown (no systemd)"),
+            "Not available");
+        assert_eq!(service_state_human("reading…"), "Reading…");
     }
 
     #[test]
