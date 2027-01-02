@@ -1,0 +1,18 @@
+<!-- @license lucide-static v0.469.0 - ISC -->
+<svg
+  class="lucide lucide-watch"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="6" />
+  <polyline points="12 10 12 12 13 13" />
+  <path d="m16.13 7.66-.81-4.26a2 2 0 0 0-1.95-1.4h-2.74a2 2 0 0 0-1.95 1.4l-.81 4.26" />
+  <path d="m7.88 16.34.81 4.26a2 2 0 0 0 1.95 1.4h2.74a2 2 0 0 0 1.95-1.4l.81-4.26" />
+</svg>

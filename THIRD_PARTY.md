@@ -33,7 +33,7 @@ Apple asset or trademarked glyph was copied or traced.
 - Licence: **ISC** (plus MIT for the derived Feather subset) — full
   texts ship at `assets/licences/Lucide-ISC.txt` and
   `assets/licences/MIT-Feather-and-Bootstrap-Icons.txt`
-- Use: a curated subset (61 glyphs) in `assets/glyphs/lucide/`,
+- Use: a curated subset (73 glyphs) in `assets/glyphs/lucide/`,
   drawn by markhor-render's GlyphCache where the mac-style app-icon
   themes ship no UI glyph (Settings sidebar, Files toolbar,
   Control Hub fallback). Colour is baked from theme tokens at
@@ -131,7 +131,7 @@ was removed.  Licence texts ship in `assets/licences/` (and in the
 | WhiteSur icons (2,966 SVG + PNG renders) | Vince Liuice, github.com/vinceliuice/WhiteSur-icon-theme, pinned commit above | GPL-3.0 | Yes, share-alike | Kept under GPL-3.0; full text `assets/licences/GPL-3.0.txt`; modifications are selection/flattening/rasterising by `tools/vendor-icons.py` + `tools/build-assets.sh` |
 | MacTahoe icons (2,931 SVG) | Vince Liuice, github.com/vinceliuice/MacTahoe-icon-theme, pinned commit above | GPL-3.0 | Yes, share-alike | Same treatment |
 | WhiteSur cursors | Vince Liuice, github.com/vinceliuice/WhiteSur-cursors (based on capitaine-cursors) | GPL-3.0 | Yes, share-alike | Prebuilt Xcursors bundled unchanged |
-| Lucide glyphs (61) | Lucide Contributors, lucide-static 0.469.0 | ISC | Yes | `assets/licences/Lucide-ISC.txt` |
+| Lucide glyphs (73) | Lucide Contributors, lucide-static 0.469.0 | ISC | Yes | `assets/licences/Lucide-ISC.txt` |
 | Feather-derived Lucide glyphs | Cole Bemis | MIT | Yes | `assets/licences/MIT-Feather-and-Bootstrap-Icons.txt` |
 | Bootstrap Icons (32) | The Bootstrap Authors, 1.11.3 | MIT | Yes | Same file |
 | Inter font | Rasmus Andersson / Inter Project Authors | SIL OFL 1.1 | Yes | **Not bundled** — system `fonts-inter` dependency |

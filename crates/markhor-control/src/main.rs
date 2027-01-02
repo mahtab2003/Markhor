@@ -602,8 +602,16 @@ fn build_tiles() -> Vec<Tile> {
     };
     let sound_tile = match markhor_core::sound_volume() {
         Some(vol) => {
-            let (on, state) = sound_tile_state(vol, markhor_core::sound_muted());
-            let mut t = mk("sound", "Sound", state, on, true, "sound-mute", "audio-volume-high-symbolic", Rgba::rgb("#8e8e93"));
+            let muted = markhor_core::sound_muted();
+            let (on, state) = sound_tile_state(vol, muted);
+            // Wave glyph by level (0/muted, low, mid, high).
+            let icon = match markhor_core::volume_waves(Some(vol), muted) {
+                0 => "audio-volume-muted-symbolic",
+                1 => "audio-volume-low-symbolic",
+                2 => "audio-volume-medium-symbolic",
+                _ => "audio-volume-high-symbolic",
+            };
+            let mut t = mk("sound", "Sound", state, on, true, "sound-mute", icon, Rgba::rgb("#8e8e93"));
             t.slider = Some(vol.clamp(0, 100));
             t
         }
@@ -1460,7 +1468,10 @@ impl Control {
                         let glyph = match icon {
                             "network-wireless" => "lucide:wifi",
                             "bluetooth-active-symbolic" => "lucide:bluetooth",
-                            "audio-volume-high-symbolic" => "lucide:volume-2",
+                            "audio-volume-muted-symbolic" => "lucide:volume-x",
+                            "audio-volume-low-symbolic" => "lucide:volume-1",
+                            "audio-volume-medium-symbolic" => "lucide:volume-2",
+                            "audio-volume-high-symbolic" => "markhor:volume-3",
                             "display-brightness-symbolic" => "lucide:sun",
                             "weather-clear-night" => "lucide:moon",
                             "notification-disabled-symbolic" => "lucide:bell-off",

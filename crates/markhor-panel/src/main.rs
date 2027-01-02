@@ -101,7 +101,7 @@ fn wifi_is_open(security: &str) -> bool {
 /// place (toggles, connect/disconnect, mute, output
 /// selection) instead of dismissing like a normal menu.
 fn stay_open_action(action: &str) -> bool {
-    matches!(action, "wifi-toggle" | "bt-toggle" | "sound-mute")
+    matches!(action, "wifi-toggle" | "bt-toggle" | "sound-mute" | "mic-mute")
         || action.starts_with("wifi-net:")
         || action.starts_with("bt-dev:")
         || action.starts_with("sink:")
@@ -372,6 +372,16 @@ fn sound_menu_items(volume: Option<i32>, muted: bool, sinks: &[(String, String, 
 }
 
 fn sound_menu_items_state(volume: Option<i32>, muted: bool, sinks: &[(String, String, bool)], data: MenuData) -> Vec<Item> {
+    sound_menu_items_mic(volume, muted, sinks, data, None)
+}
+
+/// Sound dropdown with the microphone mute control
+/// (owner item 12): `mic` is (muted, friendly name)
+/// when a real input exists.
+fn sound_menu_items_mic(volume: Option<i32>, muted: bool,
+                        sinks: &[(String, String, bool)],
+                        data: MenuData,
+                        mic: Option<(bool, String)>) -> Vec<Item> {
     let mut items = Vec::new();
     if volume.is_none() && data != MenuData::Ready {
         items.push(loading_row("sound", data));
@@ -395,6 +405,17 @@ fn sound_menu_items_state(volume: Option<i32>, muted: bool, sinks: &[(String, St
                 items.push(Item { label: "No output control".into(), action: "".into(), enabled: false });
             }
         }
+    }
+    if let Some((mic_muted, mic_name)) = mic {
+        items.push(Item {
+            label: if mic_muted {
+                format!("Microphone muted \u{b7} {} \u{b7} tap to unmute", mic_name)
+            } else {
+                format!("Microphone on \u{b7} {} \u{b7} tap to mute", mic_name)
+            },
+            action: "mic-mute".into(),
+            enabled: true,
+        });
     }
     if !sinks.is_empty() {
         items.push(sep());
@@ -447,6 +468,10 @@ struct StatusItem {
     off: bool,
     /// SNI indicator payload (service, path, icon name).
     sni: Option<(String, String, String)>,
+    /// Sound item only: real volume + mute, driving
+    /// the wave glyph (0/muted, 1, 2, 3 waves).
+    vol: Option<i32>,
+    muted: bool,
 }
 
 /// Item N5: one menu published by the focused app through
@@ -539,7 +564,7 @@ struct Panel {
     /// sound_sinks/probes on the click path, no timeout.)
     wifi_cache: markhor_appkit::hw_async::Swr<Vec<markhor_core::WifiNetwork>>,
     bt_cache: markhor_appkit::hw_async::Swr<(Vec<markhor_core::BtDevice>, Option<bool>)>,
-    sound_cache: markhor_appkit::hw_async::Swr<(Option<i32>, bool, Vec<(String, String, bool)>)>,
+    sound_cache: markhor_appkit::hw_async::Swr<(Option<i32>, bool, Vec<(String, String, bool)>, Option<(bool, String)>)>,
     status_cache: markhor_appkit::hw_async::Swr<Vec<StatusItem>>,
     /// .desktop scan cache keyed by apps::scan_stamp,
     /// re-stamped at most every 2 s (was: full scan on every
@@ -841,9 +866,14 @@ fn fetch_bt_devs() -> (Vec<markhor_core::BtDevice>, Option<bool>) {
     (devs, powered)
 }
 
-fn fetch_sound() -> (Option<i32>, bool, Vec<(String, String, bool)>) {
+fn fetch_sound() -> (Option<i32>, bool, Vec<(String, String, bool)>,
+                     Option<(bool, String)>) {
     let sinks = markhor_core::sound_sinks();
-    (markhor_core::sound_volume(), markhor_core::sound_muted(), sinks)
+    let mic_name = markhor_core::sound_input_name();
+    let mic = if mic_name.is_empty() { None } else {
+        Some((markhor_core::sound_input_muted(), mic_name))
+    };
+    (markhor_core::sound_volume(), markhor_core::sound_muted(), sinks, mic)
 }
 
 fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
@@ -852,7 +882,7 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
         if let markhor_core::probe::Probe::Available(v) = markhor_core::probe::battery() {
             if let Some(p) = v.get("percent").and_then(|p| p.as_i64()) {
                 if p >= 0 {
-                    items.push(StatusItem { kind: "battery".into(), label: markhor_appkit::fmt_percent(p as i64), dim: false, off: false, sni: None });
+                    items.push(StatusItem { kind: "battery".into(), label: markhor_appkit::fmt_percent(p as i64), dim: false, off: false, sni: None, vol: None, muted: false });
                 }
             }
         }
@@ -862,7 +892,7 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
             let (dim, off) = wifi_icon_state(
                 v.get("connected").and_then(|c| c.as_bool()).unwrap_or(false),
                 v.get("radio_on").and_then(|c| c.as_bool()).unwrap_or(true));
-            items.push(StatusItem { kind: "wifi".into(), label: String::new(), dim, off, sni: None });
+            items.push(StatusItem { kind: "wifi".into(), label: String::new(), dim, off, sni: None, vol: None, muted: false });
         }
     }
     if cfg.bluetooth {
@@ -870,14 +900,15 @@ fn fetch_status_items(cfg: &PanelItems) -> Vec<StatusItem> {
             let powered = v.get("powered").and_then(|p| p.as_bool());
             let connected = v.get("connected").and_then(|c| c.as_bool()).unwrap_or(false);
             let (dim, off) = bt_icon_state(powered, connected);
-            items.push(StatusItem { kind: "bluetooth".into(), label: String::new(), dim, off, sni: None });
+            items.push(StatusItem { kind: "bluetooth".into(), label: String::new(), dim, off, sni: None, vol: None, muted: false });
         }
     }
     if cfg.sound {
         let volume = markhor_core::sound_volume();
         if volume.is_some() || markhor_core::probe::sound().available() {
-            let dim = markhor_core::sound_muted() || volume == Some(0);
-            items.push(StatusItem { kind: "sound".into(), label: String::new(), dim, off: dim, sni: None });
+            let muted = markhor_core::sound_muted();
+            let dim = muted || volume == Some(0);
+            items.push(StatusItem { kind: "sound".into(), label: String::new(), dim, off: false, sni: None, vol: volume, muted });
         }
     }
     items
@@ -1160,6 +1191,7 @@ impl Panel {
                 off: false,
                 sni: Some((sni.service.clone(), sni.path.clone(),
                            sni.icon_name.clone())),
+                vol: None, muted: false,
             });
         }
         self.status_items = items;
@@ -1499,12 +1531,12 @@ impl Panel {
         self.cc_rect = if self.items_cfg.control_center { (ry, 40) } else { (ry, 0) };
         let cc_y = ry;
         self.status_rects.clear();
-        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>)> = Vec::new();
+        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>, Option<i32>, bool)> = Vec::new();
         for item in self.status_items.iter().rev() {
             let ih = if item.kind == "battery" { 44 } else { 36 };
             ry -= ih;
             self.status_rects.push((ry, ih, item.kind.to_string()));
-            status_draw.push((ry, ih, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone())));
+            status_draw.push((ry, ih, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone()), item.vol, item.muted));
         }
         self.menus_limit = ry.max(0);
 
@@ -1520,8 +1552,10 @@ impl Panel {
             for menu in &self.menus {
                 v.str(&menu.title).i32(menu.x).i32(menu.w);
             }
-            for (y, _h, label, kind, dim, _off, icon) in &status_draw {
-                v.i32(*y).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
+            for (y, _h, label, kind, dim, off, icon, vol, muted) in &status_draw {
+                v.i32(*y).str(label).str(kind).bool(*dim).bool(*off)
+                    .str(icon.as_deref().unwrap_or(""))
+                    .i32(vol.unwrap_or(-1)).bool(*muted);
             }
             v.finish()
         };
@@ -1586,7 +1620,7 @@ impl Panel {
                 }
             }
             // Status items stacked.
-            for (y, ih, label, kind, dim, off, icon) in &status_draw {
+            for (y, ih, label, kind, dim, off, icon, vol, muted) in &status_draw {
                 if open_kind.as_deref() == Some(kind.as_str()) {
                     markhor_render::fill_rounded(
                         ctx, 3.0, *y as f64 + 2.0,
@@ -1598,7 +1632,7 @@ impl Panel {
                 let glyph = match kind.as_str() {
                     "wifi" => "lucide:wifi",
                     "bluetooth" => "lucide:bluetooth",
-                    "sound" => "lucide:volume-2",
+                    "sound" => markhor_core::volume_glyph(*vol, *muted),
                     _ => "lucide:battery-medium",
                 };
                 let col = if *dim { text.with_alpha(m.disabled_alpha) } else { text };
@@ -1626,26 +1660,14 @@ impl Panel {
                 }
             }
             if show_cc {
-                let cyy = cc_y as f64 + 20.0;
-                for (i, on) in [true, false].iter().enumerate() {
-                    let bx = thick as f64 / 2.0 - 13.0 + i as f64 * 14.0;
-                    markhor_render::fill_rounded(ctx, bx, cyy - 6.0, 11.0, 12.0, m.radius_sm,
-                        if *on { text } else { text.with_alpha(0.35) });
-                    let knob_y = if *on { cyy - 3.5 } else { cyy + 0.5 };
-                    markhor_render::fill_rounded(ctx, bx + 1.5, knob_y, 8.0, 5.0, m.radius_xs,
-                        t.colors.surface_rgba().with_alpha(1.0));
-                }
+                glyphs.draw(ctx, "lucide:sliders-horizontal",
+                    (thick as f64 - 16.0) / 2.0,
+                    cc_y as f64 + 12.0, 16.0, text);
             }
             if show_spot {
-                let cx = thick as f64 / 2.0;
-                let cyy = spot_y as f64 + 18.0;
-                ctx.arc(cx - 2.0, cyy - 2.0, 5.0, 0.0, std::f64::consts::TAU);
-                markhor_render::set(ctx, text);
-                ctx.set_line_width(1.8);
-                let _ = ctx.stroke();
-                ctx.move_to(cx + 2.0, cyy + 2.0);
-                ctx.line_to(cx + 6.0, cyy + 6.0);
-                let _ = ctx.stroke();
+                glyphs.draw(ctx, "lucide:search",
+                    (thick as f64 - 16.0) / 2.0,
+                    spot_y as f64 + 10.0, 16.0, text);
             }
             // Clock stacked HH / MM.
             let (hh, mm) = clock_hh_mm(&clock);
@@ -1696,14 +1718,14 @@ impl Panel {
         let clock_x = rx;
         self.clock_rect = (rx, clock_w);
         if self.items_cfg.spotlight {
-            rx -= 36;
+            rx -= 32;
         }
-        self.spot_rect = if self.items_cfg.spotlight { (rx, 36) } else { (rx, 0) };
+        self.spot_rect = if self.items_cfg.spotlight { (rx, 32) } else { (rx, 0) };
         let spot_rx = rx;
         if self.items_cfg.control_center {
-            rx -= 40;
+            rx -= 32;
         }
-        self.cc_rect = if self.items_cfg.control_center { (rx, 40) } else { (rx, 0) };
+        self.cc_rect = if self.items_cfg.control_center { (rx, 32) } else { (rx, 0) };
         let cc_rx = rx;
         self.status_rects.clear();
         // v0.0.53: macOS status items are glyphs, not text
@@ -1711,17 +1733,21 @@ impl Panel {
         // keeps its percentage beside the battery glyph.
         // v0.0.213: Bluetooth joins the row; dim items are
         // the real off/muted/not-connected state.
-        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>)> = Vec::new(); // (x, w, label, kind, dim)
+        let mut status_draw: Vec<(i32, i32, String, String, bool, bool, Option<String>, Option<i32>, bool)> = Vec::new(); // (x, w, label, kind, dim)
         for item in self.status_items.iter().rev() {
+            // r300fix batch2: one slot width for every
+            // glyph item (32), glyph centred in it —
+            // mixed 36/40/36 slots with left-offset
+            // glyphs read as overlapping/uneven.
             let tw = if item.kind == "battery" {
                 let (tw, _) = markhor_render::text_size(&sctx, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, &item.label);
-                tw as i32 + 24
+                tw as i32 + 16 + 12
             } else {
-                24
+                32
             };
-            rx -= tw + 12;
-            self.status_rects.push((rx, tw + 12, item.kind.to_string()));
-            status_draw.push((rx, tw + 12, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone())));
+            rx -= tw;
+            self.status_rects.push((rx, tw, item.kind.to_string()));
+            status_draw.push((rx, tw, item.label.clone(), item.kind.clone(), item.dim, item.off, item.sni.as_ref().map(|s| s.2.clone()), item.vol, item.muted));
         }
         drop(sctx);
         let _ = &mut scratch;
@@ -1774,8 +1800,10 @@ impl Panel {
                 .bool(self.items_cfg.spotlight)
                 .bool(self.items_cfg.control_center)
                 .str(self.dropdown_kind.as_deref().unwrap_or(""));
-            for (x, _w, label, kind, dim, _off, icon) in &status_draw {
-                v.i32(x - right_start).str(label).str(kind).bool(*dim).str(icon.as_deref().unwrap_or(""));
+            for (x, _w, label, kind, dim, off, icon, vol, muted) in &status_draw {
+                v.i32(x - right_start).str(label).str(kind).bool(*dim).bool(*off)
+                    .str(icon.as_deref().unwrap_or(""))
+                    .i32(vol.unwrap_or(-1)).bool(*muted);
             }
             v.i32(spot_rx - right_start).i32(cc_rx - right_start);
             v.finish()
@@ -1868,20 +1896,21 @@ impl Panel {
                     // glyph was drawn even when Moonlight was
                     // hidden in Settings (a dead icon sitting
                     // on the clock).
+                    // r300fix batch2: real glyphs, centred
+                    // in their 32px slots. The hand-drawn
+                    // toggle pills read as an odd half-moon
+                    // at bar size (owner item 21) and the
+                    // stroked magnifier sat off-centre.
+                    let gy = (h as f64 - 16.0) / 2.0;
                     if show_spot {
-                        draw_spot_icon(ctx, spot_rx, h, text);
+                        glyphs.draw(ctx, "lucide:search",
+                            spot_rx as f64 + 8.0, gy, 16.0, text);
                     }
-                    // Control Hub button (two toggle pills).
-                    let cyy = h as f64 / 2.0;
                     if show_cc {
-                        for (i, on) in [true, false].iter().enumerate() {
-                            let bx = cc_rx as f64 + 8.0 + i as f64 * 13.0;
-                            markhor_render::fill_rounded(ctx, bx, cyy - 6.0, 11.0, 12.0, m.radius_sm, if *on { text } else { text.with_alpha(0.35) });
-                            let knob_y = if *on { cyy - 3.5 } else { cyy + 0.5 };
-                            markhor_render::fill_rounded(ctx, bx + 1.5, knob_y, 8.0, 5.0, m.radius_xs, t.colors.surface_rgba().with_alpha(1.0));
-                        }
+                        glyphs.draw(ctx, "lucide:sliders-horizontal",
+                            cc_rx as f64 + 8.0, gy, 16.0, text);
                     }
-                    for (x, w2, label, kind, dim, off, icon) in &status_draw {
+                    for (x, w2, label, kind, dim, off, icon, vol, muted) in &status_draw {
                         // Open-dropdown highlight, same pill as
                         // an open left menu title.
                         if open_kind.as_deref() == Some(kind.as_str()) {
@@ -1898,27 +1927,30 @@ impl Panel {
                         let glyph = match kind.as_str() {
                             "wifi" => "lucide:wifi",
                             "bluetooth" => "lucide:bluetooth",
-                            "sound" => "lucide:volume-2",
+                            "sound" => markhor_core::volume_glyph(*vol, *muted),
                             _ => "lucide:battery-medium",
                         };
                         let col = if *dim { text.with_alpha(m.disabled_alpha) } else { text };
+                        // Glyph ink centred in the bar and
+                        // in its slot (item 20).
                         let gy = (h as f64 - 16.0) / 2.0;
+                        let gx = *x as f64 + (*w2 as f64 - 16.0) / 2.0;
                         if let Some(icon_name) = icon {
                             if !icon_name.is_empty() {
                                 icons.draw_icon_app(ctx, icon_name, label, "",
-                                    *x as f64 + 8.0, gy, 16.0);
+                                    gx, gy, 16.0);
                             } else {
                                 glyphs.draw(ctx, "lucide:circle-dot",
-                                    *x as f64 + 8.0, gy, 16.0, col);
+                                    gx, gy, 16.0, col);
                             }
                         } else if kind == "battery" {
-                            markhor_render::draw_text_vcenter(ctx, *x as f64 + 4.0, 0.0, h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, col, label);
+                            markhor_render::draw_text_vcenter(ctx, *x as f64 + 6.0, 0.0, h as f64, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, col, label);
                             let (tw, _) = markhor_render::text_size(ctx, &m.font_family, m.small_font_size + 1.0, markhor_render::Weight::Normal, label);
-                            glyphs.draw(ctx, glyph, *x as f64 + 8.0 + tw, gy, 16.0, col);
+                            glyphs.draw(ctx, glyph, *x as f64 + 10.0 + tw, gy, 16.0, col);
                         } else {
-                            glyphs.draw(ctx, glyph, *x as f64 + 8.0, gy, 16.0, col);
+                            glyphs.draw(ctx, glyph, gx, gy, 16.0, col);
                             if status_off_slash(kind, *off) {
-                                draw_off_slash(ctx, *x as f64 + 8.0, gy, col);
+                                draw_off_slash(ctx, gx, gy, col);
                             }
                         }
                     }
@@ -2082,15 +2114,15 @@ impl Panel {
                 } else {
                     MenuData::Loading
                 };
-                let (volume, muted, sinks) = self.sound_cache.get().cloned()
+                let (volume, muted, sinks, mic) = self.sound_cache.get().cloned()
                     .unwrap_or_else(|| (
                         // Slider renders instantly at the
                         // last-known position while pactl
                         // revalidates in the background.
                         markhor_appkit::hw_async::last_known_slider("volume"),
-                        false, Vec::new()));
+                        false, Vec::new(), None));
                 self.sinks = sinks;
-                sound_menu_items_state(volume, muted, &self.sinks, data)
+                sound_menu_items_mic(volume, muted, &self.sinks, data, mic)
             }
             _ => {
                 // Owner #14: battery from the prewarmed cache,
@@ -2726,8 +2758,8 @@ impl Panel {
             panel_log("sound-volume", &format!("pct={} commit", pct));
         }
         self.slider_applier.submit("volume", pct);
-        if let Some((_, muted, sinks)) = self.sound_cache.get().cloned() {
-            self.sound_cache.set((Some(pct), muted, sinks));
+        if let Some((_, muted, sinks, mic)) = self.sound_cache.get().cloned() {
+            self.sound_cache.set((Some(pct), muted, sinks, mic));
         }
         if let Some(menu) = &mut self.dropdown {
             for item in menu.items.iter_mut() {
@@ -3083,14 +3115,32 @@ impl Panel {
                 });
             }
             "sound-mute" => {
-                let muted = self.sound_cache.get().map(|(_, m, _)| *m).unwrap_or(false);
+                let muted = self.sound_cache.get().map(|(_, m, _, _)| *m).unwrap_or(false);
                 // Optimistic cache flip; worker applies timed.
-                if let Some((vol, _, sinks)) = self.sound_cache.get().cloned() {
-                    self.sound_cache.set((vol, !muted, sinks));
+                if let Some((vol, _, sinks, mic)) = self.sound_cache.get().cloned() {
+                    self.sound_cache.set((vol, !muted, sinks, mic));
                 }
                 self.run_async("sound-mute", &format!("muted={}", !muted), move || {
                     markhor_appkit::hw_async::sound_set_mute(!muted)
                 });
+            }
+            "mic-mute" => {
+                let mic_muted = self.sound_cache.get()
+                    .and_then(|(_, _, _, mic)| mic.as_ref().map(|(m, _)| *m))
+                    .unwrap_or(false);
+                if let Some((vol, muted, sinks, mic)) =
+                    self.sound_cache.get().cloned()
+                {
+                    let mic = mic.map(|(_, n)| (!mic_muted, n));
+                    self.sound_cache.set((vol, muted, sinks, mic));
+                }
+                self.run_async("mic-mute",
+                    &format!("muted={}", !mic_muted), move || {
+                        markhor_core::sound_set_input_mute(!mic_muted)
+                            .map(|_| if mic_muted {
+                                "microphone unmuted".into()
+                            } else { "microphone muted".into() })
+                    });
             }
             _ if action.starts_with("wifi-net:") => {
                 if let Ok(i) = action["wifi-net:".len()..].parse::<usize>() {
@@ -3580,7 +3630,7 @@ fn main() {
                         // Cached volume (Batch B: was a
                         // synchronous pactl fork per notch).
                         panel.sound_cache.refresh_if_stale(fetch_sound);
-                        if let Some(vol) = panel.sound_cache.get().and_then(|(v, _, _)| *v) {
+                        if let Some(vol) = panel.sound_cache.get().and_then(|(v, _, _, _)| *v) {
                             let pct = (vol + if e.detail == 4 { 5 } else { -5 }).clamp(0, 100);
                             panel.apply_volume(pct, true);
                             panel.draw_bar();

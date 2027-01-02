@@ -24,6 +24,20 @@ struct Hit {
     action: String,
 }
 
+/// r300fix batch2: the most specific (smallest-area)
+/// hit under the pointer wins. First-registered-wins
+/// meant a whole-row hit (switch row, icon list row)
+/// registered before its trailing buttons stole their
+/// clicks — controls that looked right and did the
+/// wrong thing. Pure.
+fn pick_hit(hits: &[Hit], x: i32, y: i32) -> Option<Hit> {
+    hits.iter()
+        .filter(|h| x >= h.x && x < h.x + h.w
+            && y >= h.y && y < h.y + h.h)
+        .min_by_key(|h| (h.w as i64) * (h.h as i64))
+        .cloned()
+}
+
 struct Settings {
     conn: Conn,
     win: Window,
@@ -3199,6 +3213,36 @@ fn nm_dns_apply(uuid: &str, device: &str, dns: &[String])
 }
 
 /// Timed Bluetooth device list (collector worker).
+/// Device-type glyph from the friendly BlueZ kind
+/// (name hints as fallback) — headphones should not
+/// wear the generic Bluetooth tile (item 5). Pure.
+fn bt_device_glyph(kind: &str, name: &str) -> &'static str {
+    let k = kind.to_lowercase();
+    let n = name.to_lowercase();
+    if k.contains("headphone") || k.contains("headset")
+        || n.contains("headphone") || n.contains("airpod")
+        || n.contains("earbud") || n.contains("buds") {
+        "lucide:headphones"
+    } else if k.contains("speaker") || n.contains("speaker") {
+        "lucide:speaker"
+    } else if k.contains("mouse") || n.contains("mouse") {
+        "lucide:mouse"
+    } else if k.contains("keyboard") || n.contains("keyboard") {
+        "lucide:keyboard"
+    } else if k.contains("phone") || n.contains("iphone")
+        || n.contains("phone") {
+        "lucide:smartphone"
+    } else if k.contains("watch") || n.contains("watch") {
+        "lucide:watch"
+    } else if k.contains("computer") {
+        "lucide:monitor"
+    } else if k.contains("printer") {
+        "lucide:printer"
+    } else {
+        "lucide:bluetooth"
+    }
+}
+
 fn bt_devices_timed() -> Vec<markhor_core::BtDevice> {
     let mut out = Vec::new();
     if let Ok(list) = run_cmd_long("bluetoothctl", &["devices"], 10) {
@@ -5094,6 +5138,9 @@ struct HostSnap {
     sources: Vec<markhor_core::SoundDevice>,
     in_vol: Option<i32>,
     in_muted: bool,
+    /// Friendly name of the real microphone the input
+    /// controls drive (never a sink monitor).
+    mic_name: String,
     snd_apps: Vec<markhor_core::SoundApp>,
     alert_sounds: Vec<String>,
     // Displays
@@ -5129,6 +5176,11 @@ struct HostSnap {
     proxy_port: String,
     env_proxy: String,
     batt_lines: Vec<String>,
+    /// Structured battery rows (glyph, label, value)
+    /// + hero state, for the icon card (batch2).
+    batt_rows: Vec<(String, String, String)>,
+    batt_pct: Option<i32>,
+    batt_status: String,
     batt_present: bool,
     charge_limit: Option<i32>,
     charge_limit_path: String,
@@ -5254,6 +5306,7 @@ fn write_lightdm_dropin(auto_user: &str, guest: bool)
 /// time/rate + power-profiles state. Honest lines only.
 fn collect_battery(s: &mut HostSnap) {
     let mut lines: Vec<String> = Vec::new();
+    let mut rows: Vec<(String, String, String)> = Vec::new();
     // MARKHOR_POWER_SUPPLY_DIR overrides the sysfs root
     // (proof fixtures; same shape as the passwd/lightdm
     // overrides on the Users page).
@@ -5273,6 +5326,9 @@ fn collect_battery(s: &mut HostSnap) {
                 .unwrap_or(-1);
             // R38: unreadable capacity is unknown, not
             // "-1%"; sysfs can also read over 100 briefly.
+            if pct >= 0 {
+                s.batt_pct = Some(pct.clamp(0, 100) as i32);
+            }
             if pct < 0 {
                 lines.push("Charge: unknown".to_string());
             } else {
@@ -5281,14 +5337,15 @@ fn collect_battery(s: &mut HostSnap) {
             let status_owned = std::fs::read_to_string(
                 base.join("status")).unwrap_or_default();
             let status_raw = status_owned.trim();
-            lines.push(format!("  {}", match status_raw {
+            s.batt_status = match status_raw {
                 "Charging" => "Charging",
                 "Discharging" => "Discharging",
                 "Full" => "Fully charged",
                 "Not charging" => "Not charging",
                 "" => "Unknown",
                 other => other,
-            }));
+            }.to_string();
+            lines.push(format!("  {}", s.batt_status));
             lines.push("  Internal battery".to_string());
             let read_i = |n: &str| std::fs::read_to_string(base.join(n))
                 .ok().and_then(|x| x.trim().parse::<i64>().ok());
@@ -5305,20 +5362,32 @@ fn collect_battery(s: &mut HostSnap) {
                     lines.push(format!(
                         "  Health: {}% of design capacity",
                         f * 100 / d));
+                    rows.push(("lucide:heart-pulse".into(),
+                        "Health".into(),
+                        format!("{}% of design capacity", f * 100 / d)));
                     lines.push(format!(
                         "  Capacity: {} {} of {} {} design",
                         f / 1000, unit, d / 1000, unit));
+                    rows.push(("lucide:battery-medium".into(),
+                        "Capacity".into(),
+                        format!("{} {} of {} {} design",
+                            f / 1000, unit, d / 1000, unit)));
                 }
             }
             if let Some(c) = read_i("cycle_count") {
                 if c >= 0 {
                     lines.push(format!("  Cycle count: {}", c));
+                    rows.push(("lucide:refresh-cw".into(),
+                        "Cycle count".into(), format!("{}", c)));
                 }
             }
             if let Some(uv) = read_i("voltage_now") {
                 if uv > 0 {
                     lines.push(format!("  Voltage: {:.2} V",
                         uv as f64 / 1_000_000.0));
+                    rows.push(("lucide:zap".into(),
+                        "Voltage".into(),
+                        format!("{:.2} V", uv as f64 / 1_000_000.0)));
                 }
             }
             // R38: temp is 0.1 C and can be <= 0 in the
@@ -5327,6 +5396,9 @@ fn collect_battery(s: &mut HostSnap) {
                 if t > -1000 {
                     lines.push(format!("  Temperature: {:.1}°C", // R284 spelling
                         t as f64 / 10.0));
+                    rows.push(("lucide:thermometer".into(),
+                        "Temperature".into(),
+                        format!("{:.1}°C", t as f64 / 10.0)));
                 }
             }
             if let Some(mfr) = std::fs::read_to_string(
@@ -5335,6 +5407,8 @@ fn collect_battery(s: &mut HostSnap) {
                 .filter(|x| !x.is_empty())
             {
                 lines.push(format!("  Manufacturer: {}", mfr));
+                rows.push(("lucide:info".into(),
+                    "Manufacturer".into(), mfr.clone()));
             }
             let limit_path = base.join("charge_control_end_threshold");
             if let Some(limit) = std::fs::read_to_string(&limit_path)
@@ -5363,6 +5437,8 @@ fn collect_battery(s: &mut HostSnap) {
                             {
                                 if let Some(l) = markhor_core::names::battery_time_label(mins, false) {
                                     lines.push(format!("  {l}")); // R295
+                                    rows.push(("lucide:clock".into(),
+                                        "Time remaining".into(), l.clone()));
                                 }
                             }
                         } else if let Some(v) =
@@ -5373,6 +5449,8 @@ fn collect_battery(s: &mut HostSnap) {
                             {
                                 if let Some(l) = markhor_core::names::battery_time_label(mins, true) {
                                     lines.push(format!("  {l}")); // R295
+                                    rows.push(("lucide:clock".into(),
+                                        "Time to full".into(), l.clone()));
                                 }
                             }
                         } else if let Some(v) =
@@ -5390,6 +5468,7 @@ fn collect_battery(s: &mut HostSnap) {
         }
     }
     s.batt_lines = lines;
+    s.batt_rows = rows;
     s.ppd_present = cmd_exists("powerprofilesctl");
     if s.ppd_present {
         s.power_profile = run_cmd("powerprofilesctl", &["get"]).ok()
@@ -5796,8 +5875,13 @@ fn collect_host_snap_inner(page: &str) -> HostSnap {
             s.snd_muted = run_cmd_long("pactl", &["get-sink-mute", "@DEFAULT_SINK@"], 5).map(|o| o.contains("yes")).unwrap_or(false);
             s.sinks = sound_devices_timed(false);
             s.sources = sound_devices_timed(true);
-            s.in_vol = run_cmd_long("pactl", &["get-source-volume", "@DEFAULT_SOURCE@"], 5).ok().and_then(|o| markhor_core::hw::parse_percent(&o));
-            s.in_muted = run_cmd_long("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"], 5).map(|o| o.contains("yes")).unwrap_or(false);
+            // Real microphone, not @DEFAULT_SOURCE@ —
+            // that is often a sink monitor, so the level
+            // shown (and the test recording) was silence
+            // (item 5 mic). Core resolves + repairs it.
+            s.in_vol = markhor_core::sound_input_volume();
+            s.in_muted = markhor_core::sound_input_muted();
+            s.mic_name = markhor_core::sound_input_name();
             s.snd_apps = run_cmd_long("pactl", &["list", "sink-inputs"], 10).map(|o| markhor_core::hw::parse_sink_inputs(&o)).unwrap_or_default();
             let mut sounds: Vec<String> = Vec::new();
             let home_sounds = format!(
@@ -8035,18 +8119,20 @@ impl Settings {
                     if !subs.is_empty() {
                         let hits_bottom = self.hits.iter()
                             .map(|hh| hh.y + hh.h).max().unwrap_or(0);
-                        let mut ny = self.content_bottom.max(hits_bottom)
+                        let ny = self.content_bottom.max(hits_bottom)
                             + m.section_gap;
-                        self.row_label(ctx, cx, ny, m, t,
+                        // r300fix batch2 (item 14): a proper
+                        // grouped nav card (icon tile +
+                        // title + chevron), not a stretched
+                        // empty full-width button row.
+                        let ny = ny + self.section_header(ctx, cx, ny, m, t,
                             &format!("More in {}", page_label(&page_id)));
-                        ny += m.sidebar_row_height;
-                        for sub in subs {
-                            self.button(ctx, cx, ny, cw.max(200),
-                                &format!("{}…", page_label(sub)), false,
-                                &format!("page:{}", sub), m, t);
-                            ny += m.form_row_height;
-                        }
-                        self.content_bottom = self.content_bottom.max(ny);
+                        let rows: Vec<(&str, &str, &str)> = subs.iter()
+                            .map(|sub| (*sub, page_label(sub), ""))
+                            .collect();
+                        let bottom = self.nav_group(ctx, cx, ny, cw,
+                            &rows, m, t);
+                        self.content_bottom = self.content_bottom.max(bottom);
                     }
                 }
                 self.paint_band = None;
@@ -8684,6 +8770,40 @@ impl Settings {
         self.button_enabled(ctx, x, y, w, label, active, action, true, m, t);
     }
 
+    /// Square icon-only button (batch2 button-clutter
+    /// reduction: trust/forget/auto are icons, the one
+    /// primary action keeps its label). Hover wash via
+    /// the same hover_hit path as text buttons.
+    fn icon_button(&mut self, ctx: &cairo::Context, x: i32, y: i32,
+                   glyph: &str, active: bool, action: &str,
+                   m: &markhor_theme::Metrics, t: &Theme) {
+        let ch = m.settings_control_height.max(28);
+        self.note_row(y, ch);
+        if self.row_visible(y, ch) {
+            let hovered = self.hover_hit.as_ref()
+                .is_some_and(|h| h.action == action);
+            let bg = if active {
+                t.colors.c(&t.colors.accent).with_alpha(0.16)
+            } else if hovered {
+                t.colors.c(&t.colors.accent).with_alpha(0.10)
+            } else {
+                t.colors.c(&t.colors.surface)
+            };
+            markhor_render::fill_rounded(ctx, x as f64, y as f64,
+                ch as f64, ch as f64, m.radius_sm, bg);
+            markhor_render::stroke_rounded(ctx, x as f64, y as f64,
+                ch as f64, ch as f64, m.radius_sm,
+                t.colors.c(&t.colors.border), 1.0);
+            let _ = self.glyphs.draw(ctx, glyph,
+                x as f64 + (ch as f64 - 16.0) / 2.0,
+                y as f64 + (ch as f64 - 16.0) / 2.0, 16.0,
+                if active { t.colors.c(&t.colors.accent) }
+                else { t.colors.c(&t.colors.text_secondary) });
+        }
+        self.hits.push(Hit { x, y, w: ch, h: ch,
+            action: action.to_string() });
+    }
+
     /// Button that can be honestly disabled: dimmed, and no
     /// hit is registered, so it can neither be clicked nor
     /// Tab-focused while its feature is off (round-2 audit:
@@ -8811,9 +8931,7 @@ impl Settings {
     }
 
     fn te_slider_press(&mut self, x: i32, y: i32) -> bool {
-        let Some(hit) = self.hits.iter()
-            .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
-            .cloned()
+        let Some(hit) = pick_hit(&self.hits, x, y)
         else { return false };
         if !(hit.action.starts_with("te-slider:")
             || hit.action.starts_with("te-rgb:")
@@ -10347,7 +10465,13 @@ let mut bx = x;
             let used = markhor_render::draw_text_multiline(ctx, x as f64, y as f64, wrap_w, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, line, 0, false);
             y += used as i32 + m.paragraph_spacing;
         }
-        self.note_row(start_y, y - start_y);
+        // r300fix batch2: info/footnote text is a LABEL,
+        // not a control row — it sits outside/below the
+        // grouped card (macOS footnote shape) instead of
+        // merging into the card and stretching its
+        // padding. Pages whose whole content is info use
+        // grouped_info_lines for a real card.
+        self.note_label(start_y, y - start_y);
         self.content_bottom = self.content_bottom.max(y);
         y
     }
@@ -10360,16 +10484,20 @@ let mut bx = x;
     /// multiline layout (drawn once under an empty clip), so the
     /// card always fits the wrapped text. Returns card bottom.
     fn grouped_info_lines(&mut self, ctx: &cairo::Context, x: i32, cw: i32, y: i32, lines: &[String], m: &markhor_theme::Metrics, t: &Theme) -> i32 {
-        // v0.0.227: grouped card inner pad is
-        // card_padding on all sides (was 16/12 x/y,
-        // a different family from the modal's 16).
-        let pad_x = m.card_padding;
-        let pad_y = m.card_padding;
+        // r300fix batch2: identical card geometry to
+        // the cluster cards and nav groups — card edge
+        // at x-grouped_card_inset, text inset
+        // grouped_card_inset from it, 12px top/bottom
+        // (the cluster pad). Was a narrower card with
+        // card_padding inside, so Battery's info card
+        // never lined up with the card below it.
+        let pad_x = m.grouped_card_inset.max(0);
+        let pad_y = 12;
         let row_gap = m.spacing_sm;
         let lines_owned: Vec<String> = lines.iter()
             .map(|l| collapse_line(l)).collect();
         let lines = &lines_owned;
-        let wrap_w = (cw - 2 * pad_x).max(160) as f64;
+        let wrap_w = cw.max(160) as f64;
         // Measure pass (empty clip: layout only, nothing paints).
         let mut heights: Vec<i32> = Vec::new();
         ctx.save().unwrap();
@@ -10382,8 +10510,8 @@ let mut bx = x;
         ctx.restore().unwrap();
         let content_h: i32 = heights.iter().sum::<i32>() + row_gap * lines.len().saturating_sub(1) as i32;
         let card_h = content_h + 2 * pad_y;
-        markhor_render::fill_rounded(ctx, x as f64, y as f64, cw as f64, card_h as f64, m.card_radius, t.colors.c(&t.colors.surface));
-        markhor_render::stroke_rounded(ctx, x as f64, y as f64, cw as f64, card_h as f64, m.card_radius, t.colors.c(&t.colors.border).with_alpha(0.55), 1.0);
+        markhor_render::fill_rounded(ctx, (x - pad_x) as f64, y as f64, (cw + 2 * pad_x) as f64, card_h as f64, m.radius_lg, t.colors.c(&t.colors.surface));
+        markhor_render::stroke_rounded(ctx, (x - pad_x) as f64, y as f64, (cw + 2 * pad_x) as f64, card_h as f64, m.radius_lg, t.colors.c(&t.colors.border).with_alpha(m.grouped_separator_alpha), 1.0);
         let mut ry = y + pad_y;
         for (i, line) in lines.iter().enumerate() {
             let col = if line.starts_with("  ") {
@@ -10391,17 +10519,73 @@ let mut bx = x;
             } else {
                 t.colors.c(&t.colors.text)
             };
-            markhor_render::draw_text_multiline(ctx, (x + pad_x) as f64, ry as f64, wrap_w, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, line, 0, false);
+            markhor_render::draw_text_multiline(ctx, x as f64, ry as f64, wrap_w, &m.font_family, m.font_size, markhor_render::Weight::Normal, col, line, 0, false);
             ry += heights[i];
             if i + 1 < lines.len() {
                 let sep_y = ry + row_gap / 2;
                 markhor_render::set(ctx, t.colors.c(&t.colors.border).with_alpha(0.5));
-                ctx.rectangle((x + pad_x) as f64, sep_y as f64, (cw - 2 * pad_x) as f64, 1.0);
+                ctx.rectangle(x as f64, sep_y as f64, cw as f64, 1.0);
                 let _ = ctx.fill();
                 ry += row_gap;
             }
         }
         self.note_blocker(y, card_h);
+        self.content_bottom = self.content_bottom.max(y + card_h);
+        y + card_h
+    }
+
+
+    /// Icon + label + value rows in one grouped card
+    /// (batch2: Battery details were plain indented
+    /// text with no icons and a card that never lined
+    /// up). Same card geometry as every other card:
+    /// edge x-inset, rows at form pitch, hairlines
+    /// inset past the icon tile. Returns card bottom.
+    fn icon_info_rows(&mut self, ctx: &cairo::Context, x: i32, cw: i32,
+                      y: i32, rows: &[(String, String, String)],
+                      m: &markhor_theme::Metrics, t: &Theme) -> i32 {
+        let pad = m.grouped_card_inset.max(0);
+        let row_h = 44;
+        let card_h = row_h * rows.len() as i32 + 8;
+        self.note_blocker(y, card_h);
+        if self.row_visible(y, card_h) {
+            markhor_render::fill_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.surface));
+            markhor_render::stroke_rounded(ctx, (x - pad) as f64, y as f64,
+                (cw + 2 * pad) as f64, card_h as f64, m.radius_lg,
+                t.colors.c(&t.colors.border)
+                    .with_alpha(m.grouped_separator_alpha), 1.0);
+            for (i, (glyph, label, value)) in rows.iter().enumerate() {
+                let ry = y + 4 + i as i32 * row_h;
+                let tile = 28.0;
+                let ty = ry as f64 + (row_h as f64 - tile) / 2.0;
+                markhor_render::fill_rounded(ctx, x as f64, ty,
+                    tile, tile, 7.0,
+                    t.colors.c(&t.colors.accent).with_alpha(0.14));
+                let _ = self.glyphs.draw(ctx, glyph,
+                    x as f64 + 5.0, ty + 5.0, 18.0,
+                    t.colors.c(&t.colors.accent));
+                let tx = x + 42;
+                let vw = markhor_render::text_size(ctx, &m.font_family,
+                    m.font_size, markhor_render::Weight::Normal, value).0;
+                markhor_render::draw_text_box_vcenter(ctx, tx as f64,
+                    ry as f64, (cw - 42 - vw as i32 - 16).max(40) as f64,
+                    row_h as f64, &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text), label, false);
+                markhor_render::draw_text_box_vcenter(ctx,
+                    (x + cw) as f64 - vw, ry as f64, vw,
+                    row_h as f64, &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary), value, false);
+                if i + 1 < rows.len() {
+                    markhor_appkit::draw_separator_inset(ctx,
+                        tx as f64, (ry + row_h) as f64,
+                        cw as f64, 42.0, t);
+                }
+            }
+        }
         self.content_bottom = self.content_bottom.max(y + card_h);
         y + card_h
     }
@@ -10557,7 +10741,12 @@ let mut bx = x;
                 markhor_appkit::ControlState::default(), m, t);
         }
         self.note_row(y, ch + extra);
-        self.hits.push(Hit { x: sx, y, w: markhor_appkit::SWITCH_W, h: ch, action: action.to_string() });
+        // r300fix batch2: the whole row toggles, not
+        // only the switch knob (owner: buttons/controls
+        // "not working properly" — clicking the label
+        // did nothing).
+        let (ccx, ccw) = content_column(self.w, self.eff_sidebar_w(m), m);
+        self.hits.push(Hit { x: ccx, y, w: ccw, h: ch + extra, action: action.to_string() });
         self.content_bottom = self.content_bottom.max(y + ch + extra);
         extra
     }
@@ -10804,8 +10993,8 @@ let mut bx = x;
         let mut ph = (pw * rh / rw).max(60);
         // Cap so mode/scope/Set stay above the fold in
         // a workarea-height window (572 in the proof).
-        if ph > 210 {
-            ph = 210;
+        if ph > 160 {
+            ph = 160;
             pw = (ph * rw / rh).min(cw);
         }
         let px = x + (cw - pw) / 2;
@@ -10883,101 +11072,23 @@ let mut bx = x;
             t.colors.c(&t.colors.text_secondary), &caption, false);
         y += markhor_render::line_height(m, m.small_font_size).ceil() as i32 + m.spacing_md;
 
-        // Mode segmented control (image sources only;
-        // solid/gradient fill the screen by definition).
-        let is_image = matches!(sel.source, Source::Image { .. });
-        let mut mode_xy: Vec<String> = Vec::new();
-        if is_image {
-            let buttons: Vec<(&str, bool, &str, i32)> = Mode::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        mode.short_label(),
-                        sel.mode == *mode,
-                        match mode {
-                            Mode::Fill => "wp:mode:fill",
-                            Mode::Fit => "wp:mode:fit",
-                            Mode::Stretch => "wp:mode:stretch",
-                            Mode::Center => "wp:mode:center",
-                            Mode::Tile => "wp:mode:tile",
-                        },
-                        72,
-                    )
-                })
-                .collect();
-            let hits_before = self.hits.len();
-            let extra = self.segmented_row(ctx, x, y, cw, "Layout", &buttons, m, t);
-            for hit in self.hits.iter().skip(hits_before) {
-                if let Some(mode) = hit.action.strip_prefix("wp:mode:") {
-                    mode_xy.push(format!(
-                        "{}@{},{},{},{}",
-                        mode,
-                        hit.x + hit.w / 2,
-                        hit.y + hit.h / 2 + shift,
-                        hit.w,
-                        hit.h
-                    ));
-                }
-            }
-            y += m.form_row_height + extra;
-            // Background surround for Fit/Centre: Auto is
-            // the wallpaper_fallback token, swatches pin
-            // a colour on the spec.
-            if matches!(sel.mode, Mode::Fit | Mode::Center) {
-                self.row_label(ctx, x, y, m, t, "Background");
-                let sw_step = 26 + m.spacing_sm;
-                let mut bx = x + 130;
-                let auto_sel = sel.bg.is_none();
-                markhor_render::fill_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
-                    m.radius_sm, Rgba::rgb(&t.colors.wallpaper_fallback));
-                markhor_render::stroke_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
-                    m.radius_sm,
-                    if auto_sel { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
-                    if auto_sel { 2.0 } else { 1.0 });
-                self.hits.push(Hit { x: bx, y, w: 26, h: 22, action: "wp:bg:auto".into() });
-                bx += sw_step;
-                for (_, hex) in markhor_theme::wallpaper::SOLIDS.iter().take(8) {
-                    let active = sel.bg.as_deref()
-                        .map(|b| b.eq_ignore_ascii_case(hex)).unwrap_or(false);
-                    markhor_render::fill_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
-                        m.radius_sm, Rgba::rgb(hex));
-                    markhor_render::stroke_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
-                        m.radius_sm,
-                        if active { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
-                        if active { 2.0 } else { 1.0 });
-                    self.hits.push(Hit { x: bx, y, w: 26, h: 22,
-                        action: format!("wp:bg:{}", hex) });
-                    bx += sw_step;
-                    if bx + 26 > x + cw {
-                        break;
-                    }
-                }
-                y += m.form_row_height;
-            }
-        } else {
-            let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
-                t.colors.c(&t.colors.text_secondary), m,
-                "Solid colours and gradients always fill the screen, so there is no fill mode to choose.");
-            y += m.form_row_height + extra;
-        }
-
-        // Scope + Set/Cancel/Add Photo.
-        let extra = self.segmented_row(ctx, x, y, cw, "Apply to", &[
-            ("All Places", self.wp_scope_all, "wp:scope:all", 110),
-            ("This Place", !self.wp_scope_all, "wp:scope:this", 110),
-        ], m, t);
-        y += m.form_row_height + extra;
-        let dirty = self.wp_dynamic_pending
+        // Tiles are the choice (item 14: buttons
+        // everywhere, grid below the fold). A tile click
+        // applies at once; Set/Cancel only appear while
+        // something is actually pending.
+        let dirty_early = self.wp_dynamic_pending
                 .map(|d| d != store.dynamic.enabled).unwrap_or(false)
             || resolved.key() != live.key()
             || (self.wp_scope_all && store.has_override(self.wp_space))
             || (!self.wp_scope_all && !store.has_override(self.wp_space));
+        let mut flow_items: Vec<(&str, &str, bool, bool)> = Vec::new();
+        if dirty_early {
+            flow_items.push(("Set Wallpaper", "wp:set", true, true));
+            flow_items.push(("Cancel", "wp:cancel", false, true));
+        }
+        flow_items.push(("Add Photo…", "wp:add", false, true));
         let flow_y = y;
-        y = self.button_flow_enabled(ctx, x, y, cw, &[
-            ("Set Wallpaper", "wp:set", dirty, dirty),
-            ("Cancel", "wp:cancel", false, dirty),
-            ("Add Photo…", "wp:add", false, true),
-        ], m, t);
+        y = self.button_flow_enabled(ctx, x, y, cw, &flow_items, m, t);
         let xy_of = |hits: &[Hit], a: &str| hits.iter().rev()
             .find(|h| h.action == a)
             .map(|h| (h.x + h.w / 2, h.y + h.h / 2 + shift))
@@ -10985,47 +11096,6 @@ let mut bx = x;
         let set_xy = xy_of(&self.hits, "wp:set");
         let cancel_xy = xy_of(&self.hits, "wp:cancel");
         let add_xy = xy_of(&self.hits, "wp:add");
-        if is_image {
-            // Only a real pair gets a switch: Aurora, or a
-            // picture with a chosen dark counterpart.
-            // Highlands ships one image, so it offers the
-            // chooser instead of a dead toggle.
-            if sel.is_builtin_pair() || sel.dark_file.is_some() {
-                y += m.form_row_height + self.switch_row(ctx, x, y, "Change with Light/Dark",
-                    sel.change_with_appearance, "wp:pair", m, t);
-                if sel.dark_file.is_some() {
-                    y = self.button_flow(ctx, x, y, cw, &[
-                        ("Change Dark Picture…", "wp:dark-pick", false),
-                        ("Remove Dark Picture", "wp:dark-clear", false),
-                    ], m, t);
-                }
-            } else {
-                y = self.info_lines(ctx, x, y, &[
-                    "This picture has no dark version yet. Choose \
-                     one and it will change with Light/Dark.".into(),
-                ], m, t) + m.spacing_sm;
-                y = self.button_flow(ctx, x, y, cw,
-                    &[("Choose Dark Picture…", "wp:dark-pick", false)], m, t);
-            }
-        }
-        // Batch 7 dynamic wallpaper toggle (day/night pair
-        // by local time; per-Place overrides still win).
-        {
-            let dyn_on = self.wp_dynamic_pending.unwrap_or(store.dynamic.enabled);
-            y += m.form_row_height + self.switch_row(ctx, x, y,
-                "Dynamic wallpaper (day/night)", dyn_on, "wp:dynamic", m, t);
-            if dyn_on {
-                y = self.info_lines(ctx, x, y, &[format!(
-                    "Day: {} from {:02}:{:02} \u{b7} Night: {} from {:02}:{:02}. Edit [dynamic] in wallpapers.toml for other pictures/times.",
-                    store.dynamic.day_file, store.dynamic.day_start / 60, store.dynamic.day_start % 60,
-                    store.dynamic.night_file, store.dynamic.night_start / 60, store.dynamic.night_start % 60)], m, t)
-                    + m.spacing_sm;
-            }
-        }
-        let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
-            t.colors.c(&t.colors.text_secondary), m,
-            "One wallpaper for this display. Per-display wallpapers and Span need a multi-display model Markhor does not have yet.");
-        y += m.sidebar_row_height + extra;
 
         // Thumbnail grid sections.
         let tiles = wp_tiles(&store);
@@ -11131,6 +11201,134 @@ let mut bx = x;
             row_y += tile_h + label_h + gap;
         }
         self.content_bottom = self.content_bottom.max(row_y);
+        y = row_y + m.spacing_sm;
+        // Mode segmented control (image sources only;
+        // solid/gradient fill the screen by definition).
+        let is_image = matches!(sel.source, Source::Image { .. });
+        let mut mode_xy: Vec<String> = Vec::new();
+        if is_image {
+            let buttons: Vec<(&str, bool, &str, i32)> = Mode::ALL
+                .iter()
+                .map(|mode| {
+                    (
+                        mode.short_label(),
+                        sel.mode == *mode,
+                        match mode {
+                            Mode::Fill => "wp:mode:fill",
+                            Mode::Fit => "wp:mode:fit",
+                            Mode::Stretch => "wp:mode:stretch",
+                            Mode::Center => "wp:mode:center",
+                            Mode::Tile => "wp:mode:tile",
+                        },
+                        72,
+                    )
+                })
+                .collect();
+            let hits_before = self.hits.len();
+            let extra = self.segmented_row(ctx, x, y, cw, "Layout", &buttons, m, t);
+            for hit in self.hits.iter().skip(hits_before) {
+                if let Some(mode) = hit.action.strip_prefix("wp:mode:") {
+                    mode_xy.push(format!(
+                        "{}@{},{},{},{}",
+                        mode,
+                        hit.x + hit.w / 2,
+                        hit.y + hit.h / 2 + shift,
+                        hit.w,
+                        hit.h
+                    ));
+                }
+            }
+            y += m.form_row_height + extra;
+            // Background surround for Fit/Centre: Auto is
+            // the wallpaper_fallback token, swatches pin
+            // a colour on the spec.
+            if matches!(sel.mode, Mode::Fit | Mode::Center) {
+                self.row_label(ctx, x, y, m, t, "Background");
+                let sw_step = 26 + m.spacing_sm;
+                let mut bx = x + 130;
+                let auto_sel = sel.bg.is_none();
+                markhor_render::fill_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
+                    m.radius_sm, Rgba::rgb(&t.colors.wallpaper_fallback));
+                markhor_render::stroke_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
+                    m.radius_sm,
+                    if auto_sel { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
+                    if auto_sel { 2.0 } else { 1.0 });
+                self.hits.push(Hit { x: bx, y, w: 26, h: 22, action: "wp:bg:auto".into() });
+                bx += sw_step;
+                for (_, hex) in markhor_theme::wallpaper::SOLIDS.iter().take(8) {
+                    let active = sel.bg.as_deref()
+                        .map(|b| b.eq_ignore_ascii_case(hex)).unwrap_or(false);
+                    markhor_render::fill_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
+                        m.radius_sm, Rgba::rgb(hex));
+                    markhor_render::stroke_rounded(ctx, bx as f64, y as f64, 26.0, 22.0,
+                        m.radius_sm,
+                        if active { t.colors.c(&t.colors.accent) } else { t.colors.c(&t.colors.border) },
+                        if active { 2.0 } else { 1.0 });
+                    self.hits.push(Hit { x: bx, y, w: 26, h: 22,
+                        action: format!("wp:bg:{}", hex) });
+                    bx += sw_step;
+                    if bx + 26 > x + cw {
+                        break;
+                    }
+                }
+                y += m.form_row_height;
+            }
+        } else {
+            let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
+                t.colors.c(&t.colors.text_secondary), m,
+                "Solid colours and gradients always fill the screen, so there is no fill mode to choose.");
+            y += m.form_row_height + extra;
+        }
+
+        // Scope + Set/Cancel/Add Photo.
+        let extra = self.segmented_row(ctx, x, y, cw, "Apply to", &[
+            ("All Places", self.wp_scope_all, "wp:scope:all", 110),
+            ("This Place", !self.wp_scope_all, "wp:scope:this", 110),
+        ], m, t);
+        y += m.form_row_height + extra;
+        let dirty = dirty_early;
+        if is_image {
+            // Only a real pair gets a switch: Aurora, or a
+            // picture with a chosen dark counterpart.
+            // Highlands ships one image, so it offers the
+            // chooser instead of a dead toggle.
+            if sel.is_builtin_pair() || sel.dark_file.is_some() {
+                y += m.form_row_height + self.switch_row(ctx, x, y, "Change with Light/Dark",
+                    sel.change_with_appearance, "wp:pair", m, t);
+                if sel.dark_file.is_some() {
+                    y = self.button_flow(ctx, x, y, cw, &[
+                        ("Change Dark Picture…", "wp:dark-pick", false),
+                        ("Remove Dark Picture", "wp:dark-clear", false),
+                    ], m, t);
+                }
+            } else {
+                y = self.info_lines(ctx, x, y, &[
+                    "This picture has no dark version yet. Choose \
+                     one and it will change with Light/Dark.".into(),
+                ], m, t) + m.spacing_sm;
+                y = self.button_flow(ctx, x, y, cw,
+                    &[("Choose Dark Picture…", "wp:dark-pick", false)], m, t);
+            }
+        }
+        // Batch 7 dynamic wallpaper toggle (day/night pair
+        // by local time; per-Place overrides still win).
+        {
+            let dyn_on = self.wp_dynamic_pending.unwrap_or(store.dynamic.enabled);
+            y += m.form_row_height + self.switch_row(ctx, x, y,
+                "Dynamic wallpaper (day/night)", dyn_on, "wp:dynamic", m, t);
+            if dyn_on {
+                y = self.info_lines(ctx, x, y, &[format!(
+                    "Day: {} from {:02}:{:02} \u{b7} Night: {} from {:02}:{:02}. Edit [dynamic] in wallpapers.toml for other pictures/times.",
+                    store.dynamic.day_file, store.dynamic.day_start / 60, store.dynamic.day_start % 60,
+                    store.dynamic.night_file, store.dynamic.night_start / 60, store.dynamic.night_start % 60)], m, t)
+                    + m.spacing_sm;
+            }
+        }
+        let extra = self.note_line(ctx, x, y as f64, cw, m.small_font_size,
+            t.colors.c(&t.colors.text_secondary), m,
+            "One wallpaper for this display. Per-display wallpapers and Span need a multi-display model Markhor does not have yet.");
+        y += m.sidebar_row_height + extra;
+
 
         let mut ctrl_xy: Vec<String> = Vec::new();
         for hit in &self.hits {
@@ -11750,11 +11948,83 @@ let mut bx = x;
                 let magn = dv.get("magnification").and_then(|v| v.as_bool()).unwrap_or(false);
                 let showr = dv.get("show_running").and_then(|v| v.as_bool()).unwrap_or_else(|| dock_default("show_running"));
                 let hide = dv.get("autohide").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.row_label(ctx, x, page_top(m), m, t, "Dock icon size");
+                // Live mini-desktop preview (item 1:
+                // previews where choices exist): panel +
+                // Dock at the chosen position/size/opacity.
+                let preview_h = 132;
+                {
+                    let py = page_top(m);
+                    let pad = m.grouped_card_inset.max(0);
+                    self.note_blocker(py, preview_h - 12);
+                    if self.row_visible(py, preview_h - 12) {
+                        let (dx, dy, dw, dh) = (x - pad, py,
+                            cw + 2 * pad, preview_h - 12);
+                        markhor_render::fill_rounded(ctx, dx as f64,
+                            dy as f64, dw as f64, dh as f64,
+                            m.radius_lg,
+                            Rgba::rgb("#2b2f4a"));
+                        markhor_render::fill_rounded(ctx, dx as f64,
+                            dy as f64, dw as f64, 14.0, m.radius_lg,
+                            t.colors.c(&t.colors.surface)
+                                .with_alpha(0.9));
+                        let dpos_p = dv.get("position")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("bottom").to_string();
+                        let icon = ((size as f64) * 0.55)
+                            .clamp(14.0, 40.0);
+                        let n = 7.0;
+                        let alpha = m.effective_dock_alpha(
+                            t.colors.surface_alpha);
+                        let dock_col = t.colors.c(&t.colors.surface)
+                            .with_alpha(alpha.max(0.35));
+                        let (dock_x, dock_y, dock_w, dock_h, vert) =
+                            match dpos_p.as_str() {
+                                "left" => (dx as f64 + 8.0,
+                                    dy as f64 + (dh as f64
+                                        - (icon * n + 8.0 * (n + 1.0))) / 2.0,
+                                    icon + 16.0,
+                                    icon * n + 8.0 * (n + 1.0), true),
+                                "right" => (dx as f64 + dw as f64
+                                        - icon - 24.0,
+                                    dy as f64 + (dh as f64
+                                        - (icon * n + 8.0 * (n + 1.0))) / 2.0,
+                                    icon + 16.0,
+                                    icon * n + 8.0 * (n + 1.0), true),
+                                "top" => (dx as f64 + (dw as f64
+                                        - (icon * n + 8.0 * (n + 1.0))) / 2.0,
+                                    dy as f64 + 20.0,
+                                    icon * n + 8.0 * (n + 1.0),
+                                    icon + 16.0, false),
+                                _ => (dx as f64 + (dw as f64
+                                        - (icon * n + 8.0 * (n + 1.0))) / 2.0,
+                                    dy as f64 + dh as f64 - icon - 24.0,
+                                    icon * n + 8.0 * (n + 1.0),
+                                    icon + 16.0, false),
+                            };
+                        markhor_render::fill_rounded(ctx, dock_x,
+                            dock_y, dock_w, dock_h, 12.0, dock_col);
+                        for i in 0..7 {
+                            let (ix, iy) = if vert {
+                                (dock_x + 8.0,
+                                 dock_y + 8.0 + i as f64 * (icon + 8.0))
+                            } else {
+                                (dock_x + 8.0 + i as f64 * (icon + 8.0),
+                                 dock_y + 8.0)
+                            };
+                            markhor_render::fill_rounded(ctx, ix, iy,
+                                icon, icon, 6.0,
+                                t.colors.c(&t.colors.accent)
+                                    .with_alpha(0.65));
+                        }
+                    }
+                    self.content_bottom = self.content_bottom
+                        .max(py + preview_h - 12);
+                }
+                self.row_label(ctx, x, page_top(m) + preview_h, m, t, "Dock icon size");
                 let doff = control_col_off(ctx,
                     &["Dock icon size", "Minimise effect"], 300, m)
                     .min((cw - 200).max(160));
-                self.stepper_at(ctx, x + doff, page_top(m),
+                self.stepper_at(ctx, x + doff, page_top(m) + preview_h,
                     &format!("{} px", size), "dock-size:-", "dock-size:+", m, t);
                 // v0.0.240: sequential reflow — token
                 // form pitch (was literal 44) plus each
@@ -11763,7 +12033,7 @@ let mut bx = x;
                 // wrapped over Auto-hide delay at
                 // font_size 20 / 640).
                 let pitch = m.form_row_height;
-                let mut shift = pitch - 44;
+                let mut shift = pitch - 44 + preview_h;
                 let mut extra = 0;
                 let e = self.switch_row(ctx, x, page_top(m) + 44 + shift, "Magnification", magn, "dock:magnification", m, t);
                 extra += e; shift += pitch - 44 + e;
@@ -12580,11 +12850,70 @@ let mut bx = x;
                 let extra = self.switch_row(ctx, x, y, "Require password to wake", req_pw, "lockreqpw", m, t);
                 y += pitch + extra;
                 let style = lv.get("saver_style").and_then(|v| v.as_str()).unwrap_or("wallpaper");
-                let extra2 = self.segmented_row(ctx, x, y, cw, "Style", &[
-                    ("Wallpaper", style != "clock", "saverstyle:wallpaper", 110),
-                    ("Clock", style == "clock", "saverstyle:clock", 110),
-                ], m, t);
-                y += pitch + extra2;
+                // Style preview tiles (item 1): each tile
+                // shows what the saver will look like.
+                self.row_label(ctx, x, y, m, t, "Style");
+                y += m.sidebar_row_height;
+                let tile_w = ((cw - m.spacing_md) / 2).min(260);
+                let tile_h = 110;
+                self.note_blocker(y, tile_h + 24);
+                for (i, (label, action, is_clock)) in [
+                    ("Wallpaper", "saverstyle:wallpaper", false),
+                    ("Clock", "saverstyle:clock", true),
+                ].iter().enumerate() {
+                    let tx = x + i as i32 * (tile_w + m.spacing_md);
+                    let selected = (*is_clock) == (style == "clock");
+                    if self.row_visible(y, tile_h + 24) {
+                        markhor_render::fill_rounded(ctx, tx as f64,
+                            y as f64, tile_w as f64, tile_h as f64,
+                            m.radius_md, Rgba::rgb("#1c1e33"));
+                        if !is_clock {
+                            // Mountain silhouette + moon.
+                            markhor_render::set(ctx,
+                                Rgba::rgb("#f5e6c8"));
+                            ctx.arc(tx as f64 + tile_w as f64 - 34.0,
+                                y as f64 + 30.0, 14.0,
+                                0.0, std::f64::consts::TAU);
+                            let _ = ctx.fill();
+                            markhor_render::set(ctx,
+                                Rgba::rgb("#3a3f63"));
+                            ctx.move_to(tx as f64,
+                                y as f64 + tile_h as f64);
+                            ctx.line_to(tx as f64 + tile_w as f64 * 0.3,
+                                y as f64 + tile_h as f64 * 0.45);
+                            ctx.line_to(tx as f64 + tile_w as f64 * 0.55,
+                                y as f64 + tile_h as f64 * 0.7);
+                            ctx.line_to(tx as f64 + tile_w as f64 * 0.8,
+                                y as f64 + tile_h as f64 * 0.4);
+                            ctx.line_to(tx as f64 + tile_w as f64,
+                                y as f64 + tile_h as f64);
+                            ctx.close_path();
+                            let _ = ctx.fill();
+                        }
+                        markhor_render::draw_text_box_vcenter(ctx,
+                            tx as f64, y as f64, tile_w as f64,
+                            tile_h as f64, &m.font_family, m.title_font_size,
+                            markhor_render::Weight::Bold,
+                            Rgba::rgb("#ffffff"), "9:41", true);
+                        markhor_render::stroke_rounded(ctx, tx as f64,
+                            y as f64, tile_w as f64, tile_h as f64,
+                            m.radius_md,
+                            if selected {
+                                t.colors.c(&t.colors.accent)
+                            } else { t.colors.c(&t.colors.border) },
+                            if selected { 2.5 } else { 1.0 });
+                        markhor_render::draw_text_box(ctx, tx as f64,
+                            (y + tile_h + 4) as f64, tile_w as f64,
+                            &m.font_family, m.small_font_size,
+                            markhor_render::Weight::Normal,
+                            t.colors.c(&t.colors.text), label, true);
+                    }
+                    self.hits.push(Hit { x: tx, y, w: tile_w,
+                        h: tile_h + 24, action: action.to_string() });
+                }
+                self.content_bottom = self.content_bottom
+                    .max(y + tile_h + 24);
+                y += tile_h + 24 + m.spacing_sm;
                 self.log_fixed_switch(ctx, "screen-saver", pitch, extra, m);
                 let ny = self.info_lines(ctx, x, y, &["The saver shows your wallpaper with the clock (markhor-saver);".to_string(), "  markhor-session's idle watcher reads saver_idle_minutes live.".to_string()], m, t) + m.spacing_sm;
                 self.button(ctx, x, ny, 200, "Preview", false,
@@ -13334,6 +13663,30 @@ let mut bx = x;
         self.stepper_at(ctx, x + moff, y,
             &format!("{} px", t.cursor_size),
             "cursor-size:-", "cursor-size:+", m, t);
+        // Cursor drawn at the chosen size (item 1
+        // preview): what you pick is what you see.
+        if self.row_visible(y, pitch) {
+            let cs = (t.cursor_size as f64).clamp(12.0, 64.0);
+            let ax = (x + moff + 190) as f64;
+            let ay = y as f64 + (pitch as f64 - cs) / 2.0;
+            if ax + cs < (x + cw) as f64 {
+                ctx.move_to(ax, ay);
+                ctx.line_to(ax, ay + cs * 0.82);
+                ctx.line_to(ax + cs * 0.24, ay + cs * 0.62);
+                ctx.line_to(ax + cs * 0.40, ay + cs * 0.98);
+                ctx.line_to(ax + cs * 0.54, ay + cs * 0.90);
+                ctx.line_to(ax + cs * 0.38, ay + cs * 0.56);
+                ctx.line_to(ax + cs * 0.62, ay + cs * 0.56);
+                ctx.close_path();
+                markhor_render::set(ctx,
+                    t.colors.c(&t.colors.text));
+                let _ = ctx.fill_preserve();
+                markhor_render::set(ctx,
+                    t.colors.c(&t.colors.background));
+                ctx.set_line_width(1.5);
+                let _ = ctx.stroke();
+            }
+        }
         y += pitch + m.spacing_sm;
         // libinput controls from the snap.
         let xinput = snap.as_ref().map(|s| s.xinput_present)
@@ -13618,25 +13971,29 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         } else {
             for c in saved.iter().take(10) {
-                let subtitle = format!("{}{}{}",
+                let subtitle = format!("{}{}{}{}",
                     if c.active { "Connected · " } else { "" },
                     conn_kind_friendly(&c.kind),
                     if c.active && !c.device.is_empty() {
                         format!(" · {}", c.device)
-                    } else { String::new() });
+                    } else { String::new() },
+                    if c.autoconnect { " · Auto-connect on" }
+                    else { " · Auto-connect off" });
                 let rh = self.icon_list_row(ctx, x, y, cw,
                     if c.kind.contains("wireless") { "lucide:wifi" }
                     else { "lucide:repeat-2" },
                     if c.active { "#0a84ff" } else { "#636366" },
-                    &c.name, &subtitle, c.active, 232, None, m, t);
-                self.button(ctx, x + cw - 224, y + 14, 104,
-                    if c.autoconnect { "Auto: On" } else { "Auto: Off" },
-                    c.autoconnect,
+                    &c.name, &subtitle, c.active, 84, None, m, t);
+                // Auto-connect + forget as icon buttons
+                // (item 1 clutter); subtitle says which.
+                let iw = m.settings_control_height.max(28);
+                self.icon_button(ctx, x + cw - 2 * iw - 6, y + 14,
+                    "lucide:repeat-2", c.autoconnect,
                     &format!("host:conn-autoconnect:{}:{}",
                         c.uuid, if c.autoconnect { "off" } else { "on" }),
                     m, t);
-                self.button(ctx, x + cw - 112, y + 14, 112,
-                    "Forget…", false,
+                self.icon_button(ctx, x + cw - iw, y + 14,
+                    "lucide:trash-2", false,
                     &format!("host:conn-forget:{}", c.uuid), m, t);
                 y += rh;
             }
@@ -13666,15 +14023,16 @@ let mut bx = x;
                 let rh = self.icon_list_row(ctx, x, y, cw,
                     "lucide:shield",
                     if c.active { "#30d158" } else { "#636366" },
-                    &c.name, &subtitle, c.active, 232, None, m, t);
-                self.button(ctx, x + cw - 224, y + 14, 104,
+                    &c.name, &subtitle, c.active, 150, None, m, t);
+                self.button(ctx, x + cw - 142, y + 14, 104,
                     if c.active { "Disconnect" } else { "Connect" },
                     c.active,
                     &format!("host:vpn-{}:{}",
                         if c.active { "down" } else { "up" }, c.uuid),
                     m, t);
-                self.button(ctx, x + cw - 112, y + 14, 112,
-                    "Forget…", false,
+                let iw = m.settings_control_height.max(28);
+                self.icon_button(ctx, x + cw - iw, y + 14,
+                    "lucide:trash-2", false,
                     &format!("host:conn-forget:{}", c.uuid), m, t);
                 y += rh;
             }
@@ -13703,9 +14061,8 @@ let mut bx = x;
             if !i.ipv6.is_empty() {
                 detail.push(format!("  IPv6 address {}", i.ipv6));
             }
-            if !i.mac.is_empty() {
-                detail.push(format!("  MAC address {}", i.mac));
-            }
+            // No raw MAC addresses in the UI (item 5:
+            // human names only).
         }
         if !snap.gateway.is_empty() {
             detail.push(format!("Gateway {}", snap.gateway));
@@ -13935,43 +14292,47 @@ let mut bx = x;
             else if d.paired { parts.push("Paired".into()); }
             if !d.kind.is_empty() { parts.push(d.kind.clone()); }
             if let Some(b) = d.battery { parts.push(format!("{}%", b)); }
-            if parts.is_empty() { parts.push(d.mac.clone()); }
+            // Human names only — never a raw MAC address
+            // (item 5). An unknown unpaired device says so.
+            if parts.is_empty() { parts.push("Not paired".into()); }
+            if !d.paired && !d.connected
+                && !parts.iter().any(|p| p == "Not paired") {
+                parts.insert(0, "Not paired".into());
+            }
             let subtitle = parts.join(" · ");
             // Buttons: reserve their measured width; on a
             // narrow pane they wrap under the row.
-            let labels: Vec<(i32, String, String)> = {
-                let mut v: Vec<(i32, String, String)> = Vec::new();
+            // One labelled primary action; trust/forget
+            // are icon buttons (item 1 clutter). Connect
+            // pairs + trusts first when needed, so there
+            // is no separate Pair button to hunt for.
+            let (primary_w, primary_label, primary_action) =
                 if d.connected {
-                    v.push((104, "Disconnect".into(),
-                        format!("host:bt-disconnect:{}", d.mac)));
+                    (104, "Disconnect",
+                     format!("host:bt-disconnect:{}", d.mac))
                 } else {
-                    if !d.paired {
-                        v.push((64, "Pair".into(),
-                            format!("host:bt-pair:{}", d.mac)));
-                    }
-                    v.push((88, "Connect".into(),
-                        format!("host:bt-connect:{}", d.mac)));
-                }
-                v.push((84, if d.trusted { "Untrust".into() }
-                        else { "Trust".into() },
-                    format!("host:bt-trust:{}", d.mac)));
-                v.push((96, "Forget…".into(),
-                    format!("host:bt-forget:{}", d.mac)));
-                v
-            };
-            let btn_total: i32 = labels.iter().map(|(w, _, _)| w + 6).sum();
+                    (88, "Connect",
+                     format!("host:bt-connect:{}", d.mac))
+                };
+            let icon_w = m.settings_control_height.max(28);
+            let btn_total = primary_w + 6 + icon_w + 6 + icon_w;
             let wrap = cw - btn_total < 240;
+            let glyph = bt_device_glyph(&d.kind, &d.name);
             let rh = self.icon_list_row(ctx, x, y, cw,
-                "lucide:bluetooth",
+                glyph,
                 if d.connected { "#0a84ff" } else { "#636366" },
                 &d.name, &subtitle, d.connected,
                 if wrap { 0 } else { btn_total + 8 }, None, m, t);
             let mut bx = if wrap { x + 46 } else { x + cw - btn_total };
             let by = if wrap { y + rh } else { y + 14 };
-            for (w, text, action) in &labels {
-                self.button(ctx, bx, by, *w, text, false, action, m, t);
-                bx += w + 6;
-            }
+            self.button(ctx, bx, by, primary_w, primary_label,
+                false, &primary_action, m, t);
+            bx += primary_w + 6;
+            self.icon_button(ctx, bx, by, "lucide:shield",
+                d.trusted, &format!("host:bt-trust:{}", d.mac), m, t);
+            bx += icon_w + 6;
+            self.icon_button(ctx, bx, by, "lucide:trash-2",
+                false, &format!("host:bt-forget:{}", d.mac), m, t);
             y += rh + if wrap { pitch } else { 0 };
         }
         if devs.len() > 12 {
@@ -13981,9 +14342,10 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         }
         self.info_lines(ctx, x, y + m.spacing_xs, &[
-            "Pair/connect/trust use the system Bluetooth service. \
-             Trusted devices may reconnect without asking. A device \
-             asking for a PIN/passkey confirms on the device itself.".into(),
+            "Connect pairs and trusts a new device automatically. \
+             The shield marks a trusted device (may reconnect \
+             without asking); the bin forgets it. A device asking \
+             for a PIN/passkey confirms on the device itself.".into(),
         ], m, t);
     }
 
@@ -13998,9 +14360,19 @@ let mut bx = x;
             self.info_lines(ctx, x, y, &["Reading sound…".into()], m, t);
             return;
         };
+        y += self.section_header(ctx, x, y, m, t, "Output");
         match snap.snd_vol {
             Some(vol) => {
-                self.te_slider(ctx, x, y, cw, "Output volume", vol as f64,
+                // Volume waves by level beside the slider
+                // (item 11): 0/muted = mute icon.
+                if self.row_visible(y, pitch) {
+                    let _ = self.glyphs.draw(ctx,
+                        markhor_core::volume_glyph(
+                            Some(vol), snap.snd_muted),
+                        x as f64, y as f64 + 4.0, 18.0,
+                        t.colors.c(&t.colors.text_secondary));
+                }
+                self.te_slider(ctx, x + 28, y, cw - 28, "Output volume", vol as f64,
                     0.0, 100.0, &format!("{}%", vol), "hslider:volume", m, t);
                 y += pitch;
                 self.switch_row(ctx, x, y, "Mute output", snap.snd_muted,
@@ -14048,20 +14420,40 @@ let mut bx = x;
             }
         }
         y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Input");
         // Input device + level + port.
         match snap.in_vol {
             Some(vol) => {
-                self.te_slider(ctx, x, y, cw, "Input level", vol as f64,
+                if self.row_visible(y, pitch) {
+                    let _ = self.glyphs.draw(ctx,
+                        if snap.in_muted { "lucide:mic-off" }
+                        else { "lucide:mic" },
+                        x as f64, y as f64 + 4.0, 18.0,
+                        if snap.in_muted {
+                            Rgba::rgb("#ff453a")
+                        } else {
+                            t.colors.c(&t.colors.text_secondary)
+                        });
+                }
+                self.te_slider(ctx, x + 28, y, cw - 28, "Input level", vol as f64,
                     0.0, 100.0, &format!("{}%", vol),
                     "hslider:input-volume", m, t);
                 y += pitch;
                 self.switch_row(ctx, x, y, "Mute microphone",
                     snap.in_muted, "host:input-mute-toggle", m, t);
                 y += pitch;
+                if !snap.mic_name.is_empty() {
+                    y = self.info_lines(ctx, x, y, &[
+                        format!("Microphone: {}{}", snap.mic_name,
+                            if snap.in_muted {
+                                " — muted, turn Mute microphone off to use it"
+                            } else { "" }),
+                    ], m, t) + m.spacing_sm;
+                }
                 // R57 mic test (owner: mic not working, no
                 // control): record 3s from default source and
                 // play it back — real parecord/paplay path.
-                self.button(ctx, x, y, 260, "Test Microphone (3s)",
+                self.button(ctx, x, y, 210, "Test Microphone",
                     false, "host:mic-test", m, t);
                 y += pitch;
             }
@@ -14098,8 +14490,7 @@ let mut bx = x;
         }
         y += m.spacing_sm;
         // Per-app volume.
-        self.row_label(ctx, x, y, m, t, "App volume");
-        y += m.sidebar_row_height;
+        y += self.section_header(ctx, x, y, m, t, "App volume");
         if snap.snd_apps.is_empty() {
             y = self.info_lines(ctx, x, y, &[
                 "  Nothing is playing right now.".into(),
@@ -14123,6 +14514,8 @@ let mut bx = x;
             }
         }
         // Alert sound + bell.
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Alerts");
         let sv = cached_toml(&markhor_core::config_file("sound.toml"));
         let alert = sv.get("alert_sound").and_then(|v| v.as_str())
             .unwrap_or("").to_string();
@@ -14202,6 +14595,70 @@ let mut bx = x;
                 "No displays reported (xrandr unavailable or no \
                  connected output).".into(),
             ], m, t) + m.section_gap;
+        }
+        // Arrangement preview (item 1): monitors drawn
+        // to scale at their real positions, main display
+        // marked — the choice you are editing, visible.
+        if !connected.is_empty() {
+            let dims: Vec<(i32, i32)> = connected.iter().map(|o| {
+                let mut it = o.current.split('x');
+                let w = it.next().and_then(|v| v.parse().ok())
+                    .unwrap_or(1920);
+                let h = it.next().and_then(|v| v.parse().ok())
+                    .unwrap_or(1080);
+                if o.rotation == "left" || o.rotation == "right" {
+                    (h, w)
+                } else { (w, h) }
+            }).collect();
+            let min_x = connected.iter().map(|o| o.pos.0)
+                .min().unwrap_or(0);
+            let min_y = connected.iter().map(|o| o.pos.1)
+                .min().unwrap_or(0);
+            let max_x = connected.iter().zip(&dims)
+                .map(|(o, d)| o.pos.0 + d.0).max().unwrap_or(1920);
+            let max_y = connected.iter().zip(&dims)
+                .map(|(o, d)| o.pos.1 + d.1).max().unwrap_or(1080);
+            let span_x = (max_x - min_x).max(1) as f64;
+            let span_y = (max_y - min_y).max(1) as f64;
+            let box_h = 150;
+            let scale = ((cw as f64) / span_x)
+                .min((box_h as f64) / span_y);
+            let drawn_w = span_x * scale;
+            let ox = x as f64 + (cw as f64 - drawn_w) / 2.0;
+            self.note_blocker(y, box_h + 12);
+            if self.row_visible(y, box_h + 12) {
+                for (o, d) in connected.iter().zip(&dims) {
+                    let mx = ox + (o.pos.0 - min_x) as f64 * scale;
+                    let my = y as f64
+                        + (o.pos.1 - min_y) as f64 * scale;
+                    let mw = (d.0 as f64 * scale).max(40.0);
+                    let mh = (d.1 as f64 * scale).max(28.0);
+                    markhor_render::fill_rounded(ctx, mx, my, mw, mh,
+                        8.0, Rgba::rgb("#2b2f4a"));
+                    markhor_render::stroke_rounded(ctx, mx, my, mw, mh,
+                        8.0,
+                        if o.primary {
+                            t.colors.c(&t.colors.accent)
+                        } else { t.colors.c(&t.colors.border) },
+                        if o.primary { 2.5 } else { 1.0 });
+                    markhor_render::draw_text_box_vcenter(ctx, mx, my,
+                        mw, mh, &m.font_family, m.small_font_size,
+                        markhor_render::Weight::Semibold,
+                        Rgba::rgb("#ffffff"),
+                        &display_friendly(&o.name), true);
+                    if o.primary {
+                        markhor_render::draw_text_box(ctx, mx,
+                            my + mh - 20.0, mw, &m.font_family,
+                            m.small_font_size,
+                            markhor_render::Weight::Normal,
+                            Rgba::rgb("#ffffff"), "Main display",
+                            true);
+                    }
+                }
+            }
+            self.content_bottom = self.content_bottom
+                .max(y + box_h + 12);
+            y += box_h + 12 + m.spacing_sm;
         }
         for o in &connected {
             let friendly = display_friendly(&o.name);
@@ -14576,8 +15033,70 @@ let mut bx = x;
             self.info_lines(ctx, x, y, &["Reading battery…".into()], m, t);
             return;
         };
-        y = self.grouped_info_lines(ctx, x, cw, y, &snap.batt_lines, m, t)
-            + m.section_gap;
+        if snap.batt_present {
+            // Hero: big charge %, status, battery bar
+            // with fill — the state at a glance, not a
+            // plain-text list (item 14).
+            let hero_h = 92;
+            let pad = m.grouped_card_inset.max(0);
+            self.note_blocker(y, hero_h);
+            if self.row_visible(y, hero_h) {
+                markhor_render::fill_rounded(ctx, (x - pad) as f64,
+                    y as f64, (cw + 2 * pad) as f64, hero_h as f64,
+                    m.radius_lg, t.colors.c(&t.colors.surface));
+                markhor_render::stroke_rounded(ctx, (x - pad) as f64,
+                    y as f64, (cw + 2 * pad) as f64, hero_h as f64,
+                    m.radius_lg, t.colors.c(&t.colors.border)
+                        .with_alpha(m.grouped_separator_alpha), 1.0);
+                let pct = snap.batt_pct.unwrap_or(0);
+                let glyph = if snap.batt_status == "Charging" {
+                    "lucide:battery-charging"
+                } else { "lucide:battery-medium" };
+                let _ = self.glyphs.draw(ctx, glyph, x as f64,
+                    y as f64 + 18.0, 34.0,
+                    if pct <= 20 && snap.batt_status != "Charging" {
+                        Rgba::rgb("#ff453a")
+                    } else { Rgba::rgb("#30d158") });
+                let pct_text = match snap.batt_pct {
+                    Some(p) => format!("{}%", p),
+                    None => "—".to_string(),
+                };
+                markhor_render::draw_text_box(ctx, (x + 46) as f64,
+                    (y + 14) as f64, 160.0, &m.font_family, m.title_font_size,
+                    markhor_render::Weight::Bold,
+                    t.colors.c(&t.colors.text), &pct_text, false);
+                markhor_render::draw_text_box(ctx, (x + 46) as f64,
+                    (y + 52) as f64, (cw - 46).max(40) as f64,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Normal,
+                    t.colors.c(&t.colors.text_secondary),
+                    &format!("{} · Internal battery", snap.batt_status),
+                    false);
+                // Charge bar.
+                let bw = (cw - 46).max(40) as f64;
+                markhor_render::fill_rounded(ctx, (x + 46) as f64,
+                    (y + 74) as f64, bw, 6.0, 3.0,
+                    t.colors.c(&t.colors.border).with_alpha(0.5));
+                markhor_render::fill_rounded(ctx, (x + 46) as f64,
+                    (y + 74) as f64,
+                    bw * (pct.clamp(0, 100) as f64 / 100.0), 6.0, 3.0,
+                    if pct <= 20 && snap.batt_status != "Charging" {
+                        Rgba::rgb("#ff453a")
+                    } else { Rgba::rgb("#30d158") });
+            }
+            self.content_bottom = self.content_bottom.max(y + hero_h);
+            y += hero_h + m.section_gap;
+            if !snap.batt_rows.is_empty() {
+                y += self.section_header(ctx, x, y, m, t, "Battery details");
+                let rows = snap.batt_rows.clone();
+                y = self.icon_info_rows(ctx, x, cw, y, &rows, m, t)
+                    + m.section_gap;
+            }
+        } else {
+            y = self.grouped_info_lines(ctx, x, cw, y, &snap.batt_lines, m, t)
+                + m.section_gap;
+        }
+        y += self.section_header(ctx, x, y, m, t, "Power");
         if snap.ppd_present {
             let cur = snap.power_profile.clone().unwrap_or_default();
             let label = format!("{} — change",
@@ -14590,7 +15109,8 @@ let mut bx = x;
                  Performance/Balanced/Power Saver switching.".into(),
             ], m, t) + m.section_gap;
         }
-        // Charge limit.
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Charge limit");
         match snap.charge_limit {
             Some(limit) => {
                 self.te_slider(ctx, x, y, cw, "Charge limit",
@@ -14610,6 +15130,7 @@ let mut bx = x;
             }
         }
         // Low-power automation.
+        y += self.section_header(ctx, x, y, m, t, "Low Power Mode");
         let bv = cached_toml(&markhor_core::config_file("battery.toml"));
         let auto = bv.get("low_power_auto").and_then(|v| v.as_bool())
             .unwrap_or(false);
@@ -14641,6 +15162,8 @@ let mut bx = x;
             ], m, t) + m.spacing_sm;
         }
         // Sleep/idle timers: the real lock.toml tokens.
+        y += m.spacing_sm;
+        y += self.section_header(ctx, x, y, m, t, "Sleep");
         let lv = cached_toml(&markhor_core::config_file("lock.toml"));
         let fmt_min = |v: f64| if v <= 0.0 { "Never".to_string() }
             else { format!("{} min", v as i64) };
@@ -14747,6 +15270,15 @@ let mut bx = x;
                 let mut bx = x + indent + bw + m.spacing_xs;
                 let mut by = y;
                 let dev = format!("/dev/{}", d.name);
+                // Details = info icon (item 1 clutter);
+                // Mount/Unmount/Eject/Format keep labels.
+                {
+                    let iw = m.settings_control_height.max(28);
+                    self.icon_button(ctx, bx, by, "lucide:info",
+                        self.storage_sel == dev,
+                        &format!("host:disk-detail:{}", dev), m, t);
+                    bx += iw + m.spacing_xs;
+                }
                 let mut place = |this: &mut Self, w: i32, text: &str,
                                  action: String| {
                     if bx + w > x + cw && bx > x + indent + bw + m.spacing_xs {
@@ -14759,8 +15291,6 @@ let mut bx = x;
                 this.button(ctx, bx, by, w, text, false, &action, m, t);
                     bx += w + m.spacing_xs;
                 };
-                place(self, 76, "Details",
-                    format!("host:disk-detail:{}", dev));
                 // S14-269/258: destructive and disk-service
                 // buttons exist only where they are safe
                 // and the backend exists. A protected row
@@ -17562,15 +18092,12 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Bluetooth off" } else { "Bluetooth on" },
                     Some("bluetooth"), None,
-                    move || run_cmd_long("bluetoothctl", &["power", if !on { "on" } else { "off" }], 20));
+                    move || markhor_core::bt_set_power(!on));
             }
             "bt-recover" => {
                 self.host_async(action, "Turn on Bluetooth",
-                    Some("bluetooth"), None, move || {
-                        let _ = run_cmd_long("rfkill", &["unblock", "bluetooth"], 10);
-                        run_cmd_long("bluetoothctl", &["power", "on"], 20)
-                            .map(|_| "Bluetooth power on requested".into())
-                    });
+                    Some("bluetooth"), None,
+                    move || markhor_core::bt_set_power(true));
             }
             "bt-retry" => {
                 self.snap_request("bluetooth", true);
@@ -17579,7 +18106,7 @@ let mut bx = x;
             "bt-scan" => {
                 self.host_async(action, "Scan for Bluetooth devices",
                     Some("bluetooth"), None,
-                    move || run_cmd_long("bluetoothctl", &["--timeout", "8", "scan", "on"], 20)
+                    move || markhor_core::bt_scan(8)
                         .map(|_| "scan complete — found devices are listed".into()));
             }
             "bt-discoverable" => {
@@ -17588,7 +18115,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Discoverable off" } else { "Discoverable on" },
                     Some("bluetooth"), None,
-                    move || run_cmd_long("bluetoothctl", &["discoverable", if !on { "on" } else { "off" }], 20));
+                    move || markhor_core::bt_set_discoverable(!on));
             }
             "bt-pairable" => {
                 let on = self.host_snap.as_ref()
@@ -17596,7 +18123,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "New pairings off" } else { "New pairings on" },
                     Some("bluetooth"), None,
-                    move || run_cmd_long("bluetoothctl", &["pairable", if !on { "on" } else { "off" }], 20));
+                    move || markhor_core::bt_set_pairable(!on));
             }
             "mute-toggle" => {
                 let on = self.host_snap.as_ref()
@@ -17604,7 +18131,7 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Unmute" } else { "Mute" },
                     Some("sound"), None,
-                    move || run_cmd_long("pactl", &["set-sink-mute", "@DEFAULT_SINK@", if !on { "1" } else { "0" }], 10));
+                    move || markhor_core::sound_set_mute(!on));
             }
             "input-mute-toggle" => {
                 let on = self.host_snap.as_ref()
@@ -17612,17 +18139,28 @@ let mut bx = x;
                 self.host_async(action,
                     if on { "Unmute microphone" } else { "Mute microphone" },
                     Some("sound"), None,
-                    move || run_cmd_long("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if !on { "1" } else { "0" }], 10));
+                    move || markhor_core::sound_set_input_mute(!on));
             }
             "mic-test" => {
                 self.host_async(action, "Microphone test",
                     Some("sound"), None, move || {
                         let tmp = std::env::temp_dir().join("markhor-mic-test.wav");
                         let tmp_s = tmp.to_string_lossy().to_string();
+                        // Record the real microphone, unmuted
+                        // — the default source is often a
+                        // sink monitor (silence) and a muted
+                        // mic tests as "not working".
+                        let _ = markhor_core::sound_set_input_mute(false);
+                        let dev = markhor_core::mic_device()
+                            .unwrap_or_default();
+                        let dev_arg = format!("--device={}", dev);
                         // timeout(1) bounds the record to 3s;
                         // its 124 exit is success here.
-                        let _ = run_cmd_long("timeout",
-                            &["3", "parecord", "--file-format=wav", &tmp_s], 6);
+                        let mut args: Vec<&str> =
+                            vec!["3", "parecord", "--file-format=wav"];
+                        if !dev.is_empty() { args.push(&dev_arg); }
+                        args.push(&tmp_s);
+                        let _ = run_cmd_long("timeout", &args, 6);
                         if !tmp.exists() {
                             return Err("microphone recording failed (no input device?)".into());
                         }
@@ -18240,24 +18778,28 @@ let mut bx = x;
                 "Selected {} — enter its password and Connect", ssid);
         } else if let Some(mac) = rest.strip_prefix("bt-connect:") {
             let name = self.bt_name_for(mac);
+            let paired = self.host_snap.as_ref()
+                .and_then(|s| s.bt_devs.iter()
+                    .find(|d| d.mac == mac).map(|d| d.paired))
+                .unwrap_or(false);
             let mac = mac.to_string();
             self.host_async(action, &format!("Connect {}", name),
                 Some("bluetooth"), None,
-                move || run_cmd_long("bluetoothctl", &["connect", &mac], 30));
+                move || markhor_core::bt_connect_full(&mac, paired));
         } else if let Some(mac) = rest.strip_prefix("bt-disconnect:") {
             let name = self.bt_name_for(mac);
             let mac = mac.to_string();
             self.host_async(action, &format!("Disconnect {}", name),
                 Some("bluetooth"), None,
-                move || run_cmd_long("bluetoothctl", &["disconnect", &mac], 30));
+                move || markhor_core::bt_disconnect(&mac));
         } else if let Some(mac) = rest.strip_prefix("bt-pair:") {
             let name = self.bt_name_for(mac);
             let mac = mac.to_string();
             self.host_async(action, &format!("Pair {}", name),
                 Some("bluetooth"), None,
-                move || run_cmd_long("bluetoothctl", &["pair", &mac], 60)
-                    .and_then(|o| run_cmd_long("bluetoothctl",
-                        &["trust", &mac], 20).map(|_| o)));
+                move || markhor_core::bt_pair(&mac)
+                    .and_then(|o| markhor_core::bt_set_trusted(&mac, true)
+                        .map(|_| o)));
         } else if let Some(mac) = rest.strip_prefix("bt-trust:") {
             let dev = self.host_snap.as_ref()
                 .and_then(|s| s.bt_devs.iter()
@@ -18270,7 +18812,7 @@ let mut bx = x;
                 &format!("{} {}", if trusted { "Untrust" } else { "Trust" },
                     name),
                 Some("bluetooth"), None,
-                move || run_cmd_long("bluetoothctl", &[if !trusted { "trust" } else { "untrust" }, &mac], 20));
+                move || markhor_core::bt_set_trusted(&mac, !trusted));
         } else if let Some(mac) = rest.strip_prefix("bt-forget:") {
             let name = self.bt_name_for(mac);
             self.confirm_action = Some(format!("bt-forget:{}", mac));
@@ -19410,9 +19952,7 @@ let mut bx = x;
     /// Host slider press/drag (volume / brightness),
     /// same hit geometry as the Theme Editor sliders.
     fn host_slider_press(&mut self, x: i32, y: i32) -> bool {
-        let Some(hit) = self.hits.iter()
-            .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
-            .cloned()
+        let Some(hit) = pick_hit(&self.hits, x, y)
         else { return false };
         if !hit.action.starts_with("hslider:") { return false; }
         self.host_drag = Some((hit.action.clone(), hit.x, hit.w));
@@ -22955,7 +23495,7 @@ fn main() {
                     settings.draw();
                 } else if e.detail == 3 {
                     // Sidebar row context menu: open page / copy name.
-                    if let Some(hit) = settings.hits.iter().find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h).cloned() {
+                    if let Some(hit) = pick_hit(&settings.hits, x, y) {
                         if hit.action.starts_with("page:") {
                             settings.menu.open(&settings.conn, e.root_x as i32, e.root_y as i32, vec![
                                 markhor_appkit::MenuItem::new("Open", &hit.action),
@@ -22977,7 +23517,7 @@ fn main() {
                     // row/switch hits and before the divider drag.
                 } else if settings.eff_sidebar_w(&settings.theme.metrics) >= settings.sidebar_w && (x - settings.eff_sidebar_w(&settings.theme.metrics)).abs() <= settings.theme.metrics.divider_grab_half_width {
                     settings.drag_divider = Some(x);
-                } else if let Some(hit) = settings.hits.iter().find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h).cloned() {
+                } else if let Some(hit) = pick_hit(&settings.hits, x, y) {
                     if !hit.action.starts_with("te-field:") {
                         settings.te_focus = None;
                     }
@@ -22990,9 +23530,7 @@ fn main() {
             Event::MotionNotify(e) => {
                 if settings.panel.is_none() && settings.modal.is_none() {
                     let (mx, my) = (e.event_x as i32, e.event_y as i32);
-                    let hit = settings.hits.iter()
-                        .find(|hh| mx >= hh.x && mx < hh.x + hh.w
-                            && my >= hh.y && my < hh.y + hh.h).cloned();
+                    let hit = pick_hit(&settings.hits, mx, my);
                     let changed = match (&settings.hover_hit, &hit) {
                         (None, None) => false,
                         (Some(a), Some(b)) => a.action != b.action

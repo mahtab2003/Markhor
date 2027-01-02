@@ -2101,8 +2101,137 @@ pub mod hw {
         Err("no NetworkManager to disconnect Wi-Fi".into())
     }
 
+    /// bluetoothctl is an interactive shell in a trench
+    /// coat: it prints "Failed to set power on:
+    /// org.bluez.Error.Failed" and still exits 0, so an
+    /// exit-code check alone reported success while the
+    /// radio stayed off (owner: "bluetoothctl power on
+    /// failed on my hardware" with no honest state).
+    /// Every bt_* command now reads its output. Pure.
+    pub fn bt_output_failed(out: &str) -> bool {
+        let low = out.to_lowercase();
+        low.contains("failed to")
+            || low.contains("no default controller")
+            || low.contains("not available")
+            || low.contains("org.bluez.error")
+    }
+
+    /// One bluetoothctl command with output checked;
+    /// failures come back as a plain sentence a person
+    /// can act on, never raw BlueZ error names. Pure
+    /// mapping, unit-tested.
+    pub fn bt_error_human(what: &str, out: &str) -> String {
+        let low = out.to_lowercase();
+        let reason = if low.contains("no default controller")
+            || low.contains("not available")
+        {
+            "no Bluetooth adapter was found"
+        } else if low.contains("blocked")
+            || low.contains("rfkill")
+        {
+            "the radio is blocked — check the hardware switch or airplane mode"
+        } else if low.contains("notready")
+            || low.contains("not ready")
+        {
+            "the adapter is not ready yet — wait a moment and try again"
+        } else if low.contains("authentication")
+            || low.contains("pairing")
+        {
+            "pairing was refused — put the device in pairing mode and try again"
+        } else if low.contains("timeout")
+            || low.contains("timed out")
+        {
+            "the device did not answer — make sure it is on and nearby"
+        } else if low.contains("alreadyexists")
+            || low.contains("already exists")
+        {
+            "the device is already known"
+        } else {
+            "the Bluetooth service refused the request"
+        };
+        format!("{} could not be completed — {}.", what, reason)
+    }
+
+    fn bt_run(what: &str, args: &[&str]) -> Result<String, String> {
+        match run("bluetoothctl", args) {
+            Ok(out) if bt_output_failed(&out) => {
+                Err(bt_error_human(what, &out))
+            }
+            Ok(out) => Ok(out),
+            Err(e) => Err(bt_error_human(what, &e)),
+        }
+    }
+
+    /// Adapter addresses from `bluetoothctl list`
+    /// ("Controller AA:BB:.. name"). Pure.
+    pub fn parse_bt_controllers(text: &str) -> Vec<String> {
+        text.lines().filter_map(|l| {
+            let mut it = l.split_whitespace();
+            if it.next() == Some("Controller") {
+                it.next().map(|a| a.to_string())
+            } else { None }
+        }).collect()
+    }
+
+    /// Is any adapter powered, per `bluetoothctl show`
+    /// (default) — the readback that proves a power
+    /// request actually landed.
+    fn bt_powered_now() -> Option<bool> {
+        let out = run("bluetoothctl", &["show"]).ok()?;
+        if out.contains("Powered: yes") { Some(true) }
+        else if out.contains("Powered: no") { Some(false) }
+        else { None }
+    }
+
+    /// Power on/off that actually lands on real
+    /// hardware: unblock rfkill first when turning on
+    /// (a soft-blocked radio is the commonest reason
+    /// power-on "fails"), check bluetoothctl's output
+    /// (it exits 0 on failure), verify by readback, and
+    /// fall back to setting Adapter1.Powered over D-Bus
+    /// per hci adapter when the default-controller path
+    /// did not take (multi-adapter machines).
     pub fn bt_set_power(on: bool) -> Result<String, String> {
-        run("bluetoothctl", &["power", if on { "on" } else { "off" }])
+        if on && exists("rfkill") {
+            let _ = run("rfkill", &["unblock", "bluetooth"]);
+        }
+        let what = if on { "Turning Bluetooth on" }
+            else { "Turning Bluetooth off" };
+        let first = bt_run(what, &["power", if on { "on" } else { "off" }]);
+        if bt_powered_now() == Some(on) {
+            return Ok(if on { "Bluetooth on".into() }
+                      else { "Bluetooth off".into() });
+        }
+        // D-Bus fallback, one call per adapter.
+        if exists("gdbus") {
+            let mut adapters: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir("/sys/class/bluetooth") {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.starts_with("hci") { adapters.push(n); }
+                }
+            }
+            adapters.sort();
+            for hci in &adapters {
+                let path = format!("/org/bluez/{}", hci);
+                let _ = run("gdbus", &[
+                    "call", "--system", "--dest", "org.bluez",
+                    "--object-path", &path,
+                    "--method", "org.freedesktop.DBus.Properties.Set",
+                    "org.bluez.Adapter1", "Powered",
+                    if on { "<true>" } else { "<false>" },
+                ]);
+            }
+            if bt_powered_now() == Some(on) {
+                return Ok(if on { "Bluetooth on".into() }
+                          else { "Bluetooth off".into() });
+            }
+        }
+        match first {
+            Err(e) => Err(e),
+            Ok(_) => Err(bt_error_human(what,
+                if on { "blocked" } else { "failed to" })),
+        }
     }
     pub fn bt_devices() -> Vec<BtDevice> {
         let mut out = Vec::new();
@@ -2137,22 +2266,44 @@ pub mod hw {
         }
         out
     }
-    pub fn bt_connect(mac: &str) -> Result<String, String> { run("bluetoothctl", &["connect", mac]) }
-    pub fn bt_disconnect(mac: &str) -> Result<String, String> { run("bluetoothctl", &["disconnect", mac]) }
-    pub fn bt_pair(mac: &str) -> Result<String, String> { run("bluetoothctl", &["pair", mac]) }
+    pub fn bt_connect(mac: &str) -> Result<String, String> {
+        bt_run("Connecting", &["connect", mac])
+    }
+    pub fn bt_disconnect(mac: &str) -> Result<String, String> {
+        bt_run("Disconnecting", &["disconnect", mac])
+    }
+    pub fn bt_pair(mac: &str) -> Result<String, String> {
+        bt_run("Pairing", &["pair", mac])
+    }
+    /// Connect the way a person means it: an unpaired
+    /// device pairs and is trusted first, then connects
+    /// (one button, not Pair-then-Trust-then-Connect).
+    pub fn bt_connect_full(mac: &str, paired: bool)
+        -> Result<String, String>
+    {
+        if !paired {
+            bt_pair(mac)?;
+            let _ = bt_set_trusted(mac, true);
+        }
+        bt_connect(mac)
+    }
     /// v0.0.231 Bluetooth depth (audit C §1b): trust,
     /// forget, discoverable/pairable, timed scan.
     pub fn bt_set_trusted(mac: &str, on: bool) -> Result<String, String> {
-        run("bluetoothctl", &[if on { "trust" } else { "untrust" }, mac])
+        bt_run(if on { "Trusting the device" }
+               else { "Untrusting the device" },
+               &[if on { "trust" } else { "untrust" }, mac])
     }
     pub fn bt_forget(mac: &str) -> Result<String, String> {
-        run("bluetoothctl", &["remove", mac])
+        bt_run("Forgetting the device", &["remove", mac])
     }
     pub fn bt_set_discoverable(on: bool) -> Result<String, String> {
-        run("bluetoothctl", &["discoverable", if on { "on" } else { "off" }])
+        bt_run("Changing discoverability",
+               &["discoverable", if on { "on" } else { "off" }])
     }
     pub fn bt_set_pairable(on: bool) -> Result<String, String> {
-        run("bluetoothctl", &["pairable", if on { "on" } else { "off" }])
+        bt_run("Changing pairing",
+               &["pairable", if on { "on" } else { "off" }])
     }
     /// Timed discovery: blocks for `secs` (callers run
     /// this on a worker thread — Settings async dispatch).
@@ -2221,6 +2372,34 @@ pub mod hw {
         }
         best.map(|n| n.clamp(0, 150))
     }
+    /// Speaker glyph by level (owner item 11): muted
+    /// or zero is the mute glyph, then one wave at low
+    /// volume, two at mid, the full glyph high. Pure;
+    /// panel, Settings, Control Hub and the OSD all
+    /// read this one mapping.
+    pub fn volume_glyph(volume: Option<i32>, muted: bool) -> &'static str {
+        match volume {
+            _ if muted => "lucide:volume-x",
+            None => "lucide:volume-2",
+            Some(v) if v <= 0 => "lucide:volume-x",
+            Some(v) if v <= 33 => "lucide:volume-1",
+            Some(v) if v <= 66 => "lucide:volume-2",
+            Some(_) => "markhor:volume-3",
+        }
+    }
+    /// Wave count for drawn (non-glyph) speakers: the
+    /// OSD draws its own arcs. 0 = mute cross.
+    pub fn volume_waves(volume: Option<i32>, muted: bool) -> i32 {
+        match volume {
+            _ if muted => 0,
+            None => 2,
+            Some(v) if v <= 0 => 0,
+            Some(v) if v <= 33 => 1,
+            Some(v) if v <= 66 => 2,
+            Some(_) => 3,
+        }
+    }
+
     pub fn sound_set_volume(pct: i32) -> Result<String, String> {
         let pct = pct.clamp(0, 100);
         if exists("pactl") { return run("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", pct)]); }
@@ -2378,21 +2557,115 @@ pub mod hw {
         run("pactl", &[if sink { "set-sink-port" } else { "set-source-port" },
                        device, port])
     }
+    /// The real microphone source name. The commonest
+    /// "mic not working" on PipeWire/PulseAudio: the
+    /// default source is a sink MONITOR (what the
+    /// speakers play), so level/mute controls moved a
+    /// monitor and recordings were silence. When the
+    /// default is a monitor (or unset), the first real
+    /// input source wins. Pure choice over the short
+    /// source list; unit-tested.
+    pub fn pick_mic_source(default: &str, short_sources: &str)
+        -> Option<String>
+    {
+        let names: Vec<String> = short_sources.lines()
+            .filter_map(|l| l.split('\t').nth(1)
+                .map(|n| n.trim().to_string()))
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !default.is_empty()
+            && !default.ends_with(".monitor")
+            && names.iter().any(|n| n == default)
+        {
+            return Some(default.to_string());
+        }
+        names.into_iter().find(|n| !n.ends_with(".monitor"))
+    }
+
+    /// Resolve + (when the default was wrong) repair
+    /// the default source, returning the mic to drive.
+    fn mic_source() -> Option<String> {
+        if !exists("pactl") { return None; }
+        let default = run("pactl", &["get-default-source"])
+            .unwrap_or_default();
+        let short = run("pactl", &["list", "short", "sources"])
+            .unwrap_or_default();
+        let pick = pick_mic_source(default.trim(), &short)?;
+        if pick != default.trim() {
+            // Make the real mic the default so every
+            // app records from it, not the monitor.
+            let _ = run("pactl", &["set-default-source", &pick]);
+        }
+        Some(pick)
+    }
+
     pub fn sound_input_volume() -> Option<i32> {
-        let out = run("pactl", &["get-source-volume", "@DEFAULT_SOURCE@"]).ok()?;
-        parse_percent(&out)
+        if let Some(src) = mic_source() {
+            let out = run("pactl", &["get-source-volume", &src]).ok()?;
+            return parse_percent(&out);
+        }
+        if exists("amixer") {
+            let out = run("amixer", &["get", "Capture"]).ok()?;
+            return parse_percent(&out);
+        }
+        None
     }
     pub fn sound_set_input_volume(pct: i32) -> Result<String, String> {
-        run("pactl", &["set-source-volume", "@DEFAULT_SOURCE@",
-                       &format!("{}%", pct.clamp(0, 100))])
+        let pct = pct.clamp(0, 100);
+        if let Some(src) = mic_source() {
+            // Raising the level unmutes: a muted mic at
+            // 80% that stays silent reads as broken.
+            if pct > 0 {
+                let _ = run("pactl", &["set-source-mute", &src, "0"]);
+            }
+            return run("pactl", &["set-source-volume", &src,
+                                   &format!("{}%", pct)]);
+        }
+        if exists("amixer") {
+            if pct > 0 {
+                let _ = run("amixer", &["set", "Capture", "cap"]);
+            }
+            return run("amixer", &["set", "Capture",
+                                    &format!("{}%", pct)]);
+        }
+        Err("no microphone control available (no PulseAudio/PipeWire or ALSA capture)".into())
     }
     pub fn sound_input_muted() -> bool {
-        run("pactl", &["get-source-mute", "@DEFAULT_SOURCE@"])
-            .map(|s| s.contains("yes")).unwrap_or(false)
+        if let Some(src) = mic_source() {
+            return run("pactl", &["get-source-mute", &src])
+                .map(|s| s.contains("yes")).unwrap_or(false);
+        }
+        if exists("amixer") {
+            // ALSA capture off reads "[off]" on the
+            // Capture line.
+            return run("amixer", &["get", "Capture"])
+                .map(|s| s.contains("[off]")).unwrap_or(false);
+        }
+        false
     }
     pub fn sound_set_input_mute(on: bool) -> Result<String, String> {
-        run("pactl", &["set-source-mute", "@DEFAULT_SOURCE@",
-                       if on { "1" } else { "0" }])
+        if let Some(src) = mic_source() {
+            return run("pactl", &["set-source-mute", &src,
+                                   if on { "1" } else { "0" }]);
+        }
+        if exists("amixer") {
+            return run("amixer", &["set", "Capture",
+                                    if on { "nocap" } else { "cap" }]);
+        }
+        Err("no microphone control available (no PulseAudio/PipeWire or ALSA capture)".into())
+    }
+    /// Friendly name of the mic actually in use, for
+    /// honest state display. Empty when none.
+    /// Raw device name of the real microphone (for
+    /// parecord --device), None when there is none.
+    pub fn mic_device() -> Option<String> { mic_source() }
+
+    pub fn sound_input_name() -> String {
+        let Some(src) = mic_source() else { return String::new() };
+        sound_devices(true).into_iter()
+            .find(|d| d.name == src)
+            .map(|d| d.desc)
+            .unwrap_or_else(|| crate::names::sink_friendly_name(&src))
     }
     /// Balance -100 (full left) .. 100 (full right)
     /// from the default sink's channel volumes. Pure
@@ -2507,10 +2780,12 @@ pub mod hw {
         Err("no backlight device".into())
     }
 }
-pub use hw::{balance_from_channels, balance_volumes, bt_connect, bt_devices, bt_disconnect,
+pub use hw::{balance_from_channels, balance_volumes, bt_connect, bt_connect_full,
+    bt_devices, bt_disconnect,
     bt_forget, bt_pair, bt_scan, bt_set_discoverable, bt_set_pairable,
     bt_set_power, bt_set_trusted, brightness_pct, brightness_set,
     parse_bt_adapter, sound_apps, sound_devices, sound_input_muted,
+    mic_device, sound_input_name, volume_glyph, volume_waves,
     sound_input_volume, sound_muted, sound_set_app_mute, sound_set_app_volume,
     sound_set_balance, sound_set_input_mute, sound_set_input_volume,
     sound_set_mute, sound_set_port, sound_set_sink, sound_set_source,
@@ -2643,32 +2918,41 @@ pub mod apps {
     /// arguments are split on unquoted whitespace, double quotes
     /// group, and a backslash escapes the next character (the
     /// g_shell_parse_argv behaviour real desktops follow).
+    /// r300fix batch2: single quotes group too. Debian's
+    /// im-launch autostart entry is
+    /// `Exec=sh -c 'if [ ... ]; then exec ... im-launch true; fi'`
+    /// — splitting on the spaces inside the single-quoted
+    /// script handed sh the fragment `'if` and every login
+    /// raised "Could not open sh — Syntax error". Real
+    /// desktops (glib) honour single quotes here; inside
+    /// them everything is literal, as in shell.
     pub fn tokenise_exec(raw: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut cur = String::new();
-        let mut in_quotes = false;
+        let mut quote: Option<char> = None;
         let mut has = false;
         let mut chars = raw.chars();
         while let Some(c) = chars.next() {
-            match c {
-                '"' => {
-                    in_quotes = !in_quotes;
-                    has = true;
-                }
-                '\\' => match chars.next() {
+            match (quote, c) {
+                (Some('\''), '\'') => { quote = None; has = true; }
+                (Some('\''), c) => { cur.push(c); has = true; }
+                (Some('"'), '"') => { quote = None; has = true; }
+                (_, '\\') if quote != Some('\'') => match chars.next() {
                     Some(n) => {
                         cur.push(n);
                         has = true;
                     }
                     None => {}
                 },
-                c if c.is_whitespace() && !in_quotes => {
+                (None, '"') => { quote = Some('"'); has = true; }
+                (None, '\'') => { quote = Some('\''); has = true; }
+                (None, c) if c.is_whitespace() => {
                     if has {
                         out.push(std::mem::take(&mut cur));
                         has = false;
                     }
                 }
-                c => {
+                (_, c) => {
                     cur.push(c);
                     has = true;
                 }
@@ -2828,6 +3112,7 @@ pub mod apps {
         mut child: std::process::Child,
         component: String,
         name: String,
+        notify: bool,
     ) {
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
@@ -2879,8 +3164,17 @@ pub mod apps {
                         .find(|l| !l.trim().is_empty())
                         .unwrap_or("exited immediately")
                         .trim().chars().take(240).collect::<String>();
-                    report_launch_failure(&component, &name,
-                        &format!("{} ({})", last, st));
+                    if notify {
+                        report_launch_failure(&component, &name,
+                            &format!("{} ({})", last, st));
+                    } else {
+                        // Autostart helper: log the raw
+                        // reason, never a login notification
+                        // with shell text in it.
+                        crate::log(&component, &format!(
+                            "LAUNCH_FAIL app={} error={} ({})",
+                            name, last, st));
+                    }
                 }
             }
         });
@@ -2895,6 +3189,16 @@ pub mod apps {
         component: &str,
         name: &str,
     ) -> Result<u32, String> {
+        spawn_watched_notify(argv, workdir, component, name, true)
+    }
+
+    fn spawn_watched_notify(
+        argv: &[String],
+        workdir: Option<&str>,
+        component: &str,
+        name: &str,
+        notify: bool,
+    ) -> Result<u32, String> {
         let mut cmd = std::process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(std::process::Stdio::null())
@@ -2908,7 +3212,7 @@ pub mod apps {
         let child = cmd.spawn()
             .map_err(|e| format!("{}: {}", argv[0], e))?;
         let pid = child.id();
-        watch_launch(child, component.to_string(), name.to_string());
+        watch_launch(child, component.to_string(), name.to_string(), notify);
         Ok(pid)
     }
 
@@ -2939,10 +3243,14 @@ pub mod apps {
     }
 
     pub fn report_launch_failure(component: &str, name: &str, err: &str) {
+        // r300fix batch2: the raw reason (shell syntax
+        // errors, library paths, argv) goes to the log
+        // only — the notification a person reads is a
+        // plain sentence, never raw command output.
         crate::log(component, &format!("LAUNCH_FAIL app={} error={}", name, err));
         let _ = std::process::Command::new("notify-send")
             .args(["-a", "Markhor", &format!("Could not open {}", name),
-                   &format!("It may not be installed, or it stopped while starting. Details: {}", err)])
+                   "It may not be installed, or it stopped while starting."])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3542,14 +3850,32 @@ pub mod apps {
             return false;
         }
         let name = exec[0].rsplit('/').next().unwrap_or(&exec[0]).to_string();
-        match spawn_watched(exec, None, "markhor-launch", &name) {
+        launch_named(exec, &name, true)
+    }
+
+    /// Launch with a human display name. `notify=false`
+    /// is the login-autostart path: a helper that fails
+    /// at login is logged with its real reason but does
+    /// not raise a notification every single login
+    /// (owner: the im-launch shell error in Notice
+    /// Center EVERY LOGIN).
+    pub fn launch_named(exec: &[String], name: &str, notify: bool) -> bool {
+        if exec.is_empty() {
+            return false;
+        }
+        match spawn_watched_notify(exec, None, "markhor-launch", name, notify) {
             Ok(pid) => {
                 crate::log("markhor-launch",
                     &format!("LAUNCH_OK app={} pid={}", name, pid));
                 true
             }
             Err(e) => {
-                report_launch_failure("markhor-launch", &name, &e);
+                if notify {
+                    report_launch_failure("markhor-launch", name, &e);
+                } else {
+                    crate::log("markhor-launch", &format!(
+                        "LAUNCH_FAIL app={} error={}", name, e));
+                }
                 false
             }
         }
@@ -3559,6 +3885,46 @@ pub mod apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r300fix_batch2_bt_mic_volume() {
+        // bluetoothctl exits 0 while printing failure.
+        assert!(hw::bt_output_failed(
+            "Failed to set power on: org.bluez.Error.Failed"));
+        assert!(hw::bt_output_failed("No default controller available"));
+        assert!(!hw::bt_output_failed("Changing power on succeeded"));
+        let e = hw::bt_error_human("Turning Bluetooth on",
+            "Failed to set power on: org.bluez.Error.Blocked");
+        assert!(e.contains("blocked"), "{e}");
+        assert!(!e.contains("org.bluez"), "{e}");
+        assert_eq!(hw::parse_bt_controllers(
+            "Controller 5C:F3:70:AA:10:01 markhor-demo\n\
+             Controller 00:11:22:33:44:55 dongle\n"),
+            vec!["5C:F3:70:AA:10:01", "00:11:22:33:44:55"]);
+        // Mic: a monitor default is replaced by the
+        // first real source; a real default is kept.
+        let short = "51\talsa_input.pci.analog-stereo\tmodule\t\
+                     s16le\tRUNNING\n\
+                     52\talsa_output.pci.analog-stereo.monitor\t\
+                     module\ts16le\tIDLE\n";
+        assert_eq!(hw::pick_mic_source(
+            "alsa_output.pci.analog-stereo.monitor", short).as_deref(),
+            Some("alsa_input.pci.analog-stereo"));
+        assert_eq!(hw::pick_mic_source(
+            "alsa_input.pci.analog-stereo", short).as_deref(),
+            Some("alsa_input.pci.analog-stereo"));
+        assert_eq!(hw::pick_mic_source("", ""), None);
+        // Volume waves: 0/mute, low, mid, high.
+        assert_eq!(hw::volume_glyph(Some(0), false), "lucide:volume-x");
+        assert_eq!(hw::volume_glyph(Some(80), true), "lucide:volume-x");
+        assert_eq!(hw::volume_glyph(Some(20), false), "lucide:volume-1");
+        assert_eq!(hw::volume_glyph(Some(50), false), "lucide:volume-2");
+        assert_eq!(hw::volume_glyph(Some(90), false), "markhor:volume-3");
+        assert_eq!(hw::volume_waves(Some(0), false), 0);
+        assert_eq!(hw::volume_waves(Some(20), false), 1);
+        assert_eq!(hw::volume_waves(Some(50), false), 2);
+        assert_eq!(hw::volume_waves(Some(90), false), 3);
+    }
 
     #[test]
     fn r34_redaction_and_atomic_tmp_symlink() {
@@ -4113,7 +4479,18 @@ mod tests {
     fn tokenise_exec_honours_quotes() {
         assert_eq!(
             apps::tokenise_exec("foo --opt \"two words\" 'single' bar\\ baz"),
-            vec!["foo", "--opt", "two words", "'single'", "bar baz"]
+            vec!["foo", "--opt", "two words", "single", "bar baz"]
+        );
+        // r300fix batch2: the Debian im-launch autostart
+        // shape — the whole single-quoted script is ONE
+        // argument to sh -c, $vars and ; intact.
+        assert_eq!(
+            apps::tokenise_exec(
+                "sh -c 'if [ x\"$XDG_SESSION_TYPE\" = xwayland ]; \
+                 then exec env IM_CONFIG_CHECK_ENV=1 im-launch true; fi'"),
+            vec!["sh", "-c",
+                 "if [ x\"$XDG_SESSION_TYPE\" = xwayland ]; \
+                  then exec env IM_CONFIG_CHECK_ENV=1 im-launch true; fi"]
         );
         assert_eq!(apps::tokenise_exec("  htop  "), vec!["htop"]);
         assert_eq!(apps::tokenise_exec(""), Vec::<String>::new());

@@ -6137,9 +6137,49 @@ impl Wm {
                 markhor_appkit::card_radius(&m), base.with_alpha(markhor_appkit::popup_surface_alpha(self.comp.is_some())));
             markhor_render::stroke_rounded(&ctx, 0.0, 0.0, w as f64, h as f64,
                 markhor_appkit::card_radius(&m), t.colors.c(&t.colors.border).with_alpha(markhor_appkit::POPUP_BORDER_ALPHA), 1.0);
-            markhor_render::draw_text_box_vcenter(&ctx, 0.0, 8.0, w as f64, 20.0,
-                &m.font_family, m.font_size, markhor_render::Weight::Semibold,
-                t.colors.c(&t.colors.text), label, true);
+            // Speaker with waves by level (item 11):
+            // volume OSDs draw 0-3 arcs, mute a cross;
+            // brightness keeps the plain label.
+            if label == "Volume" || label == "Muted" {
+                let waves = markhor_core::volume_waves(
+                    Some(pct), label == "Muted");
+                let ink = t.colors.c(&t.colors.text);
+                let (sx, sy) = (w as f64 / 2.0 - 34.0, 10.0);
+                markhor_render::set(&ctx, ink);
+                ctx.move_to(sx, sy + 5.0);
+                ctx.line_to(sx + 4.0, sy + 5.0);
+                ctx.line_to(sx + 10.0, sy);
+                ctx.line_to(sx + 10.0, sy + 16.0);
+                ctx.line_to(sx + 4.0, sy + 11.0);
+                ctx.line_to(sx, sy + 11.0);
+                ctx.close_path();
+                let _ = ctx.fill();
+                ctx.set_line_width(1.8);
+                ctx.set_line_cap(cairo::LineCap::Round);
+                if waves == 0 {
+                    ctx.move_to(sx + 14.0, sy + 4.0);
+                    ctx.line_to(sx + 22.0, sy + 12.0);
+                    ctx.move_to(sx + 22.0, sy + 4.0);
+                    ctx.line_to(sx + 14.0, sy + 12.0);
+                    let _ = ctx.stroke();
+                } else {
+                    for i in 0..waves {
+                        let r = 4.0 + i as f64 * 4.0;
+                        ctx.arc(sx + 11.0, sy + 8.0, r,
+                            -0.9, 0.9);
+                        let _ = ctx.stroke();
+                    }
+                }
+                markhor_render::draw_text_box_vcenter(&ctx,
+                    w as f64 / 2.0 - 4.0, 8.0, 64.0, 20.0,
+                    &m.font_family, m.font_size,
+                    markhor_render::Weight::Semibold, ink,
+                    if waves == 0 { "Muted" } else { label }, false);
+            } else {
+                markhor_render::draw_text_box_vcenter(&ctx, 0.0, 8.0, w as f64, 20.0,
+                    &m.font_family, m.font_size, markhor_render::Weight::Semibold,
+                    t.colors.c(&t.colors.text), label, true);
+            }
             // Segmented bar (16 segments, macOS style).
             let filled = wmcore::osd_segments(pct);
             let seg_w = (w as f64 - 32.0 - 15.0 * 3.0) / 16.0;
@@ -6541,7 +6581,12 @@ impl Wm {
                 // R270: OSD feedback for volume/brightness.
                 match a {
                     "media-volume-up" | "media-volume-down" => {
-                        if let Some(v) = hw::sound_volume() { self.show_osd("Volume", v); }
+                        if let Some(v) = hw::sound_volume() {
+                            self.show_osd(
+                                if v <= 0 || hw::sound_muted() {
+                                    "Muted"
+                                } else { "Volume" }, v);
+                        }
                     }
                     "media-mute" => {
                         let v = hw::sound_volume().unwrap_or(0);

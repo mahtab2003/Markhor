@@ -122,6 +122,10 @@ pub struct AutostartEntry {
     /// Markhor replaces. Shown in Login Items as
     /// "hidden in Markhor" instead of silently dropped.
     pub hidden_reason: Option<String>,
+    /// TryExec= guard: when the named binary is not
+    /// installed the entry must not run at all (the
+    /// spec's whole point) instead of failing at login.
+    pub try_exec: Option<String>,
 }
 
 /// Foreign session agents Markhor replaces with its own
@@ -252,6 +256,7 @@ fn parse_autostart_file(path: &std::path::Path, file: &str, user_copy: bool)
 {
     let text = std::fs::read_to_string(path).ok()?;
     let mut label = None;
+    let mut try_exec = None;
     let mut exec = Vec::new();
     let mut only_show_in = None;
     let mut not_show_in = None;
@@ -259,6 +264,11 @@ fn parse_autostart_file(path: &std::path::Path, file: &str, user_copy: bool)
         if label.is_none() {
             if let Some(v) = line.strip_prefix("Name=") {
                 label = Some(v.trim().to_string());
+            }
+        }
+        if try_exec.is_none() {
+            if let Some(v) = line.strip_prefix("TryExec=") {
+                try_exec = Some(v.trim().to_string());
             }
         }
         if let Some(v) = line.strip_prefix("OnlyShowIn=") {
@@ -298,6 +308,7 @@ fn parse_autostart_file(path: &std::path::Path, file: &str, user_copy: bool)
         enabled,
         user_copy,
         hidden_reason,
+        try_exec,
     })
 }
 
@@ -374,6 +385,8 @@ pub fn set_autostart_enabled(
 pub fn autostart_commands() -> Vec<(String, Vec<String>)> {
     autostart_entries().into_iter()
         .filter(|e| e.enabled && e.hidden_reason.is_none())
+        .filter(|e| e.try_exec.as_deref()
+            .map(markhor_core::apps::exe_exists).unwrap_or(true))
         // Item N1: the polkit authentication agent is
         // started explicitly by markhor-session; its autostart
         // .desktop would launch a SECOND agent whose
@@ -386,7 +399,10 @@ pub fn autostart_commands() -> Vec<(String, Vec<String>)> {
             // autostart entry exists for session managers
             // that are not markhor-session.
             || e.file == "markhor-polkit-agent.desktop"))
-        .map(|e| (e.file, e.exec))
+        // The human Name= label travels with the argv:
+        // a failure must never be reported under the
+        // raw program name ("Could not open sh").
+        .map(|e| (e.label, e.exec))
         .collect()
 }
 

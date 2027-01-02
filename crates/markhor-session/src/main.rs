@@ -1759,10 +1759,14 @@ fn main() {
         // simply never appeared. Watched launch logs +
         // notifies spawn and early-death failures.
         if exec.is_empty() {
-            markhor_core::apps::report_launch_failure(
-                "markhor-session", &name, "empty Exec line in autostart entry");
+            markhor_core::log("markhor-session", &format!(
+                "LAUNCH_FAIL app={} error=empty Exec line in autostart entry",
+                name));
         } else {
-            markhor_core::apps::launch(&exec);
+            // Login helpers: human name, log-only
+            // failure — no shell-error notification
+            // at every login.
+            markhor_core::apps::launch_named(&exec, &name, false);
         }
     }
 
