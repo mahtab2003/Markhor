@@ -261,10 +261,8 @@ fn wifi_subtitle(active: bool, security: &str, signal: i32) -> String {
     if !wifi_is_open(security) {
         parts.push(markhor_core::names::wifi_security_friendly(security));
     }
-    if signal < 0 {
-        parts.push(format!("{} dBm", signal));
-    } else if signal > 0 {
-        parts.push(markhor_appkit::fmt_percent(signal as i64));
+    if let Some(l) = markhor_core::names::wifi_signal_label(signal) {
+        parts.push(l); // R296
     }
     if parts.is_empty() {
         "Open network".into()
@@ -2817,8 +2815,8 @@ mod tests {
         assert!(wifi_is_open("Open"));
         assert!(!wifi_is_open("WPA2"));
         assert!(!wifi_is_open("WPA1 WPA2"));
-        assert_eq!(wifi_subtitle(true, "WPA2", 78), "Connected \u{b7} WPA2 \u{b7} 78%");
-        assert_eq!(wifi_subtitle(false, "--", 55), "55%");
+        assert_eq!(wifi_subtitle(true, "WPA2", 78), "Connected \u{b7} WPA2 \u{b7} 78% \u{b7} Good");
+        assert_eq!(wifi_subtitle(false, "--", 55), "55% \u{b7} Fair");
         assert_eq!(wifi_subtitle(false, "", 0), "Open network");
         assert_eq!(bt_subtitle(true, true, "AirPods", "AA:BB"), "Connected \u{b7} AA:BB");
         assert_eq!(bt_subtitle(false, false, "AA:BB", "AA:BB"), "Not paired");

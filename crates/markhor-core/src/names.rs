@@ -823,6 +823,28 @@ pub fn wifi_security_friendly(sec: &str) -> String {
     dedup.join("/")
 }
 
+/// R296 global Wi-Fi signal label: "78% \u{b7} Good" /
+/// "-55 dBm \u{b7} Good" one spelling with a strength word
+/// (Control Center and Panel menu each hand-joined the
+/// raw number; a bare %/dBm means little). Signal 0 =
+/// unknown -> None. dBm bands: >=-50 Excellent,
+/// >=-60 Good, >=-70 Fair, else Weak; % bands match.
+pub fn wifi_signal_label(signal: i32) -> Option<String> {
+    if signal == 0 { return None; }
+    let (num, pct) = if signal < 0 {
+        (format!("{signal} dBm"), ((signal + 90) * 2).clamp(0, 100))
+    } else {
+        (format!("{}%", signal.min(100)), signal.min(100))
+    };
+    let word = match pct {
+        80..=100 => "Excellent",
+        60..=79 => "Good",
+        40..=59 => "Fair",
+        _ => "Weak",
+    };
+    Some(format!("{num} \u{b7} {word}"))
+}
+
 /// Connector name -> friendly display name. Pure.
 pub fn connector_friendly(output: &str) -> String {
     let o = output.trim();
@@ -1342,6 +1364,9 @@ mod tests {
         assert_eq!(wifi_security_friendly(""), "Open network");
         assert_eq!(wifi_security_friendly("WPA1 WPA2"), "WPA/WPA2");
         assert_eq!(wifi_security_friendly("WPA2"), "WPA2");
+        assert_eq!(wifi_signal_label(78).as_deref(), Some("78% \u{b7} Good"));
+        assert_eq!(wifi_signal_label(-55).as_deref(), Some("-55 dBm \u{b7} Good"));
+        assert_eq!(wifi_signal_label(0), None);
         assert_eq!(connector_friendly("eDP-1"), "Built-in display");
         assert_eq!(connector_friendly("HDMI-1"), "HDMI display");
         assert_eq!(connector_friendly("HDMI-A-2"), "HDMI display 2");

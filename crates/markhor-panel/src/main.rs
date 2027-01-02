@@ -295,10 +295,8 @@ fn wifi_menu_items_state(on: bool, nets: &[markhor_core::WifiNetwork], data: Men
             if !wifi_is_open(&n.security) {
                 label.push_str(&format!(" \u{b7} {}", markhor_core::names::wifi_security_friendly(&n.security)));
             }
-            if n.signal > 0 {
-                label.push_str(&format!(" \u{b7} {}", markhor_appkit::fmt_percent(n.signal as i64)));
-            } else if n.signal < 0 {
-                label.push_str(&format!(" \u{b7} {} dBm", n.signal));
+            if let Some(l) = markhor_core::names::wifi_signal_label(n.signal) {
+                label.push_str(&format!(" \u{b7} {l}")); // R296
             }
             items.push(Item { label, action: format!("wifi-net:{}", i), enabled: true });
         }
