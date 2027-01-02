@@ -314,6 +314,14 @@ struct Wm {
     /// WM_NAME round-trip per root child on every open,
     /// on the WM UI thread).
     shell_wins: Vec<Window>,
+    /// r300fix2 (item 9): clients whose BOUNDING shape is a
+    /// silhouette (desktop pet in a transparent canvas) —
+    /// excluded from the rectangular frame shadow and the
+    /// rounded-corner masks. Rechecked on a throttle because
+    /// the pet applies its shape just after mapping.
+    shaped_clients: HashSet<Window>,
+    shaped_checked_at: Option<std::time::Instant>,
+    shaped_attempts: HashMap<Window, u8>,
     /// Snapshot cache per minimised window, for the
     /// restore warp (the window is unmapped then).
     anim_snaps: HashMap<Window, cairo::ImageSurface>,
@@ -2335,7 +2343,16 @@ impl Wm {
             self.atoms.net_wm_window_type_notification,
         ];
         if types.iter().any(|t| skip_types.contains(t)) {
-            if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} skip-type types={:?}", win, types)); }
+            // Unframed, but still MAP it: returning without
+            // mapping silently swallowed the MapRequest, so a
+            // foreign dock-type window (desktop pet, conky)
+            // never appeared at all (r300fix2 item 9: Mochi
+            // as a dock-type window was invisible). First-party
+            // panel/Dock/widgets are override-redirect and
+            // never reach here.
+            if dbg { markhor_core::log("markhor-wm", &format!("FRAME_SKIP win={:#x} skip-type types={:?} (mapped unframed)", win, types)); }
+            let _ = self.conn.map_window(win);
+            let _ = self.conn.flush();
             return;
         }
         if dbg {
@@ -4171,6 +4188,54 @@ impl Wm {
     /// (deferred) paint or a settle expiry never waits for
     /// unrelated input. Damage coalesces while pacing defers.
     fn paint_compositor(&mut self) {
+        // r300fix2 (item 9, Mochi black shadow box): a
+        // silhouette-shaped CSD client (desktop pet clipped to
+        // its outline in a transparent canvas) must not cast
+        // the rectangular frame shadow. The pet shapes itself
+        // just after mapping, so recheck unknown CSD clients
+        // on a 400 ms throttle; once shaped, always shaped
+        // (pose changes keep the silhouette), and the set is
+        // pruned to live clients so a reused window id cannot
+        // inherit the exclusion. Runs BEFORE the dirty check:
+        // a static pet produces no damage, so a dirty-gated
+        // recheck never fired and the box stayed (proven in
+        // the r300fix2 sweep). Attempts cap at 25 (~10 s) so
+        // ordinary CSD windows are not queried forever.
+        if self.shaped_checked_at
+            .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+            .unwrap_or(true)
+        {
+            self.shaped_checked_at = Some(std::time::Instant::now());
+            self.shaped_clients.retain(|w| self.clients.contains_key(w));
+            self.shaped_attempts.retain(|w, _| self.clients.contains_key(w));
+            let unknown: Vec<(Window, u32, u32)> = self.clients.values()
+                .filter(|cl| cl.csd && !self.shaped_clients.contains(&cl.win)
+                    && self.shaped_attempts.get(&cl.win).copied().unwrap_or(0) < 25)
+                .map(|cl| (cl.win, cl.w, cl.h)).collect();
+            for (win, w, h) in unknown {
+                *self.shaped_attempts.entry(win).or_insert(0) += 1;
+                let rects = x11rb::protocol::shape::get_rectangles(
+                    &self.conn, win, x11rb::protocol::shape::SK::BOUNDING)
+                    .ok().and_then(|c| c.reply().ok())
+                    .map(|r| r.rectangles.iter()
+                        .map(|r| (r.x as i32, r.y as i32,
+                                  r.width as u32, r.height as u32))
+                        .collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if std::env::var("MARKHOR_WM_DEBUG").is_ok() {
+                    let area: u64 = rects.iter().map(|r| r.2 as u64 * r.3 as u64).sum();
+                    markhor_core::log("markhor-wm", &format!(
+                        "SHAPE_CHECK win={:#x} rects={} area={} win_area={}",
+                        win, rects.len(), area, w as u64 * h as u64));
+                }
+                if wmcore::silhouette_shape(&rects, w, h) {
+                    markhor_core::log("markhor-wm", &format!(
+                        "SHAPED_CLIENT win={:#x} silhouette - no rect shadow", win));
+                    self.shaped_clients.insert(win);
+                    if let Some(c) = &mut self.comp { c.request_full(); }
+                }
+            }
+        }
         // Settle: region repaints while open, one full paint
         // on expiry (motion stopped for the whole window).
         if let Some(until) = self.settle_until {
@@ -4228,7 +4293,8 @@ impl Wm {
                     // single biggest animation cost measured.
                     // It returns on the settled paint.
                     self.clients.values()
-                        .filter(|cl| !cl.maximised && !cl.fullscreen && anim_win != Some(cl.win))
+                        .filter(|cl| !cl.maximised && !cl.fullscreen && anim_win != Some(cl.win)
+                            && !self.shaped_clients.contains(&cl.win))
                         .map(|cl| cl.frame).collect()
                 };
                 c.shadow_radius = self.theme.metrics.shadow_radius;
@@ -4238,16 +4304,21 @@ impl Wm {
                 // Item L: rounded-corner masks for framed windows
                 // (maximised/fullscreen stay square, like macOS).
                 c.corner_radius = self.theme.metrics.window_radius.round() as i32;
+                // Silhouette clients keep their own shape mask
+                // (comp.rs) — a rounded-rect mask would win
+                // over it and re-square the pet's outline.
                 c.round_full = self
                     .clients
                     .values()
-                    .filter(|cl| (!cl.maximised && !cl.fullscreen) || anim_win == Some(cl.win))
+                    .filter(|cl| ((!cl.maximised && !cl.fullscreen) || anim_win == Some(cl.win))
+                        && !self.shaped_clients.contains(&cl.win))
                     .map(|cl| cl.frame)
                     .collect();
                 c.round_bottom = self
                     .clients
                     .values()
-                    .filter(|cl| (!cl.maximised && !cl.fullscreen) || anim_win == Some(cl.win))
+                    .filter(|cl| ((!cl.maximised && !cl.fullscreen) || anim_win == Some(cl.win))
+                        && !self.shaped_clients.contains(&cl.win))
                     .map(|cl| cl.win)
                     .collect();
                 let (sw2, sh2) = markhor_x11::screen_size(&self.conn, self.screen);
@@ -7320,6 +7391,9 @@ fn main() {
         frame_title_w: HashMap::new(),
         frame_of: HashMap::new(),
         shell_wins: Vec::new(),
+        shaped_clients: HashSet::new(),
+        shaped_checked_at: None,
+        shaped_attempts: HashMap::new(),
         anim_snaps: HashMap::new(),
         grip_of: HashMap::new(),
         stacking: Vec::new(),

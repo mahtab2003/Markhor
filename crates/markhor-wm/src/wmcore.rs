@@ -754,6 +754,28 @@ pub fn is_background_window(
     splash || utility || toolbar || skip_taskbar
 }
 
+/// r300fix2 (owner item 9, Mochi): is this BOUNDING shape a
+/// silhouette (a desktop pet clipped to its own outline inside
+/// a mostly-transparent canvas) rather than a window rectangle
+/// with rounded corners / a GTK shadow margin? A silhouette
+/// must not get the rectangular frame drop shadow or the
+/// rounded-corner mask — the rect shadow around the pet's
+/// transparent canvas was the black shadow box. Rounded/CSD
+/// windows keep >80% of their rect; a pet keeps far less.
+/// Rects are (x, y, w, h); overlaps only inflate the area, so
+/// the test stays conservative (never strips a real window's
+/// shadow on overlapping shape rects).
+pub fn silhouette_shape(rects: &[(i32, i32, u32, u32)], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || rects.is_empty() {
+        return false;
+    }
+    if rects.len() == 1 && rects[0] == (0, 0, w, h) {
+        return false; // unshaped full rectangle
+    }
+    let area: u64 = rects.iter().map(|r| r.2 as u64 * r.3 as u64).sum();
+    area * 5 < w as u64 * h as u64 * 4 // < 80% of the rect
+}
+
 /// Hung-client policy (round-4 audit): after a close
 /// request, a client that advertised _NET_WM_PING but
 /// never ponged within the threshold is not responding —
@@ -775,6 +797,21 @@ pub fn close_refused_recently(since_refused_ms: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silhouette_shape_pet_vs_window() {
+        // Unshaped / empty: not a silhouette.
+        assert!(!silhouette_shape(&[(0, 0, 210, 210)], 210, 210));
+        assert!(!silhouette_shape(&[], 210, 210));
+        // Pet in a 210x210 canvas: body+bubble strips ~30%.
+        assert!(silhouette_shape(
+            &[(60, 40, 90, 20), (45, 60, 120, 90), (70, 150, 70, 30)],
+            210, 210));
+        // Rounded-corner / GTK shadow-margin window: ~95% kept.
+        assert!(!silhouette_shape(&[(12, 12, 776, 576)], 800, 600));
+        assert!(!silhouette_shape(
+            &[(10, 0, 780, 600), (0, 10, 800, 580)], 800, 600));
+    }
 
     #[test]
     fn indicator_identities_are_tray_only() {
